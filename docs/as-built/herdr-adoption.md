@@ -359,15 +359,21 @@ The launcher proves prompt submission before it completes the start.
 The command waits for the showrunner's registration before it attaches the child to its caller.
 
 **Promotion.** `agents promote UNIT [NEW_NAME]` checks the showrunner profile before it stops the unit.
+It also checks the parent's update timer and registration before the stop.
 It saves the conversation, document, account and unit type in `promotions/<unit>.json` in the parent's Git directory.
 The shared stop preserves workers. The child resumes the same conversation through `add_showrunner`.
-A failed start prints the `add_unit.py --resume` command for recovery.
+The tab check before the stop also finds another open shell of the same unit.
+A failed start prints two commands. Run the same `agents promote` command after you correct the cause.
+Run `agents demote SHOWRUNNER` to bring the session back as a unit.
+If the showrunner runs but is not attached, the last line says so and names the same command.
 A retry completes the opening and attachment of a running child without another start.
 The command removes the journal after attachment and worker restoration.
 
 **Demotion.** `agents demote SHOWRUNNER` stops the child and resumes its conversation through `add_unit`.
 The journal in `demotions/<showrunner>.json` records the source and each completed step.
 The command keeps the stopped notifier until it finishes the change.
+It accepts a stopped showrunner only when the parent has an open promotion journal for the same conversation.
+Then it uses the unit's pane, worktree and type from that journal, and removes the journal after the unit runs again.
 
 ### Roster
 

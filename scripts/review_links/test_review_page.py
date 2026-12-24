@@ -38,6 +38,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from scripts.agents.remote import local_machine
 from scripts.nightly_review import candidates
+from scripts.notify import review
 from scripts.production.issues import Issue
 from scripts.production.investigation import InvestigationKind
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
@@ -2921,6 +2922,27 @@ function installCardTransport(view){
         _ = self.assert_filed_decision(snapshot, key, list_records.ReportKind.PROPOSAL)
         self.assertEqual(snapshot.records[key].text, f'{title}\n{ledger}')
         self.assertEqual(snapshot.records[key].actions, ())
+
+    def test_a_refused_improvement_title_saves_after_one_change(self) -> None:
+        """List 2237: the title of one improvement gets one refusal, and a save clears it."""
+        ledger = self.fixture.temporary / 'improvements.md'
+        doc = self.fixture.production
+        _ = doc.write_text(doc.read_text() + f'- **Improvement queue:** {ledger}\n')
+        members = staff.snapshot()
+        owner = members.by_doc(local_machine(), doc.resolve())
+        assert owner is not None
+        refused = review.QuestionReviewFailed('', ('Name the result.',))
+        with patch.object(review, 'review_question', return_value=refused) as reader:
+            with self.assertRaisesRegex(ValueError, 'Name the result.'):
+                _ = decision_items.add_improvement(owner.id, 'Keep the result', members)
+            self.assertFalse(ledger.exists())
+            title = 'Keep the test result with the log'
+            _ = decision_items.add_improvement(owner.id, title, members)
+            reader.assert_called_once()
+            self.assertIn(title, ledger.read_text())
+            with self.assertRaisesRegex(ValueError, 'Name the result.'):
+                _ = decision_items.add_improvement(owner.id, 'Show the result', members)
+            self.assertEqual(reader.call_count, 2)
 
     def test_review_scope_after_an_action_and_reply(self) -> None:
         proposal, efficiency = self.decisions()

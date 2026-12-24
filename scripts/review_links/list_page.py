@@ -40,7 +40,7 @@ from scripts.production import change_review, delivery_state, duty_alert, footer
 from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
 from scripts.for_you.action import FOR_YOU_QUERY
-from scripts.review_links import for_you, for_you_page, list_question_delivery, needs_me_items
+from scripts.review_links import for_you, for_you_page, form_nonce, list_question_delivery, needs_me_items
 from scripts.review_links.for_you_rows import ForYouRow, Requesters
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import image_store, images, item_links, new_item_dialog, notice_alerts, page_frame, page_version, pasted_image
@@ -1415,7 +1415,7 @@ def signed_item_request(entry: ListRecord, secret: str, *,
                         ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT,
                         priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '',
                         words_recipient: staff.StaffId | None = None) -> tuple[str, str]:
-    request = ListFormRequestPrefix(secrets.token_hex(16), the_list.unread_update(entry.item),
+    request = ListFormRequestPrefix(form_nonce.take(), the_list.unread_update(entry.item),
                                     words_recipient or feedback_recipient(entry.item), entry.item.repair_revision, ask_signature,
                                     priority, entry.item.producer, shown_replies_digest(change_read)).format()
     return request, signed_token(secret, entry.keeper, entry.item.id, request)
@@ -4271,7 +4271,7 @@ def description_section(entry: ListRecord, secret: str, links: ListLinks, names:
         heading = change_page.filing_words_heading(heading, the_list.item_filing(item), names)
     editor = button = ''
     if secret and item.state is not list_records.ItemState.CLOSED:
-        request = secrets.token_hex(16)
+        request = form_nonce.take()
         token = signed_token(secret, entry.keeper, item.id, request)
         button = ('<button type="button" data-edit-description aria-label="Edit description"'
                   f' title="Edit description">{page_frame.EDIT_PENCIL}</button>')
@@ -4391,7 +4391,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if search_text.request:
         attributes["request-words"] = search_text.request
     if item.state is not list_records.ItemState.CLOSED:
-        title_request = secrets.token_hex(16)
+        title_request = form_nonce.take()
         attributes["title-request"] = title_request
         attributes["title-token"] = signed_token(secret, entry.keeper, item.id, title_request)
     if change_unread is not None:
@@ -8879,6 +8879,7 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  const queue=tagSaves.get(key) ?? {edits:[]};
  tagSaves.set(key,queue);
  queue.edits.push(edit);
+ queue.latest=edit;
  tagErrors.delete(key);
  startListSave();
  syncTagEditors(key);
@@ -8917,7 +8918,7 @@ async function saveListTag(key,edit,draft,undo){
    slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}),true);
   if(result.applied===false) return false;
   if(result.held){
-   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
+   if(tagSaves.get(key).latest===edit) tagErrors.set(key,result.held);
    return true;
   }
   saved=true;
@@ -8937,13 +8938,14 @@ async function saveListTag(key,edit,draft,undo){
   }
  }
  if(!saved){
-  if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,message);
+  if(tagSaves.get(key).latest===edit) tagErrors.set(key,message);
   if(query && tagDrafts.get(key)===draft && !result?.tags.includes(normalizeListTag(words)))
    tagDrafts.set(key,{text:query});
  }
  const tags=result?.tags;
  if(saved && action==='add-tag' && !undo && tagDrafts.get(key)===draft) tagDrafts.delete(key);
- if(tags) tableView.preserveRecordRowTop(()=>{
+ const queue=tagSaves.get(key);
+ if(tags && (saved || queue.edits.includes(queue.latest))) tableView.preserveRecordRowTop(()=>{
   for(const row of tagRows(key)) updateListTags(row,tags);
   tableView.apply();
  });

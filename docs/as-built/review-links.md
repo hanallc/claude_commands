@@ -1292,6 +1292,11 @@ Expiry removes an unfiled capture if the discard request reaches the server befo
 A retry after closing uses the saved capture key and viewport.
 The dialog keeps **Send** available while it takes the screenshot.
 Send uses page data if the preview is still pending.
+If you press Send while the browser still compresses the copy of the page, the words go first.
+The words name the screenshot as a later picture. The outbox keeps the compressed copy in IndexedDB.
+It sends the copy to the server and reads the image. It repeats both steps after a lost connection, a 5xx reply or a change of page.
+A failed image gets one more try.
+If the page closes before the copy is complete, or the server refuses the copy, the outbox sends an empty picture.
 Send saves the capture intent with the native item and links the List draft to it.
 The capture key belongs to the browser draft, even when The List saves a different request ID.
 The private capture store retains the snapshot until Firefox finishes or the capture expires.
@@ -1914,12 +1919,15 @@ If the page got no answer, the next read of the moves shows if the server has th
 The server sends a fault to the `save-faults` duty only for an error that is not a refusal. A good move closes the fault.
 The page service does not restart for new code while a move runs. A stop of the service ends the move.
 The row then shows **Pending** if the controller has the request, or the old values.
-For a scheduled move, the row shows **Pending** until the server answers.
-If the save fails, the window opens again with the choices and the reason.
+A scheduled save closes the window at once, and the row shows **Saving**.
+If the save fails, the row shows **Not saved:** and the reason. Click it to open the window with the saved choices.
 Select **Remove** to restore the role default.
 A later group move replaces the account pin.
 A role default change keeps each member’s own profile.
-The pilot registry keeps role moves for test members.
+**Move** on a role row changes the role default, names each session that restarts and offers the three times.
+The role row shows **Moving**, then the new default, or **Not moved:** and the reason.
+It shows **Pending:** and the reason while a session of the role did not confirm its restart.
+On the pilot registry, a role move changes only test members.
 Test members keep both model families and the timing choices.
 
 The **GitHub access** card shows one line per machine that needs attention.
@@ -2142,6 +2150,8 @@ The card shows the model ID and its swatch at the start of each consecutive grou
 The model ID and swatch use the theme ink color when no model color is set.
 The two tables have the same total.
 Each total tooltip lists one name per session, including sessions with the same name.
+A worker, a designer and a reviewer show the unit or showrunner that runs them before their name, for example `gomez/impl` (List 574).
+The **not running** tooltip of the Roles card names them the same way.
 The designer and reviewer tooltips remain available for verified counts when the Claude session registry is unreadable.
 The Tokens card below Models shows the renewal steps of each token in a closed `details` element.
 Each `details` element carries its token key in `data-token`.
@@ -4715,7 +4725,8 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
 
 - The Console checks the title, Look for lines, picture names, and three review answers as one caption.
   Each line describes what Nate does and sees without prior knowledge.
-  The fixed check refuses other List numbers, phase IDs, and internal terms before model review.
+  The fixed check refuses other List numbers, phase IDs, and internal terms. The same refusal names the title limit and the model findings.
+  The next caption that keeps the fixed rules and the limit is stored.
 - Name the action and its result in the title. Give one `--look-for` for each additional point the user needs to check.
 - Supply the answers to **What is this for?**, **What changes?**, and **What do you decide?**.
   The record stores these answers as `purpose`, `changes`, and `decision` in `review_brief`.
@@ -5661,14 +5672,21 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     It runs once at each quiet moment after a request or a page build.
     At a quiet moment, no request and no build is in progress, and the last one ended 2 seconds ago or earlier.
     With no quiet moment, it runs 5 seconds after the new work started, and then every 5 seconds.
+    Known limit: after a build of a large page, it takes 0.1 to 0.2 seconds. The first one after a start took 0.19 seconds.
   - Full cleanup with no page open: it reads each object, also the old ones, so it removes loops of old objects.
     It runs at a quiet moment when no request came for 60 seconds and the memory grew to 1.1 times its size after the last full cleanup.
   - Full cleanup at the memory limit: it runs when the memory grew to 2 times that size, also while a page is open.
     This cleanup can start during a request. A request that comes during any cleanup waits until it ends.
-  Before the first full cleanup, the size at the first quiet moment after the start counts.
-  With no quiet moment, the size at the first cleanup 60 seconds or more after the start counts.
+    A full cleanup of the live server takes 0.5 seconds or more, and longer with more memory in use.
+  Before the first full cleanup, the size at the first cleanup 60 seconds or more after the start counts.
+  A cleanup at a quiet moment lowers this size when the memory is smaller, for example after a full cleanup during a page build.
+  A request that never ends stops each cleanup at a quiet moment. The cleanups every 5 seconds and the one at the memory limit continue.
   Each full cleanup writes one journal line with its kind, its seconds, the number of removed objects and the memory blocks that stay.
-  A cleanup of the new objects writes a line only when it takes 0.1 s or more. One line each hour gives their number, their time together and the longest one.
+  A cleanup of the new objects writes a line only when it takes 0.1 s or more. One line each hour gives their number, their time together and the longest one. A restart for changed code writes that line first.
+  In a loop over the rows of a page, do not read random bytes from the system for each row. Take a form value from `form_nonce.take()`.
+  Each such read gives the interpreter lock back for a short time, and each waiting thread then starts its wait again.
+  The other requests then wait until the loop ends. With 5,000 items, that was up to 0.94 seconds.
+  Known limit: the steps that put the page text together hold the lock for 0.1 to 0.45 seconds each.
   In page code, do not write an inner function that calls itself. Its objects stay until a cleanup, and until a full cleanup if they are in use at one cleanup.
   Python 3.14.0 to 3.14.4 ignore the third value of `gc.set_threshold`, which stops the automatic full cleanup. Python 3.14.5 uses it again.
   After each Python update, run `test_no_full_cleanup_starts_by_itself`. It fails when that value has no effect.
@@ -5693,6 +5711,7 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - A paste shows a local preview. An accepted picture enables Send even when the box has no words.
 - For a picture alone, the browser sends `Image:` as the words. The box hides this marker.
 - The browser sends each picture to `/console/save-picture` after the server confirms the words.
+- If the server cannot save a picture of a New item, the log of its List item names the picture and the reason.
 - The server checks the origin, type, size and image data.
 - ImageMagick sets a limit of 8192 pixels for width and height and 32 MP for area.
   It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
@@ -5835,7 +5854,7 @@ A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.
 A confirmed send clears only the draft that it sent.
 Review and the List keep newer words in the card or in a copy beside a notice.
-**Undo** posts `/send-hold/<id>/undo`. The server replaces the saved request with an undone mark and answers 200.
+For a held send, **Undo** posts `/send-hold/<id>/undo`. The server replaces the saved request with an undone mark and answers 200.
 A repeated Undo, after a lost answer, also gets 200.
 The page then shows "Undone. Edit and send again." and keeps the draft.
 **Undo** restores the item. If the item is still open, **Undo** focuses its editable draft field.
@@ -6357,7 +6376,13 @@ One document listener also handles code blocks from page updates.
 
 ### Builds queue moves
 
-The Builds page requests a token with `GET /console/builds/queue-move`.
+The Builds page requests a token, `highlight_seconds`, `undo_seconds`, `reply_seconds` and `repeat_seconds` with `GET /console/builds/queue-move`.
+The page requests these values when it opens and when the operator lifts a row.
+A drop uses the latest reply and sends the move immediately.
+For a positive Undo time, `heldFetch.showSaved` adds the move to the shared stack of fading messages.
+The **Undo** button calls the move handler with the original move ID.
+Other callers can supply a hold ID for the shared button to send to `/send-hold/<hold>/undo`.
+When the message expires, the move stays in effect.
 The token request, Move requests and Undo requests use the shared `builds_operator(peer)` check.
 The check uses the TCP peer and rejects tagged nodes.
 The `operator_login` setting in `config/review_links.conf` names the operator.
@@ -6374,6 +6399,14 @@ An Undo sends the original move ID in addition to the common fields.
 The admission service restores the anchor it saved for that move.
 The console and the admission socket reject fields outside the request type.
 The admission service commits the move on its loop and replays the reply for a repeated request ID.
+Only the open page holds a move that waits for an answer. The page and the server do not store it.
+After a 5xx reply, no reply or an incomplete reply, the page sends the same request again after `frame_retry_seconds`.
+The page stops a request that has no reply after `page_request_timeout_seconds`.
+Both settings are in `config/review_links.conf`.
+While a move waits, `queue-status` shows "The queue could not confirm the move."
+The answer removes that line, and a refusal shows its reason. A page does not reload for a new version before each move has its answer.
+A closed or loaded page sends no old move, and a server restart repeats none.
+The server refuses a stored move of an older version with HTTP 409.
 The console returns HTTP 409 with the current order when it detects a conflict.
 
 ## Old investigation forms after release
@@ -6392,7 +6425,7 @@ If a temporary fault interrupts a stored save, these routes return HTTP 202 with
 
 - The List, Studio List actions and Go
 - Mockups and both New item paths
-- Kill and queue moves on Builds
+- Kill on Builds
 - Settings at `/console/tune`
 
 The server supplies an ID when the browser omits it.
@@ -6439,7 +6472,7 @@ Saves that must keep their order give one alert, for the oldest open save.
 A save that waited behind another starts its time limit when it becomes the oldest.
 The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
-Queue moves, Kill and settings are such saves.
+Kill and settings are such saves.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.

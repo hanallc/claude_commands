@@ -995,6 +995,56 @@ class ConfiguredLaunchTests(unittest.TestCase):
                               current_session=staff.StaffId(self.conversation),
                               worktree=staff.PresentWorktree("fixture-machine", self.unit))
 
+    def test_a_director_keeps_the_program_of_its_conversation(self) -> None:
+        cases: tuple[tuple[member_launch.Family, str], ...] = (
+            ("claude", "codex:gpt-test:high"), ("codex", "claude:opus:xhigh"))
+        for role in ("unit", "showrunner"):
+            for family, other in cases:
+                row = replace(self.row, kind=role, current_session=staff.StaffId(self.conversation),
+                              worktree=self.row.worktree if role == "unit" else staff.WORKTREE_UNFILLED)
+                record = staff.StaffSnapshot((row,))
+                _ = self.registry.write_text(f"[roles]\n{role}={other}\n[claude.agents]\nopus=xhigh\n[codex.agents]\ngpt-test=high\n")
+                saved = models_registry.LaunchSettings(family, "saved-model", "low", "")
+                with (self.subTest(role=role, family=family), patch.object(staff, "local_snapshot", return_value=record),
+                      patch.object(role_map, "read_role_map", return_value=role_map.RoleMap(role_map.StoredGroupSelections(
+                          units="claude2", showrunners="claude2", producers="claude2"), "codex1"))):
+                    launch = member_launch.configured_launch(row.id, resume_family=family, saved_settings=saved)
+                    self.assertEqual((launch.account.tool, launch.model, launch.effort), (family, "saved-model", "low"))
+                    assigned = member_launch.configured_launch(row.id, saved_settings=saved)
+                    self.assertNotEqual(assigned.account.tool, family)
+                    with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, f"no configured {family} model"):
+                        _ = member_launch.configured_launch(row.id, resume_family=family,
+                                                            saved_settings=member_launch.NoSavedSettings())
+                    configuration = models_registry.launch_snapshot()
+                    entry = pane_record.launch("w1:p2", self.conversation, str(self.unit), {}, (
+                        ["claude", "--model", "opus"] if family == "claude" else
+                        ["codex", "--model", "gpt-test", "-c", 'model_reasoning_effort="high"']), kind=family)
+                    publication = pane_launch.LaunchPublication(self.root / "panes.json", entry)
+                    with (patch.object(pane_record, "publication_for_session", return_value=publication),
+                          patch.object(pane_record, "claude_turn_settings",
+                                       return_value=pane_record.ClaudeTurnSettings("other-model", "xhigh"))):
+                        read = member_launch.staff_launch_settings(row, record, configuration, resume_family=family)
+                    self.assertEqual(read, models_registry.LaunchSettings(family, *(
+                        ("opus", "xhigh") if family == "claude" else ("gpt-test", "high")), ""))
+
+    def test_a_resume_reads_the_saved_launch_of_the_session_that_it_names(self) -> None:
+        _ = self.registry.write_text("[roles]\nunit=codex:gpt-test:high\n[claude.agents]\nopus=xhigh\n[codex.agents]\ngpt-test=high\n")
+        resumed = staff.StaffId("01a145de-ed00-7000-8000-000000000002")
+        turns = {str(resumed): pane_record.ClaudeTurnSettings("opus", "xhigh")}
+
+        def turn(session: str, *_homes: Path) -> pane_record.ClaudeTurnSettings | pane_record.NoClaudeTurn:
+            return turns.get(session, pane_record.NoClaudeTurn())
+
+        # The row and its newest launch belong to the Codex session.
+        entry = pane_record.launch("w1:p2", self.conversation, str(self.unit), {}, ["codex", "--model", "gpt-test"], kind="codex")
+        publication = pane_launch.LaunchPublication(self.root / "panes.json", entry)
+        with (patch.object(pane_record, "publication_for_session", return_value=publication),
+              patch.object(pane_record, "claude_turn_settings", side_effect=turn)):
+            settings = member_launch.staff_launch_settings(
+                self.row, staff.StaffSnapshot((self.row,)), models_registry.launch_snapshot(), resume_family="claude",
+                saved_settings=member_launch.SavedLaunchOf(resumed))
+        self.assertEqual(settings, models_registry.LaunchSettings("claude", "opus", "xhigh", ""))
+
     def test_test_unit_without_a_parent_requires_a_showrunner_for_named_profiles(self) -> None:
         row = replace(self.row, kind="test_unit")
         record = staff.StaffSnapshot((row,))
@@ -1114,6 +1164,12 @@ gpt-test=medium,high
                 _ = cast(TextIO, options["stdout"]).write("backgrounded · abcdef12\n")
             return Mock(wait=Mock(return_value=0))
 
+        def run_relaunch_child(program: str, argv: list[str], environment: Mapping[str, str]) -> None:
+            if program == sys.executable:
+                _ = run_accounts_child(argv, env=dict(environment))
+            else:
+                run_fixture(program, argv, environment)
+
         def start_worker(_allowed: worker_admission.WorkerStartAllowed, _family: str, *,
                          start: Callable[[worker_admission.FamilyHandoff], str], **_options: object) -> None:
             self.assertEqual(start(worker_admission.NoFamilyHandoff()), self.conversation)
@@ -1144,8 +1200,9 @@ gpt-test=medium,high
                     elif source == "unit folder":
                         _ = accounts.main(["exec", "--bare", "claude", *arguments[2:]])
                     elif source == "relaunch child":
-                        with patch.object(subprocess, "Popen", side_effect=run_accounts_child):
-                            self.assertEqual(relaunch.run([str(self.program), *arguments]), 0)
+                        with (patch.dict(os.environ), patch.object(os, "set_inheritable"),
+                              patch.object(os, "execvpe", side_effect=run_relaunch_child)):
+                            relaunch.start([str(self.program), *arguments])
                     elif source == "background worker":
                         prompt = self.root / "prompt"
                         _ = prompt.write_text("fixture assignment")

@@ -370,11 +370,14 @@ __PAGE_FRAME_STYLE__
 .machine-icon > .machine-badge { width: 14px; height: 14px; }
 .machine-icon[data-badge]::after { content: attr(data-badge); font: 14px/1 "Apple Color Emoji", "Noto Color Emoji", emoji; }
 .machine-icon.dim { opacity: 0.5; }
+/* nate, 12-23 (List 2918): a machine that is off or does not answer shows its icon in a red circle with a line. */
+.machine-icon.off > svg:first-child { width: 18px; height: 18px; }
+.machine-icon > .machine-off { position: absolute; inset: 0; margin: auto; width: 24px; height: 24px; stroke: var(--error); }
 /* A machine icon inside a line of words takes the height of the words (nate, L2918). */
 .wait-note .machine-icon, .tip dd.long .machine-icon { width: 1.2em; height: 1em; vertical-align: -0.15em; }
 .wait-note .machine-icon svg, .tip dd.long .machine-icon svg { width: 1em; height: 1em; }
 /* nate, 12-01 (List 1080): a waiting row's dim icons have the same box as the running icon. */
-.machine-icon:is(.run, .dim) { background: color-mix(in srgb, var(--ink) 7%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent); }
+.machine-icon:is(.run, .dim), .walk-table .machine-icon.off { background: color-mix(in srgb, var(--ink) 7%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent); }
 .machine-icon.run { box-shadow: 0 0 0 1px var(--ink-3); }
 .walk-table th.machine svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vertical-align: -3px; }
 .scale { margin-right: var(--bar-details); margin-left: calc(var(--amt) + var(--gap)); font-size: 0.75rem; color: var(--ink-2); margin-top: 6px; }
@@ -518,9 +521,6 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-feedback:is(.cancelled, .conflict) { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
   z-index: 9; pointer-events: none; }
 .queue-feedback[hidden] { display: none; }
-.queue-feedback button { color: inherit; font: inherit; font-weight: 650; text-decoration: underline;
-  background: none; border: 0; padding: 0; cursor: pointer; }
-.queue-feedback button[hidden] { display: none; }
 .row-label .owner, .cloud-status .amounts { font-size: 0.75rem; }
 .wait-note { font-size: 0.75rem; color: var(--ink-2); }
 .row-memory { min-width: 0; }
@@ -562,12 +562,14 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table .step { width: var(--step); min-width: var(--step); }
 /* List 1060: a running row shows one machine icon, so vCPU sits close to Machine. */
 .walk-table .machine:is(th, td) { min-width: calc(var(--machine-icon-width) + var(--machine-badge-outset)); }
-/* The Waiting icon cell spans the Running icon, Machine, Cost, vCPU and CPU columns. */
+/* The Waiting icon cell spans the Running icon, Region, Machine, Cost, vCPU and CPU columns. */
 .walk-table .machine[colspan] {
   min-width: calc(var(--machine-icon-count) * (var(--machine-icon-width) + var(--machine-icon-gap))
     - var(--machine-icon-gap) + max(var(--column-gap), var(--machine-badge-outset)));
 }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
+.walk-table td.machine-region { color: var(--ink-2); }
+.walk-table td.machine-region .machine { opacity: .82; }
 .walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost) { font-variant-numeric: tabular-nums; }
 .walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
 .walk-table .run-cost { min-width: 4ch; }
@@ -619,7 +621,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 #kill-name .staff-name { filter: brightness(.55); }
 #kill-dialog p { margin: 0 0 12px; }
 #kill-message { padding: 9px 11px; background: #dedcd5; border-radius: 8px; overflow-wrap: anywhere; }
-#kill-dialog textarea { display: block; width: 100%; box-sizing: border-box; min-height: 4em;
+#kill-dialog textarea:not([hidden]) { display: block; width: 100%; box-sizing: border-box; min-height: 4em;
   margin: 5px 0 14px; padding: 8px 10px; resize: vertical; border: 1px solid #9c9a92;
   border-radius: 8px; font: inherit; color: #1b1b1a; background: #fff; }
 .kill-buttons { display: flex; gap: 10px; justify-content: flex-end; }
@@ -774,7 +776,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .outside-queue-table th { font-weight: 600; }
 .outside-queue-table tbody tr { border-top: 1px solid var(--line); }
 .outside-queue-table .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.outside-queue-table .outside-pid:not(:has(.kill-run)) { padding-right: 42px; }
+.outside-queue-table .kill { width: 30px; min-width: 30px; text-align: right; }
 .report-window { color: var(--ink-2); font-size: 0.85rem; }
 .report-top-row { margin: 0; padding: 10px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .report-top-row:last-child { border-bottom: 0; }
@@ -1096,7 +1098,7 @@ small .aws-point { cursor: help; }
     <div class="move-notices wait-note" id="move-notices" role="status" hidden></div>
     <div class="walk-scroll" data-page-top-offset><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
-      <span id="queue-status" role="status"></span><button type="button" id="queue-action" hidden>Undo</button>
+      <span id="queue-status" role="status"></span>
     </div>
     <p class="pressure-reason" id="cap-reason"></p>
     <div class="walk-key">
@@ -1166,7 +1168,7 @@ __BUILDS_PAGE_DIALOGS__
       <dt id="kill-progress-label">Progress</dt><dd id="kill-progress"></dd>
       <dt>Started by</dt><dd id="kill-starter"></dd>
     </dl>
-    <p id="kill-warning">The run stops at once and its work is lost. This message goes to <span id="kill-recipient"></span>:</p>
+    <p id="kill-warning">The run stops at once and its work is lost. <span id="kill-notice">This message goes to <span id="kill-recipient"></span>:</span></p>
     <p id="kill-message"></p>
     <label for="kill-words">Your own words, added to the message (optional)</label>
     <textarea id="kill-words" name="words" rows="2" data-paste-image></textarea>
@@ -1229,17 +1231,19 @@ function machineIconStyle(name, kind) {
   return {...icon, badge:HANA_MACHINE_BADGES.get(kind) ?? HANA_MACHINE_BADGES.get(icon.defaultHanaKind)};
 }
 // A known machine shows as its icon in its machine color, with its name as the accessible name.
-// An unknown machine shows its name. The state is "run", "dim" or "".
+// An unknown machine shows its name. The state is "run", "dim", "off" or "".
 function machineIcon(name, state = "", tip = "", kind) {
   const icon = machineIconStyle(name, kind);
-  if (!icon) return machineName(name, tip);
+  const off = state === "off";
+  if (!icon) return machineName(name, tip) + (off ? " (not available)" : "");
   const trigger = tip ? ` data-tip="${esc(tip)}"` : "";
   const mark = `<svg aria-hidden="true"><use href="#machine-${icon.symbol}"></use></svg>`;
+  const offMark = off ? `<svg class="machine-off" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11"/><path d="M4.2 4.2 19.8 19.8"/></svg>` : "";
   const badge = icon.badgeSymbol
     ? `<svg class="machine-badge" aria-hidden="true"><use href="#machine-${icon.badgeSymbol}"></use></svg>` : "";
   return `<span class="machine machine-icon${state && " " + state}" data-machine="${esc(name)}"` +
-    `${icon.badge ? ` data-badge="${icon.badge}"` : ""}${trigger} role="img" aria-label="${esc(name)}">` +
-    `${mark}${badge}</span>`;
+    `${icon.badge ? ` data-badge="${icon.badge}"` : ""}${trigger} role="img" aria-label="${esc(name)}${off ? " (not available)" : ""}">` +
+    `${mark}${offMark}${badge}</span>`;
 }
 // "natedev or mac" and "natedev" give each machine name its color.
 function machineParts(text) {
@@ -2033,9 +2037,20 @@ function awsUnitNote(day, unitStart) {
   return `<p class="aws-note aws-unit-note">Runs${before} have no unit record.</p>`;
 }
 
-function awsRunTime(seconds) {
-  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60;
-  return [hours && `${hours}h`, minutes && `${minutes}m`, `${seconds % 60}s`].filter(Boolean).join(" ");
+// The user, 11-30 (List 882): durations read 30s, 16m, 1h 10m or 2d 3h; queue_view.duration_text matches.
+function durationMinutes(minutes) {
+  const seconds = Math.max(0, Math.round(minutes * 60));
+  if (seconds < 60) return `${seconds}s`;
+  const m = Math.round(seconds / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const [whole, part] = h < 24 ? [`${h}h`, m % 60 && `${m % 60}m`] : [`${Math.floor(h / 24)}d`, h % 24 && `${h % 24}h`];
+  return part ? `${whole} ${part}` : whole;
+}
+
+// Completed runs keep the whole minutes shown before the seconds were removed.
+function completedDuration(seconds) {
+  return durationMinutes(seconds < 60 ? seconds / 60 : Math.floor(seconds / 60));
 }
 
 function awsTable(headers, rows, numeric) {
@@ -2134,7 +2149,7 @@ function awsRunTable(runs, estimated, extraRows, units, group = "") {
       `<span class="aws-dim aws-hint">Transfer estimate ${awsMoney(awsCents(transfer.usd))}</span>` : "");
     return {values:[awsDateTime(new Date(run.start * 1000)), esc(awsJob(job)), unit == null ? esc(awsUnit(unit)) : staffName(unit),
       ...[region, zone, machine, mode].map(value => value ? esc(value) : "—"),
-      awsRunTime(run.seconds), cost]};
+      completedDuration(run.seconds), cost]};
   });
   const tableRows = [...rows, ...extraRows].map(row => ({...row, values:columns(row.values)}));
   const headers = awsRunHeaders().map((label, index) => index === AWS_UNIT_COLUMN ? roleLabel("unit", label) : esc(label));
@@ -2173,7 +2188,7 @@ function awsDayRuns(day, view, bill) {
   const {groupBy, openGroups} = view;
   const units = awsDayHasUnits(day);
   const idleSeconds = day.hana?.idle_seconds;
-  const idleCharge = {name:AWS_HANA_IDLE, cents:hanaIdle, time:idleSeconds == null ? "—" : awsRunTime(idleSeconds)};
+  const idleCharge = {name:AWS_HANA_IDLE, cents:hanaIdle, time:idleSeconds == null ? "—" : completedDuration(idleSeconds)};
   const charges = [
     ...(groupBy === "job" ? [] : [idleCharge]),
     {name:"Compute with no run record", cents:awsCents(day.unrecorded_compute_usd ?? "0.00"), time:"no record"},
@@ -2193,7 +2208,7 @@ function awsDayRuns(day, view, bill) {
     const name = awsGroupToggle(group.key, group.name, open);
     const note = group.unitUnknown ?
       '<span class="aws-dim aws-hint">Run records before this release have no unit.</span>' : "";
-    const time = count ? awsRunTime(group.seconds) : "—";
+    const time = count ? completedDuration(group.seconds) : "—";
     const idleRows = group.idle ? [runCharge(idleCharge)] : [];
     return {group:group.key, detail:open ? awsRunTable(group.runs, estimated, idleRows, units, group.key) : "",
       values:[name + note, count ? awsCount(count) : "—", time,
@@ -2203,7 +2218,7 @@ function awsDayRuns(day, view, bill) {
   rows.push(...charges.map(({name, cents, time}) => ({values:[name, "—", time, awsMoney(cents, estimated), "—"]})));
   const seconds = day.runs_list.reduce((total, run) => total + run.seconds, 0);
   rows.push({total:true, values:["Total", day.runs ? awsCount(day.runs) : "—",
-    day.runs_list.length ? awsRunTime(seconds) : "—", amount(day.amount_usd), ""]});
+    day.runs_list.length ? completedDuration(seconds) : "—", amount(day.amount_usd), ""]});
   const groupLabel = roleLabel(groupBy, AWS_RUN_GROUPS[groupBy]);
   return `<div class="aws-scroll aws-group-scroll" tabindex="0" aria-label="Run groups" data-aws-focus="groups">
     ${awsTable([groupLabel, "Runs", "Run time", "Cost", "For one run"], rows, [1,2,3,4])}</div>`;
@@ -2475,7 +2490,7 @@ const STEP_TABLE_HEADERS = {machine: "Machine", duration: "Dur", waiting: "Waiti
 // nate, 12-01 (List 1080): the Machine header is a server icon; its title and label keep the word.
 const SERVER_ICON = '<svg aria-hidden="true" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/>' +
   '<rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>';
-const WAITING_MACHINE_SPAN = 5;
+const WAITING_MACHINE_SPAN = 6;
 function ownerText(text) {
   const shown = publicText(text || '');
   return /not recorded/.test(shown) || /^(?:session:)?[a-f0-9]{8}(?:-?[a-f0-9]{4}){3}-?[a-f0-9]{12}$/i.test(shown)
@@ -2575,7 +2590,7 @@ function bothLocalMachines(runsOn) {
   return names.length === 2 && names.includes('natedev') && names.includes('mac');
 }
 function routeFields(row) {
-  return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
+  return [machineField('Runs on', row.runs_on ?? (row.kind === 'cloud' ? 'AWS' : '')),
     ...(row.wait_lines?.length || (bothLocalMachines(row.runs_on) && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
@@ -2739,8 +2754,12 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     if (recorded(row.pid)) rows.push(field('PID', String(row.pid)));
     if (machineWaitTable.length) rows.push(...machineWaitTable);
     else {
-      rows.push(...(candidateReasons.length ? candidateReasons
-        : valueRows('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')), ...routeFields(row));
+      if (row.targets?.length === 0 && row.reason && row.because === row.reason) {
+        rows.push(...detailRows('Waits for', row.reason));
+      } else {
+        rows.push(...(candidateReasons.length ? candidateReasons
+          : valueRows('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')), ...routeFields(row));
+      }
       if (!candidateReasons.length && ['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     }
     if (row.order_note) rows.push(field('Order', row.order_note));
@@ -2825,6 +2844,7 @@ function tooltipRows(key, rawData) {
       {...staffField('Unit', [unit], 'unit'), group:true}, field('Failed run', row.failed_run),
       field('Failed step', row.failed_step || '—'), field(row.ended === 'no_result' ? 'Ended at' : 'Failed at', row.failed_at),
       field('Kept until', row.kept_until), ...(row.approved_move ? approvedMoveFields(row.approved_move) : []),
+      ...detailRows('Because', row.reason),
       aboutUnit('long', 'If the next run of unit ', `${match} arrives before ${row.kept_until}, ` +
         `it starts from place ${row.position}. Runs behind place ${row.position} do not wait for it.`)];
   }
@@ -3012,16 +3032,6 @@ function reserveDescription(description, reserve) {
 }
 function ago(then, now) {
   return durationMinutes((now - then) / 60);
-}
-// The user, 11-30 (List 882): durations read 30s, 16m, 1h 10m or 2d 3h; queue_view.duration_text matches.
-function durationMinutes(minutes) {
-  const seconds = Math.max(0, Math.round(minutes * 60));
-  if (seconds < 60) return `${seconds}s`;
-  const m = Math.round(seconds / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  const [whole, part] = h < 24 ? [`${h}h`, m % 60 && `${m % 60}m`] : [`${Math.floor(h / 24)}d`, h % 24 && `${h % 24}h`];
-  return part ? `${whole} ${part}` : whole;
 }
 // Put the tooltip above the pointer, or below it near the top, and keep it inside the window.
 function placeTipAt(tip, x, y, fit, anchor, rows) {
@@ -3308,9 +3318,12 @@ function placeTip(x, y) { placeTipAt(tip, x, y); }
 const SECONDS = __MEMORY_FEED_INTERVAL_SECONDS__;
 __PAGE_REFRESH_SCRIPT__
 const $ = (id) => document.getElementById(id);
-$("machine-key").innerHTML = "<span>Legend:</span>" + [...MACHINE_ICONS.keys()]
-  .map(name => `<span class="key">${machineIcon(name)}${name}</span>`).join("") +
-  `<span>Hana AWS · ${HANA_MACHINE_BADGES.get("cpu")} CPU · ${HANA_MACHINE_BADGES.get("gpu")} GPU</span>`;
+function renderMachineKey(offTargets = []) {
+  $("machine-key").innerHTML = "<span>Legend:</span>" + [...MACHINE_ICONS.keys()]
+    .map(name => `<span class="key">${machineIcon(name, offTargets.includes(name) ? "off" : "")}${name}</span>`).join("") +
+    `<span>Hana AWS · ${HANA_MACHINE_BADGES.get("cpu")} CPU · ${HANA_MACHINE_BADGES.get("gpu")} GPU</span>`;
+}
+renderMachineKey();
 // The widest supported gate wait has one icon for each machine family.
 const machineFamilies = new Set([...MACHINE_ICONS.values()].map(({symbol, emoji}) => symbol ?? emoji));
 $("walk").style.setProperty("--machine-icon-count", machineFamilies.size);
@@ -3455,6 +3468,7 @@ function render(d) {
   $("cap-reason").textContent = hasCap(d) ? "" : capUnavailableNote(shown);
   latest = d;
 
+  renderMachineKey(d.off_targets);
   showQueue(d);
   renderBuildLimits(d.build_limits);
   renderSwap(d);
@@ -3943,16 +3957,17 @@ function renderOutsideQueue(d) {
     const names = row.unit && row.unit !== owner
       ? `${staffName(row.unit)} · ${staffName(owner)}` : staffName(owner);
     const kill = row.kill_ref ? ` data-kill-ref="${esc(row.kill_ref)}"` : "";
+    const pid = validOutsideQueuePid(row.pid) ? ` data-pid="${row.pid}"` : "";
     return `<tr class="outside-queue-row" data-tip="${esc(outsideQueueKey(row))}">` +
       `<th scope="row" class="outside-command">${esc(row.command)}</th><td>${names}</td>` +
-      `<td class="num outside-pid"${kill} title="Kill is not available for this run yet">${validOutsideQueuePid(row.pid) ? row.pid : "—"}</td>` +
       `<td class="num">${outsideQueueAge(row)}</td><td class="num">${outsideQueueCpu(row)}</td>` +
-      `<td class="num">${outsideQueueTotal(row)}</td><td class="row-action">${rowAdd(row.command)}</td></tr>`;
+      `<td class="num">${outsideQueueTotal(row)}</td><td class="row-action">${rowAdd(row.command)}</td>` +
+      `<td class="kill"${kill}${pid} title="Kill is not available for this run yet"></td></tr>`;
   }).join("");
   target.innerHTML = `<table aria-labelledby="outside-queue-heading"><thead><tr>` +
-    `<th scope="col">Command</th><th scope="col">Owner</th><th scope="col" class="num">Pid</th>` +
+    `<th scope="col">Command</th><th scope="col">Owner</th>` +
     `<th scope="col" class="num">Age</th><th scope="col" class="num">Current CPU</th>` +
-    `<th scope="col" class="num">CPU total</th><th scope="col" class="row-action"></th></tr></thead><tbody>${body}</tbody></table>`;
+    `<th scope="col" class="num">CPU total</th><th scope="col" class="row-action"></th><th scope="col" class="kill"></th></tr></thead><tbody>${body}</tbody></table>`;
   showKillResults();
 }
 
@@ -4246,12 +4261,6 @@ function scheduledStamp(seconds, zone = false) {
   return scheduledDate(seconds, { weekday: "short", month: "short", day: "numeric" }) + " " + scheduledTime(seconds, zone);
 }
 
-function scheduledDuration(seconds) {
-  const whole = Math.max(0, Math.round(seconds));
-  const parts = [Math.floor(whole / 3600), Math.floor(whole / 60) % 60, whole % 60];
-  return parts.map((amount, index) => amount ? amount + ["h", "m", "s"][index] : "").filter(Boolean).join(" ") || "0s";
-}
-
 function renderScheduledRows() {
   const until = scheduledTimeline.read_at;
   const span = scheduledDays * scheduledDay;
@@ -4321,12 +4330,12 @@ function scheduledLogEntry(selection, run) {
   const assigned = (run.assigned_unit ? `<span class="scheduled-assignee">${esc(run.assigned_unit)}</span>` : missing)
     + (run.assigned_at == null ? "" : ` at ${esc(scheduledStamp(run.assigned_at))}`);
   const fixed = run.fixed_at == null ? missing : esc(scheduledStamp(run.fixed_at));
-  const timeToFix = run.fixed_at == null ? "—" : scheduledDuration(run.fixed_at - run.end);
+  const timeToFix = run.fixed_at == null ? "—" : completedDuration(run.fixed_at - run.end);
   const fix = failed && selection.timer === "claude-nightly.timer"
     ? `<span>Assigned to ${assigned}</span><span>Fixed: ${fixed}</span><span>Time to fix: ${esc(timeToFix)}</span>` : "";
   return `<article class="scheduled-run-log"><header class="scheduled-run-head"><strong>${esc(scheduledStamp(run.start))}</strong>
     <span class="scheduled-${failed ? "failed" : "passed"}">● ${failed ? "Failed" : "Passed"}</span>
-    <span>${esc(scheduledDuration(run.end - run.start))}</span>${fix}</header>
+    <span>${esc(completedDuration(run.end - run.start))}</span>${fix}</header>
     <pre>${esc(run.lines.length ? run.lines.join("\n") : "Log unavailable.")}</pre></article>`;
 }
 
@@ -4557,6 +4566,7 @@ function cpuShareText(share) {
 }
 const queueMovePath = "/console/builds/queue-move";
 const queueOutsideMessage = "Not moved. Release the row inside the list.";
+const queueUnconfirmedMessage = "The queue could not confirm the move.";
 let queueAccess = null;
 let queueDrag = null;
 // Moves show at once and stay until a reading written after the service answered them (List 944).
@@ -4565,9 +4575,11 @@ let queueSends = Promise.resolve();
 let queueHighlight = "";
 let queueHighlightTimer;
 let queueMessageTimer;
-let queueAction = null;
+// The line of the move that waits for an answer of the queue. It shows when no other message does.
+let queueWaiting = "";
 
-function queueMessage(text, action = null, conflict = false) {
+function queueMessage(message, conflict = false) {
+  const text = message || queueWaiting;
   clearTimeout(queueMessageTimer);
   const feedback = $("queue-feedback");
   const cancelled = text === queueOutsideMessage;
@@ -4575,11 +4587,18 @@ function queueMessage(text, action = null, conflict = false) {
   feedback.classList.toggle("cancelled", cancelled);
   feedback.classList.toggle("conflict", conflict);
   $("queue-status").textContent = text;
-  const button = $("queue-action");
-  button.hidden = !action;
-  if (action) button.textContent = action.label;
-  queueAction = action;
   if (cancelled) queueMessageTimer = setTimeout(() => queueMessage(""), queueAccess.highlight_seconds * 1000);
+}
+
+function queueWait(text) {
+  const own = $("queue-status").textContent === queueWaiting;
+  queueWaiting = text;
+  // The end of the wait removes only its own line. A drag keeps its own text.
+  if (text ? !queueDrag : own) queueMessage("");
+}
+
+function queueMoveWaits() {
+  return Boolean(queueWaiting) || queueMoves.some(move => !move.answeredAt);
 }
 
 function queueWithOrder(reading, line) {
@@ -4608,25 +4627,46 @@ function queueWithOrder(reading, line) {
     waiters:reading.waiters.map(row => row.move ? ordered[index++] : row)};
 }
 
-// The reading with each move the person made that the reading does not hold yet.
-function queueReading(d) {
-  if (!d.move_line || !queueMoves.length) return d;
-  let line = d.move_line;
-  for (const move of queueMoves) {
+function queueLineAfter(line, moves) {
+  for (const move of moves) {
     const ids = queueLineIds(line);
     if (ids.includes(move.rowId) && (move.drop.kind === "QueueHeadDrop" || ids.includes(move.drop.neighbor))) {
       line = lineWithMove(line, move.rowId, move.drop);
     }
   }
+  return line;
+}
+
+// Apply the moves that the reading does not hold yet.
+function queueReading(d) {
+  if (!d.move_line || !queueMoves.length) return d;
+  const line = queueLineAfter(d.move_line, queueMoves);
   const ordered = queueWithOrder(d, line);
   return {...ordered, machinePlacesPending:ordered.queueReady !== false && line !== d.move_line};
+}
+
+let queueAccessVersion = 0;
+let appliedAccessVersion = 0;
+async function refreshQueueAccess() {
+  const version = ++queueAccessVersion;
+  try {
+    const response = await fetch(queueMovePath, {cache:"no-store"});
+    if (!response.ok && response.status !== 403) return;
+    const access = response.ok ? await response.json() : {};
+    if (version <= appliedAccessVersion) return;
+    appliedAccessVersion = version;
+    const redraw = Boolean(access.token) !== Boolean(queueAccess.token);
+    queueAccess = access;
+    if (redraw && latest) showQueue(latest);
+  } catch {
+    // Keep the last access reply if the connection fails.
+  }
 }
 
 function showQueue(d) {
   if (d.move_revision && queueAccess === null) {
     queueAccess = {};
-    void fetch(queueMovePath, {cache:"no-store"}).then(response => response.ok ? response.json() : {})
-      .then(access => { queueAccess = access; if (latest) showQueue(latest); }).catch(() => {});
+    void refreshQueueAccess();
   }
   if (d.move_line) {
     // A reading written after the service answered a move holds it; a row that left ends its move.
@@ -4780,7 +4820,10 @@ function beginQueueDrag(id, pointer) {
   if (!reading.move_line || reading.queueReady === false) return false;
   const row = queueItems(reading).find(item => item.move.row_id === id);
   if (!row || row.move.movable === false) return false;
-  queueDrag = {reading, items:queueItems(reading), row, pointer, destination:null};
+  void refreshQueueAccess();
+  const start = {line:latest.move_line, from:queuePlace(reading, id),
+    prior:queueMoves.map(({id, rowId, drop}) => ({id, rowId, drop}))};
+  queueDrag = {reading, items:queueItems(reading), row, pointer, destination:null, start};
   queueMessage("");
   tips.hide();
   return true;
@@ -4865,7 +4908,8 @@ function finishQueueDrag(commit, message = "") {
     ? drag.items.indexOf(drag.row) !== queueItems(drag.reading).indexOf(drag.row)
     : queuePlace(displayedQueue, drag.row.move.row_id) !== queuePlace(drag.reading, drag.row.move.row_id);
   if (commit && drag.destination && moved) {
-    addQueueMove(drag.row, drag.reading, {kind:"QueueMoveRequest", destination:drag.destination}, drag.destination);
+    addQueueMove(drag.row, drag.reading, {kind:"QueueMoveRequest", destination:drag.destination}, drag.destination,
+      {start:drag.start});
   } else {
     queueMessage(message);
     if (latest) showQueue(latest);
@@ -4900,64 +4944,81 @@ function queueRestoreDrop(line, rowId) {
   return above ? {kind:"QueueDrop", neighbor:above, side:"after"} : {kind:"QueueHeadDrop"};
 }
 
-// Show the move at once; the service confirms it behind the page, in the order the person made the moves.
-function addQueueMove(row, reading, request, drop, id = queueRequestId()) {
+function undoQueueMove(move, row) {
+  finishQueueDrag(false);
+  const current = queueReading(latest);
+  if (!current.move_line || current.queueReady === false || !queueItems(current).some(item =>
+    item.move.row_id === move.rowId && item.move.movable !== false)) {
+    queueMessage("Undo not available", true);
+    return;
+  }
+  const line = queueLineAfter(move.start.line, move.start.prior);
+  addQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:move.id},
+    queueRestoreDrop(line, move.rowId), {original:move});
+}
+
+// Show each change at once. Send the requests in the order of the actions.
+function addQueueMove(row, reading, request, drop, {id = queueRequestId(), start, original}) {
   const rowId = row.move.row_id;
-  const move = {id, rowId, drop, answeredAt:0};
+  // An Undo keeps the access of its move, also when a later read gives none.
+  const move = {id, rowId, drop, start, original, access:original?.access ?? queueAccess, answeredAt:0};
   queueMoves.push(move);
   const shown = queueReading(latest);
-  const from = queuePlace(reading, rowId), to = queuePlace(shown, rowId);
-  const label = queueRowLabel(row);
-  const undo = request.kind === "QueueUndoRequest";
   queueHighlight = rowId;
   clearTimeout(queueHighlightTimer);
   queueHighlightTimer = setTimeout(() => {
     queueHighlight = "";
     if (latest) showQueue(latest);
   }, queueAccess.highlight_seconds * 1000);
-  queueMessage(from && to ? `${label} moved from ${from} to ${to}` : `${label} moved`,
-    undo ? null : {label:"Undo", run:() => {
-      const current = queueReading(latest);
-      if (current.queueReady === false || !queueItems(current).some(item =>
-        item.move.row_id === rowId && item.move.movable !== false)) {
-        queueMessage("Undo not available");
-        return;
-      }
-      addQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:id}, queueRestoreDrop(reading.move_line, rowId));
-    }});
-  if (!queueDrag) showQueueWithTooltip(shown);
-  queueSends = queueSends.then(() => sendQueueMove(move, row, reading.move_revision, request, drop));
-}
-
-async function sendQueueMove(move, row, revision, request, drop) {
-  const retry = reason => {
-    queueMoves = queueMoves.filter(item => item !== move);
-    queueMessage(reason, {label:"Retry", run:() => addQueueMove(row, queueReading(latest), request, drop, move.id)});
-  };
-  try {
-    const options = {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})};
-    const response = await (window.heldFetch
-      ? window.heldFetch(queueMovePath, {...options, allowUndo:false})
-      : fetch(queueMovePath, options));
-    const result = await response.json();
-    if (response.ok) {
-      move.answeredAt = result.answered_at;
-    } else if (response.status === 503) {
-      retry(result.reason);
-    } else {
-      queueMoves = queueMoves.filter(item => item !== move);
-      queueMessage(result.reason || "The queue move was refused.", null, true);
-    }
-  } catch {
-    retry("The queue could not confirm the move.");
-  } finally {
-    if (latest) showQueue(latest);
-    void pageRefresh.refresh(true);
+  queueMessage("");
+  if (start && queueAccess.undo_seconds > 0 && window.heldFetch?.showSaved) {
+    const from = start.from, to = queuePlace(shown, rowId);
+    const label = queueRowLabel(row);
+    const reason = from && to ? `${label} moved from ${from} to ${to}` : `${label} moved`;
+    move.toast = window.heldFetch.showSaved({seconds:queueAccess.undo_seconds, reason,
+      undo:() => undoQueueMove(move, row)});
   }
+  if (!queueDrag) showQueueWithTooltip(shown);
+  queueSends = queueSends.then(() => {
+    if (!original?.failed) return sendQueueMove(move, reading.move_revision, request);
+  });
 }
 
-$("queue-action").addEventListener("click", () => queueAction?.run());
+// Repeat the same request until the queue answers. The server applies each request ID one time.
+// Only this page holds the move, so a closed page sends nothing.
+async function sendQueueMove(move, revision, request) {
+  const fail = reason => {
+    move.failed = true;
+    move.toast?.close();
+    // A failed move and its pending Undo cannot set the anchor for a later move.
+    const failed = new Set([move.id]);
+    for (const item of queueMoves) if (item.original === move) failed.add(item.id);
+    queueMoves = queueMoves.filter(item => !failed.has(item.id));
+    for (const item of [...queueMoves, queueDrag]) {
+      if (item?.start) item.start.prior = item.start.prior.filter(prior => !failed.has(prior.id));
+    }
+    queueMessage(request.kind === "QueueUndoRequest" ? "Undo not available" : reason, true);
+  };
+  const {token, reply_seconds, repeat_seconds} = move.access;
+  const options = {method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token})};
+  let response, result;
+  for (;;) {
+    try {
+      response = await fetch(queueMovePath, {...options, signal:AbortSignal.timeout(reply_seconds * 1000)});
+      if (response.ok) result = await response.json();
+      else if (response.status < 500) result = await response.json().catch(() => ({}));
+    } catch { /* The next request repeats the move. */ }
+    if (result) break;
+    queueWait(queueUnconfirmedMessage);
+    await new Promise(resolve => setTimeout(resolve, repeat_seconds * 1000));
+  }
+  queueWait("");
+  if (response.ok) move.answeredAt = result.answered_at;
+  else fail(result.reason || "The queue move was refused.");
+  if (latest) showQueue(latest);
+  void pageRefresh.refresh(true);
+}
 
 const mergeGroupDialog = $("merge-group-dialog");
 $("walk").addEventListener("click", event => {
@@ -5075,7 +5136,7 @@ killTip.setAttribute("role", "tooltip");
 let killTipHide = 0;
 function killTipPid(control) {
   const cell = control.closest("td");
-  return cell?.dataset.pid || String(killInfo?.offers[cell?.dataset.killRef]?.pid ?? "");
+  return String(killInfo?.offers[cell?.dataset.killRef]?.pid ?? cell?.dataset.pid ?? "");
 }
 function showKillTip(control) {
   clearTimeout(killTipHide);
@@ -5164,9 +5225,10 @@ function killView(row, item, outside) {
   if (status.stop === "Stop unconfirmed") {
     const reason = status.reason || status.stop;
     if (offer && reason === unavailable) return {text: "Last Kill refused", button: true, title: ""};
-    return {text: outside ? `Not stopped: ${reason}` : reason, button: Boolean(outside && offer), title: ""};
+    return {text: outside ? `Not stopped: ${reason}` : reason, button: Boolean(offer), title: ""};
   }
   if (status.stop !== "Stopped") return {text: status.stop, button: false, title: ""};
+  if (!status.recipient_name) return {text: `Killed by you at ${status.time}`, button: false, title: ""};
   const delivery = status.delivery === "Message sent" ? `${status.recipient_role} ${status.recipient_name} informed`
     : status.delivery === "Message queued" ? `Message queued for ${status.recipient_role} ${status.recipient_name}`
     : status.delivery === "Message failed" ? `Message failed for ${status.recipient_role} ${status.recipient_name}`
@@ -5259,8 +5321,8 @@ function placeOutsideKillDialog() {
   if (!dialog.open || !killConfirmation?.outside) return;
   const wrapper = $("outside-queue-rows");
   const bounds = wrapper.getBoundingClientRect();
-  const pid = wrapper.querySelector(".outside-pid")?.getBoundingClientRect();
-  const right = Math.min(pid?.right ?? bounds.right, bounds.right);
+  const kill = wrapper.querySelector("td.kill")?.getBoundingClientRect();
+  const right = Math.min(kill?.right ?? bounds.right, bounds.right);
   const left = Math.max(12, right - dialog.offsetWidth);
   dialog.style.left = `${left + window.scrollX}px`;
   dialog.style.top = `${bounds.bottom + window.scrollY + 8}px`;
@@ -5278,7 +5340,11 @@ document.addEventListener("click", event => {
   const unit = running ? queueRowLabels(running).unit : outside.unit;
   const unitLabel = unit ? `<strong>${unitName(unit)}</strong>` : "";
   $("kill-name").innerHTML = [unitLabel, offer.step ? esc(offer.step) : ""].filter(Boolean).join(" · ");
-  $("kill-pid").textContent = `${offer.pid} and its child processes`;
+  const notify = Boolean(offer.recipient_name);
+  $("kill-pid").textContent = notify ? `${offer.pid} and its child processes` : String(offer.pid);
+  for (const element of [$("kill-notice"), $("kill-message"), $("kill-words"), document.querySelector('label[for="kill-words"]')]) {
+    element.hidden = !notify;
+  }
   $("kill-progress-label").textContent = running ? "Progress" : "Age";
   if (running) {
     const duration = running.started_at ? ago(running.started_at, latest.read_at) : "";
@@ -5382,7 +5448,8 @@ function runningCostsAreLive() {
 function runningMachine(row) {
   const target = row.machine ?? "";
   const state = row.guest_unconfirmed === true ? "not confirmed" : row.guest_unconfirmed;
-  return {target, name:row.machine_name, state, destination:row.preparation_target ?? ""};
+  return {target, name:row.machine_name, region:row.aws_region || row.machine_place,
+    state, destination:row.preparation_target ?? ""};
 }
 function runningRowsFor(d, live, now, preview) {
   const origins = live ? new Map() : new Map(runningRows.origins);
@@ -5436,6 +5503,9 @@ function runningMachineHtml(machine) {
     (machine.destination ? ` <span>→ ${machineIcon(machine.destination)}</span>` : "") +
     (machine.state ? ` ${esc(machine.state)}` : "");
 }
+function runningRegionHtml(machine) {
+  return machine?.region ? `<span class="machine" data-machine="${esc(machine.target)}">${esc(machine.region)}</span>` : "—";
+}
 function runningCostText(display) {
   return display?.shownCost == null ? "—" : RUN_COST_FORMAT.format(display.shownCost);
 }
@@ -5459,8 +5529,12 @@ function refreshRunningCosts() {
 function showRunningDisplays() {
   for (const cell of $("walk").querySelectorAll("td[data-cost-row]")) {
     const display = runningRows.displays.get(cell.dataset.costRow);
+    const machineCell = cell.previousElementSibling;
+    const regionCell = machineCell.previousElementSibling;
+    const region = runningRegionHtml(display?.machine);
+    if (regionCell.innerHTML !== region) regionCell.innerHTML = region;
     const machine = runningMachineHtml(display?.machine);
-    if (cell.previousElementSibling.innerHTML !== machine) cell.previousElementSibling.innerHTML = machine;
+    if (machineCell.innerHTML !== machine) machineCell.innerHTML = machine;
     const text = runningCostText(display);
     if (cell.textContent !== text) {
       cell.textContent = text;
@@ -5485,7 +5559,8 @@ function renderWalk(d) {
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
     `<th scope="col" class="step">Step</th><th scope="col" class="machine" title="${STEP_TABLE_HEADERS.machine}" aria-label="${STEP_TABLE_HEADERS.machine}"${running ? "" : ` colspan="${WAITING_MACHINE_SPAN}"`}>${SERVER_ICON}</th>` +
-    (running ? '<th scope="col" class="machine-label">Machine</th><th scope="col" class="run-cost">Cost</th>' +
+    (running ? '<th scope="col" class="machine-region">Region</th><th scope="col" class="machine-label">Machine</th>' +
+      '<th scope="col" class="run-cost">Cost</th>' +
       '<th scope="col" class="vcpus">vCPU</th><th scope="col" class="cpu">CPU</th>' : "") + '<th scope="col" class="row-action"></th><th scope="col" class="kill"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
@@ -5493,8 +5568,11 @@ function renderWalk(d) {
     const span = waiting ? ` colspan="${WAITING_MACHINE_SPAN}"` : "";
     return `<td class="machine"${span}>${icons || "—"}</td>`;
   };
-  const waitingTargetCell = (targets, tip = "", kinds) =>
-    targetCell((targets ?? []).map(name => machineIcon(name, "dim", tip, kinds?.[name])).join(""), true);
+  // When each of them is off or does not answer, the cell shows them with the off mark.
+  const waitingTargetCell = (targets, offTargets, tip = "", kinds) => {
+    const [names, state] = targets?.length ? [targets, "dim"] : [offTargets ?? [], "off"];
+    return targetCell(names.map(name => machineIcon(name, state, tip, kinds?.[name])).join(""), true);
+  };
   const stepText = (step, waiting) => waiting
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
     : esc(step);
@@ -5503,7 +5581,7 @@ function renderWalk(d) {
     const kept = className.startsWith("held"), waiting = kept || className.startsWith("wait");
     const hint = tip ? ` data-tip="${esc(tip)}" tabindex="0"` : "";
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
-      (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
+      (!waiting ? ' title="Kill is not available for this run yet"' : "");
     const step = `<span class="cell-text">${stepText(labels.step, waiting)}</span>`;
     tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
       `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}>` +
@@ -5519,6 +5597,7 @@ function renderWalk(d) {
     const labels = queueRowLabels(r);
     const display = runningRows.displays.get(r.key);
     const target = targetCell(r.machine ? machineIcon(r.machine, "run", "", r.machine_kind) : "") +
+      `<td class="machine-region">${runningRegionHtml(display?.machine)}</td>` +
       `<td class="machine-label">${runningMachineHtml(display?.machine)}</td>` + runCostCell(r.key, display);
     const stage = r.between_steps && Number.isInteger(r.next_step) && Number.isInteger(r.step_count)
       ? `step ${r.next_step} of ${r.step_count}` : stageText(r);
@@ -5548,7 +5627,7 @@ function renderWalk(d) {
       const state = w.move && (w.move.row_id === lifted ? " queue-lift"
         : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
       const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}${state}`;
-      const target = waitingTargetCell(w.targets, "", {"hana-gpu": "unresolved", ...w.target_machine_kinds});
+      const target = waitingTargetCell(w.targets, w.off_targets, "", {"hana-gpu": "unresolved", ...w.target_machine_kinds});
       const deadline = w.kept_until.split(" ", 1)[0];
       // List 595: a kept place offers nate one action, a New item about it.
       cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass, "—", heldRowName(w));
@@ -5561,7 +5640,7 @@ function renderWalk(d) {
     const state = w.move && (w.move.row_id === lifted ? " queue-lift"
       : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
-    const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
+    const target = waitingTargetCell(w.targets?.length || !w.machine || w.off_targets?.length ? w.targets : [w.machine], w.off_targets,
       w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
     // nate via the producer, Dec 11 (List 2696): a merge row shows its progress whole, and its time says what it counts.
     const mergeRow = w.key?.startsWith("land-group:");
@@ -5571,9 +5650,12 @@ function renderWalk(d) {
     cells(place, labels, mergeRow ? `${waited} since start` : waited, w.pid, target, null, tip, rowClass,
       "—", w.name, "", "—", {}, w.merge_group);
     const moved = approvedMoveNote(w.approved_move);
+    // nate, 2026-12-23 (List 2918): the marked icons tell that no machine is available. The hover gives the reason.
+    const showsOff = !w.targets?.length && w.off_targets?.length > 0;
     const note = moved || w.order_note
-      || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
-    const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
+      || (!showsOff && ["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
+    const showReason = !showsOff
+      && (w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason);
     const candidateReasons = w.wait_lines?.join("\n") || w.candidate_reasons || "";
     const reason = showReason && !w.wait_lines && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}${mergeRow ? " merge-wait" : ""}" data-tip="${tip}">${grip(w)}${mergeRow ? rowLabel(labels, moved) : rowLabel(labels, note, reason, candidateReasons)}` +
@@ -5616,8 +5698,8 @@ function machineMatches(machine, reading, provider) {
 }
 
 function queueRowMatches(row, reading) {
-  if (machineFilter === "natedev" && /(^| · )natedev: /.test(row.because ?? "")) return false;
-  const targets = row.targets?.length ? row.targets : [row.machine];
+  if (machineFilter === "natedev" && /(^| · )natedev: AWS is on(?:;| · |$)/.test(row.because ?? "")) return false;
+  const targets = [row.targets, row.off_targets].find(names => names?.length) ?? [row.machine];
   return targets.some(machine => machineMatches(machine, reading, row.target_providers?.[machine]));
 }
 
@@ -6405,10 +6487,11 @@ async function readReport(version) {
 const pageVersion = document.querySelector('meta[name="builds-page-version"]')?.content;
 let pageReloading = false;
 async function reloadWhenPageChanges() {
-  if (consoleHidden() || paused || pageReloading) return;
+  // A reload would lose a move that waits for the queue.
+  if (consoleHidden() || paused || pageReloading || queueMoveWaits()) return;
   try {
     const r = await fetch(location.pathname, { method: "HEAD", cache: "no-store" });
-    if (!r.ok || consoleHidden() || paused || pageReloading) return;
+    if (!r.ok || consoleHidden() || paused || pageReloading || queueMoveWaits()) return;
     const version = r.headers.get("X-Builds-Page-Version");
     if (pageVersion && version && version !== pageVersion) {
       pageReloading = true;

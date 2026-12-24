@@ -38,6 +38,8 @@ if "broadcast.py" in sys.argv[-1]:
     print("mac: m1 - unit director - sent")
     if (here / "SKIP_BROADCAST").exists():
         print("mac: Build: Mac [session:build] - skipped: inside the repeat window")
+    if not (here / "NO_EXIT_CODE").exists():
+        print("\\nrc=" + str(int((here / "FAIL_BROADCAST").exists())))
 else:
     print("rc=0")
 """
@@ -215,11 +217,13 @@ class SetTests(unittest.TestCase):
                  host: str = "mac") -> subprocess.CompletedProcess[str] | str:
             if "live_settings.py" not in command:
                 return ssh(command, ssh_program=ssh_program, time_limit=time_limit, host=host)
-            order, _, _, *arguments = shlex.split(command)
+            order, _, _, *arguments = shlex.split(command.splitlines()[1])
             self.assertEqual(order, "LIVE_SETTINGS_SAVE_ORDER=1")
-            return subprocess.run([sys.executable, receiver, *arguments],
+            done = subprocess.run([sys.executable, receiver, *arguments],
                                   env={**mac_env, "LIVE_SETTINGS_SAVE_ORDER": order.split("=", 1)[1]},
                                   capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            done.stdout += f"\nrc={done.returncode}\n"
+            return done
 
         with mock.patch.dict(os.environ, self.env, clear=True), \
                 mock.patch.object(main_publish, "ssh", side_effect=send), redirect_stdout(io.StringIO()) as output:
@@ -286,6 +290,18 @@ class SetTests(unittest.TestCase):
         skipped.unlink()
         self.assertIn("mac: took the America/Curacao change", self.run_zone().stdout)
         self.assertFalse(self.queued().exists())
+
+    def test_a_mac_broadcast_that_fails_or_gives_no_exit_code_keeps_the_zone_notice_pending(self) -> None:
+        _ = (self.fakes / "OFFLINE").write_text("", encoding="utf-8")
+        _ = self.run_zone("set", "Curacao")
+        (self.fakes / "OFFLINE").unlink()
+        for name in ("FAIL_BROADCAST", "NO_EXIT_CODE"):
+            with self.subTest(name=name):
+                (self.fakes / name).touch()
+                shown = self.run_zone("drain", "--pulled", "~/.claude")
+                self.assertIn("its message still waits: 1 sent; broadcast.py: ", shown.stdout)
+                self.assertTrue(self.queued().exists())
+                (self.fakes / name).unlink()
 
     def test_a_promotion_that_pulled_the_mac_sends_only_the_message(self) -> None:
         _ = (self.fakes / "OFFLINE").write_text("", encoding="utf-8")

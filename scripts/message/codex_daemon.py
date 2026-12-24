@@ -15,8 +15,9 @@ import socket
 import struct
 import subprocess
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -76,8 +77,8 @@ class UnknownClient:
 
     @property
     def warning(self) -> str:
-        return (f"Codex accepted the message. Arrival is not sure for {self.recipient}. "
-                "Do not send it again. " + " ".join(self.reason.split())[:300])
+        reason = " ".join(self.reason.split())[:300]
+        return f"Codex accepted the message. Arrival is not sure for {self.recipient}. Do not send it again. {reason}"
 
 
 Arrival = ClientPresence | UnknownClient
@@ -112,7 +113,7 @@ def reported_arrival(stderr: str) -> Arrival:
     for line in reversed(stderr.splitlines()):
         if line.startswith(ARRIVAL_REPORT):
             try:
-                return decode_arrival(json.loads(line.removeprefix(ARRIVAL_REPORT)))
+                return decode_arrival(cast(object, json.loads(line.removeprefix(ARRIVAL_REPORT))))
             except (ValueError, RecursionError):
                 break
     return ClientPresence.UNCHECKED
@@ -192,6 +193,11 @@ class _StartReadDeadline:
 _START_READ_DEADLINE = _StartReadDeadline()
 
 
+def account_daemon(home: Path) -> CodexDaemon:
+    """Each account home holds the control socket of its daemon."""
+    return CodexDaemon(home, home / "app-server-control/app-server-control.sock")
+
+
 def daemons(environment: Mapping[str, str]) -> list[CodexDaemon]:
     """Use the account registry; a test socket replaces the entire discovery set."""
     configured = environment.get("ROSTER_CODEX_SOCKET")
@@ -200,8 +206,7 @@ def daemons(environment: Mapping[str, str]) -> list[CodexDaemon]:
         return [CodexDaemon(path.parent.parent, path)]
     from scripts.whoami import agent_accounts
 
-    return [CodexDaemon(home, home / "app-server-control/app-server-control.sock")
-            for home in agent_accounts.codex_homes(agent_accounts.observe_workers_home())]
+    return [account_daemon(home) for home in agent_accounts.codex_homes(agent_accounts.observe_workers_home())]
 
 
 def read_daemons(environment: Mapping[str, str], *, timeout: float | None = None) -> list[DaemonRead]:
@@ -676,28 +681,91 @@ class BatchReceipt(Enum):
     STOPPED = "stopped"
 
 
+@contextmanager
+def _queue_client(socket_path: Path, timeout: float) -> Generator[_DaemonClient]:
+    client = _DaemonClient(socket_path, _OperationDeadline.starting_now(timeout))
+    try:
+        _initialize_queue_client(client)
+        yield client
+    finally:
+        client.close()
+
+
+def _queue_entries(client: _DaemonClient, thread_id: str) -> Iterator[dict[str, object]]:
+    return _pages(client, "thread/queue/list", threadId=thread_id)
+
+
+def _user_messages(client: _DaemonClient, thread_id: str) -> Iterator[dict[str, object]]:
+    for turn in _pages(client, "thread/turns/list", threadId=thread_id, itemsView="full", limit=20):
+        for item in map(_as_dict, _as_list(turn.get("items"))):
+            if item.get("type") == "userMessage":
+                yield item
+
+
 def batch_received(socket_path: Path, thread_id: str, message_id: str, text: str, *, timeout: float) -> BatchReceipt:
     """Find the batch in the daemon queue or in the thread's turns, and tell a complete miss from a failed read."""
     if not thread_id or not message_id:
         return BatchReceipt.UNKNOWN
-    client: _DaemonClient | None = None
     try:
-        try:
-            client = _DaemonClient(socket_path, _OperationDeadline.starting_now(timeout))
-        except (ConnectionRefusedError, FileNotFoundError):
-            return BatchReceipt.STOPPED
-        _initialize_queue_client(client)
-        for entry in _pages(client, "thread/queue/list", threadId=thread_id):
-            if entry.get("clientUserMessageId") == message_id and _matches_text(entry.get("input"), text):
-                return BatchReceipt.RECEIVED
-        for turn in _pages(client, "thread/turns/list", threadId=thread_id, itemsView="full", limit=20):
-            for item in map(_as_dict, _as_list(turn.get("items"))):
-                if (item.get("type") == "userMessage" and item.get("clientId") == message_id
-                        and _matches_text(item.get("content"), text)):
+        with _queue_client(socket_path, timeout) as client:
+            for entry in _queue_entries(client, thread_id):
+                if entry.get("clientUserMessageId") == message_id and _matches_text(entry.get("input"), text):
                     return BatchReceipt.RECEIVED
+            for item in _user_messages(client, thread_id):
+                if item.get("clientId") == message_id and _matches_text(item.get("content"), text):
+                    return BatchReceipt.RECEIVED
+    except (ConnectionRefusedError, FileNotFoundError):
+        return BatchReceipt.STOPPED
     except (OSError, ValueError):
         return BatchReceipt.UNKNOWN
-    finally:
-        if client is not None:
-            client.close()
     return BatchReceipt.ABSENT
+
+
+@dataclass(frozen=True)
+class AcceptedInput:
+    """One input that the daemon holds for a conversation. The ID is empty if the client gave none."""
+    message_id: str
+    text: str
+
+
+def _input_text(value: object) -> str:
+    """Keep each text part as it is. Name each other part on its own line."""
+    lines: list[str] = []
+    for part in map(_as_dict, _as_list(value)):
+        kind = _as_string(part.get("type")) or "unknown"
+        if kind == "text":
+            lines.append(_as_string(part.get("text")))
+            continue
+        source = next((found for name in ("path", "name", "url") if (found := _as_string(part.get(name)))), "")
+        lines.append(f"[{kind}: {'the embedded data did not move' if source.startswith('data:') else source or 'no source'}]")
+    return "\n".join(lines)
+
+
+def _queued_input(entry: dict[str, object]) -> AcceptedInput:
+    return AcceptedInput(_as_string(entry.get("clientUserMessageId")), _input_text(entry.get("input")))
+
+
+def _failure(error: OSError | ValueError) -> DaemonUnreadable:
+    return DaemonUnreadable(" ".join(str(error).split()) or type(error).__name__)
+
+
+def queued_inputs(socket_path: Path, thread_id: str, *, timeout: float) -> tuple[AcceptedInput, ...] | DaemonUnreadable:
+    """Read the inputs whose turn did not start. A stopped daemon holds none."""
+    try:
+        with _queue_client(socket_path, timeout) as client:
+            return tuple(map(_queued_input, _queue_entries(client, thread_id)))
+    except (ConnectionRefusedError, FileNotFoundError):
+        return ()
+    except (OSError, ValueError) as error:
+        return _failure(error)
+
+
+def held_inputs(socket_path: Path, thread_id: str, *, timeout: float) -> tuple[AcceptedInput, ...] | DaemonUnreadable:
+    """Read the queued inputs, then the inputs of all turns. An input can move only in that direction."""
+    try:
+        with _queue_client(socket_path, timeout) as client:
+            queued = [*map(_queued_input, _queue_entries(client, thread_id))]
+            return (*queued, *(AcceptedInput(_as_string(item.get("clientId")), _input_text(item.get("content")))
+                               for item in _user_messages(client, thread_id)))
+    except (OSError, ValueError) as error:
+        return _failure(error)

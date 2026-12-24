@@ -82,14 +82,15 @@ Without a saved list, the terminal shows `Upcoming moves: unavailable; natedev u
 Run account operations in a terminal with `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py`.
 
 Open Accounts with `?view=move-form` to use the profile pilot.
-Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to enable role default changes.
+Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to change the defaults of test members only.
+With the installed registry, **Move** on a role row changes the live role and restarts each live session that uses the role default.
 Select **Next** in the Accounts table or **Move** on the matching Role profiles line.
 For a group of test members, both controls open the same form after the pilot data loads.
 When the roster has no group members, **Next** opens the account form.
 The Role profiles **Move** control still opens the shared form with an empty member list.
 If the pilot data is unavailable, **Next** shows the read error and opens the account controls.
 If a group has a live member, **Next** opens the account form immediately.
-A request from the Role profiles line for that group applies only to test members.
+On the pilot registry, a request from the Role profiles line applies only to test members.
 Select **Move** on a test member line to move that member.
 Search **Model** for a Claude or Codex model and select the effort.
 The form dims accounts that cannot run the selected model.

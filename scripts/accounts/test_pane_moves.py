@@ -113,7 +113,7 @@ class PaneMoveRecoveryTests(unittest.TestCase):
         deadline = time.monotonic() + 60
 
         def move(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
-                 why: str, run: Path) -> accounts.SessionMoveOutcome:
+                 why: str, run: Path, **_options: object) -> accounts.SessionMoveOutcome:
             del record, target, why, run
             if row.id in (first.id, second.id):
                 self.assertTrue(marker.get())

@@ -28,7 +28,7 @@ from scripts.production import (
     repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration, workflow,
 )
 from scripts.review_links import (
-    console_paths, list_question_delivery, question_answers, console, list_page, page_frame, staff_names,
+    console_paths, form_nonce, list_question_delivery, question_answers, console, list_page, page_frame, staff_names,
     studio_page, change_page, question_record, studio_cache, review_actions, review_items,
     review_page, send_hold,
 )
@@ -633,7 +633,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         entry = list_page.ListRecord(MORTY.id, item)
         status = change_page.DeliveryStatus(root)
         snapshot = review_page.build_snapshot(root)
-        with patch('secrets.token_hex', return_value='a' * 32):
+        with patch.object(form_nonce, 'take', return_value='a' * 32):
             expected = list_page.render_item_detail(root, entry, status=status,
                                                     review_records=list_page.LinkedReviewRead.FROM_DISK)
             with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:

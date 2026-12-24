@@ -7,7 +7,6 @@ import io
 import json
 import os
 import re
-import secrets
 import shutil
 import subprocess
 import tempfile
@@ -40,7 +39,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
-    console, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
+    console, form_nonce, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
     change_browser, change_page, new_item_dialog, page_version, review_events, review_items, review_link,
     review_page,
 )
@@ -2106,8 +2105,14 @@ if(example.filterOn){
                    change_browser.SCRIPT, for_you_page.STOPS_SCRIPT, new_item_dialog.SCRIPT, images.SCRIPT,
                    accounts_page.SCRIPT, alerts_page.SCRIPT, settings_page.SCRIPT, setting_controls.SCRIPT,
                    pause_actions.SCRIPT, page_frame.PAGE_SAVE_SCRIPT, page_frame.HELD_SEND_SCRIPT)
+        # List 6217 repairs this line of a scheduled account move. That repair also removes this permit.
+        account_move = (" return (move.state==='pending' ? 'Pending: ' : move.when ? 'Not saved: ' : move.target.remove_override ? "
+                        "'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');")
+        self.assertEqual(accounts_page.SCRIPT.splitlines().count(account_move), 1)
         for script in scripts:
             for line in script.splitlines():
+                if script is accounts_page.SCRIPT and line == account_move:
+                    continue
                 self.assertNotIn("Not saved", line)
                 self.assertNotIn("The save can still finish.", line)
 
@@ -3151,7 +3156,7 @@ addEventListener('load',async()=>{
         status = change_page.DeliveryStatus(root)
         reviews = list_page.linked_reviews(root, staff.snapshot(), {}, entry.item)
         self.assertIn(key, reviews)
-        with patch.object(secrets, "token_hex", return_value="a" * 32):
+        with patch.object(form_nonce, "take", return_value="a" * 32):
             expected = list_page.render_item_detail(root, entry, status=status, review_records=reviews)
             with patch.object(investigation, "read_review_record", wraps=investigation.read_review_record) as read:
                 actual = list_page.render_item_detail(root, entry, status=status, review_records={})

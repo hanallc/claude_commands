@@ -20,7 +20,7 @@ from scripts.lib.resume_message import BusyPass, NoOwnPass
 from scripts.production.cli_fixture import invoke_cli
 from scripts.lib.state_home_test_support import isolate_state_home
 from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_member, fixture_session
-from scripts.agents import restart_support, shutdown, stop_resume, remote
+from scripts.agents import restart_support, shutdown, stop_resume, remote, unit_retirement
 from scripts.agents.stop_resume import stop as stop_session
 from scripts.agents.stop_results import ClaudeStartState, StopResult
 from scripts.whoami import quota_state
@@ -254,8 +254,10 @@ class PauseExitTests(StaffTestCase):
                             output = io.StringIO()
                             with (mock.patch.object(sys, "stdin", io.StringIO(stdin)),
                                   mock.patch.object(shutdown, "local_machine", return_value="mac"),
+                                  mock.patch.object(unit_retirement, "local_machine", return_value="mac"),
                                   mock.patch.object(remote, "local_machine", return_value="mac"),
                                   mock.patch.object(shutdown, "other_machine", return_value="natedev"),
+                                  mock.patch.object(unit_retirement, "other_machine", return_value="natedev"),
                                   redirect_stdout(output),
                                   mock.patch("sys.stderr", io.StringIO())):
                                 code = shutdown.main(args)
@@ -367,7 +369,9 @@ class PauseExitTests(StaffTestCase):
         live = stop_resume.ClaudeUp(row.current_session, "w1:p1", "claude2",
                                    start_state=ClaudeStartState.ALREADY_RUNNING)
         with (mock.patch.object(shutdown, "local_machine", return_value=peer),
+              mock.patch.object(unit_retirement, "local_machine", return_value=peer),
               mock.patch.object(shutdown, "other_machine", return_value=remote.local_machine()),
+              mock.patch.object(unit_retirement, "other_machine", return_value=remote.local_machine()),
               mock.patch.object(stop_resume, "running_on_account", return_value=live) as probe):
             result = self.agents(*arguments)
         probe.assert_called_once_with(str(row.current_session), "", kind="claude")
@@ -402,7 +406,9 @@ class PauseExitTests(StaffTestCase):
                         return stop_resume.ClaudeUp(original.current_session, "w1:p1", to or "claude2")
                     self.start.side_effect = start
                     with (mock.patch.object(shutdown, "local_machine", return_value=remote.local_machine()),
+                          mock.patch.object(unit_retirement, "local_machine", return_value=remote.local_machine()),
                           mock.patch.object(shutdown, "other_machine", return_value=remote.other_machine()),
+                          mock.patch.object(unit_retirement, "other_machine", return_value=remote.other_machine()),
                           mock.patch.object(shutdown, "run_remote", side_effect=partial(
                               self.resume_on_peer, row=original, target=target)) as ssh,
                           mock.patch.object(quota_state, "no_worker_mode", return_value=False),
