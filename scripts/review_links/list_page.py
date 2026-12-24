@@ -8510,7 +8510,8 @@ async function saveListTag(key,edit,draft,undo){
  }
  const tags=result?.tags;
  if(saved && action==='add-tag' && !undo && tagDrafts.get(key)===draft) tagDrafts.delete(key);
- if(tags) tableView.preserveRecordRowTop(()=>{
+ const queue=tagSaves.get(key);
+ if(tags && (saved || queue.edits.includes(queue.latest))) tableView.preserveRecordRowTop(()=>{
   for(const row of tagRows(key)) updateListTags(row,tags);
   tableView.apply();
  });
