@@ -2420,6 +2420,7 @@ function storedRecipient(id) {
                                 self.assertEqual(new_item.main(arguments), new_item.Outcome.FAILED, errors.getvalue())
                                 server.finish_new_item_posts()
                             self.assertIn(new_item.SAVE_REPEATS, errors.getvalue())
+                            self.assertIn("Run the same command again later to read the List number", errors.getvalue())
                             self.assertTrue(draft.is_file())
                             self.assertEqual(len(the_list.records(morty.id)), number - 1)
                             hold, = server.server.send_holds.open_saves()

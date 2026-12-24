@@ -456,6 +456,8 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/mac_test/named_paths.py",
              'return any(path.is_relative_to(root) for root in ("/dev", "/proc", "/sys")) and not path.is_relative_to("'
              + memory + '")'),
+            # List 780: a fixture finds each use of a left-out file by its access time, which this folder records.
+            ("scripts/lib/helper_tree_test_support.py", 'TRAP_ROOT = Path("' + memory + '")'),
         }
         # bob, List 542 choice c: the AWS gate box keeps its suites in memory until nate answers.
         aws_box = {
