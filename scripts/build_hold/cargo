@@ -377,16 +377,16 @@ wrapper_dir=${wrapper_path%/*}
 # rustc-wrapper decides, as in Cargo. A wrapper that the caller chose stays.
 share_sccache_keys() {
     [[ ! ${RUSTC_WRAPPER+x} && ! ${CARGO_BUILD_RUSTC_WRAPPER+x} && "$*" != *rustc-wrapper* ]] || return 0
-    local folder config text configs=() shared="$wrapper_dir/shared_keys/sccache"
+    local folder cargo_config text cargo_configs=() shared="$wrapper_dir/shared_keys/sccache"
     folder=$(pwd -P)
     while [[ -n "$folder" ]]; do
-        configs+=("$folder/.cargo/config" "$folder/.cargo/config.toml")
+        cargo_configs+=("$folder/.cargo/config" "$folder/.cargo/config.toml")
         folder=${folder%/*}
     done
-    configs+=("${CARGO_HOME:-$HOME/.cargo}/config" "${CARGO_HOME:-$HOME/.cargo}/config.toml")
-    for config in "${configs[@]}"; do
-        [[ -f "$config" && -r "$config" ]] || continue
-        IFS= read -r -d '' text < "$config"
+    cargo_configs+=("${CARGO_HOME:-$HOME/.cargo}/config" "${CARGO_HOME:-$HOME/.cargo}/config.toml")
+    for cargo_config in "${cargo_configs[@]}"; do
+        [[ -f "$cargo_config" && -r "$cargo_config" ]] || continue
+        IFS= read -r -d '' text < "$cargo_config"
         [[ $'\n'"$text" =~ [$'\n'{,.][[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*([^[:space:]]*) ]] || continue
         [[ "${BASH_REMATCH[1]}" != '"sccache"' || ! -x "$shared" ]] || export RUSTC_WRAPPER=$shared
         return 0
