@@ -267,7 +267,8 @@ The worker exits after two idle retry intervals if no notice is due later.
 At `release_worker_max_seconds`, a worker with open deliveries starts its successor at once.
 The successor takes the new requests. The first worker finishes its deliveries, then gives its retries to the successor.
 If the successor does not start, the first worker continues and tries again after its deliveries.
-Only one of the two workers can release a recipient at a time. The other worker waits, and the request stays on disk.
+Only one of the two workers runs the requests of a recipient at a time. The other worker waits, and the request stays on disk.
+At its limit, the first worker also runs its saved scan tasks. The mailbox lock and the conversation locks still permit only one delivery.
 The director release waits for the shared message lock before it takes the conversation locks.
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
 If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
