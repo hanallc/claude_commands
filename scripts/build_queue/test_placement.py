@@ -6575,7 +6575,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             def claim(controller: offload.ProcessController, *_args: object,
                       **_kwargs: object) -> offload.FreshMacClaim:
                 controller.mac_repository = mirror.claim_repository()
-                return offload.FreshMacClaim(1)
+                return offload.FreshMacClaim()
 
             checkout = fixture.root / "build/hana/mac"
 
