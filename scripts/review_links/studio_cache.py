@@ -718,6 +718,8 @@ class StudioPage:
     pending: tuple[the_list.PendingListRevision, ...] = ()
     folders: ListFolders | None = None
     reviews: Callable[[Mapping[str, ReviewItem]], bool] | None = None
+    # The server before a code restart made this page. It names no source, so the first render replaces it.
+    inherited: bool = False
 
     @property
     def previous(self) -> PreviousStudioRender | NoPreviousStudioRender:
@@ -733,7 +735,7 @@ class StudioPage:
         return row is not None and not row[0].endswith(b' hidden>')
 
     def matches(self, inputs: StudioInputs, stamp: Callable[[Path], record_store.FileStamp]) -> bool:
-        return (self.inputs.same(inputs) and not any(revision.rejected() for revision in self.pending)
+        return (not self.inherited and self.inputs.same(inputs) and not any(revision.rejected() for revision in self.pending)
                 and (self.reviews is None or inputs.publication is not None and self.reviews(inputs.publication))
                 and (self.folders is None or self.folders == inputs.folders)
                 and all(stamp(path) == saved for path, saved in self.stamps.items()
@@ -769,6 +771,35 @@ class StudioPage:
             payload["order"] = order
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         return StudioDelta(body, gzip.compress(body, compresslevel=1, mtime=0))
+
+
+class InheritedPageFacts(TypedDict):
+    """The first line of the memory file. The page body follows it."""
+    etag: str
+    revision: str
+    rendered_at: float
+    render_seconds: float
+
+
+def _page_file(page: StudioPage) -> int | None:
+    """Write the page to a memory file that stays open through an exec. No file on the disk keeps the page."""
+    if sys.platform != "linux":
+        return None
+    facts: InheritedPageFacts = {"etag": page.etag, "revision": page.inputs.revision,
+                                 "rendered_at": page.rendered_at, "render_seconds": page.render_seconds}
+    try:
+        descriptor = os.memfd_create("studio-page")
+        try:
+            with open(descriptor, "wb", closefd=False) as output:
+                _ = output.write(json.dumps(facts).encode() + b"\n" + page.body)
+            os.set_inheritable(descriptor, True)
+        except BaseException:
+            os.close(descriptor)
+            raise
+    except OSError as error:
+        logging.getLogger(__name__).warning("Studio page for the restart: %s", error)
+        return None
+    return descriptor
 
 
 @dataclass(frozen=True)
@@ -964,6 +995,37 @@ class StudioPageCache:
         """Render the start query now when warm_start is set, then after each save and at each quiet check."""
         self._thread.start()
 
+    @contextmanager
+    def page_for_restart(self) -> Generator[int | None]:
+        """Yield a memory file with the start page for the next server, or None when that page can miss a save.
+
+        The caller replaces the process in this block. No save can start before that, because the block holds the lock.
+        If the restart fails, the block closes the file and releases the lock.
+        """
+        with self._lock:
+            slot = self._slots.get(START_QUERY)
+            page = None if slot is None else slot.page
+            descriptor = (None if page is None or self._saves or page.pending or page.rendered_at <= self.readers.saved_at
+                          else _page_file(page))
+            try:
+                yield descriptor
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+
+    def inherit_page(self, descriptor: int) -> None:
+        """Keep the start page of the server before the restart until the first render replaces it."""
+        with open(descriptor, "rb") as source:
+            _ = source.seek(0)
+            facts = cast(InheritedPageFacts, json.loads(source.readline()))
+            body = source.read()
+        inputs = replace(self.inputs(), revision=facts["revision"], publication=None, held_unlinks={})
+        page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), facts["etag"], inputs, {},
+                          facts["rendered_at"], facts["render_seconds"], _screen(body, record_table.MIN_WINDOW_ROWS),
+                          inherited=True)
+        with self._lock:
+            self._slot(START_QUERY).page = page
+
     def close(self) -> None:
         """Stop the worker and wait for a render in progress, so that no render reads after the server closes."""
         with self._lock:
@@ -1044,8 +1106,8 @@ class StudioPageCache:
         elif kept.rendered_at <= started:
             cause = "save"
         else:
-            cause = "kept page" if kept.shows_saves(inputs) else "view change"
-        if kept is None or cause != "kept page":
+            cause = "view change" if not kept.shows_saves(inputs) else "page before the restart" if kept.inherited else "kept page"
+        if kept is None or cause in ("save", "view change"):
             page = self._page(query, slot, "load", started=started)
             assert isinstance(page, StudioPage)
             kept, inputs = page, self.inputs()
@@ -1298,7 +1360,8 @@ class StudioPageCache:
             slot.rendering = None
             slot.failure = None
             kept = slot.page
-            history = () if kept is None else (PreviousStudioRender(kept.etag, kept.body, kept.rendered_at), *kept.history)
+            # A tab with a page of the old code needs the full page, because the page program can be new.
+            history = () if kept is None or kept.inherited else (PreviousStudioRender(kept.etag, kept.body, kept.rendered_at), *kept.history)
             page = replace(page, stamps=self._shared_stamps(stamps), history=history)
             slot.page = page
             self._recent_times.append(page.render_seconds)
@@ -1350,7 +1413,7 @@ class StudioPageCache:
         due = math.inf if math.isinf(read) else read + warm_minutes() * 60
         if start is None:
             return due
-        if start.page is None:
+        if start.page is None or start.page.inherited:
             return min(due, self._start_tried + clock_seconds())
         if self._save_waits():
             # Review wakes the worker when its check of the save ends. The interval covers a check that never ends.
@@ -1381,7 +1444,7 @@ class StudioPageCache:
         if start is None:
             return
         now = time.monotonic()
-        if start.page is None:
+        if start.page is None or start.page.inherited:
             # A failed start render tries again at the clock age.
             if now < self._start_tried + clock_seconds():
                 return
