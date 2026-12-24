@@ -25,7 +25,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links import (
     console, for_you, for_you_page, list_question_delivery, go_ledger, list_page, page_frame, serve, staff_names, studio_page, change_page,
-    question_record, review_items,
+    question_record, review_items, send_hold, unapplied_saves,
 )
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states
 from scripts.review_links.server_test_support import started_review_server
@@ -2004,6 +2004,58 @@ class ListPageTests(ListPageFixture):
             _ = path.write_bytes(original)
             # The read after the answer can still run and take in this event, so send it again.
             self.studio_wait(f"({refresh},!document.querySelector('[data-go-box-form=go]'))")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_two_presses_of_one_go_count_once(self) -> None:
+        """Press Go, reload while the save waits, and press Go again. The second save waits for the first."""
+        item = self.add("Push the branch", number=1)
+        ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Push the branch.",
+                               why="The push needs approval.", config=False, requester=MORTY.id, source="morty")
+        ledger = self.root / "reviews" / go_ledger.LEDGER_FOLDER
+        go_post, order_values = serve.ReviewLinksHandler.go_post, serve.StudioSendHolds.order_values
+        presses: list[str] = []
+        arrived, release = threading.Condition(), threading.Event()
+
+        def wait_then_go(handler: serve.ReviewLinksHandler) -> None:
+            _ = release.wait(TEST_HANG_GUARD_SECS)
+            go_post(handler)
+
+        def keep_press(holds: serve.StudioSendHolds, hold_id: str, saved: send_hold.PendingFile) -> frozenset[str]:
+            with arrived:
+                if saved["path"] == go_ledger.GO_PATH and hold_id not in presses:
+                    presses.append(hold_id)
+                    arrived.notify_all()
+            return order_values(holds, hold_id, saved)
+
+        def press(count: int) -> None:
+            self.studio_wait("document.querySelector('[data-go-box-form=go] button')?.getClientRects().length")
+            _ = self.studio_evaluate("document.querySelector('[data-go-box-form=go] button').click()")
+            with arrived:
+                self.assertTrue(arrived.wait_for(lambda: len(presses) == count, TEST_HANG_GUARD_SECS))
+
+        with (patch.object(serve.ReviewLinksHandler, "go_post", wait_then_go),
+              patch.object(serve.StudioSendHolds, "order_values", keep_press),
+              patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((), (), members=staff.snapshot())),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send,
+              self.studio_review_server() as origin):
+            try:
+                self.open_studio_review_fixture(origin, "#show=needs-me")
+                press(1)
+                self.reload_studio()
+                press(2)
+                release.set()
+                self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+            finally:
+                release.set()
+        first = send_hold.action_id(presses[0])
+        self.assertEqual([path.stem for path in ledger.glob("*.json")], [first])
+        current = list_records.load(MORTY.id, item.id)
+        saved, = current.asks
+        self.assertEqual((saved.ask_id, saved.go_id, saved.is_open), (ask.ask_id, first, False))
+        self.assertEqual([line.what.ask.ask_id for line in current.log if isinstance(line.what, list_records.GoGiven)],
+                         [ask.ask_id])
+        self.assertEqual([call.args[0] for call in send.call_args_list].count(OWNER.id), 1)
+        self.assertNotIn("was not applied", unapplied_saves.note_html(MORTY.id, item.id))
 
     def test_go_requests_show_as_needs_me_rows_and_no_closes_one(self) -> None:
         # List 3193: open Go requests show oldest first in the rows that stop work now.

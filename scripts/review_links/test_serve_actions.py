@@ -2682,22 +2682,22 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
  Object.defineProperty(actionFrame.contentWindow.navigator,'clipboard',{value:clipboard});
  access.querySelector('[data-copy-code]').click();
  check(copied==='github-warmup' && badgeCount()==='2','Copy keeps the open action.');
- const details=rebuild.querySelector('.stop-controls a');
+ const details=rebuild.querySelector('.stop-main a');
  check(details?.textContent==='Rebuild details' && details.getAttribute('href')==='/console/?page=rebuilds' &&
        details.target==='_top' && !access.querySelector('a[href="/console/?page=rebuilds"]'),
        'Only the rebuild links to Rebuild details.');
- rebuild.querySelector('[data-for-you-clear]').focus();
+ rebuild.querySelector('[data-copy-code]').focus();
 })();
 """)
             browser = shared_chrome(self)
             for event in ("rawKeyDown", "keyUp"):
-                _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Tab", "code": "Tab",
+                _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Tab", "code": "Tab", "modifiers": 8,
                                                                "windowsVirtualKeyCode": 9}, browser.session)
             evaluate(r"""
 (async()=>{
  const original=page(), rebuild=stops().querySelector('[data-action="rebuild/natedev"]');
- const details=rebuild.querySelector('.stop-controls a');
- check(original.activeElement===details,'Tab moves from Clear to Rebuild details.');
+ const details=rebuild.querySelector('.stop-main a');
+ check(original.activeElement===details,'Shift and Tab move from Copy to Rebuild details.');
  details.click();
  const frame=document.querySelector('iframe[data-console-page=rebuilds]');
  await until(()=>frame?.contentDocument?.location.pathname==='/console/rebuilds.html' &&
@@ -2822,7 +2822,7 @@ const until=async(test,message)=>{
  for(const [key,roles,linked] of expected){
   const row=findRow(key),chain=row.querySelector('.stop-chain');
   const words=roles.map(([label,name])=>label+' '+name);
-  if(!linked) words.push('no List item');
+  if(!linked) check(row.querySelector('.stop-number').innerText==='No List item','Missing Item text: '+key);
   check(chain.textContent===words.join(' · '),'The row has an incorrect sender chain: '+chain.textContent);
   const names=[...chain.querySelectorAll('.staff-name')];
   check(names.length===roles.length && roles.every(([,name,color],i)=>
@@ -2830,7 +2830,8 @@ const until=async(test,message)=>{
    'The row has incorrect staff names or colors: '+key);
   const owner=row.querySelector('.stop-owner .staff-name');
   check(owner.textContent===roles[0][1] && getComputedStyle(owner).color===roles[0][2] &&
-   names.at(-1).textContent===roles.at(-1)[1] && chain.getBoundingClientRect().height<=1,
+   names.at(-1).textContent===roles.at(-1)[1] && chain.getBoundingClientRect().height>1 &&
+   chain.innerText===words.join(' · ') && getComputedStyle(chain).clipPath==='none',
    'The row has an incorrect owner or producer: '+key);
   const main=row.querySelector('.stop-main'),facts=row.querySelector('.stop-facts');
   check(main.getBoundingClientRect().right<=facts.getBoundingClientRect().left && row.scrollWidth<=row.clientWidth,

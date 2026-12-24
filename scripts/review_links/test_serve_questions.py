@@ -81,10 +81,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(saved.log[-1].what, list_records.GoGiven(closed))
         self.assertNotIsInstance(saved.unread_since, datetime)
         self.assertEqual(the_list.answerable_asks(saved, staff.snapshot()), ())
-        note = self.post_kept(go_ledger.GO_PATH, body, "Go", "")
-        self.assertEqual((note.keeper, note.identity, note.producer), (morty.id, item.id, saved.producer))
+        # A second press of the same Go gets the reply of the first Go.
+        with patch.object(staff, "snapshot", return_value=members):
+            code, again, delivery = self.post_go(body)
+        self.assertEqual((code, cast(dict[str, str], json.loads(again))["state"]), (200, "sent"), again)
+        delivery.assert_not_called()
         self.assertEqual(list_records.load(morty.id, item.id).asks, saved.asks)
-        self.assertEqual(len(self.go_ledger_records()), 1)
+        self.assertEqual(self.go_ledger_records(), [entry])
 
     def test_list_go_reads_remote_staff_once_before_the_reply(self) -> None:
         morty, unit, _, _, body = self.go_fixture()
