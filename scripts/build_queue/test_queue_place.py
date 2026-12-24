@@ -300,8 +300,8 @@ class QueuePlaceFixture(ExitStack):
         self.proc: Path = self.root / "proc"
         self.proc.mkdir()
         self.config: Path = self.root / "build_admission.conf"
-        # A short stop grace and sample interval: a test waits seconds on each with the live values.
-        write_memory_config(self.config, program_stop_seconds="0.2", program_sample_seconds="0.1",
+        # A short stop grace and sample interval. The grace also limits the end of a program after KILL.
+        write_memory_config(self.config, program_stop_seconds="1", program_sample_seconds="0.1",
                             **{"program_first_peak_gib.rust-analyzer": "18"})
         # The startup hook gives the bare interpreter starts the dataclass code cache, as scripts/lib/py does.
         self.enter_context(mock.patch.dict(os.environ, startup_environment({
@@ -363,14 +363,14 @@ class QueuePlaceFixture(ExitStack):
         scopes = self.private_scopes
         stop_scope = queue.stop_scope
 
-        def stop_private_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
+        def stop_private_scope(scope: Path, timing: queue.StopTiming) -> None:
             expected = scopes.expected_identity(scope)
             try:
                 status = scope.stat()
             except FileNotFoundError:
                 return
             scopes.check_identity(scope, status, expected)
-            stop_scope(scope, deadline, sample_seconds)
+            stop_scope(scope, timing)
 
         _ = self.enter_context(mock.patch.object(queue, "stop_scope", side_effect=stop_private_scope))
         _ = self.enter_context(mock.patch.object(Path, "write_text", autospec=True, side_effect=scopes.guarded_write))
@@ -1008,7 +1008,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
         with QueuePlaceFixture(private_slice=private_slice) as fixture:
             fixture.use_private_scope()
             fixture.supply_scope_memory(3 * GIB)
-            write_memory_config(fixture.config, program_stop_seconds="0.1",
+            write_memory_config(fixture.config, program_stop_seconds="1",
                                 **{"program_first_peak_gib.rust-analyzer": "18"})
             sampler_started = threading.Event()
             fork_read, fork_write = os.pipe()
@@ -1215,9 +1215,30 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
             self.assertEqual(child.returncode, -signal.SIGKILL)
             fixture.assert_released(self, reservation_id)
 
+    def test_term_ends_the_wait_for_a_program_that_does_not_publish(self) -> None:
+        start_sampler = cancellation.start_masked_thread
+
+        def start_and_stop(sampler: threading.Thread) -> None:
+            start_sampler(sampler)
+            # popen blocks the signal, so it is pending while popen waits for the record.
+            signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+
+        with QueuePlaceFixture() as fixture:
+            command = fixture.root / "never.json", [sys.executable, "-c", BLOCKING_CHILD]
+            reservation_id = ""
+            with (mock.patch.object(queue.QueuePlace, "program_command", return_value=command),
+                  mock.patch.object(cancellation, "start_masked_thread", side_effect=start_and_stop),
+                  self.assertRaises(SystemExit) as stopped, cancellation.exit_on_signal(),
+                  queue.queue_place("rust-analyzer", fixture.root) as place):
+                reservation_id = str(fixture.reservation()[1].get("reservation_id", ""))
+                _ = place.popen([sys.executable, "-c", BLOCKING_CHILD])
+            self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+            self.assertIsNotNone(fixture.children[-1].returncode, "the program still runs")
+            fixture.assert_released(self, reservation_id, status=128 + signal.SIGTERM)
+
     def assert_descendant_stopped_before_release(self, *, leader_exits: bool, descendant_detaches: bool = False) -> None:
         with QueuePlaceFixture() as fixture:
-            write_memory_config(fixture.config, program_stop_seconds="0.1", program_sample_seconds="0.02",
+            write_memory_config(fixture.config, program_stop_seconds="1", program_sample_seconds="0.02",
                                 **{"program_first_peak_gib.rust-analyzer": "18"})
             release = client.release
             observe = queue.QueuePlace.observe
@@ -1890,6 +1911,9 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
     def test_int_before_scope_publication_stops_the_published_scope_with_a_live_caller(self) -> None:
         self.require_transient_scope()
         with QueuePlaceFixture() as fixture:
+            # The scope must publish within the stop grace.
+            write_memory_config(fixture.config, program_stop_seconds="5",
+                                **{"program_first_peak_gib.rust-analyzer": "18"})
             fixture.use_private_scope()
             fixture.supply_scope_memory(GIB)
             ready_read, ready_write = os.pipe()

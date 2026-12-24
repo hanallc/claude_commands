@@ -61,7 +61,7 @@ class ShellPlace:
         program = program.replace("RECORD", shlex.quote(str(self.record)))
         lines = [f"command=(sh -c {shlex.quote(program)})", f"record={self.record}",
                  f"sidecar={self.folder / 'program.cgroup'}", f"peak_file={root / 'program.max'}",
-                 f"wave_file={root / 'program.wave'}", "sample_seconds=0.05", "wave_seconds=60"]
+                 f"wave_file={root / 'program.wave'}", "sample_seconds=0.05", "stop_seconds=1", "wave_seconds=60"]
         _ = (self.folder / queue.SHELL_WAIT_STATE).write_text("\n".join(lines) + "\n")
 
     def start(self) -> subprocess.Popen[bytes]:
@@ -100,6 +100,18 @@ class ShellWaitTests(unittest.TestCase):
             with place.start() as holder:
                 deadline = time.monotonic() + TEST_HANG_GUARD_SECS
                 while not place.record.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                holder.send_signal(signal.SIGTERM)
+                _ = holder.wait(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(place.ending(), ["stopped", "TERM"])
+
+    def test_a_stop_ends_the_wait_for_a_program_that_does_not_publish(self) -> None:
+        with TemporaryDirectory() as folder:
+            started = Path(folder) / "started"
+            place = ShellPlace(Path(folder), f"touch {shlex.quote(str(started))}; exec sleep 4")
+            with place.start() as holder:
+                deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                while not started.exists() and time.monotonic() < deadline:
                     time.sleep(0.02)
                 holder.send_signal(signal.SIGTERM)
                 _ = holder.wait(timeout=TEST_HANG_GUARD_SECS)

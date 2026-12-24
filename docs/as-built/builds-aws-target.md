@@ -448,6 +448,8 @@ Cleanup checks final states after these requests.
 Cleanup uses one deadline from `termination_timeout_s` for all boxes.
 Each API call uses the time that remains before this deadline.
 The service stop timeout adds twice `api_timeout_s` to this deadline duration.
+The coordinator gives its module processes the same duration to end their boxes (`aws_trial.module_cleanup_deadline`).
+It kills a module process that still runs, and cleanup then ends its box.
 Cleanup records confirmed termination in the cost ledger.
 Confirmed termination is final for every later ledger outcome.
 Later running, absent, or terminated updates cannot change its end time or cost.

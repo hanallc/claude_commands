@@ -1070,6 +1070,7 @@ Native Mac and mac-linux each allow one claim per repository across all its chec
 Mac Linux claims use a separate file in the Mac claim directory.
 Adoption and cleanup can still use saved numbered claim files.
 The Mac resolves the repository before it takes the claim lock.
+A stop signal ends the wait of a queued Mac command for this lock (`mac_run.repository_claim`). The claim itself completes before the signal acts.
 The key follows local clone origins to the upstream repository. Git alternates supply objects only.
 The Mac runner reads the step history key from the submitting checkout. This read includes Git worktree URL rewrites.
 The Mac runner uses the shared origin to find the mirror and set the claim key.
@@ -1731,6 +1732,10 @@ The hook runs before each attempt and after a grant. An exception after a grant 
 Without a scope, it raises `QueuePlaceRefused` before the fork.
 Only `BUILDLOG_SCOPE=0` enables process-tree sampling for tests.
 `finish()` rereads `cgroup.procs` until empty before release. It sends TERM, then uses `cgroup.kill` after `program_stop_seconds`.
+After the kill, it waits for the same time. Then it raises `ProgramStillRuns` and names the processes that still run.
+The place is then released, and the queue counts the memory of that scope as unowned memory.
+The wait for the program leader and the wait for the memory sampler have the same limit.
+`cleanup_program_starts` keeps the record of a program that still runs, and the next start tries again.
 The scoped wrapper requires a published sidecar and a live holder before program execution.
 A place that holds a reservation gives `--scope-start` the word `--reserved` (`program_start.ScopeReservation.HELD`).
 For such a place, the scoped wrapper exports `BUILDLOG_STEP_SCOPE`, the published scope folder, before program execution.
@@ -1742,6 +1747,8 @@ No reservation pays for its scope, so its flycheck compilers stay in the global 
 `test_queue_place.test_editor_server_starts_while_builds_wait` proves that the editor server gets no value.
 `QueuePlace.popen` installs no signal handler.
 It masks TERM, INT, and HUP until program publication and the `on_started` callback finish.
+A masked signal gives the program `program_stop_seconds` to publish. Then `popen` stops the program, and the signal ends the holder.
+Without a signal, the wait for publication has no time limit.
 It then restores the caller's previous signal mask.
 The program wrapper unblocks these signals before exec.
 The program wrapper atomically publishes a `ProgramStart` record before execution.
@@ -1951,6 +1958,7 @@ The queue gives an admit only the local machine and the route that an `AdmitRequ
 After admission, a scoped place replaces its Python holder with Bash (`QueuePlace.wait_in_shell`, List 2710).
 The holder keeps its pid, its start time and its `queue_place.py` command line: it runs `bash -s -- queue_place.py -- <cargo> <arguments>` with `BASH_ENV` naming `queue_place_wait.sh`.
 Bash starts cargo, waits for its ownership record and waits for its end.
+After a stop signal, Bash waits `program_stop_seconds` for the ownership record and then ends the place.
 A second Bash process samples anon plus shmem of the scope into the peak `.max` and near-peak `.wave` files.
 Each keeps to `config/waits.conf` `wait_memory_limit_kb`.
 At the end Bash runs `queue_place.py --shell-wait-end`, which stops the scope, releases the place with cargo's status and removes the place folder.
