@@ -19,6 +19,9 @@ from scripts.herdr.fake_herdr import CommandResponse, herdr_listener
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 PANE_RESULT = herdr.Herdr.result
+# Linux gives each process an id below 4194304. Host ids start there, so a real process id never equals one.
+FIRST_SERVER = 4_194_304
+FIRST_SHELL = FIRST_SERVER + 1
 
 
 @contextmanager
@@ -156,7 +159,7 @@ def write(env: Mapping[str, str], units: Sequence[HostedUnit]) -> None:
     by_session: dict[str, list[HostedUnit]] = {}
     for unit in units:
         by_session.setdefault(unit.session, []).append(unit)
-    shells = {(unit.session, unit.pane): 991001 + index * 2 for index, unit in enumerate(units)}
+    shells = {(unit.session, unit.pane): FIRST_SHELL + index * 2 for index, unit in enumerate(units)}
     sessions: list[dict[str, object]] = []
     for name, panes in by_session.items():
         server = shells[(name, panes[0].pane)] - 1
@@ -264,7 +267,7 @@ class PaneShellFixture:
             env.update(self.environment)
             self.environment = env
         self.place: herdr.HerdrPlace = herdr.HerdrPlace("agents", "w1:p1")
-        self.shell: int = 991001
+        self.shell: int = FIRST_SHELL
         self.director: int = 4242
         from scripts.production import staff
         owner = staff.by_path(f"{production_name}/{unit}")
@@ -285,7 +288,7 @@ class PaneShellFixture:
             with mock.patch.dict(os.environ, {**self.environment, "FAKE_CLAUDE_PID": str(self.director),
                                              "FAKE_CLAUDE_SESSION_ID": self.native_id}):
                 record_fixture_claude_start([])
-        process(self.environment, self.shell, 991000, ["arbitrary-shell-name"],
+        process(self.environment, self.shell, FIRST_SERVER, ["arbitrary-shell-name"],
                 self.marks(), session=self.shell, cwd=worktree)
         self.parent(self.shell)
         if not live:

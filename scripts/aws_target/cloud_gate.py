@@ -1034,14 +1034,18 @@ class GateStartupUnmeasured:
 
 
 def _gate_history() -> sqlite3.Connection:
-    """Open the newest complete index with the gate tables.
+    """Open the current index, else the newest older complete one with the same gate tables.
 
     A schema change starts a rebuild of about one hour. The older complete index keeps the times in that hour.
+    With no such index, the callers have no known times.
     """
-    path = buildlog_index.complete_gate_index_in(store.root())
-    if not isinstance(path, Path):
-        raise sqlite3.OperationalError('No complete build log index has the gate tables')
-    return sqlite3.connect(buildlog_index.read_only_path_uri(path), uri=True)
+    def newest() -> Path:
+        path = buildlog_index.complete_gate_index_in(store.root())
+        if not isinstance(path, Path):
+            raise sqlite3.OperationalError('No complete build log index has the gate tables')
+        return path
+
+    return buildlog_index.open_selected(newest)
 
 
 def gate_startup_seconds(directory: Path, now: float, window_seconds: int) -> float | GateStartupUnmeasured:
