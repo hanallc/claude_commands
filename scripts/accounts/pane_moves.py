@@ -560,12 +560,23 @@ def _worker_move(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
                       herdr.Herdr(herdr.shared_session()), restart=restart)
 
 
+def open_move_blocks(row: staff.StaffRow, *, program_change: bool) -> bool:
+    """An open move blocks a program change. An open program change also blocks an account change."""
+    claim = moves.read_member_move_claims(row.id).admitted
+    return isinstance(claim, moves.MemberMoveClaim) and (program_change or claim.request.driver is moves.ProfileFamilyMove.SWITCH)
+
+
+def program_changes_at_next_task(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
+    """A worker with no open task and no open move changes its program at its next task."""
+    return not open_move_blocks(row, program_change=True) and worker_switch.saves_setting_only(row, record)
+
+
 def changes_at_next_task(row: staff.StaffRow, record: staff.StaffSnapshot, member: moves.ProfileMemberResult, account: str) -> bool:
     """A worker with no open task takes a model or effort change at once in its open pane. Its other changes wait."""
+    if member["actual_profile"]["family"] != member["profile"]["family"]:
+        return program_changes_at_next_task(row, record)
     if not worker_switch.saves_setting_only(row, record):
         return False
-    if member["actual_profile"]["family"] != member["profile"]["family"]:
-        return True
     run = run_for_worker(row, record)
     if account and account != member.get("actual_account"):
         return isinstance(preview_worker(row, record, account, "account move by hand", run), accounts.IdleWorkerPaneClose)
