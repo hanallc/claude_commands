@@ -29,6 +29,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import switch_queue
 from scripts.production import hold_registry, staff, worker, worker_admission
+from scripts.production.worker_codes import ExitCode
 from scripts.whoami import note_file, quota_state
 
 NO_HOLD = staff.Active()
@@ -405,7 +406,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 paused = worker.restore(source.parent.id)
                 _ = staff.set_hold(source.id, staff.Exited("now", "user", "Fixture exit."))
                 exited = worker.restore(source.parent.id)
-        self.assertEqual((held, paused, exited), (worker.ExitCode.OK, worker.ExitCode.REFUSED, worker.ExitCode.REFUSED), errors.getvalue())
+        self.assertEqual((held, paused, exited), (ExitCode.OK, ExitCode.REFUSED, ExitCode.REFUSED), errors.getvalue())
         self.assertIn(f"{source.name}: not resumed: no-worker mode", output.getvalue())
         for state in ("is paused", "exited"):
             self.assertIn(f"{source.name}: The worker {state}. Run `agents resume {source.name}`", errors.getvalue())
@@ -413,7 +414,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertEqual((len(self.fixture.world.requests), self.prompts), (launches, []))
 
     def check_resume_keeps_the_worker_stopped(self, source: staff.StaffRow, reason: str,
-                                              expected: worker.ExitCode = worker.ExitCode.REFUSED) -> None:
+                                              expected: ExitCode = ExitCode.REFUSED) -> None:
         """Resume a worker that cannot start, and prove that nothing changed."""
         before, launches = self.current(source), len(self.fixture.world.requests)
         claims = moves.read_member_move_claims(source.id)
@@ -488,7 +489,43 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             _ = staff.set_hold(source.id, staff.Paused("now", "user", "Fixture pause."))
             with self.move_process():
                 self.check_resume_keeps_the_worker_stopped(source, "the profile move request is in progress",
-                                                           worker.ExitCode.UNCERTAIN)
+                                                           ExitCode.UNCERTAIN)
+
+    def test_a_restore_keeps_a_held_worker_with_a_scheduled_change_stopped(self) -> None:
+        source = self.worker("claude")
+        assert isinstance(source.parent, staff.ReportsTo)
+        with self.connected(source):
+            self.schedule_switch(source, "codex")
+            for state, hold in (("is paused", staff.Paused("now", "user", "Fixture pause.")),
+                                ("exited", staff.Exited("now", "user", "Fixture exit."))):
+                with self.subTest(state=state):
+                    _ = staff.set_hold(source.id, hold)
+                    before, errors = self.current(source), StringIO()
+                    with redirect_stdout(StringIO()), redirect_stderr(errors):
+                        code = worker.restore(source.parent.id, only=frozenset({source.id}))
+                    self.assertIs(code, ExitCode.REFUSED, errors.getvalue())
+                    self.assertIn(f"{source.name}: The worker {state}. Run `agents resume {source.name}`", errors.getvalue())
+                    self.assertEqual(self.current(source), before)
+        self.assertEqual((self.fixture.world.requests, self.prompts), ([], []))
+
+    def test_a_run_result_does_not_start_the_old_session_of_a_parked_worker_with_an_open_change(self) -> None:
+        source = self.worker("claude")
+        assert isinstance(source.parent, staff.ReportsTo)
+        run, instance = self.fixture.run_dir, f"dispatch-{source.name}"
+        launch = progress_history.ParkedWorkerLaunch(str(source.current_session), "claude", "opus", "high", "", "", "")
+        with self.connected(source):
+            self.stop_switch(source, "codex", "_reserve_profile_destination")
+            self.assertTrue(progress_history.record_worker_park(run, source.id, instance, instance, launch=launch))
+            with worker_panes.worker_lock(source.parent.id, staff.WorkerName.parse(source.name)) as hold:
+                assert isinstance(hold, worker_panes.WorkerLockHold)
+                reason = detached_runs.resume_result_worker(self.current(source), hold, run,
+                                                            detached_runs.ResultSubmissionPass(instance, instance))
+            self.assertEqual(reason, f"the worker has an open program change. Run `agents resume {source.name}`")
+            # The park marker stays, so the next restore still finds the queued result.
+            self.assertTrue(progress_history.parked_worker_pass(self.task(source)))
+            self.assertEqual(self.fixture.world.requests, [])
+            self.check_resume_changes_the_program(source, "codex")
+        self.assertFalse(progress_history.parked_worker_pass(self.task(source)))
 
     def test_no_worker_mode_keeps_a_switch_to_codex_that_did_not_save_its_model(self) -> None:
         source = self.worker("claude")
@@ -521,7 +558,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.stop_switch(source, "codex", "_reserve_profile_destination")
             with redirect_stdout(output):
                 code = worker.restore(self.fixture.owner_id, report=report)
-        self.assertEqual((code, report.restored, report.failures), (worker.ExitCode.OK, {source.id}, {}))
+        self.assertEqual((code, report.restored, report.failures), (ExitCode.OK, {source.id}, {}))
         self.assertNotIn("is up on", output.getvalue())
         self.assertFalse(moves.has_open_family_switch(source.id))
 
@@ -534,7 +571,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
 
     def check_resume_gives_the_old_session_back(self, source: staff.StaffRow) -> None:
         code, output, errors = self.resume(source.name)
-        self.assertEqual(code, int(worker.ExitCode.UNCERTAIN), errors)
+        self.assertEqual(code, int(ExitCode.UNCERTAIN), errors)
         self.assertIn(f"{source.name}: ", errors)
         self.assertIn("Fixture agent did not start.", errors)
         self.assertNotIn("restored", output)
@@ -549,7 +586,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                   herdr_types.HerdrFailure("fixture", "Fixture stop."))
         with patch.object(restart, "start_profile_destination", side_effect=starts) as start:
             code, _, errors = self.resume(source.name)
-        self.assertEqual((code, start.call_count), (int(worker.ExitCode.UNCERTAIN), 2), errors)
+        self.assertEqual((code, start.call_count), (int(ExitCode.UNCERTAIN), 2), errors)
         self.assertTrue(moves.has_open_family_switch(source.id))
 
     def test_no_worker_mode_permits_the_way_back_to_claude(self) -> None:
@@ -582,7 +619,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         with moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview):
             yield
 
-    def restore_during_move(self) -> tuple[worker.ExitCode, str]:
+    def restore_during_move(self) -> tuple[ExitCode, str]:
         """Restore the workers while the process of the saved Move still runs."""
         errors = StringIO()
         with self.move_process(), redirect_stdout(StringIO()), redirect_stderr(errors):
@@ -603,7 +640,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.fixture.world.end_agent(pane)
             with patch.object(worker_panes, "start_or_resume", side_effect=OSError("Fixture stop.")) as start:
                 _, stopped = self.restore_during_move()
-        self.assertIs(code, worker.ExitCode.OK, errors)
+        self.assertIs(code, ExitCode.OK, errors)
         start.assert_called_once()
         self.assertIn("Fixture stop.", stopped)
         self.assertNotIn("in progress", stopped)
@@ -615,7 +652,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         with self.connected(source):
             self.stop_switch(source, "codex", "_reserve_profile_destination")
             code, errors = self.restore_during_move()
-        self.assertIs(code, worker.ExitCode.UNCERTAIN)
+        self.assertIs(code, ExitCode.UNCERTAIN)
         self.assertIn(f"the profile move request is in progress. Run `agents resume {source.name}` after it ends", errors)
         self.assertTrue(moves.has_open_family_switch(source.id))
 
@@ -792,7 +829,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         with self.connected(source):
             self.schedule_switch(source, "codex")
             _ = staff.resume(source.id)
-            self.assertEqual(worker.restore(self.fixture.owner_id), worker.ExitCode.OK)
+            self.assertEqual(worker.restore(self.fixture.owner_id), ExitCode.OK)
         moved = self.current(source)
         self.assertNotEqual(moved.current_session, source.current_session)
         self.assertIsInstance(staff.backend(moved), staff.CodexBackend)

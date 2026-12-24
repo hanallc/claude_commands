@@ -3841,6 +3841,9 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
     if not isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
         return state.reason if state is not None else "the pane scan omitted the worker"
     row = state.row
+    if moves.has_open_family_switch(row.id) and not isinstance(_program_switch().worker_change_start(row), Enum):
+        # The restore of this worker finishes the change, and then the worker gets its queued result.
+        return f"the worker has an open program change. Run `agents resume {row.name}`"
     run = worker_panes.worker_run(row, record=record)
     passed = worker_panes.worker_pass(row, run, record=record)
     policy = worker_panes.parked_launch_policy(row, passed)
@@ -4034,10 +4037,10 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         if row.id not in restart_targets:
             return False
         if not isinstance(state, worker_panes.OpenWorker):
-            if workers_held and isinstance(staff.backend(row), staff.CodexBackend):
+            role = worker_panes.dispatch_role(row)
+            if workers_held and worker_panes.resume_launch_kind(role, row) == "codex":
                 keep_stopped(row)
                 return True
-            role = worker_panes.dispatch_role(row)
             if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, role, row), launch_account):
                 failed(row, held.refusal(), ExitCode.REFUSED)
                 return True
@@ -4056,7 +4059,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         report_restored(row)
         return True
 
-    def finish_change(row: staff.StaffRow, record: staff.StaffSnapshot, hold: worker_panes.WorkerLockHold) -> bool:
+    def finish_change(row: staff.StaffRow, hold: worker_panes.WorkerLockHold) -> bool:
         """Start or finish a saved change between Claude and Codex. Return false for a worker that has no step left."""
         nonlocal changed
         start = _program_switch().worker_change_start(row)
@@ -4076,9 +4079,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         if held := worker_panes.start_hold(lambda: family, account):
             failed(row, held.refusal(), ExitCode.REFUSED)
             return True
-        active = _end_hold(row, worker_hold)
-        switched = _program_switch().resume_worker_program(
-            active, record if active is row else staff.authority_snapshot(), hold)
+        row = _end_hold(row, worker_hold)
+        switched = _program_switch().resume_worker_program(row, staff.authority_snapshot(), hold)
         if isinstance(switched, stop_results.ResumeFailed):
             failed(row, switched.reason)
         elif isinstance(switched, stop_results.SessionNotFound):
@@ -4144,7 +4146,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                         failed_scan(state)
                         continue
-                    if moves.has_open_family_switch(current.id) and finish_change(state.row, current_record, hold):
+                    if moves.has_open_family_switch(current.id) and finish_change(state.row, hold):
                         continue
                     plan = None
                     if isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths):
@@ -4296,7 +4298,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         if isinstance(report, RestoreReport):
                             report.skipped[state.row.id] = "The worker has no active dispatch"
                         continue
-                    if not isinstance(state, worker_panes.OpenWorker) and finish_change(state.row, current_record, hold):
+                    if not isinstance(state, worker_panes.OpenWorker) and finish_change(state.row, hold):
                         continue
                     if (workers_held and not isinstance(state, worker_panes.OpenWorker)
                             and isinstance(staff.backend(state.row), staff.CodexBackend)):

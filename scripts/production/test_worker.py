@@ -907,13 +907,33 @@ class WorkerCommandTests(unittest.TestCase):
         assert current is not None
         return current.paused
 
-    def test_a_restore_ends_the_pause_of_an_idle_worker_after_the_checks_and_before_the_start(self) -> None:
+    def idle_restart_worker(self) -> staff.StaffRow:
+        """Stop a Codex worker without a task, and save its restart entry."""
         from scripts.agents import shutdown_record
-        from scripts.whoami import quota_state
 
         row = self.opened().row
+        self.assertIsInstance(staff.backend(row), staff.CodexBackend)
         _ = self.fixture.world.stop(row, self.fixture.world)
         shutdown_record.save([str(row.id)])
+        return row
+
+    def test_no_worker_mode_reads_the_new_program_of_an_idle_worker(self) -> None:
+        from scripts.whoami import quota_state
+
+        row = self.idle_restart_worker()
+        _ = write_registry(self.fixture.root / "conf/models.conf", {"roles": {
+            role: "claude:opus:high, codex:gpt-test:high"
+            for role in ("worker.implement", "worker.test", "worker.fix", "worker.review")}})
+        self.assertEqual(worker_panes.resume_launch_kind("impl", row), "claude")
+        report = worker.RestoreReport()
+        with patch.object(quota_state, "no_worker_mode", return_value=True), self.stopped_start(row) as pauses:
+            _ = worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report)
+        self.assertEqual((len(pauses), report.skipped), (1, {}))
+
+    def test_a_restore_ends_the_pause_of_an_idle_worker_after_the_checks_and_before_the_start(self) -> None:
+        from scripts.whoami import quota_state
+
+        row = self.idle_restart_worker()
         pause = staff.Paused("now", "user", "Fixture pause.")
         _ = staff.set_hold(row.id, pause)
 

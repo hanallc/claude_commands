@@ -875,7 +875,7 @@ A live worker uses the steps of [Program change](#program-change) with these dif
 - **Way back.** On a definite start failure, the pass names the old session again and that session continues its task.
 
 A retry of the assignment ignores a saved model of the other program.
-A paused worker does not start. If it has an open task, `worker.py restore` or `agents resume` does this change when the worker starts again.
+A paused worker does not start. If it has an open task, `agents resume <worker>` ends the pause and does this change.
 `agents resume <worker>` checks no-worker mode and the holds on worker starts first. Then it ends the pause or the exit, and starts the worker.
 This order applies to each worker: one with a program change, one with a task, one without a task, and one that waits for a detached run.
 If one of these checks refuses the start, the pause or the exit stays, and the command prints the reason and exits 2.
@@ -884,6 +884,7 @@ A change that starts and then fails can leave the pause ended.
 If a change stopped before its end, `worker.restore` finishes it from the switch journal before it reads a transcript.
 It does this for an open pane also, because the new session can wait there for its task.
 The command prints the new session, its program, its account and its pane.
+The result of a detached run does not start the old session of this worker. The result stays in the queue, and the worker gets it after the change.
 The checks use the program and the account that the change starts, because the model row can still name the old program.
 On the way back, this is the old program and its account.
 The same checks apply to a change that is scheduled and has not started. These cases keep the change open:
