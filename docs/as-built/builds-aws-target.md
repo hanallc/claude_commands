@@ -892,7 +892,12 @@ Failure reports that bwrap or unprivileged user namespaces do not work for `gate
 The boot log and the boot error record include this reason.
 A failed check prevents the gate box from running tests.
 A new disk loads each block from its snapshot at the first read, and the first Chromium start of a run can be slow.
-The boot script does not read the Chromium files early, because that read delays the tests of each run by about 3.5 seconds.
+After the tool checks, a gate guest reads the files `chromium`, `resources.pak` and `icudtl.dat` in the background with four threads.
+The read starts after the tool checks, because the cold tools need the same disk.
+No test waits for the read, and the guest can end during the read.
+At the end, the guest writes `browser files read` with the size and the time to the boot log. This line is not a stage.
+The guest continues without this line when Chromium or its files are absent.
+Cargo gates and paired trials do not read the files early.
 The production EXIT handler attempts to send any boot error before it requests poweroff.
 The handler requests poweroff and keeps the boot session exit status even if it cannot write the boot error record.
 Cloud gates and paired trials use this boot script.
