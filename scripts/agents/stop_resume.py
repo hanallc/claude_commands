@@ -1762,9 +1762,16 @@ def profile_switch_is_terminal(row: StaffRow, operation: str) -> bool:
 
 def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
     """Name the open move and the command that finishes it."""
+    worker = base_kind(row.kind) == "worker"
+    is_open = f"{row.name}: the move to {request.account} is still open"
+    if worker and isinstance(row.exited, staff.Exited):
+        return f"{is_open}, and the worker exited."
+    if worker and isinstance(row.paused, staff.Paused):
+        return f"{is_open}, and the worker is paused."
     command = ["move", row.name, request.account]
     if request.driver is moves.ProfileFamilyMove.SWITCH:
-        command = ["resume", row.name]
+        if not worker:
+            command = ["resume", row.name]
         for saved in moves.profile_submissions():
             # A paused move has a result. Only a resume of the member continues it.
             if saved.operation_id != request.operation or saved.result or isinstance(row.paused, staff.Paused):
@@ -1781,7 +1788,7 @@ def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
                 command.extend((option, value) if value else ())
             if target.remove_override:
                 command.append("--remove-override")
-    return f"{row.name}: the move to {request.account} is still open. To finish it, run `agents {shlex.join(command)}`."
+    return f"{is_open}. To finish it, run `agents {shlex.join(command)}`."
 
 
 def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> moves.MemberMoveClaim:
@@ -4077,6 +4084,8 @@ def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_pane
     try:
         if isinstance(row.paused, staff.Paused):
             raise ValueError("the worker is paused")
+        if isinstance(row.exited, staff.Exited):
+            raise ValueError("the worker exited")
         move = _open_profile_move(row, None)
         if isinstance(move, NoOpenProfileMove) or not isinstance(saved := move.submission, moves.ProfileSubmission):
             raise ValueError("the request of the switch is not saved")

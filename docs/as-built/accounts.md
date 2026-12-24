@@ -599,7 +599,10 @@ An account move ends an open switch between Claude and Codex before it moves the
 - After a rollback, the old session moves to the target.
 
 A group move also selects a worker whose old session ended, because its row names no program until the switch ends.
-The move refuses when another process runs the switch, the worker is paused, the request is not saved, or a step fails. The refusal names the command and the reason.
+The move refuses when another process runs the switch, the worker is paused or exited, the request is not saved, or a step fails.
+The refusal names the reason and the command that finishes the switch. No command finishes the switch of a paused or exited worker, so its refusal names none.
+`agents move <worker> <account>` moves a worker with an open switch or a Codex target through the same worker move (`accounts._move_pane_worker`).
+For a Codex worker, the account must be the workers role. The command refuses a Claude worker with a Codex target and no open switch, and names `agents set-model`.
 The group record stays confirmed and saves each member that did not move, with its reason, in `unmoved`. `accounts.py --detail` prints them as `not moved: <name> (<reason>)`.
 Both direct preview and execution refuse a Codex target that differs from the workers role.
 The refusal says `workers role is <role>; run accounts.py swap workers <codexN> to select it`.

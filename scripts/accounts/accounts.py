@@ -5137,9 +5137,8 @@ def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
     target = note_file.canonical_label(target)
     if not follow_role or dry_run:
         if _label_is(target, "codex"):
-            selected = _current_workers_target()
-            if target != selected:
-                return MoveRefused(f"workers role is {selected}; run accounts.py swap workers {target} to select it")
+            if role := _workers_role_refusal(target):
+                return role
             _ = _codex_move_target(target)
         else:
             checked = check_move_target(target, datetime.now(timezone.utc), repair=False, account_config=account_config)
@@ -5225,33 +5224,38 @@ def _preview_worker_moves(target: str, why: str) -> GroupMoveDryRun:
     selection = pane_moves.select_workers(rows, record)
     nothing = len(selection.empty)
     for row in selection.selected:
-        if base_kind(row.kind) != "worker":
-            lines.append(f"{row.name} ({row.id}): would stop and resume the same conversation on {target}")
-            continue
-        if moves.has_open_family_switch(row.id):
-            lines.append(f"{row.name} ({row.id}): would end its open switch between Claude and Codex, then move to {target}")
-            continue
-        try:
-            run = pane_moves.run_for_worker(row, record)
-            decision = pane_moves.preview_worker(row, record, target, why, run)
-        except (OSError, ValueError, AccountsError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
-            decision = SessionMoveRefused(row.id, str(error).replace("\n", " "))
-        if isinstance(decision, stop_results.ClaudeUp) or isinstance(decision, SessionMoveRefused) and decision.returncode == 0:
-            nothing += 1
-            continue
-        if isinstance(decision, IdleWorkerPaneClose):
-            preview = f"would close its idle pane; the next assign resumes it on {target}"
+        if preview := _worker_move_preview(pane_moves, row, record, target, why):
+            lines.append(f"{row.name} ({row.id}): {preview}")
         else:
-            preview = (f"not moved: {decision.reason}" if isinstance(decision, SessionMoveRefused) else
-                       f"would stop and resume the same conversation on {target} in its worker pane")
-            if not isinstance(decision, SessionMoveRefused) and decision.detached_context:
-                preview += "; " + decision.detached_context.replace("\n", " ")
-            if not isinstance(decision, SessionMoveRefused) and decision.kept_open_reason:
-                preview = f"kept open: {decision.kept_open_reason}; {preview}"
-        lines.append(f"{row.name} ({row.id}): {preview}")
+            nothing += 1
     if nothing:
         lines.append(f"{nothing} workers: nothing to move")
     return GroupMoveDryRun(identities, tuple(lines))
+
+
+def _worker_move_preview(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.StaffSnapshot, target: str, why: str) -> str:
+    """Describe the move of one row. The text is empty when there is nothing to move."""
+    from scripts.production import staff
+
+    if base_kind(row.kind) != "worker":
+        return f"would stop and resume the same conversation on {target}"
+    if moves.has_open_family_switch(row.id):
+        return f"would end its open switch between Claude and Codex, then move to {target}"
+    try:
+        run = pane_moves.run_for_worker(row, record)
+        decision = pane_moves.preview_worker(row, record, target, why, run)
+    except (OSError, ValueError, AccountsError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+        decision = SessionMoveRefused(row.id, str(error).replace("\n", " "))
+    if isinstance(decision, stop_results.ClaudeUp) or isinstance(decision, SessionMoveRefused) and decision.returncode == 0:
+        return ""
+    if isinstance(decision, IdleWorkerPaneClose):
+        return f"would close its idle pane; the next assign resumes it on {target}"
+    if isinstance(decision, SessionMoveRefused):
+        return f"not moved: {decision.reason}"
+    preview = f"would stop and resume the same conversation on {target} in its worker pane"
+    if decision.detached_context:
+        preview += "; " + decision.detached_context.replace("\n", " ")
+    return f"kept open: {decision.kept_open_reason}; {preview}" if decision.kept_open_reason else preview
 
 
 def workers_to_restart(record: staff.StaffSnapshot, target: str, restart: frozenset[staff.StaffId]
@@ -5308,6 +5312,12 @@ def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.S
 def _current_workers_target() -> str:
     """Read the authority without reusing the command's earlier observation."""
     return Context().run(read_role_map).workers
+
+
+def _workers_role_refusal(target: str) -> MoveRefused | None:
+    selected = _current_workers_target()
+    return None if target == selected else MoveRefused(
+        f"workers role is {selected}; run accounts.py swap workers {target} to select it")
 
 
 def _resolve_worker_move_target(destination: FollowWorkersRole | FixedClaudeWorkersTarget) -> str:
@@ -6438,6 +6448,10 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
         inventory = import_module("scripts.agents.inventory")
     try:
         refuse_default(target)
+        worker = _pane_move_worker(session, target)
+        if worker is not None:
+            session = worker.id
+            return _move_pane_worker(worker, target, dry_run=dry_run, why=why, account_config=account_config)
         try:
             live = inventory.listing()
         except (inventory.InvalidInventory, OSError, ValueError):
@@ -6517,6 +6531,56 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
         return outcome(owner.session_id, target, stdout, stderr, code)
     except (AccountsError, inventory.InvalidInventory, OSError, ValueError) as error:
         return _record_hand_refusal(session, target, MoveRefused(str(error)), dry_run=dry_run)
+
+
+def _pane_move_worker(session: str, target: str) -> staff.StaffRow | None:
+    """Find a worker that only the pane move can move: its target is a Codex account or its change of program is open."""
+    from scripts.production import staff
+
+    try:
+        record = staff.local_snapshot()
+    except staff.StaffAbsent:
+        return None
+    member = record.by_member_reference(session)
+    rows = [member] if member is not None else [row for row in record.rows if row.name == session]
+    workers = [row for row in rows if base_kind(row.kind) == "worker"
+               and (_label_is(target, "codex") or moves.has_open_family_switch(row.id))]
+    if workers and len(rows) > 1:
+        raise AccountsError(f"{session} names multiple members: " + ", ".join(row.id for row in rows))
+    return workers[0] if workers else None
+
+
+@settings_report_scope()
+def _move_pane_worker(row: staff.StaffRow, target: str, *, dry_run: bool, why: str,
+                      account_config: conf.ConfigRead) -> MoveStarted | MoveStartFailed | MoveDryRun | MoveRefused:
+    """Move one worker as a move of all workers does."""
+    from scripts.production import development_roles, session_staff, staff
+
+    record = staff.local_snapshot()
+    now = datetime.now(timezone.utc)
+    notices: tuple[str, ...] = ()
+    if _label_is(target, "codex"):
+        if session_staff.worker_family(record, row.id) != "codex" and not moves.has_open_family_switch(row.id):
+            raise AccountsError(f"{row.name} runs Claude. Use agents set-model to change its program.")
+        if not development_roles.is_test_kind(row.kind) and (role := _workers_role_refusal(target)):
+            return _record_hand_refusal(row.id, target, role, dry_run=dry_run)
+        _ = _codex_move_target(target)
+        credit = _codex_target_credit_block(target, now)
+        if isinstance(credit, CreditsOffTarget):
+            raise AccountsError(credit.reason)
+    else:
+        checked = check_move_target(target, now, repair=not dry_run, account_config=account_config)
+        if isinstance(checked, MoveRefused):
+            return _record_hand_refusal(row.id, target, checked, dry_run=dry_run)
+        notices = checked.notices
+    pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
+    if dry_run:
+        preview = _worker_move_preview(pane_moves, row, record, target, why) or "nothing to move"
+        return MoveDryRun(row.id, (*notices, f"{row.name}: {preview}"))
+    with _worker_moves_run():
+        result = _move_worker_row(pane_moves, row, record, target, why or "by hand", cause="by hand", user_command=True)
+    stdout, stderr, code = _move_output((result,), notices)
+    return (MoveStartFailed if code else MoveStarted)(row.id, target, stdout, stderr, code)
 
 
 def _codex_move_target(label: str) -> SelectableCodexAccount:
@@ -12408,7 +12472,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                                    alerts=options.alerts, account_config=account_config, initiator=move_initiator)
             else:
                 if not options.label or options.source or options.target or options.cause or options.user_command:
-                    raise AccountsError("move requires <session-id|name> <claudeN>")
+                    raise AccountsError("move requires <session-id|name> <account>")
                 moved = move(options.session, options.label, dry_run=options.dry_run, why=options.why, alerts=options.alerts, account_config=account_config)
             if isinstance(moved, MoveRefused):
                 print(moved.reason, file=sys.stderr)

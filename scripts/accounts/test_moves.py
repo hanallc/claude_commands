@@ -4320,8 +4320,8 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             self.assertEqual((payload["group"], payload["target"]), ("units", "claude5"))
         with self.subTest(evidence="staff reads"):
             self.assertEqual([caller for kind, caller in trace.staff_reads if kind == "local"],
-                             ["move_member", "move_member", "configured_launch", "move_member", "move_member",
-                              "move_member", "move_member", "configured_launch", "move_member"])
+                             ["move_member", "move_member", "configured_launch", "move_member", "_pane_move_worker",
+                              "move_member", "move_member", "move_member", "configured_launch", "move_member"])
             self.assertEqual(sum(kind == "initial" for kind, _ in trace.staff_reads), 25, trace.staff_reads)
         with self.subTest(evidence="latest requests"):
             group_request, hand_request = trace.requests

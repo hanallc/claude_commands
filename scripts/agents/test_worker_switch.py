@@ -270,6 +270,49 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             _ = self.check_group_move(source, "codex2", 1)
         self.assertEqual(len(self.prompts), 1)
 
+    def test_the_move_of_one_worker_finishes_its_stopped_switch(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            self.stop_switch(source, "codex", "_reserve_profile_destination")
+            other = accounts.move(source.name, "codex2")
+            role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", datetime.now(timezone.utc).isoformat()))
+            preview = accounts.move(source.name, "codex2", dry_run=True)
+            result = accounts.move(source.name, "codex2")
+        self.assertEqual(other, accounts.MoveRefused("workers role is codex1; run accounts.py swap workers codex2 to select it"))
+        self.assertEqual(preview, accounts.MoveDryRun(source.id, (
+            f"{source.name}: would end its open switch between Claude and Codex, then move to codex2",)))
+        self.assertIsInstance(result, accounts.MoveStarted, result)
+        self.assertFalse(moves.has_open_family_switch(source.id))
+        self.assertEqual(self.current(source).home, staff.SessionHome(self.fixture.account_home("codex2")))
+        self.assertEqual((self.task(source)["status"], len(self.prompts)), ("active", 1))
+
+    def test_the_move_of_one_codex_worker_uses_the_workers_role(self) -> None:
+        source = self.worker("codex")
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", datetime.now(timezone.utc).isoformat()))
+        with self.connected(source):
+            result = accounts.move(source.name, "codex2")
+        self.assertIsInstance(result, accounts.MoveStarted, result)
+        self.assertEqual(self.current(source).home, staff.SessionHome(self.fixture.account_home("codex2")))
+        self.assertEqual(self.current(source).current_session, source.current_session)
+
+    def test_the_move_of_a_claude_worker_to_codex_without_a_switch_names_set_model(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            result = accounts.move(source.id, "codex2")
+        self.assertEqual(result, accounts.MoveRefused("writer runs Claude. Use agents set-model to change its program."))
+        self.assertEqual(self.fixture.world.requests, [])
+
+    def test_a_move_starts_no_program_for_an_exited_worker_with_a_stopped_switch(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            self.stop_switch(source, "codex", "_reserve_profile_destination")
+            _ = staff.set_hold(source.id, staff.Exited("now", "user", "Fixture exit."))
+            result = self.fixture.move("codex2")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("is still open, and the worker exited. The account move could not finish it: the worker exited", result.stderr)
+        self.assertNotIn("To finish it", result.stderr)
+        self.assertEqual(self.fixture.world.requests, [])
+
     def test_an_account_move_clears_a_switch_that_did_not_change_the_worker(self) -> None:
         source = self.worker("codex")
         with self.connected(source):
@@ -311,9 +354,10 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             _ = staff.set_hold(source.id, staff.Paused("now", "user", "Fixture pause."))
             paused = self.fixture.move("codex2")
         for result, command, reason in ((running, "set-model worker", "the profile move request is in progress"),
-                                        (paused, f"resume {source.name}`", "the worker is paused")):
+                                        (paused, "", "the worker is paused")):
             self.assertEqual(result.returncode, 1)
-            self.assertIn(f"To finish it, run `agents {command}", result.stderr)
+            self.assertIn(f"To finish it, run `agents {command}" if command else "is still open, and the worker is paused.", result.stderr)
+            self.assertNotIn("agents resume", result.stderr)
             self.assertIn(f"The account move could not finish it: {reason}", result.stderr)
         self.assertEqual((moves.read_member_move_claims(source.id), len(self.fixture.world.requests)), (claims, launches))
 

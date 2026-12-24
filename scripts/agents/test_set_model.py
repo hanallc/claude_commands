@@ -2655,7 +2655,7 @@ unit.director=flex
             else:
                 self.assertNotEqual(refused.exit_code, 0, refused.report)
                 reason = refused.report.get("reason", "")
-            self.assertIn("is still open. To finish it, run `agents ", reason)
+            self.assertIn("is still open, and the worker is paused.", reason)
             self.assertEqual(moves.read_member_move_claims(worker.id), claims)
             self.assertEqual(stop_resume.ProfileSwitchJournal.read(path, worker), journal)
             self.assertEqual(stopped, [worker.current_session])
