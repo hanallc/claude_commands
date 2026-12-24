@@ -2210,7 +2210,8 @@ class MemoryFeedTests(MemoryFeedFixture):
                     self.assertEqual(rows[0]["machine_waits"], [
                         memory_feed.MachineWait(machine="natedev", place=1, reason="memory")])
                     if placement_reason:
-                        self.assertEqual(rows[0].get("candidate_reasons"), "mac: the target does not answer")
+                        self.assertEqual(rows[0].get("candidate_reasons"),
+                                         "natedev: memory · mac: the target does not answer")
                     continue
                 route = "mac" if mac_only else "natedev or mac"
                 self.assertEqual([row.get("runs_on") for row in rows], [route, "natedev", "natedev"])
