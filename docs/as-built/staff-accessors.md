@@ -31,6 +31,12 @@ Retirement of a row with unknown duties requires a copy that recognizes those du
 An exit keeps the duties on their current row. An exited row cannot receive duties.
 `staff.can_take_duty(row, duties)` allows a unit, showrunner or producer. A duty in `SHOWRUNNER_DUTIES` allows only a showrunner.
 
+`DELIVERY_FAMILY` names the family of each delivery duty. `staff.can_take_duty` and `staff.move_duty` allow only a unit that runs on that family.
+`models_registry.member_family` gives the family of the unit. An unknown family is refused.
+The JSON row of a holder has the integer `delivery_generation`. The staff writer sets it in the same transaction as each staff edit.
+The first holder gets 1. The number grows by 1 when the duty moves, or when the session, family, account home, machine or exit state of the holder changes.
+Other changes keep the number. A row without a delivery duty has no `delivery_generation`.
+
 `StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). No program writes it yet.
 An absent field means `send.py`. The value `cargo-courier` means that cargo-courier owns the mail for `staff:<id>` of that row.
 Another value gives `UnknownMailboxOwner`, and `session_send.send_argv` then refuses each send that cargo-courier could take, and names the row.
@@ -74,6 +80,8 @@ Review retries if neither recipient can receive the alert.
 | `no-worker-mode-notices` | `accounts.conf` `no_worker_mode_fyi` |
 | `go-copies` | Copies of List Go messages |
 | `change-record-alerts` | Reserved for change record alerts |
+| `claude-delivery` | The unit that delivers urgent messages to Claude sessions (List 6211). No program reads it before the Rust route is on. |
+| `codex-delivery` | The unit that delivers urgent messages to Codex sessions (List 6211). No program reads it before the Rust route is on. |
 | `build-reading-alerts` | The build queue alert for an unreadable memory reading |
 
 `Kind` is `Literal["showrunner", "unit", "worker", "producer", "session"]`.

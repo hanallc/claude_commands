@@ -697,7 +697,7 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None,
                 raise ValueError(f"{reference}: the producer changed before retirement")
             _require_local(row)
             if staff.hand_over_retirement_duties(record, row, duty_to, list_to=to):
-                row = replace(row, duties=())
+                row = staff.without_duties(row)
                 record = staff.authority_snapshot()
             if row.awaits_legacy_removal:
                 _machinery_stop(row)
