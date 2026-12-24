@@ -9,7 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import family_move, list_records, list_settings, staff
+from scripts.production import family_move, list_records, list_settings, proposal_issue, staff
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links.decision_items import file_proposal
 
@@ -25,6 +25,15 @@ def configured_keeper() -> staff.StaffRow:
 
 def use_moved_route(keeper: staff.StaffId) -> None:
     list_settings.write_routes(list_records.folder(keeper), {FAMILY: list_settings.Route.MOVED})
+
+
+def write_old_decision(path: Path, owner: staff.StaffId, *fields: str) -> None:
+    """Write an open decision in the old form."""
+    path.parent.mkdir(parents=True)
+    lines = ("---", "tags: [issue, proposal, style]", "status: open", "proposal_id: P51", f"production_id: {owner}",
+             f"proposed_by: {owner}", *fields, "---", "Parent: original", proposal_issue.GENERATED_START,
+             proposal_issue.GENERATED_END)
+    _ = path.write_text("\n".join(lines) + "\n")
 
 
 def move_to_list(paths: Iterable[Path], owner: staff.StaffId, keeper: staff.StaffId) -> tuple[Path, ...]:

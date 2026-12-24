@@ -2553,6 +2553,8 @@ def main(argv: list[str]) -> int:
         style_ledger.load_action_modules("review_links.decision_items", "review_links.list_page")
     if args.command == "complete":
         style_ledger.load_action_modules("prioritize.renumber")
+    if args.command in ("file", "migrate", "reopen", "withdraw", "follow", "complete"):
+        style_ledger.load_decision_modules()
     times = FilingTimes(started) if args.command == "file" else None
     try:
         source = (style_ledger.preview_ledger(args.repo) if args.command in ("migrate", "reopen", "withdraw", "follow", "drop-duplicates")

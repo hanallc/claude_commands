@@ -55,7 +55,7 @@ from scripts.production import record_store, staff, the_list, unit_names
 from scripts.review_links import decision_items, review_items
 from scripts.review_links.decision_items import file_proposal
 
-from scripts.style.moved_proposals_test_support import configured_keeper, move_to_list, use_moved_route
+from scripts.style.moved_proposals_test_support import configured_keeper, move_to_list, use_moved_route, write_old_decision
 from scripts.style.style_reader_test_support import python_reader
 
 
@@ -942,6 +942,33 @@ class StyleProposalsTests(unittest.TestCase):
                 run = run_import_check(self.repo, *action)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def moved_decision(self, ledger: style_ledger.Ledger, finding: style_ledger.HeldFinding, keeper: staff.StaffId,
+                       owner: staff.StaffId) -> tuple[Path, Path]:
+        """Move the decision file of a finding to its List item. The ledger keeps the path of the file."""
+        path = self.root / "rust/hanadocs/issues/names.md"
+        write_old_decision(path, owner, f"style_rule: {finding.rule}", f"style_rule_blob: {finding.rule_blob}", "style_crate: alpha")
+        ledger.file_held(finding.finding_id, path)
+        item, = move_to_list((path,), owner, keeper)
+        return path, item
+
+    def test_long_actions_load_the_modules_of_the_moved_route_before_the_ledger(self) -> None:
+        keeper = self.configure_list_keeper().id
+        owner = proposal_issue.staff_reference("sample-style", "showrunner").id
+        with self.ledger() as ledger, redirect_stdout(io.StringIO()):
+            finding = self.hold(ledger)
+            path, _ = self.moved_decision(ledger, finding, keeper, owner)
+            _ = self.hold(ledger, line=2)
+        folder = ("--proposals", str(path.parent))
+        for action in (
+            ("follow", *folder), ("withdraw", *folder), ("file", *folder, "--parent", owner), ("reopen", "--all"),
+            ("held", "built", "--id", finding.finding_id, "--commit", self.tip), ("complete",),
+        ):
+            if action[:2] == ("held", "built"):
+                _ = proposal_issue.approve(path, {"unit": "names"}, "user", owner, date(2026, 11, 17))
+            with self.subTest(action=action[:2]):
+                run = run_import_check(self.repo, *action)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_style_retry_files_the_missing_list_report_before_the_finding(self) -> None:
         keeper = self.configure_list_keeper()
         with (self.ledger() as ledger,
@@ -1224,15 +1251,9 @@ class StyleProposalsTests(unittest.TestCase):
     def test_moved_decision_uses_the_item_for_completion_and_the_old_path_for_findings(self) -> None:
         keeper = self.configure_list_keeper().id
         owner = proposal_issue.staff_reference("sample-style", "showrunner").id
-        path = self.root / "rust/hanadocs/issues/names.md"
-        path.parent.mkdir(parents=True)
         with self.ledger() as ledger, redirect_stdout(io.StringIO()):
             finding = self.hold(ledger)
-            _ = path.write_text("---\ntags: [issue, proposal, style]\nstatus: open\nproposal_id: P51\n"
-                + f"production_id: {owner}\nproposed_by: {owner}\nstyle_rule: {finding.rule}\n"
-                + f"style_rule_blob: {finding.rule_blob}\nstyle_crate: alpha\n---\nParent: original\n")
-            ledger.file_held(finding.finding_id, path)
-            item, = move_to_list((path,), owner, keeper)
+            path, item = self.moved_decision(ledger, finding, keeper, owner)
             original = path.read_bytes()
             self.assertEqual(style_proposals.decision_parent(item), "original")
             saved, = style_proposals.issue_findings(ledger, item)

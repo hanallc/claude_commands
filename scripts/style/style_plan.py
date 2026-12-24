@@ -4883,6 +4883,7 @@ def main(argv: list[str]) -> int:
     args = cast(PlanArguments, parser.parse_args(argv))
     if args.command in ("next-phase", "gate", "split"):
         style_ledger.load_action_modules("style.coverage_report", "direct.phase_reservation", "berth.work_name", "lib.scratch")
+        style_ledger.load_decision_modules()
     if args.command == "next-phase":
         style_ledger.load_action_modules("prioritize.renumber", "whoami.quota_state")
     elif args.command == "gate":
