@@ -1920,7 +1920,14 @@ If the move fails, the row shows **Not moved:** and the reason.
 For **Remove**, the words are **Removing** and **Not removed:**. Click the reason to open the window with the saved choices.
 The text goes away when a different move changes the row.
 A move of all test workers shows these words beside the **Next** button of the workers.
-The row shows **Pending** while the controller has no final result.
+After a move with **Now**, the row shows **Pending:** and the reason while the controller has no final result.
+Click the reason to repeat the same move. A timed move that is pending shows only **Pending**.
+For one session, the reason goes away in each of these cases:
+
+- The saved receipt has a final result.
+- The session has a newer receipt.
+- The row shows a profile or an account that is not the first value and not the target. For **Remove**, only the account counts.
+
 If the page got no answer, the next read of the moves shows if the server has the request.
 The server sends a fault to the `save-faults` duty only for an error that is not a refusal. A good move closes the fault.
 The page service does not restart for new code while a move runs. A stop of the service ends the move.

@@ -5883,7 +5883,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with server.staff_read_scope():
                 payload = console.accounts_move_data()
                 payload["moves"] = server.profile_moves.current(
-                    runs, cast(list[dict[str, object]], payload["members"]), cast(list[dict[str, object]], payload["roles"]))
+                    runs, cast(list[dict[str, object]], payload["members"]), cast(list[dict[str, object]], payload["roles"]),
+                    cast(list[dict[str, object]], payload["receipts"]))
                 registry = models_registry.registry_path()
                 try:
                     host = next_moves.profile_registry_host()

@@ -263,6 +263,8 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
                      else "failed" if status == "rolled back" else "pending")
             row.update(state=state, operation_id=item["operation_id"] or report.get("operation_id", ""),
                        request_id=request_id or report["request_id"], preview_id=preview_id)
+            if state == "pending" and status == "confirmed" and not item["reason"]:
+                row["reason"] = "The result does not prove the requested profile and account."
             if proved:
                 row["proof"] = dict(profile=desired, account=observed_account, revision=revision)
             if target is not None:

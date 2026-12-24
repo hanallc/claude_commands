@@ -7550,6 +7550,21 @@ window.fetch=async(path,options)=>{
   check(field('[data-pilot-model]').value.includes('opus') && !hint().includes('sonnet'),
    'A new window shows the current default, not the target of an open move.');
   field('[data-move-cancel]').click();
+  const openMove={scope:{group:'producers',member:'producer-1'},target:{account:'claude2',profile:'claude:sonnet:xhigh'},
+   request_id:'open-member',state:'pending'};
+  runs=[{...openMove,reason:'The pane shows a different model.'}];
+  receipts=[{...getRows(openMove)[0],...openMove,preview_id:'open-member-preview',operation_id:'open-member-op'}];
+  await refreshMoves();
+  document.querySelector('[data-role-toggle=producer]').click();
+  const memberMark=()=>document.querySelector('[data-profile-member=producer-1] [data-move-member-mark]');
+  check(memberMark()?.textContent==='Pending: The pane shows a different model.','The session row shows why its move waits.');
+  const asked=requests.length;
+  memberMark().click();await flush();
+  check(dialog.open && field('[name=target][value=claude2]').checked,'The pending text of a session opens the same choices.');
+  field('[data-move-submit]').click();await flush();
+  check(requests.length===asked+1 && submits.at(-1).request_id==='open-member' &&
+   submits.at(-1).preview_id==='open-member-preview','Save repeats the open move and starts no second move.');
+  await flush();
   receipts=[];
   previewFields={actual_account:'codex2'};
   await open('impl');
