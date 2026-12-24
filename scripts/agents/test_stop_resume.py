@@ -12522,6 +12522,7 @@ class MoveNowTests(unittest.TestCase):
                 alert = args[0]
                 assert isinstance(alert, RenderedPush)
                 self.assertEqual(alert.values["title"], "Some sessions still need to move")
+                self.assertEqual(alert.sender, "accounts")
 
             check_alert(push.call_args.args)
         elif proof in ("target", "other message", "compaction") or delay is not None:

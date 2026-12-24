@@ -5832,7 +5832,7 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
     if not pending:
         return
     names = list(pending.values())
-    push = render("alert.decision", sender="shutdown", title="Some sessions still need to move",
+    push = render("alert.decision", sender="accounts", title="Some sessions still need to move",
                   action=f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.",
                   body=f"These sessions did not finish their move {destination}: " + ", ".join(names) + ".")
     try:
