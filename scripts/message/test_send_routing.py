@@ -4961,11 +4961,13 @@ class PaneWorkerMessageTests(unittest.TestCase):
 
         def stop_tries(text: str) -> int:
             # The timer read the staff before the worker returned.
+            authority.return_value = staff.StaffSnapshot((holder,))
             send.check_result_timers()
             entry, = send.read_queue(queue)
             self.assertTrue(entry.get("tries_stopped"))
             return len(text)
 
+        authority.return_value = staff.StaffSnapshot((holder, worker))
         reader = send.CodexQueueOwner(str(worker.current_session))
         with redirect_stdout(io.StringIO()) as printed, mock.patch.object(printed, "write", side_effect=stop_tries):
             self.assertIn("Result: PASS", send.pending(reader, emit=True))
@@ -4979,14 +4981,10 @@ class PaneWorkerMessageTests(unittest.TestCase):
     def test_a_result_stays_if_the_timer_stops_the_tries_during_the_arrival_warning(self) -> None:
         worker, queue, _ = self.result_without_readers(self.row)
         _ = send.deliver_kept(worker.id)
-        receipt = "kept:fixture-arrival"
-        with send.locked():
-            row, = send.result_rows_locked(queue)
-            assert isinstance(row, send.ReadableQueueRow)
-            row.message["kept_receipt"] = receipt
-            send._rewrite_queue(queue, [send._new_queue_row(row.message)])  # pyright: ignore[reportPrivateUsage]
+        entry, = send.read_queue(queue)
         with send.key_states() as states:
-            states[receipt] = {"last": {}, "arrival": codex_daemon.encode_arrival(
+            # An earlier try sent the message and stopped before it saved the warning.
+            states[entry.get("kept_receipt", "")] = {"last": {}, "arrival": codex_daemon.encode_arrival(
                 codex_daemon.UnknownClient("scan timeout", "codex-impl"))}
 
         def stop_tries(*_arguments: object, **_options: object) -> bool:
