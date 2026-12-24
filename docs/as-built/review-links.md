@@ -6122,6 +6122,7 @@ The next Kill dialog of that run shows typed words, and the words of a Kill that
 This is also true after a reload. The dialog of another run does not show them.
 An accepted Kill removes its sent words. Other stored words stay until the tab closes.
 A returned picture goes back only to the dialog of its own run. When the box holds another run, the picture waits for the next dialog of its run.
+A reload removes a waiting picture.
 A 202 or a server error keeps the entry. Only a marked result ends a result read.
 The page receives the final reply while the outbox confirms it in the background.
 Confirmation ends on success or a 404 with a hold outcome.

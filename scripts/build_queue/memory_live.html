@@ -4943,8 +4943,10 @@ document.addEventListener("click", event => {
   }
   const sent = sentKillWords.findLast(([run]) => run === reference)?.[1].words;
   $("kill-words").value = notify ? killWords.get(reference) ?? sent ?? "" : "";
-  killPictures.get(reference)?.();
-  killPictures.delete(reference);
+  if (notify) {
+    killPictures.get(reference)?.();
+    killPictures.delete(reference);
+  }
   killConfirmation = {reference, rowTip, offer, token: killInfo.token, outside: Boolean(outside)};
   control.setAttribute("aria-expanded", "true");
   hideTip();
