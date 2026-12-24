@@ -208,7 +208,7 @@ from scripts.message import rca  # noqa: E402
 from scripts.message import repeat_guard  # noqa: E402
 from scripts.notify import silence  # noqa: E402
 from scripts.notify.push_reference import PushIdentity
-from scripts.lib.user_zone import user_zone  # noqa: E402
+from scripts.lib.user_zone import shown_time, user_zone  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionRefused, ActionRequired, ActionUnstated,
                          UserAction, NoActionRequired, action_conflicts, named_places, notification_message,
@@ -17224,6 +17224,9 @@ class UnreadScan:
     enqueued: dict[str, str] = field(default_factory=dict)
     received: list[str] = field(default_factory=list)
     damage: list[str] = field(default_factory=list)
+    times: dict[str, str] = field(default_factory=dict)
+    # The time of the last record that the scan read.
+    at: str = ""
 
     def lines(self, source: Path) -> Generator[bytes]:
         stream = (transcripts.transcript_lines(source, offset=self.offset) if self.offset
@@ -17244,7 +17247,7 @@ class UnreadScan:
 
 
 def unread_peers(previous: str, current: str, owner: str, damage: list[str], checkpoint: Path, *,
-                 live: bool = False) -> list[Message]:
+                 live: bool = False, restarted: datetime | None = None) -> list[Message]:
     """Only evidence for the same message can confirm receipt."""
     scans: dict[str, UnreadScan] = {}
     try:
@@ -17255,29 +17258,75 @@ def unread_peers(previous: str, current: str, owner: str, damage: list[str], che
             enqueued = as_dict(record.get("enqueued"))
             received = as_list(record.get("received"))
             damaged = as_list(record.get("damage"))
+            times = as_dict(record.get("times"))
             if (type(offset) is not int or offset < 0 or type(number) is not int or number < 0
                     or not isinstance(record.get("enqueued"), dict)
                     or not isinstance(record.get("received"), list) or not isinstance(record.get("damage"), list)
-                    or not all(isinstance(text, str) for text in (*enqueued.values(), *received, *damaged))):
+                    or not all(isinstance(text, str)
+                               for text in (*enqueued.values(), *received, *damaged, *times.values()))):
                 raise ValueError("Invalid scan position")
             scans[key] = UnreadScan(offset, number, cast(dict[str, str], enqueued),
-                                    cast(list[str], received), cast(list[str], damaged))
+                                    cast(list[str], received), cast(list[str], damaged), cast(dict[str, str], times),
+                                    as_str(record.get("at")))
     except FileNotFoundError:
         pass
     except (ValueError, TypeError):
         scans.clear()
     try:
-        return scan_unread_peers(previous, current, owner, damage, scans, live=live)
+        return scan_unread_peers(previous, current, owner, damage, scans, live=live, restarted=restarted)
     except TimeoutError:
         write_atomic(checkpoint, json.dumps({key: asdict(scan) for key, scan in scans.items()}), new_file_mode=0o600)
         raise
 
 
+UNREAD_NOTE = "The previous session did not read this message"
+
+
+def _with_unread_note(message: Message, at: str) -> Message:
+    """An old order must not look new. The Sent line has no date."""
+    if message.text.startswith(UNREAD_NOTE):
+        return message
+    day = ""
+    with suppress(ValueError):
+        day = f" of {shown_time(datetime.fromisoformat(at), labeled=True)}"
+    note = f"{UNREAD_NOTE}{day}. Check that it still applies before you act."
+    return replace(message, text=f"{note}\n{message.text}")
+
+
+def _recovered_until_path(owner: str) -> Path:
+    return queue_path(owner).with_suffix(".recovered")
+
+
+def recovered_until(owner: str, session: str) -> str:
+    """The last restart of this session whose lost messages are in the mailbox."""
+    try:
+        saved = as_dict(loads(_recovered_until_path(owner).read_text()))
+        at = as_str(saved.get("until"))
+        return _transcript_time(datetime.fromisoformat(at)) if at and saved.get("session") == session else ""
+    except (OSError, ValueError):
+        # A new search of the full transcript can only repeat a message.
+        return ""
+
+
+def save_recovered_until(owner: str, session: str, restarted: datetime) -> None:
+    until = _transcript_time(restarted)
+    if until > recovered_until(owner, session):
+        write_atomic(_recovered_until_path(owner), json.dumps({"session": session, "until": until}))
+
+
+def _transcript_time(at: datetime) -> str:
+    return at.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str],
-                      scans: dict[str, UnreadScan], *, live: bool = False) -> list[Message]:
+                      scans: dict[str, UnreadScan], *, live: bool = False,
+                      restarted: datetime | None = None) -> list[Message]:
+    """Skip messages that an earlier recovery saved, and messages that the process of `restarted` holds."""
     pending: dict[str, Message] = {}
     received: set[str] = set()
-    for session in (previous, current):
+    since = recovered_until(owner, previous)
+    end = _transcript_time(restarted) if restarted else ""
+    for session in dict.fromkeys((previous, current)):
         operation_deadline.check()
         sources = unread_sources(session)
         if session == previous and not sources:
@@ -17296,17 +17345,20 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
                 if row is None:
                     detail = f"{source}:{scan.number + 1}: skipped a damaged transcript record."
                     print(detail, file=sys.stderr)
-                    if session == previous and possible_peer_enqueue(line):
+                    if session == previous and scan.at >= since and possible_peer_enqueue(line):
                         if line.endswith(b"\n"):
                             scan.damage.append(detail)
                         elif not live:
                             # The next scan reads an incomplete final record again.
                             damage.append(detail)
                     continue
+                at = scan.at = as_str(row.get("timestamp")) or scan.at
                 match row:
                     case {"type": "queue-operation", "operation": "enqueue", "content": str(item)}:
-                        if session == previous and (message := transcript_peer(item, owner)):
+                        if (session == previous and at >= since and (not end or at < end)
+                                and (message := transcript_peer(item, owner))):
                             scan.enqueued[message.delivery_id] = item
+                            scan.times[message.delivery_id] = at
                         continue
                     case {"type": "queue-operation", "operation": "remove" | "popAll", "content": content}:
                         pass
@@ -17325,7 +17377,7 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
             received.update(scan.received)
             for tag, item in scan.enqueued.items():
                 if message := transcript_peer(item, owner):
-                    pending[tag] = message
+                    pending[tag] = _with_unread_note(message, scan.times.get(tag, ""))
         if not pending.keys() - received:
             return []
     return [message for tag, message in pending.items() if tag not in received]
@@ -17336,7 +17388,7 @@ class InvalidUnreadRequest(ValueError):
 
 
 def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[str], checkpoint: Path, *,
-                live: bool = False) -> None:
+                live: bool = False, restarted: datetime | None = None) -> None:
     membership = staff.authority_snapshot()
     if membership.completeness is staff.StaffCompleteness.INCOMPLETE:
         raise staff.StaffUnreadable("The staff authority snapshot is incomplete.")
@@ -17344,7 +17396,7 @@ def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[s
     if member is None:
         raise InvalidUnreadRequest(f"Cannot find the current session for {identity}")
     owner = staff_queue_key(identity)
-    messages = unread_peers(previous, member.current_session, owner, damage, checkpoint, live=live)
+    messages = unread_peers(previous, member.current_session, owner, damage, checkpoint, live=live, restarted=restarted)
     if not messages:
         return
     path = queue_path(owner)
@@ -17439,6 +17491,18 @@ def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], 
             return True
         case ["--damage", str(detail)]:
             damage.append(detail)
+            return True
+        case ["--restarted", str(at)]:
+            try:
+                restarted = datetime.fromisoformat(at)
+            except ValueError as error:
+                raise InvalidUnreadRequest(str(error)) from error
+            try:
+                keep_unread(identity, previous, damage, checkpoint, live=True, restarted=restarted)
+            except MissingPreviousTranscript as error:
+                raise InvalidUnreadRequest(str(error)) from error
+            # The stopped process can write no more messages.
+            save_recovered_until(staff_queue_key(identity), previous, restarted)
             return True
         case ["--after-exit", str(detail)]:
             damage.append(detail)

@@ -20,6 +20,7 @@ from unittest import mock
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import queue_place as queue, step_estimator
 from scripts.lib import build_folders
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.waiter_memory_test_support import assert_waiter_memory, child_named, sampled
 from scripts.lint.memory_test_support import admission_configuration_fixture
@@ -61,7 +62,7 @@ class ShellPlace:
         program = program.replace("RECORD", shlex.quote(str(self.record)))
         lines = [f"command=(sh -c {shlex.quote(program)})", f"record={self.record}",
                  f"sidecar={self.folder / 'program.cgroup'}", f"peak_file={root / 'program.max'}",
-                 f"wave_file={root / 'program.wave'}", "sample_seconds=0.05", "wave_seconds=60"]
+                 f"wave_file={root / 'program.wave'}", "sample_seconds=0.05", "stop_seconds=1", "wave_seconds=60"]
         _ = (self.folder / queue.SHELL_WAIT_STATE).write_text("\n".join(lines) + "\n")
 
     def start(self) -> subprocess.Popen[bytes]:
@@ -103,6 +104,25 @@ class ShellWaitTests(unittest.TestCase):
                     time.sleep(0.02)
                 holder.send_signal(signal.SIGTERM)
                 _ = holder.wait(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(place.ending(), ["stopped", "TERM"])
+
+    def test_a_stop_ends_the_wait_for_a_program_that_does_not_publish(self) -> None:
+        with TemporaryDirectory() as folder:
+            started = Path(folder) / "started"
+            pid = shlex.quote(str(started))
+            place = ShellPlace(Path(folder), f"echo $$ > {pid}.tmp; mv {pid}.tmp {pid}; exec sleep {TEST_HANG_GUARD_SECS}")
+            with place.start() as holder:
+                deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                program = open_descendant_pidfd(int(started.read_text()))
+                try:
+                    holder.send_signal(signal.SIGTERM)
+                    _ = holder.wait(timeout=TEST_HANG_GUARD_SECS)
+                finally:
+                    # The stand-in end program does not stop the program.
+                    signal.pidfd_send_signal(program, signal.SIGKILL)
+                    os.close(program)
             self.assertEqual(place.ending(), ["stopped", "TERM"])
 
     def test_the_holder_and_its_sampler_keep_to_the_wait_memory_limit(self) -> None:
