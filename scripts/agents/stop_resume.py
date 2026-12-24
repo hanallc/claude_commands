@@ -63,7 +63,7 @@ from scripts.agents.profile_switch_journal import (
 )
 from scripts.herdr import launch_records, pane_launch
 from scripts.production import staff
-from scripts.production.development_roles import base_kind, is_test_kind
+from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
 from scripts.production.staff import member_machine as member_machine
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.lib.resume_message import (
@@ -5056,32 +5056,39 @@ def observe_restart_stay(identity: str, pane: str, kind: Literal["claude", "code
         print(f"{identity}: could not schedule the restart stay: {error}", file=sys.stderr)
 
 
-def _failed_test_session(identity: str) -> staff.StaffRow | None:
-    """Return the staff row only if the session has a test kind. An unreadable record keeps the phone alert."""
+def _is_test_session(identity: str, name: str) -> bool:
+    """Read the test name first. A removed row or a replaced conversation has no staff row for the identity.
+
+    An unreadable record keeps the phone alert of a session without a test name.
+    """
+    if is_test_role(name):
+        return True
     try:
-        row = staff.snapshot().by_current_session(identity)
+        row = staff.snapshot().by_member_reference(identity)
     except (staff.StaffUnreadable, ValueError) as error:
         print(f"{identity}: staff anomaly: {error}", file=sys.stderr)
-        return None
-    return row if row is not None and is_test_kind(row.kind) else None
+        return False
+    return row is not None and is_test_kind(row.kind)
 
 
-def _send_test_restart_failure(row: staff.StaffRow, notice: RestartFailureNotice,
-                               quota: accounts.ExhaustedAccount | accounts.AccountHasQuota, key: str) -> bool:
+def _send_test_notice(text: str, key: str) -> bool:
     """Tell the producer of account faults. A live producer never owns a test session."""
     from scripts.production import duty_alert, unrouted_alert
 
-    account = notice["account"]
-    text = f"The {row.kind.replace('_', ' ')} {row.name} did not start on {account}."
-    if isinstance(quota, accounts.ExhaustedAccount):
-        text += f" {account} has 0% of its usage left until {quota.until}."
     try:
         recipient = duty_alert.recipient(staff.Duty.ACCOUNT_FAULTS)
-        unrouted_alert.send_message(recipient.address, "shutdown", recipient.message(text), key=key)
+        unrouted_alert.send_message(recipient.address, "accounts", recipient.message(text), key=key)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        print(f"{row.name}: could not send the test restart notice: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        print(f"accounts: could not send the test session notice: {' '.join(str(error).splitlines())}", file=sys.stderr)
         return False
     return True
+
+
+def _test_restart_text(name: str, account: str, quota: accounts.ExhaustedAccount | accounts.AccountHasQuota) -> str:
+    text = f"The test session {name} did not start on {account}."
+    if isinstance(quota, accounts.ExhaustedAccount):
+        text += f" {account} has 0% of its usage left until {quota.until}."
+    return text
 
 
 def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
@@ -5098,9 +5105,8 @@ def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
     def send(key: str) -> bool:
         account, session = notice["account"], notice["session"]
         exhausted = accounts.exhausted_account(account, datetime.now(timezone.utc))
-        test_session = _failed_test_session(identity)
-        if test_session is not None:
-            return _send_test_restart_failure(test_session, notice, exhausted, key)
+        if _is_test_session(identity, session):
+            return _send_test_notice(_test_restart_text(session or identity, account, exhausted), key)
         if isinstance(exhausted, accounts.ExhaustedAccount):
             return _send_move_push(render("accounts.restart_waits_for_quota", account=account, session=session,
                                           identity=identity, reset=exhausted.until), key)
@@ -6150,6 +6156,7 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
 
     probes = {pane_launch.reference_id(entry) for entry in entries.values() if entry["environment"].get(PROBE_ENV) == "1"}
     pending: dict[str, str] = {}
+    tests: dict[str, str] = {}
     for session, result in batch.results.copy().items():
         if session in batch.alerted or (finished is not None and session not in finished):
             continue
@@ -6166,13 +6173,20 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
         except (OSError, ValueError):
             continue
         if isinstance(current, moves.LatestMoveRequest) and current.request_id == batch.request_id:
-            pending[session] = member.name or "unnamed session"
-    if not pending:
-        return
-    names = list(pending.values())
+            test = member.test_member or is_test_role(member.name.rsplit("/", 1)[-1])
+            (tests if test else pending)[session] = member.name or "unnamed session"
     machine = remote.local_machine()
     group = batch.intent.group if isinstance(batch.intent, moves.FollowGroupAccount) else ""
     destination = f"for {group}" if group else f"to {batch.target}"
+    if tests:
+        text = (f"These test sessions did not finish their move {destination}: {', '.join(tests.values())}. "
+                + f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.")
+        members = sha256("\0".join(sorted(tests)).encode()).hexdigest()
+        if _send_test_notice(text, f"account-move:{batch.request_id}:{members}"):
+            batch.alerted.update(tests)
+    if not pending:
+        return
+    names = list(pending.values())
     push = render("alert.decision", sender="shutdown", title="Some sessions still need to move",
                   action=f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.",
                   body=f"These sessions did not finish their move {destination}: " + ", ".join(names) + ".")
