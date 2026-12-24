@@ -22,9 +22,12 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from scripts.lib import process_group
+
+if TYPE_CHECKING:
+    from scripts.lib import conf
 
 
 class ClaimState(Protocol):
@@ -436,21 +439,45 @@ class ClaimSources:
 SHARED_MAC_HOST = "Mac"
 
 
-def claim_sources(host: str) -> ClaimSources:
-    """A Mac reads the claims of its own target. Each other reader takes the claims of every Mac (List 2782).
-
-    A Mac that `targets` does not name can still hold a claim, so every target with the macOS platform counts.
-    """
+def mac_target_hosts(registry: conf.ConfigRead) -> dict[str, tuple[str, ...]]:
+    """Give the host names of each Mac target."""
     from scripts.build_targets import target_config
     from scripts.buildlog import record
 
-    registry = target_config.read_registry()
+    values = registry.values()
+    return {name: record._target_hosts(values, name) for name in target_config.macos_names(registry)}
+
+
+def own_mac_targets(hosts: Mapping[str, tuple[str, ...]], host: str) -> tuple[str, ...]:
+    """Give the targets of the Mac with this host name."""
+    return tuple(name for name, aliases in hosts.items() if host in aliases and host != SHARED_MAC_HOST)
+
+
+def unconfigured_claim_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
+    """Give each target with saved claims that the registry does not name as a Linux target."""
+    from scripts.build_targets import target_config
+
+    values = registry.values()
+    root = target_config.build_targets_state_root()
+    return tuple(sorted(folder.name for folder in (root.iterdir() if root.is_dir() else ())
+                        if values.get(f"platform.{folder.name}") != "linux"
+                        and any(any((folder / records).glob("*")) for records in ("claims", "lost-mac-fences"))))
+
+
+def claim_sources(host: str) -> ClaimSources:
+    """A Mac reads the claims of its own target. Each other reader takes the claims of every Mac (List 2782).
+
+    A Mac that `targets` or the registry does not name can still hold a claim, so its saved claims count too.
+    """
+    from scripts.build_targets import target_config
+
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
     # An empty name reads the state folder of MAC_TARGET with no registry entry.
-    names = {"" if name == target_config.MAC_TARGET else name: record.target_hosts(name)
-             for name in target_config.macos_names(registry)}
-    own = tuple(name for name, hosts in names.items() if host in hosts and host != SHARED_MAC_HOST)
+    names = {"" if name == target_config.MAC_TARGET else name: hosts
+             for name, hosts in mac_target_hosts(registry).items()}
+    own = own_mac_targets(names, host)
     if not own:
-        return ClaimSources(tuple(names))
+        return ClaimSources(tuple(dict.fromkeys((*names, *unconfigured_claim_targets(registry)))))
     return ClaimSources(own, frozenset(alias for name, hosts in names.items() if name not in own for alias in hosts))
 
 

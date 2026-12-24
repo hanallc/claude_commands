@@ -176,7 +176,7 @@ def local_remote_transport(root: Path) -> Generator[None]:
     repository = Path(__file__).resolve().parents[2]
     tools = root / "remote-tools"
     tools.mkdir(exist_ok=True)
-    _ = copy_helpers(root, *COPY_HELPERS, "config/build_folders.conf")
+    _ = copy_helpers(root, *COPY_HELPERS, "config/build_folders.conf", "config/build_targets.conf")
     ssh = tools / "ssh"
     _ = ssh.write_text(f"#!{sys.executable}\n" + '''from getopt import getopt
 import os

@@ -938,6 +938,7 @@ The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow
 - Tests run nothing on the Mac: stand-in `ssh`, `rsync`, `gh` on `PATH`, state under `MAC_TEST_STATE_DIR`, config under `MAC_TEST_CONFIG`. Tests set these variables for a checkout's scripts; installed scripts refuse to run with either set. A test reaching the footer sets `MAC_TEST_STATE_DIR` too.
 - The Mac stores offload source in the fixed checkout under `~/build`.
   The floor sweep lists the `target` folder of the checkout and removes nothing of its repository.
+  A checkout with no `target` folder also keeps its repository.
   The list line ends `waits for nate's approval`. The trim after a run can remove Cargo groups from that folder.
   The Mac writes step records. Natedev writes call records.
 - Each Mac floor removal that frees space writes one `sweep_trim` row with the `floor take` cause. A whole output removal has the `whole` extent, or `partial` when an entry failed; a trim of a recent repository has `partial`.

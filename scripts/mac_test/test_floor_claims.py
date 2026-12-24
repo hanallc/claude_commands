@@ -116,6 +116,17 @@ class TwoMacClaimTests(unittest.TestCase):
                 self.assertEqual(floor_claims.claim_sources("second-host").targets, ("second",))
                 self.assertEqual(floor_claims.claim_sources("first-host").targets, ("",))
 
+    def test_the_saved_claims_of_a_mac_that_left_the_registry_count(self) -> None:
+        root = self.setUpTwoMacs()
+        for folder in ("left/claims", "fenced/lost-mac-fences", "natedev/claims", "empty/claims"):
+            (root / "targets" / folder).mkdir(parents=True)
+            if not folder.startswith("empty"):
+                _ = (root / "targets" / folder / "claim.json").write_text("{}")
+        for host in ("left-host", "natedev"):
+            with self.subTest(host=host):
+                self.assertEqual(floor_claims.claim_sources(host).targets, ("", "second", "fenced", "left"))
+        self.assertEqual(floor_claims.claim_sources("second-host").targets, ("second",))
+
 
 class LocalClaimReadTests(unittest.TestCase):
     def test_local_only_reads_this_machine_without_ssh(self) -> None:

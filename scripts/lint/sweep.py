@@ -3958,9 +3958,8 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
             continue
         if build_folders.has_mac_mirror_mark(unit):
             # A fixed checkout holds source. Only its target folder is build output.
-            target = unit / "target"
-            if removal_guard.is_real_directory(target):
-                outputs.append(MacBuildOutput(target, repo.name, MacOutputLocation.FIXED_CHECKOUT, build))
+            # A checkout with no target folder still keeps its repository.
+            outputs.append(MacBuildOutput(unit / "target", repo.name, MacOutputLocation.FIXED_CHECKOUT, build))
             continue
         for folder in mac_child_directories(unit):
             form = build_folders.parse_resolved_form(folder, build)
@@ -7375,6 +7374,28 @@ def assess_and_report(args: SweepArguments) -> int:
         BUILD_LIST.reset(token)
 
 
+def this_mac_deletes_build_output(mac_settings: conf.ConfigRead) -> bool:
+    """Read the delete_build_output switch of this Mac. A Mac with an unknown name obeys the switch of every Mac."""
+    from scripts.build_targets import target_config
+    from scripts.buildlog.store import host_name
+    from scripts.mac_test import eligibility
+
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    hosts = floor_claims.mac_target_hosts(registry)
+    values = registry.values()
+    for name in floor_claims.own_mac_targets(hosts, host_name()) or tuple(hosts):
+        file = values.get(f"settings.{name}")
+        if name == target_config.MAC_TARGET:
+            settings = mac_settings
+        elif file:
+            settings = conf.read(Path(file).stem)
+        else:
+            continue
+        if not eligibility.deletes_build_output(settings.values()):
+            return False
+    return True
+
+
 def assess(args: SweepArguments) -> int:
     from scripts.lint import tmp_sweep
 
@@ -7383,6 +7404,9 @@ def assess(args: SweepArguments) -> int:
         try:
             with conf.diagnostics(report=False):
                 mac_settings = conf.read("mac_test")
+                if not dry_run and not this_mac_deletes_build_output(mac_settings):
+                    print("lint sweep: delete_build_output is off for this Mac. The floor only lists.")
+                    dry_run = True
                 cull = MacCullSettings.read(mac_settings)
                 mirror_root = MacMirrorRoot.read(mac_settings)
                 mac_floor, mac_roots = mac_floor_settings(mac_settings, mirror_root=mirror_root)

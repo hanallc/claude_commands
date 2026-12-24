@@ -7342,6 +7342,8 @@ class AdmissionServer:
             names = target_config.macos_names(_provider_configuration().read("build_targets"))
         except (OSError, ValueError):
             return {}
+        for name in self.mac_off_watches.keys() - set(names):
+            self._clear_mac_off_watch(name)
         returned = {name: self._check_mac_off_probe(name) for name in names}
         return {name: reading for name, reading in returned.items() if reading is not None}
 

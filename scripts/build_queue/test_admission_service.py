@@ -4512,9 +4512,13 @@ class LocalHoldPlacementTests(unittest.TestCase):
                                  ["Mac available with build queue turned off\nAsk nate if the Mac switch goes on."])
                 probe_both()
                 self.assertEqual(send.call_count, 2)
-                _ = write_config_fixture(registry, "platform.max=macos\nenabled.mac=off\nenabled.max=on\n")
+                configured = registry.read_text()
+                _ = registry.write_text(configured.replace("platform.max=macos\n", ""))
                 _ = server.run_pass()
-                self.assertEqual(set(server.mac_off_readings), {"mac"})
+                self.assertEqual((set(server.mac_off_watches), set(server.mac_off_readings)), ({"mac"}, {"mac"}))
+                _ = registry.write_text(configured.replace("enabled.mac=off\n", "enabled.mac=on\n"))
+                _ = server.run_pass()
+                self.assertEqual(server.mac_off_readings, {})
 
     def test_an_older_state_with_one_off_switch_reading_loads(self) -> None:
         state = admission_state.ServiceState({}, {}, {}, records.ReadyToStart())
@@ -4522,6 +4526,11 @@ class LocalHoldPlacementTests(unittest.TestCase):
         del older["mac_off_readings"]
         older["mac_off_reading"] = {"kind": "NoMacOffReading"}
         self.assertEqual(admission_state.parse_service_state(json.dumps(older)), state)
+        reading = admission_state.MacOffReading("fixture-mac", 12.0, False)
+        written = cast(dict[str, dict[str, object]], json.loads(wire.encode_record(
+            replace(state, mac_off_readings={"mac": reading}))))
+        older["mac_off_reading"] = written["mac_off_readings"]["mac"]
+        self.assertEqual(admission_state.parse_service_state(json.dumps(older)).mac_off_readings, {"mac": reading})
 
     def test_service_places_the_named_berth_install(self) -> None:
         from scripts.build_queue import named_machines
