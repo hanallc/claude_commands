@@ -231,7 +231,8 @@ EMPTY_TREE_FOLDERS = 1000
 DARWIN_TEMP_NAME = "CS_DARWIN_USER_TEMP_DIR"
 DELETED_SUFFIX = " (deleted)"
 STATE_ENV = SWEEP_STATE_ENV
-LOG_NAME = "tmp-sweep.jsonl"
+# The old tmp-sweep.jsonl holds the only record of the removals until 2026-11-19. No run writes it.
+LOG_NAME = "tmp-sweep-summary.jsonl"
 NOT_ENDED = "not ended"
 STAMP_NAME = "tmp-sweep.stamp"
 TARGET_DELETES_NAME = "target-deletes.json"

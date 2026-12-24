@@ -2313,6 +2313,16 @@ class LogTests(TmpSweepCase):
         self.assertIn(f"removal list: {entry['removal_list']}", output)
         self.assertEqual((entry["failed"], entry["faults"]), ([], []))
 
+    def test_a_run_does_not_change_the_old_removal_log(self) -> None:
+        text = '{"at": "2026-11-19T03:00:00-05:00", "removed": ["/tmp/claude/old"]}\n'
+        old = write(self.state / "tmp-sweep.jsonl", text)
+        before = old.stat()
+        status, _ = self.run_once()
+        self.assertEqual(status, 0)
+        self.assertEqual(old.read_text(), text)
+        self.assertEqual((old.stat().st_ino, old.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual(len(self.log()), 1)
+
     def test_the_summary_shows_a_run_that_did_not_end(self) -> None:
         def stop(*_arguments: object, **_options: object) -> tmp_sweep.Sweep:
             [entry] = self.log()
