@@ -54,6 +54,7 @@ class InstallCodexAgentsTests(unittest.TestCase):
                 "from pathlib import Path",
                 f"with Path({str(self.ssh_log)!r}).open('a', encoding='utf-8') as log:",
                 "    log.write(json.dumps({'arguments': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')",
+                "print('\\npeer_exit=0')",
             ]) + "\n",
             encoding="utf-8",
         )
@@ -245,6 +246,14 @@ class InstallCodexAgentsTests(unittest.TestCase):
                 )
                 if arguments:
                     self.assertIn(str(self.target), calls[0]["arguments"][-1])
+
+    def test_an_install_that_fails_on_the_mac_or_gives_no_exit_code_fails_here(self) -> None:
+        for output, reason in (("\\npeer_exit=1\\n", "cannot write"), ("", "The Mac printed no exit code.")):
+            with self.subTest(output=output):
+                _ = (self.bin / "ssh").write_text(f"#!/bin/sh\nprintf '{output}'\necho 'cannot write' >&2\n", encoding="utf-8")
+                result = self.run_cli("--machine", "mac")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(reason, result.stderr)
 
     def test_remote_install_runs_without_a_peer_checkout_and_preserves_existing_rules(self) -> None:
         peer_home = self.root / "peer home"

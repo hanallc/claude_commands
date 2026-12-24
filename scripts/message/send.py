@@ -148,7 +148,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping
+from collections.abc import Callable, Container, Generator, Iterable, Mapping, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
@@ -6937,10 +6937,6 @@ def resolve_recipient(
             _print_roster_problems(to, problems, observed, membership)
 
 
-class ClaudeFolderDescriptors(TypedDict, total=False):
-    pass_fds: tuple[int, ...]
-
-
 def run(command: list[str], stdin: str, timeout: float, env: dict[str, str] | None = None,
         cwd: Path | None = None) -> tuple[int | None, str, str]:
     """Run command; (exit code or None on timeout, stdout, stderr).
@@ -6950,18 +6946,8 @@ def run(command: list[str], stdin: str, timeout: float, env: dict[str, str] | No
     """
     timeout = operation_deadline.remaining(timeout)
     grace = kill_grace()
-    inherited: ClaudeFolderDescriptors = {}
-    if isinstance(env, session_folder.ClaudeLaunchEnvironment) and env.pass_fds:
-        # Exclude every descriptor for the message lock, including duplicates.
-        try:
-            shared = (STATE / ".lock").stat()
-        except FileNotFoundError:
-            inherited["pass_fds"] = env.pass_fds
-        else:
-            inherited["pass_fds"] = tuple(fd for fd in env.pass_fds if not os.path.samestat(os.fstat(fd), shared))
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          close_fds=True, text=True, env=env, cwd=cwd, start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1",
-                          **inherited) as process:
+                          close_fds=True, text=True, env=env, cwd=cwd, start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1") as process:
         try:
             out, err = process.communicate(stdin, timeout=timeout)
             return process.returncode, out, err
@@ -8031,6 +8017,15 @@ def _relay_sender_row(stamp: SenderStamp, membership: staff.StaffSnapshot | None
     return member
 
 
+def _shared_relay_account(groups: Container[str]) -> accounts.ClaudeLaunchAccount | accounts.LegacyHomeLaunch:
+    """Use the showrunners account. A long run can hold an account that its team left (List 6204)."""
+    from scripts.accounts import accounts
+
+    if "showrunners" in groups:
+        return accounts.account_for_group_launch("showrunner", resume=False)
+    return _staff_relay_fallback()
+
+
 def _staff_relay_fallback() -> accounts.ClaudeLaunchAccount | accounts.LegacyHomeLaunch:
     from scripts.accounts import accounts
 
@@ -8048,12 +8043,12 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
         membership = staff.StaffSnapshot(())
     member = _relay_sender_row(message.relay_sender_stamp or message.stamp, membership)
     if isinstance(member, NoStaffSender):
-        if os.environ.get("CLAUDE_CONFIG_DIR"):
-            return accounts.account_for_unscoped_launch(os.environ)
         with role_map.stored_role_map():
-            if "showrunners" not in accounts.read_role_map().groups:
+            try:
+                groups = accounts.read_role_map().groups
+            except accounts.AccountsError:
                 return _staff_relay_fallback()
-            return accounts.account_for_group_launch("showrunner", resume=False)
+            return _shared_relay_account(groups)
 
     reading = accounts.read_role_map(fresh=True)
     if not isinstance(reading.provenance, role_map.CurrentRoleMap):
@@ -8067,9 +8062,7 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
         if role == "worker":
             route = reading.workers_claude
             if not isinstance(route, role_map.NamedWorkersClaudeAccount) or datetime.now(timezone.utc) >= route.until:
-                if not os.environ.get("CLAUDE_CONFIG_DIR") and "showrunners" in reading.groups:
-                    return accounts.account_for_group_launch("showrunner", resume=False)
-                return _staff_relay_fallback()
+                return _shared_relay_account(reading.groups)
             selected = accounts.claude_workers_account(route.label)
         else:
             group: role_map.ClaudeGroup = ("units" if role == "unit" else "producers" if role == "producer" else "showrunners")
@@ -8114,7 +8107,6 @@ def relay(message: Message, timeout: float) -> Result:
             # SSH cannot open the Mac keychain. The relay uses the token from gpg-agent.
             try:
                 token_made = mac_fallback_token.prepare_child(env)
-                launch = session_folder.claude_launch(command[1:])
                 relay_env = models_registry.agent_environment(env)
             except mac_fallback_token.TokenDecryptFailed:
                 return RecipientNotReached("queued", f"gpg-agent is cold on {machine()}: run github-warmup there")
@@ -8122,16 +8114,14 @@ def relay(message: Message, timeout: float) -> Result:
                 return RecipientNotReached("failed", f"cannot prepare the relay: {error}")
             command = [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", RELAY_EXEC,
                        str(STATE / "relay_senders"), message.sender, sender_native_id(message.stamp),
-                       claude, *launch.arguments]
-            folder_warnings: list[str] = []
-            folder = resources.enter_context(session_folder.prepare_launch(
-                launch, relay_env, Path.home(), on_publication_held=folder_warnings.append))
+                       *command]
+            helper = resources.enter_context(session_folder.helper_launch(relay_env))
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
             if isinstance(message.acceptance, OrdinarySendAcceptance):
                 raise
             return RecipientNotReached("failed", f"cannot prepare the relay: {error}")
         try:
-            observed = _bound_relay(message, timeout, command, folder, attempt)
+            observed = _bound_relay(message, timeout, command, helper, attempt)
         except DeliveryReservationLost:
             if isinstance(message.direct_relay_claim, DirectRelayClaim):
                 claim_message = replace(message, to=message.direct_relay_claim.recipient)
@@ -8171,8 +8161,7 @@ def relay(message: Message, timeout: float) -> Result:
         try:
             raw = STATE / "relay" / f"{file_name(message.to)}.jsonl"
             raw.parent.mkdir(parents=True, exist_ok=True)
-            trace = "".join(json.dumps({"session_folder": warning}) + "\n" for warning in folder_warnings)
-            write_atomic(raw, trace + out + err)
+            write_atomic(raw, out + err)
         except OSError as error:
             print(f"message relay log: {error}", file=sys.stderr)
     if isinstance(result, CheckedRelayAcceptance):
@@ -10205,6 +10194,9 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
 
 def codex_batch_queue_received(target: CodexBatchQueueTarget, *, timeout: float) -> codex_daemon.BatchReceipt:
     """Read the saved daemon, or the thread transcript when no daemon holds the thread."""
+    if switched_input_key(target["message_id"]) in read_key_states():
+        # A profile switch moved the group from this queue to the queue of the member.
+        return codex_daemon.BatchReceipt.RECEIVED
     if "socket" in target:
         socket_path = Path(target["socket"])
     else:
@@ -10429,6 +10421,8 @@ def _once_uses_staff_receipt(options: Options) -> bool:
     try:
         ownership = _staff_delivery_owner(options, staff.snapshot())
     except staff.StaffUnreadable:
+        return False
+    if isinstance(ownership, staff.OwnerFenced) and not is_test_kind(ownership.owner.row.kind):
         return False
     return isinstance(ownership, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped, staff.OwnerUnproved))
 
@@ -11293,12 +11287,15 @@ def _staff_delivery_owner(options: Options, membership: staff.StaffSnapshot
     elif options.to.startswith(STAFF_PREFIX):
         row = membership.by_id(staff.StaffId(options.to.removeprefix(STAFF_PREFIX)))
     else:
-        if not any(is_test_kind(member.kind) for member in membership.rows):
+        if not any(is_test_kind(member.kind) or isinstance(staff.resolve_owner(membership, member.id), staff.OwnerFenced)
+                   for member in membership.rows):
             return NoStaffRecipient()
         row = resolve_staff_recipient(options.to, membership)
-    if isinstance(row, staff.StaffRow) and is_test_kind(row.kind):
-        return staff.resolve_owner(membership, row.id)
-    return NoStaffRecipient()
+    if not isinstance(row, staff.StaffRow):
+        return NoStaffRecipient()
+    ownership = staff.resolve_owner(membership, row.id)
+    # A live row names its old session while a switch fences it. Keep the message for the new session.
+    return ownership if is_test_kind(row.kind) or isinstance(ownership, staff.OwnerFenced) else NoStaffRecipient()
 
 
 def _resolve_owner_route(owner: staff.StaffOwner, scope: RecipientResolutionScope,
@@ -15579,7 +15576,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     if options.kept_entry and "unread_header" in options.kept_entry:
         header, _, original_id = options.kept_entry["unread_header"].partition(" · Delivery ID: ")
         message = replace(message, sent_header=header, delivery_id=original_id,
-                          kept_batch_text=message.text.endswith(f"Batch receipt: {original_id}"))
+                          kept_batch_text=message.kept_batch_text or message.text.endswith(f"Batch receipt: {original_id}"))
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, resolved.registry, resolved.running)
@@ -17349,20 +17346,73 @@ def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[s
         rows = _read_queue_rows(path)
         saved = {row.message.get("unread_header") for row in rows if isinstance(row, ReadableQueueRow)}
         for message in messages:
-            header = f"{message.sent_header} · Delivery ID: {message.delivery_id}"
-            if header in saved:
-                continue
-            at = now()
-            entry = _queue_entry(message, "Unread in the previous session.", at)
-            entry["stable_recipient"] = owner
-            entry["kept_after_busy"] = True
-            entry["kept_id"] = uuid.uuid4().hex
-            entry["unread_header"] = header
-            entry["kept_notice_at"] = at.timestamp() + delay
-            rows.append(_new_queue_row(entry))
+            header = unread_header(message)
+            if header not in saved:
+                rows.append(_unread_row(message, owner, header, delay))
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_queue(path, rows)
-    review_hold.request_kept_delivery(identity)
+    _ = review_hold.request_kept_delivery(identity)
+
+
+def unread_header(message: Message) -> str:
+    return f"{message.sent_header} · Delivery ID: {message.delivery_id}"
+
+
+def _unread_row(message: Message, owner: str, header: str, delay: float) -> ReadableQueueRow:
+    at = now()
+    entry = _queue_entry(message, "Unread in the previous session.", at)
+    entry["stable_recipient"] = owner
+    entry["kept_after_busy"] = True
+    entry["kept_id"] = uuid.uuid4().hex
+    entry["unread_header"] = header
+    entry["kept_notice_at"] = at.timestamp() + delay
+    return _new_queue_row(entry)
+
+
+def switched_input_key(message_id: str) -> str:
+    return "switched-input:" + message_id
+
+
+def _switched_message(message_id: str, text: str, owner: str, membership: staff.StaffSnapshot) -> Message:
+    """Take the generated header from the queued text. The next delivery writes it again."""
+    header = PEER_HEADER.match(text)
+    stamp: SenderStamp = UnavailableSender()
+    if header:
+        with suppress(ValueError):
+            stamp = read_sender_stamp(header[2])
+    row = _relay_sender_row(stamp, membership)
+    native = sender_native_id(stamp)
+    sender = (header[3] if header and header[3] else row.name if isinstance(row, staff.StaffRow)
+              else "send.py" if native == "unavailable" else native)
+    body = header[1] + text[header.end():] if header else text
+    return Message(owner, sender, body.partition("\n")[0], body, None, sender, stamp=stamp,
+                   sent_header=(header[4] or "") if header else "", delivery_id=text_hash(message_id)[:32],
+                   kept_batch_text=True)
+
+
+def keep_switched_inputs(identity: staff.StaffId, inputs: Iterable[tuple[str, str]]) -> None:
+    """Keep each message ID once for the member. The saved key also settles the receipt of the sender."""
+    owner = staff_queue_key(identity)
+    membership = staff.snapshot()
+    path = queue_path(owner)
+    delay = conf.read("send").number("session_batch_minutes") * 60
+    with locked():
+        rows = _read_queue_rows(path)
+        saved = {row.message.get("unread_header") for row in rows if isinstance(row, ReadableQueueRow)}
+        states = read_key_states(require_readable=True)
+        for message_id, text in inputs:
+            state = states.setdefault(switched_input_key(message_id), {"last": {}})
+            if owner in state["last"]:
+                continue
+            message = _switched_message(message_id, text, owner, membership)
+            header = unread_header(message)
+            if header not in saved:
+                rows.append(_unread_row(message, owner, header, delay))
+            state["last"][owner] = now().isoformat()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_queue(path, rows)
+        write_key_states(states)
+    _ = review_hold.request_kept_delivery(identity)
 
 
 def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], checkpoint: Path) -> bool:

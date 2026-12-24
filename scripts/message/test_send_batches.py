@@ -5487,10 +5487,20 @@ class SendTests(SendFixture):
               mock.patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH"))):
             self.check_timer_account()
 
-    def check_timer_account(self) -> None:
+    def test_send_uses_the_current_account_after_its_team_left_the_account_of_the_run(self) -> None:
+        self.check_timer_account(run_account="claude1")
+
+    def test_send_uses_the_account_of_the_run_when_the_role_map_is_unreadable(self) -> None:
+        self.check_timer_account(run_account="claude3", groups="{")
+
+    def check_timer_account(self, run_account: str = "", groups: str = "") -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Timer report.").outcome, "kept")
         with self.spent_home_relay():
+            if run_account:
+                os.environ["CLAUDE_CONFIG_DIR"] = str(accounts.account_dir(run_account))
+            if groups:
+                write_text_atomic(fixture_groups_file(self.root), groups)
             self.release_producer_batch(at + timedelta(minutes=1))
         delivered, = self.relayed
         self.assertIn("Timer report.", self.batch_text(delivered))

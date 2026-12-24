@@ -31,7 +31,10 @@ class CommandOutput:
 
 class MacStatusMarker(Enum):
     RC = "rc="
+    PEER_EXIT = "peer_exit="
     APPEND_RC = "append rc"
+    # The work of a peer call can print its own rc= line, so the peer call uses a different marker.
+    APPEND_PEER_EXIT = "append peer_exit"
 
 
 class MacReceiptEvidence(Enum):
@@ -66,9 +69,9 @@ def run_mac_command[CaptureFailure](
     *, marker: MacStatusMarker = MacStatusMarker.APPEND_RC, final_marker: bool = False,
 ) -> MacCommandExited | MacCommandUnconfirmed | CaptureFailure:
     """Get the command status from one complete marker in the SSH output."""
-    if marker is MacStatusMarker.APPEND_RC:
-        work = f"(\n{work}\n)\nprintf '\\nrc=%s\\n' \"$?\""
-        marker = MacStatusMarker.RC
+    if marker in (MacStatusMarker.APPEND_RC, MacStatusMarker.APPEND_PEER_EXIT):
+        marker = MacStatusMarker.RC if marker is MacStatusMarker.APPEND_RC else MacStatusMarker.PEER_EXIT
+        work = f"(\n{work}\n)\nprintf '\\n{marker.value}%s\\n' \"$?\""
     reply = capture([*ssh, work])
     if isinstance(reply, subprocess.CompletedProcess):
         completed = cast(subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes], reply)
@@ -101,6 +104,14 @@ def read_mac_status(ssh_status: int, stdout: str, stderr: str, *,
                 return MacCommandExited(code, stdout, stderr, "\n".join(lines))
             receipt = MacReceiptEvidence.TRANSPORT_FAILED_AFTER_SUCCESS
     return MacCommandUnconfirmed(ssh_status, receipt, stdout, stderr)
+
+
+def failure_line(result: MacCommandExited | MacCommandUnconfirmed) -> str:
+    """Say in one line why the command did not succeed."""
+    error = next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()), "")
+    if isinstance(result, MacCommandUnconfirmed) and result.ssh_status == 0:
+        return f"the exit code is {result.receipt.value}" + (f"; {error}" if error else "")
+    return error or f"exit {result.status if isinstance(result, MacCommandExited) else result.ssh_status}"
 
 
 def recover_smoke_over_ssh(host: str, episode: str) -> int:

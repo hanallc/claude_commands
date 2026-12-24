@@ -1992,7 +1992,7 @@ def validate_review_keys(keys: tuple[str, ...]) -> None:
         validate_one_line(key, "review key")
 
 
-def _validate_ask(ask: Ask) -> None:
+def validate_ask(ask: Ask) -> None:
     if ASK_ID.fullmatch(ask.ask_id) is None or ask.kind not in AskKind:
         raise ListError("invalid List ask")
     validate_one_line(ask.what, "ask what")
@@ -2033,7 +2033,7 @@ def _validate_ask(ask: Ask) -> None:
 
 def _validate_asks(asks: tuple[Ask, ...]) -> None:
     for ask in asks:
-        _validate_ask(ask)
+        validate_ask(ask)
     if len({ask.ask_id for ask in asks}) != len(asks):
         raise ListError("an ask id must occur only once")
 
@@ -2088,7 +2088,7 @@ def _read_ask(value: object) -> Ask:
     status = _read_ask_status(state, text, fields)
     ask = Ask(text["ask_id"], kind, text["what"], text["why"], staff.StaffId(text["target"]),
               fields["config"], required_time(text["opened"]), details, status)
-    _validate_ask(ask)
+    validate_ask(ask)
     return ask
 
 

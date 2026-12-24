@@ -208,7 +208,7 @@ KEY_FOOTER = b"\n}\n"
 LARGE_KEY_FILE = 1024 * 1024
 APPEND_KEY_CHANGES = False
 KEY_RETENTION = timedelta(days=7)
-EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:")
+EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:", "switched-input:")
 FINISHED_FIELDS = frozenset(("last", "pending", "once_accepted", "once_confirmed"))
 
 
