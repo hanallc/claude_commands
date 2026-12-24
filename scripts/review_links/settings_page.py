@@ -663,7 +663,7 @@ function connectSettingsSlider(root){
  const drawMarks=()=>{tick.hidden=caption.hidden=slider.value===slider.live;};
  slider.input.addEventListener('input',drawMarks);
  slider.setValue=value=>{setValue(value);drawMarks();};
- slider.setLive=(value,note)=>{setLive(value,note);drawMarks();};
+ slider.setLive=value=>{setLive(value);drawMarks();};
  drawMarks();
  return slider;
 }
@@ -749,8 +749,7 @@ UNLOCK_SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''
    if(read===newestRead) location.reload();
   }
  });
- pageSettingControls.connectGo(go,slider,null,()=>({
-  summary:'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.'
- }));
+ pageSettingControls.connectGo(go,slider,()=>
+  'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.');
 })();
 '''
