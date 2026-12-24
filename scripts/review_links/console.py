@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import StrEnum
+from enum import Enum, StrEnum, auto
 from hashlib import sha256
 import hashlib
 import html
@@ -28,7 +28,7 @@ from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
     change_page, console_down, console_theme, for_you, new_item_dialog, page_frame, quota_badge, review_link,
-    review_legacy, review_submissions, save_outbox,
+    review_legacy, review_submissions, save_outbox, waiting_presses,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
 from scripts.for_you.action import FOR_YOU_QUERY
@@ -567,8 +567,13 @@ class NewsRequest:
         return cast(T, self.results[function])
 
 
+class PageNotRead(Enum):
+    """The page exists, but its items have no result yet."""
+    NO_RESULT = auto()
+
+
 # A page's items function names the items that wait on the page, such as its waiting changes.
-ItemsFunction = Callable[[NewsRequest], frozenset[str]]
+ItemsFunction = Callable[[NewsRequest], frozenset[str] | PageNotRead]
 
 
 @dataclass(frozen=True)
@@ -660,13 +665,13 @@ def resolve_items(key: str, reference: str) -> ItemsFunction:
     return cast(ItemsFunction, function)
 
 
-type NewsItemSets = Mapping[str, frozenset[str]]
+type NewsItemSets = Mapping[str, frozenset[str] | PageNotRead]
 
 
 def read_news_items(root: Path, pages: tuple[ConsolePage, ...]) -> NewsItemSets:
     """Collect the waiting item keys for each available page."""
     request = NewsRequest(root)
-    item_sets: dict[str, frozenset[str]] = {}
+    item_sets: dict[str, frozenset[str] | PageNotRead] = {}
     for page in pages:
         if page.items is None or not isinstance(page.destination, AvailablePage):
             continue
@@ -685,10 +690,22 @@ class NewsItemInterval:
     finished_at: float
     item_sets: NewsItemSets
 
+    @property
+    def not_read(self) -> tuple[str, ...]:
+        return tuple(identity for identity, items in self.item_sets.items() if isinstance(items, PageNotRead))
+
 
 @dataclass(frozen=True)
 class NewsItemsUnread:
     """No news request has collected item sets yet."""
+
+
+@dataclass(frozen=True)
+class NewsAnswer:
+    """Name the pages with new items and the pages that have no result yet."""
+
+    new: tuple[str, ...]
+    not_read: tuple[str, ...]
 
 
 class NewsItemCache:
@@ -701,13 +718,13 @@ class NewsItemCache:
         self._view: record_store.ListView = record_store.ListView()
 
     def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
-               read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> tuple[str, ...]:
+               read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> NewsAnswer:
         """Refresh the item sets when due and record what this tab has seen."""
         seconds = conf.read("review_links").number("page_refresh_seconds")
         def collect() -> tuple[record_store.ListView, NewsItemInterval]:
             interval = self._interval
             view = record_store.list_view()
-            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages or self._view != view
+            if (isinstance(interval, NewsItemsUnread) or interval.not_read or interval.pages != pages or self._view != view
                     or monotonic() - interval.finished_at >= seconds):
                 item_sets = read_items(pages)
                 interval = NewsItemInterval(pages, monotonic(), item_sets)
@@ -717,7 +734,7 @@ class NewsItemCache:
             self._view, self._interval = record_store.stable_list_read(collect)
             interval = self._interval
             # Finish marking seen before a later collection can supply newer item sets.
-            return _record_news(self._root, pages, opened, interval.item_sets)
+            return NewsAnswer(_record_news(self._root, pages, opened, interval.item_sets), interval.not_read)
 
 
 def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, ...]:
@@ -746,7 +763,7 @@ def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
         {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
 
 
-def _unseen_items(seen: NewsItemSets, scope: str, items: frozenset[str]) -> frozenset[str]:
+def _unseen_items(seen: Mapping[str, frozenset[str]], scope: str, items: frozenset[str]) -> frozenset[str]:
     return items - seen.get(scope, frozenset())
 
 
@@ -828,6 +845,8 @@ def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
         if "list" in seen and "list" not in identities and "studio" in identities:
             _ = updated.setdefault("studio", updated.pop("list"))
         for identity, items in item_sets.items():
+            if isinstance(items, PageNotRead):
+                continue
             # A page with no record starts from its current item keys.
             if identity == opened or identity not in updated:
                 updated[identity] = items
@@ -850,6 +869,7 @@ class StudioCount(TypedDict):
 
     available: Literal[True]
     count: int
+    saved: NotRequired[int]
     stale: NotRequired[bool]
     partial: NotRequired[bool]
     kept_parts: NotRequired[tuple[for_you.ForYouCountPart, ...]]
@@ -864,8 +884,9 @@ class UnavailableStudioCount(TypedDict):
 type ForYouPayload = StudioCount | UnavailableStudioCount
 
 
-def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPayload:
-    """Read the count for the console."""
+def for_you_payload(*, delivery_status: change_page.DeliveryStatus,
+                    waiting: Iterable[waiting_presses.WaitingPress] = ()) -> ForYouPayload:
+    """Read the count for the console. `saved` is the part of the count that a saved answer already answers."""
     # The badge skips one bad action file and names it; the Review page files its Bug.
     snapshot = for_you.read_for_console(delivery_status=delivery_status)
     count = snapshot.open_count
@@ -876,8 +897,17 @@ def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPay
         return {"available": False}
     actions = snapshot.open_rows
     questions = {(staff.StaffId(target.keeper), target.number) for row in actions if (target := row.question_target) is not None}
-    studio = the_list.studio_count(count.value, questions, snapshot.members)
+    answers: dict[tuple[staff.StaffId, int], frozenset[str]] = {}
+    for press in waiting:
+        keeper, _, number = press.item.partition("/")
+        if number.removeprefix("L").isdecimal():
+            place = staff.StaffId(keeper), int(number.removeprefix("L"))
+            answers[place] = answers.get(place, frozenset()) | {press.answer}
+    studio = the_list.studio_count(count.value, questions, snapshot.members, answers=answers)
     total = studio.total
+    saved = studio.saved + sum(
+        not answers.get((staff.StaffId(target.keeper), target.number), frozenset[str]()).isdisjoint(("", row.key))
+        for row in actions if (target := row.question_target) is not None)
     missing: list[for_you.ForYouCountPart] = []
     if "staff" in unavailable:
         missing.append(for_you.ForYouCountPart.STAFF)
@@ -895,6 +925,8 @@ def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPay
         payload = {"available": True, "count": total, "stale": True, "kept_parts": count.kept_parts}
     else:
         payload = {"available": True, "count": total}
+    if saved:
+        payload["saved"] = saved
     if unavailable:
         payload["unavailable"] = unavailable
     return payload
@@ -1043,13 +1075,14 @@ NAV_BADGES_SCRIPT = r'''
 function createNavBadges(showNavLabel){
  const entries=document.querySelectorAll('[data-page=studio],[data-mobile-page=studio]');
  const countKey='console.needs-me.count';
- let count=0,held=0,nextHeld=0,confirmed=null,stale=false,reading=false,again=false;
+ let count=0,saved=0,held=0,nextHeld=0,confirmed=null,stale=false,reading=false,again=false;
  try{
-  const saved=JSON.parse(localStorage.getItem(countKey));
-  if(Number.isSafeInteger(saved) && saved>=0){count=confirmed=saved;stale=true;}
+  const last=JSON.parse(localStorage.getItem(countKey));
+  if(Number.isSafeInteger(last) && last>=0){count=confirmed=last;stale=true;}
  }catch(_){}
  function draw(){
-  const shown=Math.max(0,count-held);
+  // The Studio and the server can hold the same answer. It leaves the count one time.
+  const shown=Math.max(0,count-Math.max(held,saved));
   for(const entry of entries){
    const badge=entry.querySelector('[data-studio-count]');
    if(!badge) continue;
@@ -1089,16 +1122,17 @@ function createNavBadges(showNavLabel){
    if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0)
     throw Error('Invalid count.');
    count=value.count;
+   saved=Number.isSafeInteger(value.saved) ? value.saved : 0;
    const comparisonOnly=Array.isArray(value.kept_parts) &&
     value.kept_parts.length===1 && value.kept_parts[0]==='rebuild comparison';
    stale=(value.stale===true || value.partial===true) && !comparisonOnly;
    if(!stale){
-    confirmed=count;
-    try{localStorage.setItem(countKey,String(count));}catch(_){}
+    confirmed=Math.max(0,count-saved);
+    try{localStorage.setItem(countKey,String(confirmed));}catch(_){}
    }
   }catch(error){
    // A failed read shows the last complete count.
-   if(confirmed!==null) count=confirmed;
+   if(confirmed!==null){count=confirmed;saved=0;}
    stale=true;
   }finally{
    reading=false;
@@ -1557,7 +1591,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
         body: new URLSearchParams({open: opened})});
       if (!response.ok) throw new Error('HTTP ' + response.status);
       const news = await response.json();
-      fresh = new Set(news.new);
+      // A page with no result yet keeps its mark.
+      fresh = new Set([...news.new, ...(news.not_read ?? []).filter(page => fresh.has(page))]);
       checkMenu(news.menu);
       unsaved = '';
     } catch (_) {

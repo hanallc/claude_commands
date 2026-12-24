@@ -41,7 +41,7 @@ from scripts.review_links import list_question_delivery
 from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
-from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
+from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold, waiting_presses
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
@@ -146,9 +146,10 @@ AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The item form did not load.'));},6000);
  function ready(){
   const form=recordDetails(row).querySelector('[data-feedback-form]');
-  if(form){observer.disconnect();clearTimeout(timer);resolve(form);}
+  // The current detail replaces an old one.
+  if(form && !recordDetails(row).querySelector('[data-old-detail]')){observer.disconnect();clearTimeout(timer);resolve(form);}
  }
- observer.observe(row,{childList:true,subtree:true});ready();
+ observer.observe(row,{childList:true,subtree:true,attributeFilter:['data-old-detail']});ready();
 }))"""
 
 
@@ -570,14 +571,15 @@ class ListPageFixture(unittest.TestCase):
         class Handler(serve.ReviewLinksHandler):
             @override
             def studio_response(self, shown: studio_cache.StudioPage | studio_cache.OldStudioPage, delivery: bool,
-                                request_started: float, *, conditional: bool, seen: str) -> None:
+                                request_started: float, *, conditional: bool, seen: str,
+                                waiting: tuple[waiting_presses.WaitingPress, ...]) -> None:
                 page = shown.page if isinstance(shown, studio_cache.OldStudioPage) else shown
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(shown, delivery, request_started, conditional=conditional, seen=seen)
+                super().studio_response(shown, delivery, request_started, conditional=conditional, seen=seen, waiting=waiting)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
@@ -1718,7 +1720,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   return readyDetail(item);
  }
  async function readyDetail(item){
-  await until(()=>recordDetails(item)?.querySelector('.list-panel'));
+  // The current detail replaces an old one.
+  await until(()=>recordDetails(item)?.querySelector('.list-panel') && !recordDetails(item).querySelector('[data-old-detail]'));
   return recordDetails(item);
  }
  async function open(link){
@@ -1903,7 +1906,8 @@ window.fixtureRefreshList=async()=>{
   let item;
   await ready(()=>{
    item=dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
-   return dialog.open && recordDetails(item)?.querySelector('.list-panel');
+   const detail=item && recordDetails(item);
+   return dialog.open && detail?.querySelector('.list-panel') && !detail.querySelector('[data-old-detail]');
   },'the loaded detail of the linked item');
   return item;
  };
@@ -2408,6 +2412,12 @@ window.fixtureRefreshList=async()=>{
 
     def answered_team_question(self) -> list_records.ListItem:
         item = self.studio_team_question()
+        self.file_team_answer(item)
+        answered = the_list.update(MORTY.id, item.id, {"owner": OWNER.id, "producer": DWIGHT.id}, source=MORTY.name)
+        self.assertIs(answered.state, list_records.ItemState.ANSWERED)
+        return answered
+
+    def file_team_answer(self, item: list_records.ListItem) -> None:
         prompt, = the_list.question_item_exchanges(item)
         prompt = replace(prompt, answer=list_exchange.ExchangeAnswer(
             "Use the wide layout.", NOW - timedelta(minutes=10), list_exchange.AnswerRead.NOT_TRACKED))
@@ -2420,9 +2430,6 @@ window.fixtureRefreshList=async()=>{
         with the_list.lock_exchange_source(prompt.source_key) as source:
             _ = the_list.file_exchanges(source, (prompt,), item.title, linked=destination, owner=OWNER.id, members=members)
             _ = the_list.file_exchanges(source, (prompt, reply), item.title, linked=destination, owner=OWNER.id, members=members)
-        answered = the_list.update(MORTY.id, item.id, {"owner": OWNER.id, "producer": DWIGHT.id}, source=MORTY.name)
-        self.assertIs(answered.state, list_records.ItemState.ANSWERED)
-        return answered
 
     def render_item_links_panel(self, entry: list_page.ListRecord, sections: str, today: datetime,
                                 names: staff_names.StaffNames, unread_answers: frozenset[str], *,
@@ -2802,7 +2809,8 @@ window.fixtureRefreshList=async()=>{
 
     def studio_wait(self, condition: str) -> None:
         result = self.studio_evaluate("""(async()=>{
- const end=performance.now()+8000;
+ // A save can be slow on a busy machine. The limit is below the 20 s limit of the browser command.
+ const end=performance.now()+18000;
  while(!(CONDITION)){
   if(performance.now()>end) return false;
   await new Promise(resolve=>requestAnimationFrame(resolve));
@@ -3005,6 +3013,8 @@ window.fixtureRefreshList=async()=>{
  const loseHoldResult=LOSE_HOLD_RESULT,tellAfterFailure=TELL_AFTER_FAILURE,holdReads=[];
  const expectedDraft=tellAfterFailure ? '' : 'A separate edit for later.';
  const check=(ok,message)=>{if(!ok) failures.push(message);};
+ // The click below reads each reply of the page. A request of this test is not a reply of the page.
+ const testFetch=window.fetch.bind(window);
  const until=async(test,message)=>{
   const end=performance.now()+10000;
   while(!test()){
@@ -3018,7 +3028,8 @@ window.fixtureRefreshList=async()=>{
  const form=()=>win().recordDetails(row())?.querySelector('[data-feedback-form]');
  const open=async()=>{
   if(!win().recordIsOpen(row())) row().querySelector('.list-toggle').click();
-  await until(form,'The item did not load its feedback form.');
+  await until(()=>form() && !win().recordDetails(row()).querySelector('[data-old-detail]'),
+   'The item did not load its feedback form.');
  };
  const words=()=>form().elements.words;
  const edit=value=>{words().value=value;words().dispatchEvent(new (win().Event)('input'));};
@@ -3080,7 +3091,7 @@ window.fixtureRefreshList=async()=>{
   check(words().value===expectedDraft,'Reload restores only unsent draft words.');
   const beforeRefresh=win().document.querySelector('[data-list]');
   const resuming=click();
-  if(saveFails) await fetch('/let-saves-work',{method:'POST'});
+  if(saveFails) await testFetch('/let-saves-work',{method:'POST'});
   const resumed=await resuming;
   check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
    'The original request confirms delivery after reload.');
@@ -3327,6 +3338,13 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   return {id:request.get('request'),token:request.get('token')};
  };
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
+ // A question closes the item at the press, so a later step opens it again.
+ const openItem=async()=>{
+  const current=document.querySelector('[data-number="OPEN_NUMBER"]');
+  if(!recordIsOpen(current)) current.querySelector('.list-toggle').click();
+  await waitForAction(()=>recordDetails(current).querySelector('[data-feedback-form]'));
+  return form=recordDetails(current).querySelector('[data-feedback-form]');
+ };
  const turn=()=>new Promise(resolve=>setTimeout(resolve,0));
  // The page gets a reply after the outbox reads all its bytes.
  const flush=async()=>{

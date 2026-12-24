@@ -540,7 +540,7 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
                   redirect_stdout(output), redirect_stderr(errors)):
                 self.assertEqual(showrunners.main(list(command)), 1)
             if command[0] == "address":
-                self.assertEqual(output.getvalue(), f"session:{showrunners.owner_for('healthy').current_session}\n")
+                self.assertEqual(output.getvalue(), f"staff:{showrunners.owner_for('healthy').id}\n")
             else:
                 self.assertIn("healthy", output.getvalue())
             self.assertEqual(errors.getvalue().count("showrunners: skipping showrunner-stalled:"), 1)
@@ -651,15 +651,15 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
             # A timer whose check names no production doc is not a showrunner's: it is left out.
             f"show\tshow\t{LOS_ANGELES}\t{self.doc}"])
         self.assertEqual(self.successful("name", "show"), "show\n")
-        # A unit messages the showrunner's session on this machine, whoever else has its name.
-        self.assertEqual(self.successful("address", "show"), f"session:{fixture_runtime_id('live-id')}\n")
-        # The staff rename changes each display without changing the native recipient.
+        # A unit messages the showrunner by its staff ID, whoever else has its name.
+        self.assertEqual(self.successful("address", "show"), f"staff:{showrunners.owner_for('show').id}\n")
+        # The staff rename changes each display without changing the address.
         _ = self.record("unrelated registry name", "live-id", pid=pid)
         owner = showrunners.owner_for("show")
         _ = staff.rename(owner.id, "renamed")
         self.assertIn("renamed\trenamed\t", self.successful("list"))
         self.assertEqual(self.successful("name", "renamed"), "renamed\n")
-        self.assertEqual(self.successful("address", "renamed"), f"session:{fixture_runtime_id('live-id')}\n")
+        self.assertEqual(self.successful("address", "renamed"), f"staff:{owner.id}\n")
         self.assertFalse(self.config.exists())
 
     def test_address_follows_current_session_after_clear_while_timer_keeps_fixed_owner(self) -> None:
@@ -671,7 +671,7 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         _ = self.record("still-demo", current)
         configuration = self.notifier / f"showrunner-{row.id}" / "conf"
         before = configuration.read_bytes(), configuration.stat().st_mtime_ns
-        self.assertEqual(self.successful("address", "demo"), f"session:{current}\n")
+        self.assertEqual(self.successful("address", "demo"), f"staff:{row.id}\n")
         self.assertEqual(self.successful("name", "demo"), "demo\n")
         self.assertEqual((configuration.read_bytes(), configuration.stat().st_mtime_ns), before)
         self.assertIn("TARGET=session:" + row.id, configuration.read_text())
@@ -775,7 +775,7 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
 
     def test_address_finds_the_running_test_showrunner(self) -> None:
         row = self.running_test_showrunner()
-        self.assertEqual(self.successful("address", row.name), f"session:{row.current_session}\n")
+        self.assertEqual(self.successful("address", row.name), f"staff:{row.id}\n")
 
     def test_name_finds_the_running_test_showrunner(self) -> None:
         row = self.running_test_showrunner()
@@ -785,7 +785,7 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         self.showrunner("live")
         before = self.successful(*command)
         if command[0] == "address":
-            self.assertEqual(before, f"session:{showrunners.owner_for('live').current_session}\n")
+            self.assertEqual(before, f"staff:{showrunners.owner_for('live').id}\n")
         else:
             self.assertIn("live", before)
         test = self.running_test_showrunner()
@@ -820,10 +820,10 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         _ = self.record("legacy-test-showrunner", identity)
         with (mock.patch.dict(os.environ, self.environment()),
               mock.patch.multiple(showrunners, NOTIFIER_STATE_DIR=self.notifier, SESSIONS=self.sessions_script)):
-            self.assertEqual(showrunners.current_address("live"), f"session:{showrunners.owner_for('live').current_session}")
+            self.assertEqual(showrunners.current_address("live"), f"staff:{showrunners.owner_for('live').id}")
             instance.mkdir()
             write_text_atomic(instance / "conf", f"TARGET=session:{test.id}\n")
-            self.assertEqual(showrunners.current_address("live"), f"session:{showrunners.owner_for('live').current_session}")
+            self.assertEqual(showrunners.current_address("live"), f"staff:{showrunners.owner_for('live').id}")
 
     def test_unreadable_session_records_are_an_error_not_a_stopped_showrunner(self) -> None:
         self.instance("showrunner-show", doc=self.doc)

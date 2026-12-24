@@ -8421,6 +8421,61 @@ class MacCullTests(SweepCase):
         self.assertTrue(recent.parent.is_dir())
         self.assertTrue(payload.is_file())
 
+    def test_the_floor_only_lists_a_fixed_checkout_that_nate_has_not_approved(self) -> None:
+        now = time.time()
+        build = self.build_home / "build"
+        tree, payload = cargo_target(build / "hana", "mac", DEMO, now - 5 * DAY)
+        checkout = tree.parents[1]
+        (checkout / "crates").mkdir()
+        _ = (checkout / "crates/lib.rs").write_text("// source")
+        _ = (checkout / floor_claims.MIRROR_MARK).write_text("")
+        self.date_output(tree.parent, now - 5 * DAY)
+        mirror, _ = self.output("hana", now - 5 * DAY)
+        other, _ = self.output("other", now - 4 * DAY)
+        _ = write_config_fixture(conf.path("mac_test"), "delete_build_output=on\n")
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            outcome = self.cull(lambda _: 0)
+        self.assertEqual(outcome.status, 0)
+        self.assertIn(f"lint sweep: the floor lists {tree.parent}, last used ", printed.getvalue())
+        self.assertIn(", waits for nate's approval\n", printed.getvalue())
+        self.assertNotIn(str(checkout / "crates"), printed.getvalue())
+        self.assertTrue(payload.is_file())
+        self.assertTrue(mirror.parent.is_dir())
+        self.assertFalse(other.parent.exists())
+
+    def test_a_fixed_checkout_made_after_the_scan_keeps_its_repository(self) -> None:
+        now = time.time()
+        for repository, built in (("hana", True), ("source", False)):
+            with self.subTest(built=built):
+                mirror, payload = self.output(repository, now - 4 * DAY)
+                checkout = self.build_home / f"build/{repository}/mac"
+
+                def free(_home: str, checkout: Path = checkout, built: bool = built) -> int:
+                    if not checkout.exists():
+                        if built:
+                            _tree, _payload = cargo_target(checkout.parent, "mac", DEMO, now - 4 * DAY)
+                        else:
+                            (checkout / "crates").mkdir(parents=True)
+                        _ = (checkout / floor_claims.MIRROR_MARK).write_text("")
+                    return 0
+
+                self.assertEqual(self.cull(free).status, 0)
+                self.assertTrue(mirror.parent.is_dir())
+                self.assertTrue(payload.is_file())
+
+    def test_a_fixed_checkout_with_no_target_folder_keeps_its_repository(self) -> None:
+        now = time.time()
+        checkout = self.build_home / "build/hana/mac"
+        (checkout / "crates").mkdir(parents=True)
+        _ = (checkout / floor_claims.MIRROR_MARK).write_text("")
+        mirror, payload = self.output("hana", now - 5 * DAY)
+        other, _ = self.output("other", now - 4 * DAY)
+        self.assertEqual(self.cull(lambda _: 0).status, 0)
+        self.assertTrue(mirror.parent.is_dir())
+        self.assertTrue(payload.is_file())
+        self.assertFalse(other.parent.exists())
+
     def test_file_reads_do_not_renew_the_repository_age(self) -> None:
         now = time.time()
         tree, payload = self.output("sample", now - 4 * DAY)
@@ -9304,6 +9359,25 @@ class MacFloorTests(SweepCase):
         self.assertIsInstance(cast(object, take.call_args.kwargs["policy"]), sweep.MacFloor)
         bulk_leases.assert_not_called()
         tmp.assert_not_called()
+
+    def test_the_mac_floor_only_lists_while_the_switch_of_this_mac_is_off(self) -> None:
+        config = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(conf.path("build_targets"),
+            "targets=mac,second\nplatform.mac=macos\nplatform.second=macos\nsettings.second=second.conf\n"
+            + "sync.hosts.mac=first-host\nsync.hosts.second=second-host\n")
+        _ = write_config_fixture(conf.path("mac_test"), "free_floor_gib=100\nsweep_floor_gib=101\n")
+        _ = (config / "second.conf").write_text("delete_build_output=off\n")
+        claims = floor_claims.ClaimSnapshot(frozenset())
+        for host, dry_run in (("first-host", False), ("second-host", True), ("unknown-host", True)):
+            output = io.StringIO()
+            with (self.subTest(host=host), redirect_stdout(output),
+                  mock.patch.object(store, "host_name", return_value=host),
+                  mock.patch.object(floor_claims, "read_claims", return_value=claims),
+                  mock.patch.object(sweep, "hold_floor", return_value=0) as take,
+                  mock.patch.object(tmp_sweep, "run_if_due")):
+                self.assertEqual(sweep.main(["--floor-only", "--host", "mac"]), 0)
+            self.assertEqual(take.call_args.args, (101 * GIB, dry_run))
+            self.assertEqual("delete_build_output is off for this Mac" in output.getvalue(), dry_run)
 
     def test_standalone_mac_sweep_skips_a_held_floor_lock(self) -> None:
         base = self.output_fixture()

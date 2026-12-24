@@ -283,6 +283,36 @@ class StallWatchTests(StallWatchFixture):
         other = stall_watch.PendingTool("toolu_1", "WebFetch", {"url": "https://example.com"}, START)
         self.assertEqual(stall_watch.prompt_request(EDIT_PROMPT, other), "edit panes.py")
 
+    def test_a_code_mode_call_names_the_command_on_screen_or_its_description(self) -> None:
+        path = self.projects / "project" / "code-mode.jsonl"
+        script = tool_call("REPL", {"code": "x", "description": "Read a message."}, START)
+        bash = stall_watch.PendingTool("x", "Bash", {"command": "API_TOKEN=made-up cat /tmp/saved.txt"}, START)
+        self.assertEqual(stall_watch.prompt_request("", bash), "run API_TOKEN=[redacted]")
+        plain = " Bash command\n\n   {}\n   Run shell command\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        ruled = CLAUDE_PROMPT_50.replace("Push the branch", "run shell command.").replace("│ git push", "│ {}")
+        for entries in (script, script + tool_result() + tool_call("Poll", {}, START + 1, "toolu_2")):
+            _ = path.write_text(entries)
+            call = stall_watch.transcript_pending(path)
+            self.assertEqual(stall_watch.prompt_request("", call), "run a script: Read a message")
+            for pane, pending, command, request in (
+                *((pane, pending, command, request) for pane in (plain, ruled) for pending in (call, None) for command, request in (
+                    ("git log --oneline |\n │ cat - /tmp/saved.txt", "run git log --oneline | cat - saved.txt"),
+                    ("cargo run --release -- --job nightly API_TOK\n │ EN=made-up go",
+                     "run cargo run --release -- --job nightly API_TOK EN=[redacted]"),
+                    ("cargo run --release -- --job nightly -H \"Coo\n │ kie: session=made-up; csrf_token=made-up\" go",
+                     "run cargo run --release -- --job nightly -H \"Coo kie: [redacted]"),
+                    ("echo 日本語日本語日本語日本語 gh\n │ p_made-up go", "run echo 日本語日本語日本語日本語 gh p_[redacted]"),
+                    ("PASSWORD='it'\\''s made-\\\n │ up' go", "run PASSWORD=[redacted]"),
+                    ("TOKEN=abc\"made-up\n │ go\" url", "run TOKEN=[redacted]"),
+                    ("curl -s https://example.com -H 'Authorization:\n │ Basic bWFkZQ==' url",
+                     "run curl -s https:example.com -H 'Authorization: [redacted]"))),
+                (plain.replace("Run shell command", ""), call, "Push the branch\n   git push", "run git push"),
+                (plain.replace("Bash command", "Bash command (unsandboxed)"), None, "git push", "run git push"),
+                (" Run command\n   {}\n   Run shell command\n ❯ 1. Yes\n   2. No\n", None, "git push", "run git push"),
+            ):
+                with self.subTest(pane=pane, pending=pending, command=command):
+                    self.assertEqual(stall_watch.prompt_request(pane.format(command), pending), request)
+
     def test_a_wrapped_prompt_with_the_outside_warning_reads_as_a_whole_sentence(self) -> None:
         from scripts.production import stall_watch
         self.assertEqual(stall_watch.prompt_request(OUTSIDE_PROMPT),
@@ -1390,7 +1420,7 @@ class StallWatchTests(StallWatchFixture):
     def test_child_showrunner_prompt_tells_parent_and_alerts_user_after_grace(self) -> None:
         row = self.showrunner_pane("builds", parent="showrunner")
         parent = showrunner_relationship("showrunner")
-        self.check_showrunner_prompt(row, parent_address=f"session:{parent.current_session}")
+        self.check_showrunner_prompt(row, parent_address=f"staff:{parent.id}")
 
     def test_top_level_showrunner_prompt_alerts_user_after_grace(self) -> None:
         row = self.showrunner_pane("builds")

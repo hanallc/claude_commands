@@ -11,7 +11,6 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 import html
 from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
 import io
 from importlib import import_module
 from io import StringIO
@@ -50,9 +49,10 @@ from scripts.lib.test_models_registry import use_default_code_mode
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
 from scripts.review_links import (
-    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, save_receipts, send_hold, serve, studio_cache,
+    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, review_page, save_receipts, send_hold, serve,
+    studio_cache,
 )
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import JoiningHTTPServer, started_review_server
 from scripts.review_links.setting_controls_test_support import (
     assert_shared_switches, copy_console_config_fixture, write_accounts_console_config,
 )
@@ -6683,13 +6683,14 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         def no_studio_inputs() -> studio_cache.StudioInputs:
             raise AssertionError("The Accounts route must not read the Studio.")
 
-        class AccountsPostServer(ThreadingHTTPServer):
+        class AccountsPostServer(JoiningHTTPServer):
             studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(lambda _query: b"", no_studio_inputs)
             root: Path = home
             bound_address: str = "127.0.0.1"
             forward: None = None
             mode: serve.ServerMode = serve.ServerMode.LIVE
             accounts_cache: serve.AccountsPageCache = serve.AccountsPageCache()
+            review_cache: review_page.ReviewSnapshotCache = review_page.ReviewSnapshotCache(home, start_worker=False)
 
             def reset_accounts_cache(self) -> None:
                 self.accounts_cache = serve.AccountsPageCache(render_page=self.accounts_cache.render_page)
@@ -9251,6 +9252,7 @@ window.fetch=async(path,options)=>{
 
         if not WINDOW_BROWSERS:
             self.skipTest("Chrome or Firefox is required for the window rule.")
+        _ = conf.path("workflow").write_bytes((conf.repository_root() / "config/workflow.conf").read_bytes())
         reading = accounts.StatusReading((status_row("claude1"), status_row("claude2")), (), (), timezone.utc, AT)
         with patch.object(accounts, "read_status", return_value=reading):
             content = accounts_page.page()

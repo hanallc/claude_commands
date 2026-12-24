@@ -309,8 +309,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             budgets.append(deadline - started)
             return refresh(query, started, started, continuation)
 
-        # The background worker must not render the writes of this test.
+        # The background worker must not render the writes of this test: not after a save, and not as its first render.
         with (patch.object(cache, "build", build), patch.object(cache, "defer_comparison", return_value=True),
+              patch.object(cache, "_start_tried", math.inf),
               patch.object(self.server, "item_delivery_pending", return_value=True),
               patch.object(serve.ReviewLinksHandler, "studio_delivered_seen", return_value='["seen"]')):
             kept = self.request(path, headers=DOCUMENT_NAVIGATION)
@@ -2778,8 +2779,9 @@ return [new URL(location.href).searchParams.get('page'),
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
               patch.object(serve.ReviewLinksServer, "server_bind", autospec=True, side_effect=check_bind) as observed,
               patch.object(serve.ReviewLinksServer, "serve_forever") as serve_requests,
-              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO())):
             self.assertEqual(serve.main(["--port", "0"]), 0)
+        self.assertRegex(output.getvalue(), r"review-links: serving .*\nreview-links start: .*, Accounts program [\d.]+\n")
         observed.assert_called_once()
         serve_requests.assert_called_once()
 

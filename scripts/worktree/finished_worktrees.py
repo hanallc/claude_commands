@@ -102,7 +102,8 @@ def run_work_folders(run: Path) -> set[Path]:
     from scripts.direct import pass_record, phase_paths, phase_reservation, recorder_state
     from scripts.lib import session_folder
 
-    if run.name == session_folder.UNIT and not session_folder.is_unit_folder(run):
+    # Without a usable session root, a missing recorder file does not show that the run has no open work.
+    if run.name == session_folder.UNIT and (session_folder.session_root() is None or not session_folder.is_unit_folder(run)):
         raise ValueError("Cannot identify the session root for the unit folder")
 
     path = run / recorder_state.STATE_FILENAME

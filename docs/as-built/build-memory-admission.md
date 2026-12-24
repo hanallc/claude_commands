@@ -136,6 +136,7 @@ The check grants no permission and records no caller version.
 The admission service starts `mac_queue_run.py` after the Mac answers its return probe.
 The install requests a cargo-liner placement and builds the fetched `origin/main` in a detached Git worktree.
 The Mac cargo gate checks the placement for that build.
+It accepts a current placement on `mac` or on another target with `platform.<target>=macos`.
 Only the installer that the service starts can pass the return hold.
 If the install fails, the service saves the failure text and shows it on the Builds page until the next try.
 The next scheduled probe that confirms the Mac answers starts one new install.
@@ -196,7 +197,7 @@ The page shows reservations that wait for cloud launch before the waits for admi
 The wait text includes the used slots and the slot limit.
 `lanes.claude-aws.claude_commands=8` sets the limit in `config/build_targets.conf`.
 The used slots count cloud reservations and current scaler assignments.
-The view publishes that count as `cloud_slots_used`, and the AWS limit of the Builds page shows it.
+The view publishes that count as `cloud_slots_used`.
 The service reads the limit through its configuration check before each pass.
 The pass uses the checked values if the file changes during that pass.
 The next check handles an unusable cloud setting like other unusable settings.
@@ -808,77 +809,17 @@ The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
 The Builds page continues to use the saved alert.
 
-The Build limits card follows the pressure pill and precedes the Target availability and memory cards.
-The card starts closed.
-The Build limits table shows a lane box for each repository and target.
-The box shows the lane limit beside marks for runs, kept places, and waits.
-The columns are `hana-gpu`, natedev, `mac`, `mac-linux` and `claude-aws`.
-The `hana-gpu` column shows when `build_targets.conf` has `enabled.hana-gpu`. It shows the Hana CPU route runs on that target.
-The `mac-linux` column shows when the feed reads Mac Linux work or `enabled.mac-linux` exists.
-The `hana GPU tests` row shows the GPU test limit on natedev and AWS.
-
-Each column heading has an On and Off switch for `enabled.<target>` of that target.
-A switch shows when the setting exists. It is editable when its live value is valid and has no host override.
-The card omits Money today, Places, and Memory for builds.
-
-`BuildLimits.lane_settings` maps cells to existing settings in `build_targets.conf`.
-The editable cells are:
-
-- natedev repository limits with a whole number in `lanes.natedev.<repo>`.
-- Mac and Mac Linux repository limits in `lanes.mac.<repo>` and `lanes.mac-linux.<repo>`, while that target is on.
-- Hana GPU tests with `lanes.natedev.hana.gpu_tests` on natedev and `lanes.hana-gpu.hana.gpu_tests` on AWS.
-- AWS repositories that use the shared `lanes.claude-aws.claude_commands` limit.
-
-The controls require a valid live whole number and a setting without host overrides.
-The box shows — when the feed cannot read the limit.
-The box shows 0 when the target has no rule for the lane.
-When a target switch is off, its column shows the stored lane counts, dimmed, and its lane controls are disabled.
-The stored counts come from the `lanes.<target>.<repo>` settings, so they return when the switch is on again.
+The Machines page shows and saves the lane limits and the target switches.
+`docs/as-built/builds-aws-target.md` describes its controls.
 The shared AWS gate limit covers scaler assignments and direct cloud reservations.
 The configured default scaler route serves `claude_commands`.
-The feed also marks repositories with eligible scaler candidates, scaler assignments, or cloud reservations.
-Each shared cell shows its repository's run marks.
-A Save in one shared cell updates all shared cells.
-The AWS Hana row shows the CPU route limit.
-The AWS Hana GPU tests cell reads its limit from `lanes.hana-gpu.hana.gpu_tests`.
-The AWS GPU tests cell counts only the provider claims that use the GPU test lane.
-The AWS GPU tests cell shows its stored count, dimmed, when the target switch is off. It shows zero when the total Hana lane is zero.
-The shared AWS gate cells show their stored count, dimmed, when their target switch is off.
-These closures disable the Save controls until the target switch or total lane permits new work.
 The total Hana lane and the GPU test lane each default to four across all regions.
 AWS also applies `hana_gpu_runs_per_region`, which defaults to one, in each region.
-The natedev Hana GPU tests cell shows the local GPU slot waits.
-The feed rebuilds the cell map when the configuration file stamp changes.
-The minus button stops at zero or at a higher minimum in the setting's bounds.
-Builds and Settings use the same browser function to send requests to `/console/tune`.
-A Builds Save of a lane limit or a target switch uses the send hold: the page holds the request and shows Undo.
-Undo cancels the request before it is sent. The console refuses a held tune request that is not from the Builds page.
-Each Builds request includes the displayed limit and the requested value.
-The console checks the displayed limit under the settings journal lock before it writes the new value.
-If the limit changed, the console returns the current value and leaves it in place.
-The Save refreshes the open limit tooltip.
-The box and tooltip show the confirmed value until the feed reads a newer valid value.
-The feed reuses the Mac claim rules until the settings file changes.
-It refreshes the Mac claim counts on each Mac facts refresh.
-
-The feed reads `machine_facts.read_facts(machine_facts.state_path())` once per render.
-`limits_view.machine_facts_display()` supplies the link and load line and the saved battery reading.
-Each machine heading shows these facts in `.build-limit-facts` below its state.
-The heading shows the battery icon with its percentage.
-The heading dims the battery icon and percentage when the machine uses mains power.
-The battery tooltip shows the charge and whether the machine uses the battery.
-natedev has no link reading. A machine without a battery has no battery icon.
-A failed TCP connect shows `link unreachable`. A failed SSH command after a good connect shows `link 3 ms · load unreadable`.
-A UPS that `upsc` cannot read shows `battery unreadable`. A Mac without an `InternalBattery` line in `pmset`, or a machine with no UPS tool, shows no battery part.
-A running AWS gate box shows `box running · no link or load reading`, because its security group accepts no inbound connection.
-A probe that cannot start shows `facts unreadable`.
-A missing or invalid file reads as `machine_facts.FactsUnread.VALUE` and shows `facts not sampled`.
-Facts older than `machine_facts.STALE_SECONDS` (three timer periods) show `facts not sampled since HH:MM` in the user's zone.
-
-A Mac claim without a repository row shows under the Mac heading as `1 in use`, with a run mark.
-A kept claim (`mac_test.run_is_kept()`: the leftovers of a stopped run) shows as `1 kept (leftover of a stopped run)`, and two or more show as `2 kept (leftovers of stopped runs)`. Both kinds show as `1 in use · 1 kept (leftover of a stopped run)`.
-A kept claim has the kept mark, a filled square (`.build-limit-mark.kept`), in place of the run mark, under the heading and in a repository cell. The legend names it `A place kept by a stopped run`.
-`limits_view.read_mac()` carries the kind as `MacClaimUse`. A kept claim still counts in the limit. A repository cell counts it in `used` and in `kept`, and its hover names it under `Places`.
+Each save of a lane limit or a target switch includes the displayed value and the requested value.
+The console checks the displayed value under the settings journal lock before it writes the new value.
+If the value changed, the console returns the current value and leaves it in place.
+A kept claim (`mac_test.run_is_kept()`: the leftovers of a stopped run) still counts in the Mac limit.
+The feed rebuilds the target switches when the file stamp of `build_targets.conf` changes.
 
 A waiting step's hover puts each field on its own line: the wait time, the reason, and `Runs on`.
 `Runs on` is one line that names the targets that can take the step now.
@@ -1522,7 +1463,8 @@ A dev build uses `ceil(base × dev_size_factor + margin_bytes)`.
 The Phase 39 replay uses the original 126-build cohort and the 64 measured builds from the latest three days.
 The cargo-berth increase sets the margin. The measured S2 build sets the factor.
 The S2 history peak of 6.3 GiB gives a promise of 8.03 GiB without truncation.
-Release builds use `release_headroom`, currently 1.314. A build without same-shape history retains the same-profile fallback without headroom.
+Release builds use `release_headroom`, currently 1.314. Release test runs also use it until they have release history
+(see [Test selection and fresh-build evidence](#test-selection-and-fresh-build-evidence)). A build without same-shape history retains the same-profile fallback without headroom.
 The retry after a memory kill stays unchanged.
 
 Each estimate stores its history rule, factors, and failed-peak floor.
@@ -1559,7 +1501,8 @@ Nested registered scopes enter the subtraction once. Process subtraction exclude
 An unavailable reading keeps the full accepted need aside and makes the cap unavailable.
 The service freezes `TestPhaseNeed` and its margin when it writes a nextest reservation need.
 A width update selects history again at the recorded width.
-`test_phase_need` uses the existing history selector through `store.locked_rows`.
+`test_phase_need` reads the history window through `step_estimator.nextest_history`, which keeps release rows apart.
+A release run uses the finished release rows. Without such a row, it uses the normal test-phase need times `release_headroom`.
 The selector uses the ranked test-phase peak from matching repository, scope, package, filters, and width history.
 When the exact filter set has no history, the selector uses the rows of any filter set, unfiltered rows included.
 It applies the same width rule to those rows and holds their highest peak, not less than 1 GiB.
@@ -3159,6 +3102,13 @@ When the stop does not happen, the server removes the hold.
 Then the merge line shows **Killed from the Builds page**, and only `land_queue.py resume-group <id>` lets the merge run again.
 The showrunner of the merge unit gets the one Kill message, with that command. With no merge unit, the starter gets it.
 A CI row offers Kill when its step has a `GitHubRun`: the repository, the run id and the run attempt.
+The runners on natedev use a pinned copy that sends no run, and the Mac reader cannot read the run of the user `hana-ci`.
+For such a row, `ci_runs.py` finds the run through the running jobs at GitHub.
+A job owns the row when it runs on the machine and the runner of the row, started at or before the row, and was still running after the row started.
+A Mac row records no runner, so exactly one of our Mac jobs must match.
+The feed asks GitHub only while such a row with no known job is on the page, and at most once in `memory_feed.mac_activity_refresh_seconds`.
+It saves one answer, `ci-runner-jobs.json`, in the feed folder. Each page view and the page server use that answer.
+Without an answer, the row has no Kill.
 At confirmation the server reads that attempt at GitHub.
 Exactly one running job must have the runner and the machine of the row, and a start at or before the start of the row.
 The server then runs `gh run cancel`, which cancels each job of the run.
@@ -3538,7 +3488,6 @@ A natedev row shows the place from `place.natedev`, and a `mac` or `mac-linux` r
 Both keys are in `config/build_targets.conf`.
 The second `Machine` cell shows the target name, including `mac` and `mac-linux`, or the AWS instance type.
 The row tooltip uses `mac` and `mac-linux` in `Runs on`.
-Build limits uses these names in its headings and tooltips.
 `CPU` shows the row's percent of its whole machine's CPU (List 1024, Nate approved 2026-12-01).
 A value under 10 shows one decimal; a larger value shows a whole percent.
 - A natedev step shows the change in its CPU seconds since the previous feed read, over all natedev CPUs.
@@ -3682,7 +3631,7 @@ Waiting rows use `#` in the first column for their queue place.
 Both sections use the same column widths.
 The table is always beside the chart, and each step uses one row at every pane width.
 The Running column headings stay below the Builds title when the chart and table fit across the pane and Running exceeds the available height.
-The Build limits card scrolls out of view before the Running header holds below the Builds title.
+The cards above Running scroll out of view before the Running header holds below the Builds title.
 The Running card clips the opaque band to its edges during cap changes.
 The band is one header row high. The header and band leave the view at the end of the Running rows.
 The scroll handler uses cached bounds. It adjusts the header offset during release.
@@ -4070,6 +4019,23 @@ The repository fallback ranks each step separately and uses indexed peaks when t
 The workspace fallback uses `FILTERED_FLOOR` when its estimate is below 1 GiB or it has no estimate.
 A full-suite estimate does not cap this compile estimate.
 The recorded package, filters, and scope take priority over values recovered from argv.
+
+A test row in `anon_peaks.jsonl` stores the Cargo build profile of its command in `cargo_profile`.
+The row has no such field when the command does not prove a profile.
+`test_cargo_profile` reads the profile from the arguments before `--`.
+For nextest, `--cargo-profile`, `--release`, and `-r` select it. The nextest `--profile` and `-P` do not.
+For `cargo test`, `--profile`, `--release`, and `-r` select it.
+A command without these flags, or with the `test` profile, has the profile `dev`.
+A row without the field takes its profile from the indexed arguments. A row without that proof stays in the normal history.
+A release test run reads only the rows of finished release runs. All other test runs read only the rows without the release profile.
+A finished run has status 0 or 100. Status 100 means that nextest ran the tests and a test failed.
+A release run with another status, or without a status, counts in no history: `in_test_history`.
+This includes status 101 of `cargo test`, which can be a compile error.
+This applies to exact-filter, package, full-scope, fresh, indexed, workspace, and test-phase history.
+Without a finished release row, a release test run uses the normal need times `release_headroom`.
+A finished release row of the workspace can raise that first need for a filtered nextest run, but it cannot lower it.
+Release rows of other repositories do not supply or cap the need of a release run.
+Compile rows do not change.
 
 `is_fresh_test` reads the last completed nextest step for the same worktree, package, and scope.
 That step must have the same `test_build_key` and either status 0 or a positive test count.

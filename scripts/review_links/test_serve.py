@@ -54,7 +54,7 @@ from scripts.review_links import (
     change_browser, for_you, for_you_page, go_ledger, new_item_dialog, review_submissions, console_tune, page_frame, pasted_image, picture_saves, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
     list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
+from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.whoami import agent_accounts, run_out, usage_store
@@ -694,7 +694,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.server.verified_tailscale_address = self.server.bound_address
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         kill = {"reference": "a" * 64, "handle": "b" * 64, "words": "", "kill_number": "1"}
-        for path, form in ((console_tune.PAGE_PATH, {"page": "aws_machines", "key": "limit", "value": "1.50"}),
+        for path, form in ((console_tune.PAGE_PATH, {"page": "aws", "key": "limit", "value": "1.50"}),
                            (for_you_page.CLEAR_PATH, {"card": "card"}), (kill_action.PATH, kill)):
             for token in ("", "wrong", self.server.new_item_token):
                 with (self.subTest(path=path, token=token),
@@ -772,7 +772,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def check_tune_save(self, identified: bool, after: bool) -> None:
         document, key = "console_tune_test", "faster_box_max_cost_ratio"
-        setting = console_tune.TunableSetting(document, "AWS Machines", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
+        setting = console_tune.TunableSetting(document, "AWS", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
         config = conf.path(document)
         _ = config.write_text(f"{key}=1.00\n")
 
@@ -781,8 +781,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = conf.path(file).write_text(f"{field}={value}\n")
             return console_tune.Saved()
 
-        body = urlencode(dict(page="aws_machines", key=key, value="1.50", token=self.server.new_item_token)).encode()
-        with patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}):
+        body = urlencode(dict(page="aws", key=key, value="1.50", token=self.server.new_item_token)).encode()
+        with patch.dict(console_tune.SETTINGS, {("aws", key): setting}):
             self.check_direct_reply(console_tune.PAGE_PATH, body, identified, after, console_tune, "publish_setting", publish)
         self.assertEqual(conf.read(document).text(key), "1.50")
 
@@ -1141,6 +1141,72 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertIn(f'data-saved-link="{html.escape(destination)}"'.encode(), plain.body)
             self.assertEqual(self.request(card, headers={"Sec-Fetch-Dest": "iframe"}).status, 404)
             self.assertEqual(self.request(review_page.card_url(key + ".missing")).status, 404)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_clear_records_each_command_and_rebuild_from_needs_me_once(self) -> None:
+        from scripts.for_you.action import ActionStore, action_id
+        from scripts.rebuild import need
+        from scripts.review_links import for_you, for_you_page, save_receipts
+
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        store = ActionStore()
+        action = store.add(title="Check the release", command="./check-release", machine="natedev", cwd="/work/release",
+                           requested_by="release", reason="Check the release before publication.", waits="Release",
+                           concerns="tools", dedupe_key="release-check")
+        need.add_need("mac", "a" * 40, "Install the new tools.", "tools", "release")
+        writes: list[Path] = []
+        write = atomic_file.write_text_atomic
+
+        def record_write(path: Path, text: str, *, new_file_mode: int | None = None,
+                         before_replace: Callable[[], None] | None = None) -> None:
+            write(path, text, new_file_mode=new_file_mode, before_replace=before_replace)
+            writes.append(path)
+
+        _ = self.enterContext(patch.object(atomic_file, "write_text_atomic", record_write))
+        evaluate = self.open_for_you_browser()
+        for row, count, detail in ((for_you.action_row(action, "release"), 1, "Asked at"),
+                                   (next(row for row in for_you.read().open_rows if row.kind == "rebuild"),
+                                    0, "Rebuild details")):
+            with self.subTest(kind=row.kind):
+                body = urlencode({"card": row.clear_id}).encode()
+                path = for_you_page.CLEAR_PATH
+                self.assertIsInstance(save_receipts.check(path, {}, body, ""), save_receipts.NotDone)
+                evaluate(f"""
+(async()=>{{
+ const selector='[data-clear-id="{row.clear_id}"]';
+ await until(()=>stops().querySelector(selector));
+ const card=stops().querySelector(selector);
+ check(card.innerText.includes('{detail}'),'The row shows the action details before Clear.');
+ check(!card.innerText.includes('Completion'),'Only Then explains how the card closes.');
+ const saved=[];
+ const record=event=>{{
+  if(event.key?.startsWith('console-save:') && event.oldValue===null && event.newValue){{
+   const entry=JSON.parse(event.newValue);
+   if(entry.path==='{path}') saved.push(new URLSearchParams(entry.body).get('card'));
+  }}
+ }};
+ // The top page stores each save, so its frame receives the storage event.
+ const view=page().defaultView;
+ view.addEventListener('storage',record);
+ try{{
+  const clear=card.querySelector('[data-for-you-clear]');
+  clear.click();
+  clear.click();
+  await until(()=>stops().querySelector('[data-for-you-cards][data-count="{count}"]'));
+  await until(()=>saved.length);
+  check(saved.length===1 && saved[0]===card.dataset.clearId,'Expected one stored Clear request. Got '+saved);
+ }}finally{{view.removeEventListener('storage',record);}}
+ check(!stops().querySelector(selector),'The fresh read removes the cleared card.');
+}})();
+""")
+                self.assertEqual(save_receipts.check(path, {}, body, ""), save_receipts.Done({}))
+                completed = (store.folder / f"{action_id(action.key)}.json" if row.kind == "action"
+                             else for_you.rebuild_clear_path(row.clear_id))
+                assert completed is not None
+                self.assertEqual(writes.count(completed), 1)
+        self.assertEqual(store.get(action.key).evidence, "Cleared in For you.")
+        self.assertEqual(len(need.read_needs()), 1)
+        self.assertEqual(for_you.read().open_rows, ())
 
     def test_quota_clear_changes_the_nav_until_an_escalation_or_reset(self) -> None:
         from scripts.accounts import accounts
@@ -3189,11 +3255,11 @@ const choose=async(group,target,when)=>{
             self.assertEqual((status, json.loads(reply)), (400, {"reason": "The move is invalid."}))
             self.assertEqual(self.server.send_holds.active_bodies(serve.QUEUE_MOVE_PATH), ())
 
-    def test_build_kill_requires_origin_operator_token_and_bounded_body(self) -> None:
+    def test_build_kill_requires_origin_operator_token_and_valid_words(self) -> None:
         settings = self.root.parent / "kill-config"
         settings.mkdir()
         _ = write_config_fixture(settings / "review_links.conf",
-                                 "page_refresh_seconds=17\n# whole: 1024..65536\nkill.request_bytes=4096")
+                                 "page_refresh_seconds=17\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(settings)})))
         origin = f"http://127.0.0.1:{self.port}"
         token = self.server.new_item_token
@@ -3244,7 +3310,7 @@ const choose=async(group,target,when)=>{
                 ("", form, 403),
                 ("http://wrong.invalid", form, 403),
                 (origin, {**form, "token": "wrong"}, 403),
-                (origin, {**form, "words": "x" * 4097}, 400),
+                (origin, {**form, "words": "\0"}, 400),
             ):
                 with self.subTest(origin=sent_origin, status=expected):
                     self.assertEqual(self.post(kill_action.PATH, urlencode(values), origin=sent_origin)[0], expected)
@@ -3285,7 +3351,7 @@ const choose=async(group,target,when)=>{
     def test_build_kill_waits_for_undo_and_undo_keeps_the_run(self) -> None:
         """List 281: a confirmed Kill waits for the Undo time. Undo stops it; undo_seconds 0 sends it at once."""
         _ = write_config_fixture(conf.path("review_links"),
-                                 "undo_seconds=1\n# whole: 1024..65536\nkill.request_bytes=4096\n")
+                                 "undo_seconds=1\n")
         reference, handle = "a" * 64, "b" * 64
         form = urlencode({"token": self.server.new_item_token, "reference": reference, "handle": handle,
                           "words": "Use the next slot.", "kill_number": "0"}).encode()
@@ -3318,7 +3384,7 @@ const choose=async(group,target,when)=>{
             stop.assert_called_once()
             operator.return_value = True
             _ = write_config_fixture(conf.path("review_links"),
-                                     "undo_seconds=0\n# whole: 1024..65536\nkill.request_bytes=4096\n")
+                                     "undo_seconds=0\n")
             self.assertEqual(self.held_http("POST", kill_action.PATH, form, headers=marked),
                              (200, "", {"result": result}))
             self.assertEqual(stop.call_count, 2)
@@ -3392,11 +3458,11 @@ const choose=async(group,target,when)=>{
 
     def test_console_tune_requires_the_origin_and_token(self) -> None:
         key = "faster_box_max_cost_ratio"
-        setting = console_tune.TunableSetting("console_tune_test", "AWS Machines",
+        setting = console_tune.TunableSetting("console_tune_test", "AWS",
             Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
         origin = f"http://127.0.0.1:{self.port}"
-        form = {"page": "aws_machines", "key": key, "value": "1.50"}
-        with (patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}, clear=True),
+        form = {"page": "aws", "key": key, "value": "1.50"}
+        with (patch.dict(console_tune.SETTINGS, {("aws", key): setting}, clear=True),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(subprocess, "run") as publish):
             token_reply = self.request(console_tune.PAGE_PATH)
@@ -3513,7 +3579,7 @@ const choose=async(group,target,when)=>{
         self.assertIn('"code": "AuthFailure"', page.read_text())
         self.assertIn('"quota_amounts": {"standard": {"us-east-2": 256}', page.read_text())
 
-    def test_builds_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
+    def test_machines_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
         document = "build_targets"
         config = conf.path(document)
         key = "lanes.natedev.hana.gpu_tests"
@@ -3529,9 +3595,8 @@ const choose=async(group,target,when)=>{
             _ = config.write_text(initial.replace(f"{key}=4", f"{key}=3"), encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, stdout="")
 
-        form = {"page": "builds", "key": key, "value": "3", "shown_value": "4"}
+        form = {"page": "machines", "key": key, "value": "3", "shown_value": "4"}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(user_zone, "user_zone", return_value=timezone.utc),
               patch.object(subprocess, "run", side_effect=save) as publish):
             reply = self.request(console_tune.PAGE_PATH)
             self.assertEqual(reply.status, 200)
@@ -3550,7 +3615,7 @@ const choose=async(group,target,when)=>{
             self.assertEqual((result["state"], result["live_value"]), ("saved", "3"))
             self.assertIsInstance(result["live_read_at"], float)
             publish.assert_called_once()
-            self.assertEqual(publish.call_args.args[0][:7],
+            self.assertEqual(publish.call_args.args[0],
                              (*console_tune.CONSOLE_TUNE, "--build-limit", "--", key, "3", "4"))
             stale = {**form, "token": token, "value": "5"}
             status, body = self.post(console_tune.PAGE_PATH, urlencode(stale), origin=origin)
@@ -3562,42 +3627,25 @@ const choose=async(group,target,when)=>{
             self.assertIn(f"{key}=3", config.read_text())
             self.assertIn(f"{cloud_key}=8", config.read_text())
 
-    def test_builds_tune_holds_writes_for_undo_and_replays_only_a_confirmed_hold(self) -> None:
+    def test_a_setting_save_has_no_undo_and_refuses_a_wrong_replay_proof(self) -> None:
         path = console_tune.PAGE_PATH
         origin = f"http://127.0.0.1:{self.port}"
-        result = console_tune.TuneOutcome(console_tune.Saved(), conf.UsableLiveValue("off"), 123.0)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(settings_page, "undo_seconds", return_value=30),
-              patch.object(console_tune, "save", return_value=result) as save):
-            form = {"page": "builds", "key": "enabled.mac-linux", "shown_value": "on", "value": "off",
-                    "token": self.server.new_item_token}
-            headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
-            status, _ = self.post(path, urlencode({**form, "token": "wrong"}), origin=origin, headers=headers)
-            self.assertEqual(status, 403)
-            status, _ = self.post(path, urlencode(form), origin=origin,
+              patch.object(console_tune, "save") as save):
+            token = self.server.new_item_token
+            lane = {"page": "machines", "key": "lanes.natedev.hana", "shown_value": "4", "value": "3", "token": token}
+            setting = {"page": "settings", "key": "github_unlock_days", "value": "7", "token": token}
+            status, _ = self.post(path, urlencode(lane), origin=origin,
                                   headers={send_hold.REPLAY_HEADER: "1", send_hold.REPLAY_PROOF_HEADER: "wrong"})
             self.assertEqual(status, 409)
-            other_page = {"page": "settings", "key": "github_unlock_days", "value": "7", "token": self.server.new_item_token}
-            status, body = self.post(path, urlencode(other_page), origin=origin, headers=headers)
-            self.assertEqual(status, 400, body)
-            self.assertIn(b"Use Undo on the Builds page.", body)
-            for undo in (True, False):
-                hold = send_hold.new_hold_id()
-                status, body = self.post(path, urlencode(form), origin=origin,
-                                         headers={**headers, send_hold.REQUEST_HEADER: hold})
-                self.assertEqual(status, 202, body)
-                save.assert_not_called()
-                endpoint = f"{send_hold.HOLD_PATH}/{hold}"
-                if undo:
-                    self.assertEqual(self.post(endpoint + "/undo", "", origin=origin)[0], 200)
-                    self.assertFalse(self.server.send_holds.send_now(hold))
-                else:
-                    self.assertTrue(self.server.send_holds.send_now(hold))
-                    response = self.request(endpoint)
-                    self.assertEqual(response.status, 200, response.body)
-                    self.assertEqual(json.loads(response.body),
-                                     {"state": "saved", "live_value": "off", "live_read_at": 123.0})
-                    save.assert_called_once_with("builds", "enabled.mac-linux", "off", shown_value="on")
+            for form in (lane, setting):
+                with self.subTest(page=form["page"]):
+                    status, body = self.post(path, urlencode(form), origin=origin, headers={
+                        send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: send_hold.new_hold_id()})
+                    self.assertEqual(status, 400, body)
+                    self.assertIn(b"This setting has no Undo.", body)
+            save.assert_not_called()
 
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"
@@ -3605,7 +3653,7 @@ const choose=async(group,target,when)=>{
         config = conf.path(document)
         self.addCleanup(config.unlink, missing_ok=True)
         _ = config.write_text(f"{key}=1.00\n", encoding="utf-8")
-        setting = console_tune.TunableSetting(document, "AWS Machines", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
+        setting = console_tune.TunableSetting(document, "AWS", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
         origin = f"http://127.0.0.1:{self.port}"
         token = self.server.new_item_token
 
@@ -3613,15 +3661,15 @@ const choose=async(group,target,when)=>{
             _ = config.write_text(f"{key}=1.50\n", encoding="utf-8")
             return subprocess.CompletedProcess(["tune"], 2, stderr="two lines\nThe setting stays live.\n")
 
-        with (patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}, clear=True),
+        with (patch.dict(console_tune.SETTINGS, {("aws", key): setting}, clear=True),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(subprocess, "run", side_effect=fail_after_change) as publish):
             for page, field, value, reason, live in (
-                ("aws", key, "1.50", "This page cannot change that setting.", None),
-                ("aws_machines", "other", "1.50", "This page cannot change that setting.", None),
-                ("aws_machines", key, "3.05", "Enter a value from 1.00 to 3.00.", "1.00"),
-                ("aws_machines", key, "1.52", "Use steps of 0.05 from 1.00.", "1.00"),
-                ("aws_machines", key, "NaN", "Enter a decimal number.", "1.00"),
+                ("disks", key, "1.50", "This page cannot change that setting.", None),
+                ("aws", "other", "1.50", "This page cannot change that setting.", None),
+                ("aws", key, "3.05", "Enter a value from 1.00 to 3.00.", "1.00"),
+                ("aws", key, "1.52", "Use steps of 0.05 from 1.00.", "1.00"),
+                ("aws", key, "NaN", "Enter a decimal number.", "1.00"),
             ):
                 with self.subTest(page=page, field=field, value=value):
                     form = urlencode({"page": page, "key": field, "value": value, "token": token})
@@ -3639,7 +3687,7 @@ const choose=async(group,target,when)=>{
             with holds._lock:  # pyright: ignore[reportPrivateUsage]
                 self.assertTrue(holds._lock.wait_for(  # pyright: ignore[reportPrivateUsage]
                     lambda: not holds._releasing, TEST_HANG_GUARD_SECS))  # pyright: ignore[reportPrivateUsage]
-            form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
+            form = urlencode({"page": "aws", "key": key, "value": "1.50", "token": token})
             # The test starts the repeat itself, so a slow machine cannot start it before the first answer.
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=3600\n")
             answers: list[send_hold.HeldResponse] = []
@@ -3666,8 +3714,8 @@ const choose=async(group,target,when)=>{
             assert isinstance(result, send_hold.HeldResponse), result
             self.assertEqual((result.status, json.loads(result.body)), (200, {"state": "saved", "live_value": "1.50"}))
             publish.assert_called_once_with((*console_tune.TUNE, document, key, "1.50",
-                "--why", "The user confirmed the change with Go on the AWS Machines page.",
-                "--user-words", f"{key} set to 1.50 with Go on the AWS Machines page",
+                "--why", "The user confirmed the change with Go on the AWS page.",
+                "--user-words", f"{key} set to 1.50 with Go on the AWS page",
                 "--changed-by", tune.ON_THE_CONSOLE),
                 capture_output=True, text=True, check=False)
             publish.side_effect = None

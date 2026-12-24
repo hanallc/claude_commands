@@ -2,7 +2,7 @@
 from __future__ import annotations
 from scripts.build_queue import admission_state, approved_moves
 from scripts.copies import remote_copy_records
-from scripts.review_links.browser_test_support import Chrome, assert_status_states, chrome_page_dom, shared_chrome
+from scripts.review_links.browser_test_support import Chrome, assert_status_states, shared_chrome
 from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement
 from scripts.build_queue.remote_use import BoxCpu, CpuNotReported
@@ -44,8 +44,8 @@ from scripts.build_queue import (
     queue_snapshot, target_availability,
 )
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import kill_action, memory_trace, rustc_cpu
-from scripts.build_queue.memory_files import PAGE_NAME, PAGE_SOURCE
+from scripts.build_queue import ci_runs, kill_action, memory_trace, rustc_cpu
+from scripts.build_queue.memory_files import PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_targets import target_config, targets
@@ -1227,7 +1227,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             for action, label, _icon, _ids in sections])
         self.assertEqual(re.findall(r'class="lucide lucide-([a-z-]+)"', actions), [icon for _action, _label, icon, _ids in sections])
         main = page[page.index("<main"):page.index("</main>")]
-        positions = [main.index(f'id="{element}"') for element in ("pill", "build-limits", "targets", "barwrap")]
+        positions = [main.index(f'id="{element}"') for element in ("pill", "targets", "barwrap")]
         self.assertEqual(positions, sorted(positions))
         self.assertEqual(page.count(page_frame.CONSOLE_DIALOG_ASSETS), 1)
         for action, label, _icon, ids in sections:
@@ -1257,30 +1257,11 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "No leftover processes.")
 
-    def test_build_limits_card_is_above_memory_card_in_chrome(self) -> None:
-        chrome = shutil.which("google-chrome")
-        if chrome is None:
-            self.skipTest("Chrome is required for the Builds page layout check.")
-        background = limits_view.Background(frozenset(), limits_view.Metric("money", None, None, "USD"))
-        with mock.patch.object(queue_snapshot, "read_view_snapshot",
-                               return_value=fixture_published_view(reservation_reading())):
-            reading = memory_feed.page_json(memory_feed.reading(limit_source=lambda _: background))
-        probe = """
-<output id="result"></output>
-<script>
-render(__READING__);
-const limits = document.getElementById("build-limits").getBoundingClientRect();
-const memory = document.getElementById("barwrap").closest(".card").getBoundingClientRect();
-document.getElementById("result").textContent =
-  limits.height > 0 && memory.height > 0 && limits.bottom <= memory.top;
-</script>
-""".replace("__READING__", reading)
-        page = self.root / PAGE_NAME
-        _ = page.write_text(self.expected_page(0).replace("</body>", probe + "</body>"))
-        result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
-        self.assertEqual(output, "true")
+    def test_builds_page_and_feed_have_no_build_limits(self) -> None:
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(captured_reading())):
+            feed = cast(dict[str, object], json.loads(memory_feed.page_json(memory_feed.reading())))
+        self.assertNotIn('id="build-limits"', memory_feed.page_document(1))
+        self.assertNotIn("build_limits", feed)
 
     def test_converted_rows_show_their_hosts_without_charging_remote_memory_locally(self) -> None:
         baseline = reservation_reading()
@@ -1903,6 +1884,36 @@ document.getElementById("result").textContent =
                 page = memory_feed.reading()
                 self.assertEqual({row["pid"]: row.get("kill_ref") for row in page["walk"]},
                                  {50: expected, 710001: expected})
+
+    def test_a_ci_row_without_a_recorded_run_asks_github_until_its_job_is_known(self) -> None:
+        # List 1010: the pinned copy on natedev sends no run, and the Mac row of the user hana-ci has no runner either.
+        _ = write_config_fixture(self.root / "build_admission.conf", "ci_label=hana CI · {runner} · {job}\n")
+        inputs = reservation_reading(project="hana").explanation.decided_from
+        now = inputs.now
+        github = admission_records.GitHubRun("hanallc/hana", 4242, 2)
+        run = kill_action.CiRunCandidate(50, "", github, "hana-linux-2", "natedev", now - 30)
+        known = ci_runs.RunnerJobs(now, (ci_runs.RunnerJob(github, "hana-linux-2", "natedev", now - 60),
+                                         ci_runs.RunnerJob(github, "hana-macos", "mac", now - 60)))
+        step = replace(inputs.running[0], ci_runner="hana-linux-2", started_at=now - 30)
+        build = queue_view.MacBuild(710001, "", now - 20, "cargo nextest run", "hana",
+                                    queue_view.MacBuilding(), gate_label=queue_view.MacGateLabel.CI)
+        cases: tuple[tuple[str, admission_records.RunningStep, tuple[queue_view.MacBuild, ...], ci_runs.RunnerJobs,
+                           bool, dict[int, str | None]], ...] = (
+            ("no answer", step, (build,), ci_runs.RunnerJobs(), True, {50: None, 710001: None}),
+            ("known job", step, (build,), known, False, {50: run.reference, 710001: run.reference}),
+            ("no CI row", inputs.running[0], (), ci_runs.RunnerJobs(), False, {}))
+        for name, row, builds, jobs, asks, expected in cases:
+            reading = gate.queue_read_from(replace(inputs, running=(row,)), admission_policy_fixture())
+            with (self.subTest(name),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, builds)),
+                  mock.patch.object(ci_runs, "saved_answer", return_value=jobs),
+                  mock.patch.object(ci_runs.RunnerJobsRefresh, "update") as update,
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev")):
+                page = memory_feed.reading(ci_jobs_refresh=ci_runs.RunnerJobsRefresh())
+                self.assertEqual(update.called, asks)
+                if expected:
+                    self.assertEqual({entry["pid"]: entry.get("kill_ref") for entry in page["walk"]}, expected)
 
     def test_a_cargo_step_of_a_copies_command_has_the_kill_of_that_command(self) -> None:
         # List 1010: Cargo runs in a shell command of copies.py, so Kill stops copies.py.
@@ -5216,12 +5227,6 @@ def write_browser_fixture(folder: Path) -> None:
         readings["missing_cap"] = readings["missing_use"] = replace(
             base, explanation=replace(base.explanation, room=missing_room))
         pages: dict[str, object] = {}
-        pages["lane_limits"] = json.loads(memory_feed.page_json(fixture.lane_limits_page()))
-        pages["lane_target_switches"] = json.loads(memory_feed.page_json(fixture.lane_limits_page(target_switches=True)))
-        pages["lane_limits_gpu_active"] = json.loads(memory_feed.page_json(
-            fixture.lane_limits_page(gpu_slots="0", aws_gpu_running=True)))
-        pages["lane_limits_mac_unavailable"] = json.loads(memory_feed.page_json(
-            fixture.lane_limits_page(mac_rules_unavailable=True)))
         pages["handler_tip"] = json.loads(memory_feed.page_json(fixture.handler_mac_page()))
         pages["handler_tip_unknown"] = json.loads(memory_feed.page_json(
             fixture.owner_machine_page(unit_labels.UnitLabels("director", unit="handler"))))

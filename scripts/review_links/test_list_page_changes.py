@@ -1033,6 +1033,30 @@ class ListPageTests(ListPageFixture):
                                                  review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertIn('Changes · 1 of 5 closed', withdrawn)
 
+    def test_a_closed_change_names_only_the_one_who_closed_it(self) -> None:
+        item, page, status = self.linked_change_records()
+        reason, earlier = 'The change is obsolete.', merge_records.EARLIER_VERDICT
+        with patch.object(change_review, '_commit'), patch.object(change_review, 'append_row_review_log'):
+            # A verdict of nate from before the log has only the Verdict cell.
+            for row, verdict in (('C1', 'works'), ('C3', change_review.WITHDRAWN), ('C4', earlier)):
+                result = change_review.record_verdict(page.review_list, row, verdict, NOW.date(), page.production)
+                self.assertIsInstance(result, change_review.VerdictRecorded)
+        with patch.object(change_review, '_commit'), patch.object(change_review, '_caller_name', return_value='sdlc'):
+            self.assertTrue(change_review.withdraw_row(page.review_list, 'C2', reason, NOW, page.production))
+            change_review.record_review_log(page.review_list, 'C4', f'closed: {earlier}', page.production,
+                                            who=change_review.BACKFILL_CLOSER)
+
+        changes = review_page.read_linked_changes(status.root, {f'sdlc/C{number}' for number in range(1, 5)},
+                                                  staff.snapshot(), zone=user_zone())
+        self.assertEqual({key: [(event.who, event.words) for event in change.log[1:]] for key, change in changes.items()}, {
+            'sdlc/C1': [('nate', 'works')],
+            'sdlc/C2': [('sdlc', f'Withdrawn: {reason}')],
+            'sdlc/C3': [('', change_review.WITHDRAWN)],
+            'sdlc/C4': [(change_review.BACKFILL_CLOSER, f'closed: {earlier}')],
+        })
+        card = list_page.linked_change_card(status.root, f'{MORTY.id}/{item.id}', 'sdlc/C3')
+        self.assertIn('<span>withdrawn</span></li>', card)
+
     def test_item_keeps_a_logged_fault_open_in_both_backfill_orders(self) -> None:
         item, page, status = self.linked_change_records()
         earlier = merge_records.EARLIER_VERDICT
@@ -1880,7 +1904,7 @@ class ListPageTests(ListPageFixture):
    const draft=capture();
    return {...draft,clear:()=>{draft.clear();confirmReceipt();}};
   };
-  const changeRow='sdlc/C'+number;
+  const changeRow='sdlc/C'+number,notice=()=>change(number)?.querySelector('[data-change-notice]')?.textContent;
   window.fetch=async(url,options)=>{
    if(url===reviewSaveFailurePath && new URLSearchParams(options.body).get('row')===changeRow){
     const response=await fetchPage(url,{...options,headers:[...options.headers,['X-Fixture-Change','C'+number]]});
@@ -1901,7 +1925,7 @@ class ListPageTests(ListPageFixture):
   };
   try{
    thumb(number,'not works').click();
-   await ready(()=>!change(number).querySelector('[data-change-notice]').textContent,'an empty notice');
+   await ready(()=>notice()==='The server did not confirm the save.','the reason that the save is not confirmed',null);
    check(itemWords().value===sent,'Keep the item words until the receipt arrives.');
    if(newer) edit(itemWords(),newer);
    const receipt=await receiptReady;
@@ -1914,6 +1938,7 @@ class ListPageTests(ListPageFixture):
    form.captureWords=capture;
    window.fetch=fetchPage;
   }
+  await ready(()=>notice()==='','no reason after the check found the save',null);
   await refreshList();
   await ready(()=>thumb(number,'not works').getAttribute('aria-pressed')==='true','the saved verdict');
   await openChange(number);
@@ -3662,9 +3687,7 @@ class ListPageTests(ListPageFixture):
   check(!item.hidden && item.dataset.state===state,'Answered shows the '+state+' item.');
   check(item.dataset.unreadAnswer==='true','The '+state+' item has an unread reply.');
   item.querySelector('.list-toggle').click();
-  const read=()=>recordDetails(item).querySelector('[value="read"]');
-  await until(read);
-  read().click();
+  (await readyDetail(item)).querySelector('[value="read"]').click();
   await until(()=>item.dataset.unreadAnswer==='false');
   check(item.hidden || !item.isConnected,'Mark read removes the item from Answered.');
   check(item.dataset.state===state,'Mark read keeps the '+state+' state.');
@@ -3862,13 +3885,12 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_rejects_a_cut_review_card(self) -> None:
+    def test_browser_studio_reads_a_cut_review_card_again(self) -> None:
         review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
-        item = self.add("Open the linked Review", number=1)
+        item = self.add("Open the linked Review", list_records.ItemState.NEW, number=1)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
-        for number in range(2, 34):
-            _ = self.add(f"Earlier item {number}", number=number)
+        _ = self.add("Keep Working available", list_records.ItemState.WORKING, number=2)
         respond = serve.ReviewLinksHandler.send_encoded_response
 
         def cut_card(handler: serve.ReviewLinksHandler, status: int, body: bytes, media: str,
@@ -3879,45 +3901,30 @@ class ListPageTests(ListPageFixture):
 
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
-            with patch.object(serve.ReviewLinksHandler, "send_encoded_response", cut_card):
-                self.studio_review_check(r"""
+            for name, hide_source in (("source shown", ""), ("source hidden", r"""
+ document.querySelector('[data-filter-row="show"] [data-filter-value="working"]').click();
+ check(row(1).hidden,'The filter hides the source.');
+""")):
+                with self.subTest(name):
+                    with patch.object(serve.ReviewLinksHandler, "send_encoded_response", cut_card):
+                        self.studio_review_check(r"""
  const link=()=>row(1)?.querySelector('a[data-list-review-card]');
- const notice=()=>row(1).querySelector('[data-record-link-notice]:not([hidden])');
  await until(link);
- const sort=document.querySelector('#list-sort-0');
- if(sort.closest('th').getAttribute('aria-sort')!=='descending') sort.click();
- if(sort.closest('th').getAttribute('aria-sort')!=='descending') sort.click();
+ const opening=open(link());
+""" + hide_source + r"""
+ await opening;
  await paint();
- link().scrollIntoView({block:'center',behavior:'instant'});
- check(scrollY>document.querySelector('.page-top').getBoundingClientRect().height,'The source row is below the top of Studio.');
- link().click();
  const frame=dialog.querySelector('iframe');
- check(frame && getComputedStyle(frame).visibility==='hidden','The Review card stays hidden during the load.');
- await until(()=>notice() || getComputedStyle(frame).visibility==='visible');
- const bounds=notice()?.getBoundingClientRect();
- check(!dialog.open && notice()?.textContent==='The item could not load. Close and open it to try again.' &&
-   bounds.top>=0 && bounds.bottom<=innerHeight && !dialog.querySelector('iframe'),
-   'A cut Review card shows the existing load error near the source row.');
- check(document.activeElement===link(),'The load failure returns focus to the Review link.');
- Object.defineProperty(frame,'contentWindow',{get(){throw new Error('The failed iframe still has a reference.');}});
+ check(dialog.open && frame && getComputedStyle(frame).visibility==='hidden','A cut Review card stays hidden.');
+ check(!document.querySelector('[data-record-link-notice]:not([hidden])') &&
+   document.querySelector('[data-review-refresh-error]').hidden,'The page does not ask the user to open the card again.');
 """)
-                _ = self.add("Item from the next Studio refresh", number=34)
-                self.studio_review_check(r"""
- const notice=()=>row(1).querySelector('[data-record-link-notice]:not([hidden])');
- dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- await until(()=>row(34));
- await paint();
- check(!dialog.open && notice() && document.querySelector('[data-page-status]').dataset.state!=='Failed',
-  'Studio refresh preserves the load error and leaves the removed iframe alone.');
-""")
-            self.studio_review_check(r"""
- const link=row(1).querySelector('a[data-list-review-card]');
- const card=await open(link);
+                    self.studio_review_check(r"""
  const frame=dialog.querySelector('iframe');
- check(card.querySelector('.review-box')?.dataset.key===KEY && getComputedStyle(frame).visibility==='visible',
-  'The complete Review card is visible after the next open.');
- check(row(1).querySelector('[data-record-link-notice]').hidden,'Opening the card clears the load error.');
+ await until(()=>getComputedStyle(frame).visibility==='visible');
+ check(frame.contentDocument.querySelector('.review-box')?.dataset.key===KEY,'The complete Review card opens by itself.');
  close();
+ document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
 """.replace("KEY", json.dumps(key)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -4001,100 +4008,6 @@ class ListPageTests(ListPageFixture):
    'A complete 404 shows the server message.');
  close();
 """.replace("MESSAGE", json.dumps(message)))
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_studio_reports_a_cut_review_card_after_it_hides(self) -> None:
-        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
-        item = self.add("Open the linked Review", number=1)
-        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
-        send = serve.ReviewLinksHandler.send_encoded_response
-
-        def cut_card(handler: serve.ReviewLinksHandler, status: int, body: bytes, media: str,
-                     headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
-            if urlsplit(handler.path).path == list_page.STUDIO_CARD_PATH and status == 200:
-                body = body.partition(b'</title>')[0] + b'</title>'
-            send(handler, status, body, media, headers, prepared, cache_gzip=cache_gzip)
-
-        with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", cut_card),
-              self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin)
-            self.studio_review_check(r"""
- const link=()=>row(1)?.querySelector('a[data-list-review-card]');
- const notice=()=>row(1).querySelector('[data-record-link-notice]:not([hidden])');
- await until(link);
- link().click();
- const frame=dialog.querySelector('iframe');
- frame.dispatchEvent(new Event('review-card-sending'));
- check(!dialog.open && frame.hidden && frame.isConnected,'The frame hides before the response completes.');
- await until(()=>notice() || frame.style.visibility!=='hidden');
- check(!dialog.open && !frame.isConnected && notice()?.getClientRects().length &&
-   notice()?.textContent==='The item could not load. Close and open it to try again.',
-   'The page reports the failed load of the hidden frame.');
-""")
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_studio_clears_a_hidden_source_review_failure_after_recovery_or_close(self) -> None:
-        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
-        item = self.add("Open the linked Review", list_records.ItemState.NEW, number=1)
-        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
-        _ = self.add("Keep Working available", list_records.ItemState.WORKING, number=2)
-        send = serve.ReviewLinksHandler.send_encoded_response
-        cut = True
-
-        def cut_card(handler: serve.ReviewLinksHandler, status: int, body: bytes, media: str,
-                     headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
-            if cut and urlsplit(handler.path).path == list_page.STUDIO_CARD_PATH and status == 200:
-                body = body[:-1]
-            send(handler, status, body, media, headers, prepared, cache_gzip=cache_gzip)
-
-        controls = r"""
- const notice=document.querySelector('[data-review-refresh-error]');
- const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
- const link=()=>row(1)?.querySelector('a[data-list-review-card]');
- const error='The item could not load. Close and open it to try again.';
- const failed=()=>!notice.hidden && notice.textContent===error;
- async function failWithHiddenSource(){
-  link().click();
-  const frame=dialog.querySelector('iframe');
-  frame.dispatchEvent(new Event('review-card-sending'));
-  show('working');
-  check(row(1).hidden && !recordIsOpen(row(1)),'The filter hides and closes the source before Review loads.');
-  await until(()=>!frame.isConnected || frame.style.visibility!=='hidden');
-  check(!frame.isConnected && failed(),'The page reports the cut Review card.');
- }
-"""
-        with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", cut_card),
-              self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin)
-            self.studio_review_check(controls + r"""
- await until(link);
- await failWithHiddenSource();
-""")
-            _ = self.add("A row from the refreshed Studio page", number=3)
-            self.studio_review_check(controls + r"""
- dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- await until(()=>row(3));
- check(failed(),'A Studio refresh keeps the failure when the Review card remains unavailable.');
- show('all');
- await failWithHiddenSource();
- show('all');
- await openRow(row(1));
- check(failed(),'Opening the source keeps the failure while the Review card still cannot load.');
- row(1).querySelector('.list-toggle').click();
- check(!recordIsOpen(row(1)) && notice.hidden,'Closing the source item clears its Review load failure.');
-""")
-            self.studio_review_check(controls + r"""
- await failWithHiddenSource();
- show('all');
-""")
-            cut = False
-            self.studio_review_check(controls + r"""
- const loading=open(link());
- check(failed(),'The prior failure stays visible until the Review response completes.');
- const card=await loading;
- check(card.querySelector('.review-box') && notice.hidden,'A complete Review load clears the failure.');
- close();
-""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_review_card_while_its_image_loads(self) -> None:

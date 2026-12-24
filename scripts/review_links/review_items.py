@@ -1,7 +1,7 @@
 """Read the five review stores through one model of whose turn it is."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -24,6 +24,7 @@ from scripts.production import list_destination, list_settings
 from scripts.production import unit_lookup, showrunner_tree
 from scripts.agents.remote import local_machine
 if TYPE_CHECKING:
+    from scripts.production import list_records
     from scripts.production.update_registration import QuestionStaff
 
 from scripts.lib import conf, urgency
@@ -974,9 +975,13 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         if isinstance(request, delivery_state.OpenQuestion) or any(
                 status_time.timestamp() <= stamp.timestamp() for stamp in boundary_times):
             status_time = question_path.NO_ANSWER_TIME
-    if row.get('Verdict') and row['Verdict'].casefold() not in words and not any(
-            entry.words.startswith('feedback sent:') for entry in saved_log):
-        logs.append(ReviewLog(filed, 'nate', row['Verdict']))
+    if verdict := row.get('Verdict', ''):
+        withdrawn = verdict == change_review.WITHDRAWN
+        saved_forms = ('feedback sent:', *((change_review.WITHDRAWAL_PREFIX,) if withdrawn else ()))
+        if words.isdisjoint((verdict.casefold(), f'closed: {verdict}'.casefold())) and not any(
+                event.words.startswith(saved_forms) for event in saved_log):
+            # Only the log names who withdrew a change.
+            logs.append(ReviewLog(filed, '' if withdrawn else 'nate', verdict))
     for index, event in enumerate(saved_log):
         if (index == answer_at and isinstance(request, delivery_state.AnsweredQuestion)
                 and event.words == 'Answer: ' + request.answer and (not validating or not isinstance(request, CompletedFeedback))):
@@ -2393,10 +2398,23 @@ class ApplyListHandoffs(Protocol):
                  sources: list[Path] | None = None, members: staff.StaffSnapshot) -> list[ReviewItem]: ...
 
 
+class ApplyPageHandoffs(Protocol):
+    def __call__(self, items: list[ReviewItem], zone: ZoneInfo, *, sources: list[Path] | None = None,
+                 members: staff.StaffSnapshot, opened: Sequence[list_records.ScannedListRow] = ()) -> list[ReviewItem]: ...
+
+
 def apply_list_handoffs(items: list[ReviewItem], zone: ZoneInfo, *,
                          sources: list[Path] | None = None, members: staff.StaffSnapshot) -> list[ReviewItem]:
     apply = cast(ApplyListHandoffs, import_module("scripts.review_links.answer_sources").apply_review_handoffs)
     return apply(items, zone, sources=sources, members=members)
+
+
+def apply_page_handoffs(items: list[ReviewItem], zone: ZoneInfo, *, sources: list[Path] | None = None,
+                        members: staff.StaffSnapshot,
+                        opened: Sequence[list_records.ScannedListRow] = ()) -> list[ReviewItem]:
+    """Apply the saved handoffs for a page request, which must not wait for a new handoff index."""
+    apply = cast(ApplyPageHandoffs, import_module("scripts.review_links.answer_sources").apply_page_handoffs)
+    return apply(items, zone, sources=sources, members=members, opened=opened)
 
 
 @item_changes.session

@@ -35,10 +35,27 @@ class MachinesTests(unittest.TestCase):
         self.assertEqual(ledger.spot_quota_class('g6.2xlarge', config), ledger.SpotQuotaClass.STANDARD)
         self.assertEqual(ledger.spot_quota_class('c7a.4xlarge', config), ledger.SpotQuotaClass.G_AND_VT)
         self.assertEqual(ledger.gate_vcpus('unknown.xlarge', config), 0)
+        grants: tuple[tuple[machines.MachineKind, machines.ListName,
+                            machines.DeploymentGrant | machines.NoDeploymentGrant], ...] = (
+            ('cpu', 'machines', machines.DeploymentGrant.STANDARD),
+            ('cpu', 'test_machines', machines.DeploymentGrant.STANDARD),
+            ('gpu', 'machines', machines.NoDeploymentGrant.NO_MATCH),
+            ('gpu', 'test_machines', machines.DeploymentGrant.GPU),
+        )
+        for kind, list_name, grant in grants:
+            with self.subTest(kind=kind, list_name=list_name):
+                self.assertIs(machines.deployment_grant(kind, list_name), grant)
 
     def test_off_types_keep_their_specs_and_leave_the_launch_lists(self) -> None:
         config = self.config('machines=c7a.4xlarge cpu 16 off, m7a.4xlarge cpu 16\n'
                              + 'test_machines=g4dn.2xlarge gpu 8, g6.4xlarge gpu 16 off, g6.2xlarge gpu 8\n')
+        self.assertEqual(tuple(machines.read_lists(config).items()), (
+            ('c7a.4xlarge', machines.MachineSpec('cpu', 16, 'machines', enabled=False)),
+            ('m7a.4xlarge', machines.MachineSpec('cpu', 16, 'machines')),
+            ('g4dn.2xlarge', machines.MachineSpec('gpu', 8, 'test_machines')),
+            ('g6.4xlarge', machines.MachineSpec('gpu', 16, 'test_machines', enabled=False)),
+            ('g6.2xlarge', machines.MachineSpec('gpu', 8, 'test_machines')),
+        ))
         self.assertEqual(machines.listed('cpu', config), ('m7a.4xlarge',))
         self.assertEqual(machines.listed('gpu', config, list_name='test_machines'), ('g4dn.2xlarge', 'g6.2xlarge'))
         for size, enabled in (('m7a.4xlarge', True), ('c7a.4xlarge', False), ('g6.4xlarge', False)):
@@ -48,6 +65,19 @@ class MachinesTests(unittest.TestCase):
                 self.assertIs(machine.enabled, enabled)
         self.assertEqual(ledger.gate_vcpus('g6.4xlarge', config), 16)
         self.assertEqual(ledger.spot_quota_class('g6.4xlarge', config), ledger.SpotQuotaClass.G_AND_VT)
+        for list_name in ('machines', 'test_machines'):
+            with self.subTest(list_name=list_name):
+                rows = tuple((name, spec) for name, spec in machines.read_lists(config).items()
+                             if spec.list_name == list_name)
+
+                def capture(stem: str, key: str, value: str, words: str) -> str:
+                    self.assertEqual((stem, key, words), ('cloud_gate', list_name, f'Save {list_name}'))
+                    return value
+
+                saved = machines.write_list(list_name, rows, publish=capture)
+                other = 'test_machines' if list_name == 'machines' else 'machines'
+                restored = machines.read_lists(self.config(f'{list_name}={saved}\n{other}=\n'))
+                self.assertEqual(tuple(restored.items()), rows)
 
     def test_a_fourth_word_other_than_off_is_a_config_error(self) -> None:
         config = self.config('machines=c7a.4xlarge cpu 16\ntest_machines=g6.4xlarge gpu 16 on\n')

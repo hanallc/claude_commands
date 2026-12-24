@@ -35,9 +35,9 @@ class AssignmentMessagesTests(unittest.TestCase):
         self.delivered.append((options.to, options.text or "", options.urgent))
         return send.Result("sent", "delivered")
 
-    def sender(self, command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+    def sender(self, command: list[str], *, input: str, **options: object) -> subprocess.CompletedProcess[str]:
         del options
-        message = send.parse(command[2:])
+        message = send.parse([*command[2:], "--text", input])
         assert message.key
         self.attempts.append(message.key)
         if message.urgent:
@@ -124,8 +124,8 @@ class AssignmentMessagesTests(unittest.TestCase):
         self.assertEqual(recovered.log, tuple(entry for entry in item.log if not isinstance(entry.what, list_records.PageFeedback)))
 
     def test_recovery_after_delivery_before_the_list_receipt(self) -> None:
-        def stop(command: list[str], **options: object) -> None:
-            _ = self.sender(command, **options)
+        def stop(command: list[str], *, input: str, **options: object) -> None:
+            _ = self.sender(command, input=input, **options)
             raise SystemExit
 
         with patch.object(subprocess, "run", side_effect=stop), self.assertRaises(SystemExit):

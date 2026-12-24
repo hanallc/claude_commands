@@ -307,7 +307,8 @@ def _resolve_go_ask(values: dict[str, str]) -> tuple[GoAskReference, str]:
     item, requested = values["item"], values.get("ask")
     asks = _answerable_go_asks(item)
     if not asks:
-        raise GoPushRefused(f"List item {item} has no open Go ask that shows a box. Open the ask first with "
+        raise GoPushRefused(f"List item {item} has no open Go ask that shows a box. If nate waits for an answer, "
+                            + "answer his question first. If no Go ask is open, open it with "
                             + NEEDS_GO_ASK.format(item=item))
     if requested is None and len(asks) != 1:
         ids = ", ".join(ask.ask_id for ask in asks)

@@ -124,6 +124,7 @@ SECTION = "## To review"
 REVIEWED = "## Reviewed"
 WITHDRAWN = "withdrawn"
 WITHDRAWAL_PREFIX = "Withdrawn: "
+TAKE_BACK_REASON = "The change did not reach main, so it is taken off its item"
 CHECK = "How to check"
 URGENCY = "Urgency"
 SAVED_BLANKS = "Saved blank fields"
@@ -2063,6 +2064,12 @@ class _ItemPublication:
         self.recovered: set[Path] = set()
         self.legacy: dict[tuple[Path, str], str] = {}
         entries = index.entries.get(intent.listing.name, {})
+        def other_item(position: int, key: str, row: Mapping[str, str]) -> bool:
+            """A new record can take the number of a withdrawn entry. The key keeps the first item of the entry after a move."""
+            item = change.item if isinstance(change := changes[position], PublicationChange) else change
+            return (_withdrawn(row) and item.from_record and isinstance(item.work_item, WorkListItem)
+                    and item.work_item.identity in index.items and item_changes.native(key)
+                    and key.split("/")[2] != item.work_item.identity)
         for path, saved in self.journals.items():
             for binding in saved["bindings"]:
                 key = binding["row"]
@@ -2087,15 +2094,19 @@ class _ItemPublication:
                 self.recovered.add(path)
                 self.bindings[position] = binding
                 self.sources[position] = path
-                if key in entries:
+                if key in entries and not other_item(position, key, entries[key]):
                     self.saved[position] = entries[key]
         self.retry |= bool(self.recovered)
         for key, holder in index.holders.items():
             details = cast(new_records.ChangeDetails, index.items[holder].item.record_details[key])
-            if not details.get("withdrawn") and "entry" in details and details["merge"] == merge:
+            if "entry" in details and details["merge"] == merge:
                 position = wanted.get((details["request"], details["entry"]))
                 if position is not None:
-                    _ = self.saved.setdefault(position, index.entries[details["listing"]][key])
+                    row = index.entries[details["listing"]][key]
+                    # A person who withdrew the row answered the change. A live row of the same change goes first.
+                    if (not _unlinked(row) and not other_item(position, key, row)
+                            and (position not in self.saved or _withdrawn(self.saved[position]))):
+                        self.saved[position] = row
         if intent.request_id and not self.retry and len(self.saved) == len(changes):
             raise ChangeReviewError(f"{self.saved[0]['#']}: the add request is already saved")
 
@@ -2139,7 +2150,7 @@ class _ItemPublication:
         """Name the row of each settled change that had its entry before this write."""
         found: dict[str, Visible] = {}
         for i in settled:
-            if isinstance(change := changes[i], PublicationChange) and i in self.saved:
+            if isinstance(change := changes[i], PublicationChange) and i in self.saved and not _withdrawn(self.saved[i]):
                 found[self.saved[i]["#"]] = change.item
         return found
 
@@ -2158,9 +2169,12 @@ class _ItemPublication:
                     self.persist(path)
         if self.retry or self.manual and self.saved and self.bindings:
             written = {row_id(row): row for row in rows}
-            return [_join_cells(_cell(value) for value in self.saved[i].values()) if i in self.saved
-                    else written[self.bindings[i]["row"]] for i in sorted(self.bindings.keys() | self.saved.keys())
-                    if i in self.saved or self.bindings[i]["row"] in written]
+            # A scan does not report a row that a person withdrew. A stopped publication still gets a row that a tool
+            # took back, so this uses _answered. A manual add always gets its row.
+            saved = {i: row for i, row in self.saved.items() if self.manual or not _answered(row)}
+            return [_join_cells(_cell(value) for value in saved[i].values()) if i in saved
+                    else written[self.bindings[i]["row"]] for i in sorted(self.bindings.keys() | saved.keys())
+                    if i in saved or self.bindings[i]["row"] in written]
         return rows
 
 
@@ -2323,7 +2337,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         entries = item_changes.rows(path)
         if item_changes.moved():
             existing = [r for r in existing if item_changes.row_key(path, r["#"]) not in item_changes.index().holders]
-            entries = [r for r in entries if not _withdrawn(r)]
+            entries = [r for r in entries if not _unlinked(r)]
         # A change from a table has no saved entry number. Its words or its producer show which line it covers.
         legacy = existing + [r for r in entries if _from_table(path, r)] if item_changes.moved() else existing
         existing.extend(entries)
@@ -2764,7 +2778,7 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
     covered: dict[PublicationChange, dict[str, str]] = {}
     used: set[int] = set()
     # An entry that was taken back covers nothing, so the rerun of its merge adds the entry again.
-    rows = [row for row in rows if not (_withdrawn(row) and record_entry(row.get(CHECK, "")))]
+    rows = [row for row in rows if not (_unlinked(row) and record_entry(row.get(CHECK, "")))]
     matched: dict[tuple[str, str, str, str], dict[str, str]] = {}
     ordered_changes = (sorted(changes, key=lambda change: not isinstance(change.item.work_item, WorkListItem))
                        if any(item_changes.native(row["#"]) for row in rows) else changes)
@@ -2823,13 +2837,30 @@ def _entry_row(rows: Iterable[dict[str, str]], item: Visible, merged: str, *,
     named = item.work_item.identity
     words = _plain(_cell(item.change)) if match_words else ""
     return next((row for row in rows if _of_merge(row.get("Merged", ""), merged)
-                 and _plain(row.get(ITEM, "")) == named and not _withdrawn(row)
+                 and _plain(row.get(ITEM, "")) == named and not _unlinked(row)
                  and (not match_words or _plain(row.get("Change", "")) == words)), None)
 
 
 def _withdrawn(row: Mapping[str, str]) -> bool:
     """Whether a row was withdrawn; a withdrawn entry no longer links its change on the item."""
     return _plain(row.get("Verdict", "")) == WITHDRAWN
+
+
+def _answered(row: Mapping[str, str]) -> bool:
+    """Whether a person withdrew the row. That is an answer for its item and merge, so no tool adds the entry again.
+
+    An entry that remove_changes took back, or a withdrawn row with no reason in its log, is no answer.
+    """
+    if not _withdrawn(row):
+        return False
+    latest = next((event.words for event in reversed(review_events.decode(row.get("Review log", "")))
+                   if event.words.startswith(WITHDRAWAL_PREFIX)), "")
+    return latest not in ("", WITHDRAWAL_PREFIX + TAKE_BACK_REASON)
+
+
+def _unlinked(row: Mapping[str, str]) -> bool:
+    """Whether a row stands for no entry: it is withdrawn and no person answered it, so a rerun adds the entry again."""
+    return _withdrawn(row) and not _answered(row)
 
 
 def _of_merge(cell: str, merged: str) -> bool:
@@ -3813,7 +3844,10 @@ def _covered_items(commits: Sequence[Commit], checkpoint_items: Mapping[str, Che
 
 @item_changes.session
 def entry_keys(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
-    """Each (item, merge hash) that has an entry on a change list, in To review or Reviewed, and is not withdrawn."""
+    """Each (item, merge hash) that has an entry on a change list, in To review or Reviewed.
+
+    An entry that a person withdrew counts, because the change is answered. An entry that was taken back does not.
+    """
     if paths is None:
         folder = lists_directory()
         paths = sorted({*folder.glob(PREFIX + "*.md"), *item_changes.paths(folder)})
@@ -3822,8 +3856,8 @@ def entry_keys(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
         for row in review_rows(path):
             found = _HASH.search(row.get("Merged", ""))
             # A row with an empty Item cell is not linked to an item, so it is no entry (Opus read point 1).
-            # A withdrawn row, such as an entry taken back, links nothing, so a rerun adds the entry again.
-            if found is not None and (item := _plain(row.get(ITEM, ""))) and not _withdrawn(row):
+            # An entry that was taken back links nothing, so a rerun adds the entry again.
+            if found is not None and (item := _plain(row.get(ITEM, ""))) and not _unlinked(row):
                 keys.add((item, found[0][:SHORT]))
     return keys
 
@@ -3984,7 +4018,7 @@ def remove_changes(merge: str, production: Path) -> list[str]:
                 if (not saved or not merge or _withdrawn(row) or row.get("Verdict")
                         or not (saved.startswith(merge) or merge.startswith(saved))):
                     continue
-                if withdraw_row(folder / listing, row["#"], "The change did not reach main, so it is taken off its item",
+                if withdraw_row(folder / listing, row["#"], TAKE_BACK_REASON,
                                 datetime.now(UTC), production, off_item=True):
                     removed.append(key)
         return removed
@@ -3995,7 +4029,7 @@ def remove_changes(merge: str, production: Path) -> list[str]:
             found = _HASH.search(row.get("Merged", ""))
             if found is None or not (found[0].startswith(short) or short.startswith(found[0])):
                 continue
-            if withdraw_row(path, row["#"], "The change did not reach main, so it is taken off its item",
+            if withdraw_row(path, row["#"], TAKE_BACK_REASON,
                             datetime.now(UTC), production, off_item=True):
                 removed.append(f"{_owner(path)}/{row['#']}")
     return removed
@@ -5637,8 +5671,8 @@ def _caller_name() -> str:
 def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: Path, *, off_item: bool = False) -> bool:
     """Close a row as withdrawn and keep its earlier verdict in the log.
 
-    A withdrawn row stays on its List item as withdrawn. off_item also takes the link off the item:
-    a take-back and the repair of an entry on the wrong item use it.
+    A withdrawn row stays on its List item as withdrawn. While the change tables hold the changes,
+    off_item also takes the link off the item. A take-back and the repair of an entry on the wrong item use it.
     """
     reason = _words("reason", words)
     event = review_events.ReviewLog(stamp, _caller_name(), WITHDRAWAL_PREFIX + reason)
@@ -7343,12 +7377,13 @@ class _ScannedMerges:
         """None when the list has no row of the merge; else whether each row with a named Item has its link.
 
         A row with no Item (a change with no List item, or a row from before item links) does not block the record.
+        A row that a person withdrew needs no link: the withdrawal can take it off its item.
         """
         rows = self._by_merge(path).get(short[:SHORT], [])
         if not rows:
             return None
         links = self._links_by_item()
-        return all(not (item := _plain(row.get(ITEM, ""))) or item_changes.qualified(_owner(path), row["#"]) in links.get(item, ())
+        return all(not (item := _plain(row.get(ITEM, ""))) or _answered(row) or item_changes.qualified(_owner(path), row["#"]) in links.get(item, ())
                    for row in rows)
 
     def _complete(self, short: str, paths: tuple[Path, ...]) -> bool:
@@ -7360,7 +7395,7 @@ class _ScannedMerges:
         if path not in self._rows:
             index: dict[str, list[dict[str, str]]] = {}
             try:
-                rows = ([r for r in review_rows(path) if not _withdrawn(r)] if item_changes.moved()
+                rows = ([r for r in review_rows(path) if not _unlinked(r)] if item_changes.moved()
                         else _changes(path.read_text(encoding="utf-8")))
             except (OSError, UnicodeError):
                 rows = []
