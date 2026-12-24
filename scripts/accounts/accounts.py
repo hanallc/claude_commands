@@ -11310,7 +11310,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                     environment = (launch["environment"] if launch is not None
                                    and pane_launch.reference_id(launch) == identity else {})
-                if isinstance(code_mode.live_mode(named_staff, environment), staff.CodeMode):
+                # The staff mark and the role setting give the mode of the next start, not of this conversation.
+                if isinstance(code_mode.live_mode(None, environment), staff.CodeMode):
                     live_code_mode_sessions.add((directory, identity))
             if role == "workers":
                 claude_workers[identity] = directory
