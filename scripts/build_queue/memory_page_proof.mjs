@@ -2413,7 +2413,15 @@ try {
               if (row === 'S') {
                 // The browser stores no copy. S1 refuses the Kill; S2 accepts it; S3 loses each reply, and then refuses it.
                 await evaluate(`Storage.prototype.setItem = () => {throw new DOMException('Full', 'QuotaExceededError');}`);
+                // In this low window, the bottom of the dialog is at its limit before the reason makes the dialog taller.
+                const bottomSpace = () => evaluate(`innerHeight - document.querySelector('#kill-dialog').getBoundingClientRect().bottom`);
+                const setHeight = height => call('Emulation.setDeviceMetricsOverride', {width:1600,height,deviceScaleFactor:1,mobile:false});
                 await evaluate(`${cell}.querySelector('.kill-run').click()`);
+                const dialogHeight = await evaluate(`document.querySelector('#kill-dialog').offsetHeight`);
+                await evaluate(`document.querySelector('#kill-cancel').click()`);
+                await setHeight(dialogHeight + 120);
+                await evaluate(`${cell}.querySelector('.kill-run').click()`);
+                const openSpace = await bottomSpace();
                 await evaluate(`document.querySelector('#kill-words').value = 'Use the next slot.'`);
                 const dialog = () => evaluate(`[document.querySelector('#kill-dialog').open,
                   document.querySelector('#kill-words').value, document.querySelector('#kill-words').readOnly,
@@ -2470,6 +2478,10 @@ try {
                 for (let press = 0; press < 3; press += 1) await escape();
                 assert.deepEqual(await dialog(), [true, 'Use the next slot.', true, true, true], name);
                 assert.equal(await closedReason(), 'This box is closed until the save is confirmed. Keep this page open.', name);
+                const waitSpace = await bottomSpace();
+                await setHeight(1200);
+                assert.ok(Math.abs(openSpace - 12) < 1, `The dialog opens at the bottom limit: ${openSpace}`);
+                assert.ok(waitSpace > 11, `The buttons stay in the window: ${waitSpace}`);
                 killPostReply(column === '2' ? stoppingResult : refusal);
                 await evaluate('window.killSubmit');
                 assert.equal(await closedReason(), '', 'The reason goes away at the reply.');

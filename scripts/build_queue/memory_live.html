@@ -4828,14 +4828,27 @@ async function refreshKill() {
   showKillResults(true);
 }
 
+function setKillDialogTop(top) {
+  const dialog = $("kill-dialog");
+  dialog.style.top = `${Math.max(12, Math.min(window.innerHeight - dialog.offsetHeight - 12, top))}px`;
+}
+
 function placeKillDialog(anchor) {
   const dialog = $("kill-dialog"), bounds = anchor.getBoundingClientRect();
-  const width = dialog.offsetWidth, height = dialog.offsetHeight;
+  const width = dialog.offsetWidth;
   const maxLeft = window.innerWidth - width - 12;
   const left = Math.max(12, Math.min(maxLeft, bounds.right - width));
-  const top = Math.max(12, Math.min(window.innerHeight - height - 12, bounds.bottom + 8));
   dialog.style.left = `${left}px`;
-  dialog.style.top = `${top}px`;
+  setKillDialogTop(bounds.bottom + 8);
+}
+
+// The dialog is taller while it says why it is closed. Its buttons stay in the window.
+function keepKillDialogInView() {
+  const dialog = $("kill-dialog");
+  if (killConfirmation?.outside) {
+    placeOutsideKillDialog();
+    dialog.scrollIntoView({block: "nearest"});
+  } else setKillDialogTop(dialog.getBoundingClientRect().top);
 }
 
 function placeOutsideKillDialog() {
@@ -4955,12 +4968,8 @@ document.addEventListener("click", event => {
   const dialog = $("kill-dialog");
   dialog.classList.toggle("outside", killConfirmation.outside);
   dialog.showModal();
-  if (killConfirmation.outside) {
-    placeOutsideKillDialog();
-    dialog.scrollIntoView({block: "nearest"});
-  } else {
-    placeKillDialog(control);
-  }
+  if (killConfirmation.outside) keepKillDialogInView();
+  else placeKillDialog(control);
 });
 function endKillConfirmation() {
   const reference = killConfirmation?.reference, rowTip = killConfirmation?.rowTip;
@@ -5026,7 +5035,7 @@ $("kill-form").addEventListener("submit", async event => {
             });
           },
           // Without a browser copy, the words stay in view until the server has them.
-          onStored: stored => { if (stored) close(); }, closedStatus: $("kill-closed")},
+          onStored: stored => { if (stored) close(); else keepKillDialogInView(); }, closedStatus: $("kill-closed")},
         undefined, held(true), undefined, held(false))
       : fetch(KILL_PATH, {method: "POST", body});
     if (!window.heldFetch) close();
