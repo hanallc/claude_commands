@@ -3220,10 +3220,10 @@ class LocalReviewTests(unittest.TestCase):
         launches = [call for call in runner.calls if Path(call.argv[0]).name == "claude"]
         self.assertTrue(launches)
         for launch in launches:
-            folder = session_root / launch.environment["CLAUDE_SESSION_FOLDER"]
-            self.assertEqual(Path(launch.environment["TMPDIR"]), session_folder.temp_folder(folder))
-            identity = launch.argv[launch.argv.index("--session-id") + 1]
-            self.assertEqual(os.readlink(session_root / ".id" / identity), folder.name)
+            self.assertEqual(launch.environment[session_folder.HELPER_ENV], "1")
+            self.assertNotIn(session_folder.FOLDER_ENV, launch.environment)
+            self.assertFalse(Path(launch.environment["TMPDIR"]).exists())
+        self.assertEqual(list(session_root.iterdir()), [])
 
     def test_named_unit_account_replaces_the_callers_directory(self) -> None:
         runner = FakeReviewer(verdict(self.draft))

@@ -966,11 +966,11 @@ send._bound_relay(message, 2, [], {}, attempt)
                         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(accounts.account_dir(expected)))
                         self.assertEqual(environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"], str(home / ".claude"))
                         self.assertNotIn("CLAUDE_CODE_SESSION_ID", environment)
-                        self.assertEqual(Path(environment["TMPDIR"]),
-                                         session_folder.temp_folder(session_root / environment["CLAUDE_SESSION_FOLDER"]))
+                        self.assertEqual(environment[session_folder.HELPER_ENV], "1")
+                        self.assertNotIn(session_folder.FOLDER_ENV, environment)
+                        self.assertFalse(Path(environment["TMPDIR"]).exists())
+                        self.assertEqual(list(session_root.iterdir()), [])
                         command = cast(list[str], launch.call_args.args[0])
-                        identity = command[command.index("--session-id") + 1]
-                        self.assertEqual(os.readlink(session_root / ".id" / identity), environment["CLAUDE_SESSION_FOLDER"])
                         self.assertEqual(command[command.index("--model") + 1], f"claude-sonnet-{expected}")
 
 
@@ -1094,7 +1094,7 @@ class SendTests(SendFixture):
             send.release_kept(staff.StaffId("session:recipient"), {}, ready=True)
             self.assertEqual(self.relayed.pop().text, reason)
 
-    def test_held_session_folder_does_not_obscure_the_relay_result(self) -> None:
+    def test_a_held_session_root_does_not_touch_the_relay(self) -> None:
         self.session("recipient", "Recipient")
         key = folder_publication.PublicationKey(self.root, (session_folder.HOLDS,))
         held = folder_publication.PublicationNameHeld(key)
@@ -1108,18 +1108,18 @@ class SendTests(SendFixture):
                   mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
                   mock.patch.object(models_registry, "claude_model", return_value="fixture"),
                   mock.patch.object(session_folder, "configured_root", return_value=self.root),
-                  mock.patch.object(session_folder, "_lock_wait_seconds", return_value=0),
                   mock.patch.object(session_folder, "hold_folder_publication", side_effect=held) as publication,
                   mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
-                  mock.patch.object(send, "run", return_value=(0, events, ""))):
+                  mock.patch.object(send, "run", return_value=(0, events, "")) as launch):
                 self.assertEqual(send.main([*args, f"review:held-{code}"]), code, output.getvalue() + errors.getvalue())
-                publication.assert_called_once()
+                publication.assert_not_called()
+                self.assertIn("TMPDIR", cast(dict[str, str], launch.call_args.args[3]))
                 self.assertIn(line, output.getvalue())
                 if code:
                     self.assertIn("Rejected", output.getvalue())
                 self.assertNotIn(str(held), errors.getvalue() + output.getvalue())
                 raw, = (self.root / "relay").glob("*.jsonl")
-                self.assertEqual(json.loads(raw.read_text().splitlines()[0]), {"session_folder": str(held)})
+                self.assertEqual(raw.read_text(), events)
 
     def test_registered_send_refuses_a_wrong_peer_without_postmaster(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"})))
@@ -7822,44 +7822,6 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(len(list(folder.glob("*.json"))), 3)
         finally:
             for descriptor in owners:
-                os.close(descriptor)
-
-    def test_relay_excludes_duplicate_message_lock_descriptors_and_keeps_the_folder(self) -> None:
-        shared = send.STATE / ".lock"
-        folder = self.root / "folder.lock"
-        flock = fcntl.flock
-        copies: list[int] = []
-
-        def duplicate(stream: TextIO, operation: int) -> None:
-            flock(stream, operation)
-            if operation == fcntl.LOCK_EX:
-                self.assertFalse(os.get_inheritable(stream.fileno()))
-                copies.append(os.dup(stream.fileno()))
-
-        program = """
-import os, sys
-leaked, folder = map(int, sys.argv[1:3])
-assert os.path.samefile(folder, sys.argv[3])
-try:
-    os.fstat(leaked)
-except OSError:
-    pass
-else:
-    raise AssertionError("the relay inherited the message lock")
-"""
-        try:
-            with folder.open("a") as hold, ExitStack() as stack:
-                with mock.patch.object(fcntl, "flock", side_effect=duplicate):
-                    _ = stack.enter_context(send.locked())
-                leaked, = copies
-                env = session_folder.ClaudeLaunchEnvironment(os.environ, (leaked, hold.fileno()))
-                command = [sys.executable, "-I", "-S", "-c", program, str(leaked), str(hold.fileno()), str(folder)]
-                code, _, error = send.run(command, "", TEST_HANG_GUARD_SECS, env)
-                self.assertEqual(code, 0, error)
-            with file_lock.exclusive(shared, wait=False) as acquired:
-                self.assertIs(acquired, file_lock.LockResult.ACQUIRED)
-        finally:
-            for descriptor in copies:
                 os.close(descriptor)
 
     def test_standalone_release_inherits_only_the_conversation_lock(self) -> None:

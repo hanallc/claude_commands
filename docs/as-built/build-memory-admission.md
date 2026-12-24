@@ -2819,6 +2819,10 @@ Without the session root, the hook writes nothing.
 With the session root, the hook exports `/tmp/claude/session/<session id>` for Bash tools on a raw start.
 A folder setup error prints one line and Claude starts without a prepared folder.
 If another process holds the publication name, that line prints only when the launch fails.
+The message relay, the headless message and command checks, and the login probe start short helper sessions.
+`session_folder.helper_launch` gives each one a private `TMPDIR` and removes it after the call.
+A helper session takes no folder name, lock or index link in the session root, so a held name does not affect it.
+It has `CLAUDE_HELPER_SESSION=1`, so `accounts.py exec` and the SessionStart hook make no session folder for it.
 A new worker keeps its launch ID in the folder record if the name is held when staff publishes the worker's ID.
 A run and `verify.sh --session-dir` use the run's own `tmp` folder.
 The sweep lists eligible temporary entries after four idle hours.

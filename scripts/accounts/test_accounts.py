@@ -3787,6 +3787,16 @@ class AccountsTests(unittest.TestCase):
         environment = cast(dict[str, str], launch.call_args.args[2])
         self.assertEqual(Path(environment["TMPDIR"]), session_folder.temp_folder(session_root / environment["CLAUDE_SESSION_FOLDER"]))
 
+    def test_a_helper_session_keeps_the_folder_of_its_caller(self) -> None:
+        self.login_directory("claude2", "main@example.invalid")
+        program = str(self.home / ".local/bin/claude")
+        with (session_folder.helper_launch(os.environ) as helper, patch.dict(os.environ, helper, clear=True),
+              patch.object(session_folder, "prepare_launch") as claim, patch.object(os, "execvpe") as launch):
+            self.assertEqual(self.run_cli("exec", "--probe", "claude2", "-p", "hello"), (0, "", ""))
+        claim.assert_not_called()
+        self.assertEqual(launch.call_args.args[:2], (program, [program, "-p", "hello"]))
+        self.assertEqual(cast(dict[str, str], launch.call_args.args[2])["TMPDIR"], helper["TMPDIR"])
+
     def test_program_resolver_rejects_missing_and_non_executable_installs(self) -> None:
         program = self.home / ".local/bin/claude"
         for mode in ("missing", "not executable", "directory"):
@@ -9047,8 +9057,11 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"private", b"private")) as probe:
             self.assertEqual(accounts.renew_login("claude2"), accounts.LoginRenewed())
         probe.assert_called_once_with([str(accounts.SCRIPTS / "lib/py"), str(accounts.SCRIPTS / "accounts" / "accounts.py"),
-            "exec", "--probe", "claude2", "-p", "hello"], cwd="/tmp", stdin=subprocess.DEVNULL,
+            "exec", "--probe", "claude2", "-p", "hello"], cwd="/tmp", env=ANY, stdin=subprocess.DEVNULL,
             timeout=120, capture_output=True)
+        environment = cast(dict[str, str], probe.call_args.kwargs["env"])
+        self.assertEqual(environment[session_folder.HELPER_ENV], "1")
+        self.assertFalse(Path(environment["TMPDIR"]).exists())
         self.live_reads.assert_called_once_with(accounts.account_dir("claude2"))
         self.assertEqual(usage_store.latest_read_outcome(usage_store.load()["idle@example.invalid"]),
                          agent_accounts.UsageReadOutcome.OK)

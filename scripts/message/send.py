@@ -6895,10 +6895,6 @@ def resolve_recipient(
             _print_roster_problems(to, problems, observed, membership)
 
 
-class ClaudeFolderDescriptors(TypedDict, total=False):
-    pass_fds: tuple[int, ...]
-
-
 def run(command: list[str], stdin: str, timeout: float, env: dict[str, str] | None = None,
         cwd: Path | None = None) -> tuple[int | None, str, str]:
     """Run command; (exit code or None on timeout, stdout, stderr).
@@ -6908,18 +6904,8 @@ def run(command: list[str], stdin: str, timeout: float, env: dict[str, str] | No
     """
     timeout = operation_deadline.remaining(timeout)
     grace = kill_grace()
-    inherited: ClaudeFolderDescriptors = {}
-    if isinstance(env, session_folder.ClaudeLaunchEnvironment) and env.pass_fds:
-        # Exclude every descriptor for the message lock, including duplicates.
-        try:
-            shared = (STATE / ".lock").stat()
-        except FileNotFoundError:
-            inherited["pass_fds"] = env.pass_fds
-        else:
-            inherited["pass_fds"] = tuple(fd for fd in env.pass_fds if not os.path.samestat(os.fstat(fd), shared))
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          close_fds=True, text=True, env=env, cwd=cwd, start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1",
-                          **inherited) as process:
+                          close_fds=True, text=True, env=env, cwd=cwd, start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1") as process:
         try:
             out, err = process.communicate(stdin, timeout=timeout)
             return process.returncode, out, err
@@ -8072,7 +8058,6 @@ def relay(message: Message, timeout: float) -> Result:
             # SSH cannot open the Mac keychain. The relay uses the token from gpg-agent.
             try:
                 token_made = mac_fallback_token.prepare_child(env)
-                launch = session_folder.claude_launch(command[1:])
                 relay_env = models_registry.agent_environment(env)
             except mac_fallback_token.TokenDecryptFailed:
                 return RecipientNotReached("queued", f"gpg-agent is cold on {machine()}: run github-warmup there")
@@ -8080,16 +8065,14 @@ def relay(message: Message, timeout: float) -> Result:
                 return RecipientNotReached("failed", f"cannot prepare the relay: {error}")
             command = [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", RELAY_EXEC,
                        str(STATE / "relay_senders"), message.sender, sender_native_id(message.stamp),
-                       claude, *launch.arguments]
-            folder_warnings: list[str] = []
-            folder = resources.enter_context(session_folder.prepare_launch(
-                launch, relay_env, Path.home(), on_publication_held=folder_warnings.append))
+                       *command]
+            helper = resources.enter_context(session_folder.helper_launch(relay_env))
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
             if isinstance(message.acceptance, OrdinarySendAcceptance):
                 raise
             return RecipientNotReached("failed", f"cannot prepare the relay: {error}")
         try:
-            observed = _bound_relay(message, timeout, command, folder, attempt)
+            observed = _bound_relay(message, timeout, command, helper, attempt)
         except DeliveryReservationLost:
             if isinstance(message.direct_relay_claim, DirectRelayClaim):
                 claim_message = replace(message, to=message.direct_relay_claim.recipient)
@@ -8129,8 +8112,7 @@ def relay(message: Message, timeout: float) -> Result:
         try:
             raw = STATE / "relay" / f"{file_name(message.to)}.jsonl"
             raw.parent.mkdir(parents=True, exist_ok=True)
-            trace = "".join(json.dumps({"session_folder": warning}) + "\n" for warning in folder_warnings)
-            write_atomic(raw, trace + out + err)
+            write_atomic(raw, out + err)
         except OSError as error:
             print(f"message relay log: {error}", file=sys.stderr)
     if isinstance(result, CheckedRelayAcceptance):

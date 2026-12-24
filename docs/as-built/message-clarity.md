@@ -291,7 +291,7 @@ If the wait expires, the producer keeps the group for retry.
 The producer release holds the conversation lock during the relay.
 A slow relay can delay other sends to that producer until the relay returns.
 Send checks staff records and relay transcripts outside the shared lock.
-The relay excludes descriptors for the shared lock when it passes the session folder descriptor.
+The relay inherits no lock descriptor.
 A standalone release receives only the conversation lock on standard input.
 Send explicitly unlocks shared state before it closes the file.
 The group saves the sender’s staff ID so the notice follows the sender to a new session.

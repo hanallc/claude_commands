@@ -29,6 +29,7 @@ import os
 import pwd
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -51,6 +52,8 @@ FORMER_ROOT_ENV = "SESSION_FORMER_ROOT"
 FORMER_ROOT = Path("/tmp/claude/session")
 # Set by a launcher to the folder name it made; read by the session-start hook.
 FOLDER_ENV = "CLAUDE_SESSION_FOLDER"
+# Marks a short helper session. Its caller makes and removes its temporary folder.
+HELPER_ENV = "CLAUDE_HELPER_SESSION"
 LEGACY_RECORD = ".session.json"
 LEGACY_RECORDS_MOVED = ".legacy-records-synced"
 INDEX = ".id"
@@ -877,6 +880,16 @@ def prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path,
     finally:
         for fd in prepared.pass_fds:
             os.close(fd)
+
+
+@contextmanager
+def helper_launch(environment: Mapping[str, str]) -> Generator[dict[str, str]]:
+    """Give a short helper session its own temporary folder and remove it after the call.
+
+    The helper takes no name or lock in the session root, so a busy root cannot send its files to the shared folder."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        yield {**{key: value for key, value in environment.items() if key != FOLDER_ENV},
+               "TMPDIR": folder, HELPER_ENV: "1"}
 
 
 def session_folder(session_id: str, cwd: str = "") -> Path | None:
