@@ -30,7 +30,7 @@ from scripts.production import add_unit, demote_showrunner as demote, production
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_session
-from scripts.agents import member_launch, pane_record, remote, shutdown, stop_resume
+from scripts.agents import member_launch, pane_record, remote, shutdown, stop_resume, unit_retirement
 from scripts.lib.test_models_registry import unchanged_profile, write_registry
 
 
@@ -699,7 +699,7 @@ class DemoteShowrunnerTests(StaffTestCase):
             path = production_lifecycle.wrap_branch_path(row)
             path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_text(json.dumps({**production_lifecycle.wrap_branch_facts(row), "branch": "absent"}))
-        journal = shutdown.retirement_journal(row)
+        journal = unit_retirement.retirement_journal(row)
         journal.parent.mkdir(parents=True, exist_ok=True)
         _ = journal.write_text(json.dumps({
             "session": row.current_session, "worktree": str(self.root / row.name),
@@ -748,9 +748,9 @@ class DemoteShowrunnerTests(StaffTestCase):
             advertised = self.git("-C", origin, "commit-tree", f"{commit}^{{tree}}", "-p", commit, "-m", "Origin work")
             _ = self.git("update-ref", ref, local_tip)
             _ = self.git("-C", origin, "update-ref", ref, advertised)
-            retirement_git = shutdown.retirement_git
+            retirement_git = unit_retirement.retirement_git
 
-            def advance_origin(unit: shutdown.RetiringUnit, *args: str,
+            def advance_origin(unit: unit_retirement.RetiringUnit, *args: str,
                                settings: conf.ConfigRead) -> subprocess.CompletedProcess[str]:
                 result = retirement_git(unit, *args, settings=settings)
                 if args[0] == "ls-remote" and args[-1] == ref:
@@ -758,7 +758,7 @@ class DemoteShowrunnerTests(StaffTestCase):
                     _ = self.git("-C", origin, "update-ref", ref, commit, advertised)
                 return result
 
-            with mock.patch.object(shutdown, "retirement_git", side_effect=advance_origin):
+            with mock.patch.object(unit_retirement, "retirement_git", side_effect=advance_origin):
                 code, _, errors = self.run_command("--dry-run")
             self.assertEqual(self.git("-C", origin, "rev-parse", ref), commit)
             self.assertEqual(code, 2, errors)
@@ -771,9 +771,11 @@ class DemoteShowrunnerTests(StaffTestCase):
         location = row.worktree
         assert isinstance(location, staff.RemovedWorktree)
         with (mock.patch.object(production_lifecycle, "local_machine", return_value="NateDev"),
-              mock.patch.object(shutdown, "local_machine", return_value="NateDev")):
+              mock.patch.object(shutdown, "local_machine", return_value="NateDev"),
+              mock.patch.object(unit_retirement, "local_machine", return_value="NateDev")):
             with (self.subTest(machine="natedev", hostname="NateDev"),
-                  mock.patch.object(shutdown, "other_machine", return_value="mac")):
+                  mock.patch.object(shutdown, "other_machine", return_value="mac"),
+                  mock.patch.object(unit_retirement, "other_machine", return_value="mac")):
                 local_row = staff.set_worktree(row.id, replace(location, machine="natedev"), expected=location)
                 before = self.staff_file.read_bytes()
                 code, _, errors = self.run_command("--dry-run")
@@ -782,10 +784,11 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.assert_no_actions(before)
 
             with (self.subTest(machine="mac", hostname="NateDev"),
-                  mock.patch.object(shutdown, "other_machine", return_value="mac")):
+                  mock.patch.object(shutdown, "other_machine", return_value="mac"),
+                  mock.patch.object(unit_retirement, "other_machine", return_value="mac")):
                 remote_row = staff.set_worktree(row.id, replace(location, machine="mac"), expected=local_row.worktree)
                 before = self.staff_file.read_bytes()
-                with mock.patch.object(shutdown, "saved_retirement", wraps=shutdown.saved_retirement) as journal_reads:
+                with mock.patch.object(unit_retirement, "saved_retirement", wraps=unit_retirement.saved_retirement) as journal_reads:
                     code, _, errors = self.run_command("--dry-run")
                 self.assertEqual(code, 0, errors)
                 self.assertNotIn(mock.call(remote_row), journal_reads.call_args_list)

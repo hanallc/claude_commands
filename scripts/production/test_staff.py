@@ -35,7 +35,7 @@ from uuid import UUID, uuid4
 from scripts.production import demote_showrunner, production_lifecycle, promote_showrunner, staff
 from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.accounts import role_map
-from scripts.agents import pane_record, producer_creation, remote, shutdown, status_entry, stop_resume, restart_support, worker_lifecycle
+from scripts.agents import pane_record, producer_creation, remote, shutdown, status_entry, stop_resume, restart_support, worker_lifecycle, unit_retirement
 from scripts.agents.remote import local_machine
 from scripts.agents.inventory import Inventory
 from scripts.agents.stop_results import ClaudeStartState, shutdown_state_root
@@ -906,6 +906,14 @@ class StaffKindTests(StaffTestCase):
                 ended = staff.end_live_switch(switched)
                 self.assertEqual((ended.current_session, ended.ownership), (session, staff.LegacyOwnership()))
                 self.assertEqual(models_registry.member_family(ended), "claude")
+
+    def test_a_live_worker_start_on_codex_records_no_owner(self) -> None:
+        machine, started = remote.local_machine(), datetime.now(timezone.utc)
+        unit = fixture_member("unit", name="live-unit")
+        worker = fixture_member("worker", name="live-worker", parent=unit.id)
+        before = self.staff_file.read_bytes()
+        self.assertEqual(staff.publish_owner(worker, worker.current_session, "codex", machine, started_at=started), worker)
+        self.assertEqual(self.staff_file.read_bytes(), before)
 
     def test_unit_owner_publication_rechecks_after_admission(self) -> None:
         runner = fixture_member("test_showrunner", name="pending-process-owner")
@@ -3536,7 +3544,7 @@ class StaffTests(StaffCommandTestCase):
                     self.assertEqual(staff.retire_pending(), (unit.id,))
                 self.assertIn("unmerged commits on models", errors.getvalue())
                 self.assertEqual(staff.by_id(unit.id), unit)
-        journal = shutdown.retirement_journal(unit)
+        journal = unit_retirement.retirement_journal(unit)
         journal.parent.mkdir(parents=True, exist_ok=True)
         _ = journal.write_text(json.dumps({
             "session": unit.current_session, "worktree": str(tree), "checkout": str(checkout),

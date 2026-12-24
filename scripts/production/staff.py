@@ -756,9 +756,10 @@ class LegacyOwnership:
     """The member uses its existing route."""
 
 
-# These live rows hold a recorded owner after a start on Codex and during a profile switch.
+# These live rows hold a recorded owner during a profile switch.
+# A live producer, showrunner or unit also keeps its recorded owner after a start on Codex.
 # A switch ends with LegacyOwnership. After it, `member_family` reads the program from the account home.
-LIVE_SWITCH_KINDS: tuple[Kind, ...] = ("producer", "showrunner", "unit")
+LIVE_SWITCH_KINDS: tuple[Kind, ...] = ("producer", "showrunner", "unit", "worker")
 
 
 OWNERSHIP_FIELDS = ("owner_generation", "family", "host", "owner_fence")
@@ -1152,7 +1153,7 @@ class StaffRow:
         deliveries: dict[str, datetime | UndatedDeliveryReceipt] = {}
         settlements: dict[str, datetime] = {}
         pending_deliveries: dict[str, PendingDelivery] = {}
-        if is_test_kind(kind) or kind in LIVE_SWITCH_KINDS:
+        if is_test_kind(kind) or (kind in LIVE_SWITCH_KINDS and "job_binding" not in fields):
             ownership = _read_ownership(fields)
             if isinstance(ownership, RecordedOwnership):
                 known_fields.update(OWNERSHIP_FIELDS)
@@ -4755,11 +4756,15 @@ def _check_switch_version(row: StaffRow, expected: StaffRow) -> None:
         raise StaffRefused(f"{row.id}: owner changed")
 
 
-def _switch_ownership(row: StaffRow) -> RecordedOwnership:
+def _refuse_outside_switch(row: StaffRow) -> None:
     if (row.kind not in (*TEST_KINDS, *LIVE_SWITCH_KINDS)
-            or (row.kind == "test_worker" and isinstance(row.role, KnownWorkerRole)
+            or (base_kind(row.kind) == "worker" and isinstance(row.role, KnownWorkerRole)
                 and row.role.value in ("astra-designer", "astra-reviewer"))):
         raise StaffRefused(f"{row.id}: the member is outside the profile switch")
+
+
+def _switch_ownership(row: StaffRow) -> RecordedOwnership:
+    _refuse_outside_switch(row)
     if not isinstance(row.ownership, RecordedOwnership):
         raise StaffRefused(f"{row.id}: the switch source has no native owner proof")
     return row.ownership
@@ -4769,8 +4774,7 @@ def record_switch_source(expected: StaffRow, family: NativeFamily, host: str, *,
     """Record the proved owner of the current session before its fence."""
     if is_test_kind(expected.kind):
         return publish_owner(expected, expected.current_session, family, host, started_at=started_at)
-    if expected.kind not in LIVE_SWITCH_KINDS:
-        raise StaffRefused(f"{expected.id}: the member is outside the profile switch")
+    _refuse_outside_switch(expected)
     if not host or host != host.strip() or started_at.utcoffset() is None:
         raise StaffRefused(f"{expected.id}: incomplete native owner proof")
     owner = expected.ownership if isinstance(expected.ownership, RecordedOwnership) else RecordedOwnership(1, family, host)
@@ -5087,7 +5091,7 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
     owner = row.ownership
     if isinstance(owner, LegacyOwnership):
         return replace(row, current_session=native_session)
-    if row.kind in LIVE_SWITCH_KINDS:
+    if row.kind in LIVE_SWITCH_KINDS and not row.is_document_worker:
         if native_session == row.current_session:
             return row
         if owner.fenced:
@@ -5114,8 +5118,8 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
 
 
 def _records_start_owner(kind: Kind, family: NativeFamily) -> bool:
-    """Tell whether a start records its owner. A live row keeps no owner for a Claude start."""
-    return is_test_kind(kind) or (kind in LIVE_SWITCH_KINDS and family == "codex")
+    """Tell whether a start records its owner. A live worker, or a live row that starts on Claude, records none."""
+    return is_test_kind(kind) or (kind in ("producer", "showrunner", "unit") and family == "codex")
 
 
 def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFamily, host: str, *,

@@ -688,6 +688,7 @@ class RosterSnapshot:
             decoded_problems[index] = UnreadableSessionRecordProblem(decoded_problems[index])
         if not isinstance(warnings, list) or not all(isinstance(warning, str) for warning in cast(list[object], warnings)):
             raise ValueError("snapshot warnings must be strings")
+        raw_warnings = cast(list[str], warnings)
 
         def indices_for(key: str, label: str, count: int) -> set[int]:
             indices = values.get(key, [])
@@ -720,11 +721,11 @@ class RosterSnapshot:
                 decoded_problems.append(f"roster snapshot entry {index + 1}: {error}")
                 continue
             rows.append(row)
-        client_warnings = indices_for("codex_client_warnings", "Codex client warning", len(warnings))
+        client_warnings = indices_for("codex_client_warnings", "Codex client warning", len(raw_warnings))
         # Older peers send only the warning text.
         decoded_warnings: list[str] = [
             CodexClientWarning(text) if index in client_warnings or text.startswith("Warning. Arrival is not sure for codex:") else text
-            for index, text in enumerate(cast(list[str], warnings))
+            for index, text in enumerate(raw_warnings)
         ]
         return cls(Roster(rows, decoded_problems, decoded_warnings))
 

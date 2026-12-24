@@ -432,6 +432,9 @@ Admission and publication use the same fixed staff reference.
 
 ### Family handoff and retry
 
+This section describes a family change at an assignment.
+For a change of a running worker, see [Program change of a worker](shutdown-and-restart.md#program-change-of-a-worker).
+
 `switch_worker` extracts source context, releases the source, creates the destination and publishes its native identity.
 Both families use this sequence.
 `FamilyHandoff` has `NoFamilyHandoff`, `TranscriptHandoff(extract, source)` and `TranscriptUnavailable(reason)` variants.

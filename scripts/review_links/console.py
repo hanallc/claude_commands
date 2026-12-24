@@ -268,7 +268,7 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
                 preview_id=preview_id, request_id=request_id or report["request_id"],
                 operation_id=report.get("operation_id", ""), source=report["source"],
                 revision=report["revision"], reason=report["reason"],
-                actual_account=report.get("actual_account", ""), next_task=report.get("next_task", []))
+                actual_account=report.get("actual_account", ""))
 
 
 def _read_move_report(text: str) -> moves.ModelPreview:
