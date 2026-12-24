@@ -1224,6 +1224,8 @@ try {
     kill_number:2};
   let killPost;
   let killPostReply;
+  let killRequest;
+  const incompleteReply = Symbol('incomplete reply');
   let killResults = [];
   let retainedKillResults = [];
   let killReadReferences = new Set();
@@ -1376,7 +1378,8 @@ try {
       }
       // The held Kill leaves after the Undo time; the page reads its answer here.
       res.setHeader('X-Send-Hold-Outcome','result');
-      killPostReply = outcome => res.end(JSON.stringify(typeof outcome === 'string' ? {reason:outcome} : {result:outcome}));
+      killPostReply = outcome => res.end(outcome === incompleteReply ? '{'
+        : JSON.stringify(typeof outcome === 'string' ? {reason:outcome} : {result:outcome}));
       server.emit('kill-post');
       return;
     }
@@ -1394,12 +1397,17 @@ try {
         req.on('data', part => fields.push(part));
         req.on('end', () => {
           killPost = Object.fromEntries(new URLSearchParams(fields.join('')));
+          killRequest = req.headers['x-undo-request'];
           if (killHoldSeconds && req.headers['x-undo-hold'] === '1') {
             res.writeHead(202, {'X-Send-Hold':'held'})
               .end(JSON.stringify({hold:req.headers['x-undo-request'], seconds:killHoldSeconds}));
             return;
           }
           killPostReply = outcome => {
+            if (outcome === incompleteReply) {
+              res.end('{');
+              return;
+            }
             if (outcome instanceof Error) {
               res.writeHead(409).end('{}');
               return;
@@ -2483,6 +2491,19 @@ try {
                 await started;
                 return killPostReply;
               };
+              const repeatAfterIncompleteReply = async () => {
+                const again = new Promise(resolve => server.once('kill-post', resolve));
+                killPostReply(incompleteReply);
+                await again;
+                assert.deepEqual(await display(), pending, `${name} after an incomplete reply`);
+              };
+              const showKilled = async () => {
+                killPostReply(stoppingResult);
+                await evaluate('window.killSubmit');
+                killResults = [newRecord];
+                await read();
+                assert.deepEqual(await display(), [`Killed by you at ${killTime} · worker impl3 informed`, false, ''], name);
+              };
               if (row === 'C') killResults = [oldRecord];
               await read();
               if (row === 'U') {
@@ -2509,11 +2530,9 @@ try {
                 }
                 await new Promise(resolve => server.once('kill-post', resolve));
                 assert.deepEqual(await display(), pending, name);
-                killPostReply(stoppingResult);
-                await evaluate('window.killSubmit');
-                killResults = [newRecord];
-                await read();
-                assert.deepEqual(await display(), [`Killed by you at ${killTime} · worker impl3 informed`, false, ''], name);
+                // An incomplete result changes nothing on the page, and the page reads the result again.
+                await repeatAfterIncompleteReply();
+                await showKilled();
                 return;
               }
               if (retry) {
@@ -2584,6 +2603,13 @@ try {
                 killPostReply(refusal);
                 await evaluate('window.killSubmit');
                 assert.deepEqual(await display(), pending, 'The saved Stopping record survives a late POST error.');
+              } else if (name === 'B2') {
+                // The page sends the same Kill again after an incomplete reply, so the server stops the run one time.
+                const [firstPost, firstRequest] = [killPost, killRequest];
+                await repeatAfterIncompleteReply();
+                assert.ok(firstRequest);
+                assert.deepEqual([killPost, killRequest], [firstPost, firstRequest]);
+                await showKilled();
               } else if (column === '2') {
                 killPostReply(stoppingResult);
                 await evaluate('window.killSubmit');
