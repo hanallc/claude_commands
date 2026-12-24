@@ -1426,6 +1426,16 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual((output["continue"], output["decision"]), (False, "block"))
         self.assertEqual([call["payload_session"] for call in self.berth_calls()], [work])
 
+    def test_a_codex_director_reaches_berth(self) -> None:
+        # The pane launch gives a staff member on Codex its staff id, and no Claude session.
+        _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")
+        self.environment["STAFF_ID"] = DIRECTOR
+        self.hook_answer("cargo-berth reserved src/lib.rs for this worktree", stop=False)
+        result = self.shell_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cargo-berth reserved src/lib.rs", result.stdout)
+        self.assertEqual([call["payload_session"] for call in self.berth_calls()], ["codex-thread-1"])
+
     def test_a_worker_pane_shell_write_that_berth_allows_is_not_stopped(self) -> None:
         # List 2818: the real pane environment of a unit worker; no false stop on a clear change.
         _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")

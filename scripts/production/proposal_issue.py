@@ -1884,7 +1884,7 @@ def main(argv: list[str]) -> int:
     _ = creation.add_argument("--initial-fields", default="{}")
     text = creation.add_mutually_exclusive_group(required=True)
     _ = text.add_argument("--body-file", type=Path)
-    _ = text.add_argument("--body", help="the text itself, because natedev cannot read a file of the Mac")
+    _ = text.add_argument("--body", help=f"the text itself, because {staff.OWNER_MACHINE} cannot read a file of the Mac")
     _ = creation.add_argument("--filed-path-file", type=Path, help="write the actual proposal path to this file")
     _ = creation.add_argument("--report-after-style-update", action="store_true", help=argparse.SUPPRESS)
     _ = creation.add_argument("--template", type=Path, default=Path.home() / "rust/hanadocs/.claude/templates/issue.yaml")

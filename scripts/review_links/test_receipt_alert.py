@@ -180,6 +180,7 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
     def test_change_failure_and_question_keep_the_held_recipient(self) -> None:
         cases: tuple[tuple[Literal["verdict", "validation", "question"], bool], ...] = (
             ("verdict", True), ("verdict", False), ("validation", True), ("question", True),
+            ("question", False),
         )
         for kind, kept in cases:
             with self.subTest(kind=kind, kept=kept):
@@ -207,7 +208,9 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                     change_page.deliver(delivery, status)
                     if kind == "question":
                         failed.assert_not_called()
-                        self.assertFalse(status.slots(page, delivery.row).intents())
+                        # Only words that the sender keeps end the send. Other words go again.
+                        self.assertEqual(bool(status.slots(page, delivery.row).intents()), not kept)
+                        self.assertEqual(change_page.has_unsent_questions(status), not kept)
                     else:
                         failed.assert_called_once()
                         self.assertEqual(failed.call_args.args[0], [change_page.DeliveryFailure(case.fixture.unit.id, "Offline.")])
