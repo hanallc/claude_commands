@@ -810,8 +810,10 @@ class ImagesTests(ImagesFixture):
                     return
                 if self.path.endswith("/confirm") or probe_complete.is_set():
                     # The shared Firefox closes the tab after the checks; the page then sends its held feedback.
-                    self.send_response(204)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
                     self.end_headers()
+                    _ = self.wfile.write(b"{}")
                     return
                 fields = parse_qs(payload, keep_blank_values=True)
                 if self.path == page_frame.PAGE_SAVE_REPORT_PATH:

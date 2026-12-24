@@ -184,6 +184,14 @@ class PictureSaveTests(ReviewLinksServerFixture):
                 self.assertEqual(picture_saves.alert_owner(self.root, target), (producer_map.NO_ROW, name))
         with patch.object(list_records, "load", side_effect=PermissionError("not readable")), self.assertRaises(PermissionError):
             _ = picture_saves.alert_owner(self.root, listed)
+        # A damaged row that is not related to the Review save does not stop its alert.
+        other = the_list.folder(keeper.id) / f"{item.id}.md"
+        whole = other.read_bytes()
+        _ = other.write_text("Unreadable List row.")
+        with redirect_stderr(StringIO()):
+            self.assertEqual(picture_saves.alert_owner(self.root, send_hold.ReviewPicture(kind="review", row=row)),
+                             (producer_map.NO_ROW, row))
+        _ = other.write_bytes(whole)
         for kind, path, fields, reply in cases:
             with (self.subTest(destination=kind), capture_sender("send_message") as sent,
                   patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):

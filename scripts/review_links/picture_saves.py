@@ -124,7 +124,9 @@ def _place(root: Path, target: send_hold.ListPicture | send_hold.ReviewPicture |
 def alert_owner(root: Path, target: send_hold.PictureDestination) -> tuple[staff.StaffId | producer_map.NoRow, str]:
     """Name the person who gets the alert for a missing picture, and the item.
 
-    A missing or damaged record has no owner. Another read fault goes to the caller, which tries again.
+    A missing or damaged record has no owner. A Review picture also has no owner when the scan of the List is
+    incomplete, because one damaged row must not stop the alert. Another read fault goes to the caller,
+    which tries again.
     """
     label = "none"
     try:
@@ -149,7 +151,7 @@ def alert_owner(root: Path, target: send_hold.PictureDestination) -> tuple[staff
             return place.owner, place.label
         listed = list_records.load(place.keeper, place.item)
         return listed.producer, f"{place.item} {listed.title}"
-    except (FileNotFoundError, ValueError, KeyError, RuntimeError) as error:
+    except (FileNotFoundError, list_records.IncompleteListScan, ValueError, KeyError, RuntimeError) as error:
         print(f"Studio picture alert: no owner for {label}: {error}", file=sys.stderr)
         return producer_map.NO_ROW, label
 

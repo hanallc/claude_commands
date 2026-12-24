@@ -1059,6 +1059,9 @@ window.placeNotice=placeAnswerNotice;window.goAddress=goPath;
  await read();
  check(unsent()===1 && field().value==='Closed words.' && !kept(),'The item is open again, so its words return to the field.');
  clear();
+ // The page closes a card before its row goes away. An open card keeps the words out of the notice.
+ await toggle();
+ check(!recordIsOpen(second),'The card is closed before its row goes away.');
 
  second.replaceWith(place);
  const press={path:new URL(goAddress,location.href).pathname,
