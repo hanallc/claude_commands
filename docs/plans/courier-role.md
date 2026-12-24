@@ -136,3 +136,9 @@ Install phase 1 on both machines before a row gets a delivery duty. An old copy 
 2. After each action, only the current holder can start a new claim. A claim with the old generation is refused.
 3. A missing holder, two holders and a wrong family each give a visible failure or keep the mail.
 4. No test reads or writes the live staff record.
+
+Three more cases must pass before nate approves the first holder of a delivery duty (iris, December 24). Phase 3 builds each one. This test proves them.
+
+5. Each program that can change the family of a unit refuses the change for a holder before it stops the session. Run the case one time for each program. The automatic account moves (List 1716) and the restart after a crash are two of the programs.
+6. `agents set-model` changes the default of a role to the other family. The holder then restarts on its own family.
+7. A change of a holder to a family that the tools do not know is refused. The refusal is the same as for a take of the duty.
