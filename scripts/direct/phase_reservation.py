@@ -3146,7 +3146,8 @@ def _record_active_from_changes_locked(session_dir: Path, directory: Path, reque
     if root is None or not baseline:
         raise SystemExit("phase reservation: no repository or no phase baseline to compare against")
     # Paths a sibling phase owns, or no phase owns, are that phase's or the director's to answer.
-    target = _phase_target(root, phase, recorded)
+    # The working changes are the phase's own, so only commits since the baseline need the target.
+    target = _phase_target(root, phase, recorded) if commit_id(root, "HEAD") != baseline else ""
     attribution = attribute(phases, changed_since_baseline(root, baseline, target=target), root)
     if isinstance(attribution, NoOpenPhaseHere):
         print("phase reservation: no open phase in this worktree; nothing to record")
