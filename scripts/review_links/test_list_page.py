@@ -2537,6 +2537,14 @@ addEventListener('load',async()=>{
  check(current() && recordIsOpen(current()) && !current().hidden,'Keep the open card.');
  const words=()=>recordDetails(current()).querySelector('textarea[name="words"]');
  check(words().value==='Keep this note.','Keep the words.');
+ check(words().form.querySelector('[value=question]').disabled,'A closed item takes no new Ask.');
+ check(!words().form.querySelector('[value=tell]').disabled,'The open card can still tell the words.');
+ const status=words().form.querySelector('[data-send-status]'),close=words().form.querySelector('[value=remove]');
+ check(!status.hidden && status.textContent==='This item is closed.','The old card says that the item is closed.');
+ showActionFailure(status);
+ check(!close.disabled,'The old card still has Close item.');
+ close.click();
+ check(!requests.length && !status.hidden && status.textContent==='This item is closed.','The press says why it sends nothing.');
  current().querySelector('.list-toggle').click();
  await flush();
  check(current() && !current().hidden,'Keep the collapsed row.');
@@ -2580,22 +2588,76 @@ addEventListener('load',async()=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
     def test_studio_shows_a_closed_item_as_closed_while_it_keeps_the_draft(self) -> None:
         item = self.add("Keep a note when the item closes", number=2)
+        opened = self.add("Keep the open card when the item closes", number=3)
         _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=False))
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check("""
+ const original=window.fetch;
+ // These picture uploads do not end before the test ends the first one with savePicture.
+ window.fetch=(path,options)=>path==='/console/pasted-image' ? new Promise(done=>{window.savePicture??=done;}) : original(path,options);
+ const paste=box=>{
+  const clipboardData=new DataTransfer();
+  clipboardData.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
+  box.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+ };
  const field=(await openRow(row(2))).querySelector('textarea[name=words]');
  field.value='Keep the delivery note.';
  field.dispatchEvent(new Event('input',{bubbles:true}));
+ paste(field);
  row(2).querySelector('.list-toggle').click();
+ const open=(await openRow(row(3))).querySelector('textarea[name=words]');
+ open.value='Keep the open note.';
+ open.dispatchEvent(new Event('input',{bubbles:true}));
+ check(!open.form.querySelector('[value=question]').disabled,'An open item takes a question.');
+ paste(open);
+ open.focus();
+ open.setSelectionRange(4,4);
 """)
-            _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            for closed in (item, opened):
+                _ = the_list.close(MORTY.id, closed.id, "The work is complete.", source="morty")
             self.studio_review_check("""
+ // The four limits together stay below the 20 s limit of a browser command.
+ const limit=message=>new Promise(done=>setTimeout(done,4500)).then(message);
+ const old=recordDetails(row(3)).querySelector('[data-feedback-form]'),picture=old.querySelector('[data-upload=pending]');
  window.postMessage('console-shown',location.origin);
- await until(()=>row(2)?.dataset.state==='Closed');
+ await until(()=>old.querySelector('[data-send-status]').textContent==='This item is closed.',
+  limit(()=>'The old card does not say that the item is closed.'));
+ check(old.isConnected && picture?.isConnected,'Keep the picture that is not saved.');
+ picture?.querySelector('button').click();
+ window.postMessage('console-shown',location.origin);
+ const notes=()=>recordDetails(row(3)).querySelectorAll('[data-closed-note]');
+ await until(()=>notes().length,limit(()=>'The open card does not say that the item is closed.'));
+ check(notes().length===1 && notes()[0].textContent.startsWith('This item is closed. '),'Say once that the item is closed.');
+ check(recordIsOpen(row(3)) && !row(3).hidden,'Keep the card open.');
+ const kept=recordDetails(row(3)).querySelector('[data-feedback-form]');
+ check(kept.elements.words.value==='Keep the open note.','Keep the words in the open card.');
+ check(kept!==old && document.activeElement===kept.elements.words && kept.elements.words.selectionStart===4,'Keep the caret in the words.');
+ check(kept.querySelector('[data-send-status]').hidden,'The note is the only text about the close.');
+ check(kept.querySelector('[value=question]').disabled,'A closed item takes no new Ask.');
+ check(!kept.querySelector('[value=tell]').disabled,'The words in the open card can go.');
+ const collapsed=recordDetails(row(2)).querySelector('[data-upload=pending]');
+ if(!collapsed) throw new Error('The collapsed card lost its picture.');
+ // The page stops each click in a collapsed card, so the upload ends here.
+ const words='Keep the delivery note.\\nImage: /pictures/0123456789abcdef0123.png\\n';
+ savePicture({ok:true,json:async()=>({path:'/pictures/0123456789abcdef0123.png'})});
+ await new Promise(done=>setTimeout(done));
+ check(!collapsed.isConnected,'The picture is saved.');
+ row(2).querySelector('.list-toggle').focus();
+ window.postMessage('console-shown',location.origin);
+ await until(()=>row(2)?.dataset.state==='Closed',limit(()=>'The collapsed row does not become Closed. '+JSON.stringify([
+  row(2)?.dataset.state,collapsed.isConnected,recordDetails(row(2))?.querySelector('[data-send-status]')?.textContent,
+  keepsOldCard(row(2)),hasUnsavedPicture(row(2)),refreshNeeded,recordDetails(row(2)).querySelectorAll('[data-upload]').length,
+  document.querySelectorAll('[data-upload]').length,document.querySelectorAll('[data-list-item][data-number="2"]').length,
+  performance.getEntriesByType('resource').map(read=>new URL(read.name).search).filter(Boolean)])));
  check(document.querySelectorAll('[data-list-item][data-number="2"]').length===1,'Show the item once.');
- const form=(await openRow(row(2))).querySelector('[data-feedback-form]');
- check(form.elements.words.value==='Keep the delivery note.','Keep the words.');
+ check(document.activeElement===row(2).querySelector('.list-toggle'),'Keep the focus on the toggle of the collapsed card.');
+ row(2).querySelector('.list-toggle').click();
+ const closedForm=()=>recordDetails(row(2))?.querySelector('[data-feedback-form]');
+ await until(closedForm,limit(()=>'The closed card does not open with its words.'));
+ const form=closedForm();
+ check(form.elements.words.value===words,'Keep the words and the picture.');
+ check(form.querySelector('[data-paste-image-name="0123456789abcdef0123.png"]'),'Show the picture.');
  check(!form.querySelector('[value=remove]'),'A closed item has no Close item button.');
  check(!form.querySelector('[value=tell]').disabled,'The words can go.');
 """)

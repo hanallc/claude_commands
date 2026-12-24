@@ -2654,7 +2654,8 @@ The ETA, next check, and parking time use the local date and time in the form No
 The Park picker uses this date form for the selected time.
 Active parking hides the next check.
 A Closed item shows no next check.
-An open Closed item has no action buttons. In their place, it says who closed it and when, for example "This item is closed. nate closed it on Dec 1 at 07:13 EST." (List 1149).
+An open Closed item says who closed it and when, for example "This item is closed. nate closed it on Dec 1 at 07:13 EST." (List 1149).
+It has no action buttons, unless it keeps unsent words.
 When parking ends, the row shows the current check.
 The server puts parked items after other items in the default order.
 Within each group, the List uses `the_list.order`.
@@ -5979,6 +5980,9 @@ The page then shows "Undone. Edit and send again." and keeps the draft.
 A failed send restores the item and its draft with the failure message.
 Review and Studio keep a card with unsent words visible through refreshes, searches, and filter changes.
 If another session closes the item, its row stays until the user sends or deletes the words.
+An open row then says who closed the item and when. **Tell** can send the words. **Ask question** is disabled.
+If the page cannot show the closed card yet, the old card stays and says only "This item is closed."
+The old card also stays while it has a picture that is not saved.
 The user can collapse the row and open it again to edit the words.
 After a reload, the form follows the original request ID until the outbox receives the result.
 A confirmed save clears only the submitted draft. A refusal keeps the words and shows the reason.

@@ -1584,6 +1584,7 @@ def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired:
 
 
 MARK_READ_CLOSES_QUESTION = "Mark read closes this question."
+CLOSED_ITEM_TEXT = "This item is closed."
 WORK_ITEM_ACTION_PREFIX = "work-item-"
 WORK_ITEM_LINES: dict[the_list.WorkItemKind, str] = {
     the_list.WorkItemKind.BUG: "Something is wrong; fix it.",
@@ -1883,7 +1884,7 @@ def closed_note(item: list_records.ListItem, names: staff_names.StaffNames, zone
     close = next((change for change in reversed(item.log)
                   if isinstance(change.what, list_records.FieldChange) and change.what.action == "Closed"), None)
     moment = item.closed if isinstance(item.closed, datetime) else close.time if close else None
-    text = "This item is closed."
+    text = CLOSED_ITEM_TEXT
     if close and moment:
         name = ("nate" if close.source in list_records.PAGE_SOURCES
                 else names.html(close.source, owner_name(names.members, staff.StaffId(close.source))))
@@ -9212,6 +9213,7 @@ const searchNumberPrefix=new RegExp(''' + json.dumps(SEARCH_NUMBER_PREFIX) + r''
 const deliveryParking=''' + json.dumps(list_records.ParkUntilDelivered.DELIVERED) + r''';
 const questionFromNate=''' + json.dumps(list_records.QuestionItemKind.FROM_NATE) + r''';
 const markReadCloses=''' + json.dumps(MARK_READ_CLOSES_QUESTION) + r''';
+const closedItemText=''' + json.dumps(CLOSED_ITEM_TEXT) + r''';
 const isParked=data=>data.parked==='true' || data.parked===deliveryParking;
 const itemMarks=data=>JSON.parse(data.marks || '[]');
 const chipByMark=''' + json.dumps(CHIP_BY_MARK) + r''';
@@ -9477,6 +9479,7 @@ async function resolveMissingRow(key){
    recordDetails(row).innerHTML=template.content.querySelector('[data-list-card-detail]').innerHTML;
   }
  }catch(_){row=null;}
+ await waitForStudioPointerHold();
  const linked=tableView.linkedItem===key,old=rowIn(content,key);
  if((!linked && !new Set(draftKeys()).has(key)) || (old && (!row || !needsClosedRow(old))) || pendingStudioRows.has(key)){
   missingRows.delete(key);return;
@@ -9489,12 +9492,16 @@ async function resolveMissingRow(key){
  missingRows.delete(key);
  closedKeys.add(key);
  row.dataset.closedRow='exact';
+ const restoreFocus=closedRowFocus();
  if(old) old.replaceWith(row);
  else content.querySelector('.list-table table').append(row);
  closedPending=pendingClosedRows(content);
  if(rowHasWords(row)) retainedRows.add(key);
  if(linked) tableView.followItemLink({inheritFilters:true});
- else tableView.apply(false);
+ else{
+  tableView.apply(false);
+  restoreFocus();
+ }
 }
 // A new copy of a Closed row, or its new status, takes the focus of the part that it replaces.
 function closedRowFocus(){
@@ -10013,8 +10020,19 @@ function restoreStudioDrafts(){
  });
  loadDraftRows();
 }
-// A row that stays for its words shows the state from before the item closed. Read it again when its card is not open.
-const needsClosedRow=row=>retainedRows.has(row.dataset.key) && row.dataset.state!=='Closed' && row!==tableView.openItem;
+const syncOpenForm=()=>recordDetails(tableView.openItem)?.querySelector('[data-feedback-form]')?.syncRepair?.();
+const hasUnsavedPicture=row=>[...recordDetails(row).querySelectorAll('textarea[data-paste-image]')]
+ .some(box=>document.hasUnresolvedImagePaste?.(box));
+// A row that stays for its words shows the state from before the item closed.
+const keepsOldCard=row=>retainedRows.has(row.dataset.key) && row.dataset.state!=='Closed';
+// Read it again when its card is not open and has no picture to save.
+const needsClosedRow=row=>keepsOldCard(row) && row!==tableView.openItem && !hasUnsavedPicture(row);
+// A script sends an input event when a picture is saved or deleted. The next refresh can then replace the open card of a closed item.
+// Typed words need no new read. Each refresh reads a collapsed card with loadDraftRows.
+document.addEventListener('input',event=>{
+ const row=!event.isTrusted && recordFromDetail(event.target);
+ if(row && row===tableView.openItem && keepsOldCard(row) && !hasUnsavedPicture(row)) refreshNeeded=true;
+});
 function loadDraftRows(){
  for(const key of new Set(draftKeys())){
   const row=rowIn(content,key);
@@ -10045,7 +10063,7 @@ const repairRequests=(()=>{
  addEventListener('storage',event=>{
   if(!event.key?.startsWith(namespace)) return;
   try{restore(event.key.slice(namespace.length),event.newValue);}catch{readable=false;}
-  recordDetails(tableView.openItem)?.querySelector('[data-feedback-form]')?.syncRepair?.();
+  syncOpenForm();
  });
  function stored(key){
   if(readable) try{restore(key,sessionStorage.getItem(namespace+key));}catch{readable=false;}
@@ -12074,6 +12092,10 @@ function bindFeedbackForm(form,view=tableView){
   const bugVerdicts=form.hasAttribute('data-bug-verdicts');
   const syncTell=()=>{
    const closed=closedKeys.has(key);
+   // An old card has no note that the item is closed.
+   if(closed && words.value.trim() && !recordDetails(item).querySelector('[data-closed-note]')){
+    if(!notice.textContent) showActionFailure(notice,closedItemText);
+   }else if(notice.textContent===closedItemText) showActionFailure(notice);
    if(view===tableView && studioQuestionReadNeedsUpdate(item)){
     const read=form.querySelector('[value="read"]');
     if(read) read.disabled=true;
@@ -12262,7 +12284,11 @@ function bindFeedbackForm(form,view=tableView){
    const closedRead=buttonAction==='read' && current?.dataset.replyChip==='answered';
    const sendsDraft=hasText(drafts.get(key)) && (buttonAction==='tell' || buttonAction==='park' ||
     buttonAction==='park-until-delivered' || submitter?.dataset.laterPreset);
-   if((closedKeys.has(key) && !closedRead && !makesWorkItem && !sendsDraft) || clearsAwaitingSnapshot.has(key) ||
+   if(closedKeys.has(key) && !closedRead && !makesWorkItem && !sendsDraft){
+    if(!cardSubmitBlocked(form,view.rowFading(key)) && !closingListForms.has(form)) showActionFailure(notice,closedItemText);
+    return;
+   }
+   if(clearsAwaitingSnapshot.has(key) ||
     !view.canSubmit(form,formKey) || current!==view.openItem || !form.isConnected || view.rowFading(key)) return;
    if(buttonAction==='top' || buttonAction==='clear-top'){
     if(submitter.disabled || closingListForms.has(form) || prioritySaves.has(current.dataset.producer)) return;
@@ -14247,6 +14273,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
     rowIn(fresh,tableView.openItem.dataset.key)));
  if(held()) return newer;
  if(unchanged){
+  loadDraftRows();
   if(closedRowsFailed) loadClosedRowsWhenShown();
   if(content.querySelector('[data-list-review-version]')) void loadListCounts();
   closedReviewTurn++;
@@ -14289,9 +14316,12 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const facts={...pageRefreshFacts(page),...requestFacts};
  await waitForStudioPointerHold();
  if(!current() || held() || tableView.openItem!==open || activeListCard()?.item!==overlay) return newer;
+ // The next refresh repeats a failed read of the closed row or its detail.
+ const closedReadFailed=Boolean(open && open.dataset.state!=='Closed' && hasClosedRow(fresh,open.dataset.key) &&
+  !recordDetails(rowIn(fresh,open.dataset.key))?.firstElementChild);
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
  if(freshEtag && freshEtag!==initialTag) delete studioStatus.dataset.studioOld;
- refreshNeeded=false;
+ refreshNeeded=closedReadFailed;
  resumeQuestionFocus();
  shownVersion=studioVersion(freshEtag,facts,rows);
  finishListRefresh();
@@ -14315,6 +14345,7 @@ function replaceListRows(fresh){
   for(const [old,row] of fresh.studioUpdates) old.replaceWith(row);
   content.dataset.rowSearchVersion=fresh.dataset.rowSearchVersion;
   tableView.apply(false);
+  loadDraftRows();
   return;
  }
  const field=listOwnsFocus() && content.contains(document.activeElement) ? document.activeElement : null;
@@ -14368,8 +14399,9 @@ function replaceListRows(fresh){
     retainedRows.delete(key);
     continue;
    }
-   if(next) next.replaceWith(row);
-   else studioTable(fresh).append(row);
+   // A closed card with draft controls takes the words. The old card stays until its pictures are saved.
+   if(!next) studioTable(fresh).append(row);
+   else if(!recordDetails(next).querySelector('[data-draft-controls]') || hasUnsavedPicture(row)) next.replaceWith(row);
    retainedRows.add(key);
   }
  }
@@ -14405,6 +14437,7 @@ function replaceListRows(fresh){
  closedKeys=knownClosedRows(content);
  closedPending=pendingClosedRows(content);
  bindListControls(!patch || freshOwnersChanged);tableView.replace();
+ syncOpenForm();
  loadDraftRows();
  if(linkedArrives){
   tableView.followItemLink({inheritFilters:true,revealInView:true});
