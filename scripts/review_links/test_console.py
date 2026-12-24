@@ -950,7 +950,7 @@ addEventListener('load',async()=>{
 
   let finishSave;
   const view=studio.contentWindow,studioFetch=view.fetch;
-  view.fetch=(path,options)=>options?.body?.get?.('action')==='edit-description'
+  view.fetch=(path,options)=>new URLSearchParams(options?.body).get('action')==='edit-description'
    ? new Promise(resolve=>{finishSave=resolve;}) : studioFetch(path,options);
   const savingEditor=await openDialogEditor();
   savingEditor.requestSubmit();

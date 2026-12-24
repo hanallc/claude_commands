@@ -211,6 +211,15 @@ class Report:
         for reason in ChangeReason:
             count = sum(reason in change.reasons for change in self.changes)
             lines.append(f"- {reason.name} | {count}")
+        lines.extend(["", "## Items that lose Blocked"])
+        items = sorted((change.before for change in self.changes if ChangeReason.LINK_MARK in change.reasons),
+                       key=lambda item: item.number)
+        for item in items:
+            step = " ".join(item.next_step.split()) or "None."
+            links = ", ".join(map(str, the_list.after_numbers(item)))
+            lines.append(f"- Item {item.number} | {item.title} | After: {links} | Next step: {step}")
+        if not items:
+            lines.append("None.")
         lines.extend(["", "The save writes no files outside the List stores."])
         lines.extend(["", "## Faults", *([f"- {fault}" for fault in self.faults] or ["None."]), "", "## Programs"])
         lines.extend(_show_facts(self.facts))

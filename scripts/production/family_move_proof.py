@@ -486,9 +486,9 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer, keys:
     recover = list_page.recover_pending
 
     def startup(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object],
-                stopping: Callable[[], bool]) -> None:
+                stopping: Callable[[], bool], held: Callable[[str], bool]) -> None:
         before = content(plan.family)
-        recover(ledger, send_notice=send_notice, stopping=stopping)
+        recover(ledger, send_notice=send_notice, stopping=stopping, held=held)
         changed_paths("List startup recovery changed", before, content(plan.family))
         recovered.set()
 
@@ -1014,8 +1014,8 @@ def source_notices(keys: set[str]) -> int:
     recover = list_page.recover_pending
 
     def startup(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object],
-                stopping: Callable[[], bool]) -> None:
-        recover(ledger, send_notice=send_notice, stopping=stopping)
+                stopping: Callable[[], bool], held: Callable[[str], bool]) -> None:
+        recover(ledger, send_notice=send_notice, stopping=stopping, held=held)
         recovered.set()
 
     def accept(*args: str, **options: str) -> change_page.DeliveryConfirmed:
