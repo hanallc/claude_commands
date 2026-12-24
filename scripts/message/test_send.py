@@ -40,7 +40,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import file_lock, folder_publication, operation_deadline, session_folder, transcripts
+from scripts.lib import file_lock, folder_publication, operation_deadline, peer_reach, session_folder, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import ShortUnixSocket, shared_socket_directory, short_socket_directory
 from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed
@@ -3624,7 +3624,7 @@ class SendTests(SendFixture):
                     send.check_reply_timers()
                 start.assert_called_once_with(second, timer=True)
             for member in (first, second):
-                send._rewrite_queue(send.queue_path(send.staff_queue_key(member)), [])
+                send._rewrite_queue(send.queue_path(send.staff_queue_key(member)), [])  # pyright: ignore[reportPrivateUsage]
                 review_hold.clear_kept_mark(member)
 
         address = self.relay_record(42, "verify")
@@ -3774,7 +3774,7 @@ class SendTests(SendFixture):
         for old_sends in (True, False):
             with self.subTest(old_sends=old_sends):
                 key = f"install-{old_sends}"
-                records = {key: {"last": {}, "once_accepted": True}, "padding": {"last": {"p": "x" * 1024}}}
+                records: dict[str, object] = {key: {"last": {}, "once_accepted": True}, "padding": {"last": {"p": "x" * 1024}}}
                 review_hold.write_message_keys(send.STATE, records)
                 review_hold.prepare_message_keys(send.STATE, send.now())
                 if old_sends:
@@ -4647,7 +4647,7 @@ class SendTests(SendFixture):
                     self.assertTrue(acquired)
                     send.enqueue(send.Message(owner, "fixture", "", owner, None), "busy", at,
                                  recipient=send.StableRecipient(owner), kept_after_busy=True)
-                    review_hold.request_kept_delivery(identity)
+                    _ = review_hold.request_kept_delivery(identity)
                     _ = send.drain_release_requests(folder, retries=retries)
                     self.assertGreater(retries[identity], at.timestamp())
                 _ = send.drain_release_requests(folder, retries=retries)
@@ -4733,7 +4733,7 @@ class SendTests(SendFixture):
                 return send.EXIT["failed"]
             if identity == second:
                 self.assertTrue(expired.wait(2))
-                review_hold.start_kept_delivery(third)
+                _ = review_hold.start_kept_delivery(third)
                 self.assertTrue(pending.exists())
             else:
                 self.assertEqual(identity, third)
@@ -5347,7 +5347,7 @@ with open(sys.argv[1], "a") as log:
         def wake(timeout: float) -> list[object]:
             if select.call_count == 1:
                 send.queue_run_result(member.id, "late-result", "Run finished.")
-                review_hold.request_kept_delivery(member.id)
+                _ = review_hold.request_kept_delivery(member.id)
                 blocked.update((request, queue))
                 return [object()]
             if select.call_count == 3:
@@ -6278,7 +6278,7 @@ with open(sys.argv[1], "a") as log:
                     read.return_value = roster.Roster([row], [])
                     self.assertEqual(send.deliver_kept(member.id), 0)
                     queue.assert_called_once()
-                    self.assertIn("Busy report.", queue.call_args.args[2])
+                    self.assertIn("Busy report.", cast(str, queue.call_args.args[2]))
                     self.assertEqual(self.kept_entries(member), [])
 
     def test_accepted_daemon_message_tells_the_sender_to_avoid_a_duplicate(self) -> None:
@@ -6291,7 +6291,8 @@ with open(sys.argv[1], "a") as log:
 
     def test_daemon_delivery_checks_the_fixture_process_list(self) -> None:
         thread = fixture_runtime_id("daemon-check")
-        _ = self.enterContext(mock.patch.dict(os.environ, fake_unit_host.environment(self.root)))
+        _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(
+            os.environ, fake_unit_host.environment(self.root))))
         self.daemon_owner().home.mkdir(exist_ok=True)
         fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", thread],
                                {"CODEX_HOME": str(self.daemon_owner().home)})
@@ -6347,7 +6348,7 @@ with open(sys.argv[1], "a") as log:
                 fake_unit_host.process(environment, 1235, 1, ["codex"] if starts else ["sh"],
                                        {"CODEX_HOME": str(self.root / "other")})
                 with self.subTest(starts=starts), pane_reader.use_codex_scan(scan):
-                    self.assertEqual(pane_reader._daemon_thread(home, 1234).id, thread)
+                    self.assertEqual(pane_reader._daemon_thread(home, 1234).id, thread)  # pyright: ignore[reportPrivateUsage]
 
     def test_returning_client_reads_waiting_message_at_session_start(self) -> None:
         thread = self.warning_target()
@@ -6401,7 +6402,7 @@ with open(sys.argv[1], "a") as log:
         environment = fake_unit_host.environment(self.root)
         fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread],
                                {"CODEX_HOME": str(self.daemon_owner().home)} if attached else {})
-        _ = self.enterContext(mock.patch.dict(os.environ, environment))
+        _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, environment)))
         _ = self.enterContext(mock.patch.object(roster, "roster", return_value=roster.Roster([self.daemon_row(thread)], [])))
         _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
         _ = self.enterContext(mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()))
@@ -6435,7 +6436,7 @@ with open(sys.argv[1], "a") as log:
         message = send.Message(options.to, "fixture", "Report", text, None)
         report = 'CODEX_ARRIVAL {"recipient":"codex:recipient","reason":"incomplete scan"}'
         for line in ("", report):
-            with mock.patch.object(send.peer_reach, "run", return_value=(0, "SENT: accepted\n" + text, line)):
+            with mock.patch.object(peer_reach, "run", return_value=(0, "SENT: accepted\n" + text, line)):
                 result = send.remote(message, "mac", options)
             self.assertEqual(result.outcome, "sent")
             self.assertEqual("incomplete scan" in result.arrival_warning, bool(line))
@@ -6445,7 +6446,7 @@ with open(sys.argv[1], "a") as log:
         options = local_options(["--to", "codex:recipient", "--from", "fixture", "--text", "Report", "--arrival-warning"])
         message = send.Message(options.to, "fixture", "Report", "Report", None, message_kind=options.message_kind)
         replies = [(2, "", "send.py: error: unrecognized arguments: --arrival-warning"), (0, "SENT: accepted", "")]
-        with mock.patch.object(send.peer_reach, "run", side_effect=replies) as peer:
+        with mock.patch.object(peer_reach, "run", side_effect=replies) as peer:
             self.assertEqual(send.remote(message, "mac", options).outcome, "sent")
         first, second = peer.call_args_list
         original = cast(list[str], first.args[1])[0]
@@ -6457,7 +6458,7 @@ with open(sys.argv[1], "a") as log:
         message = send.Message(options.to, "fixture", "Report", "Report", "key", once_per_key=True)
         report = 'CODEX_ARRIVAL {"recipient":"codex:recipient","reason":"incomplete scan"}'
         for delivery in ("", "receipt"):
-            with (self.subTest(delivery=delivery), mock.patch.object(send.peer_reach, "run",
+            with (self.subTest(delivery=delivery), mock.patch.object(peer_reach, "run",
                   return_value=(0, "SKIPPED: " + send.ONCE_ACCEPTED, report))):
                 result = send.remote(message, "mac", options._replace(once_per_key=True, delivery_id=delivery))
                 self.assertEqual(result.outcome, "skipped")
@@ -6572,7 +6573,7 @@ with open(sys.argv[1], "a") as log:
         batch = send.batch_message(warning, send.StableRecipient(warning.to), send.now(), staff.snapshot(), urgent=False)
         for route in ("transfer", "archive"):
             with (self.subTest(route=route), mock.patch.object(review_hold, "request_kept_delivery"),
-                  mock.patch.object(send.peer_reach, "run", return_value=(2, "REFUSED parked message", "")),
+                  mock.patch.object(peer_reach, "run", return_value=(2, "REFUSED parked message", "")),
                   mock.patch.object(send, "enqueue") as enqueue):
                 if route == "transfer":
                     self.assertTrue(send.transfer_parked_peer(identity))
@@ -6769,7 +6770,7 @@ with open(sys.argv[1], "a") as log:
             queue.assert_called_once()
         self.assertFalse(send.read_queue(send.queue_path(address)))
         self.assertEqual(reader.call_args.args[:2], (address, "builder"))
-        self.assertIn("Arrival is not sure", reader.call_args.args[2])
+        self.assertIn("Arrival is not sure", cast(str, reader.call_args.args[2]))
 
     def test_an_owner_without_a_client_keeps_its_message(self) -> None:
         thread = fixture_runtime_id("owner-client")
@@ -7741,8 +7742,8 @@ with open(sys.argv[1], "a") as log:
                 self.assertEqual(printed.getvalue().count(body), int(emit))
                 self.assertEqual(send.pending(member.name), "")
                 self.assertFalse(send.read_queue(source))
-                send.deliver_kept(worker.id)
-                send.deliver_kept(member.id)
+                _ = send.deliver_kept(worker.id)
+                _ = send.deliver_kept(member.id)
                 self.assertFalse(self.relayed)
                 self.assertFalse(send.pending("staff:owner"))
 
@@ -7832,7 +7833,7 @@ with open(sys.argv[1], "a") as log:
             with (mock.patch("scripts.lib.process_stop.own_scope_prefix", return_value=[]),
                   mock.patch.object(subprocess, "Popen", side_effect=launch)):
                 for identity in ("recipient", "id-1", "recipient"):
-                    review_hold.start_kept_delivery(staff.StaffId(identity))
+                    _ = review_hold.start_kept_delivery(staff.StaffId(identity))
             self.assertEqual(len(owners), 1)
             marker = self.root / "second-process"
             timer = review_hold.timer_gate(["/bin/sh", "-c", f"touch {marker}"])

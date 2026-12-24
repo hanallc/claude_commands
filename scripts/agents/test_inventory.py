@@ -1127,13 +1127,15 @@ elif "comm=" in joined:
         rows[str(supervisor_pid)] = [DIRECTOR_SHELL_PID, "python3"]
         read_bytes = Path.read_bytes
 
+        python_command = b"python3\0/tmp/relaunch.py\0run\0--\0claude\0"
+        command = python_command
+
         def cmdline(path: Path) -> bytes:
-            if path == Path(f"/proc/{supervisor_pid}/cmdline"):
-                return b"python3\0/tmp/relaunch.py\0run\0--\0claude\0"
-            return read_bytes(path)
-        for refresh in (True, False):
+            return command if path == Path(f"/proc/{supervisor_pid}/cmdline") else read_bytes(path)
+        for refresh, command in ((True, python_command), (False, python_command),
+                                 (False, b"bash\0-p\0/tmp/relaunch_wait.sh\0" + python_command)):
             with (
-                self.subTest(refresh=refresh),
+                self.subTest(refresh=refresh, command=command),
                 patch.dict(os.environ, {"SHUTDOWN_TEST_PARENT_ROWS": json.dumps(rows)}),
                 patch.object(Path, "read_bytes", autospec=True, side_effect=cmdline),
             ):

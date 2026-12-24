@@ -102,17 +102,11 @@ def _retry_failure_text(reason: str) -> str:
     return accounts_page.move_failure_text(moves.MoveFailureKind.OTHER)
 
 
-def _pilot_move_registry() -> Path:
-    registry = models_registry.registry_path().resolve()
-    if not moves.is_profile_pilot_registry(registry):
-        raise ValueError("Use the configured pilot registry to schedule a profile move.")
-    return registry
-
-
 def _scheduled_accounts_profile_preview(request: console.AccountsMoveRequest) -> moves.ModelPreview:
-    _ = _pilot_move_registry()
+    if request.scope.member and not moves.is_profile_pilot_registry(models_registry.registry_path()):
+        raise ValueError("Use the configured pilot registry to schedule a member move.")
     if request.profile_key or request.family not in ("claude", "codex") or not request.target.account or not request.target.model:
-        raise ValueError("Select a continuing test member or role, a profile and an account.")
+        raise ValueError("Select a member or role, a profile and an account.")
     if request.scope.member:
         row = staff.initial_snapshot().by_id(staff.StaffId(request.scope.member))
         if row is None or not moves.is_test_profile_member(row, request.scope.role):
@@ -146,10 +140,10 @@ def _accounts_move_error(request: console.AccountsMoveSubmission, error: Excepti
 
 def _queue_accounts_profile(request: console.AccountsMoveSubmission,
                             trigger: next_moves.ProfilePercent | next_moves.TargetReset) -> None:
-    registry = _pilot_move_registry()
+    registry = models_registry.registry_path().resolve()
     family = request.family
     if request.profile_key or family not in ("claude", "codex") or not request.target.account or not request.target.model:
-        raise ValueError("Select a continuing test member or role, a profile and an account.")
+        raise ValueError("Select a member or role, a profile and an account.")
     now = datetime.now(UTC)
     entry = next_moves.ProfileNextMove(request.request_id, registry, request.scope, request.target, family, trigger, now,
                                        registry_host=next_moves.profile_registry_host())
@@ -172,9 +166,7 @@ def _queue_accounts_profile(request: console.AccountsMoveSubmission,
         else:
             group = ("workers" if request.scope.role == "worker" else
                      next((group for role, group, _, _ in moves.PROFILE_ROLES if role == request.scope.role), ""))
-            selected = [row for row in reading.rows if group in row.selected_roles]
-            source = (selected[0].label if len(selected) == 1 else
-                      next((row.label for row in selected if row.tool == report["actual_profile"]["family"]), ""))
+            source = reading.role_accounts.get(group, {}).get(report["actual_profile"]["family"], "")
         if trigger.source != source:
             raise ValueError("Select a source account for this move.")
     next_moves.add_profile_next_move(entry)
@@ -270,7 +262,7 @@ CONSOLE_DOCUMENTS = {
 # Keep the old action path for open tabs and held sends.
 LIST_ACTION_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
 FOLLOW_HOLD_PATHS = LIST_ACTION_PATHS | NEW_ITEM_PATHS | frozenset((
-    go_ledger.GO_PATH, go_ledger.GO_NO_PATH, images.PAGE_PATH, kill_action.PATH, console_tune.PAGE_PATH, QUEUE_MOVE_PATH))
+    go_ledger.GO_PATH, go_ledger.GO_NO_PATH, images.PAGE_PATH, kill_action.PATH, console_tune.PAGE_PATH))
 CONSOLE_NEWS_PATH = f"/{change_page.CONSOLE_FOLDER}/{console.NEWS_NAME}"
 FIXTURE_CONSOLE_PAGES = {"studio": studio_page.PAGE_PATH}
 # These sends change no List record, so a List stop does not hold them.
@@ -2971,10 +2963,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.pause_action_start(route.query)
             return
         if route.path == QUEUE_MOVE_PATH:
-            if self.headers.get(send_hold.REPLAY_HEADER) == "1" or not self.queue_move_allowed(origin_required=True):
-                self.queue_move_post(route.query)
+            # Only the open page repeats a queue move. An older server can have a stored move, which must not apply late.
+            if self.headers.get(send_hold.REPLAY_HEADER) == "1":
+                self.json_response(409, {"reason": "The queue move was not applied."})
             else:
-                self.store_direct(route, lambda: self.queue_move_post(route.query))
+                self.queue_move_post(route.query)
             return
         if route.path == scheduled_runs.LOG_PATH:
             self.scheduled_run_logs(route.query)
@@ -5522,15 +5515,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         server = cast(ReviewLinksServer, self.server)
         seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
-        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight, "undo_seconds": seconds})
+        limits = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight, "undo_seconds": seconds,
+                                 "reply_seconds": limits.whole("page_request_timeout_seconds"),
+                                 "repeat_seconds": limits.number("frame_retry_seconds")})
 
     def queue_move_post(self, query: str) -> None:
         settings = conf.read_or_repository("build_queue")
         try:
-            server = cast(ReviewLinksServer, self.server)
-            replay = (self.headers.get(send_hold.REPLAY_HEADER) == "1"
-                      and server.send_holds.has_checked_token(self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")))
-            if not replay and not self.queue_move_allowed(origin_required=True):
+            if not self.queue_move_allowed(origin_required=True):
                 self.json_response(403, {"reason": "Queue moves require the operator's Tailscale account."})
                 return
             if query or self.headers.get_content_type() != "application/json":
@@ -5556,8 +5549,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not self.valid_request_token(fields.pop("token", None)):
                 self.json_response(403, {"reason": "The queue move token expired. Refresh Builds."})
                 return
-            if "request_id" not in fields and self.replay_action_id():
-                fields["request_id"] = self.replay_action_id()
             kind = fields.get("kind")
             if "code_version" in fields or kind not in ("QueueMoveRequest", "QueueUndoRequest"):
                 raise ValueError("Send one queue move or Undo request.")
@@ -5835,20 +5826,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 payload["moves"] = server.profile_moves.current(
                     runs, cast(list[dict[str, object]], payload["members"]), cast(list[dict[str, object]], payload["roles"]))
                 registry = models_registry.registry_path()
-                if moves.is_profile_pilot_registry(registry):
-                    try:
-                        host = next_moves.profile_registry_host()
-                        queued = next_moves.profile_next_move_status()
-                    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-                        print(f"review-links Accounts profile queue: {error}", file=sys.stderr)
-                    else:
-                        payload["queued_profiles"] = [
-                            {**{key: value for key, value in next_moves.encode_profile_next_move(entry).items()
-                                if key not in ("registry", "registry_host", "scoped_receipt")},
-                             "cancel_id": entry.controller_request}
-                            for entry in queued
-                            if (entry.registry_host, entry.registry) == (host, registry.resolve())
-                            and entry.outcome in ("", "refused")]
+                try:
+                    host = next_moves.profile_registry_host()
+                    queued = next_moves.profile_next_move_status()
+                except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    print(f"review-links Accounts profile queue: {error}", file=sys.stderr)
+                else:
+                    payload["queued_profiles"] = [
+                        {**{key: value for key, value in next_moves.encode_profile_next_move(entry).items()
+                            if key not in ("registry", "registry_host", "scoped_receipt")},
+                         "cancel_id": entry.controller_request}
+                        for entry in queued
+                        if (entry.registry_host, entry.registry) == (host, registry.resolve())
+                        and entry.outcome in ("", "refused")]
         except (OSError, ValueError, staff.StaffRefused, subprocess.TimeoutExpired) as error:
             print(f"review-links Accounts move data: {error}", file=sys.stderr)
             self.json_response(503, {"reason": "The Accounts move data could not be read."})
@@ -5879,14 +5869,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     identity = fields.get("request_id")
                     if fields.keys() != {"action", "request_id"} or not isinstance(identity, str):
                         raise ValueError("Select one queued profile move.")
-                    next_moves.cancel_profile_next_move(_pilot_move_registry(), identity,
+                    next_moves.cancel_profile_next_move(models_registry.registry_path().resolve(), identity,
                                                         registry_host=next_moves.profile_registry_host())
                     self.json_response(200, {"state": "saved"})
                     return
                 if "when" in fields:
                     trigger = next_moves.parse_profile_trigger(fields.pop("when"))
                 if fields.get("scope") == {"role": "worker"}:
-                    _ = _pilot_move_registry()
                     request = console.accounts_move_request({**fields, "scope": {"role": "impl"}})
                     if not request.target.model or not request.target.account:
                         raise ValueError("Select a worker profile and an account.")
@@ -6903,8 +6892,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         size = int(lengths[0])
         if route.path == kill_action.PATH:
             limit = conf.read_or_repository("review_links").whole("kill.request_bytes")
-        elif route.path == QUEUE_MOVE_PATH:
-            limit = conf.read_or_repository("build_queue").whole("move_request_bytes")
         elif route.path in SETTING_PATHS:
             limit = 512 if route.path == alerts_page.PAGE_PATH else 4096
         elif route.path in LIST_ACTION_PATHS and not route.query:
@@ -7024,7 +7011,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def distinct_action(self, path: str, body: bytes, key: str) -> bytes:
         """Keep the signed prefix of a List request. Give different words their own action receipt."""
         identity = send_hold.action_id(key)
-        if path in NEW_ITEM_PATHS or path == QUEUE_MOVE_PATH:
+        if path in NEW_ITEM_PATHS:
             try:
                 payload = cast(object, json.loads(body))
             except (ValueError, RecursionError):
@@ -7032,11 +7019,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if isinstance(payload, dict):
                 draft = cast(dict[str, object], payload)
                 previous = str(draft.get("request_id", ""))
-                draft["request_id"] = (identity if path == QUEUE_MOVE_PATH else
+                draft["request_id"] = (
                     re.sub(r"(?<=-)[0-9a-f]{32}(?=-|$)", identity, previous, count=1)
                     if re.match(r"(?:s1|r[126])-[0-9a-f]{32}(?:-|$)", previous) else "r6-" + identity)
                 capture = draft.get("capture_key")
-                if (path in NEW_ITEM_PATHS and isinstance(capture, str)
+                if (isinstance(capture, str)
                         and new_item_dialog.capture_key_matches_draft(capture, previous)):
                     destination = str(draft["request_id"]) + capture[len(previous):]
                     cast(ReviewLinksServer, self.server).page_captures.copy_draft(capture, destination)
@@ -7516,8 +7503,6 @@ class StudioSendHolds(send_hold.Holds):
     @override
     def shared_values(self, saved: send_hold.PendingFile) -> frozenset[str]:
         path = urlsplit(saved["path"]).path
-        if path == QUEUE_MOVE_PATH:
-            return frozenset(("build-queue",))
         if path in SETTING_PATHS or path == pause_actions.PATH:
             body = base64.b64decode(saved["body"])
             if path == pause_actions.PATH:
