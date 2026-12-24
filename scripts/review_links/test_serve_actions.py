@@ -50,7 +50,7 @@ from scripts.review_links import (
     linked_review_reads, record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console,
     console_tune, for_you,
     image_store, images, list_page, refusal_answer_index, review_actions, review_events,
-    review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
+    review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page, unapplied_saves,
     test_review_page,
 )
 from scripts.lib.user_zone import user_zone
@@ -73,7 +73,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                        go_ledger.token_prefix(choice.ask_id))
         body = urlencode(dict(keeper=keeper.id, id=item.id, ask=choice.ask_id, token=token,
                               page=list_page.PAGE_PATH, answer="Undo")).encode()
-        headers = {"Content-Type": "application/x-www-form-urlencoded", "X-Review-Delivery-Result": "go"}
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
             with self.list_stop():
                 status, marker, fields = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
@@ -82,6 +82,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = self.server.send_holds.result(cast(str, fields["hold"]), wait=TEST_HANG_GUARD_SECS)
             status, _, replay = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
             self.assertEqual((status, replay.get("saved_answer")), (200, "Undo"), replay)
+            self.assertTrue(self.go_posts.wait_until_none_run())
             self.assertCountEqual([(call.args[0], call.args[2]) for call in sent.call_args_list],
                 [(person, f"nate answered Undo on item {item.number}.\nQuestion: Which view?") for person in (unit.id, item.producer)])
 
@@ -119,8 +120,71 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         asks = {saved.ask_id: saved for saved in list_records.load(keeper.id, item.id).asks}
         self.assertIsInstance(asks[refused.ask_id].status, list_records.GoClosedNo)
 
+    def test_go_words_state_names_what_the_server_has(self) -> None:
+        keeper, unit, item, _, body = self.go_fixture()
+
+        def form(words: str, base: str = body) -> str:
+            return base + "&" + urlencode({"words": words})
+
+        def current(*forms: str) -> list[str]:
+            code, reply = self.post(go_ledger.GO_WORDS_PATH, urlencode([("go-words", entry) for entry in forms]))
+            self.assertEqual(code, 200, reply)
+            answer = cast(dict[str, list[object]], json.loads(reply))
+            self.assertEqual(answer["closed"], [False] * len(forms))
+            return cast(list[str], answer["go_words"])
+
+        def states(*forms: str) -> list[str]:
+            # The server sends after the answer. The sender confirms a delivery later.
+            self.assertTrue(self.go_posts.wait_until_none_run())
+            end = time.monotonic() + TEST_HANG_GUARD_SECS
+            while "waiting" in (found := current(*forms)) and time.monotonic() < end:
+                time.sleep(0.05)
+            return found
+
+        def signed(identity: str) -> str:
+            token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id, go_ledger.token_prefix(identity))
+            return urlencode(dict(keeper=keeper.id, id=item.id, ask=identity, token=token, page=list_page.PAGE_PATH))
+
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "X-Review-Delivery-Result": "go"}
+        kept, other = form("Keep the notes."), form("Remove the notes.")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            self.assertEqual(states(kept, "keeper=x"), ["unsaved", "unknown"])
+            with self.list_stop():
+                status, _, fields = self.held_http("POST", go_ledger.GO_PATH, kept.encode(), headers=headers)
+                self.assertEqual(status, 202)
+                self.assertEqual(states(kept, other), ["stored", "other"])
+            _ = self.server.send_holds.result(cast(str, fields["hold"]), wait=TEST_HANG_GUARD_SECS)
+            self.assertEqual(states(kept, other), ["delivered", "other"])
+            code, reply = self.post(go_ledger.GO_PATH, other)
+            self.assertIs(cast(dict[str, object], json.loads(reply))["words_saved"], True, code)
+            self.assertEqual(states(kept, other), ["delivered", "delivered"], "The producer has the other words.")
+            later = signed(the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.GO, target=unit.id, what="Start again.",
+                why="The first start ended.", config=False, requester=keeper.id, source=keeper.name).ask_id)
+            self.assertEqual(states(form("Remove the notes.", later)), ["unsaved"], "The message of another ask does not count.")
+            self.assertEqual(self.post(go_ledger.GO_PATH, later)[0], 200)
+            self.assertEqual(unapplied_saves.note_html(keeper.id, item.id), "")
+            self.assertEqual(states(other), ["delivered"], "The message to the producer stays after the note.")
+            silent = signed(the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.APPROVAL, target=unit.id,
+                what="Approve the page.", why="Check the page.", config=False, requester=keeper.id, source=keeper.name).ask_id)
+            self.assertEqual(self.post(go_ledger.GO_PATH, silent)[0], 200)
+            self.assertEqual(states(form("Keep the notes.", silent)), ["other"], "The saved Go has no words.")
+            choice = signed(the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.CHOICE, target=unit.id,
+                what="Which view?", why="The page has two views.", config=False, requester=keeper.id, source=keeper.name,
+                details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the page.")).ask.ask_id)
+            self.assertEqual(self.post(go_ledger.GO_PATH, form("Use it.", choice + "&answer=Undo"))[0], 200)
+            self.assertEqual(states(form("Use it.", choice + "&answer=Undo"), form("Use it.", choice + "&answer=Keep")),
+                             ["delivered", "other"])
+            late = signed(the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.GO, target=unit.id, what="Start late.",
+                why="The team waits.", config=False, requester=keeper.id, source=keeper.name).ask_id)
+            code, reply, _ = self.post_go(form("Keep it open.", late),
+                send_error=lambda *_args, **_options: change_page.DeliveryUnconfirmed(held=True, kept=True))
+            self.assertEqual(code, 200, reply)
+            self.assertEqual(current(form("Keep it open.", late)), ["waiting"], "An open delivery is not delivered.")
+            list_page.recover_goes(self.root)
+            self.assertEqual(current(form("Keep it open.", late)), ["delivered"])
+
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
-    def test_studio_recovery_retries_only_the_answer(self) -> None:
+    def test_studio_recovery_sends_the_answer_and_the_question_again_once(self) -> None:
         case, key, row = self.filed_studio_team_question()
         words = ("Does the wide layout fit on a laptop?", "Use the wide layout.")
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending,
@@ -138,8 +202,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.object(change_page, "send_to_staff", return_value=None) as delivered:
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
-        delivered.assert_called_once()
-        self.assertEqual(delivered.call_args, pending.call_args_list[1])
+        question, answer = pending.call_args_list
+        # Recovery reads the saved records in no fixed order.
+        first, second = sorted(delivered.call_args_list, key=lambda sent: sent != answer)
+        self.assertEqual(first, answer)
+        self.assertEqual((second.args[0], second.kwargs), (question.args[0], question.kwargs))
+        self.assert_closed_studio_question(second.args, row, words[0])
         for entry, text in zip(pending.call_args_list, words, strict=True):
             self.assertEqual(entry.args[0], row.item.owner)
             self.assertIn(text, cast(str, entry.args[2]))
@@ -590,6 +658,34 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         saved = self.request(studio_page.PAGE_PATH, headers=navigation)
         self.assertIn(b"Title from the page", saved.body)
         self.assertNotIn(b"data-page-facts data-studio-old", saved.body)
+
+    def test_an_agent_post_is_not_a_save_and_a_link_to_its_item_waits(self) -> None:
+        navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        keeper, _ = self.list_keeper_item("First title")
+        cache = self.server.studio_cache
+        first = self.request(studio_page.PAGE_PATH, headers=navigation)
+        cache.readers.studio.last_read -= 600
+        cache.readers.review.last_read -= 600
+        saves = cache.readers.saves
+
+        def filed(handler: serve.ReviewLinksHandler, _route: object) -> None:
+            handler.json_response(201, {})
+
+        with patch.object(serve.ReviewLinksHandler, "_post_route", filed):
+            _, added = self.list_keeper_item("Item from an agent")
+            self.assertEqual(self.post(review_page.NEW_ITEM_PATH, "", headers={send_hold.AGENT_HEADER: "1"})[0], 201)
+            self.assertEqual(cache.readers.saves, saves)
+            self.assertFalse(cache.readers.studio.active() or cache.readers.review.active())
+            with patch.object(cache, "build", side_effect=OSError("A load must not render.")):
+                old = self.request(studio_page.PAGE_PATH, headers=navigation)
+            self.assertEqual((old.status, old.headers["etag"]), (200, first.headers["etag"]))
+            self.assertIn(b"data-page-facts data-studio-old", old.body)
+            link = self.request(studio_page.PAGE_PATH + "?" + urlencode({"item": f"{keeper.id}/{added.id}"}),
+                                headers=navigation)
+            self.assertIn(b"Item from an agent", link.body)
+            # A sender that does not name itself can be nate.
+            self.assertEqual(self.post(review_page.NEW_ITEM_PATH, "")[0], 201)
+        self.assertGreater(cache.readers.saves, saves)
 
     def test_studio_followup_on_a_unit_item_goes_to_the_owner(self) -> None:
         keeper = self.configure_list_keeper()
@@ -5120,26 +5216,28 @@ const until=async(test,message)=>{
         self.assertEqual(self.studio_history_git(root, 'rev-parse', 'HEAD'), first)
         self.assertNotIn(key, {item.key for item in cache.read(case.root, members)})
 
-    def test_studio_reuses_a_missing_link_until_a_full_read_source_changes(self) -> None:
+    def test_studio_reads_a_linked_proposal_at_its_path_without_history(self) -> None:
         case, key, first = self.studio_former_proposal()
-        git = partial(self.studio_history_git, case.fixture.production.parent)
-        former = git('rev-parse', 'HEAD')
-        _ = git('update-ref', 'refs/heads/main', first)
+        _ = self.studio_history_git(case.fixture.production.parent, 'update-ref', 'refs/heads/main', first)
         keeper = fixture_member('producer', name='morty').id
-        item = the_list.add(keeper, 'Read the missing Proposal', owner=list_records.UnassignedOwner.NATE,
+        item = the_list.add(keeper, 'Read the linked Proposal', owner=list_records.UnassignedOwner.NATE,
                             source='nate', changes={})
         item = the_list.link(keeper, item.id, (key,), source='nate')
         cache = list_page.LinkedReviewCache()
         members = staff.snapshot()
+        self.assertNotIn(key, {record.key for record in cache.read(case.root, members)}, 'No document names its folder.')
         read = partial(list_page.linked_reviews, case.root, members, list_page.LinkedReviewRead.FROM_DISK,
                        item, disk_cache=cache)
-        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as scans:
-            self.assertNotIn(key, read())
-            self.assertNotIn(key, read())
-            self.assertEqual(scans.call_count, 2)
-            _ = git('update-ref', 'refs/heads/former', former)
+        with (patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as scans,
+              patch.object(record_store, 'known_folders', side_effect=AssertionError('The read searched the folders.'))):
             self.assertIn(key, read())
-            self.assertEqual(scans.call_count, 3)
+            self.assertIn(key, read())
+            self.assertEqual(scans.call_count, 1)
+            Path(key.removeprefix('proposal/')).unlink()
+            for _ in range(2):
+                self.assertNotIn(key, read())
+            self.assertEqual(scans.call_count, 2)
+            self.assertTrue(list_page.removed_proposal(key))
 
     def test_studio_git_history_ignores_unrelated_refs_and_checks_head(self) -> None:
         case = self.review_fixture()

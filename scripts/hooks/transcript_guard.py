@@ -39,6 +39,11 @@ IN_PLACE_EDITORS = frozenset({"sed", "perl"})
 SHELLS = frozenset({"sh", "bash", "zsh", "dash"})
 INTERPRETER = re.compile(r"python[\d.]*|py|pypy\d*|perl|ruby|node|awk|gawk|mawk")
 PYTHON = re.compile(r"python[\d.]*|py|pypy\d*")
+# Search programs that never run an argument as code, except through these rg options.
+SEARCHERS = frozenset({"grep", "rg", "jq"})
+SEARCHER_RUN_OPTIONS = ("--pre", "--hostname-bin")
+# Python code that can start another program or hide such a call.
+RUN_CALL = re.compile(r"(?:system|popen|subprocess|exec|spawn|pty|eval|getattr|__import__|importlib|runpy|ctypes)", re.IGNORECASE)
 HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?:\n|$)", re.DOTALL)
 # Python methods that change the path they are called on. A write method's arguments are the content, not a path.
 PATH_METHODS = frozenset({"write_text", "write_bytes", "touch", "unlink", "rmdir", "mkdir", "symlink_to", "hardlink_to"})
@@ -69,6 +74,12 @@ OPEN_WRITE_MODE = re.compile(r"[wax+]")
 WRITE_CODE = re.compile("|".join((
     r"\.write\w*\(", r"\.rename\(", r"\.unlink\(", r"\.touch\(", r"os\.(?:remove|rename|replace|truncate)\b",
     r"shutil\.\w+", r"open\((?:[^)]*,)?\s*(?:mode\s*=\s*)?['\"][rbtU]*[wax][rbt+]*['\"]", r"\bprint\b[^;\n]*>\s*\"", r"\bunlink\b")))
+# The modules, open keywords and open modes of Python code that only reads.
+READER_MODULES = frozenset({"json", "sys", "re", "collections", "itertools", "datetime", "math"})
+READER_OPEN_KEYWORDS = frozenset({"mode", "encoding", "errors"})
+READER_OPEN_MODES = frozenset({"r", "rb"})
+# Names that reach a module or a built-in function without an import.
+HIDDEN_ACCESS = frozenset({"modules", "globals", "vars", "locals"})
 
 
 # A memory folder: projects/<project>/memory. While MEMORY_CLOSED is set, a memory path counts as a conversation file.
@@ -460,12 +471,85 @@ def names_projects(text: str, cwd: Path, roots: Sequence[Path]) -> bool:
 
 
 def redirection_refusal(words: Sequence[str], cwd: Path, roots: Sequence[Path]) -> str:
+    """The refusal for a redirection to a conversation file.
+
+    Only an operator redirects in the outer shell. A ">" inside a word also counts, because a program can run
+    that word as code, unless the command is a known reader.
+    """
+    reader = None
     for index, word in enumerate(words[:-1]):
         if ">" in word and not word.startswith("<<"):
+            if not word.startswith(("<", ">")):
+                reader = is_reader(words) if reader is None else reader
+                if reader:
+                    continue
             destination = shell_word_text(words[index + 1])
             if target(expanded(destination, cwd), roots) is Target.CONVERSATION:
                 return f"redirection to {destination}"
     return ""
+
+
+def is_reader(raw_words: Sequence[str]) -> bool:
+    """Whether the command is one search program, or Python -c code that only reads."""
+    from scripts.hooks.checkpoint_gate import dynamic_argument, without_redirections
+    from scripts.hooks.git_guard import program_position
+
+    words = without_redirections(tuple(raw_words))
+    position = program_position(words)
+    # program_position takes the folder of env -C for the program.
+    if 1 < position < len(words) and words[position - 1] in ("-C", "--chdir") and words[position - 2] == "env":
+        words = ["env", *words[position + 1:]]
+        position = program_position(words)
+    if position >= len(words):
+        return False
+    program = shell_word_text(words[position]).rsplit("/", 1)[-1]
+    arguments = [shell_word_text(word) for word in words[position + 1:]]
+    if program in SEARCHERS:
+        return not any(argument.startswith(SEARCHER_RUN_OPTIONS) for argument in arguments)
+    if PYTHON.fullmatch(program) is None or "-c" not in arguments[:-1]:
+        return False
+    options, code = arguments[:arguments.index("-c")], arguments[arguments.index("-c") + 1]
+    # A file or module before -c gets it as its own argument.
+    if any(not option.startswith("-") or option.startswith("-m") for option in options):
+        return False
+    # The shell can put other code in place of a variable or a command substitution.
+    if dynamic_argument(words[position + 2 + len(options)]):
+        return False
+    return RUN_CALL.search(code) is None and WRITE_CODE.search(code) is None and python_only_reads(code)
+
+
+def python_only_reads(source: str) -> bool:
+    """Whether the code imports only READER_MODULES and opens files only to read. Code that does not parse does not."""
+    try:
+        nodes = list(ast.walk(ast.parse(source)))
+    except (SyntaxError, ValueError):
+        return False
+    reads = {id(node.func) for node in nodes if isinstance(node, ast.Call) and opens_to_read(node)}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            modules = [node.module or ""]
+        else:
+            modules = []
+        if any(module not in READER_MODULES for module in modules):
+            return False
+        name = (node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute)
+                else node.name if isinstance(node, ast.alias) else "")
+        # Another name for open, or an open method, hides the mode.
+        if name.startswith("__") or name in HIDDEN_ACCESS or (name == "open" and id(node) not in reads):
+            return False
+    return True
+
+
+def opens_to_read(call: ast.Call) -> bool:
+    """Whether the call is open with one path, and at most a literal read mode, an encoding and an errors value."""
+    if not isinstance(call.func, ast.Name) or call.func.id != "open" or not 1 <= len(call.args) <= 2:
+        return False
+    if isinstance(call.args[0], ast.Starred) or any(keyword.arg not in READER_OPEN_KEYWORDS for keyword in call.keywords):
+        return False
+    modes = [*call.args[1:], *(keyword.value for keyword in call.keywords if keyword.arg == "mode")]
+    return all(isinstance(mode, ast.Constant) and mode.value in READER_OPEN_MODES for mode in modes)
 
 
 def shell_word_text(raw: str) -> str:

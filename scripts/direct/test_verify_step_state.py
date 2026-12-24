@@ -144,7 +144,7 @@ os.execv(os.environ["TEST_REAL_PYTHON"], [os.environ["TEST_REAL_PYTHON"], *sys.a
         )
         scripts = Path(step_record.__file__).resolve().parent.parent
         functions += shell_functions(INVOKE, "buildlog_step_compiles", "fmt_cargo", "invoke_mend", "invoke_clippy", "invoke_clippy_fix")
-        functions += shell_functions(scripts / "lint/memory_gate.sh", "build_hold_applies", "buildlog_target_admitted")
+        functions += shell_functions(scripts / "lint/memory_gate.sh", "build_hold_applies")
         setup = r'''
 PY=${CLAUDE_PYTHON:-$TEST_REAL_PYTHON}
 STEP_RECORD_SCRIPT=$TEST_REAL_DIRECT/step_record.py

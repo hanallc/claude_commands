@@ -382,7 +382,7 @@ def gpu_claim_is_held(assignment: placement.PlacementAssignment, holder: placeme
     if not isinstance(scope, claim_state.RepositoryScope):
         return False
     identity = (reference.claim_id, assignment.episode, assignment.attempt, holder.pid, holder.start_time,
-                claim_state.session_id(assignment.session), destination.host, destination.slot, scope.name, scope.key)
+                claim_state.session_id(assignment.session), destination.host, scope.name, scope.key)
     try:
         path = mac_test.claim_path(claim_state.state_paths(destination.target), scope)
         with cancellation.deferred_stops():
@@ -392,7 +392,7 @@ def gpu_claim_is_held(assignment: placement.PlacementAssignment, holder: placeme
                 if (not isinstance(record, claim_state.NoRun) and 'remote_host' in record
                         and not record.get('cleanup_pending')
                         and (record['claim_id'], record['episode'], record['attempt'], record['pid'], record['proc_start'],
-                             record['submitting_session'], record['remote_host'], record.get('slot'),
+                             record['submitting_session'], record['remote_host'],
                              record.get('repo_name'), record.get('repo_key', '')) == identity):
                     return True
     except (OSError, ValueError):
@@ -622,7 +622,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     identity = eligibility.repository_identity(repo)
     scope = destination.scope
     if (not is_box_target(destination.target) or destination.provider != 'ssh'
-            or destination.slot != 1 or not isinstance(scope, claim_state.RepositoryScope)
+            or not isinstance(scope, claim_state.RepositoryScope)
             or not isinstance(identity, eligibility.KnownRepository) or scope.key != identity.key or scope.name != identity.name
             or not isinstance(assignment.source_key, execution_identity.SourceKeyKnown) or not command):
         raise ValueError(f'The assignment does not identify the {label} step')

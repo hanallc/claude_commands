@@ -108,7 +108,7 @@ class SessionWorkTests(unittest.TestCase):
             (root / "reach/natedev.json").unlink()
             # A slow answer after the connection has the longer limit and leaves no record.
             with (mac(root, "late") as calls, patch.dict(os.environ, {"SLOW": "yes"}),
-                  patch.object(ssh_command, "_natedev_seconds", return_value=1)):
+                  patch.object(ssh_command, "_owner_seconds", return_value=1)):
                 for _ in range(2):
                     self.assertEqual(session_work.queue(OWNER.id), session_work.QueueWork(
                         session_work.QueueSource.SILENT, error="natedev does not answer (timed out after 1 seconds)"))

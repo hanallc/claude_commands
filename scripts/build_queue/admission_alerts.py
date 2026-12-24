@@ -6,13 +6,11 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
-from functools import partial
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -107,15 +105,6 @@ def deliver_source_refusal(alert: SourceAlert, *, send: Callable[[str, str], boo
         return False
 
 
-def start_source_refusal_alert(alert: SourceAlert) -> None:
-    """Send a Mac source alert from outside the feed loop."""
-    try:
-        threading.Thread(target=partial(deliver_source_refusal, send=send_admission_alert), args=(alert,),
-                         name="admission-source-refusal", daemon=True).start()
-    except RuntimeError as error:
-        print(f"memory admission: cannot start source refusal alert: {error}", file=sys.stderr)
-
-
 @dataclass(frozen=True)
 class SourceLocation:
     repository: str
@@ -168,16 +157,6 @@ def source_program(argv0: str) -> str:
     return name if re.fullmatch(r"[\w.+-]+", name) else "unavailable"
 
 
-def source_command_text(args: tuple[str, ...] | str) -> str:
+def source_command_text(args: tuple[str, ...]) -> str:
     """Show only the program name."""
-    if isinstance(args, str):
-        return source_observed_program(args)
     return source_program(args[0]) if args else "unavailable"
-
-
-def source_observed_program(command: str) -> str:
-    """Read only the program name from a process command."""
-    try:
-        return source_program(shlex.split(command)[0])
-    except (IndexError, ValueError):
-        return "unavailable"

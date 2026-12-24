@@ -4182,26 +4182,26 @@ class LocalHoldPlacementTests(unittest.TestCase):
         for failure in (OSError("ssh missing"), subprocess.TimeoutExpired("ssh", 1),
                         subprocess.CompletedProcess(["ssh"], 255, "", "unreachable")):
             with self.subTest(failure=failure), AdmissionFixture() as fixture:
-                settings = fixture.root / "linux.conf"
+                settings = fixture.root / "mac_test.conf"
                 _ = write_config_fixture(settings, "probe_timeout_s=1\nunreachable_backoff_s=30\n", template="mac_test")
-                target = target_config.SshTarget("linux", "linux", settings)
+                target = target_config.SshTarget("mac", "macos", settings)
                 request = placement_request(fixture)
-                destination = replace(request.constraints.candidates[0].destination,
-                                      provider="ssh", target="linux", host="private-linux")
-                request = replace(request, constraints=replace(request.constraints, candidates=(
-                    placement.PlacementCandidate(destination, settings=placement.ExplicitProviderSettings(settings)),)))
-                paths = claim_state.StatePaths(fixture.root / "claims", platform="linux")
+                repo_key = "https://fixture.invalid/team/hana"
+                candidate, = request.constraints.candidates
+                destination = replace(candidate.destination, scope=claim_state.RepositoryScope("hana", repo_key))
+                request = replace(request, constraints=replace(request.constraints,
+                    candidates=(replace(candidate, destination=destination),)))
+                paths = claim_state.StatePaths(fixture.root / "claims")
+                paths.claims.mkdir(parents=True)
+                saved_mirror = claim_state.CleanupOnlyMacRepository(repo_key, "hana", "hana.json", "hana")
                 record: claim_state.RemoteJobClaim = {"claim_id": "retained", "episode": "old", "attempt": "old-attempt",
                     "submitting_session": "", "pid": request.owner.pid, "proc_start": request.owner.start_time,
-                    "remote_host": destination.host, "what": "busy claim", "worktree": str(fixture.root), "since": "private"}
-                held = claim_state.HeldClaim(destination.scope, paths.run, record)
+                    "remote_host": destination.host, "what": "busy claim", "worktree": str(fixture.root), "since": "2026-11-17T11:00:00+00:00",
+                    "repo_name": "hana", "repo_key": repo_key, "mac_repository": saved_mirror.record()}
+                mac_test.write_json(paths.claims / saved_mirror.claim_file, record)
                 with mock.patch.object(target_config, "read_targets", return_value=(target,)), \
                      mock.patch.object(build_targets, "ssh_target_eligibility", return_value=target_config.ExcludedTarget(target, "busy")), \
                      mock.patch.object(claim_state, "state_paths", return_value=paths), \
-                     mock.patch.object(claim_state, "read_claims", return_value=(held,)), \
-                     mock.patch.object(claim_state, "target_claim_scope", return_value=destination.scope), \
-                     mock.patch.object(mac_test, "run_is_live", return_value=False), \
-                     mock.patch.object(eligibility, "repository_identity", return_value=eligibility.KnownRepository("hana")), \
                      mock.patch.object(subprocess, "run") as probe:
                     if isinstance(failure, BaseException):
                         probe.side_effect = failure
@@ -4218,7 +4218,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                     self.assertEqual(second.claims[0].reference.claim_id, "retained")
                     self.assertIsInstance(second.executions[0][1], execution_identity.ExecutionEvidenceUnavailable)
                     self.assertEqual(probe.call_count, 1)
-                    self.assertIsInstance(eligibility.read_backoff(time.time(), "linux"), eligibility.ActiveBackoff)
+                    self.assertIsInstance(eligibility.read_backoff(time.time(), target.name), eligibility.ActiveBackoff)
 
     def test_execution_observer_reads_the_saved_mac_mirror_after_a_checkout_moves(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request
@@ -12473,7 +12473,6 @@ class ServiceTests(unittest.TestCase):
                 message = sent.get_nowait()
             self.assertIn("Command: sh.\n", message)
             self.assertEqual(admission_alerts.source_command_text(("python3", "/fixture/build.py")), "python3")
-            self.assertEqual(admission_alerts.source_command_text("sh -s /fixture/synthetic-private.sh"), "sh")
             self.assertIn(f"Process: {request.owner.pid} curl. Parent: {parent.pid} bash.\n", message)
             for text in ("fixture-command-key", "fixture-header-key", "fixture-process-key", "fixture-parent-key",
                          "--api-key", "X-Api-Key", "/fixture/synthetic-private.sh"):

@@ -5649,22 +5649,76 @@ class ChangePageTests(unittest.TestCase):
         alert.assert_called_once()
         self.assertEqual(transport.call_count, count)
 
-    def test_review_question_sends_once_even_after_restart(self) -> None:
+    def test_an_unconfirmed_review_question_goes_again_until_it_arrives(self) -> None:
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\ndelivery_timeout=40\ncaller_margin_seconds=15\n")
+        stopped = subprocess.TimeoutExpired("send.py", 55)
+        unconfirmed = subprocess.CompletedProcess([], 5, "PENDING: no receipt", "")
+        sent = subprocess.CompletedProcess([], 0, "SENT: ok", "")
+        for case, first_result in (("stopped", stopped), ("unconfirmed", unconfirmed), ("server start", stopped),
+                                   ("second press", stopped), ("answered", stopped), ("closed", stopped)):
+            with self.subTest(case=case):
+                status = change_page.DeliveryStatus(self.root)
+                body = urlencode(self.answer(outcome="question", feedback=f"Which groups are {case}?"))
+                delivery = change_page.submit(self.page, body, status)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                self.assertEqual(len(delivery.recipients), 1)
+                question = status.slots(delivery.page, delivery.row).question
+                assert isinstance(question, change_page.OpenQuestion)
+                wire = Mock(side_effect=[first_result, stopped, sent])
+                with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                      patch.object(change_page, "alert_delivery_failures") as alert,
+                      patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
+                    change_page.deliver(delivery, status)
+                    self.assertTrue(change_page.has_unsent_questions(status))
+                    if case in ("answered", "closed"):
+                        if case == "answered":
+                            self.assertTrue(status.answer_question(delivery.page, delivery.row, question.question_id, "All groups."))
+                        with patch.object(change_page, "change_accepts_question_answer", return_value=case == "answered"):
+                            for _ in range(2):
+                                change_page.resend_questions(status)
+                        self.assertEqual(wire.call_count, 1)
+                        self.assertFalse(change_page.has_unsent_questions(status))
+                        continue
+                    if case == "server start":
+                        status = change_page.DeliveryStatus(self.root)
+                        change_page.recover_pending(status)
+                    else:
+                        if case == "second press":
+                            # The question stays open, so a second press makes no second question.
+                            with self.assertRaisesRegex(change_page.ChangeHandoffRefused, change_page.WITH_SHOWRUNNER):
+                                _ = change_page.submit(self.page, body, status)
+                        change_page.resend_questions(status)
+                    self.assertEqual(wire.call_count, 2)
+                    for _ in range(2):
+                        change_page.resend_questions(status)
+                self.assertEqual(wire.call_count, 3)
+                alert.assert_not_called()
+                commands = [cast(list[str], call.args[0]) for call in wire.call_args_list]
+                self.assertEqual(commands[1:], commands[:1] * 2)
+                self.assertIn("--urgent", commands[0])
+                self.assertIn(change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt), commands[0])
+                self.assertEqual({cast(float, call.kwargs["timeout"]) for call in wire.call_args_list}, {55})
+                self.assertFalse(status.has_deferred_studio_notices())
+                self.assertFalse(change_page.has_unsent_questions(status))
+                current = status.slots(delivery.page, delivery.row).question
+                assert isinstance(current, change_page.OpenQuestion)
+                self.assertIsInstance(current.delivery, change_page.NoDelivery)
+                self.assertTrue(status.answer_question(delivery.page, delivery.row, question.question_id, "All groups."))
+
+    def test_a_resend_beside_the_first_send_does_not_skip_the_question(self) -> None:
         status = change_page.DeliveryStatus(self.root)
-        delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
         assert isinstance(delivery, change_page.MessageDelivery)
-        pending = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("pending", "Unconfirmed.", ""))
-        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
-              patch.object(unrouted_alert, "message_outcome", return_value=(pending, pending.header.detail)) as transport):
+        keep = status.keep_unsent_question
+
+        def keep_unsent(kept: change_page.MessageDelivery) -> None:
+            keep(kept)
+            self.assertNotIn(kept.attempt, status.request_attempts)
+
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()),
+              patch.object(status, "keep_unsent_question", side_effect=keep_unsent) as kept):
             change_page.deliver(delivery, status)
-            change_page.recover_pending(change_page.DeliveryStatus(self.root))
-            change_page.recover_deferred_studio_notices(status)
-        self.assertEqual(transport.call_count, len(delivery.recipients))
-        self.assertTrue(all("--urgent" in call.args for call in transport.call_args_list))
-        self.assertFalse(status.has_deferred_studio_notices())
-        question = status.slots(delivery.page, delivery.row).question
-        assert isinstance(question, change_page.OpenQuestion)
-        self.assertIsInstance(question.delivery, change_page.NoDelivery)
+        kept.assert_called_once()
 
     def test_review_question_alerts_after_a_refusal_before_transport(self) -> None:
         status = change_page.DeliveryStatus(self.root)
@@ -5678,6 +5732,18 @@ class ChangePageTests(unittest.TestCase):
         failures = cast(list[change_page.DeliveryFailure], alert.call_args.args[0])
         self.assertEqual({failure.error for failure in failures}, {"send.py: the roster entry cannot receive messages"})
         self.assertFalse(status.has_deferred_studio_notices())
+
+    def test_a_refused_review_question_and_its_alert_have_the_same_limit(self) -> None:
+        _ = write_config_fixture(conf.path("send"), "delivery_timeout=40\ncaller_margin_seconds=15\n")
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        wire = Mock(side_effect=[subprocess.CompletedProcess([], 2, "", "The recipient is offline."), subprocess.TimeoutExpired("send.py", 55)])
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE), redirect_stderr(StringIO()),
+              patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
+            change_page.deliver(delivery, status)
+        self.assertEqual([cast(float, call.kwargs["timeout"]) for call in wire.call_args_list], [55, 55])
+        self.assertTrue(change_page.has_unsent_questions(status))
 
     def test_review_question_does_not_read_retry_settings(self) -> None:
         status = change_page.DeliveryStatus(self.root)

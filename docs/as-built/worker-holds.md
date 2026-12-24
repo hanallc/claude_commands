@@ -27,6 +27,9 @@ If it finds new queue evidence, it checks both sides of the offset for a matchin
 A quote check with delivery evidence but no prompt record line reads the file again.
 A file new to the record is read from its start, and its prompts before the record start stay out.
 Both hooks write only for the session transcript in an account folder.
+The prompt hook also writes a `typed` line for a unit or a showrunner on Codex. The session ID is the thread ID.
+The transcript must be the rollout of that thread in `sessions/YYYY/MM/DD` of a `.codex*` folder in the password-file home.
+A Codex prompt that Nate types while the session works gets no `queued` line, and the import reads no Codex rollout.
 
 The first typed prompt after deploy starts `prompt_record.py import` in its own process.
 It imports typed prompts and confirmed queued prompts from the last 7 days.
