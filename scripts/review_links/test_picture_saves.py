@@ -106,7 +106,11 @@ class PictureSaveTests(ReviewLinksServerFixture):
                 with review_submissions.scoped_submission(scoped) as item:
                     self.assertEqual(len(item.details.images), 1)
                     self.assertEqual(item.saved().words.count(request.words), 1)
-                self.assertEqual(len(the_list.records(keeper.id)), 1)
+                listed, = the_list.records(keeper.id)
+                missing = [notice.words for notice in the_list.feedback_requests(listed).values() if "Picture " in notice.words]
+                self.assertEqual(len(missing), 3)
+                for name, line in zip(names[1:], missing):
+                    self.assertIn(name, line)
                 with patch.object(send_hold, "result_keep_seconds", return_value=0):
                     restarted.send_holds.expire()
                 self.assertFalse(restarted.send_holds.has_hold(hold))
