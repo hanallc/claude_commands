@@ -55,6 +55,7 @@ class WaiterPlace:
     run: wire.RunIdentity | wire.NoRun = field(default=wire.NO_RUN, kw_only=True)
     # The saved job start keeps the place of a CI step through a service restart.
     ci_job_start: records.CiJobStart = field(default=records.NO_JOB_START, kw_only=True)
+    github_run: records.CiGitHubRun = field(default=records.GITHUB_RUN_NOT_RECORDED, kw_only=True)
     lost_launch_at: float | NoLostLaunch = field(default=NoLostLaunch(), kw_only=True)
     item: records.ItemRecord | None = field(default=None, kw_only=True)
     run_kind: placement.RunKind = field(default=placement.STANDARD_RUN, kw_only=True)

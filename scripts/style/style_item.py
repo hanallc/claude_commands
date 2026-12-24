@@ -6,6 +6,7 @@ import sqlite3
 import sys
 from collections.abc import Generator, Iterable
 from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from scripts.production import staff, unit_queue_map
@@ -69,18 +70,13 @@ class TicketCounts:
             print(f"style tickets for {owner}: {' '.join(str(error).splitlines())}", file=sys.stderr)
 
 
-def publish_in_stop(owner: staff.StaffRow) -> ListItem:
-    """The caller holds the queue lock and the List stop."""
-    if isinstance(owner.worktree, staff.PresentWorktree):
-        from scripts.style import style_ledger
-
-        database = style_ledger.ledger_location(owner.worktree.path).database
-        if database.exists():
-            with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
-                item = _publish(owner.id, connection, start=True)
-                assert item is not None
-                return item
-    item = _publish(owner.id, None, start=True)
+def publish_in_stop(owner: staff.StaffId, database: Path | None) -> ListItem:
+    """The caller holds the queue lock and the List stop. An owner with no ledger has zero tickets."""
+    if database is not None and database.exists():
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+            item = _publish(owner, connection, start=True)
+    else:
+        item = _publish(owner, None, start=True)
     assert item is not None
     return item
 

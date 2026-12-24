@@ -32,6 +32,15 @@ PHASE_HEADING = re.compile(
     re.MULTILINE,
 )
 SECTION_HEADING = re.compile(r"^## ", re.MULTILINE)
+MARKDOWN_FENCE_PATTERN = re.compile(
+    r"""
+    ^ (?P<fence>(?P<marker>[`~])(?P=marker){2,})(?!(?P=marker))
+      (?:(?<=~)[^\n]*|[^`\n]*)\n
+    .*?
+    ^ [ ]{0,3}(?P=fence)(?P=marker)*[ \t]*$
+    """,
+    re.MULTILINE | re.DOTALL | re.VERBOSE,
+)
 CODE_SPAN = re.compile(r"`([^`]+)`")
 LINE_REFERENCE = re.compile(r"(?::\d+(?:-\d+)?|#L\d+(?:-L\d+)?)$")
 WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:/")
@@ -213,9 +222,6 @@ def _phase_for_offset(document: str, offset: int) -> tuple[str, str]:
 
 
 def _bounded_work_orders(document: str) -> tuple[WorkOrderSource, ...]:
-    # plan_history imports PHASE_ID from this module.
-    from scripts.direct.plan_history import MARKDOWN_FENCE_PATTERN
-
     # Hide fenced headings during the search. Keep the offsets for the original Markdown.
     outline = MARKDOWN_FENCE_PATTERN.sub(lambda fence: fence[0].replace("#", "x"), document)
     headings = list(WORK_ORDER_HEADING.finditer(outline))

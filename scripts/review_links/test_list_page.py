@@ -2008,14 +2008,8 @@ if(example.filterOn){
                    change_browser.SCRIPT, for_you_page.STOPS_SCRIPT, new_item_dialog.SCRIPT, images.SCRIPT,
                    accounts_page.SCRIPT, alerts_page.SCRIPT, settings_page.SCRIPT, setting_controls.SCRIPT,
                    pause_actions.SCRIPT, page_frame.PAGE_SAVE_SCRIPT, page_frame.HELD_SEND_SCRIPT)
-        # List 6217 repairs this line of a scheduled account move. That repair also removes this permit.
-        account_move = (" return (move.state==='pending' ? 'Pending: ' : move.when ? 'Not saved: ' : move.target.remove_override ? "
-                        "'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');")
-        self.assertEqual(accounts_page.SCRIPT.splitlines().count(account_move), 1)
         for script in scripts:
             for line in script.splitlines():
-                if script is accounts_page.SCRIPT and line == account_move:
-                    continue
                 self.assertNotIn("Not saved", line)
                 self.assertNotIn("The save can still finish.", line)
 
@@ -3026,6 +3020,11 @@ addEventListener('load',async()=>{
             self.assertEqual(results[0], results[1])
             self.assertIs(results[0].item_type, list_records.ItemType.PLAN)
             self.assertEqual(results[0].record_details, study.record_details)
+        # The page counts the state of an approved Plan. The history of the study stays in its detail.
+        _ = the_list.record_plan_approval(MORTY.id, study.id, list_records.PlanApproved("a" * 64, "Add to queue"))
+        detail = self.render_sequence_detail(list_records.load(MORTY.id, study.id))
+        self.assertIn("Check the position.", detail)
+        self.assertIn("Use the top button.", detail)
         other = list_records.load(MORTY.id, other.id)
         self.assertIn('value="add-to-queue"', self.render_sequence_detail(other))
         queue = urlencode(self.fields(other, "add-to-queue"))

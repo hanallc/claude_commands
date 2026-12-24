@@ -66,7 +66,7 @@ The runner takes a queue placement and sends `MAC_PLACEMENT` with the command ov
 The Mac cargo gate requires a live placement for agent and SSH calls. A separate Mac claim gives no permission to run.
 The runner returns the placement after the command ends or a signal stops it.
 `mac_run.sh` uses one placement for its builds and launch.
-The user's own Mac terminal needs no placement. The detector reports unplaced runs to builds.
+The user's own Mac terminal needs no placement. The detector reports each unplaced build to builds, also a build that launchd or tmux started.
 
 1. Build Hana for a shot in the fixed Mac checkout. Ask your producer for a Mac permission first (`allow-machine`); else the queue can place the run on another machine:
 
