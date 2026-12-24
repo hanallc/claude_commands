@@ -866,6 +866,35 @@ class TheListTests(unittest.TestCase):
                 the_list.remind_unanswered_questions(store, members)
             self.assertEqual(sent, [])
 
+    def test_each_agent_that_gets_an_order_can_answer_with_its_command(self) -> None:
+        store, members = list_records.item_store(MORTY.id), staff.snapshot()
+        # RUNNER owns the item. The first order goes to the recipient, or to the owner when the recipient is the keeper.
+        for recipient, agents in ((OTHER, (OTHER, BOB)), (MORTY, (RUNNER, BOB))):
+            for answerer in agents:
+                with self.subTest(recipient=recipient.name, answerer=answerer.name):
+                    item = self.add("Answer nate")
+                    asked = question_record.Question("Q1", START.isoformat(), "Why did the run stop?", recipient=recipient.id)
+                    the_list.save_item(store, replace(item, producer=BOB.id, questions=(asked,)))
+                    texts: dict[staff.StaffId, str] = {}
+
+                    def record(target: staff.StaffRow, text: str, *, urgent: bool, once_key: str,
+                               texts: dict[staff.StaffId, str] = texts) -> None:
+                        self.assertTrue(urgent and once_key)
+                        texts[target.id] = text
+
+                    with patch.object(the_list, "_send_assignment_notice", side_effect=record):
+                        for minutes in (10, 20):
+                            with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
+                                the_list.remind_unanswered_questions(store, members)
+                    self.assertEqual(list(texts), [agent.id for agent in agents])
+                    command = texts[answerer.id].splitlines()[1].replace("<your answer>", "It ran out of disk.")
+                    _, _, *args = shlex.split(command)
+                    with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": answerer.current_session}):
+                        self.assertEqual(self.command(*args), (0, f"answered {item.id}\n", ""))
+                    question, = list_records.load(MORTY.id, item.id).questions
+                    assert question.answer is not None
+                    self.assertEqual(question.answer.text, "It ran out of disk.")
+
     def test_late_working_reason(self) -> None:
         item = replace(self.add(), state=list_records.ItemState.WORKING)
         self.assertEqual(the_list.late_reason(replace(item, eta=START - timedelta(seconds=1)), START),
@@ -5354,10 +5383,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
         path = folder / f"{legacy.id}.md"
         _ = (list_records.folder(MORTY.id) / path.name).rename(path)
         before = path.read_bytes()
-        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OWNER.current_session}):
             self.assertEqual(self.command("answer", legacy.id, "--question", "Q1", "--text", "Answer",
                                           "--keeper", BOB.id),
-                             (1, "", "the_list: Only the question recipient or the List producer can answer.\n"))
+                             (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"))
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(the_list.records(MORTY.id), [item])
         legacy = self.legacy_item(BOB, list_records.ItemState.WORKING)
@@ -5367,7 +5396,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             self.assertEqual(self.command("answer", legacy.id, "--question", "Q1", "--text", "Answer",
                                           "--keeper", BOB.id),
-                             (1, "", "the_list: Only the question recipient or the List producer can answer.\n"))
+                             (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"))
         self.assertEqual(list_records.load(BOB.id, legacy.id), opened)
         self.assertEqual(self.notices, [])
 
@@ -7332,7 +7361,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                          (1, "", "the_list: This question already has an answer.\n"))
         self.assertEqual(path.read_bytes(), before)
 
-        cases = ((MORTY.id, False, OTHER), (MORTY.id, False, MORTY), (MORTY.id, True, MORTY),
+        # BOB is the new producer. The question goes to OTHER, and an old question goes to MORTY.
+        cases = ((MORTY.id, False, OTHER), (MORTY.id, False, MORTY), (MORTY.id, False, BOB), (MORTY.id, True, MORTY),
                  (BOB.id, False, OTHER))
         for keeper, legacy_question, answerer in cases:
             with self.subTest(keeper=keeper, legacy_question=legacy_question, answerer=answerer.name):
@@ -7355,11 +7385,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         self.assertEqual(command[2:4], ["--keeper", keeper])
                         args = tuple("The check passed." if value == "<answer>" else value for value in command)
                 reassigned = the_list.update(keeper, assigned.id, {"producer": BOB.id}, source="morty")
-                refused_producers = ((BOB, OTHER) if legacy_question else (BOB,)) if keeper == MORTY.id else ()
-                for refused in refused_producers:
-                    with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": refused.current_session}):
-                        self.assertEqual(self.command(*args),
-                            (1, "", "the_list: Only the question recipient or the List producer can answer.\n"))
+                # The old producer, or the item owner when the question names another recipient, gets no order.
+                refused = OTHER if legacy_question else RUNNER
+                with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": refused.current_session}):
+                    self.assertEqual(self.command(*args),
+                        (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"))
                 self.assertEqual(list_records.load(keeper, assigned.id), reassigned)
                 morty_item = list_records.load(MORTY.id, assigned.id)
                 with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": answerer.current_session}):
