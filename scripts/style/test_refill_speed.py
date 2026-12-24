@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 
+import io
 import unittest
+from contextlib import redirect_stdout
 from typing import final
 from unittest import mock
 
@@ -12,9 +14,10 @@ from scripts.style import declarations
 from scripts.style import approved_renames
 from scripts.style import style_footprint
 from scripts.style import style_ledger
+from scripts.style import style_plan
 from scripts.style import style_proposals
 from scripts.style.style_plan_test_support import StylePlanFixture
-from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE
+from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
 
 
 @final
@@ -118,6 +121,44 @@ class RefillWaitTests(StylePlanFixture):
         expected = f"waiting {issue}: {source} changed since it was judged (2 findings)"
         self.assertEqual(output.count(expected), 1)
         self.assertEqual(len(self.ledger().proposal_findings(issue)), 2)
+
+    def test_build_turn_ignores_queued_rows_and_a_late_predecessor_merge(self) -> None:
+        plan = self.modules_unit()
+        structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
+        build_rule = self.rule("build", "tier: C\nfamily: modules\ninput_scope: file\n")
+        self.sync()
+        read_path, structure_path, build_path, queued_path = self.sources
+        _ = self.borrowing_decision(build_rule, "modules", build_path)
+        self.finish_judging()
+        self.record(structure, build_path, self.tip)
+        ledger = self.ledger()
+        owner = ticket_owner_id("modules")
+        predecessor = ledger.next_ticket_id()
+        ledger.ticket_add(predecessor, owner, "read", "modules", "crates/alpha", [read_path], [build_rule])
+        ledger.ticket_assign(predecessor, "demo-style-modules")
+        _ = ledger.ticket_base(predecessor)
+        self.record(build_rule, read_path, self.tip, predecessor)
+        ledger.ticket_checkpoint(predecessor, self.tip)
+        last = ledger.next_ticket_id()
+        ledger.ticket_add(last, owner, "structure", "modules", "crates/alpha", [structure_path], [structure],
+                          cells=((structure, structure_path),))
+        ledger.ticket_assign(last, "demo-style-modules")
+        _ = ledger.ticket_base(last)
+        self.record(structure, structure_path, self.tip, last)
+        ledger.ticket_checkpoint(last, self.tip)
+        _ = ledger.ticket_merge(predecessor)
+        queued = ledger.next_ticket_id()
+        ledger.ticket_add(queued, owner, "read", "modules", "crates/beta", [queued_path], [build_rule])
+
+        output = io.StringIO()
+        with mock.patch.object(style_proposals, "proposal_command"), redirect_stdout(output):
+            code = style_plan.main(["next-phase", "--unit", "modules", "--plan", str(plan), "--repo", str(self.repo)])
+
+        self.assertEqual(code, 0, output.getvalue())
+        # Structure work is pending, so only a build turn can take the proposal.
+        taken, = (ticket for ticket in ledger.ticket_open(owner) if ticket["state"] == "assigned")
+        self.assertEqual((taken["kind"], taken["files"]), ("proposal", [build_path]))
+        self.assertEqual(ledger.ticket_get(queued)["state"], "queued")
 
 
 if __name__ == "__main__":

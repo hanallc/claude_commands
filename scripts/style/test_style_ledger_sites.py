@@ -238,8 +238,11 @@ class StyleLedgerSitesTests(LedgerTestCase):
         built, = ledger.named_held((finding.finding_id,))
         self.assertIsInstance(built.state, style_ledger.Built)
         self.assertEqual(built.follow, style_ledger.FollowedDeclaration(PARENT_FILE, 2, tip))
-        self.assertEqual(self.git("show", f"{first}:{PARENT_FILE}").splitlines()[1], "pub trait Trait {}")
-        self.assertEqual(self.git("show", f"{tip}:{PARENT_FILE}").splitlines()[1], "pub trait fresh {}")
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            preceding = cast(tuple[str, int, str], connection.execute(
+                "SELECT followed_from,followed_from_line,followed_from_commit FROM held_findings WHERE finding_id=?",
+                (finding.finding_id,)).fetchone())
+        self.assertEqual(preceding, (PARENT_FILE, 2, first))
 
     def test_anchor_reads_are_cached_and_an_external_row_change_invalidates_them(self) -> None:
         ledger, _, finding = self.site_fixture()

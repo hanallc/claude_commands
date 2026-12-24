@@ -1142,6 +1142,21 @@ class StyleProposalsTests(unittest.TestCase):
             self.assertTrue(decision.approved)
             style_proposals.complete(ledger)
             self.assertEqual(list_records.load(keeper, item.stem).state, list_records.ItemState.CLOSED)
+            _ = proposal_issue.reopen(path, date(2026, 11, 18))
+            self.assertNotEqual(list_records.load(keeper, item.stem).state, list_records.ItemState.CLOSED)
+            read = proposal_issue.read_proposal
+
+            def close_during_read(issue: Path, *, sources: list[Path] | None = None) -> Issue:
+                decision = read(issue, sources=sources)
+                if decision.value("status") == "open":
+                    _ = the_list.close(keeper, item.stem, "Completed during the read", source="nate")
+                return decision
+
+            calls = len(self.calls)
+            with mock.patch.object(proposal_issue, "read_proposal", close_during_read):
+                style_proposals.complete(ledger)
+            self.assertEqual(list_records.load(keeper, item.stem).state, list_records.ItemState.CLOSED)
+            self.assertNotIn("close", [call[0] for call in self.calls[calls:]])
             self.assertEqual(path.read_bytes(), original)
 
     def test_ticket_refusal_keeps_a_finding_of_the_list_decision(self) -> None:
