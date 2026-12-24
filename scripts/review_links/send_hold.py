@@ -31,12 +31,15 @@ HOLD_PATH = "/send-hold"
 HOLD_HEADER = "X-Undo-Hold"
 REQUEST_HEADER = "X-Undo-Request"
 REPLAY_HEADER = "X-Undo-Replay"
+# A tool that sends for an agent sets this header to "1". A POST without it is a save of nate.
+AGENT_HEADER = "X-Console-Agent"
 REPLAY_PROOF_HEADER = "X-Undo-Replay-Proof"
 LIST_COMMIT_HEADER = "X-Undo-List-Commit"
 HOLD_FOLDER = ".review-link-holds"
-# Keep the body type, origin checks, and receipt request for replay.
+# Keep the body type, origin checks, agent mark, and receipt request for replay.
 REVIEW_DELIVERY_RESULT_HEADER = "X-Review-Delivery-Result"
-REPLAY_HEADERS = frozenset(("x-review-save-attempt", "content-type", "origin", "host", "accept", REVIEW_DELIVERY_RESULT_HEADER.lower()))
+REPLAY_HEADERS = frozenset(("x-review-save-attempt", "content-type", "origin", "host", "accept", AGENT_HEADER.lower(),
+                            REVIEW_DELIVERY_RESULT_HEADER.lower()))
 # The server waits this long after the browser's Undo time ends, so a late Undo click still wins.
 RELEASE_GRACE_SECONDS = 1.0
 RESULT_WAIT_SECONDS = 25.0

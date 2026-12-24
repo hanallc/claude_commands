@@ -557,6 +557,34 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertIn(b"Title from the page", saved.body)
         self.assertNotIn(b"data-page-facts data-studio-old", saved.body)
 
+    def test_an_agent_post_is_not_a_save_and_a_link_to_its_item_waits(self) -> None:
+        navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        keeper, _ = self.list_keeper_item("First title")
+        cache = self.server.studio_cache
+        first = self.request(studio_page.PAGE_PATH, headers=navigation)
+        cache.readers.studio.last_read -= 600
+        cache.readers.review.last_read -= 600
+        saves = cache.readers.saves
+
+        def filed(handler: serve.ReviewLinksHandler, _route: object) -> None:
+            handler.json_response(201, {})
+
+        with patch.object(serve.ReviewLinksHandler, "_post_route", filed):
+            _, added = self.list_keeper_item("Item from an agent")
+            self.assertEqual(self.post(review_page.NEW_ITEM_PATH, "", headers={send_hold.AGENT_HEADER: "1"})[0], 201)
+            self.assertEqual(cache.readers.saves, saves)
+            self.assertFalse(cache.readers.studio.active() or cache.readers.review.active())
+            with patch.object(cache, "build", side_effect=OSError("A load must not render.")):
+                old = self.request(studio_page.PAGE_PATH, headers=navigation)
+            self.assertEqual((old.status, old.headers["etag"]), (200, first.headers["etag"]))
+            self.assertIn(b"data-page-facts data-studio-old", old.body)
+            link = self.request(studio_page.PAGE_PATH + "?" + urlencode({"item": f"{keeper.id}/{added.id}"}),
+                                headers=navigation)
+            self.assertIn(b"Item from an agent", link.body)
+            # A sender that does not name itself can be nate.
+            self.assertEqual(self.post(review_page.NEW_ITEM_PATH, "")[0], 201)
+        self.assertGreater(cache.readers.saves, saves)
+
     def test_studio_followup_on_a_unit_item_goes_to_the_owner(self) -> None:
         keeper = self.configure_list_keeper()
         showrunner = fixture_member("showrunner", name="layout")

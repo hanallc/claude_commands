@@ -399,7 +399,7 @@ def exchange(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], ta
     origin = f"http://{address.host}:{address.port}"
     sent = False
     try:
-        headers = ({"Content-Type": "application/json"} if method == "POST"
+        headers = ({"Content-Type": "application/json", send_hold.AGENT_HEADER: "1"} if method == "POST"
                    else {"X-New-Item-Route": "producer"})
         connection.request(method, target, body=body if method == "POST" else None, headers=headers)
         sent = method == "POST"

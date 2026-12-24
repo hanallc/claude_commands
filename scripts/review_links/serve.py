@@ -2894,18 +2894,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 request_id = request_ids[0]
         if request_id:
             cast(ReviewLinksServer, self.server).start_image_request(request_id)
-        # News and scheduled logs use POST for reads.
-        read = route.path in (CONSOLE_NEWS_PATH, scheduled_runs.LOG_PATH)
+        # News and scheduled logs use POST for reads. An agent files an item, but no page load of nate waits for it.
+        no_save = (route.path in (CONSOLE_NEWS_PATH, scheduled_runs.LOG_PATH)
+                   or self.headers.get(send_hold.AGENT_HEADER) == "1")
         cache = cast(ReviewLinksServer, self.server).studio_cache
         replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
-        save = nullcontext() if read else cache.record_save() if replay else cache.saving()
+        save = nullcontext() if no_save else cache.record_save() if replay else cache.saving()
         try:
             with save:
-                self._save_reply_pending = not read
+                self._save_reply_pending = not no_save
                 self._post_route(route)
         finally:
             self._save_reply_pending = False
-            if not read and not replay:
+            if not no_save and not replay:
                 cast(ReviewLinksServer, self.server).review_cache.wake_for_check()
             if request_id:
                 cast(ReviewLinksServer, self.server).finish_image_request(request_id)
@@ -8101,8 +8102,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
         held_ids = tuple(sorted(hold.hold for holds in unlinks.values() for hold in holds))
         records = self.list_review_records()
         publication = records if isinstance(records, review_page.ReviewCardRecords) else None
-        return studio_cache.StudioInputs(members, user_zone(), repr((publication is not None, held_ids, record_store.list_view())),
-                                         settings_page.theme(self.store_folder), publication, held_unlinks=unlinks)
+        return studio_cache.StudioInputs(members, user_zone(), repr((held_ids, record_store.list_view())),
+                                         settings_page.theme(self.store_folder), publication is not None, publication,
+                                         held_unlinks=unlinks)
 
     def studio_watch_inputs(self) -> studio_cache.StudioInputs:
         """Check the local staff stamp before reading staff for the Studio worker."""

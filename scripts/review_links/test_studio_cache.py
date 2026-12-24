@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 import ctypes
 from dataclasses import replace
@@ -907,9 +908,10 @@ class StudioPageCacheTests(unittest.TestCase):
                                 if fails:
                                     raise OSError("Delivery failed after the write.")
                         self.assertTrue(waiting.wait(1))
-                        self.assertTrue(reader.active())
+                        self.assertFalse(reader.active())
+                        self.assertTrue(cache.readers.review.active())
                         self.assertEqual(case.renderer.renders, 2)
-                        self.assertEqual(cache.read("").body, b":saved:2")
+                        self.assertEqual(self.loaded(cache.load("")), (":saved:2", "current"))
                         self.assertEqual(case.renderer.renders, 2)
                     finally:
                         cache.close()
@@ -1081,9 +1083,93 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertEqual(self.loaded(case.cache.load("")), (":third:3", "current"))
             write(case.record, "changed by a unit")
             self.assertEqual(self.loaded(case.cache.load("")), (":third:3", "old"))
-            # A new hold or a linked Review answer reaches the page through its inputs.
+            # A new Undo hold does not move the save time.
             case.inputs.reviews = "second version"
             self.assertEqual(self.loaded(case.cache.load("")), (":changed by a unit:4", "current"))
+
+    def test_a_save_renders_the_start_page_once_and_saves_during_it_ask_for_one_more(self) -> None:
+        case = self.fixture()
+        cache = case.cache
+        lines: list[str] = []
+        cache.report = lines.append
+
+        def build(query: str) -> bytes:
+            body = case.renderer.build(query)
+            if case.renderer.renders == 3:
+                for text in ("second", "third"):
+                    with cache.saving():
+                        write(case.record, text)
+            return body
+
+        with periods(60):
+            _ = cache.read("")
+            _ = cache.read("show=answered")
+            cache.readers.studio.last_read -= 600
+            cache.build = build
+            with cache.saving():
+                write(case.record, "first save")
+            for expected in (3, 4, 4):
+                cache.check_once()
+                self.assertEqual(case.renderer.renders, expected)
+            write(case.record, "changed by a unit")
+            cache.check_once()
+        self.assertEqual(case.renderer.queries, ["", "show=answered", "", ""])
+        self.assertTrue(all(line.endswith("(save)") for line in lines[2:]), lines)
+        self.assertFalse(cache.readers.studio.active())
+        self.assertEqual(self.loaded(cache.load("")), (":third:4", "old"))
+
+    def test_a_page_load_does_not_wait_for_background_review_work(self) -> None:
+        case = self.fixture()
+        shown = True
+
+        def build(query: str) -> bytes:
+            sources = studio_cache.source_stamps()
+            assert sources is not None and sources.inputs is not None
+            if sources.inputs.published:
+                sources.reviews = lambda _records: shown
+            return case.renderer.build(query)
+
+        inputs = case.inputs.read
+        case.cache.build = build
+        case.cache.inputs = lambda: replace(inputs(), published=True, publication={})
+        with periods(60):
+            self.assertEqual(self.loaded(case.cache.load("")), (":first:1", "current"))
+            shown = False
+            self.assertEqual(self.loaded(case.cache.load("")), (":first:1", "old"))
+            case.cache.inputs = inputs
+            self.assertEqual(self.loaded(case.cache.load("")), (":first:1", "old"))
+            with case.cache.saving():
+                pass
+            self.assertEqual(self.loaded(case.cache.load("")), (":first:2", "current"))
+
+    def test_a_page_load_takes_the_first_render_that_started_after_the_save(self) -> None:
+        for joins in (False, True):
+            with self.subTest(joins=joins), periods(60), ThreadPoolExecutor(max_workers=2) as workers:
+                case = self.fixture()
+                renderer = case.renderer
+                self.addCleanup(renderer.go.set)
+                _ = case.cache.read("")
+                if joins:
+                    with case.cache.saving():
+                        write(case.record, "saved")
+                else:
+                    write(case.record, "before")
+                renderer.go.clear()
+                renderer.started.clear()
+                running = workers.submit(case.cache.read, "")
+                self.assertTrue(renderer.started.wait(10))
+                if not joins:
+                    with case.cache.saving():
+                        write(case.record, "saved")
+                load = workers.submit(case.cache.load, "")
+                with self.assertRaises(TimeoutError):
+                    _ = load.result(timeout=0.1)
+                if joins:
+                    write(case.record, "changed by a unit")
+                renderer.go.set()
+                _ = running.result(timeout=10)
+                self.assertEqual(self.loaded(load.result(timeout=10)),
+                                 (":saved:2", "old") if joins else (":saved:3", "current"))
 
     def test_a_save_during_a_render_does_not_leave_an_old_page_for_a_load(self) -> None:
         case = self.fixture()
