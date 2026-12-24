@@ -203,6 +203,7 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The hook names the worker's work name (`CARGO_BERTH_SESSION_ID`) as the session.
    When cargo-berth sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
    A stop only for an overlap with another holder is a notice, and the worker continues.
+   The hook reads the causes in `berth.stop_causes`. For an older cargo-berth without that field, it reads the text.
    The notice has the report of cargo-berth first, then the result of a new check of each changed path.
    A refusal in that check stops the turn. A stop with a cause that the hook does not know also stops it.
    When cargo-berth has nothing to report, the hook claims nothing for a read.
@@ -214,6 +215,9 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The notice names the paths, the other unit, its branch and its reservation. The worker sends this to the director.
    The director decides the order with item 2, or with `cargo-berth claim --reservation` for an active phase.
    The next shell command checks these paths again, so the notice repeats until the order is recorded.
+   `berth.foreign_held_files` names the changed files that another unit protects now.
+   The hook also checks such a file when an earlier command checked it, so a file that another unit takes later gives a notice.
+   An older cargo-berth does not state this list. Then a file that the hook checked before gives no notice.
    This is the same in each repository. The `default_answer` key in its `berth.toml` does not change it.
    A path that this worktree and another one hold goes to `cargo-berth check`, which is clear after an order.
    A path that this worktree released and then wrote again also goes there, and the check claims it.
@@ -226,6 +230,7 @@ Do not dispatch until this contract reaches one of its four persisted states.
    When the board is not readable, each new changed path goes to `cargo-berth check`.
    When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
    A refusal of that check stops the turn. An overlap is a notice here too.
+   Both berth hooks set `CARGO_BERTH_NO_REMOTE_READ=1` for each cargo-berth command that they start, so none makes a network read. Set it nowhere else: the merge and a release by hand need that read.
    Codex ends each berth hook after 30 seconds. The edit hook ends its steps after 25 seconds and refuses the edit.
    For a Claude edit, the edit hook has 90 seconds.
    Wait one minute, then make the same edit again. The same edit records a claim that the limit left unrecorded.

@@ -6,6 +6,7 @@ import json
 import os
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -254,6 +255,38 @@ class ClaudeBerthTests(unittest.TestCase):
             self.assertEqual(self.decide(self.payload(), claude=True), 0)
         self.assertEqual(output.getvalue(), "")
         self.assertEqual([call[0][0] for call in self.calls], ["claim", "check"])
+
+    def test_no_cargo_berth_command_of_a_claude_edit_makes_a_network_read(self) -> None:
+        # List 5687: the calls get the environment of this process, or a copy of it.
+        hook = Path(__file__).with_name("pre-tool-use-berth.py")
+        _ = os.environ.pop("CARGO_BERTH_NO_REMOTE_READ", None)
+        run, seen = subprocess.run, list[tuple[str, str | None]]()
+
+        def read(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[0] == "cargo-berth":
+                environment = cast(dict[str, str], options.get("env") or os.environ)
+                seen.append((command[1], environment.get("CARGO_BERTH_NO_REMOTE_READ")))
+            return cast(Callable[..., subprocess.CompletedProcess[str]], run)(command, **options)
+
+        for session in ("fixture-session", "producer-session"):
+            main = cast(Callable[[], int], runpy.run_path(str(hook))["main"])
+            with (mock.patch("sys.argv", [str(hook), "--claude"]), mock.patch("sys.stdin", io.StringIO(self.payload(session))),
+                  mock.patch.object(subprocess, "run", side_effect=read), redirect_stdout(io.StringIO())):
+                self.assertEqual(main(), 0)
+        self.assertEqual(seen, [("claim", "1"), ("check", "1"), ("hook", "1")])
+
+    def test_a_check_with_no_alarm_has_no_limit(self) -> None:
+        # List 6170: the check must also run when the system refuses the handler or the timer.
+        before = signal.getsignal(signal.SIGALRM)
+        for name in ("signal", "setitimer"):
+            with self.subTest(name=name):
+                self.calls.clear()
+                with (redirect_stdout(io.StringIO()) as output,
+                      mock.patch.object(signal, name, side_effect=ValueError("fixture"))):
+                    self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(self.calls[-1][0][0], "check")
+                self.assertEqual(signal.getsignal(signal.SIGALRM), before)
 
     def test_a_producer_uses_the_native_hook_after_an_import_or_staff_error(self) -> None:
         self.native_status = 7

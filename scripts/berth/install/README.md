@@ -39,6 +39,7 @@ cargo-berth widens or claims a changed path itself.
 When the response sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
 A stop only for an overlap with another worktree is a notice, and the worker continues.
 That notice has the report of cargo-berth first. The hook then checks each changed path again and adds the result.
+The hook reads the causes in `berth.stop_causes`. For an older cargo-berth without that field, it reads the lines of the text.
 A stop with a cause that the hook does not know stays a stop.
 Any other response goes to the worker as context.
 When cargo-berth exits 0 and prints nothing, the hook claims nothing for a read.
@@ -51,7 +52,10 @@ A plain, a kept (`--keep-work`) and an abandoned release all count.
 The hook records the content of a released path, so a `touch` or a `chmod` that Git does not record makes no claim.
 The first check of a Codex session has no recorded content, so there the change time decides.
 For each overlap, the hook records no claim and no order, and it does not stop the worker. It names the paths and the holders, and the next command checks these paths again.
+`berth.foreign_held_files` names the changed files that another unit protects now. The hook checks each of them again until one check is clear, also after an earlier command checked it.
+A file that leaves the list and comes back gets a new check.
 The hook ends its steps after 25 seconds, before Codex ends it. It clears its record of the checked paths, so the next command checks each path again.
+When the limit ends this clear of the record, the hook does not start it again. Its text says that the next command can skip a file.
 After a fault in its check, it does the same and names the fault. The worker gets the answer of cargo-berth in each case, and a stop stays a stop.
 When the board is not readable, each new changed path goes to `cargo-berth check`.
 When the response has no `berth.stop` (an older cargo-berth, a failed call or output that is not readable), the hook runs the earlier check.
