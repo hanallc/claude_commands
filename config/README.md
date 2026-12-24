@@ -543,6 +543,10 @@ the Mac. An empty `ci_repo` disables CI calls. `CONF_DIR` selects the fixture fo
 
 `abandoned_session_minutes` sets the minimum age for removing abandoned compiler sessions before builds on the Mac.
 
+`delete_build_output=off` in the settings file of a Mac target stops each deletion of build output that natedev starts there:
+the trim after a run, the removal of abandoned compiler sessions, and the floor sweep. A file with no key keeps them on.
+A floor sweep that a person starts on that Mac obeys the key too: it only lists.
+
 The Mac floor sweep reads `sweep_floor_gib=150` from this file.
 The value must meet `free_floor_gib`. A missing or lower floor refuses the pass.
 `sweep_floor_roots` names `/tmp`, `~/rust`, and `~/.local/state/mac-test/mirror`.
@@ -837,7 +841,7 @@ The Build limits table shows one row for each repository in this list.
 `lanes.<target>.<repository>` sets the concurrent run limit.
 A missing lane or zero disables new work for that repository.
 Each lane is 0 or a positive whole number.
-The native Mac and Mac Linux lanes accept zero or one.
+The native Mac lanes, for each macOS target, and the Mac Linux lane accept zero or one.
 The Mac Linux lane and native Mac lane use separate claims.
 `lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
 `lanes.exempt_unit` holds the staff ID, the current session ID or the unique name of one unit that can exceed a positive local run limit.
@@ -846,6 +850,7 @@ A value that matches no staff row, a name that matches more than one row, or a s
 Active claims can report completion after a switch or a lane turns off.
 
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.
+With two macOS targets, this order places only the runs that can use either Mac. A step that needs macOS uses `mac`, else the first macOS target.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
 
@@ -889,7 +894,7 @@ An exhausted retry returns the `vault_locked` cause.
 The outage state saves the error text in `vault_pull.json` as `outage.detail`.
 
 Each peer retains its own status in `sync-peers/<encoded-peer>.json`.
-`sync.json` retains the Mac status for existing readers.
+`sync.json` retains the status of one Mac for existing readers: `mac`, else the first macOS target.
 A failed peer does not prevent another peer's exchange.
 The pause setting prevents exchanges with every peer.
 Transfers exclude admission and pending state directories.

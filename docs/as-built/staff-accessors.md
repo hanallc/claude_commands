@@ -643,6 +643,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/change_browser.py` | read | QuestionStaff.read resolves question answer recipients; the shared routing record supplies question owners |
 | `scripts/review_links/change_page.py` | read | snapshot resolves Review owners; QuestionStaff.read resolves saved questions during delivery recovery and owner answers; source_name names each source |
 | `scripts/review_links/console.py` | read | local_snapshot gives the staff rows for the page owner controls in the unavailable view; StaffRow (type) checks the shown owner |
+| `scripts/review_links/console_watch.py` | read | `duty_alert.configured` finds the holder of the duty in `console_down.alert_recipient` when alert 81 goes out |
 | `scripts/review_links/decision_items.py` | read | snapshot routes each moved record to its List owner and names the new owner in an Approve record |
 | `scripts/review_links/for_you.py` | read | snapshot names each For you action owner and finds the open run of a waiting worker's unit |
 | `scripts/review_links/for_you_rows.py` | read | Requesters resolves each sender through the staff snapshot and producer map. |

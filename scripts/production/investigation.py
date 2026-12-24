@@ -35,6 +35,8 @@ from scripts.review_links.review_events import ReviewLog
 from scripts.production.record_store import state_root as state_root
 
 ANSWER_SECTION = record_store.section("Answer")
+# Each report key of an investigation starts with this text.
+KEY_START = "investigation/"
 
 
 class InvestigationState(StrEnum):
@@ -312,7 +314,7 @@ def list_paths_by_owner(*, sources: list[Path] | None = None) -> dict[staff.Staf
     paths: dict[staff.StaffId, list[Path]] = {}
     if not list_settings.is_moved(list_settings.Family.INVESTIGATIONS, sources=sources):
         return paths
-    for row in list_records.scan_list_records():
+    for row in list_records.scan_list_records(naming=(KEY_START,)):
         report = row.item.report
         if not isinstance(report, list_records.ListReport) or report.evidence_key not in row.item.record_details:
             continue
