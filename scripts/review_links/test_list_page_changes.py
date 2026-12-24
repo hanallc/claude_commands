@@ -2340,7 +2340,7 @@ class ListPageTests(ListPageFixture):
  const inDialog=await linked();
  check(status(inDialog).hidden && !status(inDialog).textContent && inDialog.elements.words.value==="Table words.",'Keep the newer report when it moves to the dialog.');
  missing(reports[0].reply);
- await paint();
+ await until(()=>status(inDialog).textContent);
  check(status(inDialog).textContent==='The save was missing.','Show the newer failure in the dialog.');
  check(inDialog.elements.words.value==='Table words.','Keep the newer draft in the dialog.');
  const oldFailure=await send(inDialog,'Another dialog attempt.');
