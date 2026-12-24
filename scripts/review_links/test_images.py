@@ -1365,6 +1365,8 @@ class ImagesTests(ImagesFixture):
             ("go state changed", {"action": "Go state changed",
                                   "ask": {**given, "state": "done", "result": words, "result_at": stamp}},
              list_records.GoStateChanged(replace(cleaned_ask, status=list_records.GoDone(moment, "go-1", cleaned, moment)))),
+            ("go returned", {"action": "Go returned", "ask": given, "reason": words},
+             list_records.GoReturned(replace(cleaned_ask, status=accepted), cleaned)),
             ("go not delivered", {"action": "Go not delivered", "ask": given, "recipient": producer.id},
              list_records.GoNotDelivered(replace(cleaned_ask, status=accepted), producer.id)),
             ("change verdict", {"note": "Does not work (multiline) for change: " + json.dumps("First line.\n" + words),

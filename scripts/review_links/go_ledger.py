@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import threading
+from collections import Counter
 from collections.abc import Generator, Iterable, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
@@ -21,13 +23,18 @@ GO_NO_PATH = f"/{change_page.CONSOLE_FOLDER}/list-go-no"
 GO_CHECK_PATH = f"/{change_page.CONSOLE_FOLDER}/go-check"
 # The page asks here if the server has the Go words that the browser keeps.
 GO_WORDS_PATH = f"/{change_page.CONSOLE_FOLDER}/list-go-words"
+GO_RETURN_PATH = f"/{change_page.CONSOLE_FOLDER}/go-return"
 LEDGER_FOLDER = "go-ledger"
 CHECK_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check.py"
+RESULT_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py go-result"
 GO_ID = re.compile(r"[0-9a-f]{32}")
 # The file lock orders the server processes. A file lock is not reentrant across opens, so the thread lock orders
 # the threads of one process and lets a holder take the ledger lock again.
 _thread_lock = threading.RLock()
 _holders: list[Path] = []
+_sends_lock = threading.Lock()
+_sends: Counter[tuple[str, str]] = Counter()
+"""The item and the ask of each answer that this server saves or sends now."""
 
 
 class GoRecord(TypedDict):
@@ -195,6 +202,59 @@ def mark_reported(root: Path, go_id: str, recipients: Iterable[staff.StaffId]) -
         atomic_file.write_text_atomic(path, json.dumps(entry, ensure_ascii=False))
 
 
+class GoSend:
+    """Hold one answer from its save to the end of its send, so the pages do not call the send unconfirmed.
+
+    The send leaves the block before the page gets the result. A press without a send leaves it at the end of the request.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self._root: Path = root
+        self._ask: tuple[str, str] | None = None
+
+    def __enter__(self) -> GoSend:
+        return self
+
+    def start(self, item: str, ask_id: str) -> None:
+        self._ask = (item, ask_id)
+        with _sends_lock:
+            _sends[self._ask] += 1
+
+    def draw_again(self) -> None:
+        """Change the stamp of an unconfirmed record. The pages keep a row while the stamp of its record stays the same."""
+        if self._ask is None:
+            return
+        item, ask_id = self._ask
+        keeper, _, identity = item.partition("/")
+        with suppress(OSError, ValueError):
+            for ask in list_records.load(staff.StaffId(keeper), identity).asks:
+                if ask.ask_id == ask_id and ask.go_id and is_unsent(read(self._root, ask.go_id)):
+                    os.utime(_path(self._root, ask.go_id))
+
+    def end(self) -> None:
+        if self._ask is None:
+            return
+        with _sends_lock:
+            _sends[self._ask] -= 1
+            if not _sends[self._ask]:
+                del _sends[self._ask]
+        self.draw_again()
+        self._ask = None
+
+    def __exit__(self, *_error: object) -> None:
+        self.end()
+
+
+def sending(entry: GoRecord) -> bool:
+    """Tell if this server saves or sends this answer now."""
+    with _sends_lock:
+        return (entry["item"], entry["ask"]) in _sends
+
+
+def is_unsent(entry: GoRecord) -> bool:
+    return not all(entry["sent"].values()) or bool(entry.get("words_unconfirmed"))
+
+
 def unsent(root: Path) -> tuple[str, ...]:
     """Find each Go with an unsent message or unconfirmed words."""
     found: list[str] = []
@@ -203,7 +263,7 @@ def unsent(root: Path) -> tuple[str, ...]:
             entry = read(root, path.stem)
         except (OSError, ValueError):
             continue
-        if not all(entry["sent"].values()) or entry.get("words_unconfirmed"):
+        if is_unsent(entry):
             found.append(entry["go_id"])
     return tuple(found)
 
@@ -243,8 +303,38 @@ def check(root: Path, go_id: str, caller: str) -> GoCheckAnswer:
         return {"ok": True, "text": entry["what"]}
 
 
+def give_back(root: Path, keeper: staff.StaffId, identity: str, ask_id: str, *, reason: str, caller: staff.StaffRow
+              ) -> GoCheckAnswer:
+    """Free a used Go whose action did not start, so its target can check it again.
+
+    The ledger record changes first. After a stop between the two writes, the List still has the Go as running.
+    A check then refuses the Go, and the same command completes the return.
+    """
+    with locked(root):
+        try:
+            ask = next((ask for ask in list_records.load(keeper, identity).asks if ask.ask_id == ask_id), None)
+            if ask is None:
+                return {"ok": False, "text": f"{identity} has no ask {ask_id}"}
+            the_list.require_go_return(ask, reason, caller=caller)
+            path = _path(root, ask.go_id)
+            entry = _read(path)
+        except (FileNotFoundError, ValueError) as error:
+            return {"ok": False, "text": "no Go has this id." if isinstance(error, FileNotFoundError) else str(error)}
+        if ask.state is list_records.GoState.GIVEN and not entry["used"]:
+            return {"ok": True, "text": ask.state}  # The Go still waits for its start.
+        if entry["used"]:
+            entry["used"] = False
+            with suppress(atomic_file.AtomicDurabilityUnconfirmed):  # The new record is on disk.
+                atomic_file.write_text_atomic(path, json.dumps(entry, ensure_ascii=False))
+        try:
+            returned = the_list.return_go(keeper, identity, ask_id, ask.go_id, reason=reason, caller=caller)
+        except ValueError as error:
+            return {"ok": False, "text": str(error)}
+        return {"ok": True, "text": returned.state}
+
+
 def message(item: list_records.ListItem, ask: list_records.Ask, entry: GoRecord, agent: str) -> str:
-    """Send the selected answer or the grant and its check command."""
+    """Send the selected answer or the grant and its check command. A Go also names the command that returns it."""
     if isinstance(ask.status, list_records.ChoiceAnswered):
         message = f"nate answered {ask.status.answer} on item {item.number}.\nQuestion: {ask.what}"
         return new_item_dialog.append_feedback(message, entry.get("feedback", ""))
@@ -256,4 +346,7 @@ def message(item: list_records.ListItem, ask: list_records.Ask, entry: GoRecord,
             + f"For: {agent}. Only {agent} can use it, once.\n"
             + f"Go id: {go_id}\n"
             + f"Run this check before you act: {CHECK_COMMAND} {go_id}")
+    if ask.kind is list_records.AskKind.GO:
+        message += (f"\nIf no part of the action ran, return the Go: {RESULT_COMMAND} {item.id} {ask.ask_id}"
+                    + f' --state {the_list.GO_NOT_STARTED} --result "<reason>"')
     return new_item_dialog.append_feedback(message, entry.get("feedback", ""))

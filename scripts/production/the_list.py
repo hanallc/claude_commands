@@ -54,7 +54,7 @@ from scripts.production.list_records import (
     AwaitingArrival, AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
     Eta, EtaDescription, EtaMoveRequest, EtaRange, EtaStatus, EvidenceCopyRemoved, FeedbackRecipient,
     FieldChange, GoClosedInTab, GoClosedNo, GoDone, GoGiven, GoNotDelivered, GoRefused, GoRequestDetails,
-    GoResult, GoRunning, GoState, GoStateChanged, ImageAnswerChange, IncompleteListScan, ItemChange,
+    GoResult, GoReturned, GoRunning, GoState, GoStateChanged, ImageAnswerChange, IncompleteListScan, ItemChange,
     ItemDelivered, ItemDependency, ItemFieldChanges, ItemMark, ItemOwner, ItemState as ItemState, ItemType,
     KeylessQuestionItem, LegacyEtaWord,
     LegacyFeedbackRecipient, LegacyFieldChange, LegacyWaitState, LinkedChangeDelivered, ListError, ListEvent,
@@ -264,7 +264,7 @@ GO_UNDO_WINDOW = timedelta(seconds=10)
 
 LIST_POST_MAX_BYTES = 100_000
 _IMAGE_ANSWER_NEXT_STEP = "act on nate's answer to picture "
-feedback_claims: set[tuple[Path, str]] = set()
+feedback_claims: dict[tuple[Path, str], threading.Event] = {}
 feedback_claims_lock = threading.Lock()
 
 
@@ -1145,6 +1145,8 @@ def _log_content(content: LogContent) -> dict[str, object]:
         return {"action": action, "ask": _stored_ask(content.ask)}
     if isinstance(content, GoStateChanged):
         return {"action": "Go state changed", "ask": _stored_ask(content.ask)}
+    if isinstance(content, GoReturned):
+        return {"action": "Go returned", "ask": _stored_ask(content.ask), "reason": content.reason}
     if isinstance(content, GoNotDelivered):
         action = "Answer not delivered" if content.ask.kind is AskKind.CHOICE else "Go not delivered"
         return {"action": action, "ask": _stored_ask(content.ask), "recipient": content.recipient}
@@ -11910,7 +11912,7 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
         if unread_reply_times(changed):
             return True
         return bool(answerable_asks(changed, staff.snapshot())) or any(
-            not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged)) for change in unread_changes(changed))
+            not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged, GoReturned)) for change in unread_changes(changed))
 
     def working(item: ListItem, changed: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
         if not _cleared_needs_me(item, changed):
@@ -12006,6 +12008,38 @@ def save_go_result(keeper: staff.StaffId, identity: str, ask_id: str, *, state: 
         return outcome(ask.status.closed, ask.status.go_id, result, moment)
 
     return _change_go(keeper, identity, ask_id, caller.name, expected=GoState.RUNNING, transition=finish)
+
+
+# The state of go-result for a Go whose action did not start. The request then waits for its start again.
+GO_NOT_STARTED = "not-started"
+
+
+def require_go_return(ask: Ask, reason: str, *, caller: staff.StaffRow) -> None:
+    """Refuse the return of a Go that is not running. An older Go has no running state, so its ledger record decides.
+
+    Only the target ran the check, so only the target knows that no part of the action ran.
+    """
+    validate_one_line(reason, "Go result")
+    if caller.id != ask.target:
+        target = staff.snapshot().by_id(ask.target)
+        raise ListError(f"only {target.name if target is not None else ask.target}, the target of this Go, can return it")
+    if ask.kind is not AskKind.GO or not isinstance(ask.status, (GoRunning, AskGiven)):
+        raise ListError(f"{ask.ask_id} is {ask.state}; only a running Go can wait for its start again")
+
+
+def return_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, reason: str, caller: staff.StaffRow) -> Ask:
+    """Give a Go back to its request after the ledger record is free again. The log keeps the reason."""
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        ask = _item_ask(item, ask_id)
+        require_go_return(ask, reason, caller=caller)
+        if ask.go_id != go_id or isinstance(ask.status, AskOpen):
+            raise ListError("the Go id does not match the current grant")
+        # An older Go keeps its state. Clear the update time so that the save always differs; the save sets it again.
+        return replace(_replace_ask(item, replace(ask, status=AskGiven(ask.status.closed, go_id))), updated=NoTimestamp.UNSET)
+
+    saved = _change(keeper, identity, edit, lambda item: GoReturned(_item_ask(item, ask_id), reason), caller.name,
+                    unread=lambda item: isinstance(item.unread_since, datetime))
+    return _item_ask(saved.item, ask_id)
 
 
 def _require_go_team(ask: Ask, caller: staff.StaffRow) -> None:
@@ -13017,14 +13051,22 @@ def notice_replaced(item: ListItem, notice: PageFeedback) -> bool:
 
 
 def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
-                     send: Callable[[ListItem, PageFeedback], PageFeedback], *, retry_words: bool = False) -> None:
-    """Claim one request in this process and release the List lock before sending."""
+                     send: Callable[[ListItem, PageFeedback], PageFeedback], *, retry_words: bool = False,
+                     wait: bool = False) -> None:
+    """Claim one request in this process and release the List lock before sending.
+
+    With `wait`, a second call returns after the running send saved its result.
+    """
     store = item_store(keeper)
     claim = store.path(identity), request
     with feedback_claims_lock:
-        if claim in feedback_claims:
-            return
-        feedback_claims.add(claim)
+        running = feedback_claims.get(claim)
+        if running is None:
+            feedback_claims[claim] = threading.Event()
+    if running is not None:
+        if wait:
+            _ = running.wait()
+        return
     try:
         with store.locked():
             item = list_records.load(keeper, identity)
@@ -13070,7 +13112,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             _save(store, replace(current, updated=moment, log=log))
     finally:
         with feedback_claims_lock:
-            feedback_claims.remove(claim)
+            feedback_claims.pop(claim).set()
 
 
 def feedback_notice_time(item: ListItem) -> Timestamp:
@@ -14159,7 +14201,8 @@ def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentPar
         _ = go.add_argument("id", help="the List item ID, such as L1")
         _ = go.add_argument("ask", help="the ask ID, such as A1")
         if name == "go-result":
-            _ = go.add_argument("--state", required=True, choices=list(GoResultState))
+            _ = go.add_argument("--state", required=True, choices=[*GoResultState, GO_NOT_STARTED],
+                                help="not-started: no part of the action ran, so the Go stays valid")
             _ = go.add_argument("--result", required=True, help="the result or refusal on one line")
     _ = commands.add_parser("move-review-bugs", help="move open Review bugs to the List")
     _ = commands.add_parser("move-review-waits", help="move Waiting and Validating Review records to the List")
@@ -14650,6 +14693,13 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             if isinstance(result, question_answers.AnswerRefused):
                 raise ListError(result.reason)
             print(f"answered {item.id}")
+            return 0
+        if name == "go-result" and cast(str, args.state) == GO_NOT_STARTED:
+            # The server owns the ledger, so this works from each machine and from a session that cannot write there.
+            identity, ask_id = _cli_item_id(cast(str, args.id)), cast(str, args.ask)
+            give_back = cast(Callable[[str, str, str, staff.StaffId], str],
+                             import_module("scripts.review_links.go_check").give_back)
+            print(f"{identity} {ask_id} {give_back(identity, ask_id, cast(str, args.result), caller.id)}")
             return 0
         list_keeper = record_store.list_keeper_row(conf.read_or_repository("console"), record, ListError)
         list_producer = keeper = list_keeper.id

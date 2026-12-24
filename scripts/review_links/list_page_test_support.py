@@ -311,6 +311,7 @@ class ListPageFixture(unittest.TestCase):
         config = cls.browser_root / "config"
         config.mkdir()
         _ = write_config_fixture(config / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
+        _ = write_config_fixture(config / "send.conf")
         _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
         write_workflow_fixture(config)
         _ = (config / "statusline.conf").write_text(
@@ -3468,6 +3469,18 @@ function until(condition,message,handled){
    if(url.pathname===holdPath){
     const response=await fetch(path,options);
     if(response.status===200) holdResult=await response.clone().json();
+    if(mode==='early' && holdResult && retries.length) retries.at(-1).delivery=holdResult.delivery;
+    reportProgress();
+    return response;
+   }
+   const sentRetry=url.searchParams.has('words-status') &&
+    retries.find(attempt=>attempt.delivery && attempt.delivery===url.searchParams.get('delivery'));
+   if(sentRetry){
+    // Retry answers before its send. The page reads the result here.
+    const response=await fetch(path,options);
+    sentRetry.status=response.status;
+    sentRetry.answer=await response.clone().json();
+    sentRetry.result=sentRetry.answer.words_delivery;
     reportProgress();
     return response;
    }
@@ -3508,7 +3521,7 @@ function until(condition,message,handled){
     const response=await fetch(path,options);
     const result=await response.clone().json();
     if(mode==='early' && response.headers.get('X-Send-Hold')==='held') holdPath='/send-hold/'+result.hold;
-    retries.push({request:data.get('request'),status:response.status,
+    retries.push({request:data.get('request'),status:response.status,delivery:result.delivery,
      result:result.words_receipt ? result.words_delivery : result.priority_outcome});
     reportProgress();
     return response;
@@ -3664,9 +3677,11 @@ function until(condition,message,handled){
     if(!changed.ok) throw new Error('The other item did not become top priority.');
    }
    if(postWins) releaseRetry();else if(mode!=='early') retryHandled=pressRetry();
-   const sent=()=>mode==='early' ? holdResult?.priority_request===topRequests[0] &&
-    holdResult.priority_outcome==='saved' && holdResult.words_receipt && holdResult.words_delivery==='delivered'
-    : retries.at(-1)?.result==='delivered';
+   const sent=()=>{
+    const last=retries.at(-1);
+    return last?.result==='delivered' && (mode!=='early' || last.answer.priority_request===topRequests[0] &&
+     last.answer.priority_outcome==='saved' && last.answer.words_receipt);
+   };
    await until(()=>sent() && form() && !retry(),'The saved words were sent.',retryHandled);
    if(topRequests.length!==1 || retries.some(attempt=>attempt.request!==topRequests[0]))
     throw new Error('Retry words changed the request.');

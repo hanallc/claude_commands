@@ -73,7 +73,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                        go_ledger.token_prefix(choice.ask_id))
         body = urlencode(dict(keeper=keeper.id, id=item.id, ask=choice.ask_id, token=token,
                               page=list_page.PAGE_PATH, answer="Undo")).encode()
-        headers = {"Content-Type": "application/x-www-form-urlencoded", "X-Review-Delivery-Result": "go"}
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
             with self.list_stop():
                 status, marker, fields = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
@@ -82,6 +82,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = self.server.send_holds.result(cast(str, fields["hold"]), wait=TEST_HANG_GUARD_SECS)
             status, _, replay = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
             self.assertEqual((status, replay.get("saved_answer")), (200, "Undo"), replay)
+            self.assertTrue(self.go_posts.wait_until_none_run())
             self.assertCountEqual([(call.args[0], call.args[2]) for call in sent.call_args_list],
                 [(person, f"nate answered Undo on item {item.number}.\nQuestion: Which view?") for person in (unit.id, item.producer)])
 
@@ -99,7 +100,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             return cast(list[str], answer["go_words"])
 
         def states(*forms: str) -> list[str]:
-            # The sender confirms a delivery after the answer.
+            # The server sends after the answer. The sender confirms a delivery later.
+            self.assertTrue(self.go_posts.wait_until_none_run())
             end = time.monotonic() + TEST_HANG_GUARD_SECS
             while "waiting" in (found := current(*forms)) and time.monotonic() < end:
                 time.sleep(0.05)
@@ -148,7 +150,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(current(form("Keep it open.", late)), ["delivered"])
 
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
-    def test_studio_recovery_retries_only_the_answer(self) -> None:
+    def test_studio_recovery_sends_the_answer_and_the_question_again_once(self) -> None:
         case, key, row = self.filed_studio_team_question()
         words = ("Does the wide layout fit on a laptop?", "Use the wide layout.")
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending,
@@ -166,8 +168,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.object(change_page, "send_to_staff", return_value=None) as delivered:
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
-        delivered.assert_called_once()
-        self.assertEqual(delivered.call_args, pending.call_args_list[1])
+        question, answer = pending.call_args_list
+        # Recovery reads the saved records in no fixed order.
+        first, second = sorted(delivered.call_args_list, key=lambda sent: sent != answer)
+        self.assertEqual(first, answer)
+        self.assertEqual((second.args[0], second.kwargs), (question.args[0], question.kwargs))
+        self.assert_closed_studio_question(second.args, row, words[0])
         for entry, text in zip(pending.call_args_list, words, strict=True):
             self.assertEqual(entry.args[0], row.item.owner)
             self.assertIn(text, cast(str, entry.args[2]))

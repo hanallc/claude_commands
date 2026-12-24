@@ -1716,6 +1716,13 @@ class ListPageTests(ListPageFixture):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertNotIn(sent, text(without_role_colors(markup)))
         self.assertIn("Go request A1 is running", text(without_role_colors(markup)))
+        # List 6185: a Go whose action did not start waits for its start again, with no new request for nate.
+        _ = the_list.return_go(MORTY.id, item.id, ask.ask_id, "0" * 32, reason="The session stopped.", caller=merge)
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertEqual(text(without_role_colors(markup)).count(sent), 1)
+        self.assertIn("Go request A1 is given — natemerge: The session stopped.", text(without_role_colors(markup)))
+        self.assertEqual(list_page.go_rows(self.root / "reviews"), ())
         closed = self.add("Closed with an open ask", number=2)
         _ = the_list.add_ask(MORTY.id, closed.id, kind=list_records.AskKind.GO, target=merge.id, what="Merge.",
                              why="It needs nate.", config=False, requester=MORTY.id, source="morty")
@@ -1807,15 +1814,26 @@ class ListPageTests(ListPageFixture):
   check(section.querySelector('[data-for-you-notice]').hidden,answer+' keeps the shared notice empty');
  }
  const notice=section.querySelector('[data-for-you-notice]');
+ document.querySelector('#filter-show-needs-me').click();
+ // The fixture has no action list. Keep the read failure out, so only the notice can show the section.
+ Object.defineProperty(section.querySelector('[data-for-you-unavailable]'),'hidden',{get:()=>true,set(){}});
  for(const [answer,unconfirmed] of [['go',true],['no',false]]){
   const next=card.cloneNode(true);
   next.dataset.action+='/'+answer;
   cards.replaceChildren(next);
+  notice.hidden=true;
   next.querySelector('[data-go-box-form="'+answer+'"] button').click();
-  finishPost({send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.',
-              delivery_unconfirmed:unconfirmed});
+  finishPost({delivery:'check'});
   await flush();
-  check(!notice.hidden && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
+  check(requests.at(-1).get('delivery')==='check' && notice.hidden,answer+' asks for the result without a notice');
+  finishPost({words_delivery:'pending'});
+  await flush();
+  check(section.hidden,answer+' hides the section without a request or a notice');
+  check(notice.hidden,answer+' shows no failure during the send');
+  finishPost({words_delivery:unconfirmed ? 'unconfirmed' : 'failed',delivery_unconfirmed:unconfirmed,
+              send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.'});
+  await flush();
+  check(notice.checkVisibility() && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
   check(notice.textContent.includes('The server sends it again until it arrives.')===!unconfirmed,
    answer+' explains retries only for a failed send');
  }
