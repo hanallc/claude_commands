@@ -2011,11 +2011,13 @@ ReleaseWaitEntry = TypedDict("ReleaseWaitEntry", {
     "time": str, "machine": str, "from": str, "to": str, "key": None, "summary": str,
     "text": str, "outcome": Literal["pending", "measured"], "batch_receipt": str | None,
     "detail": str, "worker_pid": int, "next_retry": str | None, "wait_seconds": NotRequired[float],
+    "try_seconds": NotRequired[float], "kept_ids": NotRequired[list[str]],
 })
 
 
 def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline: float | None, *,
-                     inbox_ns: int | None = None, summary: str = "") -> None:
+                     inbox_ns: int | None = None, summary: str = "",
+                     failed_try: tuple[float, list[str]] | None = None) -> None:
     global _lost_release_rows
     # A busy message state lock can cause the wait. Append without taking that lock.
     at = release_clock()
@@ -2030,7 +2032,9 @@ def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline:
     if inbox_ns is not None:
         entry["summary"] = "Release inbox wait"
         entry["wait_seconds"] = max(0, system_time.time_ns() - inbox_ns) / 1_000_000_000
-    if entry["summary"] in ("Release inbox wait", "Release worker past lifetime"):
+    if failed_try is not None:
+        entry["try_seconds"], entry["kept_ids"] = round(failed_try[0], 3), failed_try[1]
+    if failed_try is not None or entry["summary"] in ("Release inbox wait", "Release worker past lifetime"):
         entry["outcome"] = "measured"
     directory = release_log_directory()
     try:
@@ -2038,6 +2042,11 @@ def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline:
     except OSError as error:
         _lost_release_rows += 1
         repeat_guard.warn(f"lost {_lost_release_rows} release rows in PID {os.getpid()}: {receipt or recipient}: {error}")
+
+
+def log_failed_try(recipient: str, reason: str, seconds: float, kept_ids: list[str]) -> None:
+    """A failed try can delay the message. The later delivery row cannot show the cause."""
+    log_release_wait(recipient, None, reason, None, summary="Delivery try without an arrival", failed_try=(seconds, kept_ids))
 
 
 def report_release_error(recipient: str, detail: str) -> None:
