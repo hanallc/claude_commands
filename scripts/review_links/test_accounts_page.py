@@ -8559,6 +8559,20 @@ window.fetch=async(path,options)=>{
   previewRows[2].eligible=true;
   target('claude1').click();target('claude2').click();await flush();
   check(field('[data-move-hint]').textContent==='Save is not available, because 1 member cannot move.','The line counts one member.');
+  const profileLines=()=>[...preview.querySelectorAll('[data-move-member-id="'+unitMembers[1].id+'"] .move-row-values p')]
+   .map(line=>line.textContent).filter(text=>/^(Current|Destination) · /.test(text));
+  const destination='Destination · claude2 · fable · medium';
+  for(const [actual_profile,actual_account,...expected] of [
+   [actual,'claude1','Current · claude1 · opus · high',destination],
+   ['codex:sol:medium','codex1','Current · Codex · codex1 · sol · medium','Destination · Claude · claude2 · fable · medium'],
+   [actual,'','Current · Claude · opus · high',destination],
+   ['','claude1','Current · claude1',destination],['','',destination],
+  ]){
+   Object.assign(previewRows[1],{actual_profile,actual_account});
+   target('claude1').click();target('claude2').click();await flush();
+   check(same(profileLines(),expected),'The member lines use the form of the window head: '+profileLines().join(', '));
+  }
+  Object.assign(previewRows[1],{actual_profile:actual,actual_account:'claude1'});
   check([...dialog.querySelectorAll('.move-group legend,.move-head span')].every(
    heading=>getComputedStyle(heading).textTransform==='none'),'The headings use normal case.');
   const canvas=document.createElement('canvas'),context=canvas.getContext('2d');
@@ -8600,7 +8614,7 @@ window.fetch=async(path,options)=>{
   check(previews.length===beforeRetry && !dialog.open && receipt(unitMembers[0],'pending') &&
    counts()==='1 pending · 1 proved' && mark(unitMembers[3])==='proved','The retry keeps its IDs and requires exact proof.');
   const provedText=receipt(unitMembers[3],'proved').textContent;
-  check(provedText.includes('Before move') && !provedText.includes('Current') &&
+  check(provedText.includes('Before move · claude1 · opus · high') && !provedText.includes('Current') &&
    receipt(unitMembers[0],'pending').textContent.includes('Current'),'Only a moved member shows its old account as Before move.');
   check(!provedText.includes(failed.revision) && !provedText.includes(failure.operation_id),
    'The result shows no revision and no operation ID.');
@@ -8658,7 +8672,8 @@ window.fetch=async(path,options)=>{
   field('[data-pilot-effort]').dispatchEvent(new Event('change',{bubbles:true}));await flush();
   const jobPreview=previews.at(-1);
   check(jobPreview.scope.profile_key==='designer' && jobPreview.target.profile===nextJob.desired_profile &&
-   preview.textContent.includes('Next job') && preview.textContent.includes(designer.profile),
+   preview.textContent.includes('Current · Codex · astra · xhigh') &&
+   preview.textContent.includes('Next job · Codex · astra · medium'),
    'The job preview shows the current and next profile.');
   resultRows=[{...nextJob,operation_id:prefix+'-job-op',state:'saved'}];await send(jobPreview);
   check(!dialog.open && receipt(designer,'saved') && jobSetting().textContent===designer.profile,
