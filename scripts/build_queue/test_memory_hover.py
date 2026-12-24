@@ -308,34 +308,121 @@ class MemoryHoverTests(unittest.TestCase):
         return cast(list[object], self.page_expression(
             "tooltipRows('row:merge-step', data).map(field => field.value)", {"read_at": 200, "walk": [row]}))
 
-    def test_queue_move_waits_for_the_saved_position(self) -> None:
+    def queue_move_page(self, script: str) -> bytes:
+        """Return a page with the queue move functions, the reload check and the shared save functions."""
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        start = html.index("async function sendQueueMove(")
-        sender = html[start:html.index('$("queue-action").addEventListener', start)]
-        probe = """<!doctype html><body><script>""" + page_frame.HELD_SEND_SCRIPT + """
-(async()=>{
-""" + sender + """
- const realFetch=window.fetch, failures=[], move={id:'a'.repeat(24),rowId:'build',answeredAt:0};
- const queueAccess={token:'fixture'},queueMovePath='/move',latest=null;
- let queueMoves=[move],reading,finish,refreshes=0;
- const pageRefresh={refresh:()=>refreshes++},queueMessage=reason=>failures.push(reason);
- const pending=new Promise(resolve=>reading=resolve);
- window.fetch=async(path,options)=>{
-   if(path.startsWith('/send-hold/')) return new Promise(resolve=>{finish=resolve;reading();});
-   if(new Headers(options.headers).has('X-Undo-Hold')) failures.push('The move requested Undo.');
-   return Response.json({hold:move.id,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
- };
- const sent=sendQueueMove(move,{},1,{},{});
- await pending;
- if(queueMoves[0]!==move || move.answeredAt || refreshes || document.body.innerText.includes('Undo'))
-   failures.push('The page must keep the move while it waits.');
- finish(Response.json({answered_at:123},{headers:{'X-Send-Hold-Outcome':'result'}}));
- await sent;
- if(move.answeredAt!==123 || refreshes!==1) failures.push('The page must refresh after the move.');
+        start = html.index("const queueMovePath =")
+        moves = html[start:html.index("const mergeGroupDialog =", start)]
+        start = html.index("const pageVersion =")
+        reload = html[start:html.index("const pageRefresh=", start)]
+        return ("""<!doctype html><meta name="builds-page-version" content="v1"><body>
+<div id="queue-feedback" hidden><span id="queue-status"></span></div><script>"""
+                + page_frame.HELD_SEND_SCRIPT + "\n(async()=>{\n" + moves + reload + """
+ const $=id=>document.getElementById(id), latest=null, failures=[];
+ let refreshes=0;
+ const pageRefresh={refresh:()=>refreshes++};
+ const unconfirmed='The queue could not confirm the move.', line=()=>$('queue-status').textContent;
+ const check=(pass,problem)=>{ if(!pass) failures.push(problem); };
+ const busy=()=>Response.json({reason:'The queue is busy.'},{status:503});
+ const access={token:'fixture',reply_seconds:30,repeat_seconds:0.001};
+ const moveOf=digit=>({id:digit.repeat(32),rowId:'build',access,answeredAt:0});
+""" + script + "\n})();\n</script>").encode()
+
+    def test_queue_move_repeats_and_shows_the_waiting_line(self) -> None:
+        probe = self.queue_move_page("""
+ const realFetch=window.fetch;
+ for(const later of ['','Undo not available']){
+  const move=moveOf('a'), ids=[];
+  let reading,finish;
+  const pending=new Promise(resolve=>reading=resolve);
+  queueMoves=[move];
+  refreshes=0;
+  window.fetch=async(path,options)=>{
+   ids.push(JSON.parse(options.body).request_id);
+   if(ids.length===1) return busy();
+   if(ids.length===2) throw new TypeError('No reply.');
+   if(ids.length===3) return new Response('');
+   return new Promise(resolve=>{finish=resolve;reading();});
+  };
+  const sent=sendQueueMove(move,'1',{kind:'QueueMoveRequest'});
+  await pending;
+  check(queueMoves[0]===move && !move.answeredAt && !refreshes,'The page must keep the move while it waits.');
+  check(line()===unconfirmed && !$('queue-feedback').hidden,'The page must show the waiting line.');
+  queueMessage('');
+  check(line()===unconfirmed,'A new action must keep the waiting line.');
+  if(later) queueMessage(later,true);
+  finish(Response.json({answered_at:123}));
+  await sent;
+  check(ids.length===4 && new Set(ids).size===1,'Each repeat must use the same request ID.');
+  check(move.answeredAt===123 && refreshes===1,'The page must refresh after the move.');
+  check(line()===later && $('queue-feedback').hidden===!later,'The end of the wait must remove only its own line.');
+  queueMessage('');
+ }
+ const refused=moveOf('b');
+ let requests=0;
+ queueMoves=[refused];
+ window.fetch=async()=>++requests===1 ? busy() : Response.json({reason:'That step left the queue.'},{status:409});
+ await sendQueueMove(refused,'1',{kind:'QueueMoveRequest'});
+ check(line()==='That step left the queue.' && !queueMoves.length,'A refusal must replace the waiting line.');
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
-</script>"""
-        self.assertEqual(firefox_probe_results(probe.encode()), [[]])
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
+
+    def test_the_page_does_not_reload_before_each_queue_move_has_its_answer(self) -> None:
+        probe = self.queue_move_page("""
+ const realFetch=window.fetch, consoleHidden=()=>false, paused=false;
+ let reloads=0;
+ const location={pathname:'/memory_live.html',reload:()=>reloads++};
+ const answers=[], sent=[0,1].map(()=>Promise.withResolvers());
+ window.fetch=(path,options)=>options.method==='HEAD'
+  ? Promise.resolve(new Response(null,{headers:{'X-Builds-Page-Version':'v2'}}))
+  : new Promise(resolve=>{answers.push(resolve);sent[answers.length-1].resolve();});
+ const first=moveOf('a'), second=moveOf('b');
+ queueMoves=[first,second];
+ const sends=sendQueueMove(first,'1',{kind:'QueueMoveRequest'})
+  .then(()=>sendQueueMove(second,'1',{kind:'QueueUndoRequest',move_request_id:first.id}));
+ for(const request of sent){
+  await request.promise;
+  await reloadWhenPageChanges();
+  check(!line() && !reloads,'The page must not reload while a move has no answer.');
+  answers.at(-1)(Response.json({answered_at:123}));
+ }
+ await sends;
+ await reloadWhenPageChanges();
+ check(reloads===1,'The page must reload after the last answer.');
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
+
+    def test_a_new_page_does_not_send_the_waiting_move_of_a_closed_page(self) -> None:
+        probe = self.queue_move_page("""
+ if(location.pathname==='/old' || location.pathname==='/new'){
+  const old=location.pathname==='/old', move=moveOf(old ? 'a' : 'b');
+  window.fetch=async(path,options)=>{
+   parent.sent(JSON.parse(options.body).request_id,line());
+   return old ? busy() : Response.json({answered_at:123});
+  };
+  await sendQueueMove(move,'1',{kind:'QueueMoveRequest'});
+  parent.finished();
+  return;
+ }
+ const open=path=>{const frame=document.createElement('iframe');frame.src=path;document.body.append(frame);return frame;};
+ const ids=[];
+ let repeated,lastLine;
+ const waiting=new Promise(resolve=>repeated=resolve), complete=new Promise(resolve=>window.finished=resolve);
+ window.sent=(id,shown)=>{ids.push(id);lastLine=shown;if(ids.length===2) repeated();};
+ const closed=open('/old');
+ await waiting;
+ check(ids[0]===ids[1] && lastLine===unconfirmed,'The open page must repeat its move.');
+ check(localStorage.length===0,'The page must not store the move.');
+ closed.remove();
+ ids.length=0;
+ open('/new');
+ await complete;
+ check(ids.join()==='b'.repeat(32),'The new page must send only its own move.');
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
 
     def test_step_tooltip_shows_the_merge_group_size(self) -> None:
         fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0, part="all")
@@ -1724,7 +1811,10 @@ document.querySelector('#result').textContent = JSON.stringify({
 const reading = __READING__;
 renderWalk(reading);
 renderOutsideQueue(reading);
+const table = document.querySelector('#outside-queue-rows table');
 document.querySelector('#result').textContent = JSON.stringify([
+  [...table.tHead.rows[0].cells].map(cell => cell.textContent),
+  [...table.tBodies[0].rows[0].cells].slice(-2).map(cell => cell.className),
   [...document.querySelectorAll('#walk .row-add, #outside-queue-rows .row-add')].map(button => button.ariaLabel),
   ['held:4242-99', 'outside:4321:7'].map(key => buildStepEvidence(
     key, reading, actionRow(key, reading), [], tooltipRows(key, reading), __LIMITS__).evidence.title)]);
@@ -1738,7 +1828,9 @@ document.querySelector('#result').textContent = JSON.stringify([
         self.assertEqual(result.returncode, 0, result.stderr)
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
         self.assertEqual(cast(list[list[str]], json.loads(html.unescape(output))),
-                         [["New item for queue kept place", "New item for cargo test"],
+                         [["Command", "Owner", "Age", "Current CPU", "CPU total", "", ""],
+                          ["row-action", "kill"],
+                          ["New item for queue kept place", "New item for cargo test"],
                           ["queue kept place", "cargo test"]])
 
     def test_new_item_evidence_uses_the_readings_memory_and_tooltip(self) -> None:
@@ -3716,7 +3808,7 @@ document.querySelector('#result').textContent = JSON.stringify(
 
     def test_a_hidden_console_frame_reads_nothing_until_the_console_shows_it(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         javascript = """
 const calls = [];
 const listeners = [];
@@ -3752,7 +3844,7 @@ process.stdout.write(JSON.stringify([loaded, foreign, calls.length, calls.slice(
 
     def test_page_reload_compares_the_loaded_page_on_start_and_on_visibility(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         javascript = """
 const [initial, shown] = JSON.parse(process.argv[1]);
 let stamp = initial, reloads = 0;
@@ -3798,7 +3890,7 @@ void check();
     def test_space_pauses_every_read_and_space_again_resumes(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         self.assertIn('<div class="paused-badge" id="paused" role="status" hidden>', html)
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         text_fields = html[html.index("const textFieldTypes ="):html.index("function captureReportView(")]
         javascript = """
 const calls = [];
@@ -4134,16 +4226,18 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             + " awsDayDetail(data.days[16], data.price_day), awsDayDetail(data.days[17], data.price_day)]",
             aws_cost_fixture(), walk=True))
         for words in ("Hana check and lint", "integrate", "For one run", "Run time", "Group by", "Download CSV",
-                      "us-east-1", "c7i.8xlarge", "Spot", "9m 34s", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
+                      "us-east-1", "c7i.8xlarge", "Spot", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
             self.assertIn(words, estimate)
+        self.assertIn('test nightly</button></td><td class="num">1</td><td class="num">9m</td>', estimate)
         self.assertIn("<td class=\"num\">~$1.52</td><td class=\"num\">~$0.018</td>", estimate)
         self.assertIn('Hana check and lint</button></td><td class="num">7</td><td class="num">21s</td>'
                       + '<td class="num">~$0.78</td><td class="num">—</td>', estimate)
-        self.assertRegex(estimate, r'Hana machine with no run</td>.*<td class="num">2h 22m 55s</td>.*~\$0\.30</td>')
-        self.assertRegex(estimate, r'Total</td><td class="num">193</td><td class="num">29h 39m 45s</td>')
+        self.assertRegex(estimate, r'Hana machine with no run</td>(?:<td></td>)*<td class="num">2h 22m</td><td class="num">~\$0\.30</td>')
+        self.assertRegex(estimate, r'Total</td><td class="num">193</td><td class="num">1d 5h</td>')
         self.assertIn('Unit not recorded</button><span class="aws-dim aws-hint">Run records before this release have no unit.',
                       units)
-        self.assertRegex(units, r'Hana machine with no run</td>.*<td class="num">2h 22m 55s</td>.*~\$0\.30</td>')
+        self.assertIn('Hana machine with no run</td><td class="num">—</td><td class="num">2h 22m</td>'
+                      + '<td class="num">~$0.30</td>', units)
         self.assertRegex(units, r'Costs with no run.*<td class="num">~\$1\.27</td>')
         self.assertIn("Job not recorded", billed)
         self.assertNotIn("Our estimate before the AWS amount", billed)
@@ -4200,7 +4294,7 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             "<td>Hana machine with no run</td>" + cells, detail)) else None for detail in details]
         group = [re.findall(r"<td[^>]*>([^<]*)</td>", match[1])[1] if (match := re.search(
             "Hana check and lint</button></td>" + cells, detail)) else None for detail in details]
-        self.assertEqual(idle, ["2h 22m 55s", "—", "58m 41s"])
+        self.assertEqual(idle, ["2h 22m", "—", "58m"])
         # A group with no run has no run time, as other groups with no run.
         self.assertEqual(group, ["21s", "—", "—"])
 
@@ -4348,7 +4442,7 @@ function fitLabels() {}
 """
         if queue_move:
             start = html.index("const queueMovePath =")
-            functions += html[start:html.index('$("queue-action").addEventListener', start)]
+            functions += html[start:html.index("const mergeGroupDialog =", start)]
             constants += """
 const document = {activeElement:null};
 function beginCapUpdate() { return null; }
