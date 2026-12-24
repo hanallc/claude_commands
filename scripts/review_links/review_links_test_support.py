@@ -2849,17 +2849,19 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                            server: serve.ReviewLinksServer | None = None) -> tuple[int, dict[str, object]]:
         """Post an Accounts move. For a submitted move, wait for its end and give its result."""
         status, reply = self.accounts_move_start(fields, port=port)
-        if status != 202:
+        if status != 200 or fields["action"] != "submit" or "when" in fields:
             return status, reply
         run = (server or self.server).profile_moves.find(str(fields["request_id"]))
         assert run is not None
         return run.reply.result(timeout=TEST_HANG_GUARD_SECS)
 
-    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
+    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None,
+                            press: str = "") -> tuple[int, dict[str, object]]:
         port = self.port if port is None else port
         with contextlib.closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as connection:
             connection.request("POST", accounts_page.PAGE_PATH, json.dumps(dict(fields)),
-                               {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"})
+                               {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json",
+                                **({send_hold.REQUEST_HEADER: press} if press else {})})
             response = connection.getresponse()
             return response.status, cast(dict[str, object], json.loads(response.read()))
 

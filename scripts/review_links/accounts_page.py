@@ -3520,9 +3520,10 @@ async function sendAccountAction(buttonName,body,requestTimeoutSeconds){
  return response;
 }
 async function requestMove(action,fields){
- const body=JSON.stringify({action,...fields}), cancel=action==='cancel-profile-next';
- const response=await (fields.when || cancel ? sendAccountAction(cancel ? 'Cancel move' : 'Save',body)
-  : fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),headers:{'Content-Type':'application/json'},body}));
+ const body=JSON.stringify({action,...fields});
+ const response=await (action==='preview'
+  ? fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),headers:{'Content-Type':'application/json'},body})
+  : sendAccountAction(action==='cancel-profile-next' ? 'Cancel move' : 'Save',body));
  return moveReply(action,response);
 }
 async function moveReply(action,response){
@@ -3532,7 +3533,7 @@ async function moveReply(action,response){
   const failure=response.status<500 ? new PageSaveRefusal(result.reason) : new Error(result.reason);
   throw Object.assign(failure,{reason:result.reason,refused:result.state==='refused'});
  }
- if(action!=='preview' && result.state!=='moving') noteAccountSuccess('Accounts');
+ if(action!=='preview' && !['moving','failed'].includes(result.state)) noteAccountSuccess('Accounts');
  return result;
 }
 const moveReadFailure='The Accounts move data could not be read.';
@@ -4886,12 +4887,8 @@ async function refreshMoveReceipts(version){
    if(!move.answered) continue;
    const known=[...moves,...receipts].some(({request_id})=>request_id===move.request_id) ||
     move.when && moveEndpoint.queued_profiles.some(({id})=>id===move.request_id);
-   if(known || move.state==='moving' && !move.lost) pressedMoves.delete(key);
-   else if(move.lost){
-    const error=move.lost;
-    move.lost=null;move.state='failed';move.reason=error.reason || 'The server did not answer. Try again.';
-    void showAccountFailure(document.createElement('span'),'Accounts',error,moveFailureText(move));
-   }else if(moves.some(other=>other.state==='moving' && moveScopeKey(other.scope)===key) ||
+   if(known || move.state==='moving') pressedMoves.delete(key);
+   else if(moves.some(other=>other.state==='moving' && moveScopeKey(other.scope)===key) ||
     (move.row ??= moveRowValues(move.scope))!==moveRowValues(move.scope)) pressedMoves.delete(key);
   }
   if(movePeriod()!==period) updates.restart();
@@ -5083,7 +5080,8 @@ async function retryMove(button){
   saved=response.ok && result?.state==='saved';
   if(saved) noteAccountSuccess('Accounts');
   else if(response.ok) throw new Error('The server did not confirm the retry.');
-  else showActionFailure(failure,JSON.parse(retryRefusals).includes(result?.reason) ? result.reason : retryFailure);
+  else showAccountFailure(failure,'Accounts',new (result?.fault ? PageActionFault : PageSaveRefusal)(result?.reason),
+   JSON.parse(retryRefusals).includes(result?.reason) ? result.reason : retryFailure);
  }catch(error){
   showAccountFailure(failure,'Accounts',error,retryFailure);
  }finally{
@@ -5291,7 +5289,7 @@ function pressMove({scope,target,when,request_id}){
  pressedMoves.set(moveScopeKey(scope),move);
  return move;
 }
-// An action can wait longer than the page that sent it. A new page shows a scheduled move until the server answers.
+// An action can wait longer than the page that sent it. A new page shows a profile move until the server answers.
 function showWaitingActions(){
  for(const entry of saveOutbox.active.values()){
   if(entry.path!==location.pathname || entry.final || !entry.keepRefusal) continue;
@@ -5311,16 +5309,15 @@ function showKeptAction(body,sent){
  const request=body.startsWith('{') ? JSON.parse(body) : {};
  if(request.scope) void finishMove(pressMove(request),sent.then(response=>moveReply('submit',response)));
  else void sent.then(pageSaveReply).catch(error=>{
-  if(error instanceof PageSaveRefusal) showActionFailure(message,error.message);
+  if(error instanceof PageSaveRefusal || error instanceof PageActionFault) showAccountFailure(message,'Accounts',error);
  }).finally(()=>{if(!hold()) void updates.refresh(true);});
 }
 async function finishMove(move,reply){
  try{
   await reply;
  }catch(error){
-  if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;}
-  // The server can have this request. The next read of the moves shows if it does.
-  else move.lost=error;
+  move.state='failed';move.reason=error.message;
+  void showAccountFailure(document.createElement('span'),'Accounts',error,moveFailureText(move));
  }
  move.answered=true;
  moveDataReading=null;moveDataVersion++;
@@ -5374,7 +5371,7 @@ async function submitMoveDialog(){
    if(capacityRefused) (moveRefusals[target] ??= {})[group]=reason;
   }
   if(accepted) noteAccountSuccess('Accounts');
-  else if(response.ok || response.status>=500) fault=new Error(result?.reason || 'The server did not confirm the save.');
+  else if(response.ok || result?.fault) fault=new Error(result?.reason || 'The server did not confirm the save.');
  }catch(error){
   // Use the action's message for a failed request.
   fault=error;

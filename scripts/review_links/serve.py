@@ -5804,7 +5804,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             self.json_response(200, {"switch": fields["switch"][0]})
 
-    def accounts_post_failure(self, status: int, reason: str, response: dict[str, str]) -> None:
+    def accounts_post_failure(self, status: int, reason: str, response: Mapping[str, object]) -> None:
         print(f"review-links accounts POST: {reason}", file=sys.stderr)
         self.json_response(status, response)
 
@@ -5908,11 +5908,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         posted = cast(dict[str, object], fields)
         run = server.profile_moves.start(posted["scope"], posted["target"], request.request_id,
-                                         partial(server.run_profile_move, request), server.start_capture_worker)
+                                         partial(server.run_profile_move, request), server.start_capture_worker,
+                                         self.headers.get(send_hold.REQUEST_HEADER, ""))
         if run is None:
-            self.json_response(409, {"state": "refused", "reason": "The server stops now. Try again."})
+            # The browser repeats the request after a 503, and the next server starts the move.
+            self.json_response(503, {"state": "unknown", "reason": "The server stops now."})
             return
-        self.json_response(202, run.entry())
+        # The browser also repeats a request after a 202, so this reply is a 200.
+        self.json_response(200, run.entry())
 
     def accounts_post(self, query: str) -> None:
         """Apply one Accounts page action."""
@@ -5999,13 +6002,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.accounts_post_failure(400, result.reason, {"state": "capacity-refused", "reason": result.reason})
         elif isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
             # The server repeats a kept action after a 503. An action that runs one time keeps its failure as the reply.
-            status = 400 if isinstance(result, accounts_page.Refused) else 409 if accounts_page.runs_once(fields) else 503
-            if action == move_fields:
-                self.accounts_post_failure(status, result.reason, {"reason": accounts_page.MOVE_NOT_STARTED})
-            elif action in (save_fields, reset_fields, clear_fields, clear_moves_fields, context_fields):
-                self.accounts_post_failure(status, result.reason, {"reason": result.reason})
+            fault = isinstance(result, accounts_page.SaveFailed) and accounts_page.runs_once(fields)
+            status = 400 if isinstance(result, accounts_page.Refused) else 409 if fault else 503
+            failure: dict[str, object] = {
+                "reason": accounts_page.MOVE_NOT_STARTED if action == move_fields else result.reason,
+                **({"fault": True} if fault else {})}
+            if action in (move_fields, save_fields, reset_fields, clear_fields, clear_moves_fields, context_fields):
+                self.accounts_post_failure(status, result.reason, failure)
             else:
-                self.json_response(status, {"reason": result.reason})
+                self.json_response(status, failure)
         else:
             server.reset_accounts_cache()
             self.json_response(200, {"state": "saved"})

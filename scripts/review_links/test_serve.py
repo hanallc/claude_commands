@@ -950,12 +950,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 {"group": "units", "member": director.id}, {"profile": "codex:astra:xhigh"})
             moving = {"scope": submission["scope"], "target": submission["target"], "request_id": submission["request_id"],
                       "state": "moving", "reason": ""}
+            press = send_hold.new_hold_id()
             with patch.object(accounts, "preview_move", side_effect=AssertionError("Submit prepared a second preview.")):
                 try:
-                    self.assertEqual(self.accounts_move_start(submission), (202, moving))
+                    self.assertEqual(self.accounts_move_start(submission, press=press), (200, moving))
                     self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
                     # A second press for the row starts no second move.
-                    self.assertEqual(self.accounts_move_start({**submission, "request_id": uuid4().hex}), (202, moving))
+                    self.assertEqual(self.accounts_move_start({**submission, "request_id": uuid4().hex}), (200, moving))
                     self.assertEqual(self.request("/console/").status, 200)
                     self.assertEqual(self.accounts_move_data(self.port)["moves"], [moving])
                 finally:
@@ -964,6 +965,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 assert run is not None
                 status, pending = run.reply.result(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((status, pending["state"]), (200, "pending"), pending)
+            # The browser repeats a press that lost its reply. The server does the move one time.
+            self.assertEqual(self.accounts_move_start(submission, press=press), (200, {**moving, "state": "ended"}))
             self.assertEqual(switches, 1)
             self.assertEqual(self.accounts_move_data(self.port)["moves"], [
                 {**moving, "state": "ended"}])
@@ -982,6 +985,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(report.call_count, reports)
                 [move] = self.server.profile_moves.entries()
                 self.assertEqual((move["state"], move["reason"]), ("failed", str(error)))
+        # The browser repeats the request after a 503, so a server that stops loses no press.
+        with patch.object(self.server, "start_capture_worker", return_value=False):
+            self.assertEqual(self.accounts_move_start(fields)[0], 503)
         saved: dict[str, object] = {"state": "saved", "members": [{"operation_id": "fixture", "state": "saved"}]}
         with (patch.object(console, "accounts_move", return_value=saved),
               patch.object(review_save_bug, "save_succeeded") as clear):
@@ -2330,7 +2336,7 @@ const choose=async(group,target,when)=>{
                 restarted.recover()
                 result = restarted.result(key, wait=TEST_HANG_GUARD_SECS)
                 assert isinstance(result, send_hold.HeldResponse), result
-                self.assertEqual((result.status, json.loads(result.body)), (409, {"reason": accounts_page.UNFINISHED_ACTION}))
+                self.assertEqual((result.status, json.loads(result.body)), (409, {"reason": accounts_page.UNFINISHED_ACTION, "fault": True}))
                 self.assertTrue(restarted.stop_when_idle(TEST_HANG_GUARD_SECS))
                 post.assert_not_called()
 
@@ -2380,6 +2386,7 @@ const choose=async(group,target,when)=>{
         cases = ((accounts_page, "move_group_now", "group=units&move_now=claude2", failed, accounts_page.MOVE_NOT_STARTED),
                  (accounts_page, "stop_move", "clear_moves=stop%2Funits", failed, reason),
                  (accounts_page, "move_back", "clear_moves=back%2F" + "b" * 32, failed, reason),
+                 (accounts_page, "clear_next_move", "group=units&clear=first", failed, reason),
                  (serve, "retry_account_move", "retry_move=" + "b" * 32 + "&member=fixture",
                   accounts_page.SaveFailed(retry), retry))
         for module, name, body, result, shown in cases:
@@ -2390,11 +2397,11 @@ const choose=async(group,target,when)=>{
                 hold = self.server.send_holds.hold(path, headers, body.encode(), 0, immediate=True)["hold"]
                 reply = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
                 assert isinstance(reply, send_hold.HeldResponse), reply
-                self.assertEqual((reply.status, json.loads(reply.body)), (409, {"reason": shown}))
+                self.assertEqual((reply.status, json.loads(reply.body)), (409, {"reason": shown, "fault": True}))
                 action.assert_called_once()
                 action.reset_mock()
                 status, content = self.post(path, body, origin=origin)
-                self.assertEqual((status, json.loads(content)), (409, {"reason": shown}))
+                self.assertEqual((status, json.loads(content)), (409, {"reason": shown, "fault": True}))
                 action.assert_called_once()
 
     def test_accounts_post_clears_moves_from_this_console_only(self) -> None:
