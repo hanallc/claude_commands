@@ -4564,6 +4564,7 @@ function describePilotMove(preview){
  const {members,target}=preview, destination=members[0];
  const eligible=members.filter(member=>member.eligible).length;
  const rows=members.filter(member=>!member.member_id.startsWith('role:') && !member.next_job);
+ const refused=rows.filter(member=>!member.eligible).length;
  const name=pilotEntry.member?.name ?? pilotEntry.role.name;
  const subject=pilotEntry.member ? name : rows.length+' '+name;
  const account=target.account;
@@ -4584,6 +4585,7 @@ function describePilotMove(preview){
  if(when?.source && (!movePercent.validity.valid || !/^(claude|codex)[1-9][0-9]*$/.test(when.source)))
   invalid='Select a source account and a percent from 0 to 100.';
  if(noChange) moveHint.textContent='There are no changes to save.';
+ else if(refused) moveHint.textContent='Save is not available, because '+refused+(refused===1 ? ' member' : ' members')+' cannot move.';
  else if(!eligible) moveHint.textContent=destination?.reason || 'No member can move.';
  else if(invalid) moveHint.textContent=invalid;
  else if(pilotEntry.liveRole) moveHint.textContent='Save sets '+name+' to '+profileDisplay(target.profile).slice(1).join(' · ')+
