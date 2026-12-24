@@ -27,6 +27,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import switch_queue
 from scripts.production import staff, worker, worker_admission
+from scripts.review_links.accounts_move_test_support import program_move, save_program_move
 
 
 class WorkerSwitchCommandTests(unittest.TestCase):
@@ -190,6 +191,24 @@ class WorkerSwitchCommandTests(unittest.TestCase):
 
     def test_a_running_worker_moves_to_claude_and_back_with_its_task(self) -> None:
         self.check_round_trip("codex", "claude")
+
+    def check_page_request(self, source: staff.NativeFamily, profile: str, account: str) -> None:
+        row = self.worker(source)
+        ready = accounts.PickReason(account, accounts.NoWindow(), accounts.NoWindow(), "ready")
+        with (self.connected(row),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(account, (ready,)))):
+            [saved] = save_program_move(program_move("workers", row.id, profile, account), "page-request")
+        self.assertEqual((saved["state"], saved["reason"]), ("proved", ""), saved)
+        current = self.current(row)
+        self.assertNotEqual(current.current_session, row.current_session)
+        self.assertEqual(current.home, staff.SessionHome(self.fixture.account_home(account)))
+        self.assertEqual(self.task(current)["submitted_worker_thread"], current.current_session)
+
+    def test_the_accounts_page_request_moves_a_live_worker_to_codex(self) -> None:
+        self.check_page_request("claude", "codex:gpt-test:high", "codex1")
+
+    def test_the_accounts_page_request_moves_a_live_worker_to_claude(self) -> None:
+        self.check_page_request("codex", "claude:opus:high", "claude2")
 
     def task(self, row: staff.StaffRow) -> dict[str, object]:
         return dict(worker_panes.worker_pass(row, self.fixture.run_dir))

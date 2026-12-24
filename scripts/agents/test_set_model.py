@@ -38,6 +38,7 @@ from scripts.message import codex_daemon, process_identity, sessions
 from scripts.production import session_staff, staff, unit_lookup
 from scripts.production.staff_test_support import LIVE_DIRECTOR_KINDS, fixture_member, fixture_runtime_id
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.review_links.accounts_move_test_support import program_move, save_program_move
 from scripts.statusline import codex_footer
 from scripts.whoami import note_file, quota_alert
 
@@ -2188,6 +2189,19 @@ unit.director=flex
                     self.assertEqual((world.row.id, world.row.name, world.row.parent),
                                      (world.member.id, world.member.name, world.member.parent))
                     self.assertEqual(len(world.launches), 2)
+
+    def test_the_accounts_page_request_changes_the_program_of_a_live_member(self) -> None:
+        for kind in LIVE_DIRECTOR_KINDS:
+            for source in self.LIVE_PROFILES:
+                other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+                with self.subTest(kind=kind, source=source), self.live_move_world(kind, source) as (world, _key):
+                    profile = f"{other}:{':'.join(self.LIVE_PROFILES[other])}"
+                    [row] = save_program_move(
+                        program_move(kind + "s", world.member.id, profile, world.account(other).label), uuid4().hex)
+                    self.assertEqual((row["state"], row["reason"]), ("proved", ""), row)
+                    self.assertNotEqual(world.row.current_session, world.member.current_session)
+                    world.assert_settled(world.row.current_session, other)
+                    self.assert_live_launch(world, other)
 
     def test_a_model_and_account_command_keeps_the_same_program_and_conversation(self) -> None:
         from scripts.agents import stop_results

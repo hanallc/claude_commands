@@ -35,6 +35,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.review_links.accounts_move_test_support import ProgramMove, program_move
 from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, newer_script_reload_results
 from scripts.accounts import accounts, login_sittings, moves, next_moves, role_activity, role_map, session_state
 from scripts.accounts.home_test_support import scratch_account_home
@@ -7160,7 +7161,7 @@ window.fetch=async(path,options)=>{
   row().querySelector('button').click();await flush();
   const model=field('[data-pilot-model]');model.click();
   const options=field('[role=listbox]').innerText;
-  check(options.includes('opus') && !options.includes('gpt-'),'Show only Claude models.');
+  check(options.includes('opus') && options.includes('gpt-'),'Show the models of both programs.');
   model.blur();
   check([...dialog.querySelectorAll('[name=target]')].map(input=>input.value).join()==='claude1,claude2,claude3,',
    'Show Claude accounts and Keep current account.');
@@ -7260,9 +7261,13 @@ window.fetch=async(path,options)=>{
   codexCapacity.shift();
   for(const unavailable of ['full','unknown']){
    if(unavailable==='unknown') fresh=original.replace('data-workers-account="codex1"','data-workers-account=""');
-   await refresh(false);
-   check(workerRow().innerText.includes('Remove') && !workerRow().querySelector('[data-move-profile-entry=change]'),
-    'Keep only Remove when the workers account is '+unavailable+'.');
+   await refresh(false);openWorker();
+   check(dialog.open && !targets().length && visible(field('[data-move-capacity-note]')),
+    'Offer no Codex account when the workers account is '+unavailable+'.');
+   model.value='opus';model.dispatchEvent(new Event('input',{bubbles:true}));
+   model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();
+   check(targets().join()==='claude1,claude2,claude3','Offer Claude when the workers account is '+unavailable+'.');
+   field('[data-move-cancel]').click();
   }
   codexCapacity.unshift(pool);
   await refresh(false);openWorker();
@@ -7285,6 +7290,62 @@ window.fetch=async(path,options)=>{
 </script>"""
         page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_each_live_member_can_change_its_program(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+ const model=field('[data-pilot-model]');
+ const pick=async words=>{
+  model.value=words;model.dispatchEvent(new Event('input',{bubbles:true}));
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await flush();
+ };
+ const targets=()=>[...dialog.querySelectorAll('[name=target]')].map(input=>input.value).join();
+ const checked=()=>field('[name=target]:checked')?.value;
+ const profiles={claude:'claude:opus:high',codex:'codex:sol:high'}, names={claude:'opus',codex:'sol'};
+ try{
+  const producer=members.find(member=>member.id==='producer-1');
+  members.push({...producer,id:'showrunner-1',name:'sdlc',role:'showrunner',group:'showrunners'},
+   {...producer,id:'unit-1',name:'gomez',role:'unit',group:'units'});
+  releaseMoveData();await flush();
+  for(const [id,claude] of [['producer-1','claude3'],['showrunner-1','claude3'],['unit-1','claude1'],['worker-1','claude3']]){
+   const member=members.find(member=>member.id===id), worker=id==='worker-1';
+   for(const [source,other] of [['claude','codex'],['codex','claude']]){
+    const words=id+' '+source+' to '+other+': ', account=source==='claude' ? 'claude2' : 'codex2';
+    Object.assign(member,{profile:profiles[source],family:source,account,override:false});
+    document.dispatchEvent(new Event('visibilitychange'));await flush();
+    document.querySelector('[data-profile-member='+id+'] [data-move-profile-entry=change]').click();await flush();
+    model.click();
+    const options=field('[role=listbox]').innerText;
+    check(options.includes('opus') && options.includes('gpt-'),words+'offer both programs.');
+    await pick(names[other]);
+    check(targets()===(other==='claude' ? 'claude1,claude2,claude3' : worker ? 'codex1' : 'codex1,codex2,codex3'),
+     words+'show only the accounts of the selected program, not '+targets()+'.');
+    check(checked()===(other==='claude' ? claude : 'codex1'),words+'select the account of the role, not '+checked()+'.');
+    await pick(names[source]);
+    check(checked()==='' && field('[data-move-hint]').textContent==='There are no changes to save.',
+     words+'keep the current account in the current program.');
+    await pick(names[other]);
+    check(!field('[data-move-submit]').disabled,words+'permit Save.');
+    field('[data-move-submit]').click();await flush();await flush();
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(
+  failures.length ? failures : submits.map(({scope,target})=>JSON.stringify({scope,target})))});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        [results] = firefox_probe_results(page.replace("</body>", probe + "</body>").encode())
+        expected = [program_move(group, member, profile, account)
+                    for group, member, claude in (("producers", "producer-1", "claude3"), ("showrunners", "showrunner-1", "claude3"),
+                                                  ("units", "unit-1", "claude1"), ("workers", "worker-1", "claude3"))
+                    for profile, account in (("codex:sol:high", "codex1"), ("claude:opus:high", claude))]
+        self.assertTrue(all(result.startswith("{") for result in results), results)
+        self.assertEqual([cast(ProgramMove, json.loads(result)) for result in results], expected)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_live_role_move_sends_the_profile_and_the_account(self) -> None:

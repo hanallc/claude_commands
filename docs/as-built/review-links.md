@@ -1896,13 +1896,13 @@ If two members have the same display name, the page shows their full staff paths
 Document jobs keep their saved profiles.
 
 1. Select **Move** beside a member.
-2. Select a model and effort within the current family.
-3. Select an account with capacity or **Keep current account**.
+2. Select a model and effort of Claude or Codex.
+3. Select an account with capacity. In the current program, you can also select **Keep current account**.
 4. Select **Save** to move the live member immediately.
 
-A live Codex worker can move to the workers account or keep its current account for a profile change.
-The window shows each choice only if that account has capacity for the selected model.
-The page shows **Move** if any Codex model has at least one choice.
+With a Codex model, a live worker can use only the workers account.
+A worker that runs on Codex can also keep its current account.
+The window shows each of these choices only if that account has capacity for the selected model.
 **Remove** stays available for a worker with its own profile.
 With **Now**, **Save** closes the window at once, and the row shows **Moving** with no buttons.
 The server answers `202` and does the move on its own thread (`profile_move_runs.py`).

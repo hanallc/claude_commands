@@ -4048,9 +4048,6 @@ const openProfileRoles=new Set();
 try{
  for(const role of JSON.parse(sessionStorage.getItem('accounts-open-roles') || '[]')) openProfileRoles.add(role);
 }catch{}
-function liveCodexWorker(member){
- return member?.live && member.group==='workers' && member.family==='codex';
-}
 function workerChoices(member,targets,ready){
  const account=view.querySelector('[data-workers-account]').dataset.workersAccount;
  const choices=ready.some(choice=>choice.label===account) ? targets.filter(([label])=>label===account) : [];
@@ -4058,8 +4055,6 @@ function workerChoices(member,targets,ready){
  return choices;
 }
 function renderPilotProfiles(card,history){
- const targets=pilotMoveTargets();
- const codexCapacity=Object.entries(moveEndpoint.capacity).filter(([key])=>key.startsWith('codex:'));
  const section=card.querySelector('[data-pilot-profiles]');
  const members=moveEndpoint.members.filter(member=>!member.profile_key);
  card.querySelector('[data-next-job-profiles]').hidden=!moveEndpoint.members.some(member=>member.profile_key && member.editable);
@@ -4113,11 +4108,9 @@ function renderPilotProfiles(card,history){
    if(current?.state==='moving'){
     actions.append(memberMoveState(member.id,current,profileEntry('',member.group,'change',member.id)));continue;
    }
-   if(!liveCodexWorker(member) || codexCapacity.some(([,ready])=>workerChoices(member,targets,ready).length)){
-    const move=profileEntry('Move',member.group,'change',member.id);
-    move.setAttribute('aria-label','Move '+member.name);
-    actions.append(move);
-   }
+   const move=profileEntry('Move',member.group,'change',member.id);
+   move.setAttribute('aria-label','Move '+member.name);
+   actions.append(move);
    if(member.override || retry){
     actions.append(profileEntry(retry ? 'Retry removal' : 'Remove',member.group,'remove',member.id));
    }
@@ -4251,11 +4244,6 @@ function pilotAccountFamily(account){
 function roleAccount(group,family){
  return JSON.parse(view.querySelector('[data-role-accounts]').dataset.roleAccounts)[group]?.[family];
 }
-// A live member keeps its family. An empty value offers all families.
-function pilotOnlyFamily(){
- const {member,family}=pilotEntry;
- return member?.live ? family : '';
-}
 function configurePilotMove(button,accountRole){
  const {moveProfileEntry,moveGroup:group,moveSelectedMember:id,moveProfileKey:key}=button.dataset;
  const entry=accountRole ? 'role' : moveProfileEntry;
@@ -4295,7 +4283,7 @@ function configurePilotMove(button,accountRole){
  const [familyName,model,effort]=profileDisplay(profile);
  current.textContent='Current · '+[account || familyName,model,effort].join(' · ');
  pilotFields.hidden=entry==='remove';pilotFields.disabled=pilotFields.hidden;
- const targetFamily=member?.live ? family : pilotAccountFamily(target) ?? nextFamily;
+ const targetFamily=member?.live ? nextFamily || family : pilotAccountFamily(target) ?? nextFamily;
  if(targetFamily===nextFamily) selectPilotModel(nextModel,nextEffort);
  else selectPilotFamily(targetFamily);
  moveWhenChoice('now').checked=true;
@@ -4315,7 +4303,7 @@ function modelMatch(name,search){
  for(const letter of letters) if(letter[0]===search[marks.length]) marks.push(letter.index);
  return {score:marks.length===search.length ? 2 : Infinity,marks};
 }
-function pilotModels(query='',onlyFamily=pilotOnlyFamily()){
+function pilotModels(query='',onlyFamily=''){
  const models=new Map();
  for(const value of moveEndpoint.profiles){
   const [family,wire,effort]=value.split(':');
@@ -4395,7 +4383,11 @@ function setActiveModelOption(index){
 function chooseModelOption(index){
  const model=modelMatches[index];
  if(!model) return;
- pilotEntry.account=moveChoices.querySelector(':checked:not(:disabled)')?.value;
+ const {member,role,family,targetFamily}=pilotEntry;
+ // A live member keeps its account in its own program, and starts from the role account in the other program.
+ pilotEntry.account=member?.live && model.family!==targetFamily ?
+  model.family===family ? '' : roleAccount(role.group,model.family) :
+  moveChoices.querySelector(':checked:not(:disabled)')?.value;
  pilotEntry.targetFamily=model.family;
  pilotEntry.profileEdited=true;
  selectPilotModel(model.label);
@@ -4526,7 +4518,7 @@ function refreshPilotMove(){
  const ready=moveEndpoint.capacity[targetFamily+':'+pilotModelKey] ?? [];
  const compatible=new Set(ready.map(choice=>choice.label));
  const scheduled=pilotEntry.timing!=='now';
- const worker=liveCodexWorker(member);
+ const worker=member?.live && member.group==='workers' && targetFamily==='codex';
  if(worker) moveTargets=workerChoices(member,moveTargets,ready);
  const canRun=label=>member?.live ? compatible.has(label || member.account) :
   !profile || pilotEntry.retry?.target.account===label ||
@@ -4538,7 +4530,7 @@ function refreshPilotMove(){
  const fable=choices.some(choice=>choice[4]);
  moveDialog.toggleAttribute('data-profile-fable',fable);
  field.hidden=entry==='remove' || Boolean(scope.profile_key);field.disabled=field.hidden;
- const options=member && !worker && !field.hidden ? [...choices,['','','','default']] : choices;
+ const options=member && !worker && !field.hidden && (!live || targetFamily===family) ? [...choices,['','','','default']] : choices;
  moveChoices.replaceChildren(...options.map(choice=>{
   const label=choice[0], option=moveChoice(choice,selected,!canRun(label || member.account));
   if(!label) option.lastChild.textContent='Keep current account';
