@@ -2842,6 +2842,7 @@ A folder setup error prints one line and Claude starts without a prepared folder
 If another process holds the publication name, that line prints only when the launch fails.
 The message relay, the headless message and command checks, and the login probe start short helper sessions.
 `session_folder.helper_launch` gives each one a private `TMPDIR` and removes it after the call.
+Claude Code on the Mac does not use `TMPDIR` for its own files, so the login probe also sets `CLAUDE_CODE_TMPDIR` to that folder.
 A helper session takes no folder name, lock or index link in the session root, so a held name does not affect it.
 It has `CLAUDE_HELPER_SESSION=1`, so `accounts.py exec` and the SessionStart hook make no session folder for it.
 A new worker keeps its launch ID in the folder record if the name is held when staff publishes the worker's ID.
