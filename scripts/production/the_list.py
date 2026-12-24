@@ -2555,6 +2555,11 @@ def _handoff_index_lock() -> Path:
     return record_store.state_root() / ".list-handoffs.lock"
 
 
+def _handoff_rebuild_lock() -> Path:
+    """Name the lock of a rebuild. It is not the index lock, because a List save must not wait for a rebuild."""
+    return record_store.state_root() / ".list-handoffs-rebuild.lock"
+
+
 def _handoff_stamps_path() -> Path:
     return record_store.state_root() / ".list-handoffs.stamps"
 
@@ -2632,6 +2637,11 @@ def _handoff_key(keeper: staff.StaffId, identity: str) -> str:
     return f"{keeper}/{identity}"
 
 
+def handoff_index_files() -> tuple[Path, ...]:
+    """Name the index and each file that its writers make beside it."""
+    return handoff_index_path(), _handoff_index_lock(), _handoff_rebuild_lock(), _handoff_stamps_path()
+
+
 def _string_list(value: object) -> list[str] | None:
     if not isinstance(value, list):
         return None
@@ -2696,17 +2706,48 @@ def _write_handoff_index(index: HandoffIndex) -> None:
     write_bytes_atomic(path, text.encode())
 
 
+# A rebuild adds these names to the stamps file until it ends. The file then matches no folder state, so a rebuild that
+# stopped early leaves the index out of date for the next reader.
+_SCAN_STAMP = "scan "
+_SAVED_ROW = "saved "
+
+
+def _start_handoff_scan() -> None:
+    """Record the folder stamps before the scan, so a List save during the scan can add its own write."""
+    # A write during the scan that no List save records then shows as a changed stamp at the next read.
+    stamps = {name: stamp for name, stamp in (_read_handoff_stamps() or {}).items()
+              if not name.startswith((_SCAN_STAMP, _SAVED_ROW))}
+    _write_handoff_stamps(stamps | {_SCAN_STAMP + path: stamp for path, stamp in _list_folder_stamps().items()})
+
+
+def _finish_handoff_scan(scanned: HandoffIndex) -> HandoffIndex:
+    """Write the scanned index and keep each row that a List save recorded during the scan."""
+    stamps, now = _read_handoff_stamps() or {}, _read_handoff_index()
+    rows = dict(scanned["rows"])
+    if now is not None:
+        for key in [name.removeprefix(_SAVED_ROW) for name in stamps if name.startswith(_SAVED_ROW)]:
+            _ = rows.pop(key, None)
+            if row := now["rows"].get(key):
+                rows[key] = row
+    index: HandoffIndex = {"version": HANDOFF_INDEX_VERSION, "rows": rows}
+    _write_handoff_index(index)
+    _write_handoff_stamps({name.removeprefix(_SCAN_STAMP): stamp for name, stamp in stamps.items()
+                           if name.startswith(_SCAN_STAMP)})
+    return index
+
+
 def _rebuilt_handoff_index(failures: list[tuple[Path, Exception]],
                            on_read_success: Callable[[Path], None] | None = None, *,
                            zone: ZoneInfo | None = None) -> HandoffIndex:
-    # Stamp before the scan: a write during the scan then shows as a changed stamp at the next read.
-    stamps = _list_folder_stamps()
+    """Read each List row, then write the index. No List save waits for the reads."""
+    with exclusive(_handoff_index_lock()):
+        _start_handoff_scan()
     index = _scanned_handoff_index(on_read_error=lambda path, error: failures.append((path, error)),
                                    on_read_success=on_read_success, zone=zone)
-    if not failures:
-        _write_handoff_index(index)
-        _write_handoff_stamps(stamps)
-    return index
+    if failures:
+        return index
+    with exclusive(_handoff_index_lock()):
+        return _finish_handoff_scan(index)
 
 
 _backup_handoffs: dict[Path, tuple[HandoffIndex, list[tuple[Path, Exception]], list[Path]]] = {}
@@ -2751,12 +2792,13 @@ def _current_handoff_index(on_read_error: HandoffReadErrorHandler,
                 return _scanned_handoff_index(
                     on_read_error=lambda path, error: on_read_error(path, error, SavedHandoffMatch.UNKNOWN),
                     on_read_success=on_read_success, zone=zone)
-        _ = locks.enter_context(exclusive(_handoff_index_lock()))
+        # One reader at a time does the rebuild.
+        _ = locks.enter_context(exclusive(_handoff_rebuild_lock()))
         saved = _read_handoff_index()
         if saved is not None and _read_handoff_stamps() == _list_folder_stamps():
             return saved
         index = _rebuilt_handoff_index(failures, None if on_read_success is None else successes.append, zone=zone)
-    # Send alerts after releasing the index lock.
+    # Send alerts after releasing the rebuild lock.
     if failures:
         _report_handoff_failures(failures, saved, on_read_error)
     if on_read_success is not None:
@@ -2791,8 +2833,20 @@ def _report_handoff_failures(failures: list[tuple[Path, Exception]], saved: Hand
 def _keep_handoff_stamp(path: Path, before: str) -> None:
     """Record the new folder stamp when the index held the stamp from before the write; the caller holds the index lock."""
     stamps = _read_handoff_stamps()
-    if stamps is not None and stamps.get(str(path), "") == before:
-        _write_handoff_stamps({**stamps, str(path): _folder_stamp(path)})
+    if stamps is None:
+        return
+    names = [str(path)]
+    if any(name.startswith(_SCAN_STAMP) for name in stamps):
+        names.append(_SCAN_STAMP + str(path))
+    if held := [name for name in names if stamps.get(name, "") == before]:
+        _write_handoff_stamps(stamps | dict.fromkeys(held, _folder_stamp(path)))
+
+
+def _keep_saved_row(key: str) -> None:
+    """Tell a rebuild in progress that the index has the newer row; the caller holds the index lock."""
+    stamps = _read_handoff_stamps()
+    if stamps is not None and any(name.startswith(_SCAN_STAMP) for name in stamps):
+        _write_handoff_stamps(stamps | {_SAVED_ROW + key: ""})
 
 
 @contextmanager
@@ -2825,16 +2879,18 @@ def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None
     path = folder(keeper)
     with exclusive(_handoff_index_lock()):
         index = _read_handoff_index()
-        if index is None or _read_handoff_stamps() is None:
-            _ = _rebuilt_handoff_index([])
+        if index is not None and _read_handoff_stamps() is not None:
+            rows = dict(index["rows"])
+            if row is None:
+                _ = rows.pop(key, None)
+            else:
+                rows[key] = row
+            _write_handoff_index({"version": HANDOFF_INDEX_VERSION, "rows": rows})
+            _keep_saved_row(key)
+            _keep_handoff_stamp(path, before)
             return
-        rows = dict(index["rows"])
-        if row is None:
-            _ = rows.pop(key, None)
-        else:
-            rows[key] = row
-        _write_handoff_index({"version": HANDOFF_INDEX_VERSION, "rows": rows})
-        _keep_handoff_stamp(path, before)
+    with exclusive(_handoff_rebuild_lock()):
+        _ = _rebuilt_handoff_index([])
 
 
 def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = None,
@@ -2865,6 +2921,24 @@ class ReviewHandoffIndex:
         rows = {_handoff_key(entry.keeper, entry.item.id): row for entry in records
                 if (row := _handoff_row(entry.keeper, entry.item)) is not None}
         index = cls(zone)
+        index._current = ({"version": HANDOFF_INDEX_VERSION, "rows": rows}, [], [])
+        return index
+
+    @classmethod
+    def for_page(cls, zone: ZoneInfo, opened: Iterable[ScannedListRow] = ()) -> ReviewHandoffIndex:
+        """Use the saved index for a page request, with the current keys of the opened items."""
+        index = cls(zone)
+        # A stopped List shows the rows of its backup, which has its own index.
+        if (record_store.list_view().backup is not record_store.LiveList.CURRENT
+                or (saved := _read_handoff_index()) is None):
+            return index
+        rows = dict(saved["rows"])
+        for entry in opened:
+            key = _handoff_key(entry.keeper, entry.item.id)
+            if (row := _handoff_row(entry.keeper, entry.item)) is None:
+                _ = rows.pop(key, None)
+            else:
+                rows[key] = row
         index._current = ({"version": HANDOFF_INDEX_VERSION, "rows": rows}, [], [])
         return index
 
