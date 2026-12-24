@@ -2833,7 +2833,7 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
                 self.assertTrue(reply_proofs.read(saved.details.proof_identity(saved.id)).reply == proof)
             bind(server)
 
-        with (patch.object(staff, "is_owner", return_value=False),
+        with (patch.object(staff, "is_owner", return_value=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("Authority unavailable")) as authority,
               patch.object(serve, "loaded_module_stamps", return_value={}),
@@ -2878,7 +2878,7 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
         _ = saved.path.write_bytes(legacy)
         shutil.rmtree(record_store.state_root() / "review-folders")
 
-        with (patch.object(staff, "is_owner", return_value=False),
+        with (patch.object(staff, "is_owner", return_value=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())) as authority,
               patch.object(serve, "loaded_module_stamps", return_value={}),

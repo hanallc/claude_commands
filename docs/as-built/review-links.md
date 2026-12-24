@@ -2,6 +2,30 @@
 
 Review links let a session on natedev or on the Mac show files to the user in a browser. The session copies the named files into a snapshot folder and prints one short URL per file. The user clicks the URL in a terminal, often an ssh session from the Mac into natedev, and the file opens in a browser on the Mac. The URL holds the Tailscale IPv4 address of the machine that has the files, so no file goes from one machine to the other. Markdown files open as rendered pages.
 
+## Record pages on the Mac
+
+The Mac redirects a document request to the same path and query on natedev.
+This applies to the default console, Studio, List, Review, For you, Delivered, Mockups, Questions, Changes, Investigations and Settings.
+These pages include proposals and efficiency records.
+A Changes snapshot also opens natedev, because its form can save an answer.
+Accounts, Disks, Builds, AWS, Alerts, Branches, local files and file links stay on the Mac.
+The Mac also serves the local badges.
+
+The Mac checks the address and origin of a request from an open form or frame.
+It sends record requests, refreshes, attachments and Undo requests to natedev.
+It replaces a valid Mac form token with the matching token for natedev.
+Only natedev stores new record presses.
+The Mac sends a stored press with its original request ID.
+It removes the two fields that the store adds to a List form, because natedev accepts only the form of the page.
+It sends the press again at the usual interval when natedev gives no answer or a server error.
+A picture goes to the machine that has its words.
+When natedev refuses the press, the Mac keeps the words beside the file and does not send the press again.
+The Mac leaves all other pending records on its disk.
+If the Mac cannot connect to natedev, it returns HTTP 503.
+If the answer of natedev is lost, the Mac closes the connection with no reply.
+The form keeps the words.
+A lost answer does not confirm a save.
+
 ## Questions on work items
 
 Ask question on a linked Change, Picture, Investigation, Bug, Proposal or Efficiency card.

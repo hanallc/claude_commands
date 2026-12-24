@@ -19,9 +19,10 @@ from typing import NamedTuple, cast
 from scripts.production import live_units
 from scripts.style import rules, style_config
 from scripts.style import style_ledger, style_reader
+from scripts.style.live_proposals import ProposalReader
 from scripts.production import display_cells
 from scripts.production import staff, session_staff, unit_lookup
-from scripts.production.proposal_issue import read_proposal, ApprovedDecision, decision_answer
+from scripts.production.proposal_issue import ApprovedDecision, decision_answer
 from scripts.direct import plan_history
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
@@ -101,11 +102,13 @@ def clock(value: str, zone: tzinfo) -> str:
     return at.astimezone(zone).strftime("%H:%M") if isinstance(at, datetime) else display_cells.NONE
 
 
-def decision_family(path: Path, rule_families: Mapping[str, rules.Family]) -> DecisionFamily | DecisionFileMissing:
-    if not path.is_file():
+def decision_family(path: Path, rule_families: Mapping[str, rules.Family],
+                    proposals: ProposalReader | None = None) -> DecisionFamily | DecisionFileMissing:
+    proposals = proposals or ProposalReader((path,))
+    if not proposals.exists(path):
         return DecisionFileMissing()
     try:
-        issue = read_proposal(path)
+        issue = proposals.read(path)
     except (OSError, UnicodeError):
         return DecisionFileMissing()
     family = rule_families.get(issue.value("style_rule_blob"), rules.NotStyleUnit())
@@ -183,13 +186,18 @@ def read_snapshot(database: Path, now: datetime, decision_folder: Path,
             blob: family for blob, text in pinned
             if isinstance(family := rules.pinned_family(text.decode(errors="replace")), str)
         }
+
+        def decision_path(proposal: str) -> Path:
+            return (decision_folder / Path(proposal).expanduser()).resolve()
+
+        proposals = ProposalReader(path for row in grouped if (path := decision_path(FindingGroup(*row).proposal)) not in decisions)
         for row in grouped:
             finding = FindingGroup(*row)
             if finding.state == "filed":
                 snapshot.total_filed += finding.findings
-            path = (decision_folder / Path(finding.proposal).expanduser()).resolve()
+            path = decision_path(finding.proposal)
             if path not in decisions:
-                decisions[path] = decision_family(path, rule_families)
+                decisions[path] = decision_family(path, rule_families, proposals)
             decision = decisions[path]
             if isinstance(decision, DecisionFamily):
                 family = decision.family
