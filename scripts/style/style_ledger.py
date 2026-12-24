@@ -7873,6 +7873,13 @@ def load_action_modules(*names: str) -> None:
         _ = import_module(f"scripts.{name}")
 
 
+def load_decision_modules() -> None:
+    """Load what a long command needs to read or change a moved decision. The source route needs nothing more."""
+    if proposal_issue.moved():
+        load_action_modules("review_links.moved_saves", "production.family_move", "production.obsolete_records",
+                            "production.the_list")
+
+
 def main() -> None:
     parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(namespace=LedgerArguments())

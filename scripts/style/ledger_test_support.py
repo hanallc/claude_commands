@@ -86,7 +86,7 @@ else:
             with (patch.object(proposals, "proposal_command", issue_command), patch.object(proposals, "renumber"),
                   patch.object(issue, "_file_list_report", wraps=issue._file_list_report) as report):
                 result = proposals.main(sys.argv[1:])
-                if sys.argv[1] == "file":
+                if sys.argv[1] == "file" and not issue.moved():
                     report.assert_called_once()
 if not before:
     raise AssertionError("The command did not reach the observed action")

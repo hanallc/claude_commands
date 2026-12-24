@@ -14,7 +14,8 @@ from scripts.style import style_ledger as ledger
 from scripts.style.test_ledger_revision import MIGRATIONS
 from scripts.style import style_reader_test_support as observed
 from scripts.style.style_reader_test_support import listed_sites
-from scripts.style.ledger_test_support import LedgerTestCase, MOVED_FILE, PARENT, PARENT_FILE, ticket_owner_id
+from scripts.style.ledger_test_support import (LedgerTestCase, MOVED_FILE, PARENT, PARENT_FILE, has_ticket_extension,
+                                               ticket_owner_id)
 
 
 class FindingComparisons(LedgerTestCase):
@@ -427,6 +428,20 @@ class FindingComparisons(LedgerTestCase):
         self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
             "decide-search-follow",))
 
+    def test_site_after_an_owner_change(self) -> None:
+        if not has_ticket_extension():
+            self.skipTest("requires the ticket extension beside the reader")
+        seed, _, finding = self.site_fixture()
+        body = "    let old = 791;\n"
+        for source, answer in (
+                ("fn renamed() {\n" + body + "}\n", ledger.UnchangedSite),
+                ("fn work() {\n" + body + body + "}\n", ledger.NeedsJudgment),
+                ("fn work() {\n    let old =\n        791;\n}\n", ledger.NeedsJudgment),
+                ("fn work() {}\nfn moved() {\n" + body + "}\n", ledger.NeedsJudgment)):
+            tip = self.commit_tip(seed, {PARENT_FILE: source})
+            with self.subTest(source=source):
+                self.assertIsInstance(seed.finding_site(finding, tip), answer)
+
     def test_correction(self) -> None:
         rule = self.rule("correction")
         path = self.sources[0]
@@ -650,6 +665,8 @@ class FindingComparisons(LedgerTestCase):
             with copy.follow_outcomes(), copy.selection_write(), copy.selection_effect():
                 first = copy.declaration_reading([identity], lambda _: True)
                 second = copy.declaration_reading([identity], lambda _: True)
+                with copy.selection_write():
+                    self.assertEqual(copy.declaration_reading([identity], lambda _: True), second)
                 return first, second, copy.follow_declarations([identity], tip, lambda _: True, reading=second)
 
         self.compare_ticket_writers(seed, ("follow",), exercise, proves=("decide-follow-effects",))
