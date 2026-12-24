@@ -9261,6 +9261,38 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(shown(item)[1:], (1 + (kind is list_records.AskKind.APPROVAL), later))
                 self.assertTrue(shown(item)[0])
 
+    def test_the_last_ask_of_equal_words_takes_a_newer_request_out_of_needs_me(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        status = change_page.DeliveryStatus(self.root / "reviews")
+
+        def at(minutes: int) -> datetime:
+            return START + timedelta(minutes=minutes)
+
+        def waits_after_ask(item: str, request: str, minutes: int,
+                            route: the_list.OrdinaryQuestion | the_list.QuestionBack) -> bool:
+            with patch.object(the_list, "now", return_value=at(minutes)):
+                _ = list_question_delivery.ask_question(
+                    MORTY.id, item, list_records.PageRequest(request, "question", "Which report?"), status, route=route)
+            return the_list.nate_waits_for_team(list_records.load(MORTY.id, item))
+
+        for back in (False, True):
+            with self.subTest(question_back=back):
+                route: the_list.OrdinaryQuestion | the_list.QuestionBack = the_list.OrdinaryQuestion.ASK
+                with patch.object(the_list, "now", return_value=START):
+                    item = self.add()
+                    if back:
+                        question = the_list.ask_question(MORTY.id, item.id, RUNNER, "Which view?", waits=True, request="view")
+                        route = the_list.QuestionBack(question.question_id)
+                self.assertTrue(waits_after_ask(item.id, "first", 1, route))
+                with patch.object(the_list, "now", return_value=at(2)):
+                    _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                                         what="Publish the report.", why="The meeting needs it.", config=False,
+                                         requester=MORTY.id, source="morty")
+                self.assertFalse(the_list.nate_waits_for_team(list_records.load(MORTY.id, item.id)))
+                self.assertTrue(waits_after_ask(item.id, "again", 3, route))
+                asked, = list_records.load(MORTY.id, item.id).questions
+                self.assertEqual((asked.words, asked.answer), ("Which report?", None))
+
     def test_page_mark_read_keeps_a_waiting_item_with_an_open_question(self) -> None:
         item = self.add(changes={"state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.NEEDS_ME})})
         status = change_page.DeliveryStatus(self.root / "reviews")

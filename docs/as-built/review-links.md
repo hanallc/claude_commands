@@ -2767,7 +2767,8 @@ For items without a saved conversation, an open approval puts the item under Nee
 Only these items can appear under both Needs me and Question.
 A question of nate takes the item out of Needs me until the answer arrives (List 410).
 `the_list.nate_waits_for_team` is the one rule for the item rows, the Go rows, the question chip and all counts.
-It applies when his newest open question is newer than each open ask, the Needs me mark and each open question to him.
+It applies when the last ask of his open questions is newer than each open ask, the Needs me mark and each open question to him.
+A repeated ask of equal words selects the open question. The item log keeps the time of each ask.
 A request that opens after his question shows at once. A request with no recorded time also shows.
 The ask stays open and keeps its state. The open item still shows the ask and its buttons.
 A published row carries the result of the rule, because it has no log.
@@ -3219,6 +3220,11 @@ Equal words select the open question. Different words create a new question.
 An exact request retry uses the same question ID after an answer.
 At the press, the item closes, its row leaves Needs me and the count changes. The fading Undo message shows.
 Undo brings the row back at once, and the form keeps the words. A failed save also brings the row back. The reason shows above the rows and in the item.
+The reason above the rows stays after an action on a different item. The next action in the item form or a question card of the item ends it, also from the item dialog.
+For a question from a question card, the reason is “The server did not confirm the save.” if the page cannot confirm the save.
+An answer and a change verdict show the same reason in their card. If a later check finds the save, this reason ends and the List refreshes.
+A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
+The rows that stop work stay away until a complete read has the saved question. A new request of the item shows at once.
 A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.
 **Ask a question** on a row opens only the question box at that row, with the cursor in the field (List 410).
 The box can open on a kept copy of the detail. The current detail replaces the copy, and the words and the cursor stay.
@@ -3432,7 +3438,7 @@ Close accepts a retry if trimming its reason gives the reason in an older receip
 After a confirmed Close, the page clears the submitted draft if it still matches.
 Park and Close collapse the row after the save.
 The table applies the saved state before the next refresh.
-Park, Close, Tell, Ask question, and Mark read show a message if the page cannot confirm the save.
+Park, Close, Tell, Ask question, a question card, a change verdict and Mark read show a message if the page cannot confirm the save.
 
 #### Schedule controls
 
