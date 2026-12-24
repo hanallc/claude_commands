@@ -5,6 +5,7 @@ from collections.abc import Mapping
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 
 from scripts.lib import conf
@@ -63,6 +64,13 @@ def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredVa
     """Build a sender command with the selected Python interpreter."""
     script = default_send_script() if isinstance(send_script, UseConfiguredValue) else send_script
     return [str(python_interpreter), str(script), *send_arguments(*arguments, urgent=urgent)]
+
+
+def send_words(words: str, *arguments: str, urgent: bool, timeout: float | None = None,
+               environment: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run the sender and give it the words on stdin. One command argument cannot hold 128 KiB."""
+    return subprocess.run(send_argv(*arguments, urgent=urgent), input=words, capture_output=True, text=True,
+                          errors="replace", check=False, timeout=timeout, env=environment)
 
 
 def installed_sender_command(*arguments: str, urgent: bool) -> str:

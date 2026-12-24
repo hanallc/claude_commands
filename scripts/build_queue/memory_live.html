@@ -5333,6 +5333,15 @@ function placeOutsideKillDialog() {
   $("outside-queue").style.setProperty("--kill-space", `${dialog.offsetHeight + 8}px`);
 }
 
+// The words of a refused or undone Kill, by its reference. The next Kill dialog of that run shows them again.
+const killWords = new Map();
+// The Kill whose dialog waits for the reply. Its words cannot change, and Cancel and Escape do nothing.
+let killWait = null;
+function showKillWait(item) {
+  killWait = item;
+  $("kill-words").readOnly = Boolean(item);
+  for (const id of ["kill-cancel", "kill-submit"]) $(id).disabled = Boolean(item);
+}
 const killRowTip = element => element.closest("tr").dataset.tip;
 document.addEventListener("click", event => {
   const control = event.target.closest?.(".kill-run");
@@ -5368,7 +5377,7 @@ document.addEventListener("click", event => {
   $("kill-starter").textContent = offer.started_by;
   $("kill-recipient").textContent = offer.recipient_name;
   $("kill-message").textContent = offer.message;
-  $("kill-words").value = "";
+  $("kill-words").value = notify ? killWords.get(reference) ?? "" : "";
   killConfirmation = {reference, rowTip, offer, token: killInfo.token, outside: Boolean(outside)};
   control.setAttribute("aria-expanded", "true");
   hideTip();
@@ -5398,22 +5407,36 @@ function closeKillDialog() {
   endKillConfirmation();
 }
 $("kill-cancel").addEventListener("click", closeKillDialog);
+$("kill-dialog").addEventListener("cancel", event => {
+  if (killWait) event.preventDefault();
+});
+// A second Escape closes a dialog without a cancel event that a page can stop.
+document.addEventListener("keydown", event => {
+  if (killWait && event.key === "Escape") event.preventDefault();
+}, true);
 // This event ends a close that the browser makes, such as Escape. A late event after a new open changes nothing.
 $("kill-dialog").addEventListener("close", () => {
   if (killConfirmation && !$("kill-dialog").open) endKillConfirmation();
 });
 $("kill-form").addEventListener("submit", async event => {
   event.preventDefault();
-  if (!killConfirmation) return;
+  if (!killConfirmation || killWait) return;
   const {reference, offer, token} = killConfirmation;
   const item = {number: offer.kill_number, error: "", held: false};
   const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value,
     kill_number: String(item.number)});
   const pictures = window.selectPastedPictures?.($("kill-words"));
   killItems.set(reference, item);
+  killWords.delete(reference);
+  showKillWait(item);
   showKillResults();
   let reason = "";
-  let wordsStay = false;
+  let wordsStay = true;
+  const close = () => {
+    wordsStay = false;
+    showKillWait(null);
+    closeKillDialog();
+  };
   // The server holds the Kill for the Undo time. Undo stops it, and the run keeps going.
   const held = value => () => {
     item.held = value;
@@ -5423,13 +5446,10 @@ $("kill-form").addEventListener("submit", async event => {
     const reply = window.heldFetch
       ? window.heldFetch(KILL_PATH, {method: "POST", body, onRequestId: id => window.stagePastedPictures?.(id, pictures), undoText: `Kill ${offer.step}.`,
           // Without a browser copy, the words stay in view until the server has them.
-          onStored: stored => {
-            wordsStay = !stored;
-            if (stored) closeKillDialog(); else $("kill-submit").disabled = true;
-          }},
+          onStored: stored => { if (stored) close(); }},
         undefined, held(true), undefined, held(false))
       : fetch(KILL_PATH, {method: "POST", body});
-    if (!window.heldFetch) closeKillDialog();
+    if (!window.heldFetch) close();
     void refreshKill();
     const response = await reply;
     item.held = false;
@@ -5438,14 +5458,19 @@ $("kill-form").addEventListener("submit", async event => {
   } catch (error) {
     item.held = false;
     if (window.SendUndone && error instanceof window.SendUndone) {
+      killWords.set(reference, body.get("words"));
       if (killItems.get(reference) === item) killItems.delete(reference);
       showKillResults();
       return;
     }
     reason = "The request failed.";
   } finally {
-    if (wordsStay) $("kill-submit").disabled = false;
+    if (killWait === item) {
+      showKillWait(null);
+      $("kill-words").focus({preventScroll: true});
+    }
   }
+  if (reason) killWords.set(reference, body.get("words"));
   if (wordsStay && !reason && killConfirmation?.offer === offer) closeKillDialog();
   if (killItems.get(reference) !== item) return;
   if (reason) {

@@ -26,7 +26,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
     followers, delivery_state, family_move, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
-    repeat_rule, showrunners, staff, the_list, unrouted_alert, update_registration, workflow, session_pane,
+    repeat_rule, showrunners, staff, the_list, update_registration, workflow, session_pane,
 )
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folders, conf, file_lock, scratch
@@ -35,6 +35,7 @@ from scripts.lib.process_supervisor import launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message import session_send
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
@@ -746,7 +747,7 @@ class ListPageTests(ListPageFixture):
                 assert isinstance(first.delivery, change_page.PageQuestionSend)
                 path = status.path(first.delivery.page, first.delivery.row)
                 wire = Mock(side_effect=[first_result, stopped, sent])
-                with patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
+                with patch.object(session_send, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
                     list_page.deliver(first)
                     self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.UNKNOWN)
                     if case == "server start":
@@ -767,7 +768,7 @@ class ListPageTests(ListPageFixture):
                 self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
                 commands = [cast(list[str], call.args[0]) for call in wire.call_args_list]
                 self.assertEqual(commands[1:], commands[:1] * 2)
-                self.assertIn("Which views are available?", " ".join(commands[0]))
+                self.assertIn("Which views are available?", cast(str, wire.call_args_list[0].kwargs["input"]))
                 self.assertEqual({cast(float, call.kwargs["timeout"]) for call in wire.call_args_list}, {55})
 
     def test_found_work_answers_use_the_signed_page_action(self) -> None:
@@ -880,8 +881,21 @@ class ListPageTests(ListPageFixture):
  Object.defineProperty(window,'localStorage',{get(){throw new Error('Storage unavailable.');}});
  submit('answer-question',reply);
  check(reply.getClientRects().length && field.value==='Use blue.','Unsaved words stay visible.');
+ const posts=requests.length;
+ check(field.readOnly,'The words cannot change while the save waits.');
+ check([...reply.querySelectorAll('button[value]')].every(button=>button.disabled),'No second press is possible.');
+ reply.querySelector('[value="answer-question"]').click();
+ check(requests.length===posts,'One press sends one save.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Storage unavailable.');
+ check(!field.readOnly && field.value==='Use blue.','A refusal opens the box with the same words.');
+ check([...reply.querySelectorAll('button[value]')].every(button=>!button.disabled),'A refusal gives the buttons back.');
+ field.value='Use dark blue.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply);
+ check(requests.at(-1).get('words')==='Use dark blue.','The next press sends the changed words.');
+ finishPost({reason:'Storage unavailable.'});
+ await waitForAction(()=>!field.readOnly);
 """, add_item=False, open_number=item.number)
 
     def test_work_buttons_by_model_type_state_and_owner(self) -> None:

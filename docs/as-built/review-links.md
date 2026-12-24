@@ -6059,6 +6059,10 @@ A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
 The browser removes the entry after Undo or after confirmation and any picture uploads.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
+The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
+Cancel, Escape and "Close without saving" do nothing during the wait.
+After a refusal or a lost connection, the box is open again with the same words.
+A refused Kill keeps its words. The next Kill dialog of that run shows them.
 A 202 or a server error keeps the entry. Only a marked result ends a result read.
 The page receives the final reply while the outbox confirms it in the background.
 Confirmation ends on success or a 404 with a hold outcome.

@@ -1763,6 +1763,42 @@ class AwsCombinedTableTests(PageCostFixture):
             {'region': 'eu-west-1', 'standard': {'state': 'no_request'}, 'gpu': gpu},
         ))
 
+    def test_wanted_amounts_stay_closed_until_the_reply(self) -> None:
+        """The page keeps no copy of a typed amount, so no field changes while the save waits."""
+        self.run_browser_checks('?types=gpu&show=quota', """
+    const row = region => [...document.querySelectorAll("#price-table tbody tr")]
+      .find(node => node.cells[0].firstChild.textContent === region);
+    const field = region => row(region).cells[2].querySelector("input");
+    const buttons = () => [...document.querySelectorAll("#price-table .amount-edit button, #types button")];
+    const save = () => buttons().find(node => node.textContent === "Save");
+    const settle = async () => { for (let step = 0; step < 20; step += 1) await null; };
+    Object.defineProperty(window, "localStorage", {get() { throw new Error("Storage unavailable."); }});
+    data.quota_amounts = {standard: {}, gpu: {}};
+    let posts = 0, reply;
+    window.fetch = async (path, options) => {
+      if (options?.method !== "POST") return {ok: true, json: async () => ({token: "fixture"})};
+      posts += 1;
+      return new Promise(resolve => { reply = resolve; });
+    };
+    document.querySelector("#price-table .amount-edit button").click();
+    field("us-east-1").value = "256";
+    field("us-east-1").dispatchEvent(new Event("input"));
+    save().click();
+    await settle();
+    const closed = () => field("us-east-1").readOnly && field("us-east-1").value === "256"
+      && buttons().every(button => button.disabled);
+    check(posts === 1 && closed(), "The fields and the buttons are closed while the save waits");
+    drawPrices();
+    check(closed(), "A new drawing of the table keeps them closed");
+    for (const button of buttons()) button.click();
+    await settle();
+    check(posts === 1 && closed(), "No second press starts a save or closes the edit");
+    reply({ok: false, status: 503, json: async () => ({reason: "The amounts did not save."})});
+    await settle();
+    check(!field("us-east-1").readOnly && field("us-east-1").value === "256"
+          && buttons().every(button => !button.disabled), "A refusal opens the fields with the same amounts");
+""")
+
     def test_empty_price_table_names_the_region_filter_and_restores_all(self) -> None:
         self.run_browser_checks("", """
     const click = selector => document.querySelector(selector).click();

@@ -2432,15 +2432,14 @@ class ListPageTests(ListPageFixture):
                 assert isinstance(scheduled, list_records.ScheduledRun)
                 self.assertEqual(scheduled.words, "Check the result.")
                 self.assertEqual(scheduled.start.astimezone(UTC), NOW)
-                command = cast(Callable[[str, list_records.RunDelivery, list_records.RunNotice], list[str]],
-                               getattr(the_list, "_scheduled_notice_command"))
+                command = cast(Callable[[str, list_records.RunDelivery, list_records.RunNotice],
+                                        tuple[list[str], str]], getattr(the_list, "_scheduled_notice_command"))
                 run = list_records.RunDelivery("0" * 32, scheduled, item.title, OWNER.id, DWIGHT.id, 0,
                                            list_records.AwaitingInstruction.OWNER, ())
                 for notice, recipient in ((list_records.RunNotice.OWNER_START, OWNER.id),
                                           (list_records.RunNotice.PRODUCER_START, DWIGHT.id)):
-                    argv = command(item.id, run, notice)
+                    argv, message = command(item.id, run, notice)
                     self.assertEqual(argv[argv.index("--to") + 1], f"staff:{recipient}")
-                    message = argv[argv.index("--text") + 1]
                     self.assertIn("\nDo this: Check the result.\n", message)
                     self.assertNotIn("Draft.", message)
                     self.assertEqual(message.partition("\n\nNate's words:\n")[2], words.strip())

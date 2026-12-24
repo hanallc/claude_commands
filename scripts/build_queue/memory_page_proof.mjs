@@ -2612,21 +2612,46 @@ try {
                 await showKilled();
                 return;
               }
+              if (row === 'R') {
+                // The browser stores the Kill, and the server refuses it. The next dialog shows the words again.
+                await evaluate(`${cell}.querySelector('.kill-run').click()`);
+                await evaluate(`document.querySelector('#kill-words').value = 'Use the next slot.'`);
+                const started = new Promise(resolve => server.once('kill-post', resolve));
+                await evaluate(`document.querySelector('#kill-submit').click()`);
+                await started;
+                assert.equal(await evaluate(`document.querySelector('#kill-dialog').open`), false, name);
+                killPostReply(refusal);
+                await evaluate('window.killSubmit');
+                await evaluate(`${cell}.querySelector('.kill-run').click()`);
+                assert.deepEqual(await evaluate(`[document.querySelector('#kill-words').value,
+                  document.querySelector('#kill-words').readOnly]`), ['Use the next slot.', false], name);
+                return;
+              }
               if (row === 'S') {
                 // The browser stores no copy. S1 refuses the Kill; S2 accepts it.
                 await evaluate(`Storage.prototype.setItem = () => {throw new DOMException('Full', 'QuotaExceededError');}`);
                 await evaluate(`${cell}.querySelector('.kill-run').click()`);
                 await evaluate(`document.querySelector('#kill-words').value = 'Use the next slot.'`);
                 const dialog = () => evaluate(`[document.querySelector('#kill-dialog').open,
-                  document.querySelector('#kill-words').value, document.querySelector('#kill-submit').disabled]`);
+                  document.querySelector('#kill-words').value, document.querySelector('#kill-words').readOnly,
+                  document.querySelector('#kill-cancel').disabled, document.querySelector('#kill-submit').disabled]`);
+                const escape = async () => {
+                  for (const type of ['keyDown', 'keyUp']) {
+                    await call('Input.dispatchKeyEvent', {type, key:'Escape', code:'Escape', windowsVirtualKeyCode:27});
+                  }
+                };
                 const started = new Promise(resolve => server.once('kill-post', resolve));
                 await evaluate(`document.querySelector('#kill-submit').click()`);
                 await started;
-                assert.deepEqual(await dialog(), [true, 'Use the next slot.', true], name);
+                for (let press = 0; press < 3; press += 1) await escape();
+                assert.deepEqual(await dialog(), [true, 'Use the next slot.', true, true, true], name);
                 killPostReply(column === '1' ? refusal : stoppingResult);
                 await evaluate('window.killSubmit');
-                if (column === '1') assert.deepEqual(await dialog(), [true, 'Use the next slot.', false], name);
-                else assert.equal((await dialog())[0], false, name);
+                if (column === '1') {
+                  assert.deepEqual(await dialog(), [true, 'Use the next slot.', false, false, false], name);
+                  await escape();
+                  assert.equal((await dialog())[0], false, 'Escape closes the dialog after the refusal.');
+                } else assert.equal((await dialog())[0], false, name);
                 return;
               }
               if (retry) {

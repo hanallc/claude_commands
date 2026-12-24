@@ -45,7 +45,7 @@ from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, file_lock, limit_stops, scratch, urgency
-from scripts.message import review_hold, roster, send, send_result, sessions
+from scripts.message import review_hold, roster, send, send_result, session_send, sessions
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.production import change_routing, change_review, delivery_state, duty_alert, footer_counts, list_exchange, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
@@ -5667,7 +5667,7 @@ class ChangePageTests(unittest.TestCase):
                 wire = Mock(side_effect=[first_result, stopped, sent])
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
                       patch.object(change_page, "alert_delivery_failures") as alert,
-                      patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
+                      patch.object(session_send, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
                     change_page.deliver(delivery, status)
                     self.assertTrue(change_page.has_unsent_questions(status))
                     if case in ("answered", "closed"):
@@ -5740,7 +5740,7 @@ class ChangePageTests(unittest.TestCase):
         assert isinstance(delivery, change_page.MessageDelivery)
         wire = Mock(side_effect=[subprocess.CompletedProcess([], 2, "", "The recipient is offline."), subprocess.TimeoutExpired("send.py", 55)])
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE), redirect_stderr(StringIO()),
-              patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
+              patch.object(session_send, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
             change_page.deliver(delivery, status)
         self.assertEqual([cast(float, call.kwargs["timeout"]) for call in wire.call_args_list], [55, 55])
         self.assertTrue(change_page.has_unsent_questions(status))
@@ -6454,9 +6454,17 @@ class ChangePageTests(unittest.TestCase):
    new Promise(resolve=>{reply=resolve;});
   const saving=save(row,form,'feedback');
   await motion.settled();
+  const open=()=>!field.readOnly && [...form.querySelectorAll('button[name=outcome]')].some(button=>!button.disabled);
   if(current!==row || form.hidden || field.value!=='Keep my words.') failures.push('The words left before the reply.');
-  reply(Response.json({answer:''}));
+  if(!field.readOnly || open() || [...form.querySelectorAll('button[name=outcome]')].some(button=>!button.disabled))
+   failures.push('The answer can change before the reply.');
+  reply(Response.json({reason:'The server refused it.'},{status:409}));
   await saving;
+  if(current!==row || form.hidden || field.value!=='Keep my words.' || !open()) failures.push('The refusal did not open the box again.');
+  const again=save(row,form,'feedback');
+  await motion.settled();
+  reply(Response.json({answer:''}));
+  await again;
   if(current===row || waiting().includes(row)) failures.push('The answer did not advance after the reply.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});

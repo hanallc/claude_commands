@@ -277,7 +277,7 @@ from pathlib import Path
 
 options = sys.argv[1:]
 rows = sorted(path.stem for path in Path({str(list_records.folder(keeper))!r}).glob("L*.md"))
-notice = dict(address=options[options.index("--to") + 1], words=options[options.index("--text") + 1], rows=rows,
+notice = dict(address=options[options.index("--to") + 1], words=sys.stdin.read(), rows=rows,
               urgent="--urgent" in options)
 with Path({str(log)!r}).open("a") as stream:
     print(json.dumps(notice), file=stream)

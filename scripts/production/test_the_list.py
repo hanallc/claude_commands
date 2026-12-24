@@ -108,12 +108,13 @@ def scheduled_sender_in_process(sender: Path) -> Generator[None]:
     """Run the fixture sender in this process, and write the report that the sender group wrapper writes."""
     code = compile(sender.read_text(), str(sender), "exec")
 
-    def launch(command: list[str], *, stdout: IO[bytes], stderr: IO[bytes], pass_fds: tuple[int, ...],
+    def launch(command: list[str], *, stdin: IO[bytes], stdout: IO[bytes], stderr: IO[bytes], pass_fds: tuple[int, ...],
                **_options: object) -> MagicMock:
         assert str(sender) in command, command
         output, errors = io.StringIO(), io.StringIO()
         status = 0
         with (patch.object(sys, "argv", command[command.index(str(sender)):]),
+              patch.object(sys, "stdin", io.StringIO(stdin.read().decode())),
               patch.dict(os.environ, {"SEND_REPEAT_NOTICE_JOB": "1"}), redirect_stdout(output), redirect_stderr(errors)):
             try:
                 exec(code, {"__name__": "__main__", "__file__": str(sender)})
@@ -2440,7 +2441,7 @@ import subprocess
 import sys
 import time
 
-args = sys.argv[1:]
+args = [*sys.argv[1:], "--text", sys.stdin.read()]
 log = Path(__file__).with_name("sent.jsonl")
 attempted = log.with_name("attempted.jsonl")
 key = args[args.index("--key") + 1]
@@ -2783,11 +2784,11 @@ else:
         clock = Mock(return_value=0.0)
         owner, producer = list_records.RunNotice.OWNER_START, list_records.RunNotice.PRODUCER_START
 
-        def expire(*_args: object) -> list[str]:
+        def expire(*_args: object) -> tuple[list[str], str]:
             delivery = list_records.load(MORTY.id, item.id).run_deliveries[0]
             self.assertEqual(delivery.notices[0], list_records.ScheduledNotice(owner, list_records.NoticeState.SENDING))
             clock.return_value = scheduled_send_seconds() * cast(float, getattr(the_list, "_SCHEDULED_ITEM_SENDS"))
-            return ["unused"]
+            return ["unused"], "unused"
 
         with (patch.object(time, "monotonic", clock), patch.object(the_list, "monotonic", clock),
               patch.object(remote, "local_machine", return_value="natedev"),
@@ -2811,14 +2812,14 @@ else:
         prepared: list[list_records.RunNotice] = []
         sends: list[list_records.RunNotice] = []
 
-        def command(identity: str, delivery: list_records.RunDelivery, notice: list_records.RunNotice) -> list[str]:
+        def command(identity: str, delivery: list_records.RunDelivery, notice: list_records.RunNotice) -> tuple[list[str], str]:
             prepared.append(notice)
             if notice is producer:
                 saved = list_records.load(MORTY.id, identity).run_deliveries[0]
                 self.assertIn(list_records.ScheduledNotice(producer, list_records.NoticeState.SENDING), saved.notices)
                 self.assertGreaterEqual(operation_deadline.remaining(), send_budget)
                 clock.return_value = item_budget - send_budget / 2
-            return ["--key", f"list-run:{identity}:{delivery.key}:{notice.name.lower()}"]
+            return ["--key", f"list-run:{identity}:{delivery.key}:{notice.name.lower()}"], "The item starts now."
 
         with (patch.object(time, "monotonic", clock), patch.object(the_list, "monotonic", clock),
               patch.object(remote, "local_machine", return_value="natedev"),
@@ -2867,7 +2868,8 @@ else:
                          ["producer_start", "producer_timeout"])
 
     def check_slow_scheduled_notice(self, sent: Path, attempted: Path, *, accepted: bool) -> None:
-        schedule = list_records.ScheduledRun(START, "Check the figures.")
+        # One command argument cannot hold these words.
+        schedule = list_records.ScheduledRun(START, "Check the figures. " + "w" * 200_000)
         changes: the_list.ItemChanges = {"state": list_records.ItemState.SCHEDULED, "schedule": schedule}
         slow = self.add("Accepted notice" if accepted else "Slow notice", changes=changes)
         later = self.add("Later item", changes=changes)
@@ -2880,6 +2882,7 @@ else:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         rows = [cast(list[str], json.loads(row)) for row in sent.read_text().splitlines()]
         self.assertEqual(sum(later.title in args[args.index("--text") + 1] for args in rows), 2)
+        self.assertTrue(all(schedule.words in args[args.index("--text") + 1] for args in rows))
         done = list_records.load(MORTY.id, slow.id)
         if accepted:
             self.assertIn("sender group timed out after the sender exited", errors.getvalue())

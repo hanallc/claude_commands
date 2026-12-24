@@ -30,7 +30,7 @@ from scripts.lib import conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import review_hold, send as message_send, send_result, sessions
+from scripts.message import review_hold, send as message_send, send_result, session_send, sessions
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (
@@ -2130,7 +2130,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         arrived = "SKIPPED: postmaster confirmed delivery of entry fixture"
                     for output, missing in (*steps, (arrived, False)):
                         result = subprocess.CompletedProcess(["send.py"], 1 if output == queued else 0, output + "\n", "")
-                        with (patch("scripts.production.unrouted_alert.subprocess.run", return_value=result) as wire,
+                        with (patch("scripts.message.session_send.subprocess.run", return_value=result) as wire,
                               patch.object(change_page, "alert_delivery_failures") as alert):
                             list_page.recover_notices(root)
                             alert.assert_not_called()
@@ -2148,7 +2148,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         if action == "tell" and (late, True) in steps:
                             card = list_page.saved_words_retries(root, root, {k: [v] for k, v in fields.items()})
                             self.assertEqual(card.missing, ("morty",) if missing else ())
-                    with patch("scripts.production.unrouted_alert.subprocess.run") as wire:
+                    with patch("scripts.message.session_send.subprocess.run") as wire:
                         list_page.recover_notices(root)
                         wire.assert_not_called()
 
@@ -2340,7 +2340,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         notice = list_records.PageFeedback(uuid4().hex, "Check the total.", recipient=MORTY.id, typed_words=True)
         _ = the_list.save_feedback(MORTY.id, item.id, notice)
         wire = mock.Mock(side_effect=subprocess.TimeoutExpired("send.py", 55))
-        with patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
+        with patch.object(session_send, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
             for count in (1, 2):
                 list_page.deliver(list_page.ListFeedbackDelivery(MORTY.id, item.id, notice.request))
                 self.assertEqual(wire.call_count, count)
@@ -2351,7 +2351,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         question = list_page.submit(root, urlencode(self.fields(list_records.load(MORTY.id, item.id), "question", words="Which check is next?")),
                                     change_page.DeliveryStatus(root))
         wire.reset_mock()
-        with patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
+        with patch.object(session_send, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
             list_page.deliver(question)
         self.assertEqual({cast(float, call.kwargs["timeout"]) for call in wire.call_args_list}, {55})
 
@@ -2365,7 +2365,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         exhausted = subprocess.CompletedProcess([], 6, "RETRY: waiting\nSEND_NOT_ARRIVED: limit", "")
         wire = mock.Mock(side_effect=[stopped, stopped, stopped, exhausted, stopped, stopped, stopped, stopped, stopped,
                                       subprocess.CompletedProcess([], 0, "SENT: ok", "")])
-        with (patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
+        with (patch.object(session_send, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
               patch("scripts.message.send.read_key_states", return_value={}) as reads,
               patch("scripts.message.send.set_list_alert") as mark,
               patch("scripts.message.send.review_copies", side_effect=[1, 2, 3] + [0] * 10) as copies,
@@ -2408,7 +2408,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
                 def deliver(code: int, output: str) -> tuple[str, bool]:
                     result = subprocess.CompletedProcess([], code, output.format(key=key), "")
-                    with (patch.object(unrouted_alert, "subprocess",
+                    with (patch.object(session_send, "subprocess",
                                        mock.Mock(run=mock.Mock(return_value=result), TimeoutExpired=subprocess.TimeoutExpired)),
                           patch.object(change_page, "alert_delivery_failures", return_value=True),
                           redirect_stderr(io.StringIO()) as errors):

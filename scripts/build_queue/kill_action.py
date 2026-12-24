@@ -1629,10 +1629,8 @@ def deliver(action: SavedKillAction) -> DeliveryState | RetryNotice:
     if not switch.allowed(KILL_NOTICE_ALERT):
         return DeliveryState.OFF
     options = review_send_options(f"builds-kill:{action.id}", f"staff:{action.recipient}")
-    response = subprocess.run(session_send.send_argv("--to", f"staff:{action.recipient}", "--from", "nate",
-                                                     *options, "--text", action.message, urgent=False),
-                              capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
-                              timeout=send_budget.seconds(), check=False)
+    response = session_send.send_words(action.message, "--to", f"staff:{action.recipient}", "--from", "nate",
+                                       *options, urgent=False, timeout=send_budget.seconds())
     output = response.stdout
     if response.returncode == 0 and (output.startswith("SENT:") or
             output.startswith("SKIPPED:") and "postmaster confirmed delivery" in output):

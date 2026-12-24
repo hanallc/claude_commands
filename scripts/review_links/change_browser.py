@@ -1328,9 +1328,13 @@ function advance(row){
  const ordered=viewRows(), at=ordered.indexOf(row), candidates=waiting();
  const following=candidates.find(r=>ordered.indexOf(r)>at) || candidates[0];
  go(following?.dataset.key || ''); }
+// While an answer waits for its reply, its words cannot change and no second press is possible.
 function updateActions(form){
+ const waiting=form.dataset.saving==='true';
+ form.elements.feedback.readOnly=waiting;
+ for(const choice of form.querySelectorAll('input[name=choice]')) choice.disabled=waiting;
  for(const button of form.querySelectorAll('button[name=outcome]'))
-  button.disabled=form.dataset.saving==='true' || (button.hasAttribute('data-needs-text') && !form.elements.feedback.value.trim());
+  button.disabled=waiting || (button.hasAttribute('data-needs-text') && !form.elements.feedback.value.trim());
 }
 async function save(row,form,outcome){
  if(form.dataset.saving==='true') return;
