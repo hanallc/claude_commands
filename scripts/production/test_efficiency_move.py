@@ -18,7 +18,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission, list_stop
 from scripts.nightly_review import candidates
-from scripts.production import family_move, list_exchange, list_records, list_settings, next_item, staff, the_list
+from scripts.production import family_move, list_exchange, list_records, list_settings, next_item, record_store, staff, the_list
 from scripts.production.list_records import ItemState, ListItem, ListReport, ReportKind
 from scripts.review_links import change_page, decision_items, decision_store, efficiency_reviews, moved_saves
 from scripts.review_links import review_events, review_items, review_page, send_hold
@@ -306,6 +306,26 @@ class EfficiencyMoveTests(ListPageFixture):
                               [self.key(0), self.key(1)])
         stored, = review_items.records_by_key(self.root / "reviews", self.key(2), snapshot.members)
         self.assertEqual((stored.title, stored.state), ("menu: Earlier work", review_items.ReviewState.DONE))
+
+    def test_linked_reviews_share_the_list_reads(self) -> None:
+        other = self.add("Other work")
+        _ = self.sources([SHORT, LONG, MISSING, STORED], 3)
+        _ = self.approve_map()
+        self.move()
+
+        def read_work(*indexes: int) -> tuple[int, int]:
+            """Count the reads of the List and the reads of the item that has no efficiency."""
+            keys = frozenset(map(self.key, indexes))
+            with (patch.object(list_records, "scan_list_records", wraps=list_records.scan_list_records) as scans,
+                  patch.object(list_records, "load", wraps=list_records.load) as loads):
+                reviews = review_page.read_requested_list_reviews(
+                    self.root / "reviews", keys, staff.snapshot(), user_zone(),
+                    review_items.LinkedReviewSourceStamps(), record_store.HistoryScope.ALL)
+            self.assertEqual({review.key for review in reviews}, keys)
+            return scans.call_count, sum(call.args[1] == other.id for call in loads.call_args_list)
+
+        one, many = read_work(0), read_work(0, 1, 2, 3)
+        self.assertEqual((one, many), ((2, 0), (2, 0)))
 
     def test_stored_line_of_an_evening_opens(self) -> None:
         evening = STORED.replace(" menu:", "-evening menu:", 1)

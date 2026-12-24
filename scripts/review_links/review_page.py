@@ -1460,14 +1460,15 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
     return keys
 
 
-def _efficiency_path(key: str) -> Path:
-    if candidates.moved():
-        try:
-            return candidates.efficiency_item(key).path
-        except candidates.OutcomeRefused:
-            pass
-    path, _, position = key.removeprefix("efficiency/").rpartition("/")
-    return Path(path) if position.isdecimal() else Path()
+def _efficiency_paths(keys: Iterable[str]) -> dict[str, Path]:
+    """Find the List item or the ledger of each efficiency key. All the keys share one read of the List."""
+    wanted = tuple(keys)
+    items = {saved.key: saved.path for saved in candidates.list_candidates()} if wanted else {}
+    paths: dict[str, Path] = {}
+    for key in wanted:
+        ledger, _, position = key.removeprefix(candidates.KEY_START).rpartition("/")
+        paths[key] = items.get(key) or (Path(ledger) if position.isdecimal() else Path())
+    return paths
 
 
 def read_linked_project_records(root: Path, kind: str, key: str, value: str, members: staff.StaffSnapshot,
@@ -1476,7 +1477,7 @@ def read_linked_project_records(root: Path, kind: str, key: str, value: str, mem
     if kind == 'proposal':
         path, review_type = Path(value), ReviewType.PROPOSAL
     elif kind == 'efficiency':
-        path, review_type = _efficiency_path(key), ReviewType.EFFICIENCY
+        path, review_type = _efficiency_paths((key,))[key], ReviewType.EFFICIENCY
     else:
         return []
     if not path.is_absolute():
@@ -1508,10 +1509,9 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
                         if value.startswith(proposals_table.BACKLOG_KEY) else value)
             if path.is_absolute():
                 projects[ReviewType.PROPOSAL].setdefault(path, set()).add(key)
-        elif kind == 'efficiency':
-            path = _efficiency_path(key)
-            if path.is_absolute():
-                projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
+    for key, path in _efficiency_paths(key for key in keys if key.startswith(candidates.KEY_START)).items():
+        if path.is_absolute():
+            projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
 
     items: list[ReviewItem] = []
     items.extend(read_linked_change_candidates(root, keys, members, zone=zone, sources=sources))
