@@ -55,7 +55,7 @@ from scripts.production.production_doc import Production
 from scripts.review_links import review_events
 from scripts.accounts import accounts, moves, next_moves
 from scripts.alerts import aws_reads
-from scripts.aws_target import aws_page, machines_page as aws_machines_page, quota_amounts
+from scripts.aws_target import aws_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.build_queue import scheduled_runs
 from scripts.disks import capacity, disks_page, measure, report_health, sessions
@@ -234,8 +234,6 @@ def published_console_page(root: Path, path: str) -> str:
         match leaf:
             case aws_page.PAGE_NAME:
                 page, folder = "aws", aws_page.output_folder()
-            case aws_machines_page.PAGE_NAME:
-                page, folder = "aws_machines", aws_machines_page.output_folder()
             case disks_page.PAGE_NAME:
                 page, folder = "disks", disks_page.output_folder()
             case memory_files.PAGE_NAME:
