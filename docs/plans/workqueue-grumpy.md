@@ -526,7 +526,9 @@ The question family has a row in `FAMILY_MOVES`. It covers each `issues/question
 
 **Acceptance gate:** The proof for this family exits 0 on a fresh sealed copy, with an interrupted move and a restore. C4129 to C4136 open the items of the rule. The full test passes. A completed request keeps its result across the move and the restore, and a partial request sends only its missing message.
 
-### Phase 18 — Old addresses open Studio  · status: todo
+### Phase 18 — Old addresses open Studio  · status: done
+
+The code is on main: `552eab2394` of sleepy, with the repair `7dcbe65e72` of dopey. It has its full effect after the release of the changes. Two old links are left for Phase 20: `?type=for-you` with no record opens Needs me, and `?body=<key>&view=card` opens the Studio card.
 
 **Owner:** sleepy (step 15), not grumpy (workqueue, Dec 22). grumpy changes `serve.py` and `review_actions.py` for it on request.
 
@@ -569,6 +571,8 @@ The question family has a row in `FAMILY_MOVES`. It covers each `issues/question
 **Acceptance gate:** Tests cover each row of the table and a server restart between an old save and its apply. On a sealed copy, a set of real old links opens its items. The changed test files pass.
 
 ### Phase 19 — No tool makes an old number  · status: todo
+
+The code for new records is on main (`b8f325fc65` of sleepy). Point 5 of the Spec is left: remove each old maker after the release of the changes.
 
 **Owner:** sleepy (step 16), not grumpy (workqueue, Dec 22). grumpy changes `serve.py` and `review_actions.py` for it on request.
 
