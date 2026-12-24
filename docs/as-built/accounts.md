@@ -1805,7 +1805,18 @@ A model of the other program starts the [program change](shutdown-and-restart.md
 A live worker with no open task changes its account or its program at its next assignment.
 Its open pane takes a new model or effort of the same program at once.
 An account change alone is also saved for a worker that has no open pane.
-For a change that waits, the window shows "NAME has no task now. Save makes the change, and its next task starts with it." below the choices and does not show **When**.
+For a change that waits, the window does not show **When**.
+Below the choices, it shows: "NAME has no task now. Save makes the change, and its next task starts with it."
+For a live worker, the window does not show **When** and does not say "now" in these cases:
+
+- The selection has no change or is not ready.
+- The preview fails, or the worker cannot move.
+- The server cannot read the worker.
+- The selection changes the program while a different move of the worker is open.
+- The selection changes the account while a program change of the worker is open.
+
+For a live worker, the window keeps **When** or the line of the last preview while the next preview loads.
+
 The window shows only the accounts of the selected program.
 When you select the other program, the window selects the account that the role uses for that program.
 You can select any account in the selected program with capacity for the model.

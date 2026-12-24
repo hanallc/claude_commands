@@ -7051,7 +7051,7 @@ const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 let submitReply, failSubmit='', runs=[];
 const queuedProfiles=[], timedSaves=new Set();
-let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={}, nextTask=false;
+let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={}, changeStart='now';
 let releaseMoveData, failMoveData=false;
 let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
@@ -7063,7 +7063,7 @@ function getRows({scope,target}){
    desired_profile:target.profile || (target.remove_override ?
     roles.find(role=>role.role===member.role).profile : member.profile),
    actual_account:member.account,desired_account:target.account || member.account,
-   eligible:true,reason:'',revision:'fixture-revision',...(nextTask ? {next_task:true} : {}),
+   eligible:true,reason:'',revision:'fixture-revision',change_start:changeStart,
   }));
  // The server gives one role row when no session moves with the role.
  return rows.length || !scope.role ? rows : [{member_id:'role:'+scope.role,name:scope.role,actual_profile:'',
@@ -7384,7 +7384,7 @@ window.fetch=async(path,options)=>{
   releaseMoveData();await flush();
   const target=document.querySelector('[data-role-toggle=impl]');
   if(target.getAttribute('aria-expanded')!=='true') target.click();
-  nextTask=true;
+  changeStart='next task';
   await open('worker-1');
   check(!promises(),'Promise no time before the preview.');
   await pick('opus');
@@ -7394,16 +7394,51 @@ window.fetch=async(path,options)=>{
   check(!promises() && hint()==='Save moves gomez/impl to Claude · opus · high · claude3.','Do not promise now: '+hint());
   field('[name=target][value=claude2]').click();await flush();
   check(shown(note()) && !promises(),'Keep the line when the account changes.');
+  await pick('sol');
+  check(!shown(note()) && hint()==='There are no changes to save.','Remove the line for the current model: '+hint());
+  await pick('opus');
+  check(shown(note()),'Show the line again for a new model.');
   field('[data-move-cancel]').click();
   await open('worker-1','remove');
   check(note().textContent===line && !promises(),'Show the line for Remove.');
   field('[data-move-cancel]').click();
-  nextTask=false;
+  changeStart='not known';
+  await open('worker-1');await pick('opus');
+  check(!shown(note()) && !promises() && hint()==='Save moves gomez/impl to Claude · opus · high · claude3.',
+   'Promise no time for a worker that the server cannot read: '+hint());
+  field('[data-move-cancel]').click();
+  changeStart='now';
   await open('producer-1');await pick('sol');
   check(!shown(note()) && promises(),'A producer changes now.');
   field('[data-move-cancel]').click();
   await open('worker-1');await pick('opus');
   check(!shown(note()) && promises(),'A worker with a task changes now.');
+  const readPreview=moveEndpoint.preview_move;
+  for(const start of ['now','next task']){
+   changeStart=start;
+   field('[name=target][value=claude1]').click();await flush();
+   check(shown(field('[data-move-when]'))===(start==='now') && shown(note())===(start==='next task'),'Show the start: '+start);
+   delayPreview=true;
+   await pick(start==='now' ? 'sonnet' : 'opus');
+   check(previews.length===1 && field('[data-move-submit]').disabled && shown(field('[data-move-when]'))===(start==='now') &&
+    shown(note())===(start==='next task'),'Keep the start while a preview loads: '+start);
+   delayPreview=false;previews.pop()();await flush();
+   check(!field('[data-move-submit]').disabled && shown(field('[data-move-when]'))===(start==='now') &&
+    shown(note())===(start==='next task'),'Show the start of the new preview: '+start);
+   moveEndpoint.preview_move=async()=>{throw new Error('Fixture preview failed.');};
+   field('[name=target][value=claude2]').click();await flush();
+   check(shown(field('[data-move-error]')) && !shown(note()) && !promises(),'Promise no time after a failed preview: '+start);
+   moveEndpoint.preview_move=readPreview;
+  }
+  moveEndpoint.preview_move=async fields=>{
+   const result=await readPreview(fields);
+   result.members[0].eligible=false;
+   return result;
+  };
+  field('[name=target][value=claude1]').click();await flush();
+  check(hint()==='No member can move.' && !shown(note()) && !shown(field('[data-move-when]')),
+   'Promise no start for a worker that cannot move: '+hint());
+  moveEndpoint.preview_move=readPreview;
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();

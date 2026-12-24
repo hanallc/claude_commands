@@ -4465,12 +4465,11 @@ function pilotLiveMemberRows(){
   return row;
  });
 }
-function showMoveCapacityNote(message=''){
- const note=moveForm.querySelector('[data-move-capacity-note]');
- note.textContent=message;note.hidden=!message;
+function liveWorker(member){
+ return Boolean(member?.live) && member.group==='workers';
 }
-function showMoveTaskNote(message=''){
- const note=moveForm.querySelector('[data-move-task-note]');
+function showMoveNote(selector,message=''){
+ const note=moveForm.querySelector(selector);
  note.textContent=message;note.hidden=!message;
 }
 function showPilotReset(){
@@ -4511,8 +4510,7 @@ function refreshPilotMove(){
  moveTargets=pilotMoveTargets().filter(([label])=>!live || pilotAccountFamily(label)===targetFamily);
  moveForm.querySelector('[data-move-unavailable]').hidden=true;
  moveForm.querySelector('[data-move-instructions]').hidden=false;
- // The preview tells if a live worker has a task. Before that, the window promises no time.
- moveWhen.hidden=Boolean(scope.profile_key) || Boolean(member?.live) && member.group==='workers' && pilotEntry.nextTask!==false;
+ if(!liveWorker(member)) moveWhen.hidden=Boolean(scope.profile_key);
  moveWhen.disabled=false;
  const showTiming=!member?.live && !scope.profile_key && entry!=='remove' && Boolean(profile);
  if(!showTiming) moveWhenChoice('now').checked=true;
@@ -4531,7 +4529,7 @@ function refreshPilotMove(){
  const ready=moveEndpoint.capacity[targetFamily+':'+pilotModelKey] ?? [];
  const compatible=new Set(ready.map(choice=>choice.label));
  const scheduled=pilotEntry.timing!=='now';
- const worker=member?.live && member.group==='workers' && targetFamily==='codex';
+ const worker=liveWorker(member) && targetFamily==='codex';
  if(worker) moveTargets=workerChoices(member,moveTargets,ready);
  const canRun=label=>member?.live ? compatible.has(label || member.account) :
   !profile || pilotEntry.retry?.target.account===label ||
@@ -4551,7 +4549,7 @@ function refreshPilotMove(){
  }));
  showPilotReset();
  if(profile && !moveChoices.querySelector(':checked')) pilotEntry.account=undefined;
- showMoveCapacityNote(field.hidden ? '' : !choices.length ? 'No target account is available.' :
+ showMoveNote('[data-move-capacity-note]',field.hidden ? '' : !choices.length ? 'No target account is available.' :
   (profile || member?.live) && !choices.some(([label])=>canRun(label)) ?
    moveEndpoint.capacity_error || 'No account has capacity for this model.' : '');
  void previewMove();
@@ -4566,6 +4564,13 @@ function profileWhen(){
  return null;
 }
 
+// The start is the change_start of the preview. Without a start, the window promises no time.
+function showWorkerStart(start=''){
+ const member=pilotEntry.member;
+ if(!liveWorker(member)) return;
+ moveWhen.hidden=start!=='now';
+ showMoveNote('[data-move-task-note]',start==='next task' ? member.name+' has no task now. Save makes the change, and its next task starts with it.' : '');
+}
 function sessionCount(count){return count+(count===1 ? ' session' : ' sessions');}
 function describePilotMove(preview){
  const {members,target}=preview, destination=members[0];
@@ -4575,17 +4580,14 @@ function describePilotMove(preview){
  const subject=pilotEntry.member ? name : rows.length+' '+name;
  const account=target.account;
  const profile=profileDisplay(destination?.desired_profile ?? '').join(' · ');
- const nextTask=Boolean(destination?.next_task);
- if(pilotEntry.member?.live && pilotEntry.member.group==='workers'){
-  pilotEntry.nextTask=nextTask;moveWhen.hidden=nextTask;
-  showMoveTaskNote(nextTask ? name+' has no task now. Save makes the change, and its next task starts with it.' : '');
- }
+ const startsNow=!liveWorker(pilotEntry.member) || destination?.change_start==='now';
+ showWorkerStart(destination?.eligible ? destination.change_start : '');
  const noChange=unchangedRoleAccount(preview);
  const when=profileWhen();
  const measure=when?.measure==='fable' ? 'Fable' : 'all models';
  const timing=when?.reset ? ' when '+account+' resets' :
   when?.source ? ' when '+when.source+' has '+when.percent+'% left of '+measure :
-  !nextTask && target.profile && !pilotEntry.scope.profile_key ? ' now' : '';
+  startsNow && target.profile && !pilotEntry.scope.profile_key ? ' now' : '';
  let invalid='';
  if(when?.reset==='') invalid='The account has no known reset time.';
  if(when?.source && (!movePercent.validity.valid || !/^(claude|codex)[1-9][0-9]*$/.test(when.source)))
@@ -4597,7 +4599,7 @@ function describePilotMove(preview){
   (rows.length ? ' and restarts '+sessionCount(rows.length) : '')+' on '+account+timing+'.'+
   (pilotEntry.role.group==='workers' && preview.actual_account!==undefined && account!==preview.actual_account ?
    ' The account changes for all four worker rows.' : '');
- else if(account && !target.profile) moveHint.textContent='Save moves '+subject+' to '+account+(nextTask ? '.' : ' now.');
+ else if(account && !target.profile) moveHint.textContent='Save moves '+subject+' to '+account+(startsNow ? ' now.' : '.');
  else{
   const action=target.remove_override ? 'Save removes the override for '+name+' and uses ' :
    rows.length ? 'Save moves '+subject+' to ' : 'Save sets '+name+' to ';
@@ -4663,6 +4665,8 @@ async function previewMove(){
  const selection=pilotSelection();
  const {profileMembers,scope,liveRole}=pilotEntry;
  moveDraft=null;moveError.hidden=true;
+ // The start of a live worker stays until the next preview replaces it.
+ if(selection.unchanged || !selection.ready) showWorkerStart();
  // The names of a live role stay until the next preview replaces them.
  if(!liveRole || selection.unchanged || !selection.ready) movePreview.hidden=true;
  if(!liveRole && !scope.profile_key && !roleAccountMove(selection)){
@@ -4718,6 +4722,7 @@ async function previewMove(){
   movePreviewRows.scrollTop=0;
  }catch(error){
   if(sequence!==movePreviewRequest) return;
+  showWorkerStart();
   movePreview.hidden=movePreview.hidden || liveRole;
   moveError.textContent=error.message || 'The preview could not be read.';
   moveError.hidden=false;
@@ -4943,7 +4948,7 @@ function showAccountMove(){
  const source=moveForm.querySelector('[data-move-source]');
  source.textContent=account;source.style.color=color ?? '';
  moveChoices.replaceChildren();
- showMoveCapacityNote();
+ showMoveNote('[data-move-capacity-note]');
  for(const field of moveForm.querySelectorAll('fieldset:not([data-pilot-fields])')){
   field.hidden=unavailable;field.disabled=field.hidden;
  }
@@ -4992,10 +4997,11 @@ function openMoveDialog(button){
  moveDialog.removeAttribute('data-profile-mode');
  moveDialog.removeAttribute('data-profile-fable');
  movePreview.hidden=true;
- showMoveCapacityNote();showMoveTaskNote();
+ showMoveNote('[data-move-capacity-note]');showMoveNote('[data-move-task-note]');
  pilotFields.hidden=true;pilotFields.disabled=true;
  if(entry || accountRole){
   configurePilotMove(button,accountRole);
+  showWorkerStart();
   refreshPilotMove();
  }else showAccountMove();
  moveDialog.showModal();positionMoveDialog();

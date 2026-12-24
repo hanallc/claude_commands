@@ -317,11 +317,11 @@ done
         self.assert_ok(self.default_models("unit", "gpt-b:high"))
         self.assertEqual(self.value("roles", "unit"), "codex:gpt-b:high, claude:opus:high")
 
-    def test_default_models_family_sweep_reports_retained_directors(self) -> None:
+    def test_default_models_family_sweep_keeps_a_role_without_a_pair_of_that_family(self) -> None:
         result = self.default_models("codex")
         self.assert_ok(result)
         for key in ("unit", "showrunner"):
-            self.assertIn(f"# kept [roles] {key} on claude:", result.stdout)
+            self.assertIn(f"# kept [roles] {key} on claude: no codex pair for {key}\n", result.stdout)
             self.assertEqual(self.value("roles", key), "claude:opus:high")
 
 

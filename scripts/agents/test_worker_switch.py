@@ -248,6 +248,18 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertEqual(self.current(source).current_session, source.current_session)
         self.assertIn(f"worker.{source.id}=codex:gpt-test:high", self.registry.read_text())
 
+    def change_start(self, row: staff.StaffRow, name: str, target: moves.ProfileMoveTarget) -> object:
+        """Read when the Accounts page says that this change starts."""
+        ready = accounts.PickReason(target.account or "claude1", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        capacity = accounts.ProfileAccountCapacity(ready.label, (ready,))
+        chosen = {key: value for key, value in (("profile", target.model), ("account", target.account)) if value}
+        with patch.object(accounts, "profile_account_capacity", return_value=capacity):
+            reply = console.accounts_move(console.accounts_move_request({
+                "action": "preview", "scope": {"group": "workers", "member": row.id}, "target": chosen, "request_id": name}))
+        [member] = cast(list[dict[str, object]], reply["members"])
+        self.assertTrue(member["eligible"], member)
+        return member["change_start"]
+
     def test_the_accounts_preview_tells_only_a_change_that_waits_for_the_next_task(self) -> None:
         row = self.worker("claude", open_task=False)
         world = self.fixture.world
@@ -256,15 +268,9 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         account = moves.ProfileMoveTarget("", "", "claude2")
 
         def waits(name: str, target: moves.ProfileMoveTarget) -> bool:
-            ready = accounts.PickReason(target.account or "claude1", accounts.NoWindow(), accounts.NoWindow(), "ready")
-            capacity = accounts.ProfileAccountCapacity(ready.label, (ready,))
-            chosen = {key: value for key, value in (("profile", target.model), ("account", target.account)) if value}
-            with patch.object(accounts, "profile_account_capacity", return_value=capacity):
-                reply = console.accounts_move(console.accounts_move_request({
-                    "action": "preview", "scope": {"group": "workers", "member": row.id}, "target": chosen, "request_id": name}))
-            [member] = cast(list[dict[str, object]], reply["members"])
-            self.assertTrue(member["eligible"], member)
-            return member.get("next_task", False) is True
+            start = self.change_start(row, name, target)
+            self.assertIn(start, (console.ChangeStart.NOW, console.ChangeStart.NEXT_TASK))
+            return start == console.ChangeStart.NEXT_TASK
 
         with self.connected(row):
             self.assertTrue(waits("program", program))
@@ -276,6 +282,26 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertTrue(waits("closed-effort", effort))
             _ = self.fixture.dispatch(row, status="active")
             self.assertFalse(waits("open-task", program))
+
+    def test_the_accounts_preview_gives_no_start_for_a_worker_that_it_cannot_read(self) -> None:
+        row = self.worker("claude", open_task=False)
+        with self.connected(row), patch.object(worker_switch, "saves_setting_only", side_effect=OSError("Fixture run.")):
+            start = self.change_start(row, "unread", moves.ProfileMoveTarget("codex:gpt-test:high", "", "codex1"))
+        self.assertEqual(start, console.ChangeStart.NOT_KNOWN)
+
+    def test_the_accounts_preview_promises_no_next_task_during_an_open_move(self) -> None:
+        row = self.worker("claude", open_task=False)
+        program = moves.ProfileMoveTarget("codex:gpt-test:high", "", "codex1")
+        account = moves.ProfileMoveTarget("", "", "claude2")
+        request = moves.MemberMoveRequest("older-operation", "fixture-revision", "codex1", moves.ProfileFamilyMove.SWITCH)
+        with self.connected(row):
+            self.assertEqual(self.change_start(row, "no-claim", program), console.ChangeStart.NEXT_TASK)
+            _ = moves.queue_member_move(row.id, request)
+            claim = moves.admit_member_move(row.id, request, "fixture-revision", previous=moves.NoAdmittedMemberMove.NONE,
+                                            source_account="claude1")
+            self.assertIsInstance(claim, moves.MemberMoveClaim)
+            self.assertEqual(self.change_start(row, "open-claim", program), console.ChangeStart.NOT_KNOWN)
+            self.assertEqual(self.change_start(row, "open-claim-account", account), console.ChangeStart.NOT_KNOWN)
 
     @contextmanager
     def new_split(self) -> Generator[list[herdr.SplitPane]]:
@@ -300,7 +326,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         with patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(account, (ready,))):
             preview = console.accounts_move(console.accounts_move_request({**move, "action": "preview"}))
             [shown] = cast(list[dict[str, object]], preview["members"])
-            self.assertEqual((shown["eligible"], shown.get("next_task")), (True, True), shown)
+            self.assertEqual((shown["eligible"], shown["change_start"]), (True, console.ChangeStart.NEXT_TASK), shown)
             reply = console.accounts_move(console.accounts_move_request(
                 {**move, "action": "submit", "preview_id": preview["preview_id"]}))
         [saved] = cast(list[dict[str, object]], reply["members"])
