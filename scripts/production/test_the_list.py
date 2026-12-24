@@ -46,7 +46,7 @@ from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import list_records, list_settings, plan_state, producer_map, readiness, unrouted_alert
 from scripts.production.list_records import ItemState, ItemType, NoStep, StepStarted, WorkStep, shown_step
-from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, new_records, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
 from scripts.review_links import list_question_delivery
@@ -5845,6 +5845,45 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                                producer=MORTY.id, unit="", source="nate")
             row, = the_list.handoff_list_records({report.evidence_key})
         self.assertEqual(row.item.number, destination.number)
+
+    def test_a_change_task_keeps_the_handoff_index_current(self) -> None:
+        _ = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+            saved = the_list.change_task("Show the margin", RUNNER.id, list_exchange.Nate.USER, "runner/C{}".format,
+                                         lambda item: item, 0, merge="a" * 40, check="Open the page", live=False)
+            self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+        self.assertEqual(list_records.load(MORTY.id, saved.item.id).reviews, saved.item.reviews)
+
+    def test_a_record_number_keeps_the_handoff_index_current(self) -> None:
+        first = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+            destination = the_list.reserve_record_number(MORTY.id, self.root / "reservation.json")
+            self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+        self.assertEqual(destination, list_destination.ListDestination(MORTY.id, first.number + 1))
+
+    def test_the_number_of_a_moved_efficiency_keeps_the_handoff_index_current(self) -> None:
+        """The row write of the move makes the index old on purpose, so the index is read before that write."""
+        _ = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        key = "efficiency/ledger.md/0"
+        report = list_records.ListReport(list_records.ReportKind.EFFICIENCY, key, "Save tokens")
+        details: new_records.EfficiencyDetails = {"night": "", "scope": "", "kind": "", "gain": "", "source_unit": "",
+                                                  "source_report": ""}
+        identity, _, save = the_list.prepare_efficiency_item(MORTY.id, RUNNER.id, report, details, ())
+        write = record_store.NumberedRecords.write
+
+        def read_then_write(store: record_store.NumberedRecords, record: str, fields: dict[str, str], body: str) -> None:
+            with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+                self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+            write(store, record, fields, body)
+
+        with patch.object(record_store.NumberedRecords, "write", autospec=True, side_effect=read_then_write) as written:
+            save()
+        written.assert_called_once()
+        row, = the_list.handoff_list_records({key})
+        self.assertEqual(row.item.id, identity)
 
     def test_a_report_filing_decodes_only_the_rows_that_name_the_report(self) -> None:
         others = [self.add(f"Other item {number}").id for number in range(3)]

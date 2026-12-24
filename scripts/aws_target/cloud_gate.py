@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
-from functools import cache
+from functools import cache, partial
 import gzip
 import json
 from math import ceil, nextafter
@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import sqlite3
 import stat
 from statistics import median
@@ -31,7 +32,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import zlib
-from typing import Final, Literal, cast, final, get_args
+from typing import Final, Literal, TextIO, cast, final, get_args
 
 from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, launch_watch, ledger,
     machines, run_cost, s3_presign)
@@ -127,6 +128,7 @@ class RegionalLiveSpotRead:
 
 # The downloaded box result; outcome.json names this file and holds no second copy.
 RESULT_FILE = 'remote-result.json'
+RESULT_READ_CHARACTERS = 256 * 1024
 GATE_SOURCE_UPLOAD_LOCK = 'cloud-gate-source-upload.lock'
 GATE_REQUEST_EXPIRED_BEFORE_LAUNCH = 'The gate request expired before launch'
 NO_SCALER_RESULT = 'The scaler service has no final result'
@@ -267,7 +269,141 @@ def save(path: Path, row: dict[str, object]) -> None:
     write_text_atomic(path, json.dumps(row, sort_keys=True) + '\n')
 
 
-def read_guest_result(path: Path, limit: int = 512 * 1024 * 1024) -> dict[str, object]:
+@final
+class _GateResultReader:
+    """Decode a gate result one row at a time. Leave out the test output and the module records.
+
+    The outputs and the records are most of the file. Each row is decoded, so a damaged row is an error.
+    """
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream: TextIO = stream
+        self._text: str = ''
+        self._at: int = 0
+        self._decoder: json.JSONDecoder = json.JSONDecoder()
+
+    def read(self) -> dict[str, object]:
+        gate = {'jobs': partial(self._rows, _job_without_output), 'executions': partial(self._rows, _job_without_output)}
+        record = {'modules': partial(self._rows, None)}
+        result = ledger.mapping(self._object({'gate': partial(self._object, gate), 'record': partial(self._object, record)}))
+        if self._next():
+            raise ValueError('The cloud gate result has data after its end')
+        return result
+
+    def _fill(self) -> bool:
+        # A longer read each time keeps the decode of one long row linear.
+        more = self._stream.read(max(RESULT_READ_CHARACTERS, len(self._text) - self._at))
+        self._text = self._text[self._at:] + more
+        self._at = 0
+        return bool(more)
+
+    def _next(self) -> str:
+        """Return the next character that is not a space. Return no text at the end."""
+        while True:
+            while self._at < len(self._text):
+                if (character := self._text[self._at]) not in ' \t\r\n':
+                    return character
+                self._at += 1
+            if not self._fill():
+                return ''
+
+    def _take(self, expected: str) -> str:
+        character = self._next()
+        if not character or character not in expected:
+            raise ValueError(f'The cloud gate result is damaged: expected {" or ".join(expected)}')
+        self._at += 1
+        return character
+
+    def _value(self) -> object:
+        _ = self._next()
+        while True:
+            damage: json.JSONDecodeError | None = None
+            try:
+                value, end = cast(tuple[object, int], self._decoder.raw_decode(self._text, self._at))
+            except json.JSONDecodeError as error:
+                damage = error
+            else:
+                # A number can continue in the next read, also after a point or an exponent mark.
+                if end < len(self._text) and self._text[end] in ' \t\r\n,:]}':
+                    self._at = end
+                    return value
+            if not self._fill():
+                raise ValueError('The cloud gate result is damaged or incomplete') from damage
+
+    def _object(self, readers: Mapping[str, Callable[[], object]]) -> object:
+        if self._next() != '{':
+            return self._value()
+        self._at += 1
+        fields: dict[str, object] = {}
+        if self._next() == '}':
+            self._at += 1
+            return fields
+        while True:
+            key = self._value()
+            if not isinstance(key, str):
+                raise ValueError('The cloud gate result is damaged: expected a field name')
+            _ = self._take(':')
+            fields[key] = readers.get(key, self._value)()
+            if self._take(',}') == '}':
+                return fields
+
+    def _rows(self, keep: Callable[[object], object] | None) -> object:
+        if self._next() != '[':
+            return self._value()
+        self._at += 1
+        kept: list[object] = []
+        if self._next() == ']':
+            self._at += 1
+            return kept
+        while True:
+            row = self._value()
+            if keep is not None:
+                kept.append(keep(row))
+            if self._take(',]') == ']':
+                return kept
+
+
+def _job_without_output(value: object) -> object:
+    """Keep the fields that prove one job. Leave out its output and its test times."""
+    if not isinstance(value, dict):
+        return value
+    row = cast(dict[str, object], value)
+    if 'output' in row:
+        row['output'] = ''
+    if isinstance(times := row.get('times'), dict):
+        row['times'] = {key: field for key, field in cast(dict[str, object], times).items() if key in ('tests_run', 'reason')}
+    return row
+
+
+def read_gate_result(path: Path) -> dict[str, object]:
+    """Read the fields that prove a gate result. The file keeps the outputs and the records."""
+    with path.open(encoding='utf-8') as stream:
+        return _GateResultReader(stream).read()
+
+
+def save_result_receipt(path: Path, received_at: float) -> None:
+    """Add the receipt time to a saved result without a decode of the result."""
+    with (path.open('rb') as source,
+          prepared_replacement(path, b'', mode=stat.S_IMODE(os.fstat(source.fileno()).st_mode)) as pending):
+        with pending.open('r+b') as target:
+            shutil.copyfileobj(source, target)
+            end = target.tell()
+            while end and (target.seek(end - 1), target.read(1))[1] in b' \t\r\n':
+                end -= 1
+            _ = target.seek(max(0, end - 1))
+            if target.read(1) != b'}':
+                raise ValueError('The saved cloud gate result has no end')
+            _ = target.seek(end - 1)
+            _ = target.write(f', "result_received_at": {json.dumps(received_at)}}}\n'.encode())
+            _ = target.truncate()
+            target.flush()
+            os.fsync(target.fileno())
+        _ = pending.replace(path)
+        sync_folder(path.parent)
+
+
+def read_guest_result(path: Path, limit: int = 512 * 1024 * 1024, *,
+                      decode: Callable[[Path], dict[str, object]] = read) -> dict[str, object]:
     """Read legacy JSON or a gzip stream. Keep the local result in JSON for recovery.
 
     >>> with TemporaryDirectory() as directory:
@@ -285,7 +421,7 @@ def read_guest_result(path: Path, limit: int = 512 * 1024 * 1024) -> dict[str, o
     """
     with path.open('rb') as source:
         if source.peek(2)[:2] != b'\x1f\x8b':
-            return read(path)
+            return decode(path)
         mode = stat.S_IMODE(os.fstat(source.fileno()).st_mode)
         with prepared_replacement(path, b'', mode=0o600) as pending:
             try:
@@ -301,7 +437,7 @@ def read_guest_result(path: Path, limit: int = 512 * 1024 * 1024) -> dict[str, o
                     os.fsync(target.fileno())
             except (gzip.BadGzipFile, EOFError, zlib.error) as error:
                 raise ValueError('Invalid compressed cloud gate result') from error
-            result = ledger.mapping(cast(object, json.loads(pending.read_text(encoding='utf-8'))))
+            result = decode(pending)
             _ = pending.replace(path)
             sync_folder(path.parent)
             return result
@@ -898,14 +1034,18 @@ class GateStartupUnmeasured:
 
 
 def _gate_history() -> sqlite3.Connection:
-    """Open the newest complete index with the gate tables.
+    """Open the current index, else the newest older complete one with the same gate tables.
 
     A schema change starts a rebuild of about one hour. The older complete index keeps the times in that hour.
+    With no such index, the callers have no known times.
     """
-    path = buildlog_index.complete_gate_index_in(store.root())
-    if not isinstance(path, Path):
-        raise sqlite3.OperationalError('No complete build log index has the gate tables')
-    return sqlite3.connect(buildlog_index.read_only_path_uri(path), uri=True)
+    def newest() -> Path:
+        path = buildlog_index.complete_gate_index_in(store.root())
+        if not isinstance(path, Path):
+            raise sqlite3.OperationalError('No complete build log index has the gate tables')
+        return path
+
+    return buildlog_index.open_selected(newest)
 
 
 def gate_startup_seconds(directory: Path, now: float, window_seconds: int) -> float | GateStartupUnmeasured:
@@ -2829,7 +2969,8 @@ class GateWorker:
                     if self.download(bucket, result_key, pending):
                         received_at = self.clock()
                         try:
-                            result = read_guest_result(pending)
+                            # A paired result is saved again, and a Cargo result is small: both keep the whole read.
+                            result = read_guest_result(pending, decode=read_gate_result if python_gate(request) else read)
                         except (ValueError, KeyError, TypeError) as error:
                             raise GateMachineLost(str(error)) from error
                         _ = pending.replace(folder / RESULT_FILE)
@@ -2863,8 +3004,8 @@ class GateWorker:
                 poll.result_seen_at = int(received_at)
                 if not paired and 'result_put_started_at' in result:
                     try:
-                        save(folder / RESULT_FILE, {**result, 'result_received_at': received_at})
-                    except OSError as error:
+                        save_result_receipt(folder / RESULT_FILE, received_at)
+                    except (OSError, ValueError) as error:
                         with suppress(OSError):
                             detail = ' '.join(str(error).split())
                             print(f'Cannot save the cloud gate result receipt. {detail}',

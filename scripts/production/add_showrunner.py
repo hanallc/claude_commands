@@ -44,7 +44,7 @@ from scripts.herdr import herdr_types
 from scripts.lib import conf, models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.agents.remote import local_machine
-from scripts.agents import member_launch
+from scripts.agents import code_mode, member_launch
 from scripts.production.staff_sources import ensure_staff_showrunner as ensure_staff_showrunner
 
 from scripts.production import showrunners
@@ -90,6 +90,7 @@ class NoEndingTab:
 
 EndingTab = EndingUnitTab | NoEndingTab
 NO_ENDING_TAB = NoEndingTab()
+NO_CODE_MODE = staff.NoCodeMode()
 
 
 @dataclass(frozen=True)
@@ -296,7 +297,8 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
            test_role: bool = False, receipt_caller: str = "",
            bind_recipient: Callable[[herdr.ClaimedPromptRecipient], None] | None = None,
            before_type: Callable[[], None] | None = None,
-           opening_receipt: herdr.PromptSubmitted | None = None) -> herdr.PromptSubmitOutcome:
+           opening_receipt: herdr.PromptSubmitted | None = None,
+           mode: staff.CodeMode | staff.NoCodeMode = NO_CODE_MODE) -> herdr.PromptSubmitOutcome:
     """Start once and prove the opening prompt reached this showrunner's transcript."""
     from scripts.accounts import accounts
     from scripts.message import sessions
@@ -366,13 +368,15 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     from scripts.agents.launch_names import LaunchNames
 
     name = LaunchNames.read().name(session_id, child.name)
-    arguments.extend(["--remote-control", name, "-n", name,
+    arguments.extend([*code_mode.launch_form(mode, name, remote_control=True),
                       *models_registry.compact_window_arguments("showrunner", configuration=configuration,
                           instance=child.name),
                       "--settings", '{"disableAgentView": true}'])
     environment = {"ENABLE_TOOL_SEARCH": "true"}
     environment.update(named_account_environment(selected.dir))
     environment.update(retained_environment)
+    environment = code_mode.launch_environment(mode, environment)
+    code_mode.ensure_launch(environment)
     host = herdr.shared_session()
     _ = herdr.start_server(host, 90_000)
     launched = herdr.launch_agent(host, child.name, name, str(cwd),
@@ -482,6 +486,8 @@ def _main(argv: list[str], parent_source: Parent) -> int:
         test_role = role_owner is not None and development_roles.is_test_kind(role_owner.kind)
         profile = showrunner_profile(child.name, owner, record, configuration)
         family = profile.settings.kind
+        mode = (code_mode.start_mode("showrunner", configuration) if family == "claude" and resume is None
+                else NO_CODE_MODE)
         if family == "codex":
             if cast(str, args.config_dir):
                 raise Refusal("a Codex showrunner uses the numbered workers account")
@@ -632,6 +638,8 @@ def _main(argv: list[str], parent_source: Parent) -> int:
         try:
             admitted = ensure_staff_showrunner(child, receipt_caller, runtime_id=native)
             _ = staff.publish_owner(admitted, native, family, local_machine(), started_at=identity.started_at)
+            if isinstance(mode, staff.CodeMode):
+                _ = staff.set_code_mode(admitted.id)
         finally:
             admitted = staff.initial_snapshot().by_current_session(native)
             if admitted is not None:
@@ -668,7 +676,7 @@ def _main(argv: list[str], parent_source: Parent) -> int:
             outcome = launch(child, model, effort, resume, where, selected,
                              identity=identity, before_prompt=published, configuration=configuration, profile=profile,
                              bind_recipient=bind_recipient, before_type=remember_attempt, opening_receipt=opening_receipt,
-                             **launch_options)
+                             mode=mode, **launch_options)
         if recorded_attempt and outcome.state == "not_sent":
             write_attempt(False)
     except herdr.AgentNotReady as error:

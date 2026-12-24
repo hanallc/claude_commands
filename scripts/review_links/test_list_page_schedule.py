@@ -676,7 +676,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                     self.assertIn(card, detail)
                     positions.append(detail.index(card))
                 self.assertEqual(positions, sorted(positions))
-        with patch.object(review_items, "read", return_value=[
+        with patch.object(review_page, "read_requested_list_reviews", return_value=[
                 replace(review, state=review_items.ReviewState.DONE) for review in reviews]) as read:
             refreshed = self.render_card_fixture(root).decode()
         read.assert_called_once()
@@ -706,7 +706,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             review_items.ReviewTimes(NOW, NOW), (), (), source)
         _ = the_list.link(MORTY.id, item.id, (ready.key,), source="morty")
         parked = the_list.park(MORTY.id, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
-        with (patch.object(review_items, "read", return_value=[ready]) as read,
+        with (patch.object(review_page, "read_requested_list_reviews", return_value=[ready]) as read,
               patch.object(the_list, "_save", side_effect=OSError("The store is read-only.")) as save):
             before = self.render_card_fixture(root, include_counts=False).decode()
             self.assertIn("Parked until delivered", before)
@@ -718,7 +718,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
 
     def test_unlinked_rows_do_not_read_the_review_stores(self) -> None:
         _ = self.add("Work without reviews")
-        with patch.object(review_items, "read", side_effect=AssertionError("No review read is needed")) as read:
+        with patch.object(review_page, "read_requested_list_reviews",
+                          side_effect=AssertionError("No review read is needed")) as read:
             body = self.render_card_fixture(self.root / "reviews").decode()
         read.assert_not_called()
         self.assertIn('<strong>Work without reviews</strong>', body)
@@ -740,8 +741,9 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             with self.subTest(key=review.key):
                 item = self.add("Review " + review.key)
                 _ = the_list.link(MORTY.id, item.id, (review.key,), source="morty")
-                with patch.object(review_items, "read", return_value=[ready, done, proposal, efficiency]) as read, patch.object(
-                        list_page, "counts_strip", return_value=""):
+                with (patch.object(review_page, "read_requested_list_reviews",
+                                   return_value=[ready, done, proposal, efficiency]) as read,
+                      patch.object(list_page, "counts_strip", return_value="")):
                     body = self.render_card_fixture(self.root / "reviews").decode()
                 read.assert_called_once()
                 row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('</tbody>', 1)[0]
@@ -1973,7 +1975,10 @@ window.fetch=async url=>{
         changed = the_list.link(MORTY.id, before.id, ("sdlc/C40",), source="morty")
         self.assertNotEqual(list_page.review_version(before), list_page.review_version(changed))
         saved = add_linked(5)
-        answers = [answer(first, same, before), answer(absent, changed, saved)]
+        later = complete_studio_detail(self.linked_review_update(first, "New status")
+                                       + self.linked_review_update(absent, "Status 3")
+                                       + self.linked_review_update(saved, "Status 5"))
+        answers = [answer(first, same, before), answer(absent, changed, saved), later]
         setup = """<script>
 const reads=[];
 window.fetch=url=>String(url).includes('?counts=') ?
@@ -2007,8 +2012,12 @@ window.fetch=url=>String(url).includes('?counts=') ?
   check(done(3) && done(4),'The rows of the read take its answer.');
   check(waits(5),'A row that comes during the read waits after a save.');
   check(reads.length===3,'The waiting row starts the next read.');
-  await answer(ANSWERS[1]);
+  const status3=row(3).querySelector('[data-list-review-summary]').firstChild;
+  await answer(ANSWERS[2]);
   check(done(5) && reads.length===3,'The read after the save completes the row.');
+  check(status(1)==='New status' && !row(1).hasAttribute('data-list-review-version'),'A later answer replaces the status.');
+  check(done(3) && status3===row(3).querySelector('[data-list-review-summary]').firstChild,'The same status keeps its content.');
+  check(done(2),'A row that the later answer does not have keeps its status.');
  }catch(error){failures.push(String(error));}
  const result=document.createElement('p');
  result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
