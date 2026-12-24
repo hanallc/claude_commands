@@ -9174,7 +9174,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
-    def test_a_command_on_the_mac_names_the_fault_and_gives_no_sign_in_step(self) -> None:
+    def test_a_command_on_the_mac_gives_the_same_sign_in_step_as_on_natedev(self) -> None:
         now = datetime.now(timezone.utc)
         self.login_directory("claude2", "ended@example.invalid")
         self.login_directory("claude4", "idle@example.invalid")
@@ -9189,31 +9189,33 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         cache = role_map.role_map_cache_file()
         cache.parent.mkdir(parents=True, exist_ok=True)
         _ = cache.write_text(json.dumps({"at": now.isoformat(), "map": {"groups": {"units": "claude3"}, "workers": "codex2"}}))
+        _ = role_map.groups_file().write_text(json.dumps({"units": "claude3"}))
+        _ = worker_names.migrated_accounts_state(self.home).file.write_text(json.dumps({"workers": "codex2"}))
         sign_in = re.compile(r"login in a terminal|/login|codex login|start a session|sign in|logged-in desktop")
         faults = ("claude2: usage unavailable; login ended at", "claude3: not logged in",
                   "claude4: usage unavailable; no login token")
         destination = accounts.NamedAccount("claude3", accounts.accounts_home() / ".claude3")
-        for on_mac in (False, True):
-            with (patch.object(role_map, "is_role_map_host", return_value=not on_mac),
-                  patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture offline"))):
-                for flags in (("--stored",), ("--stored", "--json")):
-                    with self.subTest(on_mac=on_mac, flags=flags):
-                        code, output, error = self.run_cli("status", *flags)
-                        self.assertEqual((code, error), (0, ""))
-                        for fault in faults:
-                            self.assertIn(fault, output)
-                        self.assertEqual(sign_in.search(output) is None, on_mac, output)
-                if on_mac:
-                    code, output, error = self.run_cli("status")
-                    self.assertEqual((code, error), (0, ""))
-                    self.assertIn("claude3: not logged in", output)
-                    self.assertIsNone(sign_in.search(output), output)
-                with self.subTest(on_mac=on_mac, command="move"):
+        texts: dict[bool, list[list[str]]] = {False: [], True: []}
+        # The live read comes last because it replaces the stored readings.
+        for flags in (("--stored",), ("--stored", "--json"), ()):
+            for on_mac, seen in texts.items():
+                with (self.subTest(on_mac=on_mac, flags=flags),
+                      patch.object(role_map, "is_role_map_host", return_value=not on_mac),
+                      patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture offline"))):
                     refusal = accounts._move_target_sign_in_refusal(destination).reason  # pyright: ignore[reportPrivateUsage]
-                    self.assertIn("claude3 has no sign-in on this machine", refusal)
-                    self.assertEqual(sign_in.search(refusal) is None, on_mac, refusal)
-                steps = accounts.read_status(source=accounts.StoredUsageOnly()).hand_steps
-                self.assertEqual(any(sign_in.search(step) for step in steps), not on_mac)
+                    self.assertIn("claude3 has no sign-in on this machine; sign in first.", refusal)
+                    seen.append([refusal])
+                    if flags:
+                        seen.append(list(accounts.read_status(source=accounts.StoredUsageOnly()).hand_steps))
+                    code, output, error = self.run_cli("status", *flags)
+                    self.assertEqual((code, error), (0, ""))
+                    for fault in faults if flags else faults[1:2]:
+                        self.assertIn(fault, output)
+                    lines = (cast(list[str], cast(dict[str, object], json.loads(output))["problems"])
+                             if "--json" in flags else output.splitlines())
+                    seen.append([line for line in lines if sign_in.search(line)])
+        self.assertTrue(all(texts[False]), texts[False])
+        self.assertEqual(texts[True], texts[False])
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_failed_login_probe_keeps_unknown_and_future_ends_out_of_hand_steps(self) -> None:

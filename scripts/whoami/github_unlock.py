@@ -413,13 +413,8 @@ def main() -> int:
             result = relock()
             print(result.value)
             return 1 if result in (Relock.NO_SETTING, Relock.FAILED) else 0
-        case ["publish"]:
-            result = publish_when_due()
-            if isinstance(result, PeerReadFailed):
-                print(f"GitHub unlock: could not read status from {result.machine}")
-            return 0
         case _:
-            print("Usage: python3 -m scripts.whoami.github_unlock (observe | end | relock | publish)", file=sys.stderr)
+            print("Usage: python3 -m scripts.whoami.github_unlock (observe | end | relock)", file=sys.stderr)
             return 2
 
 

@@ -457,11 +457,6 @@ def is_role_map_host() -> bool:
         return True
 
 
-def local_sign_in_step(step: str) -> str:
-    """Give the sign-in step on natedev only; no text asks nate to sign in on another machine."""
-    return step if is_role_map_host() else "use an account that has a sign-in on this machine"
-
-
 class RemoteCommandRefused(OSError):
     """The host ran the command and supplied its refusal for the caller to report."""
 

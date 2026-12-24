@@ -5,6 +5,7 @@ import io
 import fcntl
 import json
 import os
+import shlex
 import socket
 import subprocess
 import tempfile
@@ -1264,7 +1265,7 @@ class RoleMapTests(unittest.TestCase):
                 (self.home / ".codex1").mkdir()
             with self.subTest(is_set_up=is_set_up):
                 state = "not logged in" if is_set_up else "not set up"
-                step = ("use an account that has a sign-in on this machine"
+                step = (f"CODEX_HOME={shlex.quote(str(self.home / '.codex1'))} codex login"
                         if is_set_up else "run accounts.py setup codex1")
                 with (patch.object(role_map, "ssh_role_map", side_effect=self.remote),
                       patch.object(os, "execvpe") as launch):
@@ -1282,7 +1283,10 @@ class RoleMapTests(unittest.TestCase):
                 (self.home / ".codex1").mkdir()
             with self.subTest(is_set_up=is_set_up):
                 state = "not logged in" if is_set_up else "not set up"
-                claude_step = "" if is_set_up else "; run accounts.py setup claude2"
+                claude_step = (f"run CLAUDE_CONFIG_DIR={shlex.quote(str(self.home / '.claude2'))} claude and /login"
+                               if is_set_up else "run accounts.py setup claude2")
+                codex_step = (f"CODEX_HOME={shlex.quote(str(self.home / '.codex1'))} codex login"
+                              if is_set_up else "run accounts.py setup codex1")
                 with (patch.object(role_map, "ssh_role_map", side_effect=self.remote) as ssh,
                       patch.object(accounts, "_stored_usage", return_value={})):
                     code, output, error = self.cli("status")
@@ -1291,10 +1295,10 @@ class RoleMapTests(unittest.TestCase):
                 self.assertIn("| Folder", output)
                 cause = (f"{self.home / '.claude2'} has no readable sign-in" if is_set_up
                          else "no folder holds this account")
-                self.assertIn(("" if is_set_up else "* ") + f"claude2: {state}; {cause}; affected roles: units, showrunners{claude_step}",
+                self.assertIn(("" if is_set_up else "* ") + f"claude2: {state}; {cause}; affected roles: units, showrunners; {claude_step}",
                               output.splitlines())
-                expected_codex = ("~/.codex1: not logged in; the home has no readable sign-in; affected roles: workers"
-                    if is_set_up else f"* codex1: {state}; no folder holds this account; affected roles: workers; run accounts.py setup codex1")
+                expected_codex = (f"~/.codex1: not logged in; the home has no readable sign-in; affected roles: workers; sign in as codex1 at ~/.codex1; {codex_step}"
+                    if is_set_up else f"* codex1: {state}; no folder holds this account; affected roles: workers; {codex_step}")
                 self.assertIn(expected_codex, output.splitlines())
 
 

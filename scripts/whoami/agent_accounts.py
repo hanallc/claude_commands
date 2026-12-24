@@ -751,7 +751,7 @@ def codex_home() -> Path:
 
 def workers_home() -> Path:
     """Resolve only the authoritative workers account, never the caller's home."""
-    from scripts.accounts.role_map import local_sign_in_step, read_role_map, RoleAccountUnavailable
+    from scripts.accounts.role_map import read_role_map, RoleAccountUnavailable
 
     label = read_role_map().workers
     if not label:
@@ -766,7 +766,7 @@ def workers_home() -> Path:
     if isinstance(selected, CodexHomeHoldingLogin):
         return selected.home
     state = "not logged in" if selected.home.is_dir() else "not set up"
-    step = (local_sign_in_step(f"CODEX_HOME={shlex.quote(str(selected.home))} codex login") if selected.home.is_dir()
+    step = (f"CODEX_HOME={shlex.quote(str(selected.home))} codex login" if selected.home.is_dir()
             else f"run accounts.py setup {label}")
     raise RoleAccountUnavailable(f"accounts: workers is on {label}, which is {state} on this machine; {step}")
 
@@ -1182,11 +1182,8 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
                 report.quota_problem = "Weekly quota: not read (stale token; a Claude session on this account refreshes it)"
                 return report
         if not token:
-            from scripts.accounts.role_map import is_role_map_host
-
             report.usage_read_outcome = UsageReadOutcome.NO_LOGIN_TOKEN
-            step = "; start a Claude session on this account" if is_role_map_host() else ""
-            report.quota_problem = f"Weekly quota: not read (no login token{step})"
+            report.quota_problem = "Weekly quota: not read (no login token; start a Claude session on this account)"
             return report
         if not report.email:
             raise RuntimeError("usage login unavailable")

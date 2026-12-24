@@ -334,7 +334,7 @@ No Mac job reads account use, renews a Claude login or completes an account move
 On the Mac, the `account-usage` launchd user agent runs `agent_notes.py usage-only` at login and every 30 seconds.
 Each run saves the GitHub unlock state of the Mac when `github_unlock_remote_read_minutes` has passed since the last save.
 Natedev owns the account notes, quota alerts, login renewal and account moves.
-A command that you type on the Mac still works. Its text gives no sign-in step.
+A command that you type on the Mac still works. It gives the same text as on natedev.
 
 A process that cannot reach login credentials reports `credentials unavailable
 in this session`. This is not a failed usage read: it keeps the last good
@@ -933,11 +933,10 @@ Test roles and dry runs skip probes.
 Both callers store attempts in `~/.local/state/accounts/login_renewals.json`.
 If a probe fails and blocks a move, the usual relay sends the blocked line to the showrunners.
 
-On natedev, status asks you to start a session when the login token is missing or expired and no probe result is available.
-On the Mac, status names the fault and gives no sign-in step.
+Status asks you to start a session when the login token is missing or expired and no probe result is available.
 A generic probe failure shows the probe time and leaves the login state unknown.
 The unknown login state is excluded from the fault count.
-On natedev, status and the Accounts page show `Run <label> login in a terminal.` for a past login end or an explicit probe expiry.
+Status and the Accounts page show `Run <label> login in a terminal.` for a past login end or an explicit probe expiry.
 Status retires an earlier probe expiry when it sees a later login end that is still in the future.
 A queued move refreshes the target after its usage reset under the usual rules.
 If a missing or expired token already blocks the move, the notice shows a login step only when expiry is confirmed.

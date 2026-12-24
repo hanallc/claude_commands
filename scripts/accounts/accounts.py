@@ -1345,7 +1345,7 @@ def _inspect_account_directory(
         if wrong_login:
             problems.append(
                 f"accounts: ~/.claude{_label_number(label)} holds a different login from {label}; "
-                + role_map.local_sign_in_step(claude_login_cli.step(label))
+                + claude_login_cli.step(label)
             )
     if links:
         return AccountDirectoryBrokenLinks(tuple(problems), state_source)
@@ -3276,7 +3276,7 @@ def _claude_role_selection(group: ClaudeGroup, label: str, *,
     state = "not set up" if not set_up else "not logged in" if not signed_in else ""
     if state:
         step = (f"run accounts.py setup {label}" if state == "not set up"
-                else role_map.local_sign_in_step(f"run CLAUDE_CONFIG_DIR={shlex.quote(str(directory))} claude and /login"))
+                else f"run CLAUDE_CONFIG_DIR={shlex.quote(str(directory))} claude and /login")
         inspection = account_directory_readiness(label) if observed is None else observed
         source = inspection.state_source if not isinstance(inspection, MissingPageAccount) else NO_OBSERVED_STATE_CAUSE
         if isinstance(source, NoObservedStateCause):
@@ -5400,9 +5400,8 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
 
 
 def _move_target_sign_in_refusal(destination: NamedAccount) -> MoveRefused:
-    return MoveRefused(f"accounts: {destination.label} has no sign-in on this machine; "
-                       + role_map.local_sign_in_step(
-                           f"sign in first. Run {_claude_login_command(destination.dir)}, then /login"))
+    return MoveRefused(f"accounts: {destination.label} has no sign-in on this machine; sign in first. "
+                       + f"Run {_claude_login_command(destination.dir)}, then /login")
 
 
 def _check_move_target_directory(destination: NamedAccount) -> NamedAccount | MoveRefused:
@@ -8831,17 +8830,6 @@ def is_hand_step(problem: StatusProblem) -> bool:
     return isinstance(problem.cause, ProblemCause) and problem.cause.kind in HAND_STEP_KINDS
 
 
-SIGN_IN_KINDS: frozenset[ProblemKind] = frozenset(("signed out", "wrong login", "identity", "usage"))
-
-
-def _local_status_problem(problem: StatusProblem) -> StatusProblem:
-    """Keep the fault and drop its sign-in step on a machine that is not natedev."""
-    if (role_map.is_role_map_host() or not isinstance(problem.cause, ProblemCause)
-            or problem.cause.kind not in SIGN_IN_KINDS):
-        return problem
-    return replace(problem, step=NoUserStep())
-
-
 def render_status_problem(problem: StatusProblem) -> str:
     if isinstance(problem.cause, ProblemCause) and isinstance(problem.cause.location, McpServerCause):
         line = f"{problem.subject} {problem.wrong}"
@@ -9287,7 +9275,7 @@ def _status_workers_account() -> CodexWorkersAccount:
     if not isinstance(selected, agent_accounts.CodexHomeHoldingLogin):
         kind: ProblemKind = "signed out" if selected.home.is_dir() else "access"
         state = "not logged in" if selected.home.is_dir() else "not set up"
-        step = (role_map.local_sign_in_step(f"CODEX_HOME={shlex.quote(str(selected.home))} codex login") if selected.home.is_dir()
+        step = (f"CODEX_HOME={shlex.quote(str(selected.home))} codex login" if selected.home.is_dir()
                 else f"run accounts.py setup {label}")
         diagnostic = f"accounts: workers is on {label}, which is {state} on this machine; {step}"
         raise AccountsError(diagnostic, source=ObservedStateCause(diagnostic,
@@ -9443,11 +9431,10 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     problems.extend(diagnostics)
     for problem in problems:
         _observe_status_problem(problem)
-    merged = tuple(_local_status_problem(problem) for problem in merge_status_problems(problems))
+    merged = merge_status_problems(problems)
     notes: list[str] = [status_note.StatusNote(render_status_problem(problem),
         login_state_unknown=problem.login_state_unknown, usage_failure=problem.usage_failure) for problem in merged]
-    hand_steps = tuple(render_status_problem(problem) for problem in merged
-                       if is_hand_step(problem) and isinstance(problem.step, ProblemStep))
+    hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
     if local_sessions.claude_registry_unreadable:
         rows = tuple(
             replace(row, models_by_role={}, model_names_by_role={}, role_counts_by_machine={_session_counts_machine(): {}},

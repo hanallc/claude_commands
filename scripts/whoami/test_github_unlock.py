@@ -328,9 +328,7 @@ class GitHubUnlockTests(unittest.TestCase):
         natedev_reply = peer_reply()
         with (patch.object(remote, "local_machine", return_value="old-mac-host"),
               patch.object(remote, "other_machine", return_value="natedev"),
-              patch.object(github_unlock, "datetime", FixtureClock),
-              patch.object(sys, "argv", ["github_unlock.py", "publish"]),
-              redirect_stdout(io.StringIO()) as output):
+              patch.object(github_unlock, "datetime", FixtureClock)):
             for elapsed, reads, checked in ((timedelta(0), 1, timedelta(0)), (timedelta(seconds=30), 0, timedelta(0)),
                                             (timedelta(hours=23, minutes=59), 0, timedelta(0)),
                                             (timedelta(days=1), 1, timedelta(days=1)),
@@ -339,15 +337,14 @@ class GitHubUnlockTests(unittest.TestCase):
                 with (self.subTest(elapsed=elapsed),
                       patch.object(FixtureClock, "now", return_value=FixtureClock.fromtimestamp(at.timestamp(), timezone.utc)),
                       patch.object(subprocess, "run", side_effect=[cache(), natedev_reply] * reads) as run):
-                    self.assertEqual(github_unlock.main(), 0)
+                    self.assertIs(github_unlock.publish_when_due(), github_unlock.PublishResult.COMPLETE)
                     self.assertEqual(run.call_count, 2 * reads)
                     document = cast(dict[str, str], json.loads(saved.read_text()))
                     self.assertEqual(document["checked_at"], (AT + checked).isoformat())
             _ = saved.write_text("{not json")
             with patch.object(subprocess, "run", side_effect=[cache(), subprocess.CompletedProcess(SSH_COMMAND, 255, "", "")]):
                 (self.state / "natedev.attempt").unlink()
-                self.assertEqual(github_unlock.main(), 0)
-        self.assertEqual(output.getvalue(), "GitHub unlock: could not read status from natedev\n")
+                self.assertEqual(github_unlock.publish_when_due(), github_unlock.PeerReadFailed("natedev"))
 
     def test_failed_probe_leaves_cache_unknown(self) -> None:
         with (patch.object(github_unlock, "datetime", FixtureClock),
