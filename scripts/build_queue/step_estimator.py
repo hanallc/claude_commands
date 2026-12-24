@@ -255,40 +255,18 @@ def history_cargo_profile(item: Mapping[str, object], arguments: Sequence[str]) 
     return recorded if isinstance(recorded, str) and recorded else test_cargo_profile(arguments)
 
 
-@dataclass(frozen=True)
-class NormalTestHistory:
-    """The test rows that no evidence shows to be release runs."""
+TestHistory = Literal["normal", "release"]
 
-
-@dataclass(frozen=True)
-class ReleaseTestHistory:
-    """The finished or the stopped test rows of release runs, and the need of a run that has no such row."""
-    runs: Literal["finished", "stopped"]
-    first_need: ExpectedPeak
-
-
-NORMAL_TEST_HISTORY = NormalTestHistory()
-
-TestHistory = NormalTestHistory | ReleaseTestHistory
-
-# The nextest exit statuses of a run that ran its tests: all passed, or some failed.
-# Cargo test gives 101 for a failed test and for a compile error, so 101 does not prove that the tests ran.
+# The exit statuses of a run that ran its tests. Nextest gives 100 when a test failed.
+# Cargo test gives 101 for a failed test and for a compile error, so 101 does not count.
 TESTS_RAN_STATUSES = (0, 100)
 
 
-def release_runs(profile: str, status: object) -> Literal["finished", "stopped", "not_release"]:
-    """Tell which release history holds a test row.
-
-    A release run without a status that proves its tests ran is a stopped run. Its peak is only a lower limit.
-    """
-    if profile != "release":
-        return "not_release"
-    return "finished" if status in TESTS_RAN_STATUSES else "stopped"
-
-
 def in_test_history(profile: str, status: object, tests: TestHistory) -> bool:
-    """Keep the finished release rows, the stopped release rows and all other test rows apart."""
-    return release_runs(profile, status) == (tests.runs if isinstance(tests, ReleaseTestHistory) else "not_release")
+    """Keep release rows apart from all other test rows. A release run that did not finish is in no history."""
+    if profile == "release":
+        return tests == "release" and status in TESTS_RAN_STATUSES
+    return tests == "normal"
 
 
 def release_need_bytes(normal: int, config: MemoryConfig) -> int:
@@ -469,8 +447,7 @@ def expected_peak(repository: Repository, step: str, host: str, now: datetime, r
                   share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE) -> ExpectedPeak:
     """Read the history once and select a fresh or compile promise.
 
-    A release test run reads only release test rows. Without such a row, it uses the normal need with the release headroom.
-    The finished rows set its need. The stopped rows can only raise that need.
+    A release test run reads only finished release rows. Without such a row, it uses the normal need with the release headroom.
     """
     if step == "build":
         return build_expected_peak(repository, shape, host, now, root, first_peak_bytes, share_percent=share_percent)
@@ -483,42 +460,30 @@ def expected_peak(repository: Repository, step: str, host: str, now: datetime, r
     steps = filtered_steps(step) if filtered else (step,)
     history = read_estimate_history(root, host, steps, now)
 
-    def fresh_peak(tests: TestHistory) -> ExpectedPeak | NoFreshHistory:
+    def peak(tests: TestHistory, first_need: ExpectedPeak) -> ExpectedPeak:
         if fresh and step == "nextest" and package:
-            return fresh_test_peak(repository, step, host, now, root, test_threads,
-                                   scope, filters, package, history, tests=tests, share_percent=share_percent)
-        return NoFreshHistory()
-
-    def compile_peak(tests: TestHistory) -> ExpectedPeak:
+            fresh_peak = fresh_test_peak(repository, step, host, now, root, test_threads,
+                                         scope, filters, package, history, tests=tests, share_percent=share_percent)
+            if isinstance(fresh_peak, ExpectedPeak):
+                return fresh_peak
         if filtered:
             return filtered_history_peak(repository, step, host, now, root, test_threads,
-                                         filters, package, history, tests=tests, share_percent=share_percent)
+                                         filters, package, history, tests=tests, first_need=first_need,
+                                         share_percent=share_percent)
         return full_history_peak(repository, step, host, now, root, test_threads,
-                                 scope, package, first_peak_bytes, history, targets=targets,
-                                 tests=tests, share_percent=share_percent)
+                                 scope, package, history, targets=targets, tests=tests, first_need=first_need,
+                                 share_percent=share_percent)
 
-    normal = fresh_peak(NORMAL_TEST_HISTORY)
-    if isinstance(normal, NoFreshHistory):
-        normal = compile_peak(NORMAL_TEST_HISTORY)
+    normal = peak("normal", ExpectedPeak(FILTERED_FLOOR if filtered else first_peak_bytes, "fallback", 0))
     if not release:
         return normal
-    finished_rows = ReleaseTestHistory(
-        "finished", replace(normal, bytes=release_need_bytes(normal.bytes, memory_config())))
-    fresh_finished = fresh_peak(finished_rows)
-    finished = fresh_finished if isinstance(fresh_finished, ExpectedPeak) else compile_peak(finished_rows)
-    stopped_rows = ReleaseTestHistory("stopped", finished)
-    stopped = fresh_peak(stopped_rows)
-    if isinstance(stopped, NoFreshHistory):
-        # Finished fresh rows show the need without a compile, so the compile peak of a stopped run does not apply.
-        stopped = finished if isinstance(fresh_finished, ExpectedPeak) else compile_peak(stopped_rows)
-    return max(finished, stopped, key=lambda peak: peak.bytes)
+    return peak("release", replace(normal, bytes=release_need_bytes(normal.bytes, memory_config())))
 
 
 def full_history_peak(repository: RepositoryIdentity, step: str, host: str, now: datetime,
                       root: Path, test_threads: int | None, scope: TestScope,
-                      package: str, first_peak_bytes: int, history: EstimateHistory, *,
-                      targets: CheckTargets = "named",
-                      tests: TestHistory = NORMAL_TEST_HISTORY,
+                      package: str, history: EstimateHistory, *,
+                      targets: CheckTargets, tests: TestHistory, first_need: ExpectedPeak,
                       share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE) -> ExpectedPeak:
     """Use repository peaks, indexed peaks, then pooled peaks for full runs.
 
@@ -548,8 +513,7 @@ def full_history_peak(repository: RepositoryIdentity, step: str, host: str, now:
             rows.append(item)
     measured = [int(cast(int, item["anon_peak_bytes"]))
                 for item in repository_history(rows, repository)]
-    pooled = ([] if isinstance(tests, ReleaseTestHistory)
-              else [int(cast(int, item["anon_peak_bytes"])) for item in rows])
+    pooled = [int(cast(int, item["anon_peak_bytes"])) for item in rows] if tests == "normal" else []
     if len(measured) >= 5:
         return ExpectedPeak(percentile(measured, share_percent=share_percent), "measured", len(measured))
     peaks: list[int] = []
@@ -587,11 +551,9 @@ def full_history_peak(repository: RepositoryIdentity, step: str, host: str, now:
         if len(pooled) >= 5:
             peak = min(peak, percentile(pooled, share_percent=share_percent))
         return ExpectedPeak(peak, "buildlog", len(peaks))
-    if isinstance(tests, ReleaseTestHistory):
-        return tests.first_need
     if len(pooled) >= 5:
         return ExpectedPeak(percentile(pooled, share_percent=share_percent), "pooled", len(pooled))
-    return ExpectedPeak(first_peak_bytes, "fallback", 0)
+    return first_need
 
 
 def repository_history(rows: Sequence[dict[str, object]],
@@ -790,34 +752,22 @@ def history_arguments(raw: object) -> list[str]:
     return []
 
 
-@dataclass(frozen=True)
-class NextestHistory:
-    """The nextest rows of one repository: the normal rows and the finished release rows."""
-    normal: tuple[dict[str, object], ...]
-    release: tuple[dict[str, object], ...]
-
-
-def nextest_history(path: Path, host: str, repository_key: object, now: datetime) -> NextestHistory:
-    """Read the rows in the history window. The index supplies the arguments of rows without a profile.
-
-    A stopped release run can end early in its test phase, so its row is left out.
-    """
+def nextest_history(path: Path, host: str, repository_key: object, now: datetime
+                    ) -> Mapping[TestHistory, Sequence[dict[str, object]]]:
+    """Read the rows in the history window. The index supplies the arguments of rows without a profile."""
     window = HistoryWindow(host, ("nextest",), now - timedelta(days=HISTORY_DAYS))
     rows = [item for item in anonymous_history_rows(path, window=window) if item.get("host") == host
             and item.get("step") == "nextest" and item.get("repo_identity") == repository_key]
     call_ids = tuple({call_id for item in rows if "cargo_profile" not in item
                       and isinstance(call_id := item.get("call_id"), str) and call_id})
     evidence = index_step_evidence(file_marks.read_path_in(path.parent.parent), host, ("nextest",), call_ids, now)
-    normal: list[dict[str, object]] = []
-    release: list[dict[str, object]] = []
+    histories: dict[TestHistory, list[dict[str, object]]] = {"normal": [], "release": []}
     for item in rows:
         arguments = evidence.get((str(item.get("call_id", "")), "nextest"), NO_STEP_EVIDENCE).arguments
-        runs = release_runs(history_cargo_profile(item, arguments), item.get("status"))
-        if runs == "finished":
-            release.append(item)
-        elif runs == "not_release":
-            normal.append(item)
-    return NextestHistory(tuple(normal), tuple(release))
+        for tests, selected in histories.items():
+            if in_test_history(history_cargo_profile(item, arguments), item.get("status"), tests):
+                selected.append(item)
+    return histories
 
 
 def filtered_steps(step: str) -> tuple[str, ...]:
@@ -835,7 +785,7 @@ def compile_history_selection(recorded_package: object, arguments: Sequence[str]
 def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, now: datetime,
                           root: Path, width: int | None, filters: tuple[str, ...],
                           package: str, history: EstimateHistory, *,
-                          tests: TestHistory = NORMAL_TEST_HISTORY,
+                          tests: TestHistory, first_need: ExpectedPeak,
                           share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE) -> ExpectedPeak:
     """Use the larger exact-filter and package ranked anonymous peak.
 
@@ -928,7 +878,7 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
     for values in (indexed_exact, indexed):
         if values:
             return ExpectedPeak(int(percentile(values, share_percent=share_percent) * ANON_SHARE), "buildlog", len(values))
-    if isinstance(tests, ReleaseTestHistory):
+    if tests == "release":
         # The first need already includes the compile history of the package and the workspace.
         compile_peaks, compile_index = [], []
         repository_peaks = {name: values for name, values in repository_peaks.items() if name == step}
@@ -938,16 +888,14 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
     if compile_index:
         return ExpectedPeak(int(percentile(compile_index, share_percent=share_percent) * ANON_SHARE),
                             "buildlog", len(compile_index))
-    floor = (tests.first_need if isinstance(tests, ReleaseTestHistory)
-             else ExpectedPeak(FILTERED_FLOOR, "fallback", 0))
     if step != "nextest":
-        return floor
+        return first_need
     peaks = [ExpectedPeak(percentile(values, share_percent=share_percent), "measured", len(values))
              for values in repository_peaks.values()]
     peaks.extend(ExpectedPeak(int(percentile(values, share_percent=share_percent) * ANON_SHARE),
                               "buildlog", len(values))
                  for sample_step, values in repository_index.items() if sample_step not in repository_peaks)
-    peaks.append(floor)
+    peaks.append(first_need)
     return max(peaks, key=lambda peak: peak.bytes)
 
 
@@ -1079,7 +1027,7 @@ def fresh_test_peak(repository: RepositoryIdentity, step: str, host: str, now: d
                     root: Path, width: int | None, scope: TestScope,
                     filters: tuple[str, ...], package: str,
                     history: EstimateHistory, *,
-                    tests: TestHistory = NORMAL_TEST_HISTORY,
+                    tests: TestHistory = "normal",
                     share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE) -> ExpectedPeak | NoFreshHistory:
     """Use only completed zero-compile measurements of this package and scope."""
     cutoff = store.utc_iso((now - timedelta(days=HISTORY_DAYS)).timestamp())
@@ -1094,20 +1042,19 @@ def fresh_test_peak(repository: RepositoryIdentity, step: str, host: str, now: d
             ).fetchall())
     except (OSError, sqlite3.Error):
         return NoFreshHistory()
-    calls: dict[str, list[tuple[str, bool]]] = {}
+    calls: dict[str, bool] = {}
     indexed: list[int] = []
     indexed_exact: list[int] = []
     for call_id, raw_argv, peak, sample_repo, status in rows:
         arguments = history_arguments(raw_argv)
         if (test_package(arguments) != package or test_scope(arguments) != scope
+                or not in_test_history(test_cargo_profile(arguments), status, tests)
                 or (width is not None and test_threads(arguments) != width)):
             continue
         exact = bool(filters) and test_filters(arguments) == filters
-        profile = test_cargo_profile(arguments)
         if call_id:
-            calls.setdefault(call_id, []).append((profile, exact))
-        if (in_test_history(profile, status, tests)
-                and repository.legacy_name and sample_repo == repository.legacy_name
+            calls[call_id] = exact
+        if (repository.legacy_name and sample_repo == repository.legacy_name
                 and isinstance(peak, int) and peak > 0):
             indexed.append(peak)
             if exact:
@@ -1116,20 +1063,17 @@ def fresh_test_peak(repository: RepositoryIdentity, step: str, host: str, now: d
     measured_exact: list[int] = []
     for item in history.rows.get(step, []):
         call_id = item.get("call_id")
-        if not isinstance(call_id, str):
-            continue
-        matches = [exact for profile, exact in calls.get(call_id, [])
-                   if in_test_history(profile, item.get("status"), tests)]
-        if (not matches or not history_matches_repository(item, repository)
-                or ("cargo_profile" in item
-                    and not in_test_history(history_cargo_profile(item, ()), item.get("status"), tests))
+        if (not history_matches_repository(item, repository)
+                or not isinstance(call_id, str) or call_id not in calls
+                # The index row of the call proves the profile of a row that does not record one.
+                or not in_test_history(str(item.get("cargo_profile", tests)), item.get("status"), tests)
                 or item.get("test_scope", scope) != scope
                 or item.get("package", package) != package
                 or (width is not None and item.get("test_threads") != width)):
             continue
         peak = cast(int, item["anon_peak_bytes"])
         measured.append(peak)
-        if matches[-1]:
+        if calls[call_id]:
             measured_exact.append(peak)
     for values, source in ((measured_exact, "measured"), (indexed_exact, "buildlog"),
                            (measured, "measured"), (indexed, "buildlog")):

@@ -4088,19 +4088,13 @@ For nextest, `--cargo-profile`, `--release`, and `-r` select it. The nextest `--
 For `cargo test`, `--profile`, `--release`, and `-r` select it.
 A command without these flags, or with the `test` profile, has the profile `dev`.
 A row without the field takes its profile from the indexed arguments. A row without that proof stays in the normal history.
-A release test run reads only release test rows: `ReleaseTestHistory`.
-All other test runs read `NormalTestHistory`, which leaves out the release rows.
+A release test run reads only the rows of finished release runs. All other test runs read only the rows without the release profile.
+A finished run has status 0 or 100. Status 100 means that nextest ran the tests and a test failed.
+A release run with another status, or without a status, counts in no history: `in_test_history`.
+This includes status 101 of `cargo test`, which can be a compile error.
 This applies to exact-filter, package, full-scope, fresh, indexed, workspace, and test-phase history.
-Without a release row, a release test run uses the normal need times `release_headroom`.
-A release row of the workspace can raise that first need for a filtered nextest run, but it cannot lower it.
-A test row with status 0 or 100 is a finished run: nextest ran its tests.
-A release run with another status, or without a status, is a stopped run. Its peak proves only a lower limit.
-For `cargo test`, status 101 also means a stopped run, because a compile error gives the same status as a failed test.
-`expected_peak` first takes the need from the finished release rows, or the first need if none exists.
-It then takes the need from the stopped release rows and uses the larger one.
-Thus a stopped run can raise the need of the finished runs, but it cannot lower it.
-If fresh finished rows supply the need of a fresh run, only fresh stopped rows can raise it.
-The test-phase need uses only finished release rows.
+Without a finished release row, a release test run uses the normal need times `release_headroom`.
+A finished release row of the workspace can raise that first need for a filtered nextest run, but it cannot lower it.
 Release rows of other repositories do not supply or cap the need of a release run.
 Compile rows do not change.
 

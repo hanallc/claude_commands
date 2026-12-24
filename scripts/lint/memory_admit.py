@@ -828,11 +828,11 @@ def test_phase_need(row: Mapping[str, object], host: str, now: datetime, root: P
     except OSError:
         return NoTestPhaseNeed("no_history")
     if row.get("cargo_profile") != "release":
-        return need(history.normal)
-    release = need(history.release)
+        return need(history["normal"])
+    release = need(history["release"])
     if isinstance(release, TestPhaseNeed):
         return release
-    normal = need(history.normal)
+    normal = need(history["normal"])
     return (replace(normal, bytes=step_estimator.release_need_bytes(normal.bytes, config))
             if isinstance(normal, TestPhaseNeed) else normal)
 
