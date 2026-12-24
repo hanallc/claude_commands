@@ -2854,9 +2854,8 @@ class ListLinks:
         if saved is not None and saved[0] == the_list.list_link_version(folder):
             index = saved[1]
         else:
-            scan = the_list.list_folder_projections(keeper)
-            index = the_list.projection_links(scan.rows)
-            if version := dict(scan.link_versions).get(folder):
+            index, version = the_list.folder_projection_links(keeper)
+            if version is not None:
                 with _link_lock:
                     _published_links[folder] = version, index
         return ListLinks.projected(index, held_unlinks)
@@ -3668,6 +3667,28 @@ class LinkedReviewProjection:
                 and self.view == record_store.list_view() and review_sources_current(self.stamps))
 
 
+def _history_question_keys(keys: Iterable[str], reviews: Iterable[review_items.ReviewItem]) -> frozenset[str]:
+    """Name the Questions for the full history read: an open copy can be in a folder that only the history names."""
+    found = {item.key for item in reviews if item.state is not review_items.ReviewState.DONE}
+    return frozenset(key for key in keys if key not in found and key.startswith('question/'))
+
+
+def _with_history(reviews: Iterable[review_items.ReviewItem],
+                  full: Sequence[review_items.ReviewItem]) -> tuple[review_items.ReviewItem, ...]:
+    covered = {item.key for item in full}
+    return (*(item for item in reviews if item.key not in covered), *full)
+
+
+def read_opened_reviews(root: Path, members: staff.StaffSnapshot, keys: frozenset[str],
+                        opened: Sequence[list_records.ScannedListRow]) -> tuple[review_items.ReviewItem, ...]:
+    """Read the reviews of one item. The Git history is slow, so only a Question that the checkout does not show reads it."""
+    reviews = read_linked_reviews(root, members=members, keys=keys, opened=opened,
+                                  history_scope=record_store.HistoryScope.CHECKOUT)
+    if not (history_keys := _history_question_keys(keys, reviews)):
+        return tuple(reviews)
+    return _with_history(reviews, read_linked_reviews(root, members=members, keys=history_keys, opened=opened))
+
+
 class LinkedReviewCache:
     """Reuse the checkout and full history reads while their sources match."""
 
@@ -3695,10 +3716,8 @@ class LinkedReviewCache:
                 if stamps is not None:
                     self.projection = LinkedReviewProjection(root, members, zone, keys, stamps, reviews, completed)
 
-            # The key of a Proposal holds its path. An open copy of a Question can be in a folder that only the history names.
-            found = {item.key for item in reviews if item.state is not review_items.ReviewState.DONE}
-            history_keys = frozenset(key for key in keys or () if key not in found and key not in completed
-                                     and key.startswith('question/'))
+            # The key of a Proposal holds its path.
+            history_keys = _history_question_keys((keys or frozenset()) - completed, reviews)
             if not history_keys:
                 return reviews
             history = self._history
@@ -3709,8 +3728,7 @@ class LinkedReviewCache:
                 full, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL, reads, history_keys)
                 if stamps is not None:
                     self._history = LinkedReviewProjection(root, members, zone, history_keys, stamps, full)
-            covered = {item.key for item in full}
-            return (*(item for item in reviews if item.key not in covered), *full)
+            return _with_history(reviews, full)
 
     def _read_checkout(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
                        sources: review_items.LinkedReviewSourceStamps, keys: frozenset[str] | None
@@ -4253,8 +4271,8 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
             {} if review_records is LinkedReviewRead.FROM_DISK else review_records,
             review_page.ListReviewKeys.for_items((item,)), members=names.members,
             mode=review_page.ListReviewReadMode.FILL_MISSING,
-            read=lambda keys: read_linked_reviews(root, members=names.members, keys=keys,
-                                                  opened=(list_records.ScannedListRow(entry.keeper, item),)))
+            read=lambda keys: read_opened_reviews(root, names.members, keys,
+                                                  (list_records.ScannedListRow(entry.keeper, item),)))
         reviews = {review_page.review_key(key): value for key, value in selected.items()}
     visibility = (list_question_delivery.question_visibility(entry.keeper, item, status)
                   if item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
@@ -4999,7 +5017,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: list_records.Page
         if receipt is None:
             return list_question_delivery.ask_question(keeper, identity, request, status, shown=shown, seen=seen, route=route)
         if not receipt.request.matches(request):
-            raise list_records.ListError("this request already has a different action or words")
+            raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
         message = list_question_delivery.saved_question(item, request.request)
         if message is not None and message.intent is not None:
             question = next((q for q in item.questions if q.question_id == message.local_question), None)
@@ -5008,7 +5026,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: list_records.Page
                 with status.locked():
                     if not status.path(saved.page(), saved.source.row).exists():
                         if message.words != request.words:
-                            raise list_records.ListError("this request already has a different action or words")
+                            raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
                         return list_question_delivery.claim_saved_question(keeper, item, message, status)
         return _replay_ask(keeper, item, receipt, status)
 
@@ -6366,10 +6384,11 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
         elif answer:
             raise question_record.AnswerRefused("Only a choice takes an answer.")
         previous = saved.go_id if saved else ""
-        if previous and (previous == go_id or words or answer):
+        if previous:
+            # A press after a reload has another request ID, so the words alone show that it repeats the Go.
             entry = go_ledger.read(ledger, previous)
-            if words and entry.get("feedback") != words:
-                raise the_list.ActionChanged("Retry with the words saved for this ask.")
+            if (words or not answer) and entry.get("feedback", "") != words:
+                raise the_list.ActionChanged("Retry with the words saved for this ask." if words else "This ask is no longer open.")
         else:
             members = staff.snapshot()
             ask = next((ask for ask in the_list.answerable_asks(item, members) if ask.ask_id == ask_id), None)
@@ -11788,8 +11807,12 @@ function bindAgentReply(form,item,view){
  boundAgentReplies.add(form);
  const key=item.dataset.key+'/'+form.dataset.agentReply;
  const field=form.elements.words,notice=form.querySelector('[role=alert]');
+ // While an answer waits for its reply, its words cannot change and no second press is possible.
  const sync=()=>{
-  for(const button of form.querySelectorAll('[data-needs-words]')) button.disabled=!field.value.trim();
+  const waiting=Boolean(agentDrafts.get(key)?.sending);
+  field.readOnly=waiting;
+  for(const button of form.querySelectorAll('button[value]'))
+   button.disabled=waiting || (button.hasAttribute('data-needs-words') && !field.value.trim());
  };
  form.restoreReply=()=>{
   const draft=agentDrafts.get(key);
@@ -11799,6 +11822,12 @@ function bindAgentReply(form,item,view){
   sync();
  };
  form.restoreReply();
+ // The row and an open item window can both show this form.
+ const showDraft=()=>{
+  const shown=studioCopies(item.dataset.key).map(copy=>recordDetails(copy)
+   .querySelector('[data-agent-reply="'+CSS.escape(form.dataset.agentReply)+'"]'));
+  for(const copy of new Set([form,...shown])) copy?.restoreReply?.();
+ };
  field.addEventListener('input',()=>{
   sync();
   if(field.value) agentDrafts.set(key,{words:field.value});
@@ -11820,26 +11849,23 @@ function bindAgentReply(form,item,view){
   data.set('request',request);
   const pending={words:field.value,answer,request,token:data.get('token'),sending:true};
   agentDrafts.set(key,pending);
+  showDraft();
   const requestState=view.startItemRequest(item.dataset.key);
   startListSave();
   let saved=false;
   try{
    const {response,result}=await postListAction(data,{hasWords:Boolean(field.value.trim()),
     buttonName:button.getAttribute('aria-label') || button.textContent.trim(),
-    onRequestId:id=>{pending.requestId=id;},onStored:stored=>{pending.stored=stored;form.hidden=stored;}});
-   if(result.applied===false && !result.words_saved){pending.sending=false;form.hidden=false;return;}
+    onRequestId:id=>{pending.requestId=id;},onStored:stored=>{pending.stored=stored;showDraft();}});
+   if(result.applied===false && !result.words_saved){pending.sending=false;showDraft();return;}
    if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
    saved=true;
    if(agentDrafts.get(key)===pending) agentDrafts.delete(key);
    queueMicrotask(releaseDraftRows);
    const visible=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]');
    if(!visible) return;
-   if(button.value==='question'){
-    visible.elements.words.value='';
-    visible.elements.words.dispatchEvent(new Event('input'));
-    visible.querySelector('[role=alert]').hidden=true;
-    visible.hidden=false;
-   }else visible.closest('section').remove();
+   if(button.value==='question') showDraft();
+   else visible.closest('section').remove();
    if(!view.currentItemRequest(requestState)) return;
    const composer=recordDetails(item).querySelector('[data-feedback-form]');
    composer?.retainDraft?.();
@@ -11854,6 +11880,7 @@ function bindAgentReply(form,item,view){
    }
    pending.sending=false;
    pending.error=error.message;
+   showDraft();
    const current=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]') ?? form;
    current.hidden=false;
    const failure=current.querySelector('[role=alert]');
@@ -12096,11 +12123,9 @@ function bindFeedbackForm(form,view=tableView){
    changeRead:form.elements.change_read?.value,
    tellLabel:tell?.textContent,askReceiver:sendReceiver(ask),
    showAskName:form.hasAttribute('data-studio-question')};
-  let fresh=signed;
-  const newRequest=()=>({
-   ...signed,
-   request:signed.request+'.'+Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join(''),
-  });
+  // An item can open again from the same page text, so each new send has its own number, also the first one.
+  const newRequest=()=>({...signed,request:freshListRequest(signed.request)});
+  let fresh=newRequest();
   const draft=drafts.get(key);if(draft) words.value=draft.words;
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
@@ -12654,7 +12679,7 @@ function bindFeedbackForm(form,view=tableView){
     }
     linkedReviewSaveReports.add(saveAttempt,{body,edit,outcomeUnknown:true});
    };
-   const post=async()=>{
+   const post=async(again=false)=>{
     if(repair){
      const outcome=await repairRequests.send(key,actionPath,hold,repair.resume,previewSave);
      if(outcome.refusal){refused=true;throw new Error(outcome.refusal);}
@@ -12679,7 +12704,7 @@ function bindFeedbackForm(form,view=tableView){
 '''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,onStored:previewSave,
      itemName:listItemName(key),buttonName:submitter?.getAttribute('aria-label') || submitter?.textContent.trim() || action,
      hasWords:Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim()),
-     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
+     allowUndo:!again && Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
       (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
@@ -12689,6 +12714,12 @@ function bindFeedbackForm(form,view=tableView){
      if(questionRead) throw new Error(reviewUnreadableSave);
      throw error;
     });
+    if(!again && response.status===400 && result?.reason===''' + json.dumps(list_records.REQUEST_USED_REFUSAL) + r'''){
+     // The number belongs to a different send, so the server saved nothing. Send one time again with a new number.
+     attempt.request=newRequest().request;
+     data.set('request',attempt.request);
+     return post(true);
+    }
     const holdRefused=response.headers?.get('X-Send-Hold')==='refused';
     if(holdRefused) refused=true;
     if(listHoldMissing(response,result)) refused=false;
@@ -13020,7 +13051,8 @@ function bindFeedbackForm(form,view=tableView){
     const submitted=drafts.get(key);
     if(submitted?.stamp===stampAtSubmit){
      if(action==='schedule' && submitted.schedule) delete submitted.schedule.requestId;
-     else delete submitted.requestId;
+     // A reload must still follow a Tell that waits for its delivery.
+     else if(!saved || !typedTell) delete submitted.requestId;
     }
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     view.preserveRecordRowTop(()=>{
@@ -13323,7 +13355,7 @@ function confirmTell(key,record){
   if(clear) detail?.querySelector('[data-review-draft]')?.closest('label')?.remove();
  }
  if(!clear) return;
- drafts.set(key,{...draft,words:''});
+ drafts.set(key,{...draft,words:'',requestId:undefined});
  // The unsent words kept this row on the page.
  queueMicrotask(()=>{releaseDraftRows();tableView.apply(false);});
  try{repairRequests.rememberDraft(key,drafts.get(key));}
@@ -13623,7 +13655,8 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
    confirmTell(key,checking);
    refreshAfterListSave(true);
   }else{
-   if(error) view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:error});
+   // followTell repeats a failed status read, so only a Retry that the server did not take shows its error.
+   if(error && retry && !result.words_receipt) view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:error});
    followTell(item,key,identity);
   }
   return;

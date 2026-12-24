@@ -1328,9 +1328,13 @@ function advance(row){
  const ordered=viewRows(), at=ordered.indexOf(row), candidates=waiting();
  const following=candidates.find(r=>ordered.indexOf(r)>at) || candidates[0];
  go(following?.dataset.key || ''); }
+// While an answer waits for its reply, its words cannot change and no second press is possible.
 function updateActions(form){
+ const waiting=form.dataset.saving==='true';
+ form.elements.feedback.readOnly=waiting;
+ for(const choice of form.querySelectorAll('input[name=choice]')) choice.disabled=waiting;
  for(const button of form.querySelectorAll('button[name=outcome]'))
-  button.disabled=form.dataset.saving==='true' || (button.hasAttribute('data-needs-text') && !form.elements.feedback.value.trim());
+  button.disabled=waiting || (button.hasAttribute('data-needs-text') && !form.elements.feedback.value.trim());
 }
 async function save(row,form,outcome){
  if(form.dataset.saving==='true') return;
@@ -1346,10 +1350,14 @@ async function save(row,form,outcome){
  if(skip) data.set('feedback','');
  form.querySelectorAll('button[name=outcome]').forEach(b=>b.setAttribute('aria-pressed',String(b.value===outcome)));
  showActionFailure(state);
- row.dataset.pending='false';
- if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
- else show();
- motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
+ let left=false;
+ function leave(){
+  left=true;
+  row.dataset.pending='false';
+  if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
+  else show();
+  motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
+ }
  function restore(undone,reason){
   showActionFailure(state,reason);
   row.dataset.pending='true';form.hidden=false;
@@ -1389,16 +1397,18 @@ async function save(row,form,outcome){
   };
  }
  try{
-  const options={onUndo,itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
+  // Without a browser copy, the words stay in view until the server has them.
+  const options={onUndo,onStored:stored=>{if(stored) leave();},itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
    method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
   const response=await heldFetch(form.action,options,receiver);
   const reply=await response.json();
   if(!response.ok){
    changedReceiver=reply.reason==='This item changed. Check it again before saving.';
-   throw new Error(reply.reason || 'The answer could not be saved. Try again.');
+   throw new Error(reply.reason || 'The answer could not be saved.');
   }
   if(reply.applied===false){restore(false,'');return;}
   saved=true;
+  if(!left) leave();
   showMovedItem(reply);
   if(skip){
    const stillNext=navigation===skipPosition;
@@ -1410,7 +1420,7 @@ async function save(row,form,outcome){
   }
  }catch(error){
   const undone=error instanceof SendUndone;
-  const reason=error instanceof SyntaxError ? 'The answer could not be saved. Try again.' : error.message;
+  const reason=error instanceof SyntaxError ? 'The answer could not be saved.' : error.message;
   if(!undone || !restored) restore(undone,reason);
  }finally{
   if(changedReceiver) await refreshReceivers(row,form).catch(()=>{});

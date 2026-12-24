@@ -9046,6 +9046,24 @@ class HerdrTests(unittest.TestCase):
             client.prompt("pane-1", "work", target="fixture-submission")
         self.assertEqual(len(self.commands()), 1)
 
+    def test_a_text_too_long_for_an_argument_goes_through_the_socket(self) -> None:
+        client = self.herdr
+        starts = herdr.SubmitStarts(1500)
+        wait = {"until": ["working", "blocked"], "timeout_ms": 1500}
+        with (patch.object(client, "run") as command,
+              patch.object(client, "socket_request", return_value={}) as request):
+            client._prompt("pane-1", "Short.")  # pyright: ignore[reportPrivateUsage]
+            command.assert_called_once_with("agent", "prompt", "pane-1", "Short.")
+            request.assert_not_called()
+            for text, proof, expected in (("w" * 200_000, herdr.SUBMIT_UNPROVED, None), ("é" * 70_000, starts, wait)):
+                client._prompt("pane-1", text, proof=proof)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(request.call_args, call("agent.prompt", target="pane-1", text=text, wait=expected))
+            request.reset_mock()
+            with self.assertRaisesRegex(pane_reader.HerdrCommandNotStarted, "longer than herdr accepts"):
+                client._prompt("pane-1", "w" * 1_100_000)  # pyright: ignore[reportPrivateUsage]
+            request.assert_not_called()
+            command.assert_called_once()
+
     def test_untracked_idle_pane_with_an_empty_composer_is_ready_without_a_transcript_turn(self) -> None:
         self.configure_herdr(["agent", "get", "pane-1"], json.dumps({"result": {"agent": {"agent_status": "idle"}}}))
         self.configure_herdr(["pane", "read", "pane-1", "--source", "visible", "--format", "ansi"], "────────\n❯ \n────────")

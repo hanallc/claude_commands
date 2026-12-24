@@ -108,12 +108,13 @@ def scheduled_sender_in_process(sender: Path) -> Generator[None]:
     """Run the fixture sender in this process, and write the report that the sender group wrapper writes."""
     code = compile(sender.read_text(), str(sender), "exec")
 
-    def launch(command: list[str], *, stdout: IO[bytes], stderr: IO[bytes], pass_fds: tuple[int, ...],
+    def launch(command: list[str], *, stdin: IO[bytes], stdout: IO[bytes], stderr: IO[bytes], pass_fds: tuple[int, ...],
                **_options: object) -> MagicMock:
         assert str(sender) in command, command
         output, errors = io.StringIO(), io.StringIO()
         status = 0
         with (patch.object(sys, "argv", command[command.index(str(sender)):]),
+              patch.object(sys, "stdin", io.StringIO(stdin.read().decode())),
               patch.dict(os.environ, {"SEND_REPEAT_NOTICE_JOB": "1"}), redirect_stdout(output), redirect_stderr(errors)):
             try:
                 exec(code, {"__name__": "__main__", "__file__": str(sender)})
@@ -1636,26 +1637,10 @@ class TheListTests(unittest.TestCase):
         settings = self.list_config.read_text().replace(f"max_chars.latest_status={status_limit}",
                                                         "max_chars.latest_status=70000")
         _ = self.list_config.write_text(settings)
-        too_large = (r"\Athe_list: The description must leave room for an edit in the List page's "
-                     rf"{the_list.LIST_POST_MAX_BYTES:,}-byte form limit\.\n\Z")
-        cases = (
-            ("empty", "  \n ", r"\Athe_list: Write a description before you save it\.\n\Z", False),
-            ("encoded text", "界" * 12_000, too_large, False),
-            ("longer encoded alias", "é" * 16_620, too_large, True),
-        )
-        for label, description, refusal, use_alias in cases:
-            with self.subTest(description=label):
-                if use_alias:
-                    alias = staff.StaffId("0" + "é" * 12)
-                    alias_folder = list_records.folder(alias)
-                    alias_folder.parent.mkdir()
-                    alias_folder.symlink_to(path.parent, target_is_directory=True)
-                    self.assertEqual([entry.keeper for entry in list_page.records()], [alias])
-                code, output, errors = self.command("update", "--id", item.id, "--description", description,
-                                                    "--source", "morty")
-                self.assertEqual((code, output), (1, ""))
-                self.assertRegex(errors, refusal)
-                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        code, output, errors = self.command("update", "--id", item.id, "--description", "  \n ", "--source", "morty")
+        self.assertEqual((code, output, errors),
+                         (1, "", "the_list: Write a description before you save it.\n"))
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         saved = the_list.save_description(destination.keeper, item.id, "b" * 32, report.words, " A longer ask.\n\nTwo parts. ")
         self.assertEqual((saved.description, the_list.item_description(saved)), ("A longer ask.\n\nTwo parts.",) * 2)
         self.assertEqual(list_records.load(destination.keeper, item.id), saved)
@@ -1672,10 +1657,12 @@ class TheListTests(unittest.TestCase):
 
         encoded = "é" * 9_000
         long_text = "a" * 60_000
+        wide_text = "界" * 12_000
         editable = (
             ("line endings", " First.\r\nSecond.\rThird. ", "First.\nSecond.\nThird."),
             ("encoded text", encoded, encoded),
             ("long text", long_text, long_text),
+            ("text above 100,000 encoded bytes", wide_text, wide_text),
         )
         for label, description, expected in editable:
             with self.subTest(editable=label):
@@ -1691,7 +1678,6 @@ class TheListTests(unittest.TestCase):
                                   "token": token, "action": "edit-description",
                                   "words": json.dumps([expected, "x"], ensure_ascii=False, separators=(",", ":")),
                                   "until": ""})
-                self.assertLessEqual(len(body), the_list.LIST_POST_MAX_BYTES)
                 _ = list_page.save_action(self.root, body)
                 self.assertEqual(list_records.load(MORTY.id, item.id).description, "x")
 
@@ -1711,14 +1697,6 @@ class TheListTests(unittest.TestCase):
                                               "--source", "morty"), (0, "", ""))
             self.assertNotIn(record_store.state_root(), reads)
             self.assertEqual(list_records.load(MORTY.id, item.id).description, "Check the wide layout.")
-        with self.subTest(description="oversize with an invalid alias"):
-            _ = self.list_config.write_text(settings)
-            before_item = list_records.load(MORTY.id, item.id)
-            code, output, errors = self.command("update", "--id", item.id, "--description", "界" * 12_000,
-                                                "--source", "morty")
-            self.assertEqual((code, output), (1, ""))
-            self.assertRegex(errors, too_large)
-            self.assertEqual(list_records.load(MORTY.id, item.id), before_item)
 
     def test_image_answer_retry_keeps_the_original_producer_and_a_later_state(self) -> None:
         item = self.add(changes={"producer": BOB.id, "state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.NEEDS_ME}),
@@ -2465,7 +2443,7 @@ import subprocess
 import sys
 import time
 
-args = sys.argv[1:]
+args = [*sys.argv[1:], "--text", sys.stdin.read()]
 log = Path(__file__).with_name("sent.jsonl")
 attempted = log.with_name("attempted.jsonl")
 key = args[args.index("--key") + 1]
@@ -2808,11 +2786,11 @@ else:
         clock = Mock(return_value=0.0)
         owner, producer = list_records.RunNotice.OWNER_START, list_records.RunNotice.PRODUCER_START
 
-        def expire(*_args: object) -> list[str]:
+        def expire(*_args: object) -> tuple[list[str], str]:
             delivery = list_records.load(MORTY.id, item.id).run_deliveries[0]
             self.assertEqual(delivery.notices[0], list_records.ScheduledNotice(owner, list_records.NoticeState.SENDING))
             clock.return_value = scheduled_send_seconds() * cast(float, getattr(the_list, "_SCHEDULED_ITEM_SENDS"))
-            return ["unused"]
+            return ["unused"], "unused"
 
         with (patch.object(time, "monotonic", clock), patch.object(the_list, "monotonic", clock),
               patch.object(remote, "local_machine", return_value="natedev"),
@@ -2836,14 +2814,14 @@ else:
         prepared: list[list_records.RunNotice] = []
         sends: list[list_records.RunNotice] = []
 
-        def command(identity: str, delivery: list_records.RunDelivery, notice: list_records.RunNotice) -> list[str]:
+        def command(identity: str, delivery: list_records.RunDelivery, notice: list_records.RunNotice) -> tuple[list[str], str]:
             prepared.append(notice)
             if notice is producer:
                 saved = list_records.load(MORTY.id, identity).run_deliveries[0]
                 self.assertIn(list_records.ScheduledNotice(producer, list_records.NoticeState.SENDING), saved.notices)
                 self.assertGreaterEqual(operation_deadline.remaining(), send_budget)
                 clock.return_value = item_budget - send_budget / 2
-            return ["--key", f"list-run:{identity}:{delivery.key}:{notice.name.lower()}"]
+            return ["--key", f"list-run:{identity}:{delivery.key}:{notice.name.lower()}"], "The item starts now."
 
         with (patch.object(time, "monotonic", clock), patch.object(the_list, "monotonic", clock),
               patch.object(remote, "local_machine", return_value="natedev"),
@@ -2892,7 +2870,8 @@ else:
                          ["producer_start", "producer_timeout"])
 
     def check_slow_scheduled_notice(self, sent: Path, attempted: Path, *, accepted: bool) -> None:
-        schedule = list_records.ScheduledRun(START, "Check the figures.")
+        # One command argument cannot hold these words.
+        schedule = list_records.ScheduledRun(START, "Check the figures. " + "w" * 200_000)
         changes: the_list.ItemChanges = {"state": list_records.ItemState.SCHEDULED, "schedule": schedule}
         slow = self.add("Accepted notice" if accepted else "Slow notice", changes=changes)
         later = self.add("Later item", changes=changes)
@@ -2905,6 +2884,7 @@ else:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         rows = [cast(list[str], json.loads(row)) for row in sent.read_text().splitlines()]
         self.assertEqual(sum(later.title in args[args.index("--text") + 1] for args in rows), 2)
+        self.assertTrue(all(schedule.words in args[args.index("--text") + 1] for args in rows))
         done = list_records.load(MORTY.id, slow.id)
         if accepted:
             self.assertIn("sender group timed out after the sender exited", errors.getvalue())

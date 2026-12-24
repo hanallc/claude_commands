@@ -27,7 +27,7 @@ from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records, workflow
-from scripts.review_links import console, page_frame
+from scripts.review_links import console, console_down, page_frame
 from scripts.review_links.page_chrome import Browser, PageChrome, shared_browser_environment, start_pipe_chrome
 
 
@@ -42,6 +42,30 @@ def pressure_text() -> str:
             continue
         lines.extend(f"{kind} {line}" for line in text.splitlines())
     return "; ".join(lines)
+
+
+def outage_view_script() -> str:
+    """Put the outage page of the console in a test page. Its health address answers when `consoleDown` is false."""
+    script = console_down.SCRIPT.replace("USER_ZONE", '"Asia/Ho_Chi_Minh"').replace("NO_ANSWER_MS", "60000").replace(
+        "AFTER_MS", "0").replace("ASK_MS", "900000").replace("PAGE_MS", "60000")
+    return f"""
+window.consoleDown=true;
+window.shownPress=()=>{{
+ const view=document.getElementById('console-down'),press=view.querySelector('#down-press');
+ return view.open && !press.hidden ? press.querySelector('dd').innerText : '';
+}};
+document.head.insertAdjacentHTML('beforeend',{json.dumps(f"<style>{console_down.STYLE}</style>")});
+document.body.insertAdjacentHTML('beforeend',{json.dumps(console_down.VIEW)});
+{{
+ const shell={{dataset:{{frameRetrySeconds:'0.05'}}}},pageFetch=window.fetch;
+ window.fetch=async()=>{{
+  if(consoleDown) throw new TypeError('The console is down.');
+  return new Response('{{}}');
+ }};
+{script}
+ window.fetch=pageFetch;
+}}
+"""
 
 
 def browser_stall_text(problem: str, method: str, waited: float, process_state: str) -> str:
@@ -738,7 +762,6 @@ STATUS_PAGES = (
     ("accounts", "Accounts", "users", "Accounts", 45),
     ("alerts", "Alerts", "bell", "Alerts", 45),
     ("aws", "AWS", "cloud", "AWS", 3900),
-    ("aws_machines", "AWS Machines", "server", "AWS Machines", 3900),
     ("builds", "Builds", "hammer", "Builds", 15),
     ("disks", "Disks", "hard-drive", "Disks", 600),
     ("images", "Mockups", "image", "Mockups", 45),

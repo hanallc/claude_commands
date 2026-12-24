@@ -1259,7 +1259,7 @@ def require_wrap_duties_moved(record: staff.StaffSnapshot, members: tuple[staff.
         member = record.by_id(identity)
         if member is not None:
             try:
-                _ = staff.hand_over_retirement_duties(record, member, None)
+                _ = staff.hand_over_retirement_duties(record, member)
             except staff.StaffRefused as error:
                 raise LifecycleStop("retire", "held", str(error)) from error
 
