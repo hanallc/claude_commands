@@ -183,3 +183,12 @@ scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value se
 Expect one daily Scheduled item and a send result of `SENT`.
 If the start fails, repair it and repeat the start. A second start keeps one item.
 Send the result only after the scan starts. Repair later faults on the new model.
+
+## Known limits of the owner move
+
+These limits apply to `scripts/production/owner_transfer.py run <owner>`. workqueue accepted them on 2026-12-24.
+
+- **A locked style ledger stops the move.** If another program locks the style ledger for more than 5 seconds, the command ends with a Python traceback.
+  The List stop restores the List data. Wait until that program ends, then start the move again.
+- **A ticket count can be old.** If a style ticket changes during the move, the "Style tickets" item can show the old count.
+  The next ticket change corrects the count. The ledger loses no ticket.
