@@ -3727,8 +3727,10 @@ This rule covers terminal apps and editors such as Zed.
 If the chain reaches launchd with no app ancestor, the row shows `script · <program>`.
 The name comes from the program that launchd started.
 A shell in another multiplexer shows as a script when launchd starts its server.
-The feed sends the `build-queue-alerts` duty holder one alert for that script source.
-It uses the same ledger with an empty ID and the program that launchd started.
+The feed sends the `build-queue-alerts` duty holder one message for each Mac process that compiles with no queue placement.
+This includes a cargo tile run with no placement and a build that a program under launchd started.
+A build that a terminal app started gives no message. `cargo fmt` and other commands that compile nothing give no message and no page line.
+Only a request that the queue refused gives the source refusal alert.
 The Step column uses the shared layout.
 The Mac reader identifies hana CI by a `Runner.Worker` or `Runner.Listener` process ancestor.
 A placed Mac row shows only its step name; the placement id stays in the row's `gate_label`.

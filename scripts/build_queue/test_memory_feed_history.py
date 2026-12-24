@@ -379,7 +379,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             if clock[0] > 65:
                 raise FeedStopped
 
-        def check(_reading: queue_view.MacBuildReading) -> None:
+        def check(_reading: queue_view.MacBuildReading, _notified: set[tuple[int, float]]) -> None:
             checks.append(clock[0])
 
         def wait(configuration: memory_feed.FeedConfiguration) -> None:
@@ -389,13 +389,11 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(memory_feed, "wait_for_viewer", new=wait),
               mock.patch.object(charts, "page_data") as report,
               mock.patch.object(aws_costs, "read_saved_costs") as costs,
-              mock.patch.object(memory_feed, "notify_unplaced_mac_runs") as unplaced,
-              mock.patch.object(memory_feed, "notify_mac_script_sources", side_effect=check),
+              mock.patch.object(memory_feed, "notify_unplaced_mac_runs", side_effect=check),
               mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
               self.assertRaises(FeedStopped)):
             _ = memory_feed.main([])
         self.assertEqual(checks, [0.0, 30.0, 60.0])
-        self.assertEqual(unplaced.call_count, 3)
         for read in (queue, report, costs):
             read.assert_not_called()
         self.assertFalse((self.output / memory_files.DATA_NAME).exists())
