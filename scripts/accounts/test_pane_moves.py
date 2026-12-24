@@ -49,7 +49,7 @@ class PaneMoveRecoveryTests(unittest.TestCase):
         _ = moves.admit_member_move(row.id, request, revision, source_account="codex1")
         return request
 
-    def test_an_open_switch_without_its_saved_request_refuses_the_move_with_a_command(self) -> None:
+    def test_an_open_switch_without_its_saved_request_refuses_the_move_without_a_command(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
         row = fixture.worker(family="codex")
         fixture.dispatch(row)
@@ -60,8 +60,9 @@ class PaneMoveRecoveryTests(unittest.TestCase):
         request = self.open_switch(row, "codex2")
         before = moves.read_member_move_claims(row.id)
         result = pane_moves.move_worker(row, staff.snapshot(), "codex2", "Hand move.", fixture.run_dir)
-        self.assertEqual(result, accounts.SessionMoveRefused(row.id, stop_resume.open_move_refusal(row, request)
+        self.assertEqual(result, accounts.SessionMoveRefused(row.id, f"{row.name}: the move to codex2 is still open."
             + " The account move could not finish it: the request of the switch is not saved"))
+        self.assertEqual(stop_resume.open_move_refusal(row, request), f"{row.name}: the move to codex2 is still open.")
         self.assertEqual(moves.read_member_move_claims(row.id), before)
         self.assertEqual(fixture.world.launches, [])
 

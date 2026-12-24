@@ -1705,7 +1705,7 @@ def _move_workers_now(target: WorkersMoveTarget, initiator: str | ScheduledWorke
 
     queue = initiator if isinstance(initiator, ScheduledWorkersMove) else None
     now = queue.now if queue is not None else datetime.now(timezone.utc)
-    why = f"nate: queued workers move {queue.entry_id}" if queue is not None else initiator
+    why = f"{moves.WORKERS_MOVE_BY_QUEUE} {queue.entry_id}" if queue is not None else initiator
     if not isinstance(why, str) or not why.strip():
         raise ValueError("name the worker move initiator")
     label = (target.label if not isinstance(target, next_moves.WorkersToClaude) else
@@ -3800,7 +3800,7 @@ def main(argv: list[str]) -> int:
     with (options.log.open("a", encoding="utf-8") as output,
           redirect_stdout(output), redirect_stderr(output)):
         try:
-            move_workers_now(label, initiator=f"nate: {moves.MoveInitiator.CONSOLE.value}")
+            move_workers_now(label, initiator=moves.WORKERS_MOVE_BY_CONSOLE)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(error, file=sys.stderr)
             return 1

@@ -1651,6 +1651,10 @@ class MoveInitiator(Enum):
     HAND = "terminal"
 
 
+# A workers move keeps who started it as its reason, also in a detached process.
+WORKERS_MOVE_BY_CONSOLE = f"nate: {MoveInitiator.CONSOLE.value}"
+WORKERS_MOVE_BY_QUEUE = "nate: queued workers move"
+
 GROUP_MOVE_BUSY_REASON = "Another move is in progress. Try again when it ends."
 
 
@@ -1697,6 +1701,9 @@ class MoveFailureKind(Enum):
     ROW_HELD = "row held"
     MOVE_ENDED = "move ended"
     USER_STOP = "Stopped by nate"
+    WORKER_PAUSED = "worker paused"
+    PROGRAM_CHANGE_OPEN = "program change open"
+    NO_USAGE = "no usage"
     OTHER = "other"
 
 
@@ -1908,6 +1915,13 @@ class MoveCardSelection:
     member_batches: Mapping[str, str]
 
 
+class MoveScope(Enum):
+    """The members that a move selects."""
+
+    GROUP = "group"
+    MEMBER = "member"
+
+
 @dataclass(frozen=True)
 class MoveProgress:
     batch_id: str
@@ -1929,6 +1943,7 @@ class MoveProgress:
     ended_at: datetime | None = field(default=None, kw_only=True, compare=False)
     writer_dead: bool = field(default=False, kw_only=True, compare=False)
     retry_of: str = field(default="", kw_only=True)
+    scope: MoveScope = field(default=MoveScope.GROUP, kw_only=True)
     card_selection: MoveCardSelection | None = field(default=None, kw_only=True)
 
     @property
@@ -2927,12 +2942,14 @@ def _decode_tracked_move(batch_id: str, fields: dict[str, object]) -> TrackedMov
     retry_of = fields.get("retry_of", "")
     if not isinstance(retry_of, str) or (retry_of and not re.fullmatch(r"[a-f0-9]{32}", retry_of)):
         raise ValueError("invalid original move")
+    # A record from before this field has no scope.
+    scope = MoveScope(fields.get("scope", MoveScope.GROUP.value))
     staged_revision = fields.get("staged_revision", "")
     if not isinstance(machine, str) or not isinstance(staged_revision, str):
         raise ValueError("invalid move machine or staged revision")
     claude_group = claude_move_group(group)
     progress = MoveProgress(batch_id, group, target, reason, origin, _progress_time(fields.get("started")),
-                            rows, cause, selection_id=selection_id, stopped=stopped, retry_of=retry_of,
+                            rows, cause, selection_id=selection_id, stopped=stopped, retry_of=retry_of, scope=scope,
                             stop_allowed=bool(selection_id) and fields.get("stop_allowed") is True,
                             previous_selection=decode_previous_group_selection(claude_group, previous)
                             if previous is not None and claude_group is not None else None, machine=machine,
@@ -2957,6 +2974,8 @@ def encode_move_progress(record: TrackedMove) -> str:
               "pid": owner.pid, "start": owner.start, "members": [_encode_member(row) for row in progress.members]}
     if progress.retry_of:
         fields["retry_of"] = progress.retry_of
+    if progress.scope is not MoveScope.GROUP:
+        fields["scope"] = progress.scope.value
     if progress.selection_id:
         fields["selection_id"] = progress.selection_id
     if progress.stop_allowed:
@@ -3032,6 +3051,13 @@ def write_move_progress(record: TrackedMove) -> None:
 def finish_move_progress(record: TrackedMove) -> None:
     """Save the end mark. An ended batch stays until nate clears it on the Accounts page."""
     write_move_progress(replace(record, ended=record.updated))
+
+
+def remove_move_progress(batch_id: str) -> None:
+    """Remove the record of a move that found nothing to move."""
+    path = _progress_path(batch_id)
+    with file_lock.exclusive(path.parent / ".lock"):
+        path.unlink(missing_ok=True)
 
 
 def finish_stopped_group_batch(record: TrackedMove, stop: GroupStopRequest) -> None:
@@ -3261,7 +3287,7 @@ def record_ended_moves(owner: ClaimOwner, deliver: Callable[[str, str], MoveResu
         now = datetime.now(timezone.utc)
         for record in _local_moves_of(owner):
             ended = replace(record, updated=now, ended=now)
-            progress = _ended_move_progress(ended)
+            progress = ended_move_progress(ended)
             path = _progress_path(progress.batch_id)
             _write_move_progress(replace(ended, progress=progress), path)
             if not progress.stopped and not progress.stop_requested:
@@ -3297,10 +3323,11 @@ def visible_move_progress(record: TrackedMove) -> MoveProgress:
         return progress
     if group_batch_live(record):
         return progress
-    return _ended_move_progress(record)
+    return ended_move_progress(record)
 
 
-def _ended_move_progress(record: TrackedMove) -> MoveProgress:
+def ended_move_progress(record: TrackedMove) -> MoveProgress:
+    """Mark each member that the move did not finish as not moved."""
     progress = record.progress
     members: list[MoveMemberProgress] = []
     for row in progress.members:
@@ -3319,9 +3346,39 @@ _SETTLED_LATER = frozenset({MoveFailureKind.ROW_HELD, MoveFailureKind.MOVE_ENDED
 
 
 def _unfinished_row(row: MoveMemberProgress) -> bool:
-    """The move did not finish this staff row: a held row, or a move process that ended first."""
-    return (row.kind is MoveMemberKind.STAFF and isinstance(row.state, MemberMoveFailed)
-            and row.state.failure_kind in _SETTLED_LATER)
+    """The move did not finish this staff row: a held row, or a move process that ended first.
+
+    No live session read finds a Codex account, so each Codex row that did not move is also unfinished.
+    """
+    state = row.state
+    return (row.kind is MoveMemberKind.STAFF and isinstance(state, MemberMoveFailed)
+            and (state.failure_kind in _SETTLED_LATER
+                 or not state.stopped and isinstance(state.target, str) and state.target.startswith("codex")))
+
+
+def _codex_starts(members: Collection[str]) -> dict[str, datetime]:
+    """Read when the newest Codex session of each member started, from the pane records.
+
+    After a reboot, an old process identity gives a time later than its own record. It proves no start.
+    """
+    if not members:
+        return {}
+    from scripts.herdr import launch_records, pane_launch
+
+    try:
+        launches = pane_launch.LaunchPublications.read(pane_launch.record_directory())
+    except (OSError, ValueError):
+        return {}
+    starts: dict[str, datetime] = {}
+    for member in members:
+        publication = launches.newest((member,))
+        if publication is None or launch_records.launched_kind(publication.entry) != "codex":
+            continue
+        with suppress(ValueError):
+            started = staff.session_started_at(publication.entry.get("proc_start", ""))
+            if started <= _progress_time(publication.entry["written_at"]):
+                starts[member] = started
+    return starts
 
 
 def _move_staff() -> dict[str, staff.StaffRow]:
@@ -3333,14 +3390,25 @@ def _move_staff() -> dict[str, staff.StaffRow]:
     return {str(row.id): row for row in rows}
 
 
-def _settle_held_rows(progress: MoveProgress, accounts: dict[str, str]) -> MoveProgress:
-    """A member that the move did not finish shows as moved when its row started on the target later."""
+def _names_target(row: MoveMemberProgress, accounts: Mapping[str, str]) -> bool:
+    """The move did not finish this row, and its staff row names the target account."""
+    return (_unfinished_row(row) and isinstance(row.state, MemberMoveFailed)
+            and accounts.get(row.member.reference) == row.state.target)
+
+
+def _settle_held_rows(progress: MoveProgress, accounts: Mapping[str, str], codex_starts: Mapping[str, datetime]) -> MoveProgress:
+    """A member that the move did not finish shows as moved when its row started on the target later.
+
+    A Codex worker can have the target account before the refusal, so it needs a start after the refusal.
+    """
     if progress.stopped is not None or progress.stop_requested:
         return progress
     members: list[MoveMemberProgress] = []
     for row in progress.members:
         state = row.state
-        if _unfinished_row(row) and isinstance(state, MemberMoveFailed) and accounts.get(row.member.reference) == state.target:
+        if (_names_target(row, accounts) and isinstance(state, MemberMoveFailed)
+                and (not isinstance(state.target, str) or not state.target.startswith("codex")
+                     or (started := codex_starts.get(row.member.reference)) is not None and started > state.ended)):
             row = replace(row, state=MemberMoved(state.ended, state.elapsed, target=state.target, later=True))
         members.append(row)
     return replace(progress, members=tuple(members))
@@ -3594,8 +3662,18 @@ def _recover_moves(deliver: Callable[[str, str], MoveResumeMessage] | None) -> t
     if any(_unfinished_row(row) for index in local_indexes for row in records[index].members):
         homes = {identity: row.home.path.name.removeprefix(".") for identity, row in owners.items()
                  if isinstance(row.home, staff.SessionHome)}
+        starts = _codex_starts({row.member.reference for index in local_indexes for row in records[index].members
+                                if _names_target(row, homes) and homes[row.member.reference].startswith("codex")})
+        proved = {member: homes[member] for member in starts}
         for index in local_indexes:
-            records[index] = _settle_held_rows(records[index], homes)
+            original, progress = tracked[index], records[index]
+            records[index] = _settle_held_rows(progress, homes, starts)
+            if progress.active or isinstance(original.ended, MoveNotEnded) and _claim_owner_is_live(original.owner):
+                continue
+            # The pane record holds the proof of a Codex start only until the pane closes.
+            recovered = _settle_held_rows(progress, proved, starts)
+            if recovered.members != progress.members:
+                _save_recovered_members(original, recovered)
     return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))
 
 

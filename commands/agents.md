@@ -28,6 +28,9 @@ Use the `agents` program.
 - Use `agents clone NAME NEW_NAME` to fork a live Claude or Codex session beside its source tab.
 - Use `agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]` to rename a staff member.
 - Use `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]` to move Claude sessions to a numbered account.
+  With a Codex worker, name the Codex account that the `workers` role uses.
+  For a worker with an open change between Claude and Codex, name an account of the new program to finish the change.
+  An account of the old program cancels a change that did not start to stop the worker.
 - Use `agents stop-move GROUP` to stop a running move of `units`, `showrunners`, or `producers`.
 - Use `agents retire NAME` to remove the staff record and tab. For an active unit, the command also starts checkout cleanup. It keeps conversation files.
   For a showrunner, retire or transfer its units first. Detach or retire its child showrunners first.

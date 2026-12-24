@@ -224,10 +224,12 @@ class WorkerMoveNeedsRollback:
     journal: moves.MoveCommon
 
 
-def _rollback_result(needed: WorkerMoveNeedsRollback, outcome: str) -> accounts.SessionMoveRefused:
+def _rollback_result(needed: WorkerMoveNeedsRollback, outcome: str, *, runs_on: str = "",
+                     stopped: bool = False) -> accounts.SessionMoveRefused:
+    """Give the refusal after a rollback. Set stopped only with proof that no session of the worker runs."""
     reason = f"{needed.failure.reason}; {outcome}"
     moves.append_move(moves.FailedMove(**needed.journal, kind="failed", reason=reason))
-    return replace(needed.failure, reason=reason)
+    return replace(needed.failure, reason=reason, runs_on=runs_on, stopped=stopped)
 
 
 def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMoveRefused:
@@ -243,10 +245,11 @@ def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMo
                 source = moves.test_member_account(move.account_role).label
             elif not moves.pin_member(move.row.id, move.account_role, source, action=moves.MemberPinAction.ROLLBACK,
                                       test_member=test_member, expected_revision=claim.request.revision):
-                return _rollback_result(needed, f"source not started; cannot pin {source}: the account selection changed")
+                return _rollback_result(needed, f"source not started; cannot pin {source}: the account selection changed",
+                                        stopped=True)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         detail = " ".join(str(error).splitlines())
-        return _rollback_result(needed, f"source not started; cannot pin {source}: {detail}")
+        return _rollback_result(needed, f"source not started; cannot pin {source}: {detail}", stopped=True)
     name = staff.WorkerName.parse(move.row.name)
     with worker_panes.worker_lock(move.parent, name) as hold:
         if isinstance(hold, worker_panes.Kept):
@@ -258,14 +261,15 @@ def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMo
             rollback = worker_panes.start_or_resume(move.parent, name, needed.role,
                         account=worker_panes.DestinationWorkerAccount(source), lock=hold, policy=needed.policy)
         if not isinstance(rollback, worker_panes.OpenWorker):
-            return _rollback_result(needed, _failed(move.row, rollback).reason)
+            refused = isinstance(rollback, (worker_panes.StartRefused, worker_panes.AdmissionRefused))
+            return _rollback_result(needed, _failed(move.row, rollback).reason, stopped=refused)
         _ = _continue_pass(move, rollback, move.target, source)
     if claim.authority_generation:
         if not finish_worker_authority_claim(move.row.id, move.target, operation=claim.request.operation):
-            return _rollback_result(needed, f"source resumed on {source}, move completion unconfirmed")
+            return _rollback_result(needed, f"source resumed on {source}, move completion unconfirmed", runs_on=source)
     else:
         _ = moves.finish_member_move(move.row.id, claim)
-    return _rollback_result(needed, f"source resumed on {source}")
+    return _rollback_result(needed, f"source resumed on {source}", runs_on=source)
 
 
 def _resume_destination(move: WorkerMove, decision: WorkerResume, hold: worker_panes.WorkerLockHold,
@@ -371,7 +375,7 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
     """Use the same evidence for a preview and a locked move."""
     locked = worker_panes.check_worker_lock(move.row, lock)
     if isinstance(locked, worker_panes.Kept):
-        return accounts.SessionMoveRefused(move.row.id, locked.blocker)
+        return accounts.SessionMoveRefused(move.row.id, locked.blocker, failure_kind=moves.MoveFailureKind.ROW_HELD)
     state = _observe(move)
     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
         return accounts.SessionMoveRefused(move.row.id, f"anomaly: {state.reason}")
@@ -612,7 +616,9 @@ def _settle_switch(move: WorkerMove, hold: worker_panes.WorkerLockHold) -> Worke
     try:
         settled = stop_resume.settle_worker_switch(row, record, hold, move.target)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return accounts.SessionMoveRefused(row.id, " ".join(str(error).splitlines()))
+        kind = (moves.MoveFailureKind.WORKER_PAUSED if isinstance(row.paused, staff.Paused)
+                else moves.MoveFailureKind.PROGRAM_CHANGE_OPEN)
+        return accounts.SessionMoveRefused(row.id, " ".join(str(error).splitlines()), failure_kind=kind)
     record = staff.authority_snapshot()
     row = record.by_id(move.row.id)
     if row is None:
@@ -624,7 +630,8 @@ def _settle_switch(move: WorkerMove, hold: worker_panes.WorkerLockHold) -> Worke
         if isinstance(settled, stop_results.ClaudeUp):
             return replace(settled, session_id=row.id)
         reason = settled.reason if isinstance(settled, stop_results.ResumeFailed) else settled.value
-        return accounts.SessionMoveRefused(row.id, f"{row.name} runs {family}: {reason}")
+        return accounts.SessionMoveRefused(row.id, f"{row.name} runs {family}: {reason}",
+                                           failure_kind=moves.MoveFailureKind.PROGRAM_CHANGE_OPEN)
     return replace(move, row=row, family=family)
 
 
@@ -639,7 +646,7 @@ def _move_worker(move: WorkerMove, claim_renewals: ExitStack) -> SessionMoveOutc
             return accounts.SessionMoveRefused(row.id, str(error))
     with worker_panes.worker_lock(move.parent, name) as hold:
         if isinstance(hold, worker_panes.Kept):
-            return accounts.SessionMoveRefused(row.id, hold.blocker)
+            return accounts.SessionMoveRefused(row.id, hold.blocker, failure_kind=moves.MoveFailureKind.ROW_HELD)
         if moves.has_open_family_switch(row.id):
             settled = _settle_switch(move, hold)
             if not isinstance(settled, WorkerMove):
@@ -659,7 +666,7 @@ def _move_worker(move: WorkerMove, claim_renewals: ExitStack) -> SessionMoveOutc
         return accounts.SessionMoveRefused(row.id, moves.MoveSuperseded(row.id).reason)
     with worker_panes.worker_lock(move.parent, name) as hold:
         if isinstance(hold, worker_panes.Kept):
-            return accounts.SessionMoveRefused(row.id, hold.blocker)
+            return accounts.SessionMoveRefused(row.id, hold.blocker, failure_kind=moves.MoveFailureKind.ROW_HELD)
         result = _move_locked(move, hold, claim_renewals, prepared=prepared)
     if isinstance(result, WorkerMoveNeedsRollback):
         return _recover_claim_source(result)
