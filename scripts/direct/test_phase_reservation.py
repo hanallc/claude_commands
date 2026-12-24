@@ -18,7 +18,7 @@ import sys
 import tempfile
 import traceback
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -155,6 +155,10 @@ def make_fixture_worktree(source: Path, unit: str, short_name: str) -> Path:
         _ = settings.write(conf_fixture.main_checkout_setting(main.name, main))
     return worktrees.make(main.name, unit, short_name,
                           worktrees.FrozenWorktreeSource(source, phase_reservation.commit_id(source, "HEAD")))
+
+
+RETIRED_ORPHAN: dict[str, object] = {"reservation_id": "r2", "lifecycle": {
+    "status": "released_without_checkpoint", "disposition": {"kind": "retired_orphan"}}}
 
 
 @final
@@ -1556,7 +1560,7 @@ echo "$*" >> {shlex.quote(str(calls))}
                     self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
                     self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), head)
                     return
-                berth.assert_not_called()
+                self.assertNotIn("release", [call.args[1] for call in berth.call_args_list])
         self.assertEqual(phase_reservation.read_state(directory), original)
         self.assertFalse((directory / phase_reservation.RELEASED_FILE).exists())
 
@@ -1687,6 +1691,178 @@ echo "$*" >> {shlex.quote(str(calls))}
             self.assertFalse(state_file.exists())
             self.assertEqual(marker.read_text().strip(), checkpoint)
             query.assert_called_with(self.first, reservation)
+
+    def recorded_checkpoint(self, checkout: Path, *, ticket: str = "") -> tuple[Path, str]:
+        """Phase 2 waits for the release of its checkpoint, a commit of its branch that main does not have yet."""
+        _ = self.phases({"1": self.first, "2": self.second})
+        directory = phase_reservation.phase_directory(self.session, "2")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(checkout) + "\n")
+        _ = self.git(self.second, "commit", "-q", "--allow-empty", "-m", "checkpoint")
+        checkpoint = self.git(self.second, "rev-parse", "HEAD")
+        _ = self.git(self.main, "update-ref", "refs/remotes/origin/main", "main")
+        pending = {"reservation_id": "r2", "coordination_run_id": "c2", "phase": "2", "phase_start_head": checkpoint,
+                   "checkpoint_commit": checkpoint}
+        if ticket:
+            pending |= {phase_reservation.HELD_FOR_TICKET: ticket, phase_reservation.WORKTREE: str(checkout)}
+        phase_reservation._write_state(  # pyright: ignore[reportPrivateUsage]
+            directory, {"kind": phase_reservation.PENDING, phase_reservation.PENDING_FIELD: pending})
+        return directory, checkpoint
+
+    def merge(self, commit: str) -> None:
+        """Put the commit on main, on origin and in the checkout."""
+        _ = self.git(self.main, "merge", "-q", "--ff-only", commit)
+        _ = self.git(self.main, "update-ref", "refs/remotes/origin/main", commit)
+
+    @contextlib.contextmanager
+    def berth_reports(self, data: dict[str, object], *, target: str = "refs/heads/main",
+                      repository: Path | None = None) -> Generator[None]:
+        """Berth gives `data` for reservation r2; another repository than `repository` does not know it."""
+        from scripts.lib import berth_board
+
+        def answer(root: Path, reservation: str) -> dict[str, object]:
+            if repository is not None and root != repository:
+                return {"reservation_id": reservation, "status": "unknown_reservation"}
+            return data
+
+        entries = (berth_board.Reservation("r2", target, self.second, "fixture", (), "released", "clear"),) if target else ()
+        with (mock.patch.object(phase_reservation, "_reservation_board_data", side_effect=answer),
+              mock.patch.object(berth_board, "read_board", return_value=berth_board.Board(entries))):
+            yield
+
+    def check_record_stays(self, directory: Path, reason: str) -> None:
+        before = phase_reservation.read_state(directory)
+        with self.assertRaisesRegex(phase_reservation.StateRefused, reason):
+            _ = phase_reservation.clear(directory, repo=self.main)
+        self.assertEqual(phase_reservation.read_state(directory), before)
+        self.assertFalse((directory / phase_reservation.RELEASED_FILE).exists())
+
+    def check_record_closes(self, directory: Path, checkpoint: str) -> None:
+        self.assertTrue(phase_reservation.clear(directory, repo=self.main))
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), checkpoint)
+
+    def test_clear_closes_a_retired_orphan_when_main_has_its_commit(self) -> None:
+        # List 6219: Berth retired the claims of merged phases as orphans, and their records could not close.
+        directory, checkpoint = self.recorded_checkpoint(self.second / "gone")
+        with self.berth_reports(RETIRED_ORPHAN):
+            self.check_record_stays(directory, f"{checkpoint} is not on refs/remotes/origin/main")
+            self.merge(checkpoint)
+            self.check_record_closes(directory, checkpoint)
+
+    def test_clear_keeps_a_record_without_both_proofs(self) -> None:
+        directory, checkpoint = self.recorded_checkpoint(self.second)
+        self.merge(checkpoint)
+        active: dict[str, object] = {"reservation_id": "r2", "lifecycle": {"status": "active"}}
+        other: dict[str, object] = {**RETIRED_ORPHAN, "reservation_id": "r3"}
+        for data, target, reason in ((active, "refs/heads/main", "reports active for reservation r2"),
+                                     ({}, "refs/heads/main", "reports no lifecycle for reservation r2"),
+                                     (other, "refs/heads/main", "for reservation r2"),
+                                     (RETIRED_ORPHAN, "", "No source names the target branch"),
+                                     (RETIRED_ORPHAN, "refs/heads/absent", "Git cannot compare .*origin/absent.*fatal")):
+            with self.subTest(reason=reason), self.berth_reports(data, target=target):
+                self.check_record_stays(directory, reason)
+
+    def test_clear_reads_the_fetched_target_of_a_repository_with_a_remote(self) -> None:
+        directory, checkpoint = self.recorded_checkpoint(self.second)
+        _ = self.git(self.main, "merge", "-q", "--ff-only", checkpoint)
+        with self.berth_reports(RETIRED_ORPHAN):
+            self.check_record_stays(directory, "is not on refs/remotes/origin/main.*fetch origin")
+            _ = self.git(self.main, "update-ref", "refs/remotes/origin/main", checkpoint)
+            self.check_record_closes(directory, checkpoint)
+
+    def test_clear_accepts_a_merge_branch_that_goes_to_the_default_branch_of_the_remote(self) -> None:
+        # List 6219: Hana pushes its merge branch to origin/main, and origin/<merge branch> stays old.
+        directory, checkpoint = self.recorded_checkpoint(self.second)
+        for ref in ("refs/heads/next", "refs/remotes/origin/next"):
+            _ = self.git(self.main, "update-ref", ref, "main")
+        _ = self.git(self.main, "remote", "set-head", "origin", "--delete")
+        with self.berth_reports(RETIRED_ORPHAN, target="refs/heads/next"):
+            _ = self.git(self.main, "update-ref", "refs/heads/next", checkpoint)
+            self.check_record_stays(directory, "does not set origin/HEAD")
+            _ = self.git(self.main, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            self.check_record_stays(directory, "is not on refs/remotes/origin/next or refs/remotes/origin/main")
+            _ = self.git(self.main, "update-ref", "refs/heads/next", "main")
+            _ = self.git(self.main, "update-ref", "refs/remotes/origin/main", checkpoint)
+            self.check_record_stays(directory, "is not on refs/remotes/origin/next")
+            _ = self.git(self.main, "update-ref", "refs/heads/next", checkpoint)
+            self.check_record_closes(directory, checkpoint)
+
+    def test_clear_reads_the_local_target_of_a_repository_without_a_remote(self) -> None:
+        directory, checkpoint = self.recorded_checkpoint(self.second)
+        _ = self.git(self.main, "remote", "remove", "origin")
+        with self.berth_reports(RETIRED_ORPHAN):
+            self.check_record_stays(directory, f"{checkpoint} is not on refs/heads/main")
+            _ = self.git(self.main, "merge", "-q", "--ff-only", checkpoint)
+            self.check_record_closes(directory, checkpoint)
+
+    def test_clear_keeps_the_record_of_a_ticket_that_did_not_merge(self) -> None:
+        directory, checkpoint = self.recorded_checkpoint(self.second, ticket="names-1")
+        self.merge(checkpoint)
+        with self.berth_reports(RETIRED_ORPHAN):
+            self.check_record_stays(directory, "the pending release names checkpoint")
+
+    def test_an_unknown_reservation_counts_only_in_the_repository_of_the_phase(self) -> None:
+        directory, checkpoint = self.recorded_checkpoint(self.second)
+        self.merge(checkpoint)
+        unknown: dict[str, object] = {"reservation_id": "r2", "status": "unknown_reservation"}
+        with self.berth_reports(unknown):
+            with mock.patch.object(phase_reservation, "_phase_repository", return_value=None):
+                self.check_record_stays(directory, "reports unknown_reservation for reservation r2")
+            self.check_record_closes(directory, checkpoint)
+
+    def test_clear_reads_an_active_record_in_the_repository_of_its_checkout(self) -> None:
+        # List 6219: the record named a reservation of another repository than the one of the command.
+        directory, checkpoint = self.recorded_checkpoint(self.second)
+        phase_reservation._write_state(directory, {  # pyright: ignore[reportPrivateUsage]
+            "kind": phase_reservation.ACTIVE, "active_phase_reservation": {
+                "reservation_id": "r2", "coordination_run_id": "c2", "phase": "2", "phase_start_head": checkpoint}})
+        integrated: dict[str, object] = {"reservation_id": "r2", "lifecycle": {
+            "status": "released_after_checkpoint", "protected_tip": checkpoint, "disposition": {"kind": "integrated"}}}
+        with self.berth_reports(integrated, repository=self.second):
+            self.check_record_closes(directory, checkpoint)
+
+    def test_clear_reads_the_commit_of_an_active_record_from_the_history(self) -> None:
+        directory, checkpoint = self.recorded_checkpoint(self.second)
+        phase_reservation._write_state(directory, {  # pyright: ignore[reportPrivateUsage]
+            "kind": phase_reservation.ACTIVE, "active_phase_reservation": {
+                "reservation_id": "r2", "coordination_run_id": "c2", "phase": "2", "phase_start_head": checkpoint}})
+        _ = (self.session / plan_history.STATE_FILENAME).write_text(json.dumps({"open_phases": []}))
+        _ = self.closed_phase_history("2", checkpoint)
+        unknown: dict[str, object] = {"reservation_id": "r2", "status": "unknown_reservation"}
+        with self.berth_reports(unknown):
+            self.check_record_stays(directory, f"{checkpoint} is not on refs/remotes/origin/main")
+            self.merge(checkpoint)
+            self.check_record_closes(directory, checkpoint)
+
+    def test_checkout_removal_accepts_another_protected_tip_when_main_has_the_commit(self) -> None:
+        # List 6219: Berth protected one commit, the record named another, and neither contained the other.
+        directory, checkpoint = self.recorded_checkpoint(self.second)
+        owner = replace(next(row for row in staff.snapshot().rows if row.kind == "unit"), run=staff.OpenRun(self.session))
+        _ = (self.session / plan_history.STATE_FILENAME).write_text(json.dumps({"open_phases": []}))
+        _ = self.closed_phase_history("2", checkpoint)
+        tip = self.git(self.main, "commit-tree", "-p", "main", "-m", "the protected tip", "main^{tree}")
+        released: dict[str, object] = {"reservation_id": "r2", "lifecycle": {
+            "status": "released_after_checkpoint", "protected_tip": tip, "disposition": {"kind": "integrated"}}}
+        before = phase_reservation.read_state(directory)
+        with self.berth_reports(released):
+            with self.assertRaisesRegex(phase_reservation.StateRefused, f"lifecycle changed. Commit {checkpoint} is not on"):
+                phase_reservation.release_checkout(owner, self.second, self.main, confirm_removal=True)
+            self.assertEqual(phase_reservation.read_state(directory), before)
+            self.merge(checkpoint)
+            phase_reservation.release_checkout(owner, self.second, self.main, confirm_removal=True)
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), checkpoint)
+
+    def test_checkout_removal_closes_an_open_phase_whose_target_is_not_main(self) -> None:
+        directory, checkpoint = self.recorded_checkpoint(self.second)
+        owner = replace(next(row for row in staff.snapshot().rows if row.kind == "unit"), run=staff.OpenRun(self.session))
+        with self.berth_reports(RETIRED_ORPHAN, target="refs/heads/next"):
+            _ = self.git(self.main, "update-ref", "refs/remotes/origin/next", "main")
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "still holds a reservation"):
+                phase_reservation.release_checkout(owner, self.second, self.main, confirm_removal=True)
+            _ = self.git(self.main, "update-ref", "refs/remotes/origin/next", checkpoint)
+            phase_reservation.release_checkout(owner, self.second, self.main, confirm_removal=True)
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
     def test_claim_moves_from_home_before_the_first_touch(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
