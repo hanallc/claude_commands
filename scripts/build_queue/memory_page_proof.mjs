@@ -2334,12 +2334,21 @@ try {
                   await navigate('memory_live.html');
                   await read();
                 };
-                await openWords(killRef);
-                await evaluate(`(() => {
+                const type = text => evaluate(`(() => {
                   const box = document.querySelector('#kill-words');
-                  box.value = '${words}';
+                  box.value = '${text}';
                   box.dispatchEvent(new Event('input', {bubbles:true}));
                 })()`);
+                await openWords(killRef);
+                await type(words);
+                if (column === '1') {
+                  // Each restore records the run of the box that gets the pictures.
+                  await evaluate(`(() => {
+                    window.pictureRuns = [];
+                    window.selectPastedPictures = () => () => ({restore:() => pictureRuns.push(killWordsRun)});
+                    window.stagePastedPictures = (id, selection) => { window.returnPictures = selection().restore; };
+                  })()`);
+                }
                 if (column === '2') {
                   await cancel();
                   await reload();
@@ -2356,11 +2365,18 @@ try {
                   await again;
                   firstReply(stoppingResult);
                   assert.equal(await shownWords(killRef), words, 'A reload keeps the words of a Kill with no reply.');
+                  await openWords(killRef);
+                  await type('Newer words.');
+                  await cancel();
                   killPostReply(stoppingResult);
                   await evaluate(`new Promise(resolve => {
                     const look = () => sentKillWords.length ? setTimeout(look, 20) : resolve(true);
                     look();
                   })`);
+                  assert.equal(await shownWords(killRef), 'Newer words.', 'An accepted Kill keeps newer words.');
+                  await reload();
+                  assert.equal(await shownWords(killRef), 'Newer words.', 'A reload keeps the newer words.');
+                  return;
                 } else {
                   killPostReply(column === '1' ? refusal : stoppingResult);
                   await evaluate('window.killSubmit');
@@ -2368,6 +2384,18 @@ try {
                 if (column === '1') {
                   assert.equal(await openWords(killRef), words, name);
                   assert.equal(await evaluate(`document.querySelector('#kill-words').readOnly`), false, name);
+                  await cancel();
+                  await shownWords(outsideRef);
+                  await evaluate('returnPictures()');
+                  assert.deepEqual(await evaluate('pictureRuns'), [], 'The box of another run gets no pictures.');
+                  await openWords(killRef);
+                  assert.deepEqual(await evaluate('[...new Set(pictureRuns)]'), [killRef], 'The next dialog of the run gets its pictures.');
+                  await cancel();
+                  // An upload that ends after Cancel gives an input event to the closed box.
+                  await type(words + ' With a picture.');
+                  assert.equal(await shownWords(killRef), words + ' With a picture.', 'The closed box keeps a late picture.');
+                  await openWords(killRef);
+                  await type(words);
                   await cancel();
                   await reload();
                   assert.equal(await shownWords(killRef), words, 'A reload keeps the words of a refused Kill.');

@@ -6120,7 +6120,8 @@ The wanted vCPU amounts do not use the outbox. After a lost connection, their fi
 The Kill dialog stores its words for each run in the `sessionStorage` of the browser tab.
 The next Kill dialog of that run shows typed words, and the words of a Kill that was refused, undone or has no reply.
 This is also true after a reload. The dialog of another run does not show them.
-An accepted Kill removes the words of its run. Other stored words stay until the tab closes.
+An accepted Kill removes its sent words. Other stored words stay until the tab closes.
+A returned picture goes back only to the dialog of its own run. When the box holds another run, the picture waits for the next dialog of its run.
 A 202 or a server error keeps the entry. Only a marked result ends a result read.
 The page receives the final reply while the outbox confirms it in the background.
 Confirmation ends on success or a 404 with a hold outcome.

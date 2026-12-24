@@ -4863,9 +4863,9 @@ try {
   }
 } catch {}
 addEventListener("pagehide", () => {
-  const rows = [...sentKillWords, ...[...killWords].map(([reference, words]) => [reference, {words}])]
-    .filter(([, draft]) => draft.words.trim());
   try {
+    const rows = [...sentKillWords, ...[...killWords].map(([reference, words]) => [reference, {words}])]
+      .filter(([, draft]) => draft.words.trim());
     if (rows.length) sessionStorage.setItem(killWordsStorage, JSON.stringify(rows));
     else sessionStorage.removeItem(killWordsStorage);
   } catch {}
@@ -4873,14 +4873,24 @@ addEventListener("pagehide", () => {
 // Newer words stay first.
 function returnKillWords(reference, words) {
   const newer = killWords.get(reference) ?? "";
-  if (!newer.includes(words)) killWords.set(reference, newer.trim() ? `${newer}\n\n${words}` : words);
+  if (newer.startsWith(words)) return;
+  killWords.set(reference, newer.trim() ? `${newer}\n\n${words}` : words);
+  // The next input in the box must not remove the returned words.
+  if (killWordsRun === reference && !killWait) $("kill-words").value = killWords.get(reference);
+}
+// The pictures without a saved path that wait for the next dialog of their run, by its reference.
+const killPictures = new Map();
+function returnKillPictures(reference, restore) {
+  const earlier = killPictures.get(reference);
+  if (killWordsRun === reference) restore();
+  else killPictures.set(reference, () => { earlier?.(); restore(); });
 }
 window.followSentWords?.(sentKillWords, ([reference, {words}], message) => {
-  if (message === null) killWords.delete(reference);
-  else returnKillWords(reference, words);
+  if (message !== null) returnKillWords(reference, words);
 });
+// An upload can end after the dialog closes. Its picture belongs to the run whose words the box holds.
 $("kill-words").addEventListener("input", () => {
-  if (killConfirmation && !killWait) killWords.set(killConfirmation.reference, $("kill-words").value);
+  if (!killWait) killWords.set(killWordsRun, $("kill-words").value);
 });
 // The Kill whose dialog waits for the reply. Its words cannot change, and Cancel and Escape do nothing.
 let killWait = null;
@@ -4924,11 +4934,17 @@ document.addEventListener("click", event => {
   $("kill-starter").textContent = offer.started_by;
   $("kill-recipient").textContent = offer.recipient_name;
   $("kill-message").textContent = offer.message;
-  // An empty value also removes the pictures of another run that are not uploaded.
-  if (killWordsRun !== reference) $("kill-words").value = "";
+  const otherRun = killWordsRun;
   killWordsRun = reference;
+  if (otherRun !== reference) {
+    const pictures = window.selectPastedPictures?.($("kill-words"))?.();
+    if (pictures) returnKillPictures(otherRun, pictures.restore);
+    $("kill-words").value = "";
+  }
   const sent = sentKillWords.findLast(([run]) => run === reference)?.[1].words;
   $("kill-words").value = notify ? killWords.get(reference) ?? sent ?? "" : "";
+  killPictures.get(reference)?.();
+  killPictures.delete(reference);
   killConfirmation = {reference, rowTip, offer, token: killInfo.token, outside: Boolean(outside)};
   control.setAttribute("aria-expanded", "true");
   hideTip();
@@ -5000,7 +5016,10 @@ $("kill-form").addEventListener("submit", async event => {
       ? window.heldFetch(KILL_PATH, {method: "POST", body, undoText: `Kill ${offer.step}.`,
           onRequestId: id => {
             sent[1].requestId = id;
-            window.stagePastedPictures?.(id, pictures);
+            window.stagePastedPictures?.(id, () => {
+              const batch = pictures?.();
+              return batch && {...batch, restore: () => returnKillPictures(reference, batch.restore)};
+            });
           },
           // Without a browser copy, the words stay in view until the server has them.
           onStored: stored => { if (stored) close(); }},
@@ -5029,7 +5048,6 @@ $("kill-form").addEventListener("submit", async event => {
     }
   }
   if (reason) returnKillWords(reference, sent[1].words);
-  else killWords.delete(reference);
   if (wordsStay && !reason && killConfirmation?.offer === offer) closeKillDialog();
   if (killItems.get(reference) !== item) return;
   if (reason) {
