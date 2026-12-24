@@ -160,6 +160,8 @@ RESERVATION_FOLDER_FILE = "reservation_folder.json"
 FOLDER_EVENTS = {"claim": "worktree_root", "relocate_worktree": "current_root", "rebind_worktree": "current_worktree_root"}
 # A check over a phase's whole files list took 77 s on 2026-10-29, against a ten-second ledger deadline.
 CHECK_TIMEOUT_SECONDS = 90
+# cargo-berth refuses a request above 16384 bytes. The rest is for the fields that berth adds to the scopes.
+CHECK_REQUEST_BYTES = 12 * 1024
 
 
 class Acquisition(NamedTuple):
@@ -479,8 +481,37 @@ def _record_own_acquisition_locked(answer: CheckAnswer, root: Path, phases: list
 
 
 def check(root: Path, scopes: list[str], session_id: str) -> CheckAnswer:
-    """Run `cargo-berth check <scopes> --json` from the repository root as `session_id`."""
-    return _check_berth(root, scopes, session_id)
+    """Run `cargo-berth check <scopes> --json` from the repository root as `session_id`.
+
+    Berth limits the size of one request, so many scopes go in several checks with one answer (List 6215).
+    The later checks continue the reservation of the first one. The first answer that is not clear is the answer.
+    """
+    parts = _check_parts(scopes)
+    answer = _check_berth(root, parts[0], session_id)
+    for part in parts[1:]:
+        if answer.status != CLEAR:
+            break
+        held = ["--reservation", answer.acquisition.reservation_id] if answer.acquisition is not None else []
+        following = _check_berth(root, [*held, *part], session_id)
+        # The first acquisition says how the session holds the reservation. A later check only adds paths to it.
+        if following.status != CLEAR or answer.acquisition is None:
+            answer = following
+    return answer
+
+
+def _check_parts(scopes: list[str]) -> list[list[str]]:
+    """Divide the scopes into requests that berth accepts. A normal check is one part."""
+    parts: list[list[str]] = [[]]
+    used = 0
+    for scope in scopes:
+        # Berth measures the JSON text of its scope records.
+        size = len(json.dumps({"kind": "file", "path": scope}, ensure_ascii=False).encode())
+        if parts[-1] and used + size > CHECK_REQUEST_BYTES:
+            parts.append([])
+            used = 0
+        parts[-1].append(scope)
+        used += size
+    return parts
 
 
 def _file_arguments(scopes: list[str]) -> list[str]:
@@ -2984,8 +3015,9 @@ def changed_since_baseline(root: Path, baseline: str, *, target: str = "") -> li
 
     Only the branch's own commits count. A merge adds only a path its result changes from every
     parent, as a hand-resolved conflict: the paths it brings from another branch are not the phase's.
-    With a target, a committed path whose HEAD content the target already has is left out (List 3085):
-    a baseline kept from an earlier checkout otherwise names the target's own history.
+    With a target, a commit that the target has and a committed path whose HEAD content the target has are
+    left out (List 3085, List 6215): an old baseline otherwise names the target's own history.
+    A target that git cannot read leaves out nothing.
     """
     def names(*command: str) -> list[str]:
         result = subprocess.run(["git", "-C", str(root), *command], capture_output=True, text=True,
@@ -2994,10 +3026,18 @@ def changed_since_baseline(root: Path, baseline: str, *, target: str = "") -> li
             raise SystemExit(f"git {' '.join(command)} failed: {result.stderr.strip()}")
         return [line for line in result.stdout.splitlines() if line]
 
-    committed = names("log", "--first-parent", "--diff-merges=dense-combined", "--no-renames", "--name-only",
-                      "--format=", f"{baseline}..HEAD")
+    own = [f"{baseline}..HEAD"]
+    merged = ""
     if target:
-        differ = set(names("diff", "--name-only", "--no-renames", "--end-of-options", target, "HEAD"))
+        try:
+            merged = commit_id(root, target)
+            own.append(f"^{merged}")
+        except StateRefused as error:
+            print(f"phase reservation: every path since the baseline counts: {error}", file=sys.stderr)
+    committed = names("log", "--first-parent", "--diff-merges=dense-combined", "--no-renames", "--name-only",
+                      "--format=", *own)
+    if merged and committed:
+        differ = set(names("diff", "--name-only", "--no-renames", merged, "HEAD"))
         committed = [path for path in committed if path in differ]
     working = [*names("diff", "--name-only", "--no-renames", "HEAD"), *names("ls-files", "--others", "--exclude-standard")]
     return list(dict.fromkeys([*committed, *working]))
@@ -3006,17 +3046,33 @@ def changed_since_baseline(root: Path, baseline: str, *, target: str = "") -> li
 def _worktree_reservations(root: Path) -> tuple[berth_board.Reservation, ...]:
     """The reservations not yet released that this worktree holds; none when the board cannot be read."""
     board = berth_board.read_board(root)
-    if isinstance(board, berth_board.BoardUnavailable) or not board.configured:
-        return ()
+    return () if isinstance(board, berth_board.BoardUnavailable) else _reservations_held_in(root, board)
+
+
+def _reservations_held_in(root: Path, board: berth_board.Board) -> tuple[berth_board.Reservation, ...]:
     here = root.resolve()
     return tuple(entry for entry in board.reservations()
                  if entry.holder_worktree_root.resolve() == here and entry.lifecycle != "released")
 
 
-def _worktree_target(root: Path) -> str:
-    """The one integration target of the reservations this worktree holds, or empty."""
-    targets = {entry.target for entry in _worktree_reservations(root)}
-    return targets.pop() if len(targets) == 1 else ""
+def _phase_target(root: Path, phase: OpenPhase, recorded: str) -> str:
+    """The branch that this phase merges into, or empty when no source names one.
+
+    The recorded reservation names it, also after its release. Then the reservations that this worktree holds
+    name it when they agree. A phase with no reservation uses the merge branch of its production.
+    """
+    board = berth_board.read_board(root)
+    if isinstance(board, berth_board.Board):
+        named = tuple(entry for entry in board.reservations() if entry.reservation_id == recorded)
+        for entries in (named, _reservations_held_in(root, board)):
+            if len(targets := {entry.target for entry in entries}) == 1:
+                return targets.pop()
+    record = staff.snapshot()
+    try:
+        unit = _run_unit(run_directory(phase.directory), record)
+    except StateRefused:
+        return ""
+    return "".join(_claim_target(root, unit, record)[1:])
 
 
 def _worktree_work_name(phase: OpenPhase) -> str:
@@ -3090,8 +3146,7 @@ def _record_active_from_changes_locked(session_dir: Path, directory: Path, reque
     if root is None or not baseline:
         raise SystemExit("phase reservation: no repository or no phase baseline to compare against")
     # Paths a sibling phase owns, or no phase owns, are that phase's or the director's to answer.
-    # Only a phase that moved into its own worktree can carry a baseline from another checkout.
-    target = _worktree_target(root) if phase_worktree_override(phase.directory) is not None else ""
+    target = _phase_target(root, phase, recorded)
     attribution = attribute(phases, changed_since_baseline(root, baseline, target=target), root)
     if isinstance(attribution, NoOpenPhaseHere):
         print("phase reservation: no open phase in this worktree; nothing to record")
