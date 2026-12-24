@@ -2453,7 +2453,8 @@ The target accepts the repository in `hana_gpu_repository`.
 `lanes.hana-gpu.hana` limits all Hana work on this target.
 `lanes.hana-gpu.hana.gpu_tests` also limits GPU tests.
 A GPU test counts in both lanes.
-When `lanes.hana-gpu.hana.gpu_tests` is 0, the machine watch and the target status read the setup of the Hana checks.
+When `lanes.hana-gpu.hana.gpu_tests` is 0, the machine watch reads the setup of the Hana checks.
+`build_targets.target_state` does the same.
 A GPU test on this target stays refused.
 `hana_gpu_runs_per_region` limits concurrent runs in each region.
 The queue records the job and pinned target on the remote step.
