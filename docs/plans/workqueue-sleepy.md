@@ -222,7 +222,7 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 - `TicketCounts` in `scripts/style/style_item.py` writes `<n> open, <n> merged, <n> dropped` as the latest status, after the ledger transaction of an assignment, a merge or a drop ends.
 - A failed count write prints one line and does not undo the ledger change. The next change writes the full count. A stopped List does not stop ticket work.
 - `style_item_numbers(items) -> dict[ItemOwner, frozenset[int]]` gives the style items of all owners. `owner_work` gives them to the work read, which then answers `take-style-tickets`.
-- `publish_in_stop(owner) -> ListItem` makes the style item inside a List stop. The owner move calls it.
+- `publish_in_stop(owner: StaffId, database: Path | None) -> ListItem` makes the style item inside a List stop. The owner move calls it.
 - A team that did not move sees no change.
 
 **Files:**
@@ -290,7 +290,7 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 2. Each owner first reads its queue entries and add-on entries, and marks each one "keep" or "drop" with a reason.
 3. nate checks one or two plans in the mapping before the write.
 4. A List stop starts only on the word of workqueue. simone asks nate with the cutover approval if nate must be here for each stop. Until the answer, plan neither with it nor without it.
-5. Item 1103 becomes the Plan item of this project. After the yes of nate in his check, mark each of the two plan entries again with `--approved "<exact words>" --approved-at <ISO time with zone>`. Give the other options of the entry again too. Without his words, add no approval.
+5. Item 1103 becomes the Plan item of this project. After the yes of nate in his check, mark each of the two plan entries again with `--approved "<exact words>" --approved-at <ISO time with zone>`. Give the other options of the entry again too. Without his words, omit both options. The move writes his words into the log of item 1103 as his answer to the check. It records no press of a button.
 6. Move the work folder rule and the ended work cleanup together, if a folder changes.
 7. The two owners are sleepy (item 1103) and hana/cables. cables has each kind of old entry: queue, plan, phase, "-next" and add-on. hana agreed on 2026-12-24, with one condition: Phase 17 of cables is on main before its move. If it is not on main on 2026-12-26 at 14:00 +07, sleepy moves first and cables follows. No other owner moves before one owner did one full item from the List, start to Delivered. Source: simone, 2026-12-24.
 
@@ -331,7 +331,7 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 9. The rule for nate and the stops is the same as in Phase 11.
 10. Source of points 1 and 4 to 9: simone, 2026-12-24. They need no new code.
 11. grumpy, happy, bashful, sneezy and dopey mark their plan entry with `--item 1103`. Their lines go into the document of item 1103, `docs/plans/workqueue-sleepy-list.md` in the worktree of sleepy. sleepy commits that document after each of these moves.
-12. A move without the words of nate into the document of item 1103 makes a revision that he did not approve. The answer of workqueue on plans that already run (asked 2026-12-24) decides which buttons he then sees.
+12. All moved plans have one form (simone, 2026-12-24). The approval stays empty, and the move saves the document revision that it wrote. The page shows no buttons for that revision. A later change of the document brings the buttons back. If such a change waits for a press when the next unit moves, the buttons stay.
 
 **Files:**
 - `docs/as-built/showrunner-automation.md` — the owners that work from the List
