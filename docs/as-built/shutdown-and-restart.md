@@ -1020,6 +1020,12 @@ The command records notice delivery after the send succeeds.
 A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
 It keeps the conversation files.
+The command removes the producer's own creation, cast and saved clone records, and its idle lock files.
+It does this for the current name and each former name, so another producer can use these names.
+A record belongs to the producer when it holds its staff ID or its conversation ID.
+The command keeps a record of another producer.
+A damaged record names no owner. The command removes it only if no staff row and no open creation has the name.
+It prints one line for each damaged record.
 A real producer keeps its document folder.
 The command removes a test producer's private document folder only if each entry is a regular file named `README.md`, `.gitignore`, or `handoff.md`.
 It keeps unsafe or shared folders and prints the path and the reason.

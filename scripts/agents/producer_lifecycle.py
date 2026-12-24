@@ -226,19 +226,48 @@ def add(name: str, *, job: str = "") -> int:
         return 0
 
 
+def _creation_is_of(row: staff.StaffRow, saved: Mapping[str, object]) -> bool:
+    if "staff" in saved:
+        return saved["staff"] == row.id
+    # The start saves the conversation before add-producer saves the staff ID.
+    return saved.get("opening_confirmed") in (row.id, row.current_session)
+
+
+def _cast_is_of(row: staff.StaffRow, saved: Mapping[str, object]) -> bool:
+    return (saved.get("staff") == row.id
+            or (saved.get("stage") == "started" and saved.get("identity") == row.current_session))
+
+
+def _clone_is_of(row: staff.StaffRow, saved: Mapping[str, object]) -> bool:
+    return saved.get("native") in (row.id, row.current_session)
+
+
+def _name_is_free(name: str) -> bool:
+    """Tell if no staff row and no open creation has the name."""
+    record = staff.authority_snapshot()
+    held = {held.casefold() for row in record.all_rows for held in row.current_and_former_names}
+    return (record.completeness is staff.StaffCompleteness.COMPLETE and name.casefold() not in held
+            and staff.producer_creation_registry("read", name) is staff.ProducerCreationRegistryStatus.ABSENT)
+
+
 def _forget_producer_creation(row: staff.StaffRow) -> None:
-    for name in dict.fromkeys((row.name, _document_folder(row).name)):
-        path = producer_creation.record_path(name)
+    """Remove the producer's own start records, so another producer can use its names."""
+    for name in dict.fromkeys((*row.current_and_former_names, _document_folder(row).name)):
         with staff.slot_operation("producer-first-" + name, name):
-            if producer_creation.read_record(path).get("staff") == row.id:
-                path.unlink(missing_ok=True)
-            journal = producer_creation.cast_path(name)
-            if not journal.exists():
-                continue
-            saved = producer_creation.read_record(journal)
-            if (saved.get("staff") == row.id
-                    or (saved.get("stage") == "started" and saved.get("identity") == row.current_session)):
-                journal.unlink(missing_ok=True)
+            for path, is_own in ((producer_creation.record_path(name), _creation_is_of),
+                                 (producer_creation.cast_path(name), _cast_is_of),
+                                 (producer_creation.clone_path(name), _clone_is_of)):
+                if not path.exists():
+                    continue
+                try:
+                    remove = is_own(row, producer_creation.read_record(path))
+                except ValueError as error:
+                    # A damaged record names no owner. No start can use it.
+                    remove = _name_is_free(name)
+                    reason = " ".join(str(error).splitlines())
+                    print(f"anomaly: {path}: {'removed' if remove else 'kept'} a damaged record: {reason}", file=sys.stderr)
+                if remove:
+                    path.unlink(missing_ok=True)
 
 
 def _list_keeper_id(record: staff.StaffSnapshot, action: str) -> staff.StaffId:

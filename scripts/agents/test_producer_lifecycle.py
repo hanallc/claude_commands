@@ -1325,14 +1325,91 @@ class ProducerLifecycleTests(unittest.TestCase):
             return read(path)
 
         replacement = {"staff": fixture_runtime_id("replacement producer")}
-        for saved in ({"staff": row.id}, replacement, {"opening_confirmed": row.id}):
+        for saved in ({"staff": row.id}, replacement, {"opening_confirmed": row.id},
+                      {**replacement, "opening_confirmed": row.id}, {"opening_confirmed": replacement["staff"]}):
             with self.subTest(saved=saved):
                 producer_creation.write_record(receipt, {"completed_row": row.to_json()})
                 producer_creation.write_record(creation, saved)
                 with patch.object(producer_creation, "read_record", side_effect=read_while_locked):
                     self.assertEqual(command("retire", row.id), (0, "dwight: retired\n", ""))
-                self.assertEqual(read(creation), {} if saved.get("staff") == row.id else saved)
+                self.assertEqual(read(creation), {} if saved.get("staff", saved.get("opening_confirmed")) == row.id else saved)
                 self.assertFalse(receipt.exists())
+
+    def retire_with_records(self, row: staff.StaffRow) -> tuple[int, str, str]:
+        _ = (self.root / "documents" / row.name / "handoff.md").write_text("No work.")
+        with patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"):
+            return command("retire", row.name)
+
+    def test_a_retired_name_starts_a_new_creation_after_the_add_stopped_early(self) -> None:
+        _ = self.list_producer()
+        row = self.producer("dwight")
+        creation = producer_creation.record_path(row.name)
+        # add-producer stopped after the opening prompt and before it saved the staff ID.
+        producer_creation.write_record(creation, {"job": "old job", "readme": "# dwight",
+            "folder": str(self.root / "documents/dwight"), "opening_since": datetime.now(timezone.utc).isoformat(),
+            "creation_id": "1" * 32, "opening_confirmed": row.current_session})
+        self.assertEqual(self.retire_with_records(row), (0, "dwight: retired\n", ""))
+        with patch.object(stop_resume, "_locked_first_producer_resume",
+                          return_value=stop_resume.ResumeFailed("dwight", "fixture reached the start")):
+            errors = command("add-producer", "dwight", "--job", "new job")[2]
+        self.assertIn("fixture reached the start", errors)
+        self.assertEqual(producer_creation.read_record(creation)["job"], "new job")
+
+    def test_retirement_after_a_rename_clears_the_records_of_the_old_name(self) -> None:
+        _ = self.list_producer()
+        old = self.producer("Dwight")
+        with patch.object(shutdown, "rename_repair_displays", return_value=True):
+            code, _, errors = command("rename", old.name, "new")
+        self.assertEqual(code, 0, errors)
+        row = staff.snapshot().by_id(old.id)
+        assert row is not None
+        records = (producer_creation.record_path(old.name), producer_creation.cast_path(old.name))
+        for path in records:
+            producer_creation.write_record(path, {"staff": row.id})
+        locks = [staff.record_path().parent / "rows" / f"{key}.lock"
+                 for key in ("producer-first-Dwight", "producer-first-new", "producer-marker-dwight", "producer-marker-new")]
+        self.assertTrue(locks[0].is_file())
+        with staff.slot_operation("producer-marker-dwight", old.name):
+            pass
+        self.assertEqual(self.retire_with_records(row), (0, "new: retired\n", ""))
+        self.assertEqual([path for path in (*records, *locks) if path.exists()], [])
+
+    def test_retirement_clears_a_damaged_record_only_from_a_free_name(self) -> None:
+        _ = self.list_producer()
+        for holder in ("nobody", "new staff row", "open creation"):
+            with self.subTest(holder=holder):
+                row = self.producer("dwight-" + holder.replace(" ", "-"))
+                paths = (producer_creation.record_path(row.name), producer_creation.cast_path(row.name),
+                         producer_creation.clone_path(row.name))
+                with patch.object(producer_lifecycle, "_forget_producer_creation", side_effect=OSError("fixture stop")):
+                    self.assertIn("fixture stop", self.retire_with_records(row)[2])
+                self.assertIsNone(staff.snapshot().by_id(row.id))
+                for path in paths:
+                    _ = path.write_text("{broken", encoding="utf-8")
+                if holder == "new staff row":
+                    _ = fixture_member("showrunner", name=row.name)
+                elif holder == "open creation":
+                    producer_creation.claim(row.name, producer_creation.Marker("other", "1" * 32))
+                code, output, errors = command("retire", row.id)
+                self.assertEqual((code, output), (0, f"{row.name}: retired\n"), errors)
+                self.assertEqual([path.exists() for path in paths], [holder != "nobody"] * 3)
+                self.assertEqual(len(errors.splitlines()), 3, errors)
+                for path in paths:
+                    self.assertIn(f"anomaly: {path}: ", errors)
+
+    def test_retirement_clears_the_saved_fork_of_an_unconfirmed_clone(self) -> None:
+        source = self.list_producer()
+        for native in ("own", "another"):
+            with self.subTest(native=native):
+                name = "Copy-" + native
+                row = producer_creation.admit_clone(name, fixture_runtime_id(name), staff.ProducerClone(source.id),
+                    staff.PresentWorktree("natedev", self.root), staff.SessionHome(self.root / ".claude3"))
+                path = producer_creation.clone_path(name)
+                saved: dict[str, object] = {"name": name, "native": row.id if native == "own" else fixture_runtime_id("fork")}
+                producer_creation.write_record(path, saved)
+                with patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"):
+                    self.assertEqual(command("retire", name), (0, f"{name}: retired\n", ""))
+                self.assertEqual(producer_creation.read_record(path), {} if native == "own" else saved)
 
     def test_retirement_continues_after_a_damaged_unrelated_pane_record(self) -> None:
         _ = fixture_list_producer()
