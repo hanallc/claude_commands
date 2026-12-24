@@ -31,10 +31,10 @@ from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.alerts import switch
 from scripts.aws_target import gpu_trial_records
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity
-from scripts.build_queue import placement, queue_view
+from scripts.build_queue import ci_runs, placement, queue_view
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.scope_activity import LiveBuildRun
-from scripts.buildlog import store
+from scripts.buildlog import ci, store
 from scripts.buildlog.parse import CARGO_BUILD_VERBS
 from scripts.lib import atomic_file, boot_identity, conf, limit_stops, process_start, process_stop, waits
 from scripts.lib.build_steps import (GATE_STEPS, RECORDED_VERBS, VERIFY_VERBS, OtherCommand, StepNames, command_program,
@@ -43,7 +43,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint import memory_admit
 from scripts.mac_test import claim_state
 from scripts.message import send_budget, session_send
-from scripts.production import staff
+from scripts.production import land_runs, staff
 
 
 PATH = "/console/build-kill"
@@ -103,6 +103,48 @@ class OutsideKillCandidate:
     @property
     def reference(self) -> str:
         return sha256(json.dumps(("outside", self.row_pid, self.row_start)).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class MergeTestCandidate:
+    """The merge run that owns each part of one merge test, and the group or urgent claim that it runs."""
+
+    row_pid: int
+    row_start: str
+    held_id: str
+
+    @property
+    def step(self) -> str:
+        return "merge test"
+
+    @property
+    def reference(self) -> str:
+        return sha256(json.dumps(("merge-test", self.row_pid, self.row_start)).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class CiRunCandidate:
+    """The GitHub run that owns a CI row, and the runner job of that row."""
+
+    row_pid: int
+    row_start: str
+    github_run: admission_records.GitHubRun
+    runner: str
+    machine: Literal["natedev", "mac"]
+    started_at: float
+
+    @property
+    def step(self) -> str:
+        return "CI run"
+
+    @property
+    def reference(self) -> str:
+        run = self.github_run
+        return sha256(json.dumps(("ci-run", run.repository, run.run_id, run.attempt)).encode()).hexdigest()
+
+
+type AnyKillCandidate = (KillCandidate | VerifiedVerifyCall | OutsideKillCandidate | GateRunCandidate
+                         | MergeTestCandidate | CiRunCandidate)
 
 
 @dataclass(frozen=True)
@@ -259,6 +301,78 @@ class ProcessTarget:
     recipient_role: str = ""
 
 
+@dataclass(frozen=True)
+class MergeTestRun:
+    """The detached run that holds the whole merge run and its test parts."""
+
+    record: Path
+    run_slice: process_stop.RunSliceIdentity
+
+
+@dataclass(frozen=True)
+class MergeTestKillTarget:
+    candidate: MergeTestCandidate
+    route: MergeTestRun
+    recipient: staff.StaffId
+    starter: str
+    recipient_name: str
+    recipient_role: str
+
+
+@dataclass(frozen=True)
+class GitHubCancel:
+    """GitHub cancels the whole run. It then ends each job of the run."""
+
+
+@dataclass(frozen=True)
+class CiKillTarget:
+    """A CI run has no registered caller, so no session gets a message."""
+
+    candidate: CiRunCandidate
+    route: GitHubCancel
+    starter: str
+    recipient: staff.StaffId = staff.StaffId("")
+    recipient_name: str = ""
+    recipient_role: str = ""
+
+
+@dataclass(frozen=True)
+class CiRunMissing:
+    """A CI row that records no GitHub run, and no running job at GitHub is known to own it."""
+
+
+def ci_row_candidate(pid: int, recorded: admission_records.CiGitHubRun, runner: str, machine: Literal["natedev", "mac"],
+                     started_at: float, jobs: ci_runs.RunnerJobs) -> CiRunCandidate | CiRunMissing:
+    if runner and isinstance(recorded, admission_records.GitHubRun):
+        return CiRunCandidate(pid, "", recorded, runner, machine, started_at)
+    job = jobs.owner(machine, runner, started_at)
+    return CiRunMissing() if job is None else CiRunCandidate(pid, "", job.run, job.runner, machine, started_at)
+
+
+def ci_candidate(step: admission_records.RunningStep,
+                 jobs: ci_runs.RunnerJobs) -> CiRunCandidate | CiRunMissing | NoKillCandidate:
+    if not step.ci_runner or not isinstance(step.pid, int) or step.started_at <= 0:
+        return NoKillCandidate()
+    return ci_row_candidate(step.pid, step.github_run, step.ci_runner, "natedev", step.started_at, jobs)
+
+
+def mac_ci_candidate(build: queue_view.MacBuild,
+                     jobs: ci_runs.RunnerJobs) -> CiRunCandidate | CiRunMissing | NoKillCandidate:
+    if not (build.ci_runner or mac_ci(build)) or build.started_at <= 0:
+        return NoKillCandidate()
+    return ci_row_candidate(build.pid, build.github_run, build.ci_runner, "mac", build.started_at, jobs)
+
+
+def ci_job_runs(run: CiRunCandidate) -> bool:
+    """Whether exactly one running job of the GitHub run has the runner, the machine and the start of the row."""
+    github = run.github_run
+    jobs = [job for job in ci.running_jobs(github.repository, github.run_id, github.attempt)
+            if job["runner_name"] == run.runner and job["started_at"] is not None
+            and ci_runs.job_machine(job) == run.machine
+            and datetime.fromisoformat(job["started_at"]).timestamp() <= run.started_at]
+    return len(jobs) == 1
+
+
 def mac_ci(build: queue_view.MacBuild) -> bool:
     return build.origin is queue_view.MacBuildOrigin.CI or build.gate_label is queue_view.MacGateLabel.CI
 
@@ -334,11 +448,18 @@ def checked_process(pid: int, start: str) -> Generator[int]:
         os.close(descriptor)
 
 
-type AnyKillTarget = KillTarget | OutsideKillTarget | GateKillTarget | TreeKillTarget | ProcessTarget
+type AnyKillTarget = (KillTarget | OutsideKillTarget | GateKillTarget | TreeKillTarget | ProcessTarget
+                      | MergeTestKillTarget | CiKillTarget)
+# These runs own more than the row that the user clicks.
+type SharedKillTarget = MergeTestKillTarget | CiKillTarget
 
 
 def remote_claims_for(target: AnyKillTarget) -> tuple[placement.ProviderClaimReference, ...]:
-    return () if isinstance(target, (OutsideKillTarget, ProcessTarget)) else target.remote_claims
+    return (target.remote_claims if isinstance(target, (KillTarget, GateKillTarget, TreeKillTarget)) else ())
+
+
+def shared_warning(target: SharedKillTarget) -> str:
+    return "This stops the whole merge test." if isinstance(target, MergeTestKillTarget) else "This cancels the whole CI run."
 
 
 def notice_recipient(members: staff.StaffSnapshot, caller: staff.StaffRow) -> tuple[staff.StaffId, str, str, str]:
@@ -993,6 +1114,34 @@ def copies_verify_target(run: KillCandidate, members: staff.StaffSnapshot,
     return NoStopRoute()
 
 
+def copies_command_target(run: KillCandidate, members: staff.StaffSnapshot,
+                          processes: dict[int, memory_admit.ProcessIdentity]) -> GateKillTarget | NoStopRoute:
+    """A step below another command of copies.py, such as a shell command, stops by TERM to copies.py.
+
+    copies.py passes TERM to its whole command group, removes its copy and ends.
+    """
+    caller = session_caller(members, run.session)
+    if caller is None or not process_stop.supported() or not live(run.holder_pid, run.holder_start):
+        return NoStopRoute()
+    pid = run.holder_pid
+    while (process := processes.get(pid)) is not None:
+        command = program(pid, processes)
+        if command in OWN_STOP_PROGRAMS:
+            return NoStopRoute()
+        if command == "copies.py":
+            arguments = live_process_arguments(PROC / str(pid), process.start)
+            parsed = parse_command_program(arguments) if isinstance(arguments, list) else OtherCommand()
+            if isinstance(parsed, OtherCommand) or parsed[1][:1] != ["run"] or gate_ancestor(process.parent, processes):
+                return NoStopRoute()
+            return GateKillTarget(GateRunCandidate(pid, process.start, run.session, run.step),
+                                  GateChild(pid, process.start, "copies.py"), *notice_recipient(members, caller))
+        parent = processes.get(process.parent)
+        if parent is None or int(parent.start) > int(process.start):
+            return NoStopRoute()
+        pid = process.parent
+    return NoStopRoute()
+
+
 def session_verify_target(run: KillCandidate, members: staff.StaffSnapshot,
                           processes: dict[int, memory_admit.ProcessIdentity]) -> GateKillTarget | NoStopRoute:
     """A Verify call that a session shell started stops by one TERM to its top verify.sh (List 1010 row b).
@@ -1081,11 +1230,14 @@ def queued_target(run: KillCandidate, members: staff.StaffSnapshot, processes: d
                   ) -> KillTarget | GateKillTarget | TreeKillTarget | NoStopRoute:
     """Pick the stop route of one queued row (List 1010).
 
-    The order is: the detached record, the copies.py run, the session Cargo tree, then the session Verify leader.
+    The order is: the detached record, the Verify call of copies.py, another command of copies.py,
+    the session Cargo tree, then the session Verify leader.
     """
     target: KillTarget | GateKillTarget | TreeKillTarget | NoStopRoute = resolved_target(run, members, processes)
     if isinstance(target, NoStopRoute):
         target = copies_verify_target(run, members, processes)
+    if isinstance(target, NoStopRoute):
+        target = copies_command_target(run, members, processes)
     if isinstance(target, NoStopRoute):
         target = session_cargo_target(run, members, processes)
     if isinstance(target, NoStopRoute):
@@ -1111,17 +1263,76 @@ class LiveReads:
     def processes(self) -> dict[int, memory_admit.ProcessIdentity]:
         return memory_admit.process_table(PROC)
 
+    @cached_property
+    def mac_builds(self) -> tuple[queue_view.MacBuild, ...]:
+        reading = queue_view.read_mac_builds()
+        return () if queue_view.mac_reading_status(reading, time.time()) else tuple(reading.builds)
+
+
+def live_merge_targets(reads: LiveReads) -> dict[str, MergeTestKillTarget]:
+    """Offer one Kill for each merge run whose push has not started."""
+    if store.host_name() != "natedev" or not process_stop.supported():
+        return {}
+    result: dict[str, MergeTestKillTarget] = {}
+    for land in land_runs.running_land_records():
+        record = detached_record(land["pid"])
+        if not isinstance(record, DetachedRecordPath) or not merge_can_stop(land, record.path):
+            continue
+        raw = worker_lifecycle.read_json_object(record.path)
+        run_slice, owner = raw.get("command_slice"), raw.get("staff_id")
+        caller = next((row for row in reads.members.rows if row.id == owner), None)
+        if caller is None or raw.get("status") != "running" or not process_stop.is_slice_identity(run_slice):
+            continue
+        run = MergeTestCandidate(land["pid"], land["start"], land.get("group_id") or land.get("claim_id", ""))
+        _, starter, _, _ = notice_recipient(reads.members, caller)
+        owner_id, _, owner_name, owner_role = notice_recipient(reads.members, merge_line_owner(reads.members, caller))
+        result[run.reference] = MergeTestKillTarget(run, MergeTestRun(record.path, run_slice),
+                                                    owner_id, starter, owner_name, owner_role)
+    return result
+
+
+def merge_line_owner(members: staff.StaffSnapshot, caller: staff.StaffRow) -> staff.StaffRow:
+    """The showrunner of the merge line gets the message of the Kill, because it decides when the merge runs again."""
+    with suppress(ValueError, OSError):
+        if (unit := land_runs.merge_unit(members=members)) is not None:
+            return members.parent_of(unit) or caller
+    return caller
+
+
+def merge_can_stop(land: land_runs.LandRecord, record: Path) -> bool:
+    from scripts.production import land_queue
+
+    return land_queue.land_can_stop(land, record)
+
+
+def merge_stop_words(run: MergeTestCandidate) -> str:
+    """The start of the saved stop reason. It is not the reason of a stop that refuses a gate."""
+    return f"nate stopped the merge test (pid {run.row_pid}) from the Builds page"
+
+
+def live_ci_targets(reads: LiveReads) -> dict[str, CiKillTarget]:
+    """Offer one Kill for each GitHub run with a running row. The press checks the job at GitHub."""
+    if store.host_name() != "natedev":
+        return {}
+    jobs = ci_runs.saved_answer()
+    runs = [mac_ci_candidate(build, jobs) for build in reads.mac_builds]
+    with suppress(OSError, ValueError, admission_wire.AdmissionUnavailable):
+        runs.extend(ci_candidate(entry.step, jobs) for entry in reads.view.explanation.running)
+    result: dict[str, CiKillTarget] = {}
+    for run in runs:
+        if isinstance(run, CiRunCandidate):
+            _ = result.setdefault(run.reference, CiKillTarget(run, GitHubCancel(), f"GitHub CI on {run.runner}"))
+    return result
+
 
 def live_gate_targets(reads: LiveReads) -> dict[str, GateKillTarget | ProcessTarget]:
     machine = store.host_name()
     if machine != "natedev":
         return {}
     targets: dict[str, GateKillTarget | ProcessTarget] = {}
-    reading = queue_view.read_mac_builds()
-    if not queue_view.mac_reading_status(reading, time.time()):
-        for build in reading.builds:
-            if target := mac_target(build):
-                targets[target.candidate.reference] = target
+    for build in reads.mac_builds:
+        if target := mac_target(build):
+            targets[target.candidate.reference] = target
     with suppress(OSError, ValueError, admission_wire.AdmissionUnavailable):
         targets.update(gate_targets((entry.step for entry in reads.view.explanation.running), machine,
                                     lambda: reads.members, lambda: reads.processes))
@@ -1228,6 +1439,8 @@ class KillOffer(TypedDict):
     recipient_name: str
     step: str
     message: str
+    # The Kill stops more than the row that the user clicks.
+    warning: NotRequired[str]
 
 
 class KillResult(TypedDict):
@@ -1268,7 +1481,7 @@ class ProcessStopPending:
 
 @dataclass(frozen=True)
 class ProcessStopAccepted:
-    request: Literal["TERM"]
+    request: Literal["TERM", "cancel"]
     deadline: float
 
 
@@ -1294,12 +1507,12 @@ class FinishedStop:
 @dataclass(frozen=True)
 class SavedKillAction:
     id: str
-    run: KillCandidate | VerifiedVerifyCall | OutsideKillCandidate | GateRunCandidate
+    run: KillCandidate | VerifiedVerifyCall | OutsideKillCandidate | GateRunCandidate | MergeTestCandidate | CiRunCandidate
     result: KillResult
     recipient: staff.StaffId
     message: str
     stage: StopRequested | OutsidePausePending | GateStopSent | ProcessStopPending | ProcessStopAccepted | AwaitingRemoteEnd | SendingNotice | FinishedStop
-    route: DetachedCommand | OutsideCommandTree | OutsideProcessTree | GateChild | RowProcess
+    route: DetachedCommand | OutsideCommandTree | OutsideProcessTree | GateChild | RowProcess | MergeTestRun | GitHubCancel
     remote_claims: tuple[placement.ProviderClaimReference, ...] = ()
 
 
@@ -1335,9 +1548,11 @@ def remote_claim_ended(claim: placement.ProviderClaimReference) -> bool:
     return False
 
 
-def notification(run: KillCandidate | VerifiedVerifyCall | OutsideKillCandidate | GateRunCandidate,
-                 at: datetime) -> str:
-    return f'{detached_runs.BUILDS_STOP_REASON_PREFIX}{run.step}" (pid {run.row_pid}) from the Builds page at {at:%H:%M %Z}.'
+def notification(run: AnyKillCandidate, at: datetime) -> str:
+    text = f'{detached_runs.BUILDS_STOP_REASON_PREFIX}{run.step}" (pid {run.row_pid}) from the Builds page at {at:%H:%M %Z}.'
+    if isinstance(run, MergeTestCandidate):
+        text += f" The merge stays stopped. To run it again: land_queue.py resume-group {run.held_id}"
+    return text
 
 
 @dataclass(frozen=True)
@@ -1402,7 +1617,7 @@ def request_stop(action: SavedKillAction) -> bool:
             return False
         if state.stop_committed:
             return True
-        if isinstance(run, GateRunCandidate):
+        if isinstance(run, (GateRunCandidate, MergeTestCandidate, CiRunCandidate)):
             return False
         if isinstance(run, OutsideKillCandidate):
             return outside_stop_route(run, action.recipient) == route
@@ -1480,7 +1695,10 @@ class KillActions:
             return bytes.fromhex(path.read_text())
 
     def handle(self, target: AnyKillTarget, kill_number: int = 0) -> str:
-        data = repr((target.candidate.reference, target.candidate.row_pid, target.candidate.row_start,
+        # Each row of a CI run can offer its one Kill, so the process of the row is not part of the offer.
+        row = ((0, "") if isinstance(target, CiKillTarget)
+               else (target.candidate.row_pid, target.candidate.row_start))
+        data = repr((target.candidate.reference, *row,
                      target.route, target.recipient, kill_number,
                      remote_claims_for(target))).encode()
         return hmac.new(self._key, data, sha256).hexdigest()
@@ -1571,7 +1789,7 @@ class KillActions:
             return False
         if isinstance(action.route, DetachedCommand) and self._notice_path(action.run.reference, action.id).exists():
             return False
-        return (isinstance(target, (OutsideKillTarget, GateKillTarget, TreeKillTarget, ProcessTarget))
+        return (not isinstance(target, KillTarget)
                 or action.result.get("reason") == detached_runs.BUILDS_SLICE_STOP_REFUSAL)
 
     def _current_targets(self) -> dict[str, AnyKillTarget]:
@@ -1579,7 +1797,8 @@ class KillActions:
         # The sources share one read of each input; one failed source leaves the other rows their Kill.
         reads = LiveReads()
         sources: tuple[Callable[[LiveReads], Mapping[str, AnyKillTarget]], ...] = (
-            live_targets, live_gate_targets, *(() if self._outside_targets is None else (self._outside_targets,)))
+            live_targets, live_gate_targets, live_merge_targets, live_ci_targets,
+            *(() if self._outside_targets is None else (self._outside_targets,)))
         for source in sources:
             try:
                 targets.update(source(reads))
@@ -1616,6 +1835,8 @@ class KillActions:
                                  "pid": target.candidate.row_pid, "started_by": target.starter,
                                  "recipient_name": target.recipient_name, "step": target.candidate.step,
                                  "message": notification(target.candidate, now_in_zone)}
+            if isinstance(target, (MergeTestKillTarget, CiKillTarget)):
+                offers[reference]["warning"] = shared_warning(target)
         if offers:
             deadline = now + 2 * refresh_seconds
             with self._lock:
@@ -1632,6 +1853,8 @@ class KillActions:
     def _advance(self, action: SavedKillAction, *, recover_orphan: bool = False) -> SavedKillAction:
         if isinstance(action.route, RowProcess) and isinstance(action.stage, (StopRequested, ProcessStopPending, GateStopSent, ProcessStopAccepted)):
             return self._advance_process(action, action.route)
+        if isinstance(action.run, CiRunCandidate) and isinstance(action.stage, (StopRequested, ProcessStopPending, ProcessStopAccepted)):
+            return self._advance_ci(action, action.run)
         if isinstance(action.stage, OutsidePausePending):
             return self._recover_outside_pause(action, action.stage)
         if isinstance(action.stage, AwaitingRemoteEnd):
@@ -1647,6 +1870,8 @@ class KillActions:
                 action = self._advance_outside_tree(action, recover_orphan=recover_orphan)
             elif isinstance(route, DetachedCommand):
                 action = self._advance_detached(action, route, recover_orphan=recover_orphan)
+            elif isinstance(route, MergeTestRun):
+                action = self._advance_merge_test(action, route)
         if isinstance(action.stage, SendingNotice):
             if isinstance(action.route, DetachedCommand):
                 self._acknowledge_notice(action.route.record, action.run.reference, action.id)
@@ -1706,6 +1931,92 @@ class KillActions:
             action = replace(action, stage=ProcessStopAccepted("TERM", time.time() + grace))
             self._save(action)
         return action
+
+    def _advance_ci(self, action: SavedKillAction, run: CiRunCandidate) -> SavedKillAction:
+        """Cancel the GitHub run once. Only the answer of GitHub proves its end."""
+        github, stage = run.github_run, action.stage
+        try:
+            if not ci.warm():
+                raise ValueError("The GitHub sign-in is not ready.")
+            state = ci.attempt_run(github.repository, github.run_id, github.attempt)
+            if state["status"] == "completed":
+                stopped = not isinstance(stage, StopRequested) and state["conclusion"] == "cancelled"
+                return self._finish(action, {**action.result, "delivery": DeliveryState.OFF,
+                                             "stop": StopState.STOPPED if stopped else StopState.ALREADY_ENDED})
+            if isinstance(stage, ProcessStopAccepted):
+                if time.time() < stage.deadline:
+                    return action
+                raise ValueError("GitHub has not confirmed the end of the CI run.")
+            if isinstance(stage, ProcessStopPending):
+                raise ValueError("The cancel request was interrupted. The CI run still runs.")
+            if not ci_job_runs(run):
+                raise ValueError("GitHub shows no single running job for this row.")
+            action = replace(action, stage=ProcessStopPending())
+            self._save(action)
+            ci.cancel_run(github.repository, github.run_id)
+        except (ci.GhError, ValueError, KeyError, TypeError) as error:
+            if isinstance(stage, ProcessStopAccepted) and time.time() < stage.deadline:
+                return action
+            print(f"review-links build kill {run.reference}: {error}", file=sys.stderr)
+            unread = isinstance(error, (ci.GhError, json.JSONDecodeError, KeyError, TypeError))
+            reason = "GitHub did not answer." if unread else str(error)
+            return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED, "reason": reason,
+                                         "delivery": DeliveryState.OFF})
+        # The same time in which the end of a cancelled AWS run must be proved.
+        limit = conf.read_or_repository("cloud_gate").number("termination_timeout_s")
+        action = replace(action, stage=ProcessStopAccepted("cancel", time.time() + limit))
+        self._save(action)
+        return action
+
+    def _advance_merge_test(self, action: SavedKillAction, route: MergeTestRun) -> SavedKillAction:
+        """Stop the slice of the whole merge run with the stop that a Merge first order uses.
+
+        The merge stays stopped until resume-group. The hold comes before the stop, so no line pass
+        can start the merge again between them.
+        """
+        from scripts.production import land_queue
+
+        run = action.run
+        if not isinstance(run, MergeTestCandidate):
+            return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
+                                         "reason": "The saved stop names a different run."})
+
+        def land() -> land_runs.LandRecord | None:
+            return next((land for land in land_runs.running_land_records()
+                         if (land["pid"], land["start"]) == (run.row_pid, run.row_start)), None)
+
+        def can_stop() -> bool:
+            # A committed stop can end the land process first. The same stop then ends the rest of the slice.
+            return (stop_committed(worker_lifecycle.read_json_object(route.record))
+                    or (current := land()) is not None and merge_can_stop(current, route.record))
+
+        words = merge_stop_words(run)
+        failure = ""
+        if not process_stop.slice_has_ended(route.run_slice):
+            if not stop_committed(worker_lifecycle.read_json_object(route.record)):
+                land_queue.hold_killed(run.held_id)
+            try:
+                _ = detached_runs.stop_command(route.record, f"{words} at {action.result['time']}.", check=can_stop)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                failure = str(error)
+        record = worker_lifecycle.read_json_object(route.record)
+        if not stop_committed(record):
+            land_queue.release_killed(run.held_id)
+        ours = (stop_committed(record) and str(record.get("stop_reason", "")).startswith(words)
+                or land_queue.killed(run.held_id))
+        if not process_stop.slice_has_ended(route.run_slice):
+            if failure or stop_committed(record):
+                reason = "A process of the merge test still runs."
+            elif land() is None:
+                reason = "The merge run changed before the stop."
+            else:
+                reason = "The merge is already on its way to main."
+        elif (cleanup := process_stop.unconfirmed_gate_controllers(route.run_slice)).units or cleanup.unreadable_records:
+            reason = "The end of a test part is not confirmed."
+        else:
+            return self._local_ended(action, StopState.STOPPED if ours else StopState.ALREADY_ENDED)
+        print(f"review-links build kill {run.reference}: {failure or reason}", file=sys.stderr)
+        return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED, "reason": reason})
 
     def _advance_gate_run(self, action: SavedKillAction, route: GateChild) -> SavedKillAction:
         """Send TERM once to the checked process; the stop is done only when the run (copies.py or verify.sh) ends."""
@@ -1932,6 +2243,10 @@ class KillActions:
                 # Use the same source that offered the route.
                 current_gate = (live_gate_targets if target.route.program == "gate.py" else live_targets)(LiveReads()).get(reference)
                 if current_gate is None or self.handle(current_gate, kill_number) != handle:
+                    return NoStopRoute()
+            if isinstance(target, MergeTestKillTarget):
+                current_merge = live_merge_targets(LiveReads()).get(reference)
+                if current_merge is None or self.handle(current_merge, kill_number) != handle:
                     return NoStopRoute()
             route = target.route
             state = detached_run_state(route, target.recipient) if isinstance(route, DetachedCommand) else None

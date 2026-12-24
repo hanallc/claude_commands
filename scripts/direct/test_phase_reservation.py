@@ -3400,6 +3400,19 @@ class PhaseRepairTests(unittest.TestCase):
         self.assertEqual(self.repair("--to", "r2").returncode, 0)
         self.assertEqual((self.directory / phase_reservation.REPAIRS_FILE).read_text().splitlines(), lines)
 
+    def test_repair_to_accepts_a_codex_director(self) -> None:
+        self.named_repair_board()
+        director = fixture_member("showrunner", name="codex-director").current_session
+        # Work with no saved name uses the caller to select its key from the keys of two directors.
+        (self.directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
+        self.map_sessions({work_name.legacy_work_name(session, "34h"): "r1"
+                           for session in (director, "former-session")})
+        self.environment.update({"CODEX_THREAD_ID": director, "CLAUDE_CODE_SESSION_ID": ""})
+        result = self.repair("--to", "r2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        active = cast(dict[str, object], self.state()["active_phase_reservation"])
+        self.assertEqual(active["reservation_id"], "r2")
+
     @process_boundary
     def test_repair_to_makes_no_release_call(self) -> None:
         self.named_repair_board()

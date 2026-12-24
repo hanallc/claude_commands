@@ -891,6 +891,12 @@ def status(key: str) -> int:
 def execute(action: str, change: behavior_check.GitRange, tests: behavior_check.ChangedTests | behavior_check.NoChangedTests,
             key: str, production: str, question: Path | behavior_check.NoQuestionDraft) -> int:
     """Run the review command and report errors from its record stores."""
+    return staff.record_command(behavior_check.__file__, sys.argv[1:],
+                                lambda _: _execute(action, change, tests, key, production, question))
+
+
+def _execute(action: str, change: behavior_check.GitRange, tests: behavior_check.ChangedTests | behavior_check.NoChangedTests,
+             key: str, production: str, question: Path | behavior_check.NoQuestionDraft) -> int:
     try:
         if action == "run" and isinstance(tests, behavior_check.ChangedTests):
             return run(change, tests, key, production, question)

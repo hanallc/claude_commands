@@ -4585,7 +4585,7 @@ def send_limit_event(event: LimitEvent) -> bool:
     result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--once-per-key", "--text",
                              notice, urgent=False), capture_output=True, text=True, timeout=event.timeout_s, check=False)
-    delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+    delivered = send_result.handed_over(result.returncode, result.stdout, accept_skipped=True)
     if not delivered:
         outcome = send_result.send_outcome(result.returncode, result.stdout)
         delivered = (isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "queued"

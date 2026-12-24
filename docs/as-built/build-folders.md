@@ -509,6 +509,16 @@ The sweep works output by output (`sweep.sweep_output_parts`, L2901):
 4. Print one line: `sweep parts of <output>: N listed (G GiB), M removed (G GiB), longest Cargo lock hold X s; kept n: <reason>`.
 
 The next output is judged only after this. A run cut in the middle leaves no removal without its list row.
+An output with no change since a judgment that listed nothing is skipped (`scripts/lib/judged_outputs.py`, List 2901).
+The record is in `judged-outputs.json` in the lint sweep state folder. It names no part and permits no removal.
+
+- The record holds a digest of the folder times (`target_leftovers.folder_times`): each profile folder, its `deps`, `.fingerprint`, `build` and `incremental` folders, each package folder and each crate folder. They are read before the judgment, so a build during the judgment makes the record differ.
+- The record also holds the change time of the member that becomes older than the cutoff first. When it is older, the output is judged again.
+- A missing, damaged or older record means a full judgment. A failed read, a held Cargo lock, a stop signal or a listed part makes no record.
+- A build that writes only into a unit that exists can stay hidden from the folder times. The daily sweep (`--all-machines`, which runs `--unused-folders --judge-all`) ignores the records and writes them new, so such a change waits one day at most.
+- A full sweep keeps only the records of its outputs. `--dry-run` reads and writes no record.
+- The line `sweep parts: N of M outputs have no change since their last judgment` gives the count.
+
 An output whose owner is not the sweep user is not judged; its line is `sweep parts of <output>: not judged, owned by <user>`.
 The CI runner caches `<build root>/hana/ci/<N>` are such outputs: the runner user owns them, and the sweep user can only read them.
 A held publication name or a `PermissionError` holds for each part of the output (`sweep.ends_output`).
@@ -521,7 +531,8 @@ The sweep prints each line when it is made, so the journal time of each line is 
 The last line gives the seconds of each step: `sweep steps: judge X s, outputs X s, worktrees X s, sessions X s, copies X s, parts X s`.
 `OldUnitProofTests` proves the held name, the refused write and the stop signal in bubblewrap.
 In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Cargo locks, and checks the use of the whole output.
-Under the locks one walk checks the fingerprint and gives the part rule its newest mtime, then the part is removed.
+Before the locks one walk checks the fingerprint and gives the part rule its newest mtime, because these reads can take many seconds on a slow disk. An output in use gets no such read.
+Before the rule and again under the locks it reads the change times that the rule uses (`target_leftovers.member_times`). A difference keeps the part for the next run. Then the part is removed.
 The build log records each removal with the cause `leftover part`.
 `LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
 A finished build folder, an idle build folder, a kind 1 row and a kind 2 row are of the removal kind `build-output`.
@@ -533,9 +544,9 @@ Until then the line of the output ends with `kept n: kind 3 rows wait for the ol
 With the record, a kind 3 row also waits for nate's approval of `old-unit` ("nate's approval of each kind" below).
 `sweep.remove_old_unit` uses the part lock form: it takes the Cargo locks of the profile, not the output lease.
 A merge copy holds its lease for most of each day, so a kind 3 part under the lease form would never go.
-Cargo selects units and crate folders only under its locks, and the rule runs again under them.
+Cargo selects units and crate folders only under its locks. The rule runs again before the lock, because its reads can take many seconds on a slow disk, and a build waits for the lock.
 Before the lock it checks that no process of this user uses a path in the part. The process scan runs once for each profile in one removal list run (`sweep.profile_uses`, about 0.35 s on natedev).
-Under the locks it checks the rule and the fingerprint again, then removes the part. The line of the output gives the longest Cargo lock hold.
+Before the rule and again under the locks it reads the change times of the part, its siblings and the Cargo record folders (`target_leftovers.member_times`). A difference keeps the part for the next run. Then it removes the part. The line of the output gives the longest Cargo lock hold.
 `OldUnitProofTests` proves report mode, remove mode without the record, and remove mode with the record while the output lease is held. A held Cargo lock keeps its profile.
 It also proves the order: each row is listed before its removal, and the second output is judged after each part of the first output is gone.
 A per-repository folder (`<build root>/<repo>/<machine>` for a machine with `forms.build.<machine>=per-repository`) stays whole, and the sweep lists only its parts.
@@ -698,6 +709,7 @@ writes `session-removal-proof.json` in the sweep state folder. It names the thre
 `sweep.py prove build-output <list> <list> <list>` writes `build-output-removal-proof.json` the same way. Each list must hold a `build-output` row.
 `sweep.py prove ended-work-folder <list> <list> <list>` writes `ended-work-folder-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain an ended work folder row.
+A run was successful when its line in `~/.local/state/lint-sweep/tmp-sweep-summary.jsonl` has an end time and no `failed` entry.
 `sweep.py prove retired-unit-run <list> <list> <list>` writes `retired-unit-run-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain a retired unit run row.
 A session record that the earlier `session_sweep.py prove` wrote has the same path and form, so it stays valid with no new prove step.

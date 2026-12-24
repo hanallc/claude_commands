@@ -182,7 +182,7 @@ def source_directories(stamps: Mapping[Path, record_store.FileStamp],
 
 @dataclass(eq=False)
 class SourceWatch:
-    """Wake one cache to check the sources it uses."""
+    """Wake the Review cache to check the sources it uses."""
     reader: SourceWatcher
     ready: threading.Event = field(default_factory=threading.Event, init=False)
     rearm: threading.Event = field(default_factory=threading.Event, init=False)
@@ -222,7 +222,7 @@ class SourceWatch:
 
 @final
 class SourceWatcher:
-    """Use one Linux inotify descriptor for the Review and Studio watches."""
+    """Use one Linux inotify descriptor for all source watches."""
     def __init__(self) -> None:
         if sys.platform != "linux":
             raise OSError("inotify requires Linux")
@@ -525,8 +525,11 @@ class StudioInputs:
     """The render inputs that are not List files."""
     members: StaffSnapshot
     zone: ZoneInfo
+    # The Undo holds and the List view.
     revision: str
     theme: settings_page.ThemeChoice
+    # False while the render reads the linked Review records from disk.
+    published: bool = False
     publication: Mapping[str, ReviewItem] | None = None
     held_unlinks: HeldSequenceUnlinks = field(default_factory=lambda: {})
 
@@ -539,7 +542,7 @@ class StudioInputs:
 
     def same(self, other: StudioInputs) -> bool:
         return (_same_staff(self.members, other.members) and self.zone == other.zone and self.revision == other.revision
-                and self.theme == other.theme)
+                and self.theme == other.theme and self.published == other.published)
 
 
 @dataclass(frozen=True)
@@ -737,9 +740,11 @@ class StudioPage:
                         if self.folders is None or path != self.folders.root))
 
     def shows_saves(self, inputs: StudioInputs) -> bool:
-        """Check the saves that reach the page through its inputs: Undo holds and answers on Review copies."""
-        return (self.inputs.revision == inputs.revision and not any(revision.rejected() for revision in self.pending)
-                and (self.reviews is None or inputs.publication is not None and self.reviews(inputs.publication)))
+        """Check the saves that do not move the save time: Undo holds, the List view and rejected List revisions.
+
+        The render time checks the other saves. A Review copy that changes later is background work.
+        """
+        return self.inputs.revision == inputs.revision and not any(revision.rejected() for revision in self.pending)
 
     @property
     def delta(self) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
@@ -798,10 +803,6 @@ class ReadClock:
         return original if math.isfinite(original) and 0 <= original <= started else started
 
 
-class DiscardedQuery(Enum):
-    EXPIRED = auto()
-
-
 class StudioClosed(RuntimeError):
     pass
 
@@ -831,24 +832,13 @@ class _QuerySlot:
                 + sum(len(delta.body) + len(delta.gzip_body) for delta in self.deltas.values()))
 
 
-@dataclass
-class StudioPassSources:
-    """Share source checks between kept queries until the worker starts a render."""
-    read_inputs: Callable[[], StudioInputs]
-    stamps: ReadStamps = field(default_factory=dict, init=False)
-
-    @cached_property
-    def inputs(self) -> StudioInputs:
-        return self.read_inputs()
-
-    def stamp(self, path: Path) -> record_store.FileStamp:
-        if path not in self.stamps:
-            self.stamps[path] = record_store.file_stamp(path)
-        return self.stamps[path]
-
-
 # The query of the Studio page that opens without filters.
 START_QUERY = ""
+
+
+def _shown_query(query: str) -> str:
+    return repr(query) if query else "the start query"
+
 
 # A slot lives studio_cache_warm_minutes after its last read.
 # Real use on Dec 2 (03:22-11:30, test queries x= left out) peaked at 2 queries in a 5-minute window,
@@ -878,7 +868,7 @@ def _watch_settings() -> conf.ConfigRead:
 
 
 def clock_seconds() -> float:
-    """A kept page is rendered again in the background after this age, so its clock text stays this new."""
+    """A browser refresh renders a kept page again after this age, so its clock text stays this new."""
     return _watch_settings().number("studio_cache_clock_seconds")
 
 
@@ -947,11 +937,9 @@ class StudioPageCache:
     interval: float = 1.0
     # The live console renders the start query when it starts; a fixture server renders only the queries it reads.
     warm_start: bool = True
-    warm_inputs: Callable[[], StudioInputs] | None = field(default=None, kw_only=True)
     defer_comparison: Callable[[], bool] = field(default=lambda: False, kw_only=True)
-    watch: SourceWatch | StampPolling = field(default=StampPolling.ACTIVE, kw_only=True)
-    input_paths: tuple[Path, ...] = field(default=(), kw_only=True)
     # The live console writes one line for each render: its count, query, seconds, CPU seconds and cause (List 1104).
+    # It also writes one line for each page load: its query, seconds and the cause of a wait (List 765).
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
     normalize_query: Callable[[str], str] = field(default=str, kw_only=True)
     _recent_times: deque[float] = field(default_factory=page_frame.recent_render_times, init=False)
@@ -963,16 +951,17 @@ class StudioPageCache:
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
     _thread: threading.Thread = field(init=False)
     _start_tried: float = field(default=-math.inf, init=False)
-    _next_warm: float = field(default=math.inf, init=False)
+    _checked: float = field(default=-math.inf, init=False)
     _saves: int = field(default=0, init=False)
+    # The number of saves that the worker compared with the start page.
+    _compared_saves: int = field(default=0, init=False)
     readers: PageReaders = field(default_factory=PageReaders, init=False)
 
     def __post_init__(self) -> None:
-        self.readers.studio.wake_watch = self.wake_worker
         self._thread = threading.Thread(target=self._warm, name='studio-page', daemon=True)
 
     def start(self) -> None:
-        """Render the start query now when warm_start is set, then keep each recently read query current."""
+        """Render the start query now when warm_start is set, then after each save and at each quiet check."""
         self._thread.start()
 
     def close(self) -> None:
@@ -1002,21 +991,20 @@ class StudioPageCache:
         with self._lock:
             slot = self._read_slot(query)
         page = self._page(query, slot, "read", started=started, deadline=deadline)
-        assert not isinstance(page, DiscardedQuery)
         return page
 
     @contextmanager
     def saving(self) -> Generator[None]:
-        """Mark both readers when the browser save ends, even if it fails."""
-        try:
-            with self.record_save():
+        """Keep Review current after a browser save, even if it fails. A save does not read Studio."""
+        with self.record_save():
+            try:
                 yield
-        finally:
-            self.readers.read_studio()
+            finally:
+                self.readers.review.read()
 
     @contextmanager
     def record_save(self) -> Generator[None]:
-        """Keep the save barrier for automatic replays too."""
+        """Keep the save barrier for automatic replays too, and wake the worker for one start page."""
         with self._lock:
             self._saves += 1
         try:
@@ -1025,6 +1013,7 @@ class StudioPageCache:
             with self._lock:
                 self._saves -= 1
                 self._mark_saved()
+            self.wake_worker()
 
     def before_save_reply(self) -> None:
         """Include the store writes before the browser can request another page."""
@@ -1038,24 +1027,34 @@ class StudioPageCache:
     def load(self, query: str) -> StudioPage | OldStudioPage:
         """Return the kept page at once for a page load, also when its sources changed.
 
-        The load waits for a current page when there is no kept page or when the kept page can miss a save.
+        The load waits when there is no kept page or when the kept page can miss a save.
+        It then takes the first page whose render started after the last save.
         """
+        opened = time.monotonic()
         self.readers.read_studio()
         query = self.normalize_query(query)
         with self._lock:
             slot = self._read_slot(query)
-            kept = slot.page if self._saves == 0 else None
-            saved_at = self.readers.saved_at
-        if kept is not None and kept.rendered_at > saved_at:
-            inputs = self.inputs()
-            if kept.matches(inputs, record_store.file_stamp) and time.monotonic() <= self.clock_deadline(kept, clock_seconds()):
-                return kept
-            if kept.shows_saves(inputs):
-                self.wake_worker()
-                return OldStudioPage(kept)
-        page = self._page(query, slot, "read")
-        assert isinstance(page, StudioPage)
-        return page
+            # A save in progress has no save time yet.
+            started = self.readers.saved_at if self._saves == 0 else time.monotonic()
+            kept = slot.page
+        inputs = self.inputs()
+        if kept is None:
+            cause = "no kept page"
+        elif kept.rendered_at <= started:
+            cause = "save"
+        else:
+            cause = "kept page" if kept.shows_saves(inputs) else "view change"
+        if kept is None or cause != "kept page":
+            page = self._page(query, slot, "load", started=started)
+            assert isinstance(page, StudioPage)
+            kept, inputs = page, self.inputs()
+        if self.report is not None:
+            self.report(f"Studio load of {_shown_query(query)}: {time.monotonic() - opened:.2f} s ({cause})")
+        if kept.matches(inputs, record_store.file_stamp) and time.monotonic() <= self.clock_deadline(kept, clock_seconds()):
+            return kept
+        # The browser refreshes this page at once. That read renders the new version.
+        return OldStudioPage(kept)
 
     def kept_version(self, etag: str) -> StudioPage | None:
         """Find the kept page that a tab shows, so the tab can load its other rows."""
@@ -1161,7 +1160,7 @@ class StudioPageCache:
         return page.matches(self.inputs(), record_store.file_stamp)
 
     def _page(self, query: str, slot: _QuerySlot, cause: str, *, started: float = math.inf,
-              deadline: float = math.inf) -> StudioPage | PendingRefresh | DiscardedQuery:
+              deadline: float = math.inf) -> StudioPage | PendingRefresh:
         """Check each page once. Only a bounded refresh can leave a render running."""
         bounded = math.isfinite(deadline)
         keep_until = (time.monotonic() + _watch_settings().whole("page_request_timeout_seconds")
@@ -1178,23 +1177,21 @@ class StudioPageCache:
                 with self._lock:
                     includes_saves = page.rendered_at >= self.readers.saved_at
                 if includes_saves:
-                    if isinstance(self.watch, SourceWatch):
-                        self.watch.notify()
                     return True
             return time.monotonic() < deadline and self.current(page)
 
         checked: StudioPage | None = None
         while True:
             with self._lock:
-                if cause == "read" and self._slots.get(query) is not slot:
+                if self._slots.get(query) is not slot:
                     slot = self._read_slot(query)
                 if bounded:
                     slot.keep_until = max(slot.keep_until, keep_until)
-                if slot.failure is not None and started <= slot.failure.started:
+                if bounded and slot.failure is not None and started <= slot.failure.started:
                     raise slot.failure.error
                 kept, pending = slot.page, slot.rendering
             if kept is not None and kept is not checked:
-                # The immediate browser refresh can arrive before the worker starts its clock render.
+                # A browser refresh renders a page past its clock age.
                 needs_render = (bounded and kept.rendered_at < started
                                 and (pending is not None or started > self.clock_deadline(kept, clock_seconds())))
                 if not needs_render and acceptable(kept):
@@ -1207,8 +1204,6 @@ class StudioPageCache:
                 with self._lock:
                     # The slot can expire or be dropped during the page check.
                     if self._slots.get(query) is not slot:
-                        if cause != "read":
-                            return DiscardedQuery.EXPIRED
                         continue
                     if slot.rendering is not None or slot.page is not kept:
                         continue
@@ -1249,16 +1244,6 @@ class StudioPageCache:
             # _publish gives the error to all readers through the future.
             logging.getLogger(__name__).exception("Studio refresh failed")
 
-    def _render_again(self, query: str, page: StudioPage) -> None:
-        """Render a current page again for its clock text. Reads get the kept page until the new page is ready."""
-        owned: Future[StudioPage] = Future()
-        with self._lock:
-            slot = self._slots.get(query)
-            if self._stop.is_set() or slot is None or slot.page is not page or slot.rendering is not None:
-                return
-            slot.rendering = owned
-        _ = self._publish(slot, query, owned, "clock")
-
     def render_history(self) -> tuple[float, int]:
         """Return the median build time and the number of successful renders in the sample."""
         with self._lock:
@@ -1280,7 +1265,9 @@ class StudioPageCache:
                 with staff.supplied_snapshot(inputs.members), recorded_reads(inputs) as stamps:
                     return inputs, stamps, self.build(query)
 
-            inputs, stamps, body = record_store.stable_list_read(render)
+            # A save can replace the Change Review list during this render. The render then runs one more time,
+            # because the page read after the save can share its result.
+            inputs, stamps, body = record_store.stable_list_read(lambda: record_store.read_again_after_change(render))
             body = settings_page.with_theme(body, inputs.theme)
             etag = f'W/"{uuid4().hex}"'
             marker = f'data-page-facts data-studio-etag="{html.escape(etag, quote=True)}"'
@@ -1297,9 +1284,8 @@ class StudioPageCache:
                 with self._lock:
                     self._renders += 1
                     count = self._renders
-                shown = repr(query) if query else "the start query"
                 seconds = page.render_seconds
-                self.report(f"Studio render {count} of {shown}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause})")
+                self.report(f"Studio render {count} of {_shown_query(query)}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause})")
         except BaseException as error:
             with self._lock:
                 slot.rendering = None
@@ -1320,145 +1306,101 @@ class StudioPageCache:
             self._trim_slots(slots)
             self._trim_renders(limit)
             page = self._slots.get(query, slot).page or page
-        # Update file watches now. A polling worker checks later writes on its next poll.
-        if isinstance(self.watch, SourceWatch) and threading.current_thread() is not self._thread:
-            self.watch.notify()
         owned.set_result(page)
         return page
 
     def wake_worker(self) -> None:
         self.readers.studio.ready.set()
-        if isinstance(self.watch, SourceWatch):
-            self.watch.notify()
+
+    def _save_waits(self) -> bool:
+        """A save ended that the worker did not compare with the start page."""
+        with self._lock:
+            return self._saves == 0 and self.readers.saves != self._compared_saves
 
     def _warm(self) -> None:
-        """Render the start query, then render each recently read query again after a write or at its clock age."""
+        """Render the start query at the start, after a save, and after changes while no browser reads Studio.
+
+        The refresh of an open tab renders every other version.
+        """
         last_failure = ''
-        first = self.warm_start
-        watched: tuple[str, ...] = ()
-        watched_lists: frozenset[Path] = frozenset()
-        reader = self.readers.studio
+        if self.warm_start:
+            with self._lock:
+                _ = self._slot(START_QUERY)
+        ready = self.readers.studio.ready
         while not self._stop.is_set():
-            delay = reader.idle_delay()
-            if delay:
-                # Keep file events queued. Only a reader or shutdown needs an earlier check.
-                with self._lock:
-                    expires = min((slot.read_at for query, slot in self._slots.items()
-                                   if query != START_QUERY and slot.rendering is None), default=math.inf)
-                if math.isfinite(expires):
-                    delay = min(delay, max(0, expires + warm_minutes() * 60 - time.monotonic()))
-                _ = reader.ready.wait(delay)
-                reader.ready.clear()
-                if math.isfinite(expires):
-                    self._retire_filters(warm_minutes() * 60)
-                if self._stop.is_set() or reader.idle_delay():
-                    continue
-            registered = False
-            if isinstance(self.watch, SourceWatch):
-                with self._lock:
-                    kept = tuple(slot.page for slot in self._slots.values() if slot.page is not None)
-                etags = tuple(page.etag for page in kept)
-                try:
-                    lists = frozenset(path for root in {page.folders.root for page in kept if page.folders is not None}
-                                      for path in ListFolders.candidates(root))
-                except OSError:
-                    lists = watched_lists
-                if etags != watched or lists != watched_lists or self.watch.needs_rearm():
-                    registered = self.watch.follow(
-                        {path: stamp for page in kept for path, stamp in page.stamps.items()}, (*self.input_paths, *lists))
-                    watched, watched_lists = etags, lists
-                del kept
-                if not first and not registered and not delay:
-                    self.watch.pause(self.interval, max(0, self._next_warm - time.monotonic()))
-            elif not first and not delay:
-                _ = reader.ready.wait(self.interval)
-            reader.ready.clear()
-            if self._stop.is_set():
-                return
             try:
-                if first:
-                    first = False
-                    with self._lock:
-                        _ = self._slot(START_QUERY)
-                self._warm_once(check_clock=not registered or bool(delay))
+                self._warm_once()
+                due = self._next_pass()
                 last_failure = ''
             except Exception as error:
-                self._next_warm = max(self._next_warm, time.monotonic() + self.interval)
+                due = time.monotonic() + self.interval
                 failure = ' '.join(str(error).splitlines())
                 if failure != last_failure:
                     logging.getLogger(__name__).warning('Studio page render: %s', failure)
                     last_failure = failure
+            _ = ready.wait(None if math.isinf(due) else max(0, due - time.monotonic()))
+            ready.clear()
 
-    def _retire_filters(self, window: float) -> None:
-        now = time.monotonic()
+    def _next_pass(self) -> float:
+        """Return the time of the next work if nothing wakes the worker earlier."""
         with self._lock:
-            # The start query stays warm, so the first read after a quiet time finds its page.
+            start = self._slots.get(START_QUERY)
+            read = min((slot.read_at for query, slot in self._slots.items()
+                        if query != START_QUERY and slot.rendering is None), default=math.inf)
+        due = math.inf if math.isinf(read) else read + warm_minutes() * 60
+        if start is None:
+            return due
+        if start.page is None:
+            return min(due, self._start_tried + clock_seconds())
+        if self._save_waits():
+            # Review wakes the worker when its check of the save ends. The interval covers a check that never ends.
+            return min(due, time.monotonic() + (self.interval if self.defer_comparison() else 0))
+        return min(due, self._quiet_check())
+
+    def _quiet_check(self) -> float:
+        """Return the time of the next check for changes while no browser reads Studio."""
+        reader = self.readers.studio
+        return max(self._checked, reader.last_read, reader.last_build) + idle_build_seconds()
+
+    def _retire_filters(self) -> None:
+        window, now = warm_minutes() * 60, time.monotonic()
+        with self._lock:
+            # The start query stays, so the first read after a quiet time finds its page.
             for query in [query for query, slot in self._slots.items()
                           if query != START_QUERY and now - slot.read_at >= window and slot.rendering is None]:
                 del self._slots[query]
 
-    def _warm_once(self, *, check_clock: bool = True) -> None:
+    def _warm_once(self) -> None:
         with self._lock:
             # A pass with no query reads no settings.
             if not self._slots:
-                self._next_warm = math.inf
                 return
-        window, clock = warm_minutes() * 60, clock_seconds()
-        reader = self.readers.studio
-        self._retire_filters(window)
+        self._retire_filters()
         with self._lock:
-            # A read query without a page failed its last read, and its next read tries again.
-            pages = [(query, slot, slot.page) for query, slot in self._slots.items()
-                     if slot.rendering is None and (slot.page is not None or query == START_QUERY)]
-        if reader.idle_delay():
+            start = self._slots.get(START_QUERY)
+        if start is None:
             return
-        active = reader.active()
-        try:
-            read_inputs = self.warm_inputs or self.inputs
-            sources = StudioPassSources(read_inputs)
-            for query, slot, page in pages:
-                if self._stop.is_set():
-                    return
-                if page is None:
-                    # A failed start render tries again at the clock age, not on each pass.
-                    if time.monotonic() - self._start_tried >= clock:
-                        cause = "start" if active or self._start_tried == -math.inf else reader.idle_cause()
-                        self._start_tried = time.monotonic()
-                        _ = self._page(query, slot, cause)
-                        if not active:
-                            break
-                        sources = StudioPassSources(read_inputs)
-                elif self.defer_comparison():
-                    continue
-                elif not (page.matches(read_inputs(), record_store.file_stamp) if len(pages) == 1
-                          else page.matches(sources.inputs, sources.stamp)):
-                    _ = self._page(query, slot, "change" if active else reader.idle_cause())
-                    sources = StudioPassSources(read_inputs)
-                    if not active:
-                        break
-                # Start early enough for the new page to be ready at its clock age.
-                elif active and check_clock and time.monotonic() > self.clock_deadline(page, clock):
-                    self._render_again(query, page)
-                    sources = StudioPassSources(read_inputs)
-        finally:
-            if isinstance(self.watch, SourceWatch):
-                self.schedule_warm(window, clock)
+        now = time.monotonic()
+        if start.page is None:
+            # A failed start render tries again at the clock age.
+            if now < self._start_tried + clock_seconds():
+                return
+            self._start_tried = now
+            cause = "start"
+        elif self._save_waits():
+            if self.defer_comparison():
+                return
+            # A save after this point asks for one more comparison.
+            with self._lock:
+                self._compared_saves = self.readers.saves
+            cause = "save"
+        elif now >= self._quiet_check():
+            self._checked = now
+            cause = self.readers.studio.idle_cause()
+        else:
+            return
+        # This renders only if the inputs or the sources of the kept page changed.
+        _ = self._page(START_QUERY, start, cause)
 
     def clock_deadline(self, page: StudioPage, clock: float) -> float:
         return page.rendered_at + clock - page.render_seconds - self.interval
-
-    def schedule_warm(self, window: float, clock: float) -> None:
-        """Keep the render and retirement deadlines while the file watches are quiet."""
-        deadline = math.inf
-        active = self.readers.studio.active()
-        with self._lock:
-            for query, slot in self._slots.items():
-                if slot.rendering is not None:
-                    continue
-                if query != START_QUERY:
-                    deadline = min(deadline, slot.read_at + window)
-                if slot.page is not None and active:
-                    deadline = min(deadline, self.clock_deadline(slot.page, clock))
-                elif slot.page is None and query == START_QUERY:
-                    deadline = min(deadline, self._start_tried + clock)
-        self._next_warm = max(time.monotonic() + self.interval, deadline)

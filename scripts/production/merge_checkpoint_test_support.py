@@ -297,7 +297,7 @@ if (state / "stop-before-showrunner-notice").exists():
     with open(Path(__TEST_REPOSITORY__) / "scripts/lib/package_root.py") as package_root:
         exec(package_root.read(), {"__file__": package_root.name})
     from scripts.production import staff
-    recipient = staff.local_snapshot().by_current_session(args[args.index("--to") + 1].removeprefix("session:"))
+    recipient = staff.local_snapshot().by_member_reference(args[args.index("--to") + 1].partition(":")[2])
     if recipient is not None and recipient.kind == "showrunner":
         import signal
         os.kill(os.getppid(), signal.SIGKILL)

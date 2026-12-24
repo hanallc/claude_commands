@@ -23,6 +23,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 from scripts.review_links import (
     accounts_page, alerts_page, go_ledger, page_frame, pause_actions, review_page, save_log, send_hold, serve, settings_page,
+    studio_page,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.send_hold import HeldResponse, Holds, HoldState, UndoResult
@@ -77,6 +78,31 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(self.held_files(), [])
         self.assertIs(holds.undo(hold_id), UndoResult.MISSING)
         self.assertEqual(replays.sent, [])
+
+    def test_expiry_ignores_a_temporary_file_that_goes_away_during_the_check(self) -> None:
+        holds = Holds(self.folder, Replays())
+        self.folder.mkdir(parents=True, exist_ok=True)
+        gone, old = self.folder / ".a.tmp", self.folder / ".b.tmp"
+        is_file, status = Path.is_file, Path.stat
+
+        def is_file_then_remove(file: Path) -> bool:
+            found = is_file(file)
+            if file == gone:
+                file.unlink(missing_ok=True)
+            return found
+
+        def stat_then_remove(file: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            found = status(file, follow_symlinks=follow_symlinks)
+            if file == gone:
+                file.unlink(missing_ok=True)
+            return found
+
+        for path in (gone, old):
+            _ = path.write_text("part")
+        with (patch.object(send_hold, "result_keep_seconds", return_value=-1),
+              patch.object(Path, "is_file", is_file_then_remove), patch.object(Path, "stat", stat_then_remove)):
+            holds.expire()
+        self.assertEqual(list(self.folder.glob(".*.tmp")), [])
 
     def test_a_failed_undo_write_keeps_the_send_and_its_timer(self) -> None:
         replays = Replays()
@@ -618,6 +644,28 @@ holds.result("f"*24, wait=10)
             action.result = OK
         self.assertEqual(holds.result(go, wait=3), OK)
         self.assertEqual([body for _, _, body in replays.sent], [b"keeper=keeper&id=L8", b"keeper=keeper&id=L7"])
+
+    def test_an_approval_keeps_its_place_before_its_first_attempt(self) -> None:
+        class ManualTimers(serve.StudioSendHolds):
+            @override
+            def _start_timer(self, hold_id: str, seconds: float) -> None:
+                super()._start_timer(hold_id, 120)
+
+        replays = Replays()
+        holds = ManualTimers(self.folder, replays)
+        self.addCleanup(holds.stop_if_idle)
+        path = studio_page.PAGE_PATH
+        approval = b"keeper=keeper&id=L7&action=approve-plan"
+        tell = b"keeper=keeper&id=L7&action=tell"
+        first = holds.hold(path, {}, approval, 0, immediate=True)["hold"]
+        with holds.direct(path, {}, tell, send_hold.new_hold_id()) as later:
+            assert isinstance(later, dict)
+            second = later["hold"]
+        self.assertTrue(holds.send_now(first))
+        self.assertEqual(holds.result(first, wait=3), OK)
+        self.assertTrue(holds.send_now(second))
+        self.assertEqual(holds.result(second, wait=3), OK)
+        self.assertEqual([body for _, _, body in replays.sent], [approval, tell])
 
     def test_image_actions_keep_order_and_log_a_refusal(self) -> None:
         replays = Replays()

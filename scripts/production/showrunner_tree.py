@@ -86,7 +86,7 @@ def highest_running(runners: list[showrunners.Showrunner], *, record: staff.Staf
     production must hear once, a machine-wide fault, goes to these.
     """
     tree = edges(record=record)
-    running = {runner["name"] for runner in runners if runner["socket"]}
+    running = {runner["name"] for runner in runners if runner["socket"] or runner.get("address")}
 
     def covered(production_name: str) -> bool:
         while production_name in tree:
@@ -95,7 +95,7 @@ def highest_running(runners: list[showrunners.Showrunner], *, record: staff.Staf
                 return True
         return False
 
-    return [runner for runner in runners if runner["socket"] and not covered(runner["name"])]
+    return [runner for runner in runners if runner["name"] in running and not covered(runner["name"])]
 
 
 def tree_lines(runners: list[showrunners.Showrunner], *, record: staff.StaffSnapshot | None = None) -> list[str]:
@@ -131,7 +131,7 @@ def check_registered(names: tuple[str, ...], *, record: staff.StaffSnapshot, tes
         if production_name not in known:
             raise ValueError(f"{production_name} has no update timer, so it has no showrunner to attach")
     for runner in showrunners.require_complete(discovered):
-        if runner["name"] in names and runner["socket"] and (why := showrunners.name_refusal(runner["name"], runner["session"])):
+        if runner["name"] in names and runner["session"] and (why := showrunners.name_refusal(runner["name"], runner["session"])):
             raise ValueError(why)
 
 
