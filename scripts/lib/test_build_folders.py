@@ -290,6 +290,7 @@ class FolderFormTests(unittest.TestCase):
             copy_record.ROOT_ENV: str(self.root / "scratch"),
             copy_record.COPIES_ENV: str(self.root / "legacy-workspaces"),
             scratch.HOLDS_ENV: str(self.root / "holds.json"),
+            "BUILD_HOLD_DIR": str(self.root / "holders"),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
         })))
