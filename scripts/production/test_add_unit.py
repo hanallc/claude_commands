@@ -1693,10 +1693,8 @@ class AddUnitLaunchTests(AddUnitTestCase):
                             patch.object(add_unit, "wait_for_remote_control", return_value=marked) as waited:
                         result = self.cli("alpha", plan, *flags)
 
-                    self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
-                    self.assertIn("unit alpha runs its brief in session brief-host; end that session, then run",
-                                  result.stderr)
-                    self.assertIn(shlex.join(["add_unit.py", "--production", self.production_name, "alpha", plan]), result.stderr)
+                    self.assertEqual((result.returncode, result.stderr), (
+                        2, "add_unit: alpha still runs its brief. Run agents stop alpha, then repeat this start.\n"))
                     self.assertEqual(self.repository_state(), repository)
                     self.assertEqual(self.git("log", "--format=%H:%s", "build-followups"), history)
                     self.assertEqual(self.git("status", "--porcelain", cwd=worktree), worktree_status)

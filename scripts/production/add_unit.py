@@ -755,6 +755,10 @@ def _gives_row_to_start(request: UnitLaunch, row: staff.StaffRow) -> bool:
     return _holds_replaced_brief(request, row) or _has_no_conversation(row)
 
 
+def _running_brief(unit: str) -> Refusal:
+    return Refusal(f"{unit} still runs its brief. Run {shlex.join(['agents', 'stop', unit])}, then repeat this start.")
+
+
 def _require_stopped_brief(row: staff.StaffRow) -> None:
     """Refuse to replace a brief conversation that can still run."""
     if models_registry.conversation_family(row) == "codex":
@@ -765,7 +769,7 @@ def _require_stopped_brief(row: staff.StaffRow) -> None:
     else:
         running = not isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)
     if running:
-        raise Refusal(f"{row.name} still runs its brief. Run {shlex.join(['agents', 'stop', row.name])}, then repeat this start.")
+        raise _running_brief(row.name)
 
 
 def require_no_stopped_conversation(row: staff.StaffRow) -> None:
@@ -3701,8 +3705,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                     raise Refusal(f"unit {request.identity.unit} already runs in session {labeled_session.unit.place.session} "
                                   + f"but has no .unit.toml; end that session, then run {retry}")
                 if isinstance(ready.plan_transition, BriefToPlanTransition):
-                    raise Refusal(f"unit {request.identity.unit} runs its brief in session {labeled_session.unit.place.session}; "
-                                  + f"end that session, then run {retry}")
+                    raise _running_brief(request.identity.unit)
             if replaced is not None:
                 _require_stopped_brief(replaced)
             reservation = reserve_admission(request, identity_record, publication_scope)
