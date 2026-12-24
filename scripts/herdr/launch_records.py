@@ -159,6 +159,14 @@ def saved_kind(entry: NativePaneLaunch) -> Literal["claude", "codex"]:
     return kind
 
 
+def launched_kind(entry: PaneLaunch) -> Literal["claude", "codex"]:
+    """Read the program of a saved launch without the staff record."""
+    if "kind" in entry:
+        return saved_kind(cast(NativePaneLaunch, entry))
+    # A staff entry has no kind. A Codex launch records its policy even when it has no policy arguments.
+    return "codex" if "codex_policy" in entry else "claude"
+
+
 def read_strict(path: Path) -> dict[str, PaneLaunch]:
     """Require identity evidence; refuse damage in any present launch field."""
     required_strings = frozenset({"session_id", "written_at"})

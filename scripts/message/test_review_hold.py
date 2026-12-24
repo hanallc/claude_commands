@@ -1046,6 +1046,8 @@ class MessageKeyTests(unittest.TestCase):
                                                           "entry_id": "sent", "owner_pid": 42, "owner_start": old}},
             }},
             "other:done": finished,
+            "switched-input:done": {"last": {"staff": old}},
+            "switched-input:new": {"last": {"staff": recent}},
             "worker-completion:empty": {"last": {}},
             "worker-completion:missing": {"once_accepted": True},
             "worker-completion:new": {"last": {"first": old, "second": recent}},
@@ -1063,7 +1065,7 @@ class MessageKeyTests(unittest.TestCase):
         saved = self.read()
         for key, value in rows.items():
             with self.subTest(key=key):
-                if key in ("worker-completion:done", "producer-batch:done", "detached-run:done",
+                if key in ("worker-completion:done", "producer-batch:done", "detached-run:done", "switched-input:done",
                            "worker-completion:finished", "producer-batch:finished", "detached-run:finished"):
                     self.assertNotIn(key, saved)
                 else:

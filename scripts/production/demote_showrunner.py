@@ -320,7 +320,7 @@ def restore(path: Path) -> int:
             entry["session_id"] = session
         from scripts.agents import member_launch
 
-        configured = member_launch.configured_launch(source.id)
+        configured = member_launch.configured_launch(source.id, resume_family="codex" if codex else "claude")
         if codex and isinstance(restored.home, staff.SessionHome):
             label = accounts.numbered_account_label(accounts.codex_home_label(restored.home.path), "codex")
             configured = replace(configured, account=label, bound_home=restored.home.path)
