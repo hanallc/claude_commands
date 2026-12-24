@@ -170,8 +170,9 @@ class StaffOperationTests(StaffTestCase):
             _ = staff.end_live_switch(recorded)
         self.assertEqual(staff.by_id(source.id), fenced)
         worker = fixture_member("worker", name="live-worker", parent=source.id)
+        document_worker = staff.set_worker_role(worker.id, staff.KnownWorkerRole("astra-reviewer"))
         with self.assertRaisesRegex(staff.StaffRefused, "outside the profile switch"):
-            _ = staff.record_switch_source(worker, "claude", "natedev", started_at=at)
+            _ = staff.record_switch_source(document_worker, "claude", "natedev", started_at=at)
 
     def test_no_session_takes_a_fenced_live_owner(self) -> None:
         start = staff.NativeOwnerStart("claude", "natedev", datetime.now(timezone.utc))

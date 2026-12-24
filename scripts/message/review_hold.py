@@ -1313,8 +1313,13 @@ def kept_command(identity: StaffId) -> list[str]:
     return [sys.executable, str(Path(__file__).resolve().with_name("send.py")), "deliver-kept", identity]
 
 
-def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = "") -> None:
-    _ = _start_release([*kept_command(identity), "--unread", previous, *([host] if host else [])])
+def unread_command(identity: StaffId, previous: StaffId, host: str = "", restarted: str = "") -> list[str]:
+    return [*kept_command(identity), "--unread", previous, *([host] if host else []),
+            *(["--restarted", restarted] if restarted else [])]
+
+
+def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = "", restarted: str = "") -> None:
+    _ = _start_release(unread_command(identity, previous, host, restarted))
 
 
 def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> bool:

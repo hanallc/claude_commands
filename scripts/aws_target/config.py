@@ -17,8 +17,15 @@ if TYPE_CHECKING:
 
 
 def gpu_trial_root() -> Path:
-    """Return the folder for GPU trials and their exported sources."""
+    """Return the folder for GPU trials and the sources of old trials."""
     return Path.home() / ".local/state/gpu-size-trial"
+
+
+def gpu_trial_build_folder() -> Path:
+    """Return the build folder that holds the exported sources of GPU trials."""
+    from scripts.lib import build_folders  # Most readers of this module need no build folder.
+
+    return build_folders.unit_folder("claude", ".aws")
 
 
 @dataclass(frozen=True)
