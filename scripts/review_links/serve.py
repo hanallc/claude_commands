@@ -5997,7 +5997,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         elif isinstance(result, accounts_page.MoveCapacityRefused):
             self.accounts_post_failure(400, result.reason, {"state": "capacity-refused", "reason": result.reason})
         elif isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
-            status = 400 if isinstance(result, accounts_page.Refused) else 503
+            # The server repeats a kept action after a 503. An action that runs one time keeps its failure as the reply.
+            final = self.direct_save is not None and accounts_page.runs_once(action)
+            status = 400 if isinstance(result, accounts_page.Refused) else 409 if final else 503
             if action == move_fields:
                 self.accounts_post_failure(status, result.reason, {})
             elif action in (move_fields, save_fields, reset_fields, clear_fields, clear_moves_fields, context_fields):
@@ -7502,7 +7504,7 @@ class StudioSendHolds(send_hold.Holds):
                 return frozenset((path,))
             fields = dict(parse_qsl(body.decode(errors="replace"), keep_blank_values=True))
             for field in ("theme", "studio-closed", "seconds", "zone", "duty", "alert", "key",
-                          "credit_account", "quota_account", "context_role"):
+                          "credit_account", "quota_account", "context_role", "group"):
                 if field in fields:
                     # The alert switches share one config value.
                     target = "" if path == settings_page.PAGE_PATH or field == "alert" else fields[field]

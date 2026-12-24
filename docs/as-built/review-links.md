@@ -1921,6 +1921,8 @@ The page service does not restart for new code while a move runs. A stop of the 
 The row then shows **Pending** if the controller has the request, or the old values.
 A scheduled save closes the window at once, and the row shows **Saving**.
 The browser keeps the save and repeats it until the server answers. The row shows **Saving** during this time.
+The browser also keeps and repeats **Cancel move**, **Clear** in **Earlier moves**, and **Save** of a group's next move.
+For **Clear** and a group save, the server knows a repeat by its request ID. It keeps that mark for `save.result_keep_days` (30 days).
 A new Accounts page shows a save that still waits.
 If a different page gets the refusal, the next Accounts page shows it one time.
 If the server refuses the save, the row shows **Not moved:** and the reason. Click it to open the window with the saved choices.
@@ -5915,7 +5917,8 @@ Confirmation ends on success or a 404 with a hold outcome.
 The outer window receives the first failure time and any `console_down` code in the `console-save-failed` event.
 
 Settings, Alerts and Accounts settings use zero delay. The time zone and Undo time keep their own Undo controls.
-Account moves, move retries and login reads keep their own commands.
+On the Accounts page, **Save** of a group's next move and **Clear** of ended moves also use zero delay.
+**Now** moves, **Stop**, **Move back**, move retries and login reads keep their own commands.
 Pause and Resume use zero delay after the operator check. The page reads progress from the pending hold.
 Recovery checks the affected staff tree before it starts the command again.
 A List stop does not delay these settings or commands.
@@ -6444,6 +6447,9 @@ The check sends no message.
 | Accounts, credit use | The account configuration lists the accounts that can use credits. | None |
 | Accounts, max context | The model registry stores the window for the role. | Return any publication warning for that window. |
 | Accounts, clear quota | The quota file stores the account, level and reset time. | None |
+| Accounts, set a group's next move | None. A second run writes the same first entry. | Run the action again. |
+| Accounts, clear a group's next move | None. A second run removes a later entry. | Answer 409 with the reason. Do not run the action again. |
+| Accounts, clear ended moves | None. A second run clears the moves that are still in the history. | Run the action again. |
 | Org chart, Pause | The staff records show the pause state of each member. | Check the workers and finish any missing stops. |
 | Org chart, Resume | The staff records show which members can run. | Finish an incomplete resume. |
 | Tune, `Settings` | The live setting stores the value. | None |

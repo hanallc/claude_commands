@@ -2222,6 +2222,94 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     _ = browser.command("WebDriver:CloseWindow")
                     _ = browser.command("WebDriver:SwitchToWindow", {"handle": first})
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_accounts_repeats_an_action_after_a_lost_reply_and_does_it_one_time(self) -> None:
+        from scripts.accounts import accounts, next_moves
+        from scripts.review_links.test_accounts_page import sort_reading
+
+        _ = write_config_fixture(conf.path("accounts"))
+        entries = [next_moves.new_next_move("units", percent, "claude2") for percent in (9, 4)]
+        first, second = entries
+        url = f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}"
+
+        def remove_first(_group: str, _position: object) -> None:
+            _ = entries.pop(0)
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(accounts_page, "render_with_facts", side_effect=render),
+              patch.object(next_moves, "read_next_moves", side_effect=lambda: tuple(entries)),
+              patch.object(next_moves, "remove_next_move", side_effect=remove_first) as remove,
+              patch.object(next_moves, "cancel_profile_next_move") as cancel,
+              patch.object(moves, "clear_moves", return_value=1) as clear,
+              redirect_stderr(StringIO())):
+            browser = MarionetteFirefox(self.root.parent)
+            self.addCleanup(browser.close)
+            with browser.single_origin_page(url, 1366, 768):
+                browser.wait_for_load(url)
+                shown = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0], realFetch=window.fetch, lost=new Set(), sent=[];
+window.fetch=async(path,options)=>{
+ const response=await realFetch(path,options);
+ if(options?.method==='POST' && new URL(path,location.href).pathname===location.pathname){
+  const body=String(options.body);
+  sent.push(body);
+  // The server did the action. The page loses the first reply.
+  if(!lost.has(body)){lost.add(body);throw new TypeError('The reply is lost.');}
+ }
+ return response;
+};
+const view=document.querySelector('[data-accounts]');
+view.insertAdjacentHTML('beforeend','<ul><li><button data-cancel-profile-next="timed-fixture">Cancel move</button></li></ul>');
+const press=(name,value)=>{
+ const button=document.createElement('button');
+ button.dataset[name]=value;document.body.append(button);button.click();button.remove();
+};
+view.querySelector('[data-cancel-profile-next]').click();
+press('clearMove','all');
+const dialog=document.querySelector('[data-move-dialog]');
+const end=performance.now()+20000;
+(async()=>{
+ document.querySelector('[data-next-button][data-move-group=units]').click();
+ while(performance.now()<end && !dialog.open) await new Promise(resolve=>setTimeout(resolve,20));
+ dialog.querySelector('[name=target][value=""]').click();
+ dialog.querySelector('[data-move-submit]').click();
+ while(performance.now()<end && (sent.length<6 || Object.keys(localStorage).some(key=>key.startsWith('console-save:'))))
+  await new Promise(resolve=>setTimeout(resolve,20));
+ const failures=[...document.querySelectorAll('[data-color-save-error],#moves-clear-failure,[data-queued-profile-error]')]
+  .filter(line=>!line.hidden && line.textContent).map(line=>line.textContent);
+ done({open:dialog.open,lost:lost.size,failures,kept:Object.keys(localStorage).filter(key=>/^console-(save|refused):/.test(key))});
+})().catch(error=>done(String(error)));
+"""}))["value"]
+        self.assertEqual(shown, {"open": False, "lost": 3, "failures": [], "kept": []})
+        remove.assert_called_once_with("units", next_moves.FIRST_GROUP_POSITION)
+        self.assertEqual(entries, [second], first)
+        clear.assert_called_once_with(None)
+        self.assertEqual({call.args[1] for call in cancel.call_args_list}, {"timed-fixture"})
+
+    def test_a_restart_does_not_run_an_accounts_action_a_second_time(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        path, origin = accounts_page.PAGE_PATH, f"http://{self.server.bound_address}:{self.port}"
+        bodies = (b"group=units&clear=first",)
+        for body in bodies:
+            with self.subTest(body=body), patch.object(serve.ReviewLinksHandler, "accounts_post") as post:
+                self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+                key = self.server.send_holds.hold(path, {"Origin": origin, "Content-Type": "application/x-www-form-urlencoded"},
+                                                  body, 0, immediate=True)["hold"]
+                stored = self.server.root / send_hold.HOLD_FOLDER / f"{key}.json"
+                _ = stored.write_text(json.dumps({**cast(dict[str, object], json.loads(stored.read_text())), "state": "applying"}))
+                restarted = serve.StudioSendHolds(self.server.root / send_hold.HOLD_FOLDER,
+                                                  send_hold.replay_to(self.server.bound_address, self.port))
+                restarted.recover()
+                result = restarted.result(key, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(result, send_hold.HeldResponse), result
+                self.assertEqual((result.status, json.loads(result.body)), (409, {"reason": accounts_page.UNFINISHED_ACTION}))
+                self.assertTrue(restarted.stop_when_idle(TEST_HANG_GUARD_SECS))
+                post.assert_not_called()
+
     def test_accounts_post_clears_moves_from_this_console_only(self) -> None:
         origin = f"http://127.0.0.1:{self.port}"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),

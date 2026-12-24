@@ -1097,6 +1097,7 @@ MENU_SETUP = '''<script>
 let reads=0;const saves=[];const realFetch=fetch;let freshPage=FRESH_PAGE;
 // A save fault report is not a page save: it answers with no notice.
 window.fetch=(path,options)=>path===''' + json.dumps(page_frame.PAGE_SAVE_REPORT_PATH) + ''' ? Promise.resolve({ok:true,json:async()=>({})})
+ : String(path).endsWith('/confirm') ? Promise.resolve(Response.json({}))
  : options?.method==='POST' ? new Promise((resolve,reject)=>saves.push({options,resolve,reject}))
  : (reads++,Promise.resolve({ok:true,text:async()=>freshPage}));
 </script>'''
@@ -1117,7 +1118,12 @@ MOVE_DIALOG_PROBE = '''<script>
  const hint=()=>form.querySelector('[data-move-hint]').textContent;
  let nativeValidation=0;form.addEventListener('invalid',()=>nativeValidation++,true);
  const fields=index=>JSON.stringify(Object.fromEntries(new URLSearchParams(saves[index].options.body)));
- const reply=(index,ok,result)=>saves[index].resolve({ok,json:async()=>result});
+ const reply=(index,ok,result,status=ok ? 200 : 400)=>saves[index].resolve(Response.json(result,{status}));
+ const until=async done=>{for(const end=performance.now()+5000;!done() && performance.now()<end;) await flush();await flush();};
+ const settled=()=>until(()=>!form.hasAttribute('aria-busy'));
+ // The page waits before it repeats a request. The test ends that wait.
+ const repeated=count=>until(()=>{saveOutbox.resume();return saves.length>=count;});
+ const requestId=index=>new Headers(saves[index].options.headers).get(''' + json.dumps(send_hold.REQUEST_HEADER) + ''');
  const key=(name,shiftKey=false)=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
   {key:name,bubbles:true,cancelable:true,shiftKey}));
  const starts=group=>{button(group).focus();key('Enter');};
@@ -1187,48 +1193,51 @@ MOVE_DIALOG_PROBE = '''<script>
   check(fields(0)===JSON.stringify({group:'units',to:'claude3',percent:'9.25',measure:'fable'}),
    'Save sends the target, percent, and measure');
   const saveReason='The queue is busy.';
-  reply(0,false,{reason:saveReason});await flush();
+  reply(0,false,{reason:saveReason});await settled();
   const moveFailure='The move did not start. Try again.';
   check(dialog.open && !error.hidden && error.textContent===saveReason && percent.value==='9.25',
    'Save failure keeps the dialog and edits and shows the server reason');
-  save.click();reply(1,true,{state:'saved'});await flush();await flush();
+  save.click();reply(1,true,{state:'saved'});await settled();await flush();
   check(!dialog.open && document.activeElement===button('units'),'Save closes the dialog and keeps focus across a refresh');
   starts('units');
   when('reset').click();save.click();
   check(fields(2)===JSON.stringify({group:'units',to:'claude2',reset:'2026-11-16T15:00:00+00:00'}),
    'Save sends the reset time of the target');
   const passed='The reset time has passed. Reload the page.';
-  reply(2,false,{reason:passed});await flush();
+  reply(2,false,{reason:passed});await settled();
   check(dialog.open && error.textContent===passed && when('reset').checked,'a reset refusal shows the server reason');
   cancel.click();
   starts('units');
   target('claude3').click();percent.value='88';measure('all-models').click();when('now').click();save.click();
   check(fields(3)===JSON.stringify({group:'units',move_now:'claude3'}),'now posts only the role and target');
-  saves[3].resolve({ok:false,status:409,json:async()=>({state:'move-in-progress',reason:'fixture details'})});
-  await flush();
+  reply(3,false,{state:'move-in-progress',reason:'fixture details'},409);
+  await settled();
   check(dialog.open && error.textContent==='Another move is in progress. Try again when it ends.',
    'now shows the in-progress message');
-  save.click();reply(4,false,{reason:'private launcher error'});await flush();
+  save.click();reply(4,false,{reason:'private launcher error'},503);await settled();
   check(dialog.open && error.textContent===moveFailure,'a launch refusal shows the move message');
-  save.click();saves[5].reject(new DOMException('fixture deadline','TimeoutError'));await flush();
+  save.click();saves[5].reject(new DOMException('fixture deadline','TimeoutError'));await settled();
   check(dialog.open && error.textContent===moveFailure,'a move timeout shows the move message');
-  save.click();reply(6,true,{state:'saved'});await flush();await flush();
+  save.click();reply(6,true,{state:'saved'});await settled();await flush();
   starts('units');
   check(percent.value==='4.5' && measure('fable').checked && when('percent').checked,'now did not save the edits');
   target('').click();check(whenSet.disabled && saves.length===7,'No next move turns off the When choices and sends no request');
   percent.value='';save.click();
   check(fields(7)===JSON.stringify({group:'units',clear:'first'}),'Save clears the first entry without percent validation');
   const clearReason='The group has no next move.';
-  reply(7,false,{reason:clearReason});await flush();
+  reply(7,false,{reason:clearReason});await settled();
   check(dialog.open && !error.hidden && error.textContent===clearReason && target('').checked && whenSet.disabled,
    'Clear failure keeps the dialog and selection and shows the server reason');
-  save.click();saves[8].resolve({ok:true,json:async()=>{throw new SyntaxError('fixture bad JSON');}});await flush();
-  check(dialog.open && error.textContent===saveFailure,'a bad Clear reply shows the save message');
-  save.click();saves[9].reject(new TypeError('fixture network error'));await flush();
-  check(dialog.open && error.textContent===saveFailure,'a Clear network error shows the save message');
   save.click();
+  saves[8].resolve(new Response('fixture bad JSON',{headers:{'Content-Type':'application/json'}}));await repeated(10);
+  check(!dialog.open && error.hidden && saves.length===10 && fields(9)===fields(8) &&
+   requestId(8) && requestId(9)===requestId(8),'a bad Clear reply shows no failure and the page repeats the same request');
+  saves[9].reject(new TypeError('fixture network error'));await repeated(11);
+  check(!dialog.open && error.hidden && saves.length===11 && fields(10)===fields(8) && requestId(10)===requestId(8),
+   'a Clear network error shows no failure and the page repeats the same request');
   freshPage=CLAUDE_ROUTE_PAGE;
-  reply(10,true,{state:'saved'});await flush();await flush();
+  reply(10,true,{state:'saved'});await settled();await flush();
+  check(!dialog.open && error.hidden && saves.length===11,'the reply to the repeated Clear ends the save');
   starts('units');
   check(percent.value==='0' && measure('all-models').checked && target('').checked && whenSet.disabled,
    'an empty group uses the configured percent and all models');
@@ -1879,7 +1888,7 @@ window.fetch=(path,options)=>options?.method==='POST' ? new Promise(resolve=>ans
 (async()=>{
  const failures=[], check=(ok,label)=>{if(!ok) failures.push(label);};
  const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- const refuse=()=>answers.shift()({ok:false,status:400,json:async()=>({reason:'Fixture refusal.'})});
+ const refuse=()=>answers.shift()(Response.json({reason:'Fixture refusal.'},{status:400}));
  try{"""
         end = """
  }catch(error){failures.push(String(error));}
@@ -7071,9 +7080,9 @@ window.fetch=async(path,options)=>{
    queued_profiles:queuedProfiles,moves:runs});
  }
  if(options?.method!=='POST') return {ok:true,text:async()=>fresh};
- if(options.headers['Content-Type']==='application/x-www-form-urlencoded'){
+ if(new Headers(options.headers).get('Content-Type')==='application/x-www-form-urlencoded'){
   accountPosts.push(Object.fromEntries(new URLSearchParams(options.body)));
-  return reply({state:'saved'});
+  return Response.json({state:'saved'});
  }
  const request=JSON.parse(options.body);
  requests.push(request);
@@ -7436,7 +7445,7 @@ Object.defineProperty(window,'saveOutbox',{get:()=>store,set(outbox){
  for(const role of ['producer','showrunner']) store.start('left-'+role,location.pathname,
   new Headers({'Content-Type':'application/json'}),JSON.stringify({action:'submit',scope:{role},
    target:{profile:'claude:opus:high',account:'claude1'},preview_id:'p',request_id:'timed-'+role,
-   when:{source:'claude3',percent:7,measure:'all-models'}}),'Accounts','Save');
+   when:{source:'claude3',percent:7,measure:'all-models'}}),'Accounts','Save',undefined,undefined,undefined,undefined,true);
 }});
 </script>"""
         probe = r"""<script>
@@ -7791,7 +7800,9 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
     when(timing).click();
    }
    submit.click();await flush();
+   for(const end=performance.now()+5000;form.hasAttribute('aria-busy') && performance.now()<end;) await flush();
    check(JSON.stringify(accountPosts.at(-1))===JSON.stringify(fields),'The '+timing+' fields match the account form.');
+   check(!dialog.open,'The '+timing+' save closes the form.');
    if(dialog.open) cancel.click();
   }
   check(openNext().outerHTML===baseline && !requests.length,

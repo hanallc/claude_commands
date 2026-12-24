@@ -212,9 +212,21 @@ def nav_quota(root: Path) -> NavQuota:
 
 
 def is_setting(fields: Mapping[str, list[str]]) -> bool:
-    """Keep move commands, login reads and profile actions on their own routes."""
-    return set(fields) in ({"context_role", "context_tokens"}, {"key", "value"},
-                           {"credit_account", "credit_use"}, {"quota_account", "quota_level", "quota_reset"})
+    """Find the forms that the server keeps, so that it knows a repeat by its request ID."""
+    names = set(fields)
+    if names == {"clear_moves"}:
+        return not any("/" in value for value in fields["clear_moves"])
+    return names in ({"context_role", "context_tokens"}, {"key", "value"},
+                     {"credit_account", "credit_use"}, {"quota_account", "quota_level", "quota_reset"},
+                     {"group", "to", "percent", "measure"}, {"group", "to", "reset"}, {"group", "clear"})
+
+
+UNFINISHED_ACTION = "The console did not finish this action. Read the page, then try again if it is necessary."
+
+
+def runs_once(fields: Collection[str]) -> bool:
+    """Find the forms that change more when they run a second time."""
+    return set(fields) == {"group", "clear"}
 
 
 def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refused | SaveFailed:
@@ -3490,12 +3502,19 @@ const moveUnavailable=moveForm.querySelector('[data-move-unavailable]');
 const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveForm.querySelector('[data-move-cancel]');
 const movePercent=moveForm.elements.namedItem('percent');
 const servedMoveForm=view.hasAttribute('data-accounts-move-endpoint');
+// The browser keeps this action and repeats it until the server answers. The server knows a repeat by its request ID.
+async function sendAccountAction(buttonName,body){
+ const id=heldFetch.newId();
+ const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
+  holdRequestId:id,itemName:'Accounts',buttonName,keepRefusal:true,
+  headers:{'Content-Type':typeof body==='string' ? 'application/json' : 'application/x-www-form-urlencoded'},body});
+ if(!response.ok) showRefusedActions(id);
+ return response;
+}
 async function requestMove(action,fields){
- // The browser keeps a scheduled save and repeats it until the server answers.
- const send=fields.when ? heldFetch.setting : fetch;
- const response=await send(location.pathname,{method:'POST',signal:pageRequestSignal(),
-  ...(fields.when && {itemName:'Accounts',buttonName:'Save',keepRefusal:true}),
-  headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...fields})});
+ const body=JSON.stringify({action,...fields}), cancel=action==='cancel-profile-next';
+ const response=await (fields.when || cancel ? sendAccountAction(cancel ? 'Cancel move' : 'Save',body)
+  : fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),headers:{'Content-Type':'application/json'},body}));
  return moveReply(action,response);
 }
 async function moveReply(action,response){
@@ -3730,9 +3749,7 @@ document.addEventListener('click',async event=>{
   else earlier.innerHTML=history.querySelector('.mv-current') ? '' : '<p class="next-muted">No earlier moves.</p>';
  }
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},
-   body:new URLSearchParams({clear_moves:batch}).toString()});
+  const response=await sendAccountAction('Clear',new URLSearchParams({clear_moves:batch}));
   await pageSaveReply(response);
   noteAccountSuccess('Accounts');
  }catch(error){
@@ -5276,20 +5293,28 @@ function pressMove({scope,target,when,request_id}){
  pressedMoves.set(moveScopeKey(scope),move);
  return move;
 }
-// A scheduled save can wait longer than the page that sent it. A new page shows it until the server answers.
-function showWaitingMoves(){
+// An action can wait longer than the page that sent it. A new page shows a scheduled move until the server answers.
+function showWaitingActions(){
  for(const entry of saveOutbox.active.values()){
-  if(entry.path!==location.pathname || entry.final || !entry.body?.startsWith('{')) continue;
-  void finishMove(pressMove(JSON.parse(entry.body)),
-   saveOutbox.send(entry).then(response=>moveReply('submit',response)));
+  if(entry.path!==location.pathname || entry.final || !entry.keepRefusal) continue;
+  showKeptAction(entry.body,saveOutbox.send(entry).then(response=>{
+   if(!response.ok) showRefusedActions(entry.id);
+   return response;
+  }));
  }
 }
-// A different page can get the refusal of a scheduled save. This page then shows it one time.
-function showRefusedMoves(shown){
- for(const {body,response} of saveOutbox.takeRefusals(location.pathname)){
-  const request=JSON.parse(body);
-  if(request.request_id!==shown) void finishMove(pressMove(request),moveReply('submit',response));
+// A different page can get the refusal of an action. This page then shows it one time.
+function showRefusedActions(shown){
+ for(const {id,body,response} of saveOutbox.takeRefusals(location.pathname)){
+  if(id!==shown) showKeptAction(body,Promise.resolve(response));
  }
+}
+function showKeptAction(body,sent){
+ const request=body.startsWith('{') ? JSON.parse(body) : {};
+ if(request.scope) void finishMove(pressMove(request),sent.then(response=>moveReply('submit',response)));
+ else void sent.then(pageSaveReply).catch(error=>{
+  if(error instanceof PageSaveRefusal) showActionFailure(message,error.message);
+ }).finally(()=>{if(!hold()) void updates.refresh(true);});
 }
 async function finishMove(move,reply){
  try{
@@ -5300,7 +5325,6 @@ async function finishMove(move,reply){
   else move.lost=error;
  }
  move.answered=true;
- if(move.when) showRefusedMoves(move.request_id);
  moveDataReading=null;moveDataVersion++;
  renderMemberProfiles();updates.restart();
  if(!hold()) void updates.refresh(true);
@@ -5341,8 +5365,9 @@ async function submitMoveDialog(){
  let reason='';
  let fault=null;
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(fields)});
+  const form=new URLSearchParams(fields);
+  const response=await (now ? fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},body:form}) : sendAccountAction('Save',form));
   let result;
   try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
   busy=now && response.status===409 && result?.state==='move-in-progress';
@@ -5431,8 +5456,8 @@ quotaClear.addEventListener('click',async()=>{
  }
 });
 saveOutbox.resume();
-showRefusedMoves();
-showWaitingMoves();
+showRefusedActions();
+showWaitingActions();
 renderMemberProfiles();
 void readMoveReceipts();
 for(const name of ['resize','scroll']) addEventListener(name,()=>closeQuota(false),{passive:true});

@@ -767,6 +767,9 @@ def _account(root: Path, fields: dict[str, str]) -> Receipt:
         window = windows.windows.get(role, 0)
         if fields["context_tokens"] == (str(window - accounts_page.CONTEXT_RESERVE) if window else autocompact.AUTO):
             return Done({"state": "saved", "window": window, "notice": accounts_page.context_notice(role, window)})
+    elif accounts_page.runs_once(fields):
+        # No record tells if the action ran, so the server does not run it again.
+        return Done({"reason": accounts_page.UNFINISHED_ACTION}, status=409)
     return NotDone()
 
 
