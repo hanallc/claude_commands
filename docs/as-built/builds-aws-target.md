@@ -751,6 +751,29 @@ For a complete gate, `outcome.json` refers to the result in `remote-result.json`
 After a stop, `cloud_gate.py --cleanup FOLDER` confirms termination and writes the receipt after the booking closes.
 Both commands require `--directory` and `--sidecar`.
 
+One process runs three programs in turn, so the long wait needs little memory.
+
+1. The controller (`cloud_gate.py` from `gate_fork_server.py`) books the box and starts it. When AWS names the box as running, it records this time in the ledger and saves `gate-wait.json`.
+2. The wait program (`gate_wait.py`) reads the box log for the Builds page. It uses less than 30 MB.
+3. The controller starts again with `--resume`, reads `gate-wait.json` and ends the run.
+
+Each program replaces the one before it with `os.execv`.
+The process keeps its pid, its start time, its file locks and the status pipe to the unit.
+So the booking has one owner at each moment, and the service stop and the Kill button find the same service.
+The wait program ends for each fact that the controller must handle:
+
+- a result, a boot error, the final log line or a Spot notice;
+- a box that AWS does not name as pending or running;
+- a time limit, or a box that is silent for too long;
+- an AWS failure that is not a short outage, or an error in the wait program.
+
+The controller reads the box again and decides. It does not go back to the wait program.
+If the controller cannot save `gate-wait.json` or start the wait program, it waits in its own program.
+A paired trial always waits in its own program.
+A stop signal ends each program at once, also during a change of program. The `--cleanup` command then ends the box.
+`gate-wait.json` holds no credentials.
+The wait program imports no ledger and no controller code. `test_gate_wait.py` checks its imports and its memory after the import.
+
 The worker lists the artifacts in S3 every `result_poll_s` seconds (default 2).
 It checks the box every `instance_check_s` seconds (default 30).
 It compares log ETags and downloads the log when it changes.

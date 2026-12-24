@@ -1071,6 +1071,7 @@ class _GatePoll:
     interruption_code: str = ''
     result_seen_at: int | None = None
     guest_error: bool = False
+    running_seen: bool = False
     outcome: dict[str, object] | None = None
 
     def completed(self) -> dict[str, object]:
@@ -2593,7 +2594,9 @@ class GateWorker:
                 while poll.outcome is None:
                     poll.outcome = self.observe_box(folder, request, poll)
                     if poll.outcome is None:
-                        if isinstance(self.handoff, gate_wait.Handoff) and resumed is None and request.get('task') != 'paired':
+                        # The ledger keeps the time of the first running reply, so this program waits for that reply.
+                        if (isinstance(self.handoff, gate_wait.Handoff) and not self.handoff.resumed and poll.running_seen
+                                and request.get('task') != 'paired'):
                             self.start_wait(folder, request, poll, self.handoff)
                         self.pause(settings().number('result_poll_s'))
             except _GATE_ATTEMPT_ERRORS as error:
@@ -2751,11 +2754,11 @@ class GateWorker:
         facts = timing.facts(json.dumps(self.outcome_evidence()))
         try:
             gate_wait.save_record(folder, gate_wait.WaitRecord(
-                poll.owner.pid, poll.owner.start, handoff.status, handoff.arguments, ledger.text(request, 'attempt'),
-                ledger.instant(request, 'expires'), float(str(launch.get('gate_time_limit_s', 0))),
+                poll.owner.pid, poll.owner.start, ledger.text(request, 'attempt'), ledger.instant(request, 'expires'), float(str(launch.get('gate_time_limit_s', 0))),
                 self.api.profile, self.api.region, self.api.timeout_s, poll.watch, self.page(), timing.calls(), 0,
                 json.dumps(snapshot_codec.snapshot_value(facts))))
-            gate_wait.replace_program(gate_wait.WAIT_MODULE, [str(folder)], handoff.status, file_lock.held_fds_value())
+            gate_wait.replace_program(gate_wait.WAIT_MODULE, [str(folder), str(handoff.status), *handoff.arguments],
+                                      handoff.status, file_lock.held_fds_value())
         except OSError as error:
             self.handoff = gate_wait.LOOP_IN_PROCESS
             print(f'Cloud gate wait: the small program did not start ({error}); the wait stays in the controller.',
@@ -2808,6 +2811,7 @@ class GateWorker:
                     fill_launch_time(launch_path, launch, launch_time)
                 if observation := runtime_observation(observed, int(self.clock())):
                     record_gate_runtime(self.book, attempt, instance, observation)
+                    poll.running_seen |= observation.state == 'running'
                     if observation.reason_code in SPOT_INTERRUPTION_CODES:
                         poll.interruption_code = observation.reason_code
                         self.record_spot_pause(attempt, poll.owner, poll.interruption_code)
@@ -2833,11 +2837,9 @@ class GateWorker:
             etags = self.artifact_etags(bucket, prefix)
             log_etag = etags.get(log_key, '')
             log_changed = bool(log_etag and log_etag != poll.watch.downloaded_log_etag)
-            if log_etag != poll.watch.seen_log_etag:
-                poll.watch.seen_log_etag = log_etag
-                poll.watch.last_answer = now
-            elif watch_silence:
-                silent_s = now - poll.watch.last_answer
+            poll.watch.saw_log(log_etag, now)
+            if watch_silence:
+                silent_s = poll.watch.silent_s(now)
             if (not expired and boot_error_key in etags
                     and self.download(bucket, boot_error_key, folder / 'boot-error.json')):
                 reason = ledger.text(read(folder / 'boot-error.json'), 'error')
@@ -2946,7 +2948,7 @@ class GateWorker:
             if notice_code:
                 poll.interruption_code = notice_code
             raise GateMachineLost(stop_reason)
-        if (poll.watch.test_deadline is None or now < poll.watch.test_deadline) and silent_s >= unreachable_wait_s:
+        if silent_s >= unreachable_wait_s:
             raise GateMachineLost(f'unreachable: the box sent no log for {silent_s:.0f} seconds '
                              + f'({target_config.UNREACHABLE_WAIT_KEY}={unreachable_wait_s})')
         if result_deadline_reached:

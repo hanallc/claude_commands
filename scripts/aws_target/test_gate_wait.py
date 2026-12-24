@@ -94,9 +94,15 @@ class GateWaitTests(CostFixture):
                 parts.append(call.part)
         return parts
 
-    def booking(self) -> object:
+    def reservation(self) -> ledger.GateReservation:
         reservation, = self.book.read_snapshot().gate_reservations
-        return reservation.state
+        return reservation
+
+    def booking(self) -> object:
+        return self.reservation().state
+
+    def instance_checks(self, part: fixture.Part) -> int:
+        return sum((call.part, call.operation) == (part, 'describe-instances') for call in fixture.read_calls(self.root))
 
     def assert_complete(self, run: tuple[int, bytes, str]) -> None:
         code, status, output = run
@@ -129,6 +135,23 @@ class GateWaitTests(CostFixture):
         self.assertEqual(sum(call.operation == 'run-instances' for call in calls), 1)
         self.assertEqual(probe_existing_exclusive(self.folder / 'controller.lock'), LockAvailability.AVAILABLE)
 
+    def test_the_ledger_keeps_the_first_time_that_the_box_ran(self) -> None:
+        with self.controller(fixture.Plan(state='pending')) as (process, reader):
+            wait_until(lambda: self.instance_checks('start') > 1, self.root, TEST_HANG_GUARD_SECS / 2, watch_writes=True)
+            self.assertIsNone(self.reservation().running_started_at)
+            # The controller does not hand over a box that did not run yet.
+            self.assertEqual(self.parts(), ['start'])
+            fixture.write_plan(self.root, fixture.Plan())
+            self.wait_for_part(process, 'wait')
+            started_at = self.reservation().running_started_at
+            self.assertIsNotNone(started_at)
+            # The wait program checks the box again at a later second.
+            wait_until(lambda: self.instance_checks('wait') > 1, self.root, TEST_HANG_GUARD_SECS / 2, watch_writes=True)
+            fixture.write_plan(self.root, fixture.Plan(result=self.result))
+            output, _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assert_complete((process.returncode, os.read(reader, 8), output))
+        self.assertEqual(self.reservation().running_started_at, started_at)
+
     def test_a_migration_that_starts_during_the_wait_waits_for_the_end(self) -> None:
         with self.controller(fixture.Plan()) as (process, reader):
             self.wait_for_part(process, 'wait')
@@ -155,6 +178,7 @@ class GateWaitTests(CostFixture):
         self.assertEqual((code, status), (-signal.SIGTERM, b''), output)
         self.assertFalse((self.root / 'terminated').exists())
         self.assertIsInstance(self.booking(), ledger.GateRunning)
+        self.assertIsNotNone(self.reservation().running_started_at)
         # systemd runs this command as ExecStopPost of the run unit.
         cleanup = subprocess.run(self.controller_arguments('--cleanup'), cwd=REPOSITORY, capture_output=True, text=True,
                                  check=False, timeout=TEST_HANG_GUARD_SECS)
@@ -195,11 +219,19 @@ class GateWaitTests(CostFixture):
         self.assert_complete(run)
         self.assertIn('Cloud gate wait: the controller continues after this S3 failure: AccessDenied: fixture', run[2])
 
-    def test_an_unreadable_record_lets_the_controller_adopt_the_box(self) -> None:
-        run = self.finished(fixture.Plan(result=self.result, result_at='start exec', damage_record_at='wait exec'))
+    def assert_the_controller_adopts_the_box(self, damage_record_at: fixture.Point) -> None:
+        run = self.finished(fixture.Plan(result=self.result, result_at='start exec', damage_record_at=damage_record_at))
         self.assert_complete(run)
         self.assertIn('Cloud gate wait: the saved wait is not readable', run[2])
         self.assertEqual(sum(call.operation == 'run-instances' for call in fixture.read_calls(self.root)), 1)
+
+    def test_an_unreadable_record_lets_the_last_controller_adopt_the_box(self) -> None:
+        self.assert_the_controller_adopts_the_box('wait exec')
+        self.assertEqual(self.parts(), ['start', 'wait', 'end'])
+
+    def test_a_wait_program_that_cannot_read_its_record_starts_the_controller(self) -> None:
+        self.assert_the_controller_adopts_the_box('start exec')
+        self.assertEqual(self.parts(), ['start', 'end'])
 
     def test_a_refused_exec_keeps_the_wait_in_the_controller(self) -> None:
         run = self.finished(fixture.Plan(result=self.result, result_at='start exec', refuse_exec_at='start exec'))

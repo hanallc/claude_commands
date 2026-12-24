@@ -67,6 +67,16 @@ class BoxWatch:
     seen_log_etag: str = ''
     downloaded_log_etag: str = ''
 
+    def saw_log(self, etag: str, now: float) -> None:
+        """A changed log is an answer of the box."""
+        if etag != self.seen_log_etag:
+            self.seen_log_etag = etag
+            self.last_answer = now
+
+    def silent_s(self, now: float) -> float:
+        """Return how long the box sent no log. After the test deadline, the result deadline applies instead."""
+        return now - self.last_answer if self.test_deadline is None or now < self.test_deadline else 0.0
+
     def start_tests(self, now: float, limit_s: float, margin_s: float) -> None:
         """Start the test time limit at the first runner line."""
         self.test_deadline = now + limit_s
@@ -96,8 +106,6 @@ class WaitRecord:
     """The facts that the wait program and the resumed controller need. It holds no credentials."""
     pid: int
     start: str
-    status: int
-    arguments: tuple[str, ...]
     attempt: str
     expires: float
     limit_s: float
@@ -107,7 +115,7 @@ class WaitRecord:
     watch: BoxWatch
     page: BoxPage
     calls: tuple[GateAwsCliCall, ...]
-    # The epoch second at which AWS last named the box as running; 0 when only the controller saw it.
+    # The epoch second at which AWS last named the box as running; 0 when only the first controller saw it.
     running_seen_at: int
     # The controller writes and reads these facts itself, so the wait program keeps them as text.
     controller: str
@@ -194,11 +202,8 @@ class BoxWait:
             if {prefix + 'boot-error.json', prefix + 'result.json'} & etags.keys():
                 return True
             log_etag = etags.get(prefix + 'gate.log', '')
-            if log_etag != watch.seen_log_etag:
-                watch.seen_log_etag = log_etag
-                watch.last_answer = now
-            elif ((watch.test_deadline is None or now < watch.test_deadline)
-                    and now - watch.last_answer >= watch.unreachable_wait_s):
+            watch.saw_log(log_etag, now)
+            if watch.silent_s(now) >= watch.unreachable_wait_s:
                 return True
             if (log_etag and log_etag != watch.downloaded_log_etag
                     and self.artifacts.download(watch.bucket, prefix + 'gate.log', self.folder / 'gate.log')):
@@ -227,25 +232,28 @@ class BoxWait:
             self.artifacts.close()
 
 
-def main() -> int:
-    # A stop ends this process at once, as it ends the controller. The unit's cleanup then ends the box.
-    _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
-    folder = Path(sys.argv[1])
-    held = os.environ.pop(file_lock.HELD_FDS_ENV, '')
+def wait_for_controller(folder: Path) -> None:
+    """Wait until the controller must act, and save what this program saw. The first record stays complete without it."""
     record = read_record(folder)
-    os.set_inheritable(record.status, False)
     box = BoxWait(folder, record)
     try:
         box.wait()
+    finally:
+        save_record(folder, replace(record, calls=tuple(box.calls), running_seen_at=box.running_seen_at))
+
+
+def main() -> int:
+    # A stop ends this process at once, as it ends the controller. The unit's cleanup then ends the box.
+    _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
+    folder, status, arguments = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
+    held = os.environ.pop(file_lock.HELD_FDS_ENV, '')
+    os.set_inheritable(status, False)
+    try:
+        wait_for_controller(folder)
     except Exception:
         # The controller reads the box again and decides.
         traceback.print_exc()
-    try:
-        save_record(folder, replace(record, calls=tuple(box.calls), running_seen_at=box.running_seen_at))
-    except OSError:
-        # The first record is complete. Only the AWS call times of this wait are lost.
-        traceback.print_exc()
-    replace_program(CONTROLLER_MODULE, [RESUME, str(record.status), *record.arguments], record.status, held)
+    replace_program(CONTROLLER_MODULE, [RESUME, str(status), *arguments], status, held)
     return 1
 
 
