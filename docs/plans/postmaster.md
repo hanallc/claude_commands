@@ -591,5 +591,17 @@ On main, a send can still fail and require manual recovery.
 1. First part (postmaster-busynotice-r7 d83d250c40): a late notice that meets a busy lock goes to the mailbox of the sender. An absence notice uses the saved sender IDs to find its reader. A notice without a reachable sender goes to the holder of the message notices.
 2. The type check of main 6d5e9735e8 finds no import cycle and no error in `scripts/message` and `staff.py`. No separate commit is necessary.
 
-## Phase nowatcher — a notice for each message without a reader (List 6152)  · status: in test (postmaster-nowatcher-r3 c6ae65e940)
+## Phase nowatcher — a notice for each message without a reader (List 6152)  · status: done (on main 183a45fd84)
 1. An open pause file without a staff member, a late result in a pause transfer and a late message without a known sender each give one notice. If the holder of the message notices cannot get it, the holder of the unrouted alerts gets it.
+
+## Phase timerstart — one retry timer for the waiting groups (List 5989)  · status: done (on main 183a45fd84)
+1. Each start of the group retry makes a timer with its own name. Then it stops each other retry timer.
+
+## Phase codexwarn — the uncertain-arrival warning survives a stop (List 5979)  · status: done (on main 183a45fd84)
+1. The message row stays until its warning is saved.
+
+## Phase relayacct — merge results after an account move (List 6204)  · status: in test (postmaster-relayacct-r2 8b5164a61a)
+1. A sender with no staff row sends with the current showrunners account. It does not use the account of its process.
+
+## Phase sockworker — a send test leaves no release worker behind (List 6131)  · status: in test (postmaster-sockworker-r1 bd35c5a15c)
+1. The shared fixture of the send tests starts no detached `send.py` or `shutdown.py` worker.
