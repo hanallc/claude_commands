@@ -244,12 +244,12 @@ def notify_build_queue(text: str, *, identity: OutageMessage | RepairMessage = R
     try:
         duty = staff.Duty.BUILD_QUEUE_ALERTS
         recipient = duty_alert.recipient(duty)
-        command = session_send.send_argv("--to", recipient.address, "--from", "Mac idle watch",
-                                         "--text", recipient.message(text), urgent=False)
+        options: tuple[str, ...] = ()
         if isinstance(identity, OutageMessage):
             window = outage_repeat_minutes(identity.since, identity.now, mac_idle_alert.read_idle_config())
-            command.extend(["--key", identity.key, "--repeat-minutes", str(window),
-                            "--recipient-key", f"duty:{duty}"])
+            options = ("--key", identity.key, "--repeat-minutes", str(window), "--recipient-key", f"duty:{duty}")
+        command = session_send.send_argv("--to", recipient.address, "--from", "Mac idle watch",
+                                         "--text", recipient.message(text), *options, urgent=False)
         sent = subprocess.run(command, capture_output=True, text=True, timeout=send_budget.seconds(), check=False)
         if sent.returncode != push_texts.SEND_RETRY_EXIT and sent.returncode in (0, 1):
             return True

@@ -266,7 +266,7 @@ class StaffRoutingTests(unittest.TestCase):
               mock.patch.object(staff, "authority_snapshot", return_value=record),
               mock.patch.object(change_page, "send_message") as send):
             _ = change_page.send_to_staff(recipient, "review", "Try again")
-            send.assert_called_once_with(f"session:{current}", "review", "Try again")
+            send.assert_called_once_with(f"staff:{producer.id}", "review", "Try again")
         cast(mock.Mock, self.alert).assert_not_called()
 
     def test_a_producer_without_a_session_stays_unrouted(self) -> None:
@@ -745,7 +745,7 @@ class StaffRoutingTests(unittest.TestCase):
                         change_page.deliver(delivery, status)
                     self.assertEqual(answer, "works")
                     send.assert_called_once()
-                    self.assertEqual(send.call_args.args[0], f"session:{parent.current_session}")
+                    self.assertEqual(send.call_args.args[0], f"staff:{parent.id}")
                     self.assertIsInstance(status.slots(change_page.ReviewPage(listing, docs["builds"], (), ""), "C777").verdict,
                                           change_page.NoDelivery)
 

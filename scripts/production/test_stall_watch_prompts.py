@@ -1390,7 +1390,7 @@ class StallWatchTests(StallWatchFixture):
     def test_child_showrunner_prompt_tells_parent_and_alerts_user_after_grace(self) -> None:
         row = self.showrunner_pane("builds", parent="showrunner")
         parent = showrunner_relationship("showrunner")
-        self.check_showrunner_prompt(row, parent_address=f"session:{parent.current_session}")
+        self.check_showrunner_prompt(row, parent_address=f"staff:{parent.id}")
 
     def test_top_level_showrunner_prompt_alerts_user_after_grace(self) -> None:
         row = self.showrunner_pane("builds")
