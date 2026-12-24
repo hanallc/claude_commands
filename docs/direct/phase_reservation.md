@@ -239,6 +239,9 @@ Do not dispatch until this contract reaches one of its four persisted states.
    Wait one minute, then make the same edit again. The same edit records a claim that the limit left unrecorded.
    The shell hook also ends its steps after 25 seconds and tells the worker.
    The next shell command does the check again. After a fault in its check, the hook does the same and names the fault.
+   For this, the hook clears its record of the checked paths. This clear has a limit of 2 seconds.
+   When this clear does not end or fails, the text says that the next command can skip a file.
+   A failed write of the record after the check gives the same text.
    The worker gets the answer of cargo-berth in each case, and a stop stays a stop.
    At this limit, cargo-berth can hold a claim that the run state does not record.
    That claim is valid. The next check that asks cargo-berth finds it under the work name, records it and makes no second claim.
