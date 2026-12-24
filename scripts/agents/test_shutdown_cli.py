@@ -280,21 +280,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             (["units", "sol", "--member"], "argument --member: expected one argument"),
             (["units", "sol", "--member", "i1716-00e4a339-5-unit", "--remove-override"],
              "--remove-override needs --member and accepts no model, effort or account"),
-            (["producers", "fable", "high", "--account", "claude2"], "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "sol", "high", "--account", "codex2", "--preview-id", "fixture-preview"],
-             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
-            (["units", "sol", "high", "--account", "codex2", "--request-id", "fixture-request"],
-             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
+             "Use --account with --dry-run, with MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "--member", identity, "--account", "codex2", "--dry-run"],
              "the following arguments are required: MODEL"),
             (["units", "--member", test_id, "--account", "codex2", "--dry-run"],
              "the following arguments are required: MODEL"),
             (["units", "sol", "--member", identity, "--account", "codex2", "--request-id", "request", "--preview-id", "preview"],
-             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
+             "Use --account with --dry-run, with MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "sol", "--member", test_id, "--account", "codex2", "--request-id", "request", "--preview-id", "preview"],
-             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
+             "Use --account with --dry-run, with MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "sol", "--member", "live-option-unit", "--account", "codex2", "--request-id", "request", "--preview-id", "preview"],
-             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
+             "Use --account with --dry-run, with MODEL, or with the --request-id and --preview-id of a saved move"),
         ):
             with (self.subTest(arguments=arguments), staff.supplied_snapshot(staff.StaffSnapshot(())),
                   mock.patch.object(staff, "authority_snapshot", side_effect=AssertionError("read the staff authority")),
@@ -348,7 +345,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             with mock.patch.object(set_model, "apply_move", return_value=moves.ProfileMoveResult(report, 0)) as apply:
                 code, output, errors = self.invoke(command.split()[1:])
             self.assertEqual(code, 0, errors or output)
-            apply.assert_called_once_with("group-preview", "group-request", scope=scope, target=target, pilot=False)
+            apply.assert_called_once_with("group-preview", "group-request", scope=scope, target=target, pilot=True)
 
     def check_producer_switch(self, name: str, *options: str) -> None:
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
