@@ -1219,7 +1219,8 @@ class NumberedCopyLaunchTests(NixFixture):
                            check=True, timeout=TEST_HANG_GUARD_SECS)
         _ = commit_repository(repository, "hana")
         executable = self.root / "hana"
-        self.script(executable, "import os\nprint(os.environ['IN_NIX_SHELL'], os.environ['BRP_EXTRAS_PORT'], os.getcwd())\n")
+        self.script(executable, "import os\nprint(os.environ['IN_NIX_SHELL'], os.environ['BRP_EXTRAS_PORT'], os.getcwd(), "
+                    + "os.path.exists('/dev/fd/' + os.environ['NUMBERED_COPY_LOCK_FD']))\n")
 
         def wait_for_exit(_brp: hana_shot.Brp, process: subprocess.Popen[bytes], log: Path) -> None:
             code = process.wait(timeout=TEST_HANG_GUARD_SECS)
@@ -1231,8 +1232,9 @@ class NumberedCopyLaunchTests(NixFixture):
             mock.patch.object(hana_shot, "wait_ready", side_effect=wait_for_exit),
             redirect_stderr(io.StringIO()),
         ):
-            state, _ = hana_shot.launch(15797, str(checkout), str(executable), purpose="numbered copy", owner="proof")
-            self.assertEqual(Path(state["log"]).read_text(), f"impure 15797 {checkout}\n")
+            for folder, has_lock in ((checkout, True), (repository, False)):
+                state, _ = hana_shot.launch(15797, str(folder), str(executable), purpose="numbered copy", owner="proof")
+                self.assertEqual(Path(state["log"]).read_text(), f"impure 15797 {folder} {has_lock}\n")
             self.assertIn({"args": ["allow", str(checkout / ".envrc")], "cwd": str(checkout)}, self.direnv_calls())
 
 
@@ -2933,6 +2935,15 @@ class ShotTests(HanaShotTest):
         self.assertGreater(hana_shot.frame_number(second), hana_shot.frame_number(first))
         self.assertEqual(text.call_args_list, [mock.call("host")])
         self.assertEqual(number.call_args_list, [mock.call("call_timeout_seconds")])
+
+    def test_exit_during_startup_without_a_panic_names_the_last_log_line(self) -> None:
+        log = self.scratch / "startup.log"
+        process = cast(subprocess.Popen[bytes], mock.Mock(returncode=1))
+        for text, detail in (("", ""), ("start\nnix_env: copy is busy\n\n", "; nix_env: copy is busy")):
+            _ = log.write_text(text)
+            with self.subTest(text=text), self.assertRaises(hana_shot.Failure) as failed:
+                hana_shot.wait_ready(hana_shot.Brp(self.port), process, log)
+            self.assertEqual(str(failed.exception), f"Hana exited with 1 during startup{detail}")
 
     def test_readiness_and_shutdown_read_poll_settings_once_per_call(self) -> None:
         _ = write_config_fixture(self.scratch / "config/hana_shot.conf", "poll_seconds=0.001\nwarm_frame_ms=20\n")

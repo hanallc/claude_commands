@@ -2837,13 +2837,13 @@ def check_saved_scene_kept(log: Path, port: int) -> None:
         raise Failure(f"Hana did not keep the saved scene: line {number} shows '{marker}': {line.strip()} (log kept at {kept})")
 
 
-def held_copy_locks() -> tuple[int, ...]:
-    """Pass on the caller's numbered copy lock, or nix_env refuses the copy as busy."""
+def held_copy_locks(root: Path) -> tuple[int, ...]:
+    """Pass on the caller's lock only when it holds root, or nix_env refuses that numbered copy as busy."""
     lock = os.environ.get(build_folders.NUMBERED_COPY_LOCK_ENV, "")
     if lock.isdecimal():
         with suppress(OSError, OverflowError):
-            _ = os.fstat(int(lock))
-            return (int(lock),)
+            if os.path.samestat(os.fstat(int(lock)), root.with_name(root.name + ".lock").stat()):
+                return (int(lock),)
     return ()
 
 
@@ -2906,7 +2906,7 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
             with log.open("wb") as handle:
                 process = subprocess.Popen(
                     command, cwd=root, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
-                    start_new_session=True, pass_fds=held_copy_locks(),
+                    start_new_session=True, pass_fds=held_copy_locks(root),
                 )
             state: LaunchState = {
                 "pid": process.pid,
@@ -2944,7 +2944,8 @@ def wait_ready(brp: Brp, process: subprocess.Popen[bytes], log: Path) -> None:
     deadline = time.monotonic() + ready_seconds
     while True:
         if process.poll() is not None:
-            lines = panic_lines(log, hana_shot_settings=hana_shot_settings)
+            lines = (panic_lines(log, hana_shot_settings=hana_shot_settings)
+                     or log.read_text(errors="replace").strip().splitlines()[-1:])
             detail = ("; " + " | ".join(lines)) if lines else ""
             raise Failure(f"Hana exited with {process.returncode} during startup{detail}")
         if READY_LOG_LINE in log.read_text(errors="replace"):
