@@ -4941,6 +4941,90 @@ class PaneWorkerMessageTests(unittest.TestCase):
         send.check_result_timers()
         self.assertFalse(send.read_queue(queue))
 
+    def test_a_notice_that_the_queue_read_cannot_print_keeps_the_result(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        address = send.staff_queue_key(self.row_id)
+        with (redirect_stdout(io.StringIO()) as printed,
+              mock.patch.object(printed, "write", side_effect=OSError("fixture print failure")),
+              self.assertRaisesRegex(OSError, "fixture print failure")):
+            _ = send.pending(address, emit=True)
+        notice, = send.read_queue(send.queue_path(address))
+        self.assertIn("Result: PASS", notice["text"])
+        self.assertNotIn("notice_delivered", send.read_key_states()[notice["key"] or ""])
+        self.check_result_stays_with_stopped_tries(queue)
+
+    def test_a_result_that_the_worker_reads_stays_if_the_timer_stops_the_tries_during_the_print(self) -> None:
+        holder = self.row
+        worker, queue, authority = self.result_without_readers(holder)
+        _ = send.deliver_kept(worker.id)
+
+        def stop_tries(text: str) -> int:
+            # The timer read the staff before the worker returned.
+            send.check_result_timers()
+            entry, = send.read_queue(queue)
+            self.assertTrue(entry.get("tries_stopped"))
+            return len(text)
+
+        reader = send.CodexQueueOwner(str(worker.current_session))
+        with redirect_stdout(io.StringIO()) as printed, mock.patch.object(printed, "write", side_effect=stop_tries):
+            self.assertIn("Result: PASS", send.pending(reader, emit=True))
+        entry, = send.read_queue(queue)
+        self.assertEqual(entry.get("worker_delivery"), "consumed")
+        authority.return_value = staff.StaffSnapshot((holder, worker))
+        send.check_result_timers()
+        entry, = send.read_queue(queue)
+        self.assertTrue(send.needs_release(entry), "the tries start again for the worker that returned")
+
+    def test_a_result_stays_if_the_timer_stops_the_tries_during_the_arrival_warning(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        receipt = "kept:fixture-arrival"
+        with send.locked():
+            row, = send.result_rows_locked(queue)
+            assert isinstance(row, send.ReadableQueueRow)
+            row.message["kept_receipt"] = receipt
+            send._rewrite_queue(queue, [send._new_queue_row(row.message)])  # pyright: ignore[reportPrivateUsage]
+        with send.key_states() as states:
+            states[receipt] = {"last": {}, "arrival": codex_daemon.encode_arrival(
+                codex_daemon.UnknownClient("scan timeout", "codex-impl"))}
+
+        def stop_tries(*_arguments: object, **_options: object) -> bool:
+            send.check_result_timers()
+            return True
+
+        with mock.patch.object(send, "save_arrival_warnings", side_effect=stop_tries) as warn:
+            _ = send.deliver_kept(worker.id)
+        warn.assert_called_once()
+        self.check_result_stays_with_stopped_tries(queue)
+
+    def test_a_result_ends_after_the_alternate_reader_has_the_notice(self) -> None:
+        holder, alternate = self.row, fixture_member("producer", name="alternate-reader")
+        worker, queue, authority = self.result_without_readers(holder)
+        authority.return_value = staff.StaffSnapshot((holder, alternate))
+
+        def duty_holder(_membership: staff.StaffSnapshot, duty: staff.Duty) -> staff.StaffRow:
+            return {staff.Duty.MESSAGE_OWNER_NOTICES: holder, staff.Duty.UNROUTED_ALERTS: alternate}[duty]
+
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", side_effect=duty_holder))
+        _ = send.deliver_kept(worker.id)
+        with mock.patch.object(send, "send_kept", return_value=send.Result("refused", "The holder refused the notice.")):
+            for _ in range(send.delivery_copy_limit()):
+                _ = send.deliver_kept(holder.id)
+        self.check_result_stays_with_stopped_tries(queue)
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(alternate.id)))
+        self.assertTrue((notice["key"] or "").startswith("missing-recipient:alternate:"))
+        with mock.patch.object(send, "send_kept", return_value=send.Result("sent", "OK")):
+            self.assertEqual(send.deliver_kept(alternate.id), 0)
+        send.check_result_timers()
+        self.assertFalse(send.read_queue(queue))
+
+    def test_a_result_stays_while_no_member_holds_the_notices(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        with mock.patch.object(staff, "require_duty_holder", side_effect=staff.StaffRefused("No staff row holds the duty.")):
+            _ = send.deliver_kept(worker.id)
+            self.check_result_stays_with_stopped_tries(queue)
+
     def test_a_result_ends_after_a_receipt_proves_an_earlier_notice_delivery(self) -> None:
         worker, queue, _ = self.result_without_readers(self.row)
         _ = send.deliver_kept(worker.id)

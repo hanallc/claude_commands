@@ -6260,7 +6260,8 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     if isinstance(row, ReadableQueueRow) and row.message.get("kept_id") in removed:
                         if required_kept_id(row.message) in confirmed_results:
                             continue
-                        if director_pending(row.message) or row.message.get("duty_due"):
+                        # The timer can stop the tries during the print. The director still needs the result.
+                        if row.message.get("director_delivery") == "pending" or row.message.get("duty_due"):
                             if worker_result_unread(row.message):
                                 row.message["worker_delivery"] = "consumed"
                                 _ = row.message.pop("kept_after_busy", None)
@@ -14591,8 +14592,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                         row.message["worker_delivery"] = "consumed"
                     park = True
                     retry_notice = True
-                if not park and director_pending(row.message) and not result_transport(row.message):
+                if not park and row.message.get("director_delivery") == "pending" and not result_transport(row.message):
                     # A concurrent finisher can require a director copy during worker delivery.
+                    # The timer can stop the tries at the same time.
                     return EXIT["failed"]
                 finished.append(row.message.copy())
                 if park:

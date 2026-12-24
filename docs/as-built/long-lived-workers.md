@@ -822,6 +822,7 @@ If the worker and the director both left the staff, the timer also removes a res
 First, the next try requests a notice for the holder of the message notices.
 The notice has the full text. If that text omits the exit status or the log path, the notice also has them.
 The result ends only after a recorded delivery of the notice to the holder or the alternate reader.
+A recorded delivery means that the transport accepted the notice, not that the session showed it. The same rule applies to the director.
 Each confirmed delivery sets `notice_delivered` on the key of the notice in `keys.json`.
 A queue read by the reader also sets it. If the keys are unreadable, no notice counts.
 These notices have no recorded delivery, so the result stays:
