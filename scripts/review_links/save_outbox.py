@@ -17,7 +17,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
  const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
  function sender(entry){return senders.get(entry) || window;}
  const frameSignals=new WeakMap();
- const canceled=new WeakSet();
  const unavailable=Symbol('storage unavailable');
  let order=0;
  const staged=new Map(),files=new Map(),returns=new WeakMap(),writes=new WeakMap();
@@ -190,10 +189,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
  // Give each attempt a new deadline. A signal from the caller applies only to the first attempt.
  async function exchange(entry,url,options,stage,initialSignal){
   for(let attempt=0;;attempt++){
-   if(stage==='post' && canceled.has(entry)){
-    remove(entry);
-    throw new DOMException('Canceled','AbortError');
-   }
    let code,signal,closed=false;
    const frame=frameSignals.get(entry);
    try{
@@ -259,10 +254,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(stage!=='picture' && !closed) failed(entry,code);
    await retryAfter(delays[Math.min(attempt,delays.length-1)]);
   }
- }
- function cancelRetry(id){
-  const entry=active.get(prefix+id);
-  if(entry && !entry.hold && !entry.final) canceled.add(entry);
  }
  function find(id){
   const key=prefix+id;
@@ -480,7 +471,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();
