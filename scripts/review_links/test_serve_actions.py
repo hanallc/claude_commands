@@ -47,7 +47,7 @@ from scripts.production.staff_test_support import fixture_member, production_sta
 from scripts.rebuild import need
 from scripts.review_links import (
     accounts_page, go_ledger, list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
-    linked_review_reads, record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console,
+    item_details, linked_review_reads, record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console,
     console_tune, for_you,
     image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page, unapplied_saves,
@@ -4246,6 +4246,96 @@ const until=async(test,message)=>{
             ready = self.request(path, headers={"X-Studio-Refresh": pending.headers["x-studio-refresh"]})
             self.assertEqual((ready.status, ready.body), (200, page_frame.complete_detail(b"read 4")))
         self.assertEqual(queries, [list_page.COUNTS_AND_LINKS_QUERY] * 4)
+
+    def request_detail(self, item: str, *, copy: bool = False, headers: dict[str, str] | None = None) -> HttpReply:
+        query = {"item": item, "detail": "1", **({"copy": "1"} if copy else {})}
+        return self.request(f"{studio_page.PAGE_PATH}?{urlencode(query)}", headers=headers or {})
+
+    def test_a_detail_copy_needs_no_wait_and_shows_each_save_of_the_user(self) -> None:
+        keeper, item = self.list_keeper_item("Read the kept detail")
+        key = f"{keeper.id}/{item.id}"
+        forms = re.compile(rb'name="request" value="([0-9a-f]{32})')
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+            first = self.request_detail(key, copy=True)
+            self.assertEqual(first.status, 200)
+            self.assertNotIn("x-detail-copy", first.headers)
+            entered, release = threading.Event(), threading.Event()
+            build = self.server.item_details.build
+
+            def held(query: str) -> item_details.ItemDetail | item_details.MissingItem:
+                entered.set()
+                if not release.wait(TEST_HANG_GUARD_SECS):
+                    raise ValueError("The test did not release the read.")
+                return build(query)
+
+            with patch.object(self.server.item_details, "build", held):
+                try:
+                    with patch.object(serve.ReviewLinksHandler, "refresh_deadline", return_value=0):
+                        pending = self.request_detail(key, headers={"X-Studio-Refresh": "new"})
+                    self.assertEqual(pending.status, 202)
+                    self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                    copies = [self.request_detail(key, copy=True) for _ in range(2)]
+                finally:
+                    release.set()
+                ready = self.request_detail(key, headers={"X-Studio-Refresh": pending.headers["x-studio-refresh"]})
+            for reply in copies:
+                self.assertEqual((reply.status, reply.headers["x-detail-copy"]), (200, "1"))
+            replies = [first, *copies, ready]
+            self.assertEqual(len({reply.headers["x-detail-revision"] for reply in replies}), 1)
+            # Two devices never send the same form.
+            values = [set(forms.findall(reply.body)) for reply in replies]
+            self.assertTrue(all(values))
+            self.assertEqual(len(set[bytes]().union(*values)), sum(map(len, values)))
+            # A save on another item does not change this detail.
+            with self.server.studio_cache.saving():
+                pass
+            self.assertIn("x-detail-copy", self.request_detail(key, copy=True).headers)
+            # An old detail can miss the change of an agent, but not a save of the user.
+            _ = self.request_detail(key)
+            _ = the_list.update(keeper.id, item.id, {"next_step": "The agent step."}, source="morty")
+            old = self.request_detail(key, copy=True)
+            self.assertIn("x-detail-copy", old.headers)
+            self.assertNotIn(b"The agent step.", old.body)
+            with self.server.studio_cache.saving():
+                _ = the_list.update(keeper.id, item.id, {"next_step": "The user step."}, source="nate")
+            saved = self.request_detail(key, copy=True)
+            self.assertNotIn("x-detail-copy", saved.headers)
+            self.assertIn(b"The user step.", saved.body)
+            self.assertEqual(self.request_detail(f"{keeper.id}/L999").status, 404)
+
+    def test_a_slow_detail_writes_its_source_in_the_log(self) -> None:
+        keeper, item = self.list_keeper_item("Log the slow detail")
+        key = f"{keeper.id}/{item.id}"
+        errors = StringIO()
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))), redirect_stderr(errors),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(item_details, "SLOW_DETAIL_SECONDS", -1)):
+            _ = self.request_detail(key)
+            _ = self.request_detail(key, copy=True)
+        lines = [line for line in errors.getvalue().splitlines() if "Studio detail" in line]
+        self.assertEqual([line.rpartition(", ")[2] for line in lines], ["disk", "kept copy"])
+
+    def test_a_go_from_an_old_detail_copy_on_a_withdrawn_ask_is_refused(self) -> None:
+        morty, unit, item, _, _ = self.go_fixture()
+        # Needs me shows a Go request, and the item detail shows an approval. Both use the same form and route.
+        ask = the_list.add_ask(morty.id, item.id, kind=list_records.AskKind.APPROVAL, target=unit.id, what="Publish.",
+                               why="It needs nate.", config=False, requester=morty.id, source="morty")
+        key = f"{morty.id}/{item.id}"
+        signature = list_page.signed_token(list_page.form_secret(self.root), morty.id, item.id,
+                                           go_ledger.token_prefix(ask.ask_id))
+        token = signature.encode()
+        body = urlencode({"keeper": morty.id, "id": item.id, "ask": ask.ask_id, "token": signature,
+                          "page": f"http://127.0.0.1:{self.port}{list_page.PAGE_PATH}"})
+        self.assertTrue(token in self.request_detail(key).body, "The detail has the form of the ask.")
+        _ = the_list.withdraw_ask(morty.id, item.id, ask.ask_id, "The merge is done.", caller=morty)
+        old = self.request_detail(key, copy=True)
+        self.assertIn("x-detail-copy", old.headers)
+        self.assertTrue(token in old.body, "The old copy keeps the form.")
+        # The server applies nothing and keeps a note of the press.
+        note = self.post_kept(go_ledger.GO_PATH, body, "Approved", "")
+        self.assertEqual((note.keeper, note.identity), (morty.id, item.id))
+        self.assertEqual(self.go_ledger_records(), [])
 
     def test_list_applies_address_filters_before_javascript_runs(self) -> None:
         _ = self.add_list_filter_items()

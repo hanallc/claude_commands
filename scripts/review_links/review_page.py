@@ -14,7 +14,7 @@ import secrets
 import time
 from datetime import datetime
 from enum import Enum
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from functools import cache, cached_property, partial
 from importlib import import_module
 from itertools import chain
@@ -714,7 +714,7 @@ class ReviewSnapshot:
                     shown = review_items.completed_records_by_shown_id(root, key, self.members, TYPES)
                     found.extend(record for record in records_with_shown_id(shown, key) if record.key != key)
                 if len(found) == 1:
-                    found = review_items.apply_list_handoffs(found, self.zone, members=self.members)
+                    found = review_items.apply_page_handoffs(found, self.zone, members=self.members)
             if len(found) == 1:
                 item = found[0]
         if item is not None:
@@ -847,7 +847,7 @@ class ReviewSnapshot:
                     return self.render_list_history(item, list_copy)
         elif card is None:
             if legacy_match is not None:
-                item = review_items.apply_list_handoffs([legacy_match], self.zone, members=self.members)[0]
+                item = review_items.apply_page_handoffs([legacy_match], self.zone, members=self.members)[0]
             else:
                 item = completed_item(root, key, self.members, legacy=legacy, allow_shown_id=allow_shown_id)
             if item is None:
@@ -949,7 +949,7 @@ class ReviewSnapshot:
                 items = review_items.question_items(self.members, (), zone=self.zone, selection=exact)
             else:
                 items = review_items.investigation_items(self.members, zone=self.zone, selection=exact)
-            return review_items.apply_list_handoffs(
+            return review_items.apply_page_handoffs(
                 [item for item in items if item.key == link.key], self.zone, members=self.members)
         return ()
 
@@ -1460,14 +1460,15 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
     return keys
 
 
-def _efficiency_path(key: str) -> Path:
-    if candidates.moved():
-        try:
-            return candidates.efficiency_item(key).path
-        except candidates.OutcomeRefused:
-            pass
-    path, _, position = key.removeprefix("efficiency/").rpartition("/")
-    return Path(path) if position.isdecimal() else Path()
+def _efficiency_paths(keys: Iterable[str]) -> dict[str, Path]:
+    """Find the List item or the ledger of each efficiency key. All the keys share one read of the List."""
+    wanted = tuple(keys)
+    items = {saved.key: saved.path for saved in candidates.list_candidates()} if wanted else {}
+    paths: dict[str, Path] = {}
+    for key in wanted:
+        ledger, _, position = key.removeprefix(candidates.KEY_START).rpartition("/")
+        paths[key] = items.get(key) or (Path(ledger) if position.isdecimal() else Path())
+    return paths
 
 
 def read_linked_project_records(root: Path, kind: str, key: str, value: str, members: staff.StaffSnapshot,
@@ -1476,7 +1477,7 @@ def read_linked_project_records(root: Path, kind: str, key: str, value: str, mem
     if kind == 'proposal':
         path, review_type = Path(value), ReviewType.PROPOSAL
     elif kind == 'efficiency':
-        path, review_type = _efficiency_path(key), ReviewType.EFFICIENCY
+        path, review_type = _efficiency_paths((key,))[key], ReviewType.EFFICIENCY
     else:
         return []
     if not path.is_absolute():
@@ -1487,7 +1488,8 @@ def read_linked_project_records(root: Path, kind: str, key: str, value: str, mem
 
 def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff.StaffSnapshot,
                                 zone: ZoneInfo, sources: ReviewSourceStamps,
-                                history_scope: record_store.HistoryScope) -> list[ReviewItem]:
+                                history_scope: record_store.HistoryScope, *,
+                                opened: Sequence[list_records.ScannedListRow] = ()) -> list[ReviewItem]:
     """Read the Review stores that can supply the requested List links."""
     questions: dict[staff.StaffId, set[str]] = {}
     reports: dict[staff.StaffId, set[str]] = {}
@@ -1507,10 +1509,9 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
                         if value.startswith(proposals_table.BACKLOG_KEY) else value)
             if path.is_absolute():
                 projects[ReviewType.PROPOSAL].setdefault(path, set()).add(key)
-        elif kind == 'efficiency':
-            path = _efficiency_path(key)
-            if path.is_absolute():
-                projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
+    for key, path in _efficiency_paths(key for key in keys if key.startswith(candidates.KEY_START)).items():
+        if path.is_absolute():
+            projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
 
     items: list[ReviewItem] = []
     items.extend(read_linked_change_candidates(root, keys, members, zone=zone, sources=sources))
@@ -1530,8 +1531,8 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
         selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in efficiencies.items()})
         items.extend(review_items.efficiency_items(members, documents, zone=zone, sources=sources, selection=selection))
     ordered = review_items.ordered(review_items.with_later(items, sources, zone=zone), sources, zone)
-    return review_items.apply_list_handoffs([item for item in ordered if item.key in keys], zone,
-                                            sources=sources, members=members)
+    return review_items.apply_page_handoffs([item for item in ordered if item.key in keys], zone,
+                                            sources=sources, members=members, opened=opened)
 
 
 def saved_item_links(rows: list[the_list.ListReviewRow], numbered: tuple[ReviewItem, ...]) -> dict[str, str]:
@@ -1883,11 +1884,11 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
     assert isinstance(previous, SnapshotListHandoffs)
     sources = ReviewSourceStamps()
     sources.extend(moved)
-    root, index = record_store.list_root(), the_list.handoff_index_path()
+    root = record_store.list_root()
     if root in moved:
         # The atomic handoff index write also changes the state folder stamp.
         before, after = snapshot.source_checks.entries.get(root), sources.entries.get(root)
-        allowed = {index.name, index.with_suffix('.lock').name, index.with_suffix('.stamps').name}
+        allowed = {path.name for path in the_list.handoff_index_files()}
         if before is None or after is None or any(name not in allowed for name, _ in before ^ after):
             raise ValueError('A source outside the List changed in the state folder.')
     publication = ListReviewPublicationInputs.read()
@@ -2859,7 +2860,7 @@ def legacy_completed_item(root: Path, path: str, query: str, snapshot: ReviewSna
             return url
         if item.state is not ReviewState.DONE:
             return ""
-        item = review_items.apply_list_handoffs([item], snapshot.zone, members=snapshot.members)[0]
+        item = review_items.apply_page_handoffs([item], snapshot.zone, members=snapshot.members)[0]
     else:
         item = completed_item(root, reference, snapshot.members, legacy=legacy)
         if item is None:
@@ -2885,7 +2886,7 @@ def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, 
                 item = matches[0]
         else:
             item = legacy_item(items, reference, legacy)
-    return review_items.apply_list_handoffs([item], user_zone(), members=members)[0] if item is not None else None
+    return review_items.apply_page_handoffs([item], user_zone(), members=members)[0] if item is not None else None
 
 
 def legacy_item(items: Iterable[ReviewItem], reference: str, legacy: str) -> ReviewItem | None:

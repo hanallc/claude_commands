@@ -1016,11 +1016,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
         item, = the_list.records(morty.id, include_closed=True)
         notice, copy = read_new_item_notices(log)
         self.assertEqual(copy["rows"], [item.id])
-        self.assertEqual(copy["address"], f"session:{unit.current_session}")
+        self.assertEqual(copy["address"], f"staff:{unit.id}")
         self.assertIn(words, copy["words"])
         self.assertNotIn("answer-question --item", copy["words"])
         self.assertEqual(notice["rows"], [item.id])
-        self.assertEqual(notice["address"], f"session:{producer.current_session}")
+        self.assertEqual(notice["address"], f"staff:{producer.id}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
         reference = f"List item {item.number}"

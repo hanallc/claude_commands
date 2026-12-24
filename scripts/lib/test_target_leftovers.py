@@ -319,6 +319,29 @@ class OldUnitTests(unittest.TestCase):
                 self.assertNotEqual(target_leftovers.member_times(old), times)
                 times = target_leftovers.member_times(old)
 
+    def test_member_times_show_each_change_of_the_old_layout_and_of_a_session(self) -> None:
+        """List 2901: kind 1 reads both old folders and the newest unit; kind 2 reads each session of its crate folder."""
+        unit = self.member("build/log/0123456789abcdef", 2000)
+        deps = self.member("deps", 1000)
+        fingerprint = self.member(".fingerprint", 1000)
+        older = self.member("incremental/hana-0aaa/s-a-1-svh", 1000)
+        newest = self.member("incremental/hana-0aaa/s-b-2-svh", 2000)
+        cases = {
+            "the other old folder": (deps, lambda: (fingerprint / "log").write_text("")),
+            "a file of the old folder": (deps, lambda: (deps / "log").write_text("")),
+            "a file of a unit": (deps, lambda: (unit / "log").write_text("")),
+            "a removed unit": (deps, lambda: unit.rename(self.profile / "gone")),
+            "a file of the session": (older, lambda: (older / "log").write_text("")),
+            "a new session": (older, lambda: self.member("incremental/hana-0aaa/s-c-3-svh", 3000)),
+            "a removed session": (older, lambda: newest.rename(self.profile / "gone-session")),
+        }
+        for name, (part, change) in cases.items():
+            with self.subTest(name):
+                times = target_leftovers.member_times(part)
+                self.assertEqual(target_leftovers.member_times(part), times)
+                _ = change()
+                self.assertNotEqual(target_leftovers.member_times(part), times)
+
 
 if __name__ == "__main__":
     _ = unittest.main()

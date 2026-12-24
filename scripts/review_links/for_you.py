@@ -444,7 +444,8 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             if saved is not None:
                 destination, item = saved
                 if (item.state is list_records.ItemState.CLOSED or (isinstance(item.parked_until, datetime)
-                        and the_list.parking_active(item.parked_until, now))):
+                        and the_list.parking_active(item.parked_until, now))
+                        or the_list.nate_waits_for_team(item)):
                     continue
                 exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
                 if any(exchange.exchange_id == episode and exchange.answer is not list_exchange.QuestionWithoutAnswer.OPEN

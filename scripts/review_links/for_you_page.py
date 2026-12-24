@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, tzinfo
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from scripts.for_you.action import ActionListItem
 from scripts.lib import conf
@@ -96,7 +96,7 @@ def _item_targets(rows: tuple[ForYouRow, ...],
     return item_links.item_link_targets(items, members, folder_aliases=aliases)
 
 
-def question_link(row: ForYouRow, *, label: str = '', control: str = '') -> str:
+def question_link(row: ForYouRow, *, label: str = '', control: Literal['', 'ask', 'later'] = '') -> str:
     if not row.question_href and row.key.startswith("question/"):
         minutes = refused_actions.retry_minutes()
         off = "The retry is off." if minutes is refused_actions.RetryState.OFF else ""
@@ -116,7 +116,7 @@ def question_link(row: ForYouRow, *, label: str = '', control: str = '') -> str:
         return '<p role="status">The Studio item is unavailable.</p>'
     href = target.studio_url(only_item=True)
     label = label or ("Open Go ask" if row.key.startswith("list-go/") else "Open question")
-    style = f' class="refusal-link" data-refusal-control="{control}"' if control else ''
+    style = {'': '', 'ask': item_links.ASK_LINK, 'later': ' data-refusal-control="later"'}[control]
     return item_links.studio_dialog_link(href, label, style=style, review_overlay=True)
 
 
@@ -295,7 +295,7 @@ def go_controls(row: ForYouRow, fields: str) -> str:
             + '<button type="submit" class="primary">Go</button></form>'
             + f'<form method="post" action="{go_ledger.GO_NO_PATH}" data-go-box-form="no">{fields}'
             + '<button type="submit" class="stop-refuse">No</button></form>'
-            + question_link(row, label="Ask a question") + '</div>')
+            + question_link(row, label="Ask a question", control='ask') + '</div>')
 
 
 def card(row: ForYouRow, *,
@@ -494,7 +494,7 @@ REFUSAL_STYLE = '''
 .refusal-context p+p{margin-top:8px}
 .refusal-answers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-block:24px}
 .refusal-answers p{margin-top:8px}
-.refusal-card :is(.refusal-answers button,.refusal-tools>button,.refusal-tools [data-later-toggle],.refusal-link){
+.refusal-card :is(.refusal-answers button,.refusal-tools>button,.refusal-tools [data-later-toggle]){
  box-sizing:border-box;font:inherit;min-height:44px;
  margin:0;padding:8px 12px;border:1px solid color-mix(in srgb,var(--ink) 50%,var(--card));
  border-radius:9px;background:transparent;color:var(--ink)}
@@ -506,7 +506,6 @@ REFUSAL_STYLE = '''
 .refusal-card .refusal-command{margin:0}
 .refusal-command summary{width:max-content;min-height:44px;align-content:center;cursor:pointer;font-weight:600}
 .refusal-tools{display:flex;gap:8px;position:absolute;inset:12px 0 auto auto}
-.refusal-card .refusal-link{display:inline-flex;align-items:center;text-decoration:none}
 .refusal-code{margin-top:8px;padding:12px;border:1px solid var(--line);border-radius:6px;background:var(--bg)}
 .refusal-tool{margin-bottom:4px;color:var(--ink-3);font-size:13px}
 .refusal-code .code-block{margin:0}
@@ -655,8 +654,8 @@ async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName,on
 # The Studio runs this script inside its own script, so the rows use the Studio item dialog.
 STOPS_SCRIPT = GO_SCRIPT + r'''
 // List 3193: the things that stop work now show above the Needs me rows, oldest first.
-function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedGo,enabled=true}){
- if(!enabled) return {section,count:()=>0,show:()=>0};
+function createStopsNow({section,openItem,itemKey,itemRoot,dialog,seconds,changed,savedGo,enabled=true}){
+ if(!enabled) return {section,count:()=>0,show:()=>0,ask(){},askEnded(){}};
  const cards=section.querySelector('[data-for-you-cards]');
  const notice=section.querySelector('[data-for-you-notice]');
  const sent=section.querySelector('[data-for-you-answer-sent]');
@@ -667,6 +666,8 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
  const countLabel=section.querySelector('[data-stops-count]');
  const path=section.dataset.stopsPath,cardPath=section.dataset.cardPath;
  const pending=new Set(),cleared=new Set(),loadingFailures=new WeakSet();
+ // The items that wait for the answer to a question of nate: 'sending', then 'saved' until the next read.
+ const asked=new Map();
  let count=0,reading=null,applied=0;
  function drawUnavailable(){
   unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
@@ -675,6 +676,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
  function held(card){
   const id=card.dataset.clearId;
   return pending.has(card.dataset.action) || cleared.has(card.dataset.action) || card.dataset.refusalDelivery==='sending' ||
+   asked.has(itemKey(card.dataset.listKey)) ||
    (id!==undefined && (pending.has(id) || cleared.has(id)));
  }
  function drawCards(){
@@ -745,6 +747,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
   if(focused && !button.isConnected){
    cards.querySelector('[data-action="'+CSS.escape(focused)+'"] [data-copy-code]')?.focus({preventScroll:true});
   }
+  if(fresh) for(const [key,state] of asked) if(state==='saved') asked.delete(key);
   drawCards();
   if(fresh) for(const status of cards.querySelectorAll('[data-refusal-failure]')) void readFailure(status);
  }
@@ -844,11 +847,10 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    }
   }
  }
- // Ask question and Later open the question item, then press the same control in it.
- function openRefusalControl(link){
-  const selector=link.dataset.refusalControl==='ask' ? '[data-refusal-ask]' : '[data-later-toggle]';
+ // Later opens the question item, then presses the same control in it.
+ function openLater(link){
   const key=link.closest('[data-action]').dataset.action;
-  const control='[data-studio-question-card="'+CSS.escape(key)+'"] '+selector;
+  const control='[data-studio-question-card="'+CSS.escape(key)+'"] [data-later-toggle]';
   const root=itemRoot();
   const observer=new MutationObserver(activate);
   function activate(){
@@ -911,7 +913,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
   const control=event.target.closest('[data-refusal-control]');
   if(control && plain && !event.defaultPrevented){
    event.preventDefault();
-   openRefusalControl(control);
+   openLater(control);
    return;
   }
   const link=event.target.closest('a[data-review-item-link],a[data-list-linked-card]');
@@ -952,6 +954,25 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    countLabel.textContent=String(visible);
    section.hidden=!shown || (!visible && unavailable.hidden && notice.hidden && sent.hidden);
    return visible;
+  },
+  /** Take the rows of an item away while nate sends a question about it. */
+  ask(key){
+   asked.set(key,'sending');
+   drawCards();
+  },
+  /** Bring the rows back, or keep them away until a read has the saved question. */
+  async askEnded(key,saved){
+   if(!asked.has(key)) return;
+   const shown=[...cards.querySelectorAll('[data-list-key]')].some(card=>itemKey(card.dataset.listKey)===key);
+   if(saved && shown){
+    // A read that started before the save does not have the question.
+    await reading;
+    asked.set(key,'saved');
+    void refresh();
+    return;
+   }
+   asked.delete(key);
+   drawCards();
   },
  };
 }

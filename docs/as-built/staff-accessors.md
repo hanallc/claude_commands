@@ -33,6 +33,9 @@ An exit keeps the duties on their current row. An exited row cannot receive duti
 
 `DELIVERY_FAMILY` names the family of each delivery duty. `staff.can_take_duty` and `staff.move_duty` allow only a unit that runs on that family.
 `models_registry.member_family` gives the family of the unit. An unknown family is refused.
+The holder keeps its family. Each staff write that moves it to the other family is refused, and the model commands refuse before they stop a session.
+A model change for all units leaves the holder out when it would change its family, and names it.
+`agents exit` of a holder works and prints that urgent mail of the family waits.
 The JSON row of a holder has the integer `delivery_generation`. The staff writer sets it in the same transaction as each staff edit.
 The first holder gets 1. The number grows by 1 when the duty moves, or when the session, family, account home, machine or exit state of the holder changes.
 Other changes keep the number. A row without a delivery duty has no `delivery_generation`.
@@ -667,6 +670,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/save_receipts.py` | read | `snapshot`, `by_id` and `delivery_recorded` find the record and the owner message of a stored save. `StaffId` and `TopItem` (types) name the keeper and the top item. |
 | `scripts/review_links/sequence_unlinks.py` | read | StaffId (type) names the keeper of the Sequence in a held unlink. |
 | `scripts/review_links/unapplied_saves.py` | read | `snapshot` finds the destination and the reply target of words that did not apply. `StaffId` (type) names the keeper and the producer. |
+| `scripts/review_links/item_details.py` | read | StaffId names the List folder of an item. |
 | `scripts/review_links/serve.py` | read | snapshot supplies the recipients for the New item dialog. |
 | `scripts/review_links/staff_names.py` | read | snapshot gives the staff rows; StaffRow kind and name pick each staff name's role color for the console pages |
 | `scripts/review_links/list_draft.py` | read | StaffId identifies the List producer and the notice recipients. |

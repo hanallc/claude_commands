@@ -1954,11 +1954,12 @@ class RelayOnceKey:
 def relay(recipient: str, text: str, key: str | RelayOnceKey | None) -> str | None:
     """Deliver text to one session; None when it arrived, otherwise why not."""
     timeout = conf.read("accounts").whole("quota_relay_timeout_seconds") - KILL_GRACE
-    command = session_send.send_argv("--to", recipient, "--from", "quota_alert", "--timeout", str(timeout), urgent=False)
+    options: tuple[str, ...] = ()
     if isinstance(key, RelayOnceKey):
-        command.extend(("--key", key.value, "--once-per-key"))
+        options = ("--key", key.value, "--once-per-key")
     elif key:
-        command.extend(("--key", key))
+        options = ("--key", key)
+    command = session_send.send_argv("--to", recipient, "--from", "quota_alert", "--timeout", str(timeout), *options, urgent=False)
     try:
         done = subprocess.run(command, input=text, capture_output=True, text=True, timeout=send_budget.seconds(timeout),
                               check=False)

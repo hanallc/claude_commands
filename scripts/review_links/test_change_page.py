@@ -2831,7 +2831,7 @@ class ChangePageTests(unittest.TestCase):
                     change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
                     change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
                 command = cast(list[str], run.call_args_list[0].args[0])
-                self.assertIn(f"session:{recipient.current_session}", command)
+                self.assertIn(f"staff:{recipient.id}", command)
                 failure = status.failed_delivery(delivery.page, delivery.row)
                 if wait:
                     self.assertIsInstance(failure, change_page.NoFailedDelivery)
@@ -2883,7 +2883,7 @@ class ChangePageTests(unittest.TestCase):
                     outcome = change_page.deliver_with_outcome(delivery, status)
                     change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
                 command = cast(list[str], run.call_args_list[0].args[0])
-                self.assertIn(f"session:{recipient.current_session}", command)
+                self.assertIn(f"staff:{recipient.id}", command)
                 if code in (0, 1):
                     self.assertEqual(outcome, change_page.DeliveryUnconfirmed(held=True, kept=True))
                     run.assert_called_once()
@@ -3099,7 +3099,7 @@ class ChangePageTests(unittest.TestCase):
               patch.object(change_page, "send_message") as wire):
             self.assertIsInstance(change_page.send_to_staff(live.id, "fixture", "Saved words.", key="saved-action"),
                                   change_page.DeliveryConfirmed)
-            wire.assert_called_once_with(f"session:{live.current_session}", "fixture", "Saved words.",
+            wire.assert_called_once_with(f"staff:{live.id}", "fixture", "Saved words.",
                                          key="saved-action", recipient_key=live.id)
             authority.assert_not_called()
 
@@ -3326,7 +3326,7 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn("verdict:</dt><dd>works", content)
                 self.assert_no_delivery_controls(content)
 
-    def test_every_message_kind_resolves_a_unit_staff_id_to_its_short_live_session(self) -> None:
+    def test_every_message_kind_goes_to_the_staff_member_after_a_session_change(self) -> None:
         previous_session = staff.native_id(fixture_runtime_id("resources-previous"))
         new_session = staff.native_id(fixture_runtime_id("resources"))
         runner = fixture_member("showrunner", name="resources-unit", runtime_id=str(previous_session))
@@ -3341,18 +3341,18 @@ class ChangePageTests(unittest.TestCase):
                 delivery = change_page.submit(page, urlencode(self.answer(row, outcome, feedback)), status)
                 _ = staff.update_current_session(previous_session, new_session)
                 change_page.deliver(delivery, status)
-        self.assertEqual(sum(recipient == f"session:{new_session}" for recipient, _, _ in self.raw_messages), 3)
+        self.assertEqual(sum(recipient == f"staff:{runner.id}" for recipient, _, _ in self.raw_messages), 3)
         for detail in ("not works", "validate this", "user asks a question"):
             self.assertEqual(sum(detail in message for target, _, message in self.raw_messages
-                                 if target == f"session:{new_session}"), 1)
+                                 if target == f"staff:{runner.id}"), 1)
         self.assertTrue(all(target != "resources-unit" and target != "session:resources-unit"
                             for target, _, _ in self.raw_messages))
 
     def recipient_name(self, recipient: str) -> str:
-        if recipient.startswith("session:"):
-            member = staff.snapshot().by_current_session(recipient.removeprefix("session:"))
+        if recipient.startswith("staff:"):
+            member = staff.snapshot().by_id(staff.StaffId(recipient.removeprefix("staff:")))
             if member is None:
-                raise AssertionError("the recipient must name a current staff session")
+                raise AssertionError("the recipient must name a staff member")
             return member.name
         return recipient
 
@@ -4020,7 +4020,7 @@ class ChangePageTests(unittest.TestCase):
                 self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [alert])
             send.return_value = None
             status.recover_deferred_alerts()
-        send.assert_called_once_with(f"session:{showrunner.current_session}", change_page.SENDER, alert["message"],
+        send.assert_called_once_with(f"staff:{showrunner.id}", change_page.SENDER, alert["message"],
                                      key=alert["key"], recipient_key=showrunner.id, purpose="alert")
         self.assertIn(f"no staff record for {showrunner.id}", errors.getvalue())
         self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [])
@@ -4414,7 +4414,7 @@ class ChangePageTests(unittest.TestCase):
         _ = staff.rename(self.unit.id, "x")
         current = staff.update_current_session(self.unit.id, staff.native_id(fixture_runtime_id("session-x")))
         self.assertEqual(self.request(self.page_path, self.answer(outcome="not works")).status, 303)
-        self.assertEqual(self.raw_messages[0][0], f"session:{current.current_session}")
+        self.assertEqual(self.raw_messages[0][0], f"staff:{current.id}")
         self.assertEqual(self.messages[0][0], "x")
 
     def test_a_delivery_resolves_the_staff_session_after_an_account_move(self) -> None:
@@ -4428,7 +4428,7 @@ class ChangePageTests(unittest.TestCase):
         validation = cast(dict[str, object], record["validation"])
         self.assertEqual(validation["recipients"], [owner.id])
         change_page.deliver(delivery, status)
-        self.assertEqual(self.raw_messages[-1][0], f"session:{moved.current_session}")
+        self.assertEqual(self.raw_messages[-1][0], f"staff:{moved.id}")
 
     def test_tabs_with_waiting_changes_keep_their_order_before_empty_tabs(self) -> None:
         other = self.temporary / "change-review - zeta.md"

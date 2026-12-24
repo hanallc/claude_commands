@@ -1437,7 +1437,7 @@ def send_result(path: Path, record: AfterMergeGateRecord, lookup: Callable[[str]
                                 save_record(path, current)
                                 raise ValueError(error_text)
                         target = members[staff.StaffId(bypass["producer"])]
-                    address = f"session:{target.current_session}"
+                    address = f"staff:{target.id}"
                     result = subprocess.run(
                         session_send.send_argv("--to", address, "--from", owner.name, "--text", text, send_script=Path(script), urgent=bypass is not None),
                         capture_output=True, text=True, check=False, env=session_send.notice_environment(),
