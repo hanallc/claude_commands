@@ -785,15 +785,12 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str, *, title_refus
     draft = f"## {title.strip()}\n\n{body.lstrip()}" if body.strip() else f"## {title.strip()}"
     try:
         console_text.require(draft, cast(console_text.Kind, kind), identity=key, refusal=record_store.SubmissionError,
-                             one_refusal=console_text.OneRefusal.ANY, caller_refused=bool(title_findings))
+                             caller_findings=title_findings)
     except record_store.SubmissionError as error:
-        findings = "\n".join(filter(None, (title_findings, str(error))))
-    else:
-        findings = title_findings
-    if findings:
+        findings = str(error)
         rules = "" if console_text.FIXED_RULES in findings else console_text.FIXED_RULES
         limits = the_list.text_limit_words("title")
-        raise record_store.SubmissionError("\n".join(filter(None, (findings, " ".join(filter(None, (limits, rules)))))))
+        raise record_store.SubmissionError("\n".join(filter(None, (findings, " ".join(filter(None, (limits, rules))))))) from error
 
 
 def has_filing_record(request_id: str, *, receipt_only: bool) -> bool:

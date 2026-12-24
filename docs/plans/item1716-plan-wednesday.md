@@ -156,7 +156,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 #### As-built
 
 - `agents set-model astra-designer|astra-reviewer MODEL [EFFORT]` without preview options runs `_apply_default`, as on main: it saves the default, updates the live design sessions and prints each failure.
-- The parser accepts `--account` only with `--dry-run`; otherwise argparse gives the usage error `--account requires --dry-run`.
+- The parser accepts `--account` with `--dry-run`, with `--member` and a model, or with the `--request-id` and `--preview-id` of a saved move. Other uses give a usage error.
 - `models_registry.py role-store` writes only role default keys through `prepare_profile_edit` and `apply_profile_edit`. A named key fails the owner check (`profile owner does not own ...`).
 - `prepare_profile_edit` takes only a `ProducerProfile` replacement, and `apply_profile_edit` takes the owner value. The override removal types do not exist.
 

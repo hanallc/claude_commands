@@ -112,7 +112,7 @@ class LimitStopsTests(unittest.TestCase):
         remote = {**old, "time": "2026-12-01T09:30:00-05:00", "machine": "mac",
                   "limit": "mac_test.conf abandoned_session_minutes", "value": 30, "work": "sessions ended", "count": 2}
         ssh = self.root / "ssh"
-        _ = ssh.write_text(f"#!/bin/sh\nprintf '%s\\n' '{json.dumps(remote)}'\n", encoding="utf-8")
+        _ = ssh.write_text(f"#!/bin/sh\nprintf '%s\\n\\nrc=0\\n' '{json.dumps(remote)}'\n", encoding="utf-8")
         ssh.chmod(ssh.stat().st_mode | stat.S_IXUSR)
         output = io.StringIO()
         with patch.dict(os.environ, {"LIMIT_STOPS_SSH": str(ssh)}), redirect_stdout(output):
@@ -133,6 +133,16 @@ class LimitStopsTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(output.getvalue(), "no stops\n")
         self.assertEqual(errors.getvalue(), "mac: record unreadable: ssh: connect to host mac: No route to host\n")
+
+    def test_a_read_that_fails_behind_an_ssh_exit_of_zero_gives_the_reason(self) -> None:
+        since = datetime.fromisoformat("2026-12-01T09:00:00-05:00")
+        ssh = self.root / "ssh"
+        for script, reason in (("echo 'no such file' >&2\nprintf '\\nrc=2\\n'", "no such file"),
+                               ("printf '\\nrc=2\\n'", "exit 2"), (":", "the exit code is missing")):
+            with self.subTest(script=script), patch.dict(os.environ, {"LIMIT_STOPS_SSH": str(ssh)}):
+                _ = ssh.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+                ssh.chmod(0o755)
+                self.assertEqual(limit_stops.read_remote("mac", since), reason)
 
 
 if __name__ == "__main__":

@@ -1525,6 +1525,35 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(len(captures), 1, screenshot.call_args_list)
             self.assertIn("<title>Settings</title>", captures[0].document)
 
+    def test_a_save_after_the_test_end_gets_its_answer_at_once(self) -> None:
+        fixture = type(self)("runTest")
+        fixture.setUp()
+        arrived, ended = threading.Event(), threading.Event()
+        do_post, result = serve.ReviewLinksHandler.do_POST, send_hold.Holds.result
+        waits: list[float] = []
+
+        def late_post(handler: serve.ReviewLinksHandler) -> None:
+            arrived.set()
+            self.assertTrue(ended.wait(TEST_HANG_GUARD_SECS))
+            do_post(handler)
+
+        def record_wait(holds: send_hold.Holds, hold_id: str, *, wait: float
+                        ) -> send_hold.HeldResponse | send_hold.HoldState:
+            waits.append(wait)
+            return result(holds, hold_id, wait=0)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve.ReviewLinksHandler, "do_POST", late_post),
+              patch.object(send_hold.Holds, "result", record_wait), ThreadPoolExecutor(1) as browser):
+            reply = browser.submit(fixture.held_http, "POST", review_page.NEW_ITEM_PATH,
+                                   json.dumps({"request_id": "r6-" + "a" * 32}).encode())
+            self.assertTrue(arrived.wait(TEST_HANG_GUARD_SECS))
+            fixture.tearDown()
+            ended.set()
+            _ = fixture.doCleanups()
+            self.assertEqual(reply.result(TEST_HANG_GUARD_SECS)[0], 202)
+        self.assertEqual(waits, [0])
+
     def check_new_item_capture(self, *, width: int = 1440, zoom: bool = False, fallback: str | None = None) -> None:
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
