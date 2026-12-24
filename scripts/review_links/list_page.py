@@ -13621,7 +13621,8 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
    confirmTell(key,checking);
    refreshAfterListSave(true);
   }else{
-   if(error) view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:error});
+   // followTell repeats a failed status read, so only a Retry that the server did not take shows its error.
+   if(error && retry && !result.words_receipt) view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:error});
    followTell(item,key,identity);
   }
   return;
