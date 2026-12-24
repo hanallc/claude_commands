@@ -292,7 +292,7 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 4. A List stop starts only on the word of workqueue. simone asks nate with the cutover approval if nate must be here for each stop. Until the answer, plan neither with it nor without it.
 5. Item 1103 becomes the Plan item of this project.
 6. Move the work folder rule and the ended work cleanup together, if a folder changes.
-7. The two owners are sleepy (item 1103) and hana/cables. cables has each kind of old entry: queue, plan, phase, "-next" and add-on. workqueue asks hana for cables. No other owner moves before one owner did one full item from the List, start to Delivered. Source: simone, 2026-12-24.
+7. The two owners are sleepy (item 1103) and hana/cables. cables has each kind of old entry: queue, plan, phase, "-next" and add-on. hana agreed on 2026-12-24, with one condition: Phase 17 of cables is on main before its move. If it is not on main on 2026-12-26 at 14:00 +07, sleepy moves first and cables follows. No other owner moves before one owner did one full item from the List, start to Delivered. Source: simone, 2026-12-24.
 
 **Files:**
 - `docs/as-built/showrunner-automation.md` — the owners that work from the List
