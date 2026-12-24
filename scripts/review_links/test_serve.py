@@ -1048,11 +1048,26 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(runs.current([of_role], [row], roles, []), [of_role])
         self.assertEqual(runs.current([of_role], [moved], roles, []), [])
         # The session has its new account before the move has a result, so only the receipt can end the move.
-        receipt: dict[str, object] = {"member_id": "live-1", "request_id": of_member["request_id"], "state": "pending"}
+        receipt: dict[str, object] = {"member_id": "live-1", "request_id": of_member["request_id"], "state": "pending",
+                                      "desired_account": "claude2"}
         later: dict[str, object] = {"member_id": "live-1", "request_id": "later"}
         other: dict[str, object] = {"member_id": "live-2", "request_id": "other", "state": "proved"}
         for current in (row, moved):
             self.assertEqual(runs.current([of_member], [current], roles, [receipt, other]), [of_member])
+        # A different move leaves no receipt. The row shows its value.
+        for different in ({**row, "account": "claude3"}, {**moved, "profile": "claude:sonnet:high"}):
+            with self.subTest(different=different):
+                self.assertEqual(runs.current([of_member], [different], roles, [receipt]), [])
+        # The row of a move has the profile of the target. A removal gives the row the role default.
+        for name, target in (("alias", {"account": "claude2", "profile": "claude:sonnet:high"}),
+                             ("removal", {"remove_override": True})):
+            with self.subTest(target=name):
+                _ = runs.start(member, target, name, partial(profile_move_runs.MoveReply, *waits_alone), run_now)
+                [entry] = [entry for entry in runs.entries() if entry["request_id"] == name]
+                own = {**receipt, "request_id": name}
+                for current in (row, {**moved, "profile": "claude:sonnet:high"}):
+                    self.assertEqual(runs.current([entry], [current], roles, [own]), [entry])
+                self.assertEqual(runs.current([entry], [{**row, "account": "claude3"}], roles, [own]), [])
         for receipts in ([{**receipt, "state": "proved"}], [{**receipt, "state": "saved"}], [{**receipt, "state": "failed"}],
                          [receipt, {**later, "state": "proved"}], [receipt, {**later, "state": "pending"}], []):
             with self.subTest(receipts=receipts):
@@ -1718,6 +1733,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         self.assertEqual(restored["proof"], proof)
                     else:
                         self.assertNotIn("proof", restored)
+                    if expected == "pending":
+                        self.assertEqual(restored["reason"], "The result does not prove the requested profile and account.")
                     if expected == "failed":
                         self.assertIn("The fixture restart failed.", str(restored["reason"]))
 

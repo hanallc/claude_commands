@@ -90,13 +90,24 @@ def _row_values(scope: object, members: list[dict[str, object]], roles: list[dic
             for row in rows}
 
 
-def _waits_for_result(entry: dict[str, object], receipts: list[dict[str, object]]) -> bool:
-    """Tell if this pending move is the newest move of its session and has no final result."""
+def _waits_for_result(entry: dict[str, object], receipts: list[dict[str, object]],
+                      first: dict[str, str], values: dict[str, str]) -> bool:
+    """Tell if this pending move is the newest move of its session and has no final result.
+
+    A different move can leave no receipt. The row then has a value that is not its first value and not the target.
+    """
     fields = cast(dict[str, str], entry["scope"])
-    member = fields.get("member") or fields.get("profile_key")
+    member = fields.get("member") or fields.get("profile_key") or ""
     newest = next((receipt for receipt in reversed(receipts) if receipt["member_id"] == member), None)
-    return (newest is not None and newest["request_id"] == entry["request_id"]
-            and newest["state"] == MoveRunState.PENDING)
+    if (newest is None or newest["request_id"] != entry["request_id"] or newest["state"] != MoveRunState.PENDING
+            or member not in first or member not in values):
+        return False
+    first_profile, first_account, _ = cast(list[object], json.loads(first[member]))
+    profile, account, _ = cast(list[object], json.loads(values[member]))
+    target = cast(dict[str, object], entry["target"])
+    # A removal has no profile in its target. The row gets the role default.
+    return (account in (first_account, newest["desired_account"])
+            and ("remove_override" in target or profile in (first_profile, target.get("profile"))))
 
 
 class ProfileMoveRuns:
@@ -139,20 +150,21 @@ class ProfileMoveRuns:
                 roles: list[dict[str, object]], receipts: list[dict[str, object]]) -> list[dict[str, object]]:
         """Drop each failed or pending move that its row does not show now.
 
-        The saved receipt ends a pending move of one session. The session can have its new values before that.
+        A pending move of one session ends with its saved receipt, or when a different move changed the row.
+        The session can have its new values before the receipt has a result.
         Each other move ends when its row has other values: a different move changed it.
         """
         shown: list[dict[str, object]] = []
         with self._lock:
             for entry in entries:
-                if entry["state"] == MoveRunState.PENDING and "role" not in cast(dict[str, str], entry["scope"]):
-                    if _waits_for_result(entry, receipts):
-                        shown.append(entry)
-                    continue
                 if entry["state"] in (MoveRunState.FAILED, MoveRunState.PENDING):
                     request, key = str(entry["request_id"]), json.dumps(entry["scope"], sort_keys=True)
                     values = _row_values(entry["scope"], members, roles)
                     first = self._failed_rows.setdefault(request, values)
+                    if entry["state"] == MoveRunState.PENDING and "role" not in cast(dict[str, str], entry["scope"]):
+                        if _waits_for_result(entry, receipts, first, values):
+                            shown.append(entry)
+                        continue
                     if any(values.get(row, value) != value for row, value in first.items()):
                         del self._failed_rows[request]
                         if (run := self._runs.get(key)) is not None and run.request_id == request:
