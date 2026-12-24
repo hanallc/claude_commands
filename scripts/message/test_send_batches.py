@@ -7097,7 +7097,7 @@ class SendTests(SendFixture):
               mock.patch.object(process_stop, "own_scope_prefix", return_value=rejected),
               mock.patch.object(os, "dup2"), mock.patch.object(os, "execv") as fallback):
             fcntl.flock(lock, fcntl.LOCK_EX)
-            send.hand_over_release_worker(lock.fileno(), startup=("deliver-kept", "other"))
+            send.replace_release_worker(lock.fileno(), "deliver-kept", "other")
             self.assertEqual(fallback.call_args.args[1][-2:], ["deliver-kept", "other"])
             with mock.patch.object(send, "release_kept") as release:
                 _ = send.drain_release_requests(folder)

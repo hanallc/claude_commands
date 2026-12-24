@@ -292,7 +292,8 @@ Every ssh send runs `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/messa
 Send prints an outcome header and logs the full text in `$XDG_STATE_HOME/message/log.jsonl` (default directory `~/.local/state/message`).
 After Review creates `message/review-asks.jsonl`, Send also logs Review Asks there under the same lock (see [review-links.md](review-links.md)).
 Exclude rows with `kept_event` or the outcome `measured` when you count send outcomes. Count each send attempt separately.
-Send logs `Release inbox wait` and `Release worker past lifetime` as `measured`. These rows record timing and contain no message.
+Send logs `Release inbox wait`, `Release worker past lifetime` and `Delivery try without an arrival` as `measured`. These rows contain no message text.
+The last row gives the reason, the duration (`try_seconds`) and the message IDs (`kept_ids`) of each kept delivery try that ends without a delivery.
 
 | Line | Exit | Meaning |
 |---|---|---|

@@ -773,7 +773,7 @@ class ReleaseScopeTests(unittest.TestCase):
             parent = mock.MagicMock(recv=mock.Mock(return_value=b"R"), sendall=sendall)
             child = mock.MagicMock(fileno=mock.Mock(return_value=7))
             sockets.return_value = parent, child
-            send.hand_over_release_worker(0, startup=tuple(command[4:]))
+            send.hand_over_release_worker(0, *command[4:])
         launch_args = cast(list[str], scoped.call_args.args[0])
         self.assertEqual(scoped.call_args.kwargs["stdout"], 7)
         self.assertEqual(launch_args[:4], ["systemd-run", "--user", "--scope", "--quiet"])
