@@ -321,7 +321,7 @@ if not configured_mode.endswith("-once"):
     else:
         outcome.unlink(missing_ok=True)
 
-event = dict(target=request.target, owner=args.claim_owner_pid, slot=controller.attempt_evidence.slot,
+event = dict(target=request.target, owner=args.claim_owner_pid,
              token_held=(Path(os.environ["TEST_TOKEN_RECORD"]).exists()
                          and Path(os.environ["TEST_TOKEN_RECORD"]).read_text().strip() == os.environ.get("BUILDLOG_HOLD_PID", "")),
              pinned=os.environ.get("BUILDLOG_PINNED_TARGET", ""),
