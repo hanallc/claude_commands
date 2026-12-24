@@ -164,7 +164,10 @@ Restore reads the role and active pass from the recorder, then reruns the saved 
 It reads the transcript before input and never submits the same dispatch twice.
 An account move resumes an open or stopped worker on the new account in its same pane and closes no pane.
 An idle worker's next assign opens its conversation on the current role account.
-A closed worker with no active dispatch has nothing to move. A worker that changes family opens a new pane.
+A closed worker with no active dispatch has nothing to move.
+`agents set-model workers MODEL EFFORT --member <worker>` changes a running worker between Claude and Codex.
+The worker keeps its staff ID, its pane and its open pass. The new session gets the saved task again.
+A worker with no open pass changes its program at its next assign.
 An unknown worker supplies no stopped proof. Inspect its named pane.
 Unrelated proved moves can continue.
 A completed restore or move rerun prints `unchanged` and exits 0 without a restart notice.

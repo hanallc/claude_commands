@@ -417,7 +417,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/post-tool-use-self-edit-watch.py` | read | local_snapshot selects a unit director or a showrunner. snapshot, by_current_session and producer_map find the producer that gets the message. |
 | `scripts/hooks/berth_edit_check.py` | read | caller_identity, local_snapshot, by_member_reference, owner_of, OpenRun |
 | `scripts/hooks/review_hold_delivery.py` | read | StaffSnapshot (type), RetiredProducer; key_in gives a producer row its message group key |
-| `scripts/hooks/session-start-review-hold.py` | read | local_snapshot, StaffSnapshot; finds the current staff ID for review delivery |
+| `scripts/hooks/session-start-review-hold.py` | read | local_snapshot, StaffSnapshot, recover_after_restart; finds the current staff ID for review delivery and asks for the messages that a stopped process lost |
 | `scripts/hooks/session-start-pane-record.py` | write | runtime_id, native_id, session_staff.record_membership. On Claude startup, staff_start.record_hook_start records the staff start. |
 | `scripts/hooks/session-start-direct-resume.py` | read | local_by_current_session, unit_command. Private Codex and Claude hooks restore the current role and run instructions. |
 | `scripts/hooks/showrunner-compaction.py` | read | showrunners.production_of selects the current production. Private hooks read the director hold through conversation_pause.director_turn. |
@@ -684,9 +684,11 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/member_launch.py` | read | local_snapshot finds the staff row for the requested session, staff ID or exact unit worktree. |
 | `scripts/agents/shutdown.py` | write | begin_resume, confirm_retired_copy_cleanup, exit, finish_resume, finish_retired_copy_cleanup, finish_unit_retirement, pause, remove_retired_unit, remove_showrunner_for_retirement, remove_unit_for_retirement, rename, resume, set_hold |
 | `scripts/agents/shutdown_record.py` | read | snapshot, read and write staff rows in a profile switch journal |
+| `scripts/agents/unit_retirement.py` | read | StaffRow, WorktreeUnfilled, operation_fds |
 | `scripts/agents/stop_results.py` | read | StaffRow and backend types (type check only) |
 | `scripts/agents/stop_resume.py` | write | initial_snapshot, row_operation, slot_operation, ensure, native_id, set_home, resume, set_hold, child_environment, update_current_session, record_switch_source, fence_switch_owner, publish_switch_owner, end_live_switch |
 | `scripts/agents/unit_staff_test_support.py` | read | staff.json path |
+| `scripts/agents/worker_switch.py` | read | StaffRow, StaffSnapshot.parent_of, WorkerName, RecordedOwnership, backend; worker.dispatch_receipt, forget_session_receipts; worker_admission.transcript_source |
 | `scripts/statusline/adhoc_items.py` | read | local_by_current_session; keys the open review count file by the staff ID |
 | `scripts/statusline/counts_row.py` | read | record_path, by_id, parent_of, StaffId (StaffRefused exception) |
 | `scripts/statusline/statusline.sh` | read | Passes the text of staff.json to statusline.jq, which finds the row of the session and its parent (shell, jq) |

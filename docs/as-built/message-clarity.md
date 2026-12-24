@@ -194,6 +194,23 @@ It sends the pending reader the file and line of each damaged enqueue that can c
 It reports an incomplete last record only after all previous processes ended.
 If the notice fails, the worker keeps the request and retries the notice.
 It keeps each remaining message in the staff mailbox and sends it to the current session.
+Each recovered message starts with a line that gives the date and time of its first arrival.
+The line says that the previous session did not read the message and asks for a check before an action.
+The transcript has no age limit, so a message can be some days old.
+
+A process restart that resumes the same session loses the messages in its queue.
+The session start hook asks Staff for a recovery when a Claude session of a staff member resumes.
+The request names that session and the time of the restart.
+The worker reads the transcript once and ignores each message that arrived after the restart.
+The new process holds those messages in its own queue.
+The worker then saves the restart time in `queue/<mailbox>.recovered`.
+A later recovery of that session skips the messages and the damage from before this time.
+Without a saved time, the worker searches the full transcript. A repeated message is possible, but no message is lost.
+Each resume starts this recovery, also after an account move. One worker reads the transcripts in sequence.
+A restart of all staff sessions together takes about 90 seconds of reading.
+A Codex restart uses the program change below.
+
+If a later session also does not read the message, the first line stays the same.
 The mailbox follows later session changes.
 The Claude relay keeps the sender, text, Sent time and original Delivery ID or batch receipt.
 Codex keeps the Sent time and group text but omits the Delivery ID from the message text.
@@ -549,6 +566,9 @@ The worker delivers other older rows without `kept_notice_at` without a late not
 The worker checks the notice deadline even if the conversation lock stays busy.
 At each saved deadline, the worker attempts one notice to the sender if the row is still late.
 The same rule for late group messages prevents repeated attempts.
+The command `send.py received NAME HH:MM` prints again a message that the calling Claude session read.
+It reads the transcript of that session and changes nothing. For a group, it prints only the entry of that sender.
+The Sent time has no date, so the first line of each result gives the date and time when the session read it.
 The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
 It releases the conversation lock before it waits for shared state.
 It releases both locks before it prints the messages.

@@ -811,6 +811,10 @@ A static Python graph selects a test module under five rules:
 5. The test or its test-support module uses `module_budget.loaded_modules`, and a script that it directly imports names a changed Python module by its dotted name.
    A changed package file counts when the script names a module of the package.
 
+A change to a file in `TEST_RUNNER_FILES` (`scripts/lib/python_startup/sitecustomize.py`) selects each test module.
+The test runner or the Python startup loads these files in the test processes.
+`affected_report.py` shows this reason as `test runner file`.
+
 The third rule follows imports only through `*_test_support.py` modules.
 A whole path token matches any changed file, including a repository-root file.
 A base name token also matches when the source shares the file's folder or contains that folder's name as a token.

@@ -1684,6 +1684,32 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(self.native.agent.waited, [])
         self.assertEqual(sum(event.get("event_type") == "pass_started" for event in self.events()), 1)
 
+    def test_a_retry_ignores_the_saved_model_after_the_worker_changes_its_program(self) -> None:
+        self.native.agent.without_done = True
+        first = self.launch("implement", "--model", "gpt-test", "--effort", "high")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(self.native.finish("impl"), turn_end.TurnOutcome.NO_DONE)
+        path = pass_record.state_path(self.session_dir)
+        original = cast(Callable[..., subprocess.CompletedProcess[str]], assign.call)
+        commands: list[list[str]] = []
+
+        def call(command: list[str], *arguments: object, **options: object) -> subprocess.CompletedProcess[str]:
+            if "--new-pass-instance-id" not in command:
+                return original(command, *arguments, **options)
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        for launch_family, keeps_model in (("", True), ("codex", True), ("claude", False)):
+            with self.subTest(launch_family=launch_family):
+                state = read_object(path)
+                slots = pass_record.pass_slots(state)
+                slots["impl"].update(launch_family=launch_family, called_agent={"family": "codex"})
+                write_text_atomic(path, json.dumps({**state, "pass": slots}))
+                commands.clear()
+                with patch.object(assign, "call", side_effect=call):
+                    _ = retry_assignment(self.session_dir, "implement", str(slots["impl"]["instance_id"]))
+                self.assertEqual(["--model" in command for command in commands], [keeps_model])
+
     def test_unnamed_assignment_finishes_the_selected_workers_pass_and_artifacts(self) -> None:
         commands = record_worker_assignments(self)
         opened = self.native.opened("impl2")
