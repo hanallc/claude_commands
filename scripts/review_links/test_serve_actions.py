@@ -4663,7 +4663,7 @@ const until=async(test,message)=>{
   };
  });
  selectedForm.querySelector('button[value="answer"]').click();
- return await settled;
+ return await result;
 })()
 """}, browser.session)
             self.assertNotIn('exceptionDetails', result, result)
