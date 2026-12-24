@@ -727,6 +727,7 @@ The page renders these controls with the following functions.
 
 Go reads the request token from `GET /console/tune`.
 `POST /console/tune` accepts the fields `page`, `key`, `value`, and `token`.
+A count or a switch on Machines also sends `shown_value`, the value that the page showed.
 The POST requires a same-origin Origin header and the current request token.
 A setting save has no Undo. The console refuses a request to hold one with HTTP 400.
 The server checks the token before it stores a request that waits for an earlier save. Clear in For you and Kill use the same check.

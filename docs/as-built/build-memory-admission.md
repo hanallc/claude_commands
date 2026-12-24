@@ -811,14 +811,14 @@ The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
 The Builds page continues to use the saved alert.
 
-The Machines page shows and saves the lane limits and the target switches.
+The Machines page shows and saves the count of runs of each kind of work and the switch of each machine.
 `docs/as-built/builds-aws-target.md` describes its controls.
 The shared AWS gate limit covers scaler assignments and direct cloud reservations.
 The configured default scaler route serves `claude_commands`.
 The total Hana lane and the GPU test lane each default to four across all regions.
 AWS also applies `hana_gpu_runs_per_region`, which defaults to one, in each region.
-Each save of a lane limit or a target switch includes the displayed value and the requested value.
-The console checks the displayed value under the settings journal lock before it writes the new value.
+Each save of a count or a switch includes the displayed value and the requested value. One save can change more than one key, in one step.
+The console checks the displayed value under the settings journal lock before it writes the new values.
 If the value changed, the console returns the current value and leaves it in place.
 A kept claim (`mac_test.run_is_kept()`: the leftovers of a stopped run) still counts in the Mac limit.
 The feed rebuilds the target switches when the file stamp of `build_targets.conf` changes.

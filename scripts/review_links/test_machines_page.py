@@ -43,7 +43,8 @@ class MachinesPageTests(unittest.TestCase):
                              + 'kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n'
                              + 'kind.mac-linux=ssh\nplatform.mac-linux=linux\nsettings.mac-linux=mac_linux.conf\n'
                              + 'repositories=hana bevy studio\nneeds.hana-gpu.hana.gpu_tests=gpu\n'
-                             + 'enabled.hana-gpu=off\nenabled.cargo-aws=off\n'
+                             + 'enabled.hana-gpu=off\nenabled.cargo-aws=off\nenabled.claude-aws=off\nenabled.mac=on\n'
+                             + 'gpu_test_targets=mac natedev hana-gpu\n'
                              + '# whole: 0..\nlanes.cargo-aws.cargo-liner=4\n'
                              + '# range: 0.01..10\ncap.cargo-aws.cargo-liner=0.157\n'
                              + 'enabled.mac-linux=on\n# one of: on, off\nenabled.natedev=on\n'
@@ -52,8 +53,7 @@ class MachinesPageTests(unittest.TestCase):
                              + '# whole: 0..\nlanes.hana-gpu.hana.gpu_tests=2\n'
                              + '# whole: 0..\nlanes.natedev.hana=6\n'
                              + '# whole: 0..\nlanes.natedev.hana.gpu_tests=0\n'
-                             + 'lanes.mac.hana=1\n'
-                             + 'lanes.natedev.hana-extra=1\nlanes.natedev.hana-extra.mac=2\n'
+                             + 'lanes.mac.hana=1\nlanes.mac-linux.claude_commands=1\n'
                              + '# range: 0.01..10\ncap.claude-aws.claude_commands=0.8\n'
                              + '# range: 0.01..10\ncap.hana-gpu.hana=0.32\n'
                              + '# range: 0.15..2\ncap.hana-gpu.hana.gpu_tests=0.25\n',
@@ -97,7 +97,7 @@ class MachinesPageTests(unittest.TestCase):
         _ = (config / 'console.conf').write_text(f'page.list.owner={identity}\n')
         return producer
 
-    def test_page_shows_the_configured_limits_switches_and_deploy_task(self) -> None:
+    def test_page_shows_the_table_of_machines_and_work_and_the_deploy_task(self) -> None:
         folder = self.fixture()
         _ = (folder / 'spot-prices.json').write_text(json.dumps({'prices': [{
             'region': 'us-east-1', 'zone': 'us-east-1a', 'instance_type': 'c7a.4xlarge',
@@ -121,32 +121,27 @@ class MachinesPageTests(unittest.TestCase):
         self.assertIn('aria-label="c7a.2xlarge" disabled', body)
         self.assertIn('Needs deploy</span><span class="deploy-item">List 123', body)
         self.assertIn('aria-checked="false" aria-label="g6.2xlarge"', body)
-        self.assertIn('id="hana-gpu.hana.gpu_tests" min="0.15" step="0.01" value="0.25"', body)
-        self.assertNotIn('varies by type', body)
-        self.assertEqual(body.count('data-lane="lanes.hana-gpu.hana" data-shown="4"'), 1)
-        self.assertEqual(body.count('data-lane="lanes.hana-gpu.hana.gpu_tests" data-shown="2"'), 1)
-        usage = body.split('<table class="usage">', 1)[1].split('</table>', 1)[0]
-        for label, lane_key in (('Hana GPU tests', 'lanes.hana-gpu.hana.gpu_tests'),
-                                ('Hana runs with no GPU', 'lanes.hana-gpu.hana')):
-            with self.subTest(usage=label):
-                row = usage.split(f'<tr><th scope="row">{label}</th>', 1)[1].split('</tr>', 1)[0]
-                lanes = row.split('<td>')[2]
-                self.assertEqual(lanes.count('data-lane='), 1)
-                self.assertNotIn('<small>GPU</small>', lanes)
-                self.assertIn(f'<span class="lane" data-lane="{lane_key}"', lanes)
-        self.assertEqual(body.count('data-lane="lanes.natedev.hana.gpu_tests" data-shown="0"'), 1)
-        self.assertIn('data-lane="lanes.natedev.hana" data-shown="6"', body)
-        self.assertIn('<th scope="row">hana-extra</th>', body)
-        self.assertNotIn('data-lane="lanes.natedev.hana-extra"', body)
-        for label in ('Merge test runs', 'Hana runs with no GPU', 'Hana GPU tests', 'natedev', 'Mac', 'mac-linux'):
-            self.assertIn(f'aria-label="{label}"', body)
-        self.assertNotIn('AWS spend', body)
-        self.assertNotIn('∞', body)
-        self.assertIn('id="trial" min="0.01" step="0.01" value="1.00"', body)
-        self.assertIn('id="cargo-aws.cargo-liner" min="0.01" step="0.001" value="0.157"', body)
-        self.assertIn('data-lane="lanes.cargo-aws.cargo-liner" data-shown="4"', body)
-        for name in ('bevy', 'studio'):
-            self.assertIn(f'<th scope="row">{name}</th>', body)
+        works = body.split('<table class="works">', 1)[1].split('</table>', 1)[0]
+        self.assertEqual(re.findall(r'</svg>(\w+)</span></th>', works), ['Linux', 'Rust', 'GPU'])
+        for symbol in ('machine-nixos', 'machine-apple', 'machine-cloud', 'machine-linux'):
+            self.assertIn(f'id="{symbol}"', body)
+        self.assertEqual(re.findall(
+            r'data-local-role="(\w+)"><span class="mach"><svg[^>]*><use href="#([\w-]+)"/></svg>(?:<b[^>]*>(\w+)</b>)?</span>(\w+)</span>',
+            works), [('home', 'machine-nixos', '', 'natedev'), ('native', 'machine-apple', 'Mac', 'Mac'),
+                     ('aws', 'machine-cloud', '', 'AWS')])
+        self.assertEqual(re.findall(r'aria-checked="(\w+)" aria-label="(\w+)" data-switch="(\w+)"', works),
+                         [('true', 'natedev', 'natedev'), ('true', 'Mac', 'mac'), ('false', 'AWS', 'aws')])
+        self.assertEqual(re.findall(r'data-lane="([^"]+)" data-shown="(\d+)"( inert)?', works), [
+            ('work.natedev.rust', '6', ''), ('work.natedev.gpu', '0', ''),
+            ('work.mac.linux', '1', ''), ('work.mac.rust', '1', ''), ('work.mac.gpu', '1', ''),
+            ('work.aws.linux', '8', ' inert'), ('work.aws.rust', '4', ' inert'), ('work.aws.gpu', '2', ' inert'),
+        ])
+        # The fixture has no key for Linux runs on natedev, so this count has no control.
+        self.assertEqual(works.count('<span class="lane"><span>−</span><strong>0</strong><span>+</span></span>'), 1)
+        for name, minimum, value in (('linux', '0.01', '0.80'), ('rust', '0.01', '0.32'), ('gpu', '0.15', '0.25'), ('trial', '0.01', '1.00')):
+            self.assertIn(f'id="{name}" min="{minimum}" step="0.01" value="{value}"', body)
+        for note in machines_page.WORK_NOTES:
+            self.assertIn(f'<p class="note">{note}</p>', body)
 
     def test_page_shows_the_real_hana_limits_and_the_unused_machines(self) -> None:
         folder = self.fixture()
@@ -177,33 +172,41 @@ class MachinesPageTests(unittest.TestCase):
                 _ = gate.write_text(f'{settings}{caps}\n')
                 body = machines_page.render(folder).decode()
                 for lane, line in (('hana-gpu.hana', cpu_line), ('hana-gpu.hana.gpu_tests', gpu_line)):
-                    self.assertIn(f'</label><span class="note" data-real-limit="{lane}">{line}</span></td>', body)
+                    self.assertIn(f'</label></span><span class="note" data-real-limit="{lane}">{line}</span></td>', body)
                 self.assertEqual(body.count('data-real-limit="'), 2 + machines_page.SCRIPT.count('data-real-limit="'))
                 rows = {part.split('"', 1)[0] for part in body.split('<tr data-type="')[1:] if note in part.split('</tr>', 1)[0]}
                 self.assertEqual(rows, unused)
         self.assertIn('[role=switch][aria-checked=false] + span > [data-hana-unused] { display:none; }', machines_page.STYLE)
 
-    def test_the_real_limit_follows_a_save_without_a_reload(self) -> None:
+    def test_the_real_limit_and_the_gpu_count_follow_a_save_without_a_reload(self) -> None:
         node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
         script = r'''
 const assert = require('node:assert/strict');
 const listeners = new Map(), inert = {addEventListener() {}};
 const line = {dataset:{realLimit:'hana-gpu.hana'},textContent:'old'};
+const repositories = {textContent:'The Rust count on AWS is for hana.'};
+let newRepositories = repositories.textContent;
+const gpuFields = {input:{value:'4'},'[data-step="-1"]':{}};
+const gpuLane = {dataset:{lane:'work.aws.gpu',shown:'4'},querySelector: selector => gpuFields[selector]};
+let gpuCount = '4';
 let error = null;
 const cell = {
  querySelector: selector => selector === '[data-real-limit]' ? line : error,
  append(output) {error = output; output.remove = () => {error = null;};},
 };
 const page = {
- querySelectorAll: selector => selector === '[data-real-limit]' ? [line] : [],
- querySelector: selector => selector === 'dialog' ? {querySelector: () => inert} : inert,
+ querySelectorAll: selector => selector === '[data-real-limit]' ? [line] : selector === '[data-lane]' ? [gpuLane] : [],
+ querySelector: selector => selector === 'dialog' ? {querySelector: () => inert}
+  : selector === '[data-rust-repositories]' ? repositories : inert,
  addEventListener: (name, handler) => listeners.set(name,handler),
 };
 global.document = {querySelector: () => page,createElement: () => ({setAttribute() {}})};
 global.CSS = {escape: value => value};
 global.DOMParser = class {
  parseFromString(text) {
-  return {querySelector: selector => selector === '[data-real-limit="hana-gpu.hana"]' ? {textContent:text} : null};
+  return {querySelector: selector => selector === '[data-real-limit="hana-gpu.hana"]' ? {textContent:text}
+   : selector === '[data-lane="work.aws.gpu"]' ? {dataset:{shown:gpuCount}}
+   : selector === '[data-rust-repositories]' ? {textContent:newRepositories} : null};
  }
 };
 const replies = [];
@@ -213,7 +216,7 @@ const reply = text => ({ok:true,text: async () => text});
 const settle = () => new Promise(setImmediate);
 ''' + machines_page.SCRIPT + r'''
 (async () => {
- const amount = {id:'hana-gpu.hana',value:'0.50',defaultValue:'0.25',closest: () => cell,matches: () => true};
+ const amount = {id:'rust',value:'0.50',defaultValue:'0.25',closest: () => cell,matches: () => true};
  const button = {dataset:{},ariaChecked:'false',hasAttribute: key => key === 'data-machine-switch',
   closest: selector => selector === '[data-disable-when-off]' ? null : cell};
  const list = {dataset:{list:'machines'}}, row = {dataset:{type:'c7a.4xlarge'}};
@@ -239,7 +242,21 @@ const settle = () => new Promise(setImmediate);
  await settle();
  replies[3].reject(new Error('offline'));
  await settle();
- assert.equal(error.textContent,'Refresh Machines to see the real limit.');
+ assert.equal(error.textContent,'Refresh Machines to see the current values.');
+
+ const rustFields = {'[data-step="-1"]':{}};
+ const rustLane = {dataset:{lane:'work.aws.rust',shown:'4'},closest: () => cell,querySelector: selector => rustFields[selector]};
+ rustFields.input = {value:'2',matches: selector => selector.includes('data-lane'),closest: () => rustLane};
+ listeners.get('change')({target:rustFields.input});
+ await settle();
+ gpuCount = '2';
+ newRepositories = 'The Rust count on AWS is for cargo-liner and hana.';
+ replies[4].resolve(reply(''));
+ await settle();
+ assert.equal(rustLane.dataset.shown,'2');
+ assert.equal(gpuLane.dataset.shown,'2');
+ assert.equal(gpuFields.input.value,'2');
+ assert.equal(repositories.textContent,newRepositories);
 })().catch(failure => { console.error(failure); process.exitCode = 1; });
 '''
         result = subprocess.run((node, '-e', script), capture_output=True, text=True, check=False, timeout=5)
@@ -288,12 +305,12 @@ const cell = () => ({
  append(output) {this.output=output; output.remove=()=>{this.output=null;};},
 });
 const priceCell=cell(), switchCell=cell(), typeCell=cell();
-const owner = {dataset:{owner:'aws.hana-gpu'},inert:true};
-const macLane = {dataset:{owner:'local.mac-linux'},inert:true};
+const rowLane = {inert:true};
+const machineRow = {querySelectorAll: selector => selector === '.lane' ? [rowLane] : []};
 const inert = {addEventListener() {}};
 const dialog = {querySelector: () => inert};
 const page = {
- querySelectorAll: selector => selector === '[data-owner]' ? [owner,macLane] : [],
+ querySelectorAll: () => [],
  querySelector: selector => selector === 'dialog' ? dialog : inert,
  addEventListener: (name, handler) => listeners.set(name,handler),
 };
@@ -308,17 +325,16 @@ global.requestSettingSave = fields => {
 ''' + machines_page.SCRIPT + r'''
 (async () => {
  const amount = {id:'price',value:'0.90',defaultValue:'0.80',closest:()=>priceCell,matches:() => true};
- const button = {dataset:{switch:'aws.hana-gpu'},ariaChecked:'false',closest:()=>switchCell};
+ const button = {dataset:{switch:'aws'},ariaChecked:'false',closest: selector => selector === 'tr' ? machineRow : switchCell};
  listeners.get('change')({target:amount});
  listeners.get('click')({target:{closest: selector => selector === 'button' ? button : null}});
  assert.equal(button.ariaChecked,'true');
- assert.equal(owner.inert,false);
- assert.equal(macLane.inert,true);
+ assert.equal(rowLane.inert,false);
  await new Promise(setImmediate);
  assert.deepEqual(calls,[{page:'machines',key:'cap.price',value:'0.90'}]);
  release({response:{ok:false},result:{reason:'Cap refused'}});
  await new Promise(setImmediate);
- assert.deepEqual(calls[1],{page:'machines',key:'switch.aws.hana-gpu',value:'on',shown_value:'off'});
+ assert.deepEqual(calls[1],{page:'machines',key:'switch.aws',value:'on',shown_value:'off'});
  assert.equal(button.ariaChecked,'true');
  assert.equal(amount.value,'0.80');
  assert.equal(priceCell.output.textContent,'Cap refused');
@@ -352,28 +368,21 @@ global.requestSettingSave = fields => {
  assert.equal(selected.removed,true);
  assert.equal(before.ariaChecked,'true');
 
- const sharedKey = 'lanes.hana-gpu.hana';
- const lanes = ['first','second'].map(() => {
-  const fields = {input:{value:'4'},'[data-step="-1"]':{},'[data-step="1"]':{}};
-  const lane = {dataset:{lane:sharedKey,shown:'4'},closest:()=>typeCell,querySelector: selector => fields[selector]};
-  Object.assign(fields.input,{matches:selector=>selector.includes('data-lane'),closest:()=>lane});
-  return lane;
- });
- page.querySelectorAll = selector => selector === '[data-owner]' ? [owner,macLane] :
-   selector === '[data-switch]' ? [] : lanes;
+ const laneKey = 'work.aws.linux';
+ const fields = {input:{value:'4'},'[data-step="-1"]':{},'[data-step="1"]':{}};
+ const lane = {dataset:{lane:laneKey,shown:'4'},closest:()=>typeCell,querySelector: selector => fields[selector]};
+ Object.assign(fields.input,{matches:selector=>selector.includes('data-lane'),closest:()=>lane});
  global.requestSettingSave = async fields => {
   calls.push(fields);
   return {response:{ok:false,status:409},result:{live_value:'0',reason:'The limit changed.'}};
  };
- const plus = {dataset:{step:'1'},hasAttribute: () => false,closest: () => lanes[0]};
+ const plus = {dataset:{step:'1'},hasAttribute: () => false,closest: () => lane};
  listeners.get('click')({target:{closest: selector => selector === 'button' ? plus : null}});
  await new Promise(setImmediate);
  assert.equal(typeCell.output.textContent,'The limit changed.');
- assert.deepEqual(calls[2],{page:'machines',key:sharedKey,value:'5',shown_value:'4'});
- for (const lane of lanes) {
-  assert.equal(lane.dataset.shown,'0');
-  assert.equal(lane.querySelector('input').value,'0');
- }
+ assert.deepEqual(calls[2],{page:'machines',key:laneKey,value:'5',shown_value:'4'});
+ assert.equal(lane.dataset.shown,'0');
+ assert.equal(fields.input.value,'0');
 
  calls.length = 0;
  global.requestSettingSave = fields => {
@@ -381,74 +390,40 @@ global.requestSettingSave = fields => {
   return new Promise(resolve => { release = resolve; });
  };
  const edit = value => {
-  const input=lanes[0].querySelector('input');
-  input.value=value;
-  listeners.get('change')({target:input});
+  fields.input.value=value;
+  listeners.get('change')({target:fields.input});
  };
  edit('5');
  await new Promise(setImmediate);
  edit('7');
  edit('6');
  await new Promise(setImmediate);
- assert.deepEqual(calls,[{page:'machines',key:sharedKey,value:'5',shown_value:'0'}]);
+ assert.deepEqual(calls,[{page:'machines',key:laneKey,value:'5',shown_value:'0'}]);
  release({response:{ok:true},result:{live_value:'5'}});
  await new Promise(setImmediate);
- assert.equal(lanes[0].querySelector('input').value,'6');
- assert.deepEqual(calls[1],{page:'machines',key:sharedKey,value:'6',shown_value:'5'});
+ assert.equal(fields.input.value,'6');
+ assert.deepEqual(calls[1],{page:'machines',key:laneKey,value:'6',shown_value:'5'});
  release({response:{ok:true},result:{live_value:'6'}});
  await new Promise(setImmediate);
- assert.equal(lanes[0].dataset.shown,'6');
+ assert.equal(lane.dataset.shown,'6');
 
- const gpuCell=cell();
- const gpu={dataset:button.dataset,ariaChecked:button.ariaChecked,closest:()=>gpuCell};
- const click = control => listeners.get('click')({target:{closest:s=>s==='button'?control:null}});
- const renamed = ['native-worker','guest-worker'].map(name=>({dataset:{owner:'local.'+name},inert:false}));
- page.querySelectorAll = selector => selector === '[data-owner]' ? [owner,macLane,...renamed] :
-   selector === '[data-switch]' ? [button,gpu] : lanes;
- click(gpu);
+ const press = () => listeners.get('click')({target:{closest: selector => selector === 'button' ? button : null}});
+ press();
+ assert.equal(rowLane.inert,true);
  await new Promise(setImmediate);
- assert.equal(calls.at(-1).shown_value,'on');
- release({response:{ok:false},result:{reason:'Hana refused'}});
+ assert.deepEqual(calls.at(-1),{page:'machines',key:'switch.aws',value:'off',shown_value:'on'});
+ release({response:{ok:false},result:{reason:'Switch refused'}});
  await new Promise(setImmediate);
- assert.equal(switchCell.output,null);
- assert.equal(gpuCell.output.textContent,'Hana refused');
  assert.equal(button.ariaChecked,'true');
- assert.equal(gpu.ariaChecked,'true');
- click(gpu);
- assert.equal(gpuCell.output,null);
+ assert.equal(rowLane.inert,false);
+ assert.equal(switchCell.output.textContent,'Switch refused');
+ press();
+ assert.equal(switchCell.output,null);
  await new Promise(setImmediate);
  release({response:{ok:true},result:{live_value:'off'}});
  await new Promise(setImmediate);
  assert.equal(button.ariaChecked,'false');
- assert.equal(gpu.ariaChecked,'false');
- assert.equal(switchCell.output,null);
- assert.equal(gpuCell.output,null);
- for (const lane of renamed) {
-  const control={dataset:{switch:lane.dataset.owner},ariaChecked:'true',closest:()=>switchCell};
-  for (const value of ['off','on']) {
-   click(control);
-   assert.equal(lane.inert,value==='off');
-   await new Promise(setImmediate);
-   release({response:{ok:true},result:{live_value:value}});
-   await new Promise(setImmediate);
-   assert.equal(lane.inert,value==='off');
-  }
- }
- const mac = {dataset:{switch:'local.mac-linux'},ariaChecked:'false',closest:()=>switchCell};
- const clickMac = () => listeners.get('click')({target:{closest:s=>s==='button'?mac:null}});
- clickMac();
- assert.equal(macLane.inert,false);
- await new Promise(setImmediate);
- release({response:{ok:true},result:{live_value:'on'}});
- await new Promise(setImmediate);
- clickMac();
- assert.equal(macLane.inert,true);
- await new Promise(setImmediate);
- release({response:{ok:false},result:{reason:'Switch refused'}});
- await new Promise(setImmediate);
- assert.equal(mac.ariaChecked,'true');
- assert.equal(macLane.inert,false);
- assert.equal(switchCell.output.textContent,'Switch refused');
+ assert.equal(rowLane.inert,true);
  calls.length=0;
  const legacyRow = {dataset:{type:'m7a.2xlarge'}};
  const legacySwitch = {
@@ -481,9 +456,6 @@ global.requestSettingSave = fields => {
         config.mkdir()
         for path in folder.glob('*.conf'):
             _ = path.rename(config / path.name)
-        with (config / 'build_targets.conf').open('a', encoding='utf-8') as registry_file:
-            for target in ('claude-aws', 'mac'):
-                _ = registry_file.write(f'\n# one of: on, off\nenabled.{target}=off\n')
         state = folder / 'aws'
         state.mkdir()
         for name in ('gate-deployment.json', instance_catalog.NAME):
@@ -509,8 +481,8 @@ global.requestSettingSave = fields => {
             'from scripts.lib import live_settings, tune\n'
             'from scripts.review_links import console_tune\n'
             'with patch("platform.system", return_value="Linux"), patch.object(live_settings, "start_readers", return_value=()), '
-            'patch.object(live_settings, "write_mac", return_value="fixture"):\n'
-            '    entry = console_tune.main if sys.argv[1] == "--build-limit" else tune.main\n'
+            'patch.object(live_settings, "write_mac_values", return_value="fixture"):\n'
+            '    entry = console_tune.main if sys.argv[1] == "--machine-settings" else tune.main\n'
             '    raise SystemExit(entry())\n'
         )
         for command_name in ('TUNE', 'CONSOLE_TUNE'):
@@ -670,7 +642,7 @@ global.requestSettingSave = fields => {
                         result, rendered = request('GET', '/machines')
                         self.assertEqual(result, 200, rendered)
                         self.assertIn('data-retry>File task</button>', rendered)
-                        failed = machines_page.save(f'{action}.machines', name, state)
+                        failed = machines_page.save(f'{action}.machines', name, state).result
                     assert isinstance(failed, console_tune.SaveFailed)
                     self.assertEqual(failed.reason,
                                      f'{name} was added. Refresh Machines and select File task next to {name}.')
@@ -696,52 +668,56 @@ global.requestSettingSave = fields => {
                 result, body = post(f'{action}.test_machines', 'g6.2xlarge')
                 self.assertEqual(result, 200, body)
                 self.assertEqual(conf.read('cloud_gate').text('test_machines'), expected)
-        result, body = post('lanes.natedev.hana-extra', '2', shown_value='1')
-        self.assertEqual(result, 400, body)
-        self.assertEqual(conf.read('build_targets').text('lanes.natedev.hana-extra'), '1')
-        result, body = post('switch.local.natedev', 'off', shown_value='off')
+        before = (config / 'build_targets.conf').read_bytes()
+        for key, value, extra in (
+            # The page does not send a stored key.
+            ('lanes.natedev.hana', '5', {}), ('cap.hana-gpu.hana', '0.4', {}),
+            ('switch.hana-gpu', 'on', {'shown_value': 'off'}),
+            ('work.aws.rust', 'unlimited', {'shown_value': '4'}), ('work.aws.rust', '5', {}),
+            ('work.aws.gpu', '5', {'shown_value': '2'}), ('cap.gpu', '2.01', {}),
+        ):
+            with self.subTest(refused=key, value=value):
+                result, body = post(key, value, **extra)
+                self.assertEqual(result, 400, body)
+        self.assertEqual((config / 'build_targets.conf').read_bytes(), before)
+        result, body = post('switch.natedev', 'off', shown_value='off')
         self.assertEqual(result, 409, body)
         self.assertEqual(json.loads(body)['live_value'], 'on')
-        for action, key, value, shown in (
-            ('switch.local.natedev', 'enabled.natedev', 'off', 'on'),
-            ('switch.local.natedev', 'enabled.natedev', 'on', 'off'),
-            ('cap.hana-gpu.hana', 'cap.hana-gpu.hana', '0.43', ''),
-            ('cap.hana-gpu.hana.gpu_tests', 'cap.hana-gpu.hana.gpu_tests', '0.75', ''),
-            ('lanes.hana-gpu.hana', 'lanes.hana-gpu.hana', '0', '4'),
-            ('lanes.hana-gpu.hana.gpu_tests', 'lanes.hana-gpu.hana.gpu_tests', '7', '2'),
-            ('lanes.hana-gpu.hana', 'lanes.hana-gpu.hana', '7', '00'),
-            ('lanes.natedev.hana', 'lanes.natedev.hana', '0', '6'),
-            ('lanes.natedev.hana.gpu_tests', 'lanes.natedev.hana.gpu_tests', '3', '0'),
-            ('switch.aws.hana-gpu', 'enabled.hana-gpu', 'on', 'off'),
-            ('cap.claude-aws.claude_commands', 'cap.claude-aws.claude_commands', '0.93', ''),
-            ('lanes.claude-aws.claude_commands', 'lanes.claude-aws.claude_commands', '9', '8'),
-            ('switch.aws.merge', 'enabled.claude-aws', 'on', 'off'),
-            ('switch.aws.cargo-aws', 'enabled.cargo-aws', 'on', 'off'),
-            ('lanes.cargo-aws.cargo-liner', 'lanes.cargo-aws.cargo-liner', '5', '4'),
-            ('cap.cargo-aws.cargo-liner', 'cap.cargo-aws.cargo-liner', '0.159', ''),
-            ('switch.local.mac', 'enabled.mac', 'on', 'off'),
-            ('switch.local.mac-linux', 'enabled.mac-linux', 'off', 'on'),
+        saved: list[tuple[str, str]] = []
+        for key, value, shown, expected in (
+            ('switch.natedev', 'off', 'on', [('enabled.natedev', 'off')]),
+            ('switch.natedev', 'on', 'off', [('enabled.natedev', 'on')]),
+            ('cap.rust', '0.43', '', [('cap.cargo-aws.cargo-liner', '0.43'), ('cap.hana-gpu.hana', '0.43')]),
+            ('cap.gpu', '0.75', '', [('cap.hana-gpu.hana.gpu_tests', '0.75')]),
+            ('work.aws.rust', '0', '4', [('lanes.cargo-aws.cargo-liner', '0'), ('lanes.hana-gpu.hana', '0')]),
+            ('work.aws.rust', '7', '00', [('lanes.cargo-aws.cargo-liner', '7'), ('lanes.hana-gpu.hana', '7')]),
+            ('work.aws.gpu', '3', '2', [('lanes.hana-gpu.hana.gpu_tests', '3')]),
+            ('work.natedev.rust', '0', '6', [('lanes.natedev.hana', '0')]),
+            ('work.natedev.gpu', '3', '0', [('lanes.natedev.hana.gpu_tests', '3')]),
+            ('switch.aws', 'on', 'off', [('enabled.hana-gpu', 'on'), ('enabled.cargo-aws', 'on'), ('enabled.claude-aws', 'on')]),
+            ('cap.linux', '0.93', '', [('cap.claude-aws.claude_commands', '0.93')]),
+            ('work.aws.linux', '9', '8', [('lanes.claude-aws.claude_commands', '9')]),
+            ('work.mac.gpu', '0', '1', [('gpu_test_targets', 'natedev hana-gpu')]),
+            ('switch.mac', 'off', 'on', [('enabled.mac', 'off'), ('enabled.mac-linux', 'off')]),
         ):
             with self.subTest(key=key, value=value):
-                result, body = post(action, value, **({'shown_value': shown} if shown else {}))
+                result, body = post(key, value, **({'shown_value': shown} if shown else {}))
                 self.assertEqual(result, 200, body)
+                self.assertEqual(cast(dict[str, str], json.loads(body))['live_value'], value)
                 registry = conf.read('build_targets')
-                self.assertEqual(registry.text(key), value)
-                self.assertEqual(registry.text('targets'), 'mac,natedev,mac-linux')
-                if key == 'enabled.natedev':
-                    result, rendered = request('GET', '/machines')
-                    self.assertEqual(result, 200, rendered)
-                    self.assertIn(f'aria-checked="{str(value == "on").lower()}" aria-label="natedev"', rendered)
-                if key == 'lanes.hana-gpu.hana':
-                    result, rendered = request('GET', '/machines')
-                    self.assertEqual(result, 200, rendered)
+                self.assertEqual([(stored, registry.text(stored)) for stored, _ in expected], expected)
+                saved += expected
+                result, rendered = request('GET', '/machines')
+                self.assertEqual(result, 200, rendered)
+                if key.startswith('switch.'):
+                    self.assertRegex(rendered, f'aria-checked="{str(value == "on").lower()}" aria-label="\\w+" data-switch="{key[7:]}"')
+                elif key.startswith('work.'):
                     self.assertEqual(rendered.count(f'data-lane="{key}" data-shown="{value}"'), 1)
+                if key == 'work.aws.rust':
                     for request_value in ('5', value):
-                        result, body = post(action, request_value, shown_value='4')
+                        result, body = post(key, request_value, shown_value='4')
                         self.assertEqual(result, 409, body)
                         self.assertEqual(cast(dict[str, str], json.loads(body))['live_value'], value)
-        result, body = post('lanes.hana-gpu.hana', 'unlimited', shown_value='7')
-        self.assertEqual(result, 400, body)
         result, body = post('cap.trial', '1.27')
         self.assertEqual(result, 200, body)
         self.assertEqual(conf.read('cloud_gate').text('cap.trial'), '1.27')
@@ -753,30 +729,16 @@ global.requestSettingSave = fields => {
                 ('machines', 'c7a.4xlarge cpu 16 off, c7a.2xlarge cpu 8 off'),
                 ('test_machines', 'g6.2xlarge gpu 11'),
                 ('test_machines', 'g6.2xlarge gpu 11 off'),
-                ('enabled.natedev', 'off'),
-                ('enabled.natedev', 'on'),
-                ('cap.hana-gpu.hana', '0.43'),
-                ('cap.hana-gpu.hana.gpu_tests', '0.75'),
-                ('lanes.hana-gpu.hana', '0'),
-                ('lanes.hana-gpu.hana.gpu_tests', '7'),
-                ('lanes.hana-gpu.hana', '7'),
-                ('lanes.natedev.hana', '0'),
-                ('lanes.natedev.hana.gpu_tests', '3'),
-                ('enabled.hana-gpu', 'on'),
-                ('cap.claude-aws.claude_commands', '0.93'),
-                ('lanes.claude-aws.claude_commands', '9'),
-                ('enabled.claude-aws', 'on'),
-                ('enabled.cargo-aws', 'on'),
-                ('lanes.cargo-aws.cargo-liner', '5'),
-                ('cap.cargo-aws.cargo-liner', '0.159'),
-                ('enabled.mac', 'on'),
-                ('enabled.mac-linux', 'off'),
+                *saved,
                 ('cap.trial', '1.27'),
             ])
             for change in journal.changes:
                 if change.key.startswith('lanes.'):
                     action = f'Set the {change.key[6:]} lane limit to {change.value} on the Machines page'
                     self.assertIn(f'User-Approved: {action}', change.message)
+                elif change.key.startswith('cap.') or change.key == 'gpu_test_targets':
+                    unit = ' USD per hour' if change.key.startswith('cap.') else ''
+                    self.assertIn(f'User-Approved: Set {change.key} to {change.value}{unit} on the Machines page', change.message)
             switch_messages = [change.message for change in journal.changes if change.key == 'test_machines']
             for action, message in zip(('on', 'off'), switch_messages, strict=True):
                 self.assertIn(f'User-Approved: Switch g6.2xlarge {action} on the Machines page', message)
@@ -799,7 +761,7 @@ global.requestSettingSave = fields => {
         row = body.split('<tr data-type="c7a.2xlarge"')[1].split('</tr>')[0]
         self.assertIn('data-retry>File task</button>', row)
         self.assertNotIn(f'List {task.number}</span>', row)
-        result, body = post('lanes.natedev.hana', '01', shown_value='0')
+        result, body = post('work.natedev.rust', '01', shown_value='0')
         self.assertEqual(result, 200, body)
         self.assertEqual(conf.read('build_targets').text('lanes.natedev.hana'), '1')
 
@@ -821,56 +783,6 @@ global.requestSettingSave = fields => {
         self.assertEqual(result, 400, body)
         self.assertIn('test_machines accepts only GPU types.', body)
 
-    def test_saves_the_displayed_usage_setting(self) -> None:
-        folder = self.fixture()
-        with (mock.patch.object(console_tune, 'publish_setting', return_value=console_tune.Saved()) as publish,
-              mock.patch.object(console_tune, 'publish_build_limit', return_value=console_tune.Saved()) as limit):
-            for key, value, expected in (
-                ('switch.aws.hana-gpu', 'on', ('build_targets', 'enabled.hana-gpu', 'on')),
-                ('switch.local.mac-linux', 'off', ('build_targets', 'enabled.mac-linux', 'off')),
-                ('cap.claude-aws.claude_commands', '0.93', ('build_targets', 'cap.claude-aws.claude_commands', '0.93')),
-                ('cap.hana-gpu.hana', '0.32', ('build_targets', 'cap.hana-gpu.hana', '0.32')),
-                ('cap.hana-gpu.hana.gpu_tests', '0.75', ('build_targets', 'cap.hana-gpu.hana.gpu_tests', '0.75')),
-            ):
-                with self.subTest(key=key):
-                    if key.startswith('switch.'):
-                        shown = 'on' if value == 'off' else 'off'
-                        outcome = machines_page.switch_save(key[7:], value, shown)
-                        self.assertIsInstance(outcome.result, console_tune.Saved)
-                        self.assertEqual(limit.call_args.args[:3], (expected[1], value, shown))
-                        continue
-                    result = machines_page.save(key, value, folder)
-                    self.assertIsInstance(result, console_tune.Saved)
-                    self.assertEqual(publish.call_args.args, expected)
-                    self.assertIn('on the Machines page', cast(str, publish.call_args.kwargs['user_words']))
-            publish.reset_mock()
-            for value in ('11', '0.14', '2.01'):
-                with self.subTest(value=value):
-                    refused = machines_page.save('cap.hana-gpu.hana.gpu_tests', value, folder)
-                    self.assertIsInstance(refused, console_tune.Refused)
-            publish.assert_not_called()
-
-        path = folder / 'build_targets.conf'
-        _ = path.write_text(path.read_text().replace('targets=mac,natedev,mac-linux',
-            'targets=claude-aws, mac, mac-linux, natedev')
-            + 'kind.claude-aws=scaler\nsettings.claude-aws=cloud_gate.conf\nenabled.mac=on\n')
-        body = machines_page.render(folder).decode()
-        with mock.patch.object(console_tune, 'publish_build_limit', return_value=console_tune.Saved()) as limit:
-            for target in ('mac', 'mac-linux', 'natedev'):
-                with self.subTest(spaced_target=target):
-                    self.assertIn(f'aria-checked="true" aria-label="{target.capitalize() if target == "mac" else target}" '
-                                  + f'data-switch="local.{target}"', body)
-                    outcome = machines_page.switch_save(f'local.{target}', 'off', 'on')
-                    self.assertIsInstance(outcome.result, console_tune.Saved)
-                    self.assertEqual(limit.call_args.args[:3], (f'enabled.{target}', 'off', 'on'))
-
-        with (folder / 'build_targets.conf').open('a') as registry:
-            _ = registry.write('enabled.mac-linux.natedev=off\n')
-        body = machines_page.render(folder).decode()
-        self.assertIn('aria-label="mac-linux" disabled data-switch="local.mac-linux"', body)
-        refused_switch = machines_page.switch_save('local.mac-linux', 'off', 'on')
-        self.assertIsInstance(refused_switch.result, console_tune.Refused)
-
     def test_a_restart_during_a_save_finds_each_applied_setting(self) -> None:
         folder = self.fixture()
         self.enterContext(mock.patch.dict('os.environ', {'REVIEW_LINKS_ROOT': str(folder)}))
@@ -882,11 +794,11 @@ global.requestSettingSave = fields => {
             return save_receipts.check(console_tune.PAGE_PATH, {}, urlencode(fields).encode(), '')
 
         for key, value, shown, path, before, after, live in (
-            ('lanes.natedev.hana', '5', '6', registry, 'lanes.natedev.hana=6', 'lanes.natedev.hana=5', '5'),
-            ('lanes.cargo-aws.cargo-liner', '3', '4', registry, 'cargo-liner=4', 'cargo-liner=3', '3'),
-            ('switch.local.natedev', 'off', 'on', registry, 'enabled.natedev=on', 'enabled.natedev=off', 'off'),
-            ('cap.hana-gpu.hana', '0.4', '', registry, 'cap.hana-gpu.hana=0.32', 'cap.hana-gpu.hana=0.40', None),
-            ('cap.trial', '1.2', '', gate, 'cap.trial=1.00', 'cap.trial=1.2', None),
+            ('work.natedev.rust', '5', '6', registry, 'lanes.natedev.hana=6', 'lanes.natedev.hana=5', '5'),
+            ('work.aws.linux', '7', '8', registry, 'lanes.claude-aws.claude_commands=8', 'lanes.claude-aws.claude_commands=7', '7'),
+            ('switch.natedev', 'off', 'on', registry, 'enabled.natedev=on', 'enabled.natedev=off', 'off'),
+            ('cap.gpu', '0.4', '', registry, 'hana.gpu_tests=0.25', 'hana.gpu_tests=0.40', '0.40'),
+            ('cap.trial', '1.2', '', gate, 'cap.trial=1.00', 'cap.trial=1.2', '1.20'),
             ('off.machines', 'c7a.4xlarge', '', gate, 'c7a.4xlarge cpu 16', 'c7a.4xlarge cpu 16 off', None),
             ('on.test_machines', 'g6.2xlarge', '', gate, 'g6.2xlarge gpu 11 off', 'g6.2xlarge gpu 11', None),
             ('remove.machines', 'c7a.2xlarge', '', gate, ', c7a.2xlarge cpu 8', '', None),
@@ -899,6 +811,8 @@ global.requestSettingSave = fields => {
                 _ = path.write_text(text.replace(before, after))
                 self.assertEqual(receipt(key, value, shown), send_hold.Done({'state': 'saved', 'live_value': live}))
 
+        # A page from before a change of the keys can send an unknown key again.
+        self.assertEqual(receipt('lanes.natedev.hana', '5', ''), send_hold.NotDone())
         # An addition with no grant also needs its deploy Task.
         _ = gate.write_text(gate.read_text().replace('\nmachines=', '\nmachines=c7a.2xlarge cpu 8 off, '))
         self.assertEqual(receipt('add.machines', 'c7a.2xlarge', ''), send_hold.NotDone())
@@ -907,62 +821,33 @@ global.requestSettingSave = fields => {
             with self.subTest(open_task=opened), mock.patch.object(machines_page, '_open_task', return_value=opened):
                 self.assertEqual(receipt('add.machines', 'c7a.2xlarge', ''), expected)
 
-    def test_local_columns_and_switches_follow_renamed_targets(self) -> None:
+    def test_rows_and_controls_follow_renamed_targets(self) -> None:
         folder = self.fixture()
         names = {'natedev': 'linux-worker', 'mac': 'native-worker', 'mac-linux': 'guest-worker'}
         for config_file in ('build_targets.conf', 'machines.conf'):
             path = folder / config_file
             _ = path.write_text(re.sub(r'\b(?:natedev|mac-linux|mac)\b', lambda match: names[match[0]], path.read_text()))
-        with (folder / 'build_targets.conf').open('a', encoding='utf-8') as target_file:
-            _ = target_file.write(
-                'lanes.guest-worker.hana=1\n'
-                + 'enabled.native-worker=on\n# whole: 0..\nlanes.linux-worker.new-work=6\n'
-                + '# whole: 0..\nlanes.linux-worker.with-override=2\n'
-                + '# whole: 0..\nlanes.linux-worker.with-override.native-worker=3\n')
-        registry = conf.read('build_targets')
-        self.assertEqual(console_tune.editable_lanes(registry)['lanes.linux-worker.hana.gpu_tests'], '0')
+        self.assertEqual(console_tune.editable_lanes(conf.read('build_targets'))['lanes.linux-worker.hana.gpu_tests'], '0')
         body = machines_page.render(folder).decode()
-        self.assertIn('data-lane="lanes.linux-worker.hana" data-shown="6"', body)
-        self.assertIn('data-lane="lanes.linux-worker.new-work" data-shown="6"', body)
-        self.assertIn('aria-label="hana lanes on linux-worker" title="Enter a count"', body)
-        self.assertNotIn('data-lane="lanes.linux-worker.hana-extra"', body)
-        self.assertNotIn('data-lane="lanes.linux-worker.with-override', body)
-        with mock.patch.object(console_tune, 'publish_build_limit', return_value=console_tune.Saved()) as publish:
-            for role, label, target, stem, key in (
-                ('home', 'linux-worker', 'linux-worker', 'build_targets', 'enabled.linux-worker'),
-                ('native', 'Native-worker', 'native-worker', 'build_targets', 'enabled.native-worker'),
-                ('guest', 'guest-worker', 'guest-worker', 'build_targets', 'enabled.guest-worker'),
-            ):
-                with self.subTest(role=role):
-                    if role in ('native', 'guest'):
-                        self.assertIn(f'data-lane="lanes.{target}.hana" data-shown="1" data-owner="local.{target}">', body)
-                        self.assertIn(f'aria-label="hana lanes on {target}" title="Enter a count"', body)
-                    self.assertIn(f'data-local-role="{role}"', body)
-                    self.assertIn(f'aria-label="{label}" data-switch="local.{target}"', body)
-                    result = machines_page.switch_save(f'local.{target}', 'off', 'on').result
-                    self.assertIsInstance(result, console_tune.Saved)
-                    self.assertEqual((machines_page.REGISTRY, *publish.call_args.args[:3]), (stem, key, 'off', 'on'))
+        self.assertEqual(re.findall(r'aria-label="([^"]+)" data-switch="([^"]+)"', body),
+                         [('linux-worker', 'linux-worker'), ('Native-worker', 'native-worker'), ('AWS', 'aws')])
+        for lane, count in (('linux-worker.rust', 6), ('native-worker.linux', 1), ('native-worker.rust', 1), ('native-worker.gpu', 1)):
+            self.assertIn(f'data-lane="work.{lane}" data-shown="{count}"', body)
+        self.assertIn('aria-label="Rust runs on Native-worker" title="Enter a count"', body)
+        with mock.patch.object(console_tune, 'publish_changes', return_value=console_tune.Saved()) as publish:
+            result = machines_page.save('switch.native-worker', 'off', folder, shown='on').result
+        self.assertIsInstance(result, console_tune.Saved)
+        publish.assert_called_once_with('build_targets', tuple(
+            console_tune.SettingChange(f'enabled.{name}', 'on', 'off') for name in ('native-worker', 'guest-worker')))
 
-    def test_local_and_aws_switches_save_separately_when_names_match(self) -> None:
+    def test_to_open_the_page_writes_no_setting(self) -> None:
         folder = self.fixture()
-        path = folder / 'build_targets.conf'
-        _ = path.write_text(path.read_text().replace('natedev', 'merge') + 'enabled.claude-aws=on\n')
+        before = {path.name: path.read_bytes() for path in folder.glob('*.conf')}
         body = machines_page.render(folder).decode()
-        buttons = [(match[1], match[2]) for match in re.finditer(
-            r'aria-label="(merge|Merge test runs)" data-switch="([^"]+)"', body)]
-        self.assertCountEqual(buttons, [('merge', 'local.merge'), ('Merge test runs', 'aws.merge')])
-        switch_ids = dict(buttons)
-        with mock.patch.object(console_tune, 'publish_build_limit', return_value=console_tune.Saved()) as publish:
-            for label, key in (('merge', 'enabled.merge'), ('Merge test runs', 'enabled.claude-aws')):
-                with self.subTest(label=label):
-                    publish.reset_mock()
-                    result = machines_page.switch_save(switch_ids[label], 'off', 'on').result
-                    self.assertIsInstance(result, console_tune.Saved)
-                    self.assertEqual([call.args[:3] for call in publish.call_args_list], [(key, 'off', 'on')])
-            publish.reset_mock()
-            refused = machines_page.switch_save('merge', 'off', 'on').result
-            self.assertIsInstance(refused, console_tune.Refused)
-            publish.assert_not_called()
+        self.assertIn('data-switch="aws"', body)
+        self.assertEqual({path.name: path.read_bytes() for path in folder.glob('*.conf')}, before)
+        self.assertIn(b'\ncap.cargo-aws.cargo-liner=0.157\n', before['build_targets.conf'])
+        self.assertFalse(waiting_rows.journal_path().exists())
 
     def test_add_remove_and_switch_keep_the_chosen_list(self) -> None:
         folder = self.fixture()

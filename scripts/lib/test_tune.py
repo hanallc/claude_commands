@@ -590,6 +590,71 @@ class TuneTests(PublicationTestCase):
         self.assertIn("amount=3", repo.git(repo.origin, "show", "main:config/example.conf"))
         self.assertEqual(self.waiting(), [])
 
+    def test_a_save_of_several_keys_changes_all_or_none(self) -> None:
+        self.use_online_mac()
+        repo = self.repository
+        before = repo.config.read_text()
+        after = before.replace("amount=2", "amount=3").replace("mode=fast", "mode=slow")
+
+        def save(mode: str = "slow") -> live_settings.StagedSaves | live_settings.UnchangedSave:
+            return live_settings.stage_saves("example", [
+                live_settings.WaitingChange("example", key, value, f"tune(example): {key} to {value}")
+                for key, value in (("amount", "3"), ("mode", mode))])
+
+        def restore() -> None:
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+                pending.restore(repo.checkout, "HEAD")
+
+        with mock.patch.dict(os.environ, repo.env, clear=True):
+            with self.assertRaises(conf.Unusable):
+                _ = save("unknown")
+            for writer in (live_settings, waiting_rows):
+                with (self.subTest(failure=writer.__name__), self.assertRaisesRegex(OSError, "disk full"),
+                        mock.patch.object(writer, "write_text_atomic", side_effect=OSError("disk full"))):
+                    _ = save()
+                restore()
+                self.assertEqual(repo.config.read_text(), before)
+                self.assertEqual(self.waiting(), [])
+            # A stop between the journal write and the file write: the next restore applies both values.
+            with (self.assertRaises(KeyboardInterrupt),
+                    mock.patch.object(live_settings, "write_text_atomic", side_effect=KeyboardInterrupt)):
+                _ = save()
+            self.assertEqual(repo.config.read_text(), before)
+            restore()
+            self.assertEqual(repo.config.read_text(), after)
+            self.assertIsInstance(save(), live_settings.UnchangedSave)
+            self.assertEqual([change.save_order for change in self.waiting()], [1, 1])
+            head = repo.head()
+            self.assertEqual(live_settings.publish(repo.checkout, wait=True), ["main: pushed", "mac: pulled"])
+        self.assertEqual(repo.git(repo.origin, "show", "main:config/example.conf"), after.rstrip("\n"))
+        self.assertEqual(repo.git(repo.checkout, "log", "--reverse", "--format=%s", f"{head}..HEAD"),
+                         "tune(example): amount to 3\ntune(example): mode to slow")
+        self.assertEqual(self.waiting(), [])
+
+    def test_the_mac_writes_all_values_of_a_save_or_none(self) -> None:
+        repo = self.repository
+        before = repo.config.read_text()
+
+        def write(order: int, *rows: str) -> int:
+            with mock.patch.dict(os.environ, {live_settings.SAVE_ORDER_ENV: str(order)}), redirect_stderr(io.StringIO()):
+                return live_settings.main(["example", *rows])
+
+        with mock.patch.dict(os.environ, repo.env, clear=True):
+            self.assertEqual(live_settings.write_mac_values("example", {"amount": "3", "mode": "slow"}, order=1),
+                             "mac: live now: amount=3 mode=slow")
+            self.assertIn(shlex.join(["example", "amount", "3", "mode", "slow"]), repo.ssh_log.read_text())
+            self.assertEqual(write(1, "amount", "3", "mode"), 2)
+            self.assertEqual(write(1, "amount", "3", "mode", "unknown"), 1)
+            with mock.patch.object(live_settings, "write_text_atomic", side_effect=OSError("disk full")):
+                self.assertEqual(write(1, "amount", "3", "mode", "slow"), 1)
+            self.assertEqual(repo.config.read_text(), before)
+            self.assertEqual(write(1, "amount", "3", "mode", "slow"), 0)
+            self.assertEqual(repo.config.read_text(), before.replace("amount=2", "amount=3").replace("mode=fast", "mode=slow"))
+            # A newer Save of one key stays. The other key gets its value.
+            self.assertEqual(write(3, "amount", "4"), 0)
+            self.assertEqual(write(2, "amount", "5", "mode", "fast"), 0)
+            self.assertEqual(repo.config.read_text(), before.replace("amount=2", "amount=4"))
+
     def test_a_mac_write_that_fails_behind_an_ssh_exit_of_zero_is_not_live(self) -> None:
         for output, error, reason in (("\nrc=2\n", "live_settings: no key\n", "live_settings: no key"),
                                       ("\nrc=2\n", "", "exit 2"), ("", "", "the exit code is missing")):

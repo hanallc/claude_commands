@@ -2609,18 +2609,32 @@ A pinned call prints the refusal reason and exits with status 2.
 
 Open `/machines` to edit the live build settings. The console uses the settings journal for each change.
 
-- **AWS usage** reads the matching `lanes.*` and `cap.*` keys in `build_targets.conf`.
-  Merge runs use `claude-aws.claude_commands`. Cargo runs use `cargo-aws.cargo-liner`.
-  Both Hana rows share `enabled.hana-gpu`.
-  The CPU row sets `lanes.hana-gpu.hana` for all Hana runs.
-  GPU tests also use `lanes.hana-gpu.hana.gpu_tests`. Each row has its own hourly cap.
-  The Trial cap uses `cap.trial` in `cloud_gate.conf`.
-- **Local lanes** shows the configured repositories and their limits on each local machine.
-  A lane count of zero stops new work. A positive whole number limits concurrent runs.
-  Each target switch writes `enabled.<target>` in `build_targets.conf` and keeps the placement order.
-  The page dims the lane controls when the target is off.
-  The console checks the displayed switch or lane value before each save.
-  The journal stores lane counts without leading zeros.
+- **Machines and work** has one row for the home machine, one for each native Mac in the registry and one for AWS.
+  Each row has a switch and a count for Linux, Rust and GPU runs. `machine_work.py` maps each control to the keys in `build_targets.conf`.
+  A key of `claude_commands` is Linux work. Each other repository is Rust work. A `.gpu_tests` key is GPU work.
+  The page shows the highest count of a kind. A save sets the same count on each key of the kind that is not 0.
+  A repository with 0 stays 0 while another repository of the same kind is not 0.
+  When all the keys are 0, a save sets each key. A kind with no key shows 0 and has no control.
+  Zero stops new work. A positive whole number limits concurrent runs. The page dims the counts when the switch is off.
+- **Mac row**: the key `label.<target>` gives the row name. The default is the capitalized target name.
+  The Linux count is the lane of the Linux guest. It is 0 when the guest is off. A count of 1 or more turns the guest on.
+  With more than one Mac, the first `ssh.hops` host of the guest names the `host` of its Mac.
+  The GPU count is 1 when `gpu_test_targets` names the Mac and its `hana` lane is above 0.
+  The Mac switch also sets the guest switch. Off keeps the Linux count in the guest lane.
+  The `claude_commands` lane of the Mac is work that needs a Mac. It has no control on the page.
+  When that lane is above 0, a note below the table names the Mac.
+- **AWS row**: the uses are the targets with matching `lanes.*` and `cap.*` keys. One switch sets `enabled.<target>` for all of them.
+  The switch is on when at least one of these targets is on. It writes no count and no cap, so a count of 0 stays 0.
+  GPU runs also use the Rust count, so the GPU count is the smaller of the two Hana lanes.
+  Each kind shows its highest hourly cap. A save sets each cap of the kind.
+  A note names the repositories that a new Rust count changes. `machine_work.selected_keys` selects them for the note and for the save.
+  A Rust save reads the note again. A second note tells that GPU tests need a permission while their target is in `pinned_targets`.
+  The trial run cap below the table uses `cap.trial` in `cloud_gate.conf`.
+- One save sends one control and changes only the keys of that control. To open the page writes nothing.
+  The save is one step: all its keys change, or none. It holds the journal lock and checks each displayed value and each new value first.
+  It then records all the changes with one save order and writes the file one time.
+  A refused value, a changed value or a failed write changes no key. After a stop between the journal and the file, the next restore applies all the changes.
+  The save sends all its values to the Mac in one command. Main gets one commit for each key, and one push sends them.
 - **machines** and **test_machines** show the ordered lists in `cloud_gate.conf`, including types that are off.
   Each row shows the lowest current Spot price and its zone in the configured regions.
   Only enabled types can start runs. Remove refuses a type that a running machine uses or a pending launch can select.
@@ -2630,7 +2644,7 @@ Open `/machines` to edit the live build settings. The console uses the settings 
 - **Real Hana limits** come from `hana_lane_caps` in `hana_placement_adapter.py`. Placement uses the same function.
   `hana_cpu_spot_max_usd_per_hour` and `hana_gpu_spot_max_usd_per_hour` in `cloud_gate.conf` map types to caps.
   The lower of the lane cap and the type cap applies.
-  When a type that the lane can use has a lower cap, the cap row shows **Real limit** below the lane cap.
+  When a type that the lane can use has a lower cap, the cell shows **Real limit** below the cap of the kind.
   The line names the types when one cap does not apply to all of them. The page reads the line again after each save that can change it.
   When a map is present, Hana uses only the types in the map. If no enabled type is in the map, Hana refuses the run.
   Only an absent map applies the lane cap to all types.

@@ -15,16 +15,17 @@ from typing import cast
 from uuid import uuid4
 
 from scripts.aws_target import hana_placement_adapter, instance_catalog, ledger, machines as aws_machines
-from scripts.build_queue import limits_view
-from scripts.build_queue.limits_view import LocalRole
 from scripts.build_targets import target_config
-from scripts.lib import conf
+from scripts.lib import conf, live_settings
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
 from scripts.production import list_exchange, list_records, record_store, staff, the_list
-from scripts.review_links import change_page, console_tune, for_you, latest_save, new_item, new_item_dialog, page_frame, setting_controls
+from scripts.review_links import (
+    change_page, console_tune, for_you, latest_save, machine_work, new_item, new_item_dialog, page_frame, setting_controls,
+)
+from scripts.review_links.machine_work import GPU_TESTS, REGISTRY, Kind, Place
 
 PAGE_PATH = '/machines'
 PAGE = console_tune.MACHINES_PAGE
@@ -32,9 +33,8 @@ CATALOG_PATH = '/machines/catalog'
 DEPLOY_ITEMS = 'deploy_items.json'
 LOCK_NAME = 'machines-save.lock'
 LAST_ROW = 'Switch it off instead'
-REGISTRY = 'build_targets'
+CONTROLS = ('work', 'switch', 'cap')
 HANA_LANES = 'hana-gpu.hana'
-GPU_TESTS = '.gpu_tests'
 HANA_UNUSED = 'Hana does not use this machine'
 
 type SaveResult = console_tune.Saved | console_tune.Refused | console_tune.SaveConflict | console_tune.SaveFailed
@@ -90,60 +90,6 @@ def write_machine_list(key: ListName, rows: tuple[ListedType, ...], user_words: 
     entries = tuple((row.name, aws_machines.MachineSpec(
         aws_machines.machine_kind(row.kind.lower()), row.vcpus, list_name, row.enabled)) for row in rows)
     return aws_machines.write_list(list_name, entries, publish=console_tune.publish_machine_setting, user_words=user_words)
-
-
-class SwitchGroup(StrEnum):
-    LOCAL = 'local'
-    AWS = 'aws'
-
-
-def switch_id(group: SwitchGroup, name: str) -> str:
-    return f'{group}.{name}'
-
-
-@dataclass(frozen=True)
-class SwitchSetting:
-    label: str
-    target: str
-
-
-@dataclass(frozen=True)
-class Usage:
-    label: str
-    kind: instance_catalog.Kind
-    cap: str
-    switch: str
-
-
-def usages(registry: conf.ConfigRead) -> tuple[Usage, ...]:
-    labels = {
-        'claude-aws.claude_commands': 'Merge test runs',
-        HANA_LANES: 'Hana runs with no GPU',
-        HANA_LANES + GPU_TESTS: 'Hana GPU tests',
-    }
-    rows: list[Usage] = []
-    order = tuple(labels)
-    for cap in sorted(console_tune.aws_uses(registry), key=lambda name: order.index(name) if name in order else len(order)):
-        target, _, repository = cap.partition('.')
-        kind = instance_catalog.Kind(registry.value(f'needs.{cap}', str, default='cpu').upper())
-        rows.append(Usage(labels.get(cap, repository), kind, cap, target))
-    return tuple(rows)
-
-
-def aws_switch_name(target: str) -> str:
-    return 'merge' if target == 'claude-aws' else target
-
-
-def local_switches(registry: conf.ConfigRead) -> dict[LocalRole, SwitchSetting]:
-    """Find the local columns and the settings for their switches."""
-    return {role: SwitchSetting(name.capitalize() if role is LocalRole.NATIVE else name, name)
-            for role, name in limits_view.local_targets(registry).items()}
-
-
-def local_lanes(registry: conf.ConfigRead, target: str) -> dict[str, target_config.LaneLimit]:
-    return {**target_config.repository_lanes(registry, target),
-            **{name + GPU_TESTS: limit for name, limit in
-               target_config.repository_lanes(registry, target, gpu_tests=True).items()}}
 
 
 @dataclass(frozen=True)
@@ -334,35 +280,32 @@ def ensure_deploy_task(directory: Path, name: str) -> int:
     return number
 
 
-def switch_targets(registry: conf.ConfigRead) -> dict[str, str]:
-    """Map each switch on the page to its target."""
-    return {**{switch_id(SwitchGroup.AWS, aws_switch_name(row.switch)): row.switch for row in usages(registry)},
-            **{switch_id(SwitchGroup.LOCAL, switch.target): switch.target
-               for switch in local_switches(registry).values()}}
-
-
-def switch_save(key: str, value: str, shown: str) -> console_tune.TuneOutcome:
-    targets = switch_targets(conf.read(REGISTRY))
-    if key not in targets:
-        reason = 'This setting has no switch.'
-        return console_tune.TuneOutcome(console_tune.Refused(reason), conf.UnavailableValue(reason))
-    return console_tune.save(PAGE, f'enabled.{targets[key]}', value, shown_value=shown)
-
-
-def cap_document(key: str) -> str:
-    return 'cloud_gate' if key == 'trial' else REGISTRY
-
-
-def cap_save(key: str, value: str) -> SaveResult:
-    caps = {row.cap: row.label for row in usages(conf.read(REGISTRY))}
-    caps['trial'] = 'trial'
-    if key not in caps:
-        return console_tune.Refused('This setting has no price cap.')
-    if len(value) > 64 or not console_tune.DECIMAL_VALUE.fullmatch(value):
-        return console_tune.Refused('Enter a decimal price cap.')
-    number = conf.decimal(value)
-    return console_tune.publish_machine_setting(cap_document(key), f'cap.{key}', f'{number:f}',
-                                                f'Set the {caps[key]} cap to {number:f} USD per hour')
+def control_save(key: str, value: str, shown: str) -> console_tune.TuneOutcome:
+    """Save all changed keys of one control in one step."""
+    registry = conf.read(REGISTRY)
+    read_at = time.time()
+    try:
+        live = machine_work.shown(registry, key)
+    except (OSError, ValueError) as error:
+        return console_tune.TuneOutcome(console_tune.Refused(str(error)), conf.UnavailableValue(str(error)))
+    current = conf.UsableLiveValue(live)
+    document = machine_work.document_of(key)
+    try:
+        value = machine_work.read_value(key, value)
+        # A price cap has no displayed value in its request.
+        if not key.startswith('cap.') and live != machine_work.read_value(key, shown):
+            return console_tune.TuneOutcome(console_tune.SaveConflict(console_tune.CHANGED_LIMIT), current, read_at)
+        changes = machine_work.changes(registry, key, value)
+        for change in changes:
+            _ = live_settings.editable_setting(document, change.key, change.new)
+    except (OSError, ValueError) as error:
+        return console_tune.TuneOutcome(console_tune.Refused(str(error)), current, read_at)
+    result = console_tune.publish_changes(document, changes) if changes else console_tune.Saved()
+    read_at = time.time()
+    try:
+        return console_tune.TuneOutcome(result, conf.UsableLiveValue(machine_work.shown(conf.read(REGISTRY), key)), read_at)
+    except (OSError, ValueError) as error:
+        return console_tune.TuneOutcome(result, conf.UnavailableValue(str(error)), read_at)
 
 
 def removal_refusal(directory: Path, current: ListedType, lists: MachineLists) -> str:
@@ -443,26 +386,35 @@ def list_save(directory: Path, key: ListName, action: str, name: str, *,
     return console_tune.Saved()
 
 
-def save(key: str, value: str, directory: Path) -> SaveResult:
+def save(key: str, value: str, directory: Path, *, shown: str = '') -> console_tune.TuneOutcome:
     """Apply one action through the shared console tune route."""
     action, _, setting = key.partition('.')
+    result: SaveResult
     try:
         directory.mkdir(parents=True, exist_ok=True)
         with exclusive(directory / LOCK_NAME):
-            if action == 'cap':
-                return cap_save(setting, value)
+            if action in CONTROLS:
+                return control_save(key, value, shown)
             if action in ('add', 'remove', 'on', 'off') and setting in ListName:
-                return list_save(directory, ListName(setting), action, value)
-            return console_tune.Refused('This Machines action is unavailable.')
+                result = list_save(directory, ListName(setting), action, value)
+            else:
+                result = console_tune.Refused('This Machines action is unavailable.')
     except (OSError, ValueError, new_item.ServerUnavailable) as error:
-        return console_tune.SaveFailed(str(error))
+        result = console_tune.SaveFailed(str(error))
+    return console_tune.TuneOutcome(result, conf.UnavailableValue('Refresh Machines for the current value.'))
 
 
 def save_applied(key: str, value: str, directory: Path) -> bool:
-    """Tell if the live settings hold the result of a price cap or list action."""
+    """Tell if the live settings hold the result of a control or list action."""
     action, _, setting = key.partition('.')
-    if action == 'cap':
-        return conf.decimal(conf.read(cap_document(setting)).text(key)) == conf.decimal(value)
+    if action in CONTROLS:
+        try:
+            return not machine_work.changes(conf.read(REGISTRY), key, machine_work.read_value(key, value))
+        except ValueError:
+            # The save gives the reason.
+            return False
+    if setting not in ListName:
+        return False
     listed = ListName(setting)
     row = next((row for row in read_machine_lists()[listed] if row.name == value), None)
     match action:
@@ -478,6 +430,11 @@ def save_applied(key: str, value: str, directory: Path) -> bool:
             return False
 
 
+def live_value(key: str) -> str | None:
+    """Give the value that the page shows for a control. A list action has no such value."""
+    return machine_work.shown(conf.read(REGISTRY), key) if key.partition('.')[0] in CONTROLS else None
+
+
 def money(quote: SpotQuote) -> str:
     return f'${quote.rate:.4f}'
 
@@ -487,8 +444,8 @@ def table(head: tuple[str, ...], rows: str, *, table_class: str = '') -> str:
     return f'<table class="{table_class}"><thead><tr>{heading}</tr></thead><tbody>{rows}</tbody></table>'
 
 
-def card(title: str, body: str, *, data: str = '') -> str:
-    return f'<section class="card"{data}><h2>{title}</h2>{body}</section>'
+def card(title: str, body: str, *, data: str = '', extra_class: str = '') -> str:
+    return f'<section class="card{extra_class}"{data}><h2>{title}</h2>{body}</section>'
 
 
 def kind_icon(kind: instance_catalog.Kind) -> str:
@@ -502,36 +459,21 @@ def icon(paths: str) -> str:
             f'stroke-width="1.7" stroke-linejoin="round">{paths}</svg>')
 
 
-def lane_box(limit: target_config.LaneLimit, *, key: str, label: str, switch: str, enabled: bool) -> str:
-    count = target_config.lane_count(limit)
-    value = str(count)
-    if not key:
-        return f'<span class="lane"><span>−</span><strong>{value}</strong><span>+</span></span>'
+def lane_box(count: int, *, key: str, label: str, enabled: bool) -> str:
     inactive = '' if enabled else ' inert'
+    if not key:
+        return f'<span class="lane"{inactive}><span>−</span><strong>{count}</strong><span>+</span></span>'
     down = ' disabled' if count == 0 else ''
     label = escape(label)
-    return (f'<span class="lane" data-lane="{escape(key)}" data-shown="{value}" data-owner="{escape(switch)}"{inactive}>'
+    return (f'<span class="lane" data-lane="{escape(key)}" data-shown="{count}"{inactive}>'
             f'<button type="button" data-step="-1" aria-label="Decrease {label}"{down}>−</button>'
-            f'<input aria-label="{label}" title="Enter a count" value="{value}">'
+            f'<input aria-label="{label}" title="Enter a count" value="{count}">'
             f'<button type="button" data-step="1" aria-label="Increase {label}">+</button></span>')
-
-
-def switch_control(group: SwitchGroup, name: str, switch: SwitchSetting, registry: conf.ConfigRead) -> str:
-    key = f'enabled.{switch.target}'
-    value = console_tune.build_setting_value(registry, key)
-    enabled = registry.value(key, conf.on_off, default=False)
-    return setting_controls.switch(switch.label, on=enabled, disabled=value is None,
-        binding=setting_controls.SwitchData(setting_controls.SwitchHook.MACHINE_SETTING, switch_id(group, name)))
-
-
-def shown_cap(cap: Decimal) -> Decimal:
-    """Show two decimal places unless the cap needs more."""
-    return Decimal(format(cap, '.2f')) if cap == round(cap, 2) else cap
 
 
 def real_limit(caps: hana_placement_adapter.HanaLaneCaps) -> str:
     """Tell which types have a lower cap than the lane. Name the types unless one cap applies to all."""
-    lower = {name: f'${shown_cap(cap):f}' for name, cap in caps.types.items() if cap < caps.lane}
+    lower = {name: f'${machine_work.shown_cap(cap):f}' for name, cap in caps.types.items() if cap < caps.lane}
     if not lower:
         return ''
     if len(set(caps.types.values())) == 1:
@@ -558,40 +500,19 @@ def hana_unused_types(settings: conf.ConfigRead) -> frozenset[str]:
         return frozenset()
 
 
-def cap_box(config: conf.ConfigRead, name: str, label: str) -> str:
-    key = f'cap.{name}'
-    cap = config.value(key, aws_machines.spot_cap, recover_invalid=False)
-    setting = config.settings.get(config.effective_key(key)) if isinstance(config.settings, dict) else None
-    bounds = setting.limit.removeprefix('# range:').split('..') if setting and setting.limit.startswith('# range:') else ()
-    minimum = conf.decimal(bounds[0].strip()) if bounds and bounds[0].strip() else Decimal(0)
-    amount = setting_controls.amount_box(name, '', '', minimum=minimum, step=Decimal('0.01') if cap == round(cap, 2) else Decimal('0.001'),
-                                         value=shown_cap(cap))
-    if bounds and bounds[1].strip():
-        amount = amount.replace('<input ', f'<input max="{conf.decimal(bounds[1].strip()):f}" ', 1)
-    return amount.replace('<input ', f'<input aria-label="{escape(label)} cap per hour in USD" ', 1)
-
-
-def usage_card(registry: conf.ConfigRead, settings: conf.ConfigRead, editable: Mapping[str, str]) -> str:
-    rows: list[str] = []
-    for usage in usages(registry):
-        amount = cap_box(registry, usage.cap, usage.label) + real_limit_line(settings, usage.cap)
-        switch = SwitchSetting(usage.label, usage.switch)
-        toggle = switch_control(SwitchGroup.AWS, aws_switch_name(usage.switch), switch, registry)
-        target, _, repository = usage.cap.partition('.')
-        gpu_tests = repository.endswith(GPU_TESTS)
-        repository = repository.removesuffix(GPU_TESTS)
-        key = target_config.lane_key(target, repository, gpu_tests=gpu_tests)
-        limit = target_config.lane_limit(registry, target, repository, gpu_tests=gpu_tests)
-        label = 'Shared Hana lanes' if usage.cap == HANA_LANES else f'{usage.label} lanes'
-        box = lane_box(limit, key=key if key in editable else '', label=label,
-                       switch=switch_id(SwitchGroup.AWS, aws_switch_name(target)),
-                       enabled=target_config.target_enabled(registry, target))
-        rows.append(f'<tr><th scope="row">{escape(usage.label)}</th><td>{kind_icon(usage.kind)}</td>'
-                    + f'<td>{box}</td><td>{amount}</td><td>{toggle}</td></tr>')
-    trial = cap_box(settings, 'trial', 'Trial')
-    rows.append(f'<tr><th scope="row">Trial cap</th><td></td><td></td><td>{trial}</td><td></td></tr>')
-    return card('AWS usage', table(('Usage', 'Kind', 'Lanes', 'Cap / hr', 'Enabled'), ''.join(rows), table_class='usage')
-                + '<p class="note">Hana CPU runs and GPU tests share the Hana lanes. GPU tests also use the GPU lane limit.</p>')
+def cap_box(config: conf.ConfigRead, name: str, *, before: str, label: str) -> str:
+    """Render one amount for the price caps of a kind. The limits are the range that each cap accepts."""
+    keys = machine_work.cap_keys(config, name)
+    cap = machine_work.highest_cap(config, keys)
+    entries = config.settings if isinstance(config.settings, dict) else {}
+    limits = [setting.limit.removeprefix('# range:').split('..') for key in keys
+              if (setting := entries.get(config.effective_key(key))) and setting.limit.startswith('# range:')]
+    lowest = [conf.decimal(low.strip()) for low, _ in limits if low.strip()]
+    highest = [conf.decimal(high.strip()) for _, high in limits if high.strip()]
+    amount = setting_controls.amount_box(name, before, '', minimum=max(lowest, default=Decimal(0)),
+                                         step=Decimal('0.01') if cap == round(cap, 2) else Decimal('0.001'), value=cap)
+    maximum = f' max="{min(highest):f}"' if highest else ''
+    return amount.replace('<input ', f'<input aria-label="{escape(label)} cap per hour in USD"{maximum} ', 1)
 
 
 @cache
@@ -604,42 +525,76 @@ def machine_symbols() -> str:
     return markup[start:end]
 
 
-def local_icon(role: LocalRole) -> str:
-    symbol = 'linux' if role is LocalRole.HOME else 'apple'
-    main = f'<svg aria-hidden="true"><use href="#machine-{symbol}"></use></svg>'
-    badge = ('<svg class="local-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
-             if role is LocalRole.GUEST else '')
-    return f'<span class="local-icon">{main}{badge}</span>'
+WORK_ICONS = {
+    Kind.LINUX: '<svg viewBox="0 0 24 24" aria-hidden="true"><use href="#machine-linux"/></svg>',
+    Kind.RUST: ('<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="#e58a4e" stroke-width="2">'
+                '<circle cx="12" cy="12" r="7.6"/><circle cx="12" cy="12" r="10" stroke-width="2.6" stroke-dasharray="2.1 3.136"/>'
+                '<path d="M9.4 16V8.4h3.3a2.2 2.2 0 0 1 0 4.4H9.4m3.2 0 2.6 3.2" stroke-width="1.9"/></svg>'),
+    Kind.GPU: ('<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="#6fb7e8" stroke-width="1.8" stroke-linejoin="round">'
+               '<path d="M2.5 4v16M2.5 6.5h19v10h-19M6 16.5V20h7v-3.5"/>'
+               '<circle cx="8.6" cy="11.5" r="2.5"/><circle cx="16" cy="11.5" r="2.5"/></svg>'),
+}
+WORK_NOTES = (
+    'Each number is the count of runs that a machine takes at the same time. 0 means that the machine takes no work of this kind.',
+    'On AWS and on a Mac, GPU runs also use the Rust count.',
+    'Until the new build queue is live, each Rust repository can use the full count.',
+)
 
 
-def local_card(registry: conf.ConfigRead, editable: Mapping[str, str]) -> str:
-    switches = local_switches(registry)
-    columns = tuple((role, switches[role]) for role in LocalRole if role in switches)
-    headings = ('Repository',
-                *(f'<span class="local-name" data-local-role="{role}">{local_icon(role)}{escape(switch.label)}</span>'
-                  + switch_control(SwitchGroup.LOCAL, switch.target, switch, registry) for role, switch in columns))
-    names = tuple(switch.target for _, switch in columns)
-    limits = {name: local_lanes(registry, name) for name in names}
-    repositories = dict.fromkeys(registry.value('repositories', str, default='').split())
-    for lanes in limits.values():
-        repositories.update(dict.fromkeys(lanes))
-    rows: list[str] = []
-    ordered = dict.fromkeys(name.removesuffix(GPU_TESTS) for name in repositories)
-    for repository in (key for name in ordered for key in (name, name + GPU_TESTS) if key in repositories):
-        gpu_tests = repository.endswith(GPU_TESTS)
-        base_repository = repository.removesuffix(GPU_TESTS)
-        label = base_repository + ' GPU tests' if gpu_tests else repository
-        cells: list[str] = []
-        for name in names:
-            configured_lanes = limits[name]
-            key = target_config.lane_key(name, base_repository, gpu_tests=gpu_tests)
-            cells.append(lane_box(configured_lanes.get(repository, target_config.ClosedLane()),
-                                  key=key if key in editable else '', label=f'{label} lanes on {name}',
-                                  switch=switch_id(SwitchGroup.LOCAL, name),
-                                  enabled=target_config.target_enabled(registry, name)))
-        rows.append(f'<tr><th scope="row">{escape(label)}</th>' + ''.join(f'<td>{cell}</td>' for cell in cells) + '</tr>')
-    return card('Local lanes', table(headings, ''.join(rows), table_class='local')
-                + '<p class="note">0 means no lane.</p>')
+def machine_icon(row: machine_work.Row) -> str:
+    """Draw the machine. A Mac shows its label in a small box."""
+    match row.place:
+        case Place.HOME:
+            drawing = '<svg aria-hidden="true"><use href="#machine-nixos"/></svg>'
+        case Place.MAC:
+            drawing = f'<svg aria-hidden="true"><use href="#machine-apple"/></svg><b aria-hidden="true">{escape(row.label)}</b>'
+        case Place.AWS:
+            drawing = '<svg class="cloud" aria-hidden="true"><use href="#machine-cloud"/></svg>'
+    return f'<span class="mach">{drawing}</span>'
+
+
+def work_cell(registry: conf.ConfigRead, settings: conf.ConfigRead, row: machine_work.Row, kind: Kind, *, enabled: bool) -> str:
+    box = lane_box(machine_work.count(registry, row, kind), key=f'work.{row.name}.{kind}' if row.keys[kind] else '',
+                   label=f'{kind.label} runs on {row.label}', enabled=enabled)
+    caps = machine_work.cap_keys(registry, kind) if row.place is Place.AWS else ()
+    amount = cap_box(registry, kind, before='Cap / hr', label=f'{row.label} {kind.label}') if caps else ''
+    limits = ''.join(real_limit_line(settings, key.removeprefix('cap.')) for key in caps)
+    return f'<td><span class="place">{box}{amount}</span>{limits}</td>'
+
+
+def work_note(text: str, *, data: str = '') -> str:
+    return f'<p class="note"{data}>{escape(text)}</p>'
+
+
+def row_notes(registry: conf.ConfigRead, row: machine_work.Row) -> list[str]:
+    """Render the notes that depend on the settings of a machine."""
+    notes: list[str] = []
+    if row.place is Place.MAC and machine_work.lane(registry, target_config.lane_key(row.name, machine_work.LINUX_REPOSITORY)):
+        notes.append(work_note(f'The tests of our own scripts on the {row.label} have no count here.'))
+    if row.place is Place.AWS and row.keys[Kind.RUST]:
+        names = machine_work.repositories(registry, row, Kind.RUST)
+        notes.append(work_note(f'The Rust count on {row.label} is for {names}.', data=' data-rust-repositories'))
+    if row.place is Place.AWS and {key.split('.')[1] for key in row.keys[Kind.GPU]} & {*target_config.pinned_target_names(registry)}:
+        notes.append(work_note(f'GPU tests on {row.label} also need the permission of a producer.'))
+    return notes
+
+
+def work_card(registry: conf.ConfigRead, settings: conf.ConfigRead) -> str:
+    """Show the count of runs of each kind of work on each machine."""
+    rendered: list[str] = []
+    notes = [work_note(note) for note in WORK_NOTES]
+    for row in machine_work.rows(registry):
+        notes += row_notes(registry, row)
+        enabled = machine_work.switched_on(registry, row)
+        toggle = setting_controls.switch(row.label, on=enabled,
+            binding=setting_controls.SwitchData(setting_controls.SwitchHook.MACHINE_SETTING, row.name))
+        cells = ''.join(work_cell(registry, settings, row, kind, enabled=enabled) for kind in Kind)
+        rendered.append(f'<tr><th scope="row"><span class="local-name" data-local-role="{row.place}">{machine_icon(row)}{escape(row.label)}</span></th>'
+                        + f'<td>{toggle}</td>{cells}</tr>')
+    headings = ('Machine', 'Enabled', *(f'<span class="work">{WORK_ICONS[kind]}{kind.label}</span>' for kind in Kind))
+    trial = cap_box(settings, machine_work.TRIAL, before='AWS trial run: cap / hr', label='AWS trial run')
+    return card('Machines and work', table(headings, ''.join(rendered), table_class='works')
+                + ''.join(notes) + f'<div class="trial">{trial}</div>', extra_class=' work-card')
 
 
 def machine_card(key: ListName, rows: tuple[ListedType, ...], grants: AssignedGrants,
@@ -715,10 +670,9 @@ def render(directory: Path, *, now: float | None = None,
     except conf.Unusable as error:
         lists = {}
         notice = f'<p class="note">{escape(str(error))}</p>'
-    editable = console_tune.editable_lanes(registry)
     settings = aws_machines.read_configuration()
     hana_unused = hana_unused_types(settings)
-    content = (usage_card(registry, settings, editable) + local_card(registry, editable)
+    content = (work_card(registry, settings)
                + ''.join(machine_card(key, lists.get(key, ()), grants, spot.quotes, task_rows, hana_unused) for key in ListName))
     icons = ''.join(f'<template data-kind="{kind}">{kind_icon(kind)}</template>' for kind in instance_catalog.Kind)
     body = (f'<style>{setting_controls.STYLE}{STYLE}</style>{machine_symbols()}{icons}'
@@ -755,27 +709,30 @@ main.machines { max-width:none; margin:0; padding:22px 32px 18px; overflow-wrap:
 .machines .lane[inert] { opacity:.5; }
 .machines .lane > span, .machines .lane > button:disabled { opacity:.55; }
 .machines .lane > button:not(:disabled) { cursor:pointer; }
-.machines .usage :is(td, th) { height:43px; }
-.machines .usage th:first-child { width:32%; }
-.machines .usage th:nth-child(2) { width:12%; }
-.machines .usage th:nth-child(3) { width:19%; }
-.machines .usage th:nth-child(4) { width:24%; }
-.machines .usage th:nth-child(5) { width:13%; }
-.machines .usage :is(th,td):nth-child(4) { text-align:right; }
-.machines .setting-amount { justify-content:flex-end; white-space:nowrap; font-size:.75rem; gap:4px 7px; }
+.machine-grid .work-card { grid-column:1/-1; overflow-x:auto; }
+.machines .works { min-width:860px; }
+.works th:nth-child(1) { width:15%; } .works th:nth-child(2) { width:10%; } .works th:nth-child(n+3) { width:25%; }
+.machines .works :is(th,td) { height:46px; }
+.work-card .note+.note { margin-top:4px; }
+.work-card .trial { margin-top:10px; }
+.work { display:flex; align-items:center; gap:8px; font-size:1rem; color:var(--ink); }
+.work svg { width:22px; height:22px; flex:none; }
+.place { display:flex; flex-wrap:wrap; align-items:center; gap:4px 18px; }
+.machines .setting-amount { flex-wrap:nowrap; align-items:center; white-space:nowrap; font-size:.8rem; gap:7px; }
 .machines .setting-amount span:empty { display:none; }
-.machines .setting-amount-box { padding:3px 7px; font-size:.875rem; border-radius:5px; }
-.machines .setting-amount input { font-size:inherit; width:4.8ch; text-align:right; }
+.machines .setting-amount-box { padding:3px 7px; font-size:.875rem; font-weight:600; border-radius:5px; }
+.machines .setting-amount input { font:inherit; width:4.8ch; text-align:right; }
 .machines .note[data-real-limit] { display:block; margin:3px 0 0; }
 .machines .note[data-real-limit]:empty { display:none; }
-.machines .local tbody :is(th,td) { padding-block:1px; }
-.machines .local th:first-child { width:30%; }
-.local-name { display:flex; align-items:center; gap:6px; white-space:nowrap; margin-bottom:3px; }
-.local-icon { position:relative; display:inline-flex; width:23px; height:22px; align-items:center; }
-.local-icon svg { width:20px; height:20px; }
-.local-icon svg.local-badge { position:absolute; right:0; bottom:0; width:12px; height:12px; }
+.local-name { display:flex; align-items:center; gap:6px; white-space:nowrap; font-size:1rem; }
 .local-name[data-local-role=home] { color:#b79ae9; }
-.local-name:is([data-local-role=native],[data-local-role=guest]) { color:#b2cb72; }
+.local-name[data-local-role=native] { color:#b2cb72; }
+.local-name[data-local-role=aws] { color:#d8a476; }
+.mach { position:relative; display:inline-flex; width:32px; height:26px; flex:none; }
+.mach svg { width:24px; height:24px; }
+.mach .cloud { fill:none; stroke:currentColor; stroke-width:1.9; stroke-linejoin:round; }
+.mach b { position:absolute; right:0; bottom:0; padding:0 2px; border:1px solid #b2cb72; border-radius:3px;
+ background:#161b10; color:#dcebb0; font:700 9px/11px system-ui,sans-serif; }
 .machines .prices :is(td,th) { height:32px; }
 .prices th:nth-child(1) { width:21%; } .prices th:nth-child(2) { width:11%; }
 .prices th:nth-child(3) { width:9%; } .prices th:nth-child(4) { width:19%; }
@@ -844,7 +801,7 @@ SCRIPT = latest_save.SCRIPT + r'''
  let limitRequest = 0;
 
  function notice(item,text) {
-  const cell = item.closest('td,th,.list-actions');
+  const cell = item.closest('td,th,.list-actions,.trial');
   let output = cell.querySelector('.save-error');
   if (!text) {
    output?.remove();
@@ -865,9 +822,16 @@ SCRIPT = latest_save.SCRIPT + r'''
   return new DOMParser().parseFromString(await response.text(),'text/html');
  }
 
- // The server finds the real limits. Each save that can change them reads them again.
- async function refreshRealLimits(control) {
+ // Give the number of the last save of a lane. NaN equals no number, so a lane with an open save never matches.
+ function settled(lane) {
+  const edit = edits.get(lane.dataset.lane);
+  return edit?.open ? NaN : edit?.press ?? 0;
+ }
+
+ // The server finds the real limits, the repositories of the Rust count and each GPU count that uses it. Each save that can change them reads them again.
+ async function refreshShared(control) {
   const request = ++limitRequest;
+  const lanes = [...page.querySelectorAll('[data-lane]')].map(lane => [lane,settled(lane)]);
   try {
    const doc = await readPage();
    if (request !== limitRequest) return;
@@ -875,23 +839,34 @@ SCRIPT = latest_save.SCRIPT + r'''
     const updated = doc.querySelector('[data-real-limit="' + CSS.escape(line.dataset.realLimit) + '"]');
     line.textContent = updated?.textContent ?? '';
    }
+   const repositories = page.querySelector('[data-rust-repositories]');
+   if (repositories) repositories.textContent = doc.querySelector('[data-rust-repositories]')?.textContent ?? '';
+   for (const [lane,number] of lanes) {
+    const shown = doc.querySelector('[data-lane="' + CSS.escape(lane.dataset.lane) + '"]')?.dataset.shown;
+    // A save that started after this read has the newer value.
+    if (shown === undefined || settled(lane) !== number) continue;
+    const edit = edits.get(lane.dataset.lane);
+    if (edit) edit.saved(shown);
+    else showCount(lane,shown);
+   }
   } catch {
-   if (request === limitRequest) notice(control,'Refresh Machines to see the real limit.');
+   if (request === limitRequest) notice(control,'Refresh Machines to see the current values.');
   }
  }
 
  // The saves of this page go one at a time. A newer choice replaces a waiting one of the same setting.
  function save(key,value,control,stored,show,fields,afterSave) {
   if (!edits.has(key)) {
-   const edit = {control,press:0};
+   const edit = {control,press:0,open:0};
    const choose = pageLatestSave({
     saved:stored, show, failed:error => notice(edit.control,error.message),
     async send(next) {
      const press = ++edit.press;
+     edit.open++;
      const request = pending.then(() => press === edit.press
       ? requestSettingSave({page:'machines',...fields(next,stored)}) : {result:{replaced:true}});
      pending = request.catch(() => {});
-     const {response,result} = await request;
+     const {response,result} = await request.finally(() => { edit.open--; });
      if (result.replaced) return result;
      if (typeof result.live_value === 'string') {
       stored = result.live_value;
@@ -904,6 +879,10 @@ SCRIPT = latest_save.SCRIPT + r'''
     }
    });
    edit.choose = choose;
+   edit.saved = value => {
+    stored = value;
+    choose.saved(value);
+   };
    edits.set(key,edit);
   }
   const edit = edits.get(key);
@@ -912,17 +891,18 @@ SCRIPT = latest_save.SCRIPT + r'''
   edit.choose(value);
  }
 
+ function showCount(lane,current) {
+  const input = lane.querySelector('input');
+  if (!input.dirty) input.value = current;
+  lane.dataset.shown = current;
+  lane.querySelector('[data-step="-1"]').disabled = current === '0';
+ }
+
  function laneEdit(lane,value) {
   const key = lane.dataset.lane;
   delete lane.querySelector('input').dirty;
-  save(key,value,lane,lane.dataset.shown,current => {
-   for (const cell of page.querySelectorAll('[data-lane="' + CSS.escape(key) + '"]')) {
-    const input = cell.querySelector('input');
-    if (!input.dirty) input.value = current;
-    cell.dataset.shown = current;
-    cell.querySelector('[data-step="-1"]').disabled = current === '0';
-   }
-  },(value,shown_value) => ({key,value,shown_value}));
+  save(key,value,lane,lane.dataset.shown,current => showCount(lane,current),
+   (value,shown_value) => ({key,value,shown_value}),key.endsWith('.rust') ? refreshShared : undefined);
  }
 
  function switchEdit(button,row,list) {
@@ -935,17 +915,12 @@ SCRIPT = latest_save.SCRIPT + r'''
    const on = current === 'on';
    button.ariaChecked = String(on);
    if (id) {
-    for (const other of page.querySelectorAll('[data-switch]')) {
-     if (other.dataset.switch === id) other.ariaChecked = button.ariaChecked;
-    }
-    for (const lane of page.querySelectorAll('[data-owner]')) {
-     if (lane.dataset.owner === id) lane.inert = !on;
-    }
+    for (const lane of button.closest('tr').querySelectorAll('.lane')) lane.inert = !on;
    } else if (button.closest('[data-disable-when-off]')) {
     button.disabled = !on;
    }
   },(value,shown_value) => id ? {key,value,shown_value} : {key:value + '.' + list.dataset.list,value:key},
-  id ? undefined : refreshRealLimits);
+  id ? undefined : refreshShared);
  }
 
  function listAction(action,list,name,fromSearch = false) {
@@ -984,7 +959,7 @@ SCRIPT = latest_save.SCRIPT + r'''
      if (saved) {
       edits.delete(name);
       row.remove();
-      void refreshRealLimits(add);
+      void refreshShared(add);
      }
      else throw new Error(result.reason);
     } else {
@@ -1149,7 +1124,7 @@ SCRIPT = latest_save.SCRIPT + r'''
    delete amount.dirty;
    save(key,value,amount,amount.defaultValue,current => {
     if (!amount.dirty) amount.value = current;
-   },value => ({key,value}),amount.closest('td').querySelector('[data-real-limit]') ? refreshRealLimits : undefined);
+   },value => ({key,value}),amount.closest('td')?.querySelector('[data-real-limit]') ? refreshShared : undefined);
   } else if (amount.matches('[data-lane] input')) {
    laneEdit(amount.closest('[data-lane]'),amount.value.trim());
   }

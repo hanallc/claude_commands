@@ -51,7 +51,7 @@ from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXT
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     for_you_page, console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
-    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_receipts, send_hold, serve, settings_page, studio_page,
+    list_page, machines_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -2777,32 +2777,34 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         self.assertIn('"code": "AuthFailure"', page.read_text())
         self.assertIn('"quota_amounts": {"standard": {"us-east-2": 256}', page.read_text())
 
-    def test_machines_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
+    def test_machines_tune_saves_only_existing_controls_and_returns_the_live_value(self) -> None:
         document = "build_targets"
         config = conf.path(document)
         key = "lanes.natedev.hana.gpu_tests"
         cloud_key = "lanes.claude-aws.claude_commands"
-        initial = f"# whole: 1..\n{key}=4\n# whole: 1..\n{cloud_key}=8\n"
+        initial = ("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                   + f"# whole: 1..\n{key}=4\n# whole: 1..\n{cloud_key}=8\n")
         _ = config.write_text(initial, encoding="utf-8")
         self.addCleanup(config.unlink, missing_ok=True)
         origin = f"http://127.0.0.1:{self.port}"
 
         def save(args: tuple[str, ...], **_options: object) -> subprocess.CompletedProcess[str]:
-            if args[5] == "5":
-                return subprocess.CompletedProcess(args, console_tune.BuildSaveExit.CONFLICT, stdout="3 123.0")
+            if args[-1] == "5":
+                return subprocess.CompletedProcess(args, console_tune.BuildSaveExit.CONFLICT, stdout="")
             _ = config.write_text(initial.replace(f"{key}=4", f"{key}=3"), encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, stdout="")
 
-        form = {"page": "machines", "key": key, "value": "3", "shown_value": "4"}
+        form = {"page": "machines", "key": "work.natedev.gpu", "value": "3", "shown_value": "4"}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(machines_page, "state_directory", return_value=self.root / "aws-state"),
               patch.object(subprocess, "run", side_effect=save) as publish):
             reply = self.request(console_tune.PAGE_PATH)
             self.assertEqual(reply.status, 200)
             token = cast(dict[str, str], json.loads(reply.body))["token"]
             for fields, expected in ((form, 403), ({**form, "token": token, "value": "0"}, 400),
-                    ({**form, "token": token, "key": "max_runs.natedev.bevy_brp"}, 400),
-                    ({**form, "token": token, "key": "lanes.natedev.bevy_brp"}, 400),
-                    ({**form, "token": token, "key": "gpu_test_slots"}, 400),
+                    ({**form, "token": token, "key": "work.other.gpu"}, 400),
+                    ({**form, "token": token, "key": "work.natedev.rust"}, 400),
+                    ({**form, "token": token, "key": key}, 400),
                     ({**form, "token": token, "key": "gpu_test_repositories"}, 400)):
                 status, _ = self.post(console_tune.PAGE_PATH, urlencode(fields), origin=origin)
                 self.assertEqual(status, expected)
@@ -2814,14 +2816,17 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertIsInstance(result["live_read_at"], float)
             publish.assert_called_once()
             self.assertEqual(publish.call_args.args[0],
-                             (*console_tune.CONSOLE_TUNE, "--build-limit", "--", key, "3", "4"))
-            stale = {**form, "token": token, "value": "5"}
-            status, body = self.post(console_tune.PAGE_PATH, urlencode(stale), origin=origin)
-            self.assertEqual(status, 409)
-            conflict = cast(dict[str, object], json.loads(body))
-            self.assertEqual(conflict["live_value"], "3")
-            self.assertIsInstance(conflict["live_read_at"], float)
-            self.assertEqual(publish.call_count, 2)
+                             (*console_tune.CONSOLE_TUNE, console_tune.MACHINE_SETTINGS, "--", document, key, "4", "3"))
+            # The page shows an old value, or the journal finds another writer after the check of the shown value.
+            for shown, calls in (("4", 1), ("3", 2)):
+                with self.subTest(shown=shown):
+                    stale = {**form, "token": token, "value": "5", "shown_value": shown}
+                    status, body = self.post(console_tune.PAGE_PATH, urlencode(stale), origin=origin)
+                    self.assertEqual(status, 409)
+                    conflict = cast(dict[str, object], json.loads(body))
+                    self.assertEqual(conflict["live_value"], "3")
+                    self.assertIsInstance(conflict["live_read_at"], float)
+                    self.assertEqual(publish.call_count, calls)
             self.assertIn(f"{key}=3", config.read_text())
             self.assertIn(f"{cloud_key}=8", config.read_text())
 
@@ -2830,9 +2835,9 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         origin = f"http://127.0.0.1:{self.port}"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(settings_page, "undo_seconds", return_value=30),
-              patch.object(console_tune, "save") as save):
+              patch.object(console_tune, "save") as save, patch.object(machines_page, "save") as machines_save):
             token = self.server.new_item_token
-            lane = {"page": "machines", "key": "lanes.natedev.hana", "shown_value": "4", "value": "3", "token": token}
+            lane = {"page": "machines", "key": "work.natedev.rust", "shown_value": "4", "value": "3", "token": token}
             setting = {"page": "settings", "key": "github_unlock_days", "value": "7", "token": token}
             status, _ = self.post(path, urlencode(lane), origin=origin,
                                   headers={send_hold.REPLAY_HEADER: "1", send_hold.REPLAY_PROOF_HEADER: "wrong"})
@@ -2844,6 +2849,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     self.assertEqual(status, 400, body)
                     self.assertIn(b"This setting has no Undo.", body)
             save.assert_not_called()
+            machines_save.assert_not_called()
 
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"

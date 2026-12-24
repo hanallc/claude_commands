@@ -196,6 +196,9 @@ Tune accepts a hex value such as `#af875f`.
 It refuses a `#` after whitespace and refuses outer whitespace.
 `scripts/lib/live_settings.py` writes the value live on natedev before any Git step.
 It records the change in `$XDG_STATE_HOME/live-settings/waiting.json` under a lock.
+`stage_saves` saves several keys of one file in one step with one save order. `stage_save` uses it for one key.
+If the file write fails, the earlier journal returns and no key changes. After a stop between the two writes, the next restore applies all keys.
+The Mac command takes all key and value pairs of a save and also writes all or none. A newer Save of one key stays.
 `/tune` starts the readers from `config/live_settings.conf` after the natedev write.
 It starts each reader in a transient systemd user service and prints the start result.
 `/tune` then writes the value live on the Mac over ssh.

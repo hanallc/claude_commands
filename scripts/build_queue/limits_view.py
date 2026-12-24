@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from scripts.build_targets import target_config
-from scripts.lib import conf, machines
+from scripts.lib import conf
 
 
 LANE_SETTINGS_DOCUMENT = "build_targets"
@@ -57,18 +57,18 @@ def editable_lane_count(value: str) -> str:
     raise ValueError("Enter a nonnegative whole number for the lane limit.")
 
 
-def local_targets(config: conf.ConfigRead) -> dict[LocalRole, str]:
-    """Resolve the local targets from the registry."""
-    names: dict[LocalRole, str] = {}
-    for target in target_config.read_targets(configuration=config, purpose=target_config.RegistryRead.PLACEMENT):
-        if isinstance(target, target_config.LocalTarget):
-            names[LocalRole.HOME] = target.name
-        elif target.platform == "macos" and (target.settings.stem == "mac_test" or any(
-                row.alias == target.name and row.platform == "darwin" for row in machines.workstations())):
-            names[LocalRole.NATIVE] = target.name
-        elif target_config.is_gate_guest(target, inspect_settings=False):
-            names[LocalRole.GUEST] = target.name
-    return names
+def local_role(target: target_config.Target) -> LocalRole | None:
+    """Tell the home machine, a native Mac and a Linux guest apart from the other targets."""
+    if isinstance(target, target_config.LocalTarget):
+        return LocalRole.HOME
+    if target.platform == "macos":
+        return LocalRole.NATIVE
+    return LocalRole.GUEST if target_config.is_gate_guest(target) else None
+
+
+def lane_keys(config: conf.ConfigRead, target: str) -> list[str]:
+    """Return the lane keys of a target without the host overrides."""
+    return [key for key in config.keys() if re.fullmatch(rf"lanes\.{re.escape(target)}\.[a-z0-9][a-z0-9_-]*(?:\.gpu_tests)?", key)]
 
 
 def lane_settings(config: conf.ConfigRead) -> dict[str, str]:
@@ -76,16 +76,15 @@ def lane_settings(config: conf.ConfigRead) -> dict[str, str]:
     entries = config.settings
     if not isinstance(entries, dict):
         return {}
-    targets = {LocalRole.HOME: "natedev", LocalRole.NATIVE: "mac", LocalRole.GUEST: "mac-linux"}
+    names = ["natedev", "mac", "mac-linux"]
     if "targets" in entries:
         try:
-            targets.update(local_targets(config))
+            names += [target.name for target in target_config.read_targets(
+                configuration=config, purpose=target_config.RegistryRead.PLACEMENT) if local_role(target) is not None]
         except conf.Unusable:
             pass
-    names = "|".join(re.escape(target) for target in targets.values())
-    keys = [key for key in entries if re.fullmatch(rf"lanes\.(?:{names})\.[a-z0-9][a-z0-9_-]*", key)]
-    keys += [target_config.lane_key(targets[LocalRole.HOME], "hana", gpu_tests=True),
-             "lanes.claude-aws.claude_commands", "lanes.hana-gpu.hana.gpu_tests"]
+    keys = [key for name in dict.fromkeys(names) for key in lane_keys(config, name)]
+    keys += ["lanes.claude-aws.claude_commands", "lanes.hana-gpu.hana.gpu_tests"]
     settings: dict[str, str] = {}
     for key in keys:
         if key in entries and conf.host_override(entries, key) is None:

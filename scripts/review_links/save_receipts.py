@@ -12,7 +12,7 @@ from typing import cast
 from urllib.parse import parse_qsl, urlsplit
 
 from scripts.alerts import registry, switch
-from scripts.build_queue import admission_state, admission_wire, kill_action, limits_view
+from scripts.build_queue import admission_state, admission_wire, kill_action
 from scripts.buildlog import store
 from scripts.for_you.action import ActionNotFound, ActionStore
 from scripts.lib import autocompact, conf, live_settings, models_registry, user_zone
@@ -723,25 +723,18 @@ def _clear(card: str) -> Receipt:
 
 def _setting(fields: dict[str, str]) -> Receipt:
     page, key, value = fields["page"], fields["key"], fields["value"]
-    if page == machines_page.PAGE and not key.startswith(("lanes.", "switch.")):
-        applied = machines_page.save_applied(key, value, machines_page.state_directory())
-        return Done({"state": "saved", "live_value": None}) if applied else NotDone()
     if page == machines_page.PAGE:
-        registry = conf.read(limits_view.LANE_SETTINGS_DOCUMENT)
-        if key.startswith("switch."):
-            key = f"enabled.{machines_page.switch_targets(registry)[key.removeprefix('switch.')]}"
-        live = console_tune.build_setting_value(registry, key)
-        expected = console_tune.build_value_reader(key)(value)
-    else:
-        setting = console_tune.SETTINGS.get((page, key))
-        if setting is None:
+        if not machines_page.save_applied(key, value, machines_page.state_directory()):
             return NotDone()
-        checked = setting.validate(value)
-        if isinstance(checked, console_tune.Refused):
-            return NotDone()
-        expected = format(checked, "f")
-        live = conf.read(setting.document).text(key)
-    return Done({"state": "saved", "live_value": live}) if live == expected else NotDone()
+        return Done({"state": "saved", "live_value": machines_page.live_value(key)})
+    setting = console_tune.SETTINGS.get((page, key))
+    if setting is None:
+        return NotDone()
+    checked = setting.validate(value)
+    if isinstance(checked, console_tune.Refused):
+        return NotDone()
+    live = conf.read(setting.document).text(key)
+    return Done({"state": "saved", "live_value": live}) if live == format(checked, "f") else NotDone()
 
 
 def _preference(root: Path, fields: dict[str, str]) -> Receipt:

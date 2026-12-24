@@ -41,7 +41,7 @@ from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, 
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.save_receipts import Done, NotDone, Partly
 from scripts.review_links.server_test_support import started_review_server
-from scripts.review_links.test_console_tune import publish_fixture_limit
+from scripts.review_links.test_console_tune import publish_fixture_changes
 from scripts.review_links.test_images import ImagesFixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.message import send_result
@@ -1210,18 +1210,18 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         accounts = directory / "accounts.conf"
         targets = directory / "build_targets.conf"
         _ = accounts.write_text("github_unlock_days=2\n")
-        _ = targets.write_text("# whole: 0..\nlanes.mac-linux.hana=1\n")
+        _ = targets.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n# whole: 0..\nlanes.natedev.hana=1\n")
 
         def publish(document: str, key: str, value: str, **_options: str) -> console_tune.Saved:
             _ = conf.path(document).write_text(f"{key}={value}\n")
             return console_tune.Saved()
 
-        with (patch.dict(os.environ, {**env, "CONF_DIR": str(directory)}),
-              patch.object(live_settings, "start_readers"), patch.object(live_settings, "write_mac"),
-              patch.object(console_tune, "publish_build_limit", publish_fixture_limit),
+        with (patch.dict(os.environ, {**env, "CONF_DIR": str(directory), "BUILD_TARGETS_STATE_DIR": str(directory / "targets")}),
+              patch.object(live_settings, "start_readers"), patch.object(live_settings, "write_mac_values"),
+              patch.object(console_tune, "publish_changes", publish_fixture_changes),
               patch.object(console_tune, "publish_setting", publish)):
             for page, key, value, source in (("settings", "github_unlock_days", "7", accounts),
-                                             ("machines", "lanes.mac-linux.hana", "2", targets)):
+                                             ("machines", "work.natedev.rust", "2", targets)):
                 with self.subTest(page=page):
                     fields = dict(page=page, key=key, value=value, token=self.server.new_item_token)
                     if page == "machines":

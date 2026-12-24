@@ -6,8 +6,9 @@ try:
 except FileNotFoundError:
     pass
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
 import json
@@ -20,7 +21,7 @@ import tempfile
 from typing import Literal, NamedTuple
 
 from scripts.lib import conf, mac_wake, main_publish, main_push_lock, models_registry
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
 from scripts.lib.main_publish import start_readers as start_readers
 from scripts.lib.waiting_rows import (
     CLI_TIER_LIMIT, NAMED_ROWS, ORDER_PATH, AcceptedSave, LockedJournal, SaveAction, SaveOrders,
@@ -64,6 +65,17 @@ class InheritedCliTier(Enum):
 @dataclass(frozen=True)
 class CliTierSetting:
     value: str | InheritedCliTier
+
+
+type Setting = ExistingSetting | NewModelColor | NamedRow | CliTierSetting
+
+
+@dataclass(frozen=True)
+class StagedSaves:
+    """The old value of each changed key and the one order recorded for all new values."""
+
+    replaced_values: Mapping[str, str]
+    order: int
 
 
 @dataclass(frozen=True)
@@ -130,37 +142,63 @@ def editable_setting(stem: str, key: str, value: str, *, accepted: bool = False,
 def write_live(stem: str, key: str, value: str, *, accepted: bool = False) -> str:
     """Write one value now and return the value it replaced, if any."""
     setting = editable_setting(stem, key, value, accepted=accepted)
-    return _write_setting(stem, key, value, setting)
-
-
-def _write_setting(stem: str, key: str, value: str, setting: ExistingSetting | NewModelColor | NamedRow) -> str:
     source = conf.path(stem)
-    if isinstance(setting, NewModelColor):
-        write_text_atomic(source, append_setting(source.read_text(encoding="utf-8"), key, value))
-        return ""
-    if isinstance(setting, NamedRow):
-        write_text_atomic(source, named_row(source.read_text(encoding="utf-8"), key, value))
-        return setting.value or ""
-    if setting.value != value:
-        write_text_atomic(source, replace_value(source.read_text(encoding="utf-8"), setting.line, value))
-    return setting.value
+    before = source.read_text(encoding="utf-8")
+    if (text := _setting_text(before, key, value, setting)) != before:
+        write_text_atomic(source, text)
+    return _replaced_value(setting)
+
+
+def _setting_text(source: str, key: str, value: str, setting: Setting, action: SaveAction = SaveAction.SET) -> str:
+    match setting:
+        case ExistingSetting():
+            return replace_value(source, setting.line, value) if setting.value != value else source
+        case NewModelColor():
+            return append_setting(source, key, value)
+        case NamedRow():
+            return named_row(source, key, value)
+        case CliTierSetting():
+            return cli_tier_text(source, key, value, action)
+
+
+def _replaced_value(setting: Setting) -> str:
+    value = None if isinstance(setting, NewModelColor) else setting.value
+    return value.value if isinstance(value, InheritedCliTier) else value or ""
 
 
 def stage_save(change: WaitingChange, *, describe: Callable[[str], str] | None = None) -> StagedSave | UnchangedSave:
     """Validate the requested value, then decide and issue its order under the lock."""
-    stem, value = change.stem, change.value
+    saved = stage_saves(change.stem, (change,), describe=None if describe is None else lambda _change, old: describe(old))
+    return saved if isinstance(saved, UnchangedSave) else StagedSave(saved.replaced_values[change.key], saved.order)
+
+
+def stage_saves(stem: str, changes: Sequence[WaitingChange], *,
+                check: Callable[[str, str], None] | None = None,
+                describe: Callable[[WaitingChange, str], str] | None = None) -> StagedSaves | UnchangedSave:
+    """Save several settings of one file in one step: all of them change, or none.
+
+    `check` gets each key with its live value, also when the value is already live. An error from it stops the whole save.
+    `describe` gives the message of each change from the live value.
+    """
     checkout = main_publish.checkout_of(conf.path(stem))
     with locked_journal(journal_path()) as pending:
         pending.restore(checkout, "HEAD")
-        setting = _editable_change(change)
-        current = None if isinstance(setting, NewModelColor) else setting.value
-        requested = InheritedCliTier.INHERITED if change.action == SaveAction.INHERIT else value
-        if current == requested:
+        rows: list[tuple[WaitingChange, Setting]] = []
+        for change in changes:
+            setting = _editable_change(change)
+            current = None if isinstance(setting, NewModelColor) else setting.value
+            previous = "<missing>" if current is None else _replaced_value(setting)
+            if check is not None:
+                check(change.key, previous)
+            if current == (InheritedCliTier.INHERITED if change.action == SaveAction.INHERIT else change.value):
+                continue
+            if describe is not None:
+                change = replace(change, message=describe(change, previous))
+            rows.append((change, setting))
+        if not rows:
             return UnchangedSave()
-        if describe is not None:
-            previous = "<missing>" if current is None else current
-            change = replace(change, message=describe(previous.value if isinstance(previous, InheritedCliTier) else previous))
-        return _record_save(pending, change, setting)
+        order = _record_saves(pending, stem, rows)
+        return StagedSaves({change.key: _replaced_value(setting) for change, setting in rows}, order)
 
 
 def _editable_change(change: WaitingChange) -> ExistingSetting | NewModelColor | NamedRow | CliTierSetting:
@@ -239,25 +277,44 @@ def stage_credit_use(label: str, enabled: bool, *,
         check_value_line(stem, key, value)
         conf.check(stem, key, value)
         change = WaitingChange(stem, key, value, describe(current, value))
-        saved = _record_save(pending, change, ExistingSetting(line, current))
-        return StagedCreditUse(value, saved.order)
+        return StagedCreditUse(value, _record_saves(pending, stem, [(change, ExistingSetting(line, current))]))
 
 
-def _record_save(pending: LockedJournal, change: WaitingChange,
-                 setting: ExistingSetting | NewModelColor | NamedRow | CliTierSetting) -> StagedSave:
-    """Record and apply a validated row change under the journal lock."""
-    stem, key, value = change.stem, change.key, change.value
+def _record_saves(pending: LockedJournal, stem: str, rows: Sequence[tuple[WaitingChange, Setting]]) -> int:
+    """Give one order to the validated changes of one file, then record and apply them under the journal lock."""
     order = pending.last_order + 1
-    _ = pending.accept(stem, key, AcceptedSave(order, value, action=change.action))
-    pending.changes.append(replace(change, save_order=order))
+    _write_rows(pending, stem,
+                [(change.key, setting, AcceptedSave(order, change.value, action=change.action)) for change, setting in rows],
+                waiting=[replace(change, save_order=order) for change, _ in rows])
+    return order
+
+
+def _write_rows(pending: LockedJournal, stem: str, rows: Sequence[tuple[str, Setting, AcceptedSave]],
+                *, waiting: Sequence[WaitingChange] = ()) -> None:
+    """Record all rows in the journal, then write the file one time.
+
+    After a stop between the two writes, the next restore applies all rows. After a failed file write, the earlier
+    journal returns, so no later restore applies a row of the failed save.
+    """
+    path = conf.path(stem)
+    source = text = path.read_text(encoding="utf-8")
+    before = deepcopy(pending)
+    # An existing setting has a line number from the unchanged file, so the rows that can move lines come last.
+    for key, setting, save in sorted(rows, key=lambda row: not isinstance(row[1], ExistingSetting)):
+        text = _setting_text(text, key, save.value, setting, save.action)
+        _ = pending.accept(stem, key, save)
+    pending.changes.extend(waiting)
     pending.save()
-    if isinstance(setting, CliTierSetting):
-        path = conf.path(stem)
-        text = path.read_text(encoding="utf-8")
-        write_text_atomic(path, cli_tier_text(text, key, value, change.action))
-        previous = setting.value
-        return StagedSave(previous.value if isinstance(previous, InheritedCliTier) else previous, order)
-    return StagedSave(_write_setting(stem, key, value, setting), order)
+    if text == source:
+        return
+    try:
+        write_text_atomic(path, text)
+    except AtomicDurabilityUnconfirmed:
+        # The file has all the new values, so the journal keeps them.
+        raise
+    except OSError:
+        before.save()
+        raise
 
 
 def _commit_row(checkout: Path, relative: str, change: WaitingChange, orders: SaveOrders, pending: LockedJournal) -> None:
@@ -414,10 +471,15 @@ class MacWriteSuperseded(StrEnum):
 
 def write_mac(stem: str, key: str, value: str, *, order: int) -> str | MacWriteSuperseded:
     """Write the value live on the Mac now; the Mac pull brings the commit later."""
+    return write_mac_values(stem, {key: value}, order=order)
+
+
+def write_mac_values(stem: str, values: Mapping[str, str], *, order: int) -> str | MacWriteSuperseded:
+    """Write all values of one save live on the Mac in one step."""
     from scripts.mac_test import mac_transport
 
-    arguments = [stem, key, value]
-    if conf.full_model_color_key(stem, key):
+    arguments = [stem, *(word for row in values.items() for word in row)]
+    if any(conf.full_model_color_key(stem, key) for key in values):
         arguments.insert(0, "--accepted-model-color")
     if stem == NAMED_ROWS:
         arguments.insert(0, CHECKED_ON_NATEDEV)
@@ -431,7 +493,7 @@ def write_mac(stem: str, key: str, value: str, *, order: int) -> str | MacWriteS
         return f"mac: not live yet ({reason}); the Mac pull brings it"
     if done.output.strip() == MacWriteSuperseded.NEWER_SAVE:
         return MacWriteSuperseded.NEWER_SAVE
-    return f"mac: live now: {key}={value}"
+    return "mac: live now: " + " ".join(f"{key}={value}" for key, value in values.items())
 
 
 def _seconds(key: str) -> int:
@@ -469,29 +531,33 @@ def main(arguments: list[str] | None = None) -> int:
     checked_on_natedev = argv[:1] == [CHECKED_ON_NATEDEV]
     if checked_on_natedev:
         argv = argv[1:]
-    if len(argv) != 3:
-        print(f"usage: live_settings.py [--accepted-model-color | {CHECKED_ON_NATEDEV}] <stem> <key> <value>",
+    if len(argv) < 3 or len(argv) % 2 == 0:
+        print(f"usage: live_settings.py [--accepted-model-color | {CHECKED_ON_NATEDEV}] <stem> <key> <value> [<key> <value> ...]",
               file=sys.stderr)
         return 2
     try:
-        stem, key, value = argv
+        stem, values = argv[0], dict(zip(argv[1::2], argv[2::2], strict=True))
         order = int(os.environ.get(SAVE_ORDER_ENV, "0"))
         if order < 0 or (order == 0 and platform.system() == "Darwin"):
             raise ValueError("the Mac needs a positive Save order from natedev")
         checkout = main_publish.checkout_of(conf.path(stem))
         with locked_journal(journal_path()) as pending:
             pending.restore(checkout, "HEAD")
-            current = pending.order(stem, key)
-            if order < current:
+            if all(order < pending.order(stem, key) for key in values):
                 print(MacWriteSuperseded.NEWER_SAVE)
-            elif not current or order > current:
+            rows: list[tuple[str, Setting, AcceptedSave]] = []
+            for key, value in values.items():
+                current = pending.order(stem, key)
+                if current and order <= current:
+                    # A newer Save of this key stays.
+                    continue
                 setting = editable_setting(stem, key, value, accepted=accepted, checked_on_natedev=checked_on_natedev)
                 if not order and not isinstance(setting, NewModelColor) and setting.value == value:
-                    return 0
+                    continue
                 base = tree_value(checkout, "HEAD", stem, key) if not order else None
-                _ = pending.accept(stem, key, AcceptedSave(order, value, base))
-                pending.save()
-                _ = _write_setting(stem, key, value, setting)
+                rows.append((key, setting, AcceptedSave(order, value, base)))
+            if rows:
+                _write_rows(pending, stem, rows)
     except (conf.InvalidKey, OSError, ValueError, main_publish.Refusal) as error:
         print(f"live_settings: {error}", file=sys.stderr)
         return 1

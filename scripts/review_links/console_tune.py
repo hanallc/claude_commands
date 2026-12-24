@@ -8,18 +8,18 @@ if __name__ == "__main__":
         pass
 
 import argparse
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import IntEnum
 from fractions import Fraction
+from itertools import batched
 import os
 from pathlib import Path
 import platform
 import re
 import subprocess
 import sys
-import time
 
 from scripts.build_queue import limits_view
 from scripts.build_targets import target_config
@@ -32,11 +32,12 @@ TUNE = (str(Path(__file__).resolve().parents[1] / "lib/py"),
         str(Path(__file__).resolve().parents[1] / "lib/tune.py"))
 CONSOLE_TUNE = (TUNE[0], str(Path(__file__).resolve()))
 CREDIT_USE = CONSOLE_TUNE
+MACHINE_SETTINGS = "--machine-settings"
 CHANGED_LIMIT = "The limit changed. Check the current value and try again."
 
 
 class BuildSaveExit(IntEnum):
-    """Exit codes for the Save command of a lane limit or a target switch."""
+    """Exit codes for the Save command of the Machines page."""
 
     SAVED = 0
     REFUSED = 2
@@ -107,10 +108,8 @@ class TuneOutcome:
     live_read_at: float | None = None
 
 
-def save(page: str, key: str, value: str, *, shown_value: str = "") -> TuneOutcome:
+def save(page: str, key: str, value: str) -> TuneOutcome:
     """Check the registered setting, publish it, and read its live value."""
-    if page == MACHINES_PAGE and key.startswith(("lanes.", "enabled.")):
-        return save_lane(key, value, shown_value)
     if (setting := SETTINGS.get((page, key))) is None:
         reason = "This page cannot change that setting."
         return TuneOutcome(Refused(reason), conf.UnavailableValue(reason))
@@ -123,35 +122,6 @@ def save(page: str, key: str, value: str, *, shown_value: str = "") -> TuneOutco
     if isinstance(live, conf.RecoveredValue):
         live = conf.UnavailableValue(live.reason)
     return TuneOutcome(result, live)
-
-
-def save_lane(key: str, value: str, shown_value: str) -> TuneOutcome:
-    """Validate the form and report the result of the journal Save."""
-    document = limits_view.LANE_SETTINGS_DOCUMENT
-    read_at = time.time()
-    current_value = build_setting_value(conf.read(document), key)
-    if current_value is None:
-        reason = "The live limit is unavailable or this page cannot change it."
-        return TuneOutcome(Refused(reason), conf.UnavailableValue(reason))
-    live = conf.UsableLiveValue(current_value)
-    convert = build_value_reader(key)
-    try:
-        _ = convert(shown_value)
-    except ValueError:
-        return TuneOutcome(Refused("Send the limit shown on the Machines page."), live, read_at)
-    try:
-        value = convert(value)
-        _ = live_settings.editable_setting(document, key, value)
-    except (OSError, ValueError) as error:
-        return TuneOutcome(Refused(str(error)), live, read_at)
-    result = publish_build_limit(key, value, shown_value)
-    if isinstance(result, BuildLimitChanged):
-        return TuneOutcome(SaveConflict(CHANGED_LIMIT), conf.UsableLiveValue(result.value), result.read_at)
-    read_at = time.time()
-    current = conf.read(document).origin(key, convert)
-    if isinstance(current, conf.RecoveredValue):
-        current = conf.UnavailableValue(current.reason)
-    return TuneOutcome(result, current, read_at)
 
 
 def editable_lanes(config: conf.ConfigRead) -> dict[str, str]:
@@ -194,66 +164,79 @@ def publish_machine_setting(document: str, key: str, value: str, words: str) -> 
                            user_words=f"{words} on the Machines page")
 
 
-def build_value_reader(key: str) -> Callable[[str], str]:
-    return limits_view.switch_value if key.startswith("enabled.") else limits_view.editable_lane_count
+@dataclass(frozen=True)
+class SettingChange:
+    """One key that a save must write, with the value that the user saw."""
+
+    key: str
+    old: str
+    new: str
+
+    def words(self) -> str:
+        group, _, name = self.key.partition(".")
+        match group:
+            case "enabled":
+                return f"Switch {name} {self.new}"
+            case "lanes":
+                return f"Set the {name} lane limit to {self.new}"
+            case "cap":
+                return f"Set {self.key} to {self.new} USD per hour"
+            case _:
+                return f"Set {self.key} to {self.new}"
 
 
-class BuildLimitChanged(Exception):
-    """The journal found a different limit from the one the user saw."""
-
-    def __init__(self, value: str, read_at: float) -> None:
-        super().__init__(CHANGED_LIMIT)
-        self.value: str = value
-        self.read_at: float = read_at
+def stored_spelling(key: str, value: str) -> str:
+    """Check the form of a switch or a lane limit and give its stored spelling."""
+    if key.startswith("enabled."):
+        return limits_view.switch_value(value)
+    return limits_view.editable_lane_count(value) if key.startswith("lanes.") else value
 
 
-def stage_build_limit(key: str, value: str, shown_value: str) -> None:
-    """Compare the displayed value at the journal and publish the accepted change."""
-    document = limits_view.LANE_SETTINGS_DOCUMENT
-    convert = build_value_reader(key)
+def same_value(key: str, left: str, right: str) -> bool:
+    if key.startswith("cap."):
+        return conf.decimal(left) == conf.decimal(right)
+    return stored_spelling(key, left) == stored_spelling(key, right)
 
-    value = convert(value)
 
-    def check_displayed(current: str) -> None:
-        observed, displayed = convert(current), convert(shown_value)
-        if (observed != displayed if key.startswith("enabled.") else int(observed) != int(displayed)):
-            raise BuildLimitChanged(current, time.time())
+class SettingChanged(Exception):
+    """The journal found a different value from the one the user saw."""
 
-    def describe(current: str) -> str:
-        # The journal calls this before it records a change, while it holds the lock.
-        check_displayed(current)
-        action = (f"Switch {key.removeprefix('enabled.')} {value}" if key.startswith("enabled.")
-                  else f"Set the {key.removeprefix('lanes.')} lane limit to {value}")
-        return (f"{tune.SUBJECT}{document}): {key} {current} -> {value}\n\n"
+
+def stage_changes(document: str, changes: Sequence[SettingChange]) -> None:
+    """Compare each displayed value at the journal, then save all changes in one step."""
+    changes = [replace(change, new=stored_spelling(change.key, change.new)) for change in changes]
+    by_key = {change.key: change for change in changes}
+
+    def check_displayed(key: str, current: str) -> None:
+        # The journal calls this for each key before it records a change, while it holds the lock.
+        if not same_value(key, current, by_key[key].old):
+            raise SettingChanged(CHANGED_LIMIT)
+
+    def describe(row: live_settings.WaitingChange, current: str) -> str:
+        change = by_key[row.key]
+        return (f"{tune.SUBJECT}{document}): {change.key} {current} -> {change.new}\n\n"
                 "The user changed this setting on Machines.\n\n"
-                f"User-Approved: {action} on the Machines page\n"
+                f"User-Approved: {change.words()} on the Machines page\n"
                 f"Changed-By: {tune.ON_THE_CONSOLE}")
 
-    saved = live_settings.stage_save(live_settings.WaitingChange(document, key, value, ""), describe=describe)
+    saved = live_settings.stage_saves(
+        document, [live_settings.WaitingChange(document, change.key, change.new, "") for change in changes],
+        check=check_displayed, describe=describe)
     if isinstance(saved, live_settings.UnchangedSave):
-        # The journal confirmed that the requested value was already live.
-        check_displayed(value)
         return
     _ = live_settings.start_readers(document)
-    _ = live_settings.write_mac(document, key, value, order=saved.order)
+    _ = live_settings.write_mac_values(document, {key: by_key[key].new for key in saved.replaced_values}, order=saved.order)
 
 
-def publish_build_limit(key: str, value: str, shown_value: str) -> Saved | SaveFailed | BuildLimitChanged:
-    command = (*CONSOLE_TUNE, "--build-limit", "--", key, value, shown_value)
+def publish_changes(document: str, changes: Sequence[SettingChange]) -> Saved | SaveConflict | SaveFailed:
+    """Save all changes of one control of the Machines page in one step."""
+    command = (*CONSOLE_TUNE, MACHINE_SETTINGS, "--", document,
+               *(word for change in changes for word in (change.key, change.old, change.new)))
     try:
         done = subprocess.run(command, capture_output=True, text=True, check=False)
     except OSError as error:
         return SaveFailed(" ".join(str(error).split()))
-    if done.returncode == BuildSaveExit.CONFLICT:
-        observed = done.stdout.split()
-        if len(observed) == 2:
-            try:
-                value = build_value_reader(key)(observed[0])
-                read_at = float(observed[1])
-            except ValueError:
-                return SaveFailed("The journal did not report the current limit and read time.")
-            return BuildLimitChanged(value, read_at)
-    return _publish_result(done)
+    return SaveConflict(CHANGED_LIMIT) if done.returncode == BuildSaveExit.CONFLICT else _publish_result(done)
 
 
 def _live_decimal(value: str) -> str:
@@ -295,8 +278,8 @@ def main(arguments: list[str] | None = None) -> int:
 
     refuse_overrides(Path(__file__), "review_links/console_tune.py")
     argv = sys.argv[1:] if arguments is None else arguments
-    if argv[:1] == ["--build-limit"]:
-        return build_limit_main(argv)
+    if argv[:1] == [MACHINE_SETTINGS]:
+        return machine_settings_main(argv)
     parser = argparse.ArgumentParser(description=main.__doc__)
     _ = parser.add_argument("credit_use_for", metavar="account")
     _ = parser.add_argument("value", choices=("on", "off"))
@@ -324,28 +307,26 @@ def main(arguments: list[str] | None = None) -> int:
         return 2
 
 
-def build_limit_main(argv: list[str]) -> int:
-    """Publish a lane limit on the machine that owns the journal."""
-    parser = argparse.ArgumentParser(description=build_limit_main.__doc__)
-    _ = parser.add_argument("--build-limit", action="store_true", required=True)
-    _ = parser.add_argument("key")
-    _ = parser.add_argument("value")
-    _ = parser.add_argument("shown_value")
+def machine_settings_main(argv: list[str]) -> int:
+    """Save the changes of one control on the machine that owns the journal."""
+    parser = argparse.ArgumentParser(description=machine_settings_main.__doc__)
+    _ = parser.add_argument(MACHINE_SETTINGS, action="store_true", required=True)
+    _ = parser.add_argument("document")
+    _ = parser.add_argument("rows", nargs="+", metavar="key old new")
     try:
-        args = parser.parse_args(argv, namespace=BuildLimitArguments())
-        if build_setting_value(conf.read(limits_view.LANE_SETTINGS_DOCUMENT), args.key) is None:
-            raise conf.Unusable("The live limit is unavailable or this page cannot change it.")
-        convert = build_value_reader(args.key)
-        for value in (args.value, args.shown_value):
-            _ = convert(value)
+        args = parser.parse_args(argv, namespace=MachineSettingsArguments())
+        changes = [SettingChange(*row) for row in batched(args.rows, 3, strict=True)]
+        config = conf.read(args.document)
+        for change in changes:
+            if change.key.startswith(("lanes.", "enabled.")) and build_setting_value(config, change.key) is None:
+                raise conf.Unusable("The live limit is unavailable or this page cannot change it.")
         if platform.system() == "Darwin":
             return main_publish.forward("review_links/console_tune.py", argv, label="tune",
                                         ssh_program=os.environ.get("ZONE_SSH") or "ssh")
-        stage_build_limit(args.key, args.value, args.shown_value)
+        stage_changes(args.document, changes)
         return BuildSaveExit.SAVED
-    except BuildLimitChanged as conflict:
-        print(conflict.value, conflict.read_at)
-        print(str(conflict), file=sys.stderr)
+    except SettingChanged as conflict:
+        print(conflict, file=sys.stderr)
         return BuildSaveExit.CONFLICT
     except SystemExit as error:
         return error.code if isinstance(error.code, int) else BuildSaveExit.REFUSED
@@ -354,10 +335,9 @@ def build_limit_main(argv: list[str]) -> int:
         return BuildSaveExit.REFUSED
 
 
-class BuildLimitArguments(argparse.Namespace):
-    key: str = ""
-    value: str = ""
-    shown_value: str = ""
+class MachineSettingsArguments(argparse.Namespace):
+    document: str = ""
+    rows: list[str] = []
 
 
 if __name__ == "__main__":

@@ -4,6 +4,9 @@ import re
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Sequence
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from typing import cast
 from unittest import mock
@@ -28,18 +31,14 @@ class BuildLimitSaveTests(unittest.TestCase):
         _ = config.write_text(f"targets=mac-linux\n# one of: on, off\n{key}=on\n{lanes}", encoding="utf-8")
         with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(directory),
                                              "XDG_STATE_HOME": str(directory / "state"), "USER_ZONE": "UTC"}),
-              mock.patch.object(live_settings, "start_readers"), mock.patch.object(live_settings, "write_mac"),
-              mock.patch.object(console_tune, "publish_build_limit", side_effect=publish_fixture_limit)):
-            self.assertIsInstance(console_tune.save("machines", key, "0", shown_value="on").result, console_tune.Refused)
+              mock.patch.object(live_settings, "start_readers"), mock.patch.object(live_settings, "write_mac_values")):
+            with self.assertRaisesRegex(ValueError, "expected on or off"):
+                _ = publish_fixture_limit(key, "0", "on")
             for old, new, expected in (("on", "off", target_config.ClosedLane()),
                                        ("off", "on", target_config.CappedLane(1))):
                 with self.subTest(value=new):
-                    saved = console_tune.save("machines", key, new, shown_value=old)
-                    self.assertIsInstance(saved.result, console_tune.Saved)
-                    self.assertEqual(saved.live, conf.UsableLiveValue(new))
-                    conflict = console_tune.save("machines", key, new, shown_value=old)
-                    self.assertIsInstance(conflict.result, console_tune.SaveConflict)
-                    self.assertEqual(conflict.live, saved.live)
+                    self.assertIsInstance(publish_fixture_limit(key, new, old), console_tune.Saved)
+                    self.assertIsInstance(publish_fixture_limit(key, new, old), console_tune.SaveConflict)
                     registry = conf.read("build_targets")
                     for repository in ("claude_commands", "hana"):
                         self.assertEqual(target_config.enabled_lane_limit(registry, "mac-linux", repository), expected)
@@ -71,15 +70,12 @@ class BuildLimitSaveTests(unittest.TestCase):
         before = config.read_bytes()
         with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(directory),
                                              "XDG_STATE_HOME": str(directory / "state"), "USER_ZONE": "UTC"}),
-              mock.patch.object(live_settings, "start_readers"), mock.patch.object(live_settings, "write_mac"),
-              mock.patch.object(console_tune, "publish_build_limit", side_effect=publish_fixture_limit) as publish):
-            saved = console_tune.save("machines", key, "off", shown_value="on")
+              mock.patch.object(console_tune, "stage_changes") as stage):
+            self.assertEqual(refused_limit(key, "off", "on"), UNAVAILABLE_LIMIT)
             # The live value reads; only the host override makes the switch read-only.
             self.assertEqual(limits_view.target_switches(conf.read("build_targets"))["mac-linux"],
                              limits_view.TargetSwitch(key, "on", False))
-        assert isinstance(saved.result, console_tune.Refused)
-        self.assertEqual(saved.result.reason, "The live limit is unavailable or this page cannot change it.")
-        publish.assert_not_called()
+        stage.assert_not_called()
         self.assertEqual(config.read_bytes(), before)
 
     def test_hana_gpu_base_settings_save_with_gpu_test_children(self) -> None:
@@ -133,42 +129,34 @@ class BuildLimitSaveTests(unittest.TestCase):
         _ = legacy.write_text("# whole: 1..\ngpu_test_slots=7\n", encoding="utf-8")
         with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(directory),
                                              "XDG_STATE_HOME": str(directory / "state"), "USER_ZONE": "UTC"}),
-              mock.patch.object(live_settings, "start_readers"), mock.patch.object(live_settings, "write_mac"),
-              mock.patch.object(console_tune, "publish_build_limit", side_effect=publish_fixture_limit)):
-            outcome = console_tune.save("machines", hana_key, "5", shown_value="1")
-            self.assertIsInstance(outcome.result, console_tune.Saved)
+              mock.patch.object(live_settings, "start_readers"), mock.patch.object(live_settings, "write_mac_values")):
+            self.assertIsInstance(publish_fixture_limit(hana_key, "5", "1"), console_tune.Saved)
             registry = conf.read("build_targets")
             self.assertEqual(target_config.lane_limit(registry, "natedev", "hana"), target_config.CappedLane(5))
             self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True),
                              target_config.CappedLane(2))
             self.assertEqual(target_config.lane_limit(registry, "hana-gpu", "hana", gpu_tests=True),
                              target_config.CappedLane(4))
-            refused = console_tune.save("machines", aws_key, "-1", shown_value="4")
-            self.assertIsInstance(refused.result, console_tune.Refused)
-            outcome = console_tune.save("machines", aws_key, "0", shown_value="4")
-            self.assertIsInstance(outcome.result, console_tune.Saved)
-            self.assertEqual(outcome.live, conf.UsableLiveValue("0"))
+            with self.assertRaisesRegex(ValueError, "nonnegative whole number"):
+                _ = publish_fixture_limit(aws_key, "-1", "4")
+            self.assertIsInstance(publish_fixture_limit(aws_key, "0", "4"), console_tune.Saved)
             registry = conf.read("build_targets")
             self.assertEqual(target_config.lane_limit(registry, "hana-gpu", "hana", gpu_tests=True),
                              target_config.ClosedLane())
             self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True),
                              target_config.CappedLane(2))
-            outcome = console_tune.save("machines", local_key, "3", shown_value="2")
-            self.assertIsInstance(outcome.result, console_tune.Saved)
+            self.assertIsInstance(publish_fixture_limit(local_key, "3", "2"), console_tune.Saved)
             registry = conf.read("build_targets")
             self.assertEqual(target_config.lane_limit(registry, "natedev", "hana"), target_config.CappedLane(5))
             self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True),
                              target_config.CappedLane(3))
             self.assertEqual(target_config.lane_limit(registry, "hana-gpu", "hana", gpu_tests=True),
                              target_config.ClosedLane())
-            self.assertIsInstance(console_tune.save("machines", "gpu_test_slots", "8", shown_value="7").result,
-                                  console_tune.Refused)
+            self.assertIn("gpu_test_slots: exact stored key is missing", refused_limit("gpu_test_slots", "8", "7"))
             with configuration.open("a", encoding="utf-8") as file:
                 _ = file.write(f"{local_key}.remote=2\n")
-            outcome = console_tune.save("machines", hana_key, "6", shown_value="5")
-            self.assertIsInstance(outcome.result, console_tune.Saved)
-            self.assertIsInstance(console_tune.save("machines", local_key, "4", shown_value="3").result,
-                                  console_tune.Refused)
+            self.assertIsInstance(publish_fixture_limit(hana_key, "6", "5"), console_tune.Saved)
+            self.assertEqual(refused_limit(local_key, "4", "3"), UNAVAILABLE_LIMIT)
             self.assertIn(f"{local_key}.remote=2", configuration.read_text(encoding="utf-8"))
         self.assertIn("gpu_test_slots=7", legacy.read_text(encoding="utf-8"))
 
@@ -179,7 +167,7 @@ class BuildLimitSaveTests(unittest.TestCase):
                            check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         for case, initial, requested, second_writer in (
             ("already changed to the requested value", "5", "5", False),
-            ("another tune writer changes the setting after the console read", "4", "6", True),
+            ("another tune writer changed the setting after the console read", "4", "6", True),
         ):
             with self.subTest(case=case):
                 config_dir = directory / requested
@@ -187,32 +175,74 @@ class BuildLimitSaveTests(unittest.TestCase):
                 config = config_dir / "build_targets.conf"
                 key = "lanes.natedev.hana.gpu_tests"
                 _ = config.write_text(f"{key}={initial}\n", encoding="utf-8")
-                read = conf.read
-
-                def read_before_other_tune(document: str | Path) -> conf.ConfigRead:
-                    reading = read(document)
+                with mock.patch.dict("os.environ", {**env, "CONF_DIR": str(config_dir),
+                                                    "XDG_STATE_HOME": str(config_dir / "state"), "USER_ZONE": "UTC"}):
                     if second_writer:
                         _ = live_settings.stage_save(live_settings.WaitingChange(
                             "build_targets", key, "5", "Another tune writer."))
-                    return reading
-
-                with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(config_dir),
-                                                     "XDG_STATE_HOME": str(config_dir / "state"), "USER_ZONE": "UTC"}),
-                      mock.patch.object(conf, "read", side_effect=read_before_other_tune)):
-                    outcome = console_tune.save("machines", key, requested, shown_value="4")
+                    outcome = console_tune.publish_changes("build_targets", [console_tune.SettingChange(key, "4", requested)])
                     with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
                         self.assertEqual([change.value for change in journal.changes], ["5"] if second_writer else [])
 
-                self.assertIsInstance(outcome.result, console_tune.SaveConflict)
-                self.assertEqual(outcome.live, conf.UsableLiveValue("5"))
-                self.assertIsNotNone(outcome.live_read_at)
+                self.assertEqual(outcome, console_tune.SaveConflict(console_tune.CHANGED_LIMIT))
                 self.assertIn(f"{key}=5", config.read_text(encoding="utf-8"))
 
+    def test_a_save_of_several_keys_changes_all_or_none(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = fixture_git_environment(directory)
+        _ = subprocess.run(["git", "init", "-q", str(directory)], env=env,
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        config = directory / "build_targets.conf"
+        _ = config.write_text("# range: 0.01..10\ncap.first=0.157\n# range: 0.01..5\ncap.second=0.25\n", encoding="utf-8")
+        before = config.read_bytes()
 
-def publish_fixture_limit(key: str, value: str,
-                          shown_value: str) -> console_tune.Saved | console_tune.BuildLimitChanged:
+        def save(value: str, second_shown: str = "0.25") -> console_tune.Saved | console_tune.SaveConflict:
+            return publish_fixture_changes("build_targets", [console_tune.SettingChange("cap.first", "0.157", value),
+                                                             console_tune.SettingChange("cap.second", second_shown, value)])
+
+        with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(directory),
+                                             "XDG_STATE_HOME": str(directory / "state"), "USER_ZONE": "UTC"}),
+              mock.patch.object(live_settings, "start_readers"),
+              mock.patch.object(live_settings, "write_mac_values") as write_mac):
+            self.assertIsInstance(save("0.3", "0.24"), console_tune.SaveConflict)
+            with self.assertRaisesRegex(conf.Unusable, "outside range 0.01..5"):
+                _ = save("6")
+            with (mock.patch.object(live_settings, "write_text_atomic", side_effect=OSError("disk full")),
+                  self.assertRaisesRegex(OSError, "disk full")):
+                _ = save("0.3")
+            self.assertEqual(config.read_bytes(), before)
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
+                self.assertEqual(journal.changes, [])
+            write_mac.assert_not_called()
+
+            self.assertIsInstance(save("0.3"), console_tune.Saved)
+            self.assertEqual(config.read_bytes(), before.replace(b"0.157", b"0.3").replace(b"0.25", b"0.3"))
+            write_mac.assert_called_once_with("build_targets", {"cap.first": "0.3", "cap.second": "0.3"}, order=1)
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
+                self.assertEqual([(change.key, change.value, change.save_order) for change in journal.changes],
+                                 [("cap.first", "0.3", 1), ("cap.second", "0.3", 1)])
+                self.assertIn("\nUser-Approved: Set cap.first to 0.3 USD per hour on the Machines page\n", journal.changes[0].message)
+
+
+UNAVAILABLE_LIMIT = "tune: The live limit is unavailable or this page cannot change it."
+
+
+def refused_limit(key: str, value: str, shown_value: str) -> str:
+    """Give the reason of the save command that refuses the change."""
+    with redirect_stderr(StringIO()) as reason:
+        code = console_tune.machine_settings_main([console_tune.MACHINE_SETTINGS, "--", "build_targets", key, shown_value, value])
+    return reason.getvalue().strip() if code == console_tune.BuildSaveExit.REFUSED else f"exit {code}"
+
+
+def publish_fixture_changes(document: str,
+                            changes: Sequence[console_tune.SettingChange]) -> console_tune.Saved | console_tune.SaveConflict:
+    """Save in this process and give the result that the page gets from the save command."""
     try:
-        console_tune.stage_build_limit(key, value, shown_value)
-    except console_tune.BuildLimitChanged as conflict:
-        return conflict
+        console_tune.stage_changes(document, changes)
+    except console_tune.SettingChanged as conflict:
+        return console_tune.SaveConflict(str(conflict))
     return console_tune.Saved()
+
+
+def publish_fixture_limit(key: str, value: str, shown_value: str) -> console_tune.Saved | console_tune.SaveConflict:
+    return publish_fixture_changes("build_targets", [console_tune.SettingChange(key, shown_value, value)])

@@ -5690,7 +5690,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             raise PermissionError("The Go token expired. Confirm again.")
         expected = {"page", "key", "value"}
         lane = (fields.get("page") == [machines_page.PAGE]
-                and any(key.startswith(("lanes.", "switch.")) for key in fields.get("key", ())))
+                and any(key.startswith(("work.", "switch.")) for key in fields.get("key", ())))
         if lane:
             expected.add("shown_value")
         if set(fields) != expected or any(len(values) != 1 for values in fields.values()):
@@ -5699,19 +5699,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         return {name: values[0] for name, values in fields.items()}
 
     def tune_save(self, fields: dict[str, str]) -> None:
-        arguments = (fields["page"], fields["key"], fields["value"])
-        if fields["page"] == machines_page.PAGE and fields["key"].startswith("switch."):
-            outcome = machines_page.switch_save(fields["key"][7:], fields["value"], fields["shown_value"])
-        elif "shown_value" in fields:
-            outcome = console_tune.save(*arguments, shown_value=fields["shown_value"])
-        elif fields["page"] == machines_page.PAGE:
-            try:
-                result = machines_page.save(fields["key"], fields["value"], machines_page.state_directory())
-            except (OSError, ValueError) as error:
-                result = console_tune.SaveFailed(str(error))
-            outcome = console_tune.TuneOutcome(result, conf.UnavailableValue("Refresh Machines for the current value."))
+        if fields["page"] == machines_page.PAGE:
+            outcome = machines_page.save(fields["key"], fields["value"], machines_page.state_directory(),
+                                         shown=fields.get("shown_value", ""))
         else:
-            outcome = console_tune.save(*arguments)
+            outcome = console_tune.save(fields["page"], fields["key"], fields["value"])
         result = outcome.result
         response: dict[str, object] = {
             "live_value": outcome.live.value if isinstance(outcome.live, conf.UsableLiveValue) else None,
