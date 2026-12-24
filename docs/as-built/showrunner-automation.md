@@ -128,6 +128,8 @@ The command skips completed steps.
    The `## Source` section contains the local date, time, time zone, and the user's words.
 3. Record the brief or the switch to a plan with `production(<showrunner name>): add unit <unit> (<mode>)`.
    The switch to a plan uses an empty commit.
+   The unit must be stopped. The new session takes its staff row, and the brief conversation stays saved.
+   `add-unit-replaced-briefs/<unit>.session` in the Git directory names that conversation until the new session starts, for a retry.
    On a separate merge branch, the next merge pushes the local commit.
    On `main`, the command builds the commit on `origin/main` with only the requested paths.
    It pushes under the main push lock before it advances the live checkout.

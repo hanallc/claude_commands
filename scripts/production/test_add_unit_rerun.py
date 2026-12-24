@@ -422,6 +422,28 @@ class AddUnitRerunTests(AddUnitTestCase):
             row = unit_membership(self.production_name, "alpha")
         self.assertEqual((row.id, row.current_session), (first.id, self.env["FAKE_CLAUDE_SESSION_ID"]))
 
+    def test_the_plan_of_a_stopped_brief_unit_gives_its_row_to_the_new_session(self) -> None:
+        started = self.successful("alpha", "Write the plan first.")
+        self.assertIn("alpha started:", started.stdout)
+        brief = self.prepare_restored_worktree("alpha", self.unit_tree("alpha"),
+                                               plan=f"docs/plans/{self.production_name}-alpha.md")
+        self.assertNotEqual(brief.current_session, self.env["FAKE_CLAUDE_SESSION_ID"])
+        transcript = Path(self.env["HOME"]) / ".claude3/projects/fixture" / f"{brief.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        _ = transcript.write_text('{"type":"user"}\n')
+        with patch.object(add_unit, "launch_session", side_effect=RuntimeError("stopped before the launch")):
+            stopped = self.cli("alpha", "docs/plans/given.md")
+        self.assertIn("stopped before the launch", stopped.stderr)
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(unit_membership(self.production_name, "alpha").current_session, brief.current_session)
+        # The switch to the plan is saved. The retry still replaces the brief conversation.
+        _ = self.successful("alpha", "docs/plans/given.md")
+        with patch.dict(os.environ, self.env):
+            row = unit_membership(self.production_name, "alpha")
+        self.assertEqual((row.id, row.current_session), (brief.id, self.env["FAKE_CLAUDE_SESSION_ID"]))
+        self.assertTrue(transcript.exists())
+        self.assertEqual(list((self.checkout / ".git/add-unit-replaced-briefs").iterdir()), [])
+
     def test_main_brief_publishes_only_the_stub_before_launch(self) -> None:
         _ = self.git("switch", "-c", "main")
         _ = self.doc.write_text(self.production_doc("main"))

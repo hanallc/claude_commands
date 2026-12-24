@@ -711,8 +711,11 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def test_live_codex_unit_takes_the_row_of_a_claude_start_without_a_conversation(self) -> None:
         self.check_named_codex_unit_account("direct", live_row="unit.live-codex-direct", enrolled=True)
 
+    def test_the_plan_of_a_stopped_codex_brief_unit_gives_its_row_to_the_new_session(self) -> None:
+        self.check_named_codex_unit_account("direct", live_row="unit.live-codex-direct", brief=True)
+
     def check_named_codex_unit_account(self, unit_type: staff.UnitType, *, live_row: str = "", empty: bool = False,
-                                       enrolled: bool = False) -> None:
+                                       enrolled: bool = False, brief: bool = False) -> None:
         live = bool(live_row)
         name = f"live-{'dropped' if empty else 'codex'}-{unit_type}" if live else f"i1716-00e4a339-5-codex-{unit_type}"
         identity = fixture_runtime_id(name)
@@ -792,7 +795,10 @@ class AddUnitAccountsTests(AddUnitTestCase):
         def arguments(_pid: int) -> list[str]:
             return native_arguments
 
-        command = (name, "--unit-type", unit_type)
+        def native(_pid: int, _kind: str = "") -> pane_reader.NativeAgentProcess:
+            return process
+
+        command = (name, *(("Write the plan first.",) if brief else ()), "--unit-type", unit_type)
         with patch.dict(os.environ, self.env):
             production = read_production(self.production_name)
         intent_file = add_unit.unit_intent_path(production, name)
@@ -822,7 +828,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
               patch.object(herdr, "local_process_generation_matches", return_value=True),
               patch.object(herdr.Herdr, "wait_turn_end", return_value=herdr.ObservedAgentState(herdr.AgentStatus.DONE)),
-              patch.object(pane_reader, "native_process", return_value=process),
+              patch.object(pane_reader, "native_process", side_effect=native),
               patch.object(pane_record, "process_arguments", side_effect=arguments),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit)):
             wrong_family = self.cli(*command, "--account", "claude2")
@@ -890,6 +896,24 @@ class AddUnitAccountsTests(AddUnitTestCase):
             assert first_owner is not None
             if claude_row is not None:
                 self.assertEqual(first_owner.id, claude_row.id)
+            if brief:
+                select_account("codex2")
+                plan = (name, "docs/plans/given.md", "--unit-type", unit_type)
+                live_brief = self.cli(*plan)
+                self.assertIn(f"{name}: the enrolled Codex conversation still runs", live_brief.stderr)
+                running = False
+                identity = fixture_runtime_id("codex-plan")
+                process = replace(process, identity=pane_reader.EnvironmentThread(identity))
+                with patch.object(add_unit, "launch_session", side_effect=RuntimeError("stopped before the launch")):
+                    stopped = self.cli(*plan)
+                self.assertIn("stopped before the launch", stopped.stderr)
+                started = self.cli(*plan)
+                self.assertEqual(started.returncode, 0, started.stderr)
+                self.assertNotIn("resume", attempts[-1])
+                row = staff.authority_snapshot().by_id(first_owner.id)
+                assert row is not None
+                self.assertEqual(row.current_session, identity)
+                return
             running = False
             if live:
                 # A new start of the stopped unit refuses before it saves an intent or opens a session.
