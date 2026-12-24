@@ -951,12 +951,11 @@ def register(production: Production) -> None:
     owner = production.owner
     test_role = is_test_kind(owner.kind)
     claude_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    codex_id = os.environ.get("CODEX_THREAD_ID", "") if test_role else ""
+    codex_id = os.environ.get("CODEX_THREAD_ID", "")
     codex = bool(codex_id and (codex_id == owner.current_session or not claude_id))
     session_id = codex_id if codex else claude_id
     if not session_id:
-        required = "the native session ID" if test_role else "CLAUDE_CODE_SESSION_ID"
-        raise RegistrationFailure("register", f"{required} is required")
+        raise RegistrationFailure("register", "the native session ID is required")
     if codex and (staff.runtime_id() != session_id or owner.current_session != session_id):
         raise RegistrationFailure("register", "the Codex thread does not own this production")
     require_admission(production)
@@ -4388,8 +4387,15 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
 ASK_DESCRIPTION = "File a question for the user. Write its parts as ~/.claude/docs/question_template.md says."
 
 
-@admitted
 def main() -> int:
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("questions", "open", "next", "mark-important", "ask", "answer", "withdraw", "reply", "questions-table"):
+        return staff.record_command(__file__, argv, _local_main)
+    return _local_main(argv)
+
+
+@admitted
+def _local_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     for action in ("prompt", "delivery"):
@@ -4437,7 +4443,7 @@ def main() -> int:
             _ = subcommand.add_argument("--unit", default="", help="the asking unit's staff id; without --production, select its parent")
             _ = subcommand.add_argument("--urgency", default="", help="user, blocks, soon (with --due), normal or later")
             _ = subcommand.add_argument("--due", default="")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     action = cast(str, args.action)
     try:
         if action in ("prompt", "delivery"):

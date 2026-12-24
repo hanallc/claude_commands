@@ -153,6 +153,13 @@ def write_registry(path: Path, overrides: RegistryOverrides = NO_OVERRIDES, *,
     return path
 
 
+def use_default_code_mode() -> None:
+    """Remove `[code_mode]` from the selected fixture registry. A missing value gives Code Mode."""
+    from scripts.lib import models_registry
+
+    _ = write_registry(models_registry.registry_path(), replace_sections=("code_mode",), update=True)
+
+
 @contextmanager
 def unchanged_profile(test: unittest.TestCase, registry: Path, *, rename: bool = False,
                       locked_member: str = "", demotion: bool = False) -> Generator[None]:

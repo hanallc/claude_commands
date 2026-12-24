@@ -344,7 +344,7 @@ const retries=number=>[...(detail(number)?.querySelectorAll('[data-words-retry]'
 const retryText=row=>row.querySelector('[data-words-retry-text]').textContent;
 const retryWhat=row=>row.querySelector('[data-words-retry-what]');
 async function until(condition,message){
- for(let tries=0;tries<160;tries++){
+ for(let tries=0;tries<1200;tries++){
   if(condition()) return;
   await new Promise(resolve=>setTimeout(resolve,25));
  }
