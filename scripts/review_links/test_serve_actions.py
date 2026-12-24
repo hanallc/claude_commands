@@ -106,7 +106,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
         question, answer = pending.call_args_list
-        first, second = delivered.call_args_list
+        # Recovery reads the saved records in no fixed order.
+        first, second = sorted(delivered.call_args_list, key=lambda sent: sent != answer)
         self.assertEqual(first, answer)
         self.assertEqual((second.args[0], second.kwargs), (question.args[0], question.kwargs))
         self.assert_closed_studio_question(second.args, row, words[0])
