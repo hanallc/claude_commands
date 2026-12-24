@@ -534,8 +534,11 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
 
     def test_mac_retry_accepts_the_timer_of_another_caller(self) -> None:
         self.director_config(4096)
-        with (mock.patch.object(review_hold.sys, "platform", "darwin"),
-              mock.patch.object(review_hold, "_timer_command", side_effect=lambda command: command)):
+        def same_command(command: list[str]) -> list[str]:
+            return command
+
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(review_hold, "_timer_command", side_effect=same_command)):
             (self.root / "other-caller-won").touch()
             review_hold.arm_director_group_retry()
             review_hold.arm_director_group_retry()
@@ -742,7 +745,7 @@ class ReleaseScopeTests(unittest.TestCase):
         with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/fixture/claude1"}),
               mock.patch.object(process_stop, "user_scope_available", return_value=False),
               mock.patch.object(subprocess, "Popen") as launch):
-            review_hold.start_kept_delivery(STAFF_ID)
+            _ = review_hold.start_kept_delivery(STAFF_ID)
             child = cast(dict[str, str], launch.call_args.kwargs.get("env", os.environ))
             self.assertEqual(child, {key: value for key, value in os.environ.items() if key != "CLAUDE_CONFIG_DIR"})
             self.assertEqual(os.environ["CLAUDE_CONFIG_DIR"], "/fixture/claude1")
@@ -760,7 +763,7 @@ class ReleaseScopeTests(unittest.TestCase):
     def test_a_kept_delivery_starts_in_its_own_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
               mock.patch.object(subprocess, "Popen") as launch):
-            review_hold.start_kept_delivery(STAFF_ID)
+            _ = review_hold.start_kept_delivery(STAFF_ID)
         command = cast(list[str], launch.call_args.args[0])
         self.assertEqual(command[2:], ["release-worker", "start", "deliver-kept", STAFF_ID])
         from scripts.message import send
@@ -780,7 +783,7 @@ class ReleaseScopeTests(unittest.TestCase):
     def test_a_kept_delivery_starts_directly_without_a_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=False),
               mock.patch.object(subprocess, "Popen") as launch):
-            review_hold.start_kept_delivery(STAFF_ID)
+            _ = review_hold.start_kept_delivery(STAFF_ID)
         command = cast(list[str], launch.call_args.args[0])
         self.assertEqual(command[0], sys.executable)
         self.assertEqual(command[-2:], ["deliver-kept", STAFF_ID])
@@ -941,7 +944,7 @@ class MessageKeyTests(unittest.TestCase):
             review_hold.write_message_keys(self.root, records)
 
     def test_old_writer_cannot_restore_a_cleared_acceptance(self) -> None:
-        original = {**self.initial, "one": {"last": {}, "once_accepted": True}}
+        original: dict[str, object] = {**self.initial, "one": {"last": {}, "once_accepted": True}}
         review_hold.write_message_keys(self.root, original)
         review_hold.prepare_message_keys(self.root, self.at)
         records = self.read()
@@ -1058,7 +1061,7 @@ class MessageKeyTests(unittest.TestCase):
         key = "worker-completion:late"
         records = {**self.initial, key: {"last": {"reader": "2000-01-01T00:00:00+00:00"}}}
         review_hold.write_message_keys(self.root, records)
-        replacement = {**records, key: {"last": {}, "once_accepted": True}}
+        replacement: dict[str, object] = {**records, key: {"last": {}, "once_accepted": True}}
 
         @contextmanager
         def race(path: Path, text: bytes, *, mode: int) -> Generator[Path]:
@@ -1141,9 +1144,9 @@ class MessageKeyTests(unittest.TestCase):
                 if layout == "damaged":
                     self.assertEqual(self.base.read_bytes(), saved)
                     with self.assertRaises(ValueError):
-                        _ = json.loads(self.base.read_bytes())
+                        _ = cast(object, json.loads(self.base.read_bytes()))
                 else:
-                    self.assertNotIn(key, json.loads(self.base.read_bytes()))
+                    self.assertNotIn(key, cast(dict[str, object], json.loads(self.base.read_bytes())))
 
     def test_prune_keeps_a_newer_change(self) -> None:
         key = "worker-completion:retry"
@@ -1158,7 +1161,7 @@ class MessageKeyTests(unittest.TestCase):
         review_hold.write_message_keys(self.root, records)
         changes = self.changes.read_bytes()
         review_hold.prepare_message_keys(self.root, self.at)
-        self.assertNotIn(key, json.loads(self.base.read_bytes()))
+        self.assertNotIn(key, cast(dict[str, object], json.loads(self.base.read_bytes())))
         self.assertEqual(self.changes.read_bytes(), changes)
         self.assertEqual(self.read()[key], latest)
 

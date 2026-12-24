@@ -513,7 +513,7 @@ def read_message_keys(directory: Path, *, require_readable: bool = False) -> obj
                         if not isinstance(decoded, dict):
                             raise ValueError(f"Invalid message keys in {path}")
                         _apply_changes(cast(dict[str, object], decoded), changes)
-                    return decoded
+                    return cast(object, decoded)
         raise OSError(f"Message keys changed during every read of {path}")
     except (OSError, ValueError):
         if require_readable:
@@ -1314,7 +1314,7 @@ def kept_command(identity: StaffId) -> list[str]:
 
 
 def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = "") -> None:
-    _start_release([*kept_command(identity), "--unread", previous, *([host] if host else [])])
+    _ = _start_release([*kept_command(identity), "--unread", previous, *([host] if host else [])])
 
 
 def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> bool:
@@ -1330,11 +1330,11 @@ def wake_kept_at_turn_end(address: str) -> None:
 
     native = staff.StaffId(address)
     if kept_marker(native).exists():
-        start_kept_delivery(native)
+        _ = start_kept_delivery(native)
     with suppress(OSError, staff.StaffUnreadable, staff.StaffRefused):
         row = staff.local_by_current_session(address.partition(":")[2])
         if row is not None and kept_marker(row.id).exists():
-            start_kept_delivery(row.id)
+            _ = start_kept_delivery(row.id)
 
 
 def mark_native_waiter(lock_id: StaffId, identity: StaffId) -> None:
@@ -1400,19 +1400,19 @@ def _after_pause_lock_release(identity: StaffId) -> None:
     for mark in _director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*"):
         with suppress(OSError, ValueError):
             key = BatchRecipientKey(mark.name)
-            _start_release(_release_command(key))
+            _ = _start_release(_release_command(key))
     wakes = _result_wakes.get().copy()
     if wake := wakes.pop(identity, None):
         _ = _result_wakes.set(wakes)
         _ = wake()
     elif kept_marker(identity).exists():
-        start_kept_delivery(identity)
+        _ = start_kept_delivery(identity)
     for mark in _director_release_marks(identity).glob("kept-*"):
         with suppress(OSError):
             mark.unlink()
             native = cast("StaffId", unquote(mark.name.removeprefix("kept-")))
             if kept_marker(native).exists():
-                start_kept_delivery(native)
+                _ = start_kept_delivery(native)
 
 
 class NoDirectorPause:
@@ -1933,7 +1933,7 @@ def kept_timer_active(identity: StaffId, deadline: float) -> bool:
 
 
 def start_reply_timer_check() -> None:
-    _start_release([sys.executable, str(Path(__file__).resolve().with_name("send.py")), "check-reply-timers"])
+    _ = _start_release([sys.executable, str(Path(__file__).resolve().with_name("send.py")), "check-reply-timers"])
 
 
 def arm_kept_timer(identity: StaffId, deadline: float) -> bool:
@@ -1986,7 +1986,7 @@ def renew_release_timer(key: BatchRecipientKey, unit: str = "") -> None:
 
 def enqueue_old_timer(key: BatchRecipientKey, unit: str) -> None:
     """A timer from an older checkout has no launch gate."""
-    _start_release([*_release_command(key), unit])
+    _ = _start_release([*_release_command(key), unit])
 
 
 def now() -> datetime:
@@ -2382,7 +2382,7 @@ def start_director_batch_release(identity: StaffId) -> None:
         arm_director_group_retry()
     finally:
         shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
-        _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
+        _ = _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
 
 
 def start_legacy_review_release(session: str, *, previous_session: str = "") -> None:
@@ -2390,14 +2390,14 @@ def start_legacy_review_release(session: str, *, previous_session: str = "") -> 
     command = [sys.executable, str(send), "release-legacy-review", session]
     if previous_session:
         command.extend(("--previous-session", previous_session))
-    _start_release(command)
+    _ = _start_release(command)
 
 
 def release_after_unrecorded_clear(row: StaffRow, previous_session: str) -> None:
     """Release the hold with the session ID that the clear proved."""
     if isinstance(batch_wait(row.kind), BatchWait):
         command = _release_command(BatchRecipientKey(row.id))
-        _start_release([*command, "--previous-session", previous_session])
+        _ = _start_release([*command, "--previous-session", previous_session])
     else:
         start_legacy_review_release(row.current_session, previous_session=previous_session)
 
@@ -2419,7 +2419,7 @@ def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
                 for item in state.messages))
         _write_state(path, state)
         if ready or state.reservations or _pause_transfer_needs_recovery(key, state):
-            _start_release(_release_command(key))
+            _ = _start_release(_release_command(key))
         else:
             _ = _schedule_pending(key, state, at)
 
@@ -2442,7 +2442,7 @@ def deliver_at_session_start(key: BatchRecipientKey, *, session: str = "", previ
         command = _release_command(key)
         if previous_session:
             command.extend(("--previous-session", previous_session))
-        _start_release(command)
+        _ = _start_release(command)
 
 
 def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
