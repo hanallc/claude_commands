@@ -972,7 +972,8 @@ Closing the idle pane writes no move journal row.
 The next assign resumes it on the group account.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
-A closed worker has nothing to move if it has no active dispatch and no live detached run.
+A group move has nothing to do for a closed worker that has no active dispatch and no live detached run.
+A move of one such worker from Accounts saves the account. The next assign starts the worker on that account.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.
@@ -1802,6 +1803,7 @@ A live member moves immediately. The move does not wait for the running step.
 **Model** lists the Claude and Codex models for each producer, showrunner, unit and worker.
 A model of the other program starts the [program change](shutdown-and-restart.md#program-change).
 A live worker with no open task changes its account or its program at its next assignment.
+An account change alone is also saved for a worker that has no open pane.
 Its open pane takes a new model or effort of the same program at once.
 For a change that waits, the window shows "NAME has no task now. It changes at its next task." below the choices and does not show **When**.
 The window shows only the accounts of the selected program.

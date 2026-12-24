@@ -276,8 +276,9 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             _ = self.fixture.dispatch(row, status="active")
             self.assertFalse(waits("open-task", program))
 
-    def test_a_worker_with_a_closed_pane_opens_beside_its_director(self) -> None:
-        source = self.worker("claude")
+    @contextmanager
+    def new_split(self) -> Generator[list[herdr.SplitPane]]:
+        """Open the next worker pane as w1:p9. Give the places that the code selected."""
         world = self.fixture.world
         splits: list[herdr.SplitPane] = []
 
@@ -288,7 +289,41 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                                         "terminal_id": "terminal-w1:p9", "cwd": str(directory), "agent_status": "idle"}
             return "w1:p9"
 
-        with self.connected(source), patch.object(herdr, "open_split", side_effect=open_split):
+        with patch.object(herdr, "open_split", side_effect=open_split):
+            yield splits
+
+    def save_account(self, row: staff.StaffRow, account: str, request: str) -> None:
+        """Save only an account for a worker without a task, as the page does."""
+        ready = accounts.PickReason(account, accounts.NoWindow(), accounts.NoWindow(), "ready")
+        move = {"scope": {"group": "workers", "member": row.id}, "target": {"account": account}, "request_id": request}
+        with patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(account, (ready,))):
+            preview = console.accounts_move(console.accounts_move_request({**move, "action": "preview"}))
+            [shown] = cast(list[dict[str, object]], preview["members"])
+            self.assertEqual((shown["eligible"], shown.get("next_task")), (True, True), shown)
+            reply = console.accounts_move(console.accounts_move_request(
+                {**move, "action": "submit", "preview_id": preview["preview_id"]}))
+        [saved] = cast(list[dict[str, object]], reply["members"])
+        self.assertEqual((saved["state"], saved["reason"]), ("saved", ""), saved)
+
+    def test_an_account_alone_waits_for_the_next_task_of_a_worker_without_a_pane(self) -> None:
+        row = self.worker("claude", open_task=False)
+        world = self.fixture.world
+        with self.connected(row):
+            [pane] = [name for name, place in world.locations.items() if place["label"] == row.name]
+            world.end_agent(pane)
+            _ = world.locations.pop(pane)
+            for request, account in (("first", "claude2"), ("back", "claude1"), ("again", "claude2")):
+                self.save_account(row, account, request)
+        self.assertEqual((world.stops, world.requests, self.prompts), ([], [], []))
+        with self.new_split():
+            _ = worker_panes.start_or_resume(self.fixture.owner.id, staff.WorkerName.parse(row.name), "impl")
+        self.assertEqual(world.requests[-1][2]["CLAUDE_CONFIG_DIR"], str(self.fixture.account_home("claude2")))
+        self.assertEqual(self.current(row).current_session, row.current_session)
+
+    def test_a_worker_with_a_closed_pane_opens_beside_its_director(self) -> None:
+        source = self.worker("claude")
+        world = self.fixture.world
+        with self.connected(source), self.new_split() as splits:
             stop = cast(Callable[..., stop_resume.Stopped], stop_resume.stop)
 
             def stop_and_close(identity: str, family: str, **options: object) -> stop_resume.Stopped:
