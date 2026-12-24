@@ -12,6 +12,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.agents import code_mode
+from scripts.lib import models_registry, registry_rows
 from scripts.production import staff
 
 
@@ -93,6 +94,18 @@ class CodeModeTests(unittest.TestCase):
         self.assertEqual(errors.getvalue().splitlines(),
                          [f"anomaly: {self.session}: Code Mode transcript {self.transcript}: fixture denied read"])
 
+    def test_start_mode_reads_the_role_row_and_refuses_a_wrong_row(self) -> None:
+        def configuration(text: str) -> models_registry.LaunchModelConfiguration:
+            return models_registry.LaunchModelConfiguration(self.home / "models.conf", text, registry_rows.configuration_rows(text))
+
+        rows = configuration("[code_mode]\nunit=true\nshowrunner=false\n")
+        self.assertIsInstance(code_mode.start_mode("unit", rows), staff.CodeMode)
+        self.assertIsInstance(code_mode.start_mode("showrunner", rows), staff.NoCodeMode)
+        self.assertIsInstance(code_mode.start_mode("unit", configuration("")), staff.NoCodeMode)
+        for row in ("unit=yes", "units=true"):
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, r"\[code_mode\] units?: use"):
+                _ = code_mode.start_mode("unit", configuration(f"[code_mode]\n{row}\n"))
+
     def test_launch_environment_sets_and_removes_the_code_mode_key(self) -> None:
         environment = {"FIXTURE": "kept"}
         enabled = code_mode.launch_environment(staff.CodeMode(), environment)
@@ -101,11 +114,12 @@ class CodeModeTests(unittest.TestCase):
         self.assertEqual(environment, {"FIXTURE": "kept"})
         self.assertEqual(enabled[code_mode.CODE_MODE_ENV], "1")
 
-    def test_launch_form_keeps_the_name_and_limits_remote_control_to_normal_mode(self) -> None:
-        self.assertEqual(code_mode.launch_form(staff.CodeMode(), "fixture", remote_control=True),
-                         ["-n", "fixture"])
-        self.assertEqual(code_mode.launch_form(staff.NoCodeMode(), "fixture", remote_control=True),
-                         ["-n", "fixture", "--remote-control", "fixture"])
+    def test_code_mode_always_has_remote_control(self) -> None:
+        for mode, requested, remote_control in ((staff.CodeMode(), True, True), (staff.CodeMode(), False, True),
+                                                (staff.NoCodeMode(), True, True), (staff.NoCodeMode(), False, False)):
+            with self.subTest(mode=mode, requested=requested):
+                self.assertEqual(code_mode.launch_form(mode, "fixture", remote_control=requested),
+                                 ["-n", "fixture", *(["--remote-control", "fixture"] if remote_control else [])])
 
     def test_start_screen_keys_keep_other_account_settings(self) -> None:
         path = self.home / ".claude.json"

@@ -19,6 +19,8 @@ from unittest import mock
 from scripts.production import change_review
 from scripts.production import footer_counts
 from scripts.production import investigation
+from scripts.production import list_records
+from scripts.production import list_settings
 from scripts.production import next_item
 from scripts.production import proposal_issue
 from scripts.production import proposals_folder
@@ -185,8 +187,9 @@ class FooterCountsTests(unittest.TestCase):
         identities = QuestionStaff.read()
         owner = identities.owner(doc)
         questions = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / owner.id / "questions"
+        routes = list_records.folder(staff.list_keeper_id()) / list_settings.ROUTES_FILE
         with mock.patch.object(staff, "snapshot", side_effect=AssertionError("use the supplied snapshot")):
-            self.assertEqual(footer_counts.sources(doc, identities=identities), [doc, listing, questions])
+            self.assertEqual(footer_counts.sources(doc, identities=identities), [doc, listing, routes, questions])
 
     def test_sources_keep_the_document_when_the_proposals_folder_is_unreadable(self) -> None:
         folder = self.root / "issues"
@@ -351,12 +354,14 @@ class FooterCountsTests(unittest.TestCase):
         ledger = self.root / "ledger.md"
         doc = self.doc(f"- **Change review:** `{listing}`", f"- **Proposals:** {folder}",
                        f"- **Improvement queue:** {ledger}")
-        self.assertEqual(footer_counts.sources(doc), [doc, listing, folder, ledger, folder / "wanted.md"])
+        # A move of the proposals changes the count, so the reader watches the routes file.
+        routes = list_records.folder(staff.list_keeper_id()) / list_settings.ROUTES_FILE
+        self.assertEqual(footer_counts.sources(doc), [doc, listing, routes, folder, ledger, folder / "wanted.md"])
         empty_doc = self.doc()
         owner = staff.snapshot().by_doc(remote.local_machine(), empty_doc)
         assert owner is not None
         question_folder = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / owner.id / "questions"
-        self.assertEqual(footer_counts.sources(empty_doc), [empty_doc, question_folder])
+        self.assertEqual(footer_counts.sources(empty_doc), [empty_doc, routes, question_folder])
 
     def test_a_shared_folder_counts_only_the_productions_own_proposals(self) -> None:
         folder = self.root / "issues"

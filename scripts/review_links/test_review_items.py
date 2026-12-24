@@ -94,6 +94,29 @@ class ReviewProposalOwnersTests(unittest.TestCase):
         self.assertEqual({item.owner for item in items}, {owner.id})
         self.assertEqual(choices, {owner.id: owner.name})
 
+    def test_a_linked_proposal_keeps_its_status_after_its_author_leaves(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        doc = folder / "production.md"
+        _ = doc.write_text("# Fixture production\n", encoding="utf-8")
+        owner_id = staff.StaffId(fixture_runtime_id("proposal-production"))
+        author = staff.StaffId(fixture_runtime_id("proposal-author"))
+        members = staff.StaffSnapshot((staff.StaffRow(owner_id, "showrunner", "production", staff.StaffRoot(),
+                                                      current_session=owner_id, doc=staff.LiveDoc(local_machine(), doc)),))
+        issues: list[Issue] = []
+        for status in ("open", "closed"):
+            path = folder / f"proposal-{status}.md"
+            _ = path.write_text("# Fixture proposal\n", encoding="utf-8")
+            issues.append(Issue(path, {"proposed_by": [author], "proposal_id": ["P1"], "status": [status],
+                                       "tags": ["proposal"], "date_created": ["2026-11-28"]}))
+        zone = ZoneInfo("UTC")
+        self.assertEqual(review_items.proposal_items(members, (doc,), own=issues, zone=zone), [])
+        linked = review_items.ReviewRecordPaths({issue.path: frozenset({review_items.proposal_record_key(issue.path)})
+                                                 for issue in issues})
+        items = review_items.proposal_items(members, (doc,), own=issues, selection=linked, zone=zone)
+        self.assertEqual({item.title: (item.state, item.owner) for item in items},
+                         {"proposal-open": (review_items.ReviewState.OPEN, author),
+                          "proposal-closed": (review_items.ReviewState.DONE, author)})
+
     def test_unknown_or_ambiguous_legacy_name_keeps_its_key(self) -> None:
         first_id = staff.StaffId(fixture_runtime_id("errors-first"))
         second_id = staff.StaffId(fixture_runtime_id("errors-second"))

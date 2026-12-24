@@ -45,9 +45,15 @@ DEFAULT_ROOT_DISPLAY = "~/.local/state/buildlog"
 ERRORS_DISPLAY_PATH = f"{DEFAULT_ROOT_DISPLAY}/{ERRORS_NAME}"
 
 
+def live_root() -> Path:
+    """The build log of this machine."""
+    return Path(DEFAULT_ROOT_DISPLAY).expanduser()
+
+
 def root() -> Path:
+    """The selected build log: the live one, or the folder of a test or a trial."""
     override = os.environ.get("BUILDLOG_DIR")
-    return Path(override) if override else Path(DEFAULT_ROOT_DISPLAY).expanduser()
+    return Path(override) if override else live_root()
 
 
 class DiskWalkRequest(TypedDict):

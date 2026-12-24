@@ -338,7 +338,7 @@ class ReportTests(unittest.TestCase):
         for dates in (["2026-10-02"], ["2026-10-02", "bad"], ["2026-10-03", "2026-10-02"],
                       ["1999-12-31", "2000-01-01"]):
             errors = StringIO()
-            with self.subTest(dates=dates), redirect_stderr(errors), mock.patch.object(index, "update") as update:
+            with self.subTest(dates=dates), redirect_stderr(errors), mock.patch.object(index, "refresh") as update:
                 self.assertEqual(cli.main(["sccache", *dates]), 2)
             update.assert_not_called()
             self.assertEqual(errors.getvalue(), "usage: buildlog sccache [YYYY-MM-DD YYYY-MM-DD]\n")

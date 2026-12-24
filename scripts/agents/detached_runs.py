@@ -2006,10 +2006,33 @@ def run_execution_blocker(run: Path, *, admission_lock_held: bool = False) -> un
         return _detached_execution_blocker(runs)
 
 
+def _start_ended_before_its_run(path: Path) -> bool:
+    """Tell if the start of an empty record ended and left no run. Return False without a full proof.
+
+    The proof has three parts. No live supervisor names the record. No process holds the record lock.
+    The start process in the file name is gone, or its number belongs to a process that started after the record.
+    """
+    name = _RUN_ID.fullmatch(path.stem)
+    supervisors = detached_run_process.supervisor_records()
+    if (name is None or isinstance(supervisors, detached_run_process.ProcessTableUnavailable)
+            or path.resolve() in supervisors):
+        return False
+    lock = path.with_suffix(".record.lock")
+    with run_file_lock(path, lock, blocking=False, create=False) as claimed:
+        if not claimed and lock.exists():
+            return False
+        starter = process_start.process_start(int(name["pid"]))
+        if isinstance(starter, process_start.Started):
+            return staff.session_started_at(starter.start).timestamp() > path.stat().st_mtime
+        return isinstance(starter, (process_start.Gone, process_start.Zombie))
+
+
 def _detached_execution_blocker(runs: Path) -> unit_runs.RunExecutionBlocker | unit_runs.NoRunExecutionBlocker:
     for path in _run_record_paths(runs):
         raw = worker_lifecycle.read_json_object(path)
         if not raw and not path.exists():
+            continue
+        if not raw and _start_ended_before_its_run(path):
             continue
         status = raw.get("status")
         if status not in ("running", "finished"):
@@ -2527,6 +2550,10 @@ def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, ru
         value, verify_run = copies.verify_item_options(arguments, value, run)
         return copies.resolve_item(value, command, run=verify_run)
     return copies.resolve_item(value, command, run=run)
+
+
+# The run ID that _new_supervisor_log makes.
+_RUN_ID = re.compile(r"\d{8}T\d{6}-(?P<pid>\d+)-[0-9a-f]{4}(@.*)?")
 
 
 def _new_supervisor_log(runs: Path, owner: str) -> IO[str]:

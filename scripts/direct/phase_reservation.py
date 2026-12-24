@@ -2572,11 +2572,15 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
         if not root.is_dir():
             root = repository or home or root
         commit = commit_id(root, pending.checkpoint_commit)
-        if commit != commit_id(root, checkpoint):
-            raise StateRefused(f"{directory}: the pending release names a different checkpoint")
-        merged_commit = commit_id(root, merged)
+        merged_checkpoint = commit_id(root, checkpoint)
         reservation = pending.reservation_id
         found = _lifecycle(root, reservation)
+        if commit != merged_checkpoint:
+            if _is_ancestor(root, merged_checkpoint, commit) and found.get("status") == ACTIVE:
+                # The phase recorded a later checkpoint. The merge of that checkpoint releases the reservation.
+                return ""
+            raise StateRefused(f"{directory}: the pending release names a different checkpoint")
+        merged_commit = commit_id(root, merged)
         if (not _checkpoint_matches(root, found, commit, merged_commit)
                 or (original != root and found.get("status") not in CHECKPOINT_RELEASED)):
             if original != root:
@@ -3349,7 +3353,7 @@ def _order_arguments(unit: str, phase: str, order: ClaimOrder) -> list[str]:
 def _active_order_help(phase: OpenPhase, reservation: str, order: ClaimOrder) -> str:
     if not reservation:
         return ""
-    unit = _run_unit(phase.directory.parent.parent, staff.snapshot())
+    unit = _run_unit(run_directory(phase.directory), staff.snapshot())
     entries = _phase_files(phase)
     files = _file_arguments([entry for entry in entries if not entry.endswith("/")])
     command = shlex.join(["cargo-berth", "claim", "--reservation", reservation,
@@ -3985,7 +3989,7 @@ def main(argv: list[str]) -> int:
                 raise StateRefused("the bound checkpoint owner is unavailable")
             commit = cast(str, args.commit)
             reservation = release_bound_checkpoint(owner, cast(str, args.phase), commit, commit)
-            print(f"released reservation {reservation}" if reservation else "no pending bound reservation")
+            print(f"released reservation {reservation}" if reservation else "no bound reservation released")
             return 0
         except (OSError, StateRefused) as refused:
             print(f"phase_reservation: {refused}", file=sys.stderr)
