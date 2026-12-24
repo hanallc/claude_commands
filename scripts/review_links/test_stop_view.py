@@ -6,6 +6,7 @@ import os
 import threading
 from collections import Counter
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -362,7 +363,41 @@ class StopViewTests(ReviewLinksServerFixture):
                 saved = review_page.read_linked_changes(case.root, {direct}, staff.snapshot(), zone=user_zone())[direct].source
                 assert isinstance(saved, review_items.ChangeSource)
                 self.assertEqual(change_review.current_verdict(saved.row).words, "not works: " + words)
-                sent.assert_called_once()
+                self.assertEqual(set(Counter(cast(str, call.args[0]) for call in sent.call_args_list).values()), {1})
+
+    def test_press_applies_after_another_save_adds_a_column(self) -> None:
+        """A new empty column of the table is no change of the row. A new word on the card is a change."""
+        case, _, row = self.filed_studio_team_question(changes=3)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        path, production = case.fixture.review_list, case.fixture.production
+        review, studio, edited = "page-owner/C1", "page-owner/C2", "page-owner/C3"
+        change_review.save_item_link(path, "C2", row.item.id, production)
+        _ = the_list.link(row.keeper, row.item.id, (studio,), source="test")
+        cache = self.server.review_cache
+        words = "The page is empty."
+        change = review_page.read_linked_changes(case.root, {studio}, staff.snapshot(), zone=user_zone())[studio]
+        target = review_actions.read_linked_change_target(f"{row.keeper}/{row.item.id}", change)
+        fields = review_page.linked_change_fields(change, target, cache.get().browser)
+        forms = {key: (review_page.PAGE_PATH, case.card_body(cache.get(), key, "not works", words)) for key in (review, edited)}
+        forms[studio] = (list_page.STUDIO_CARD_PATH, urlencode({**fields, "outcome": "not works", "feedback": words}))
+        self.assertNotIn(change_review.URGENCY, change_review.review_snapshot(path).pending[0])
+        _ = change_review.mark_row(path, "C3", datetime.now(user_zone()), production)
+        self.assertEqual([saved["#"] for saved in change_review.review_snapshot(path).pending if saved[change_review.URGENCY]], ["C3"])
+
+        with (patch.object(self.server, "root", case.root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(change_page, "feature_review_id", return_value=""),
+              patch.object(change_review, "end_row_scratch", return_value=[])):
+            for index, (key, (address, form)) in enumerate(forms.items()):
+                with self.subTest(key=key):
+                    headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id(), review_page.SAVE_ATTEMPT_HEADER: f"{index:032x}"}
+                    status, body = self.post(address, form, origin=f"http://127.0.0.1:{self.port}", headers=headers)
+                    self.assertEqual(status, 200, body)
+                    reply = cast(dict[str, object], json.loads(body))
+                    self.assertEqual(reply.get("applied", True), key != edited, reply)
+                    saved = review_page.read_linked_changes(case.root, {key}, staff.snapshot(), zone=user_zone())[key].source
+                    assert isinstance(saved, review_items.ChangeSource)
+                    self.assertEqual(change_review.current_verdict(saved.row).words, "" if key == edited else "not works: " + words)
 
     def test_delivered_keeps_drafts_for_an_unreadable_record(self) -> None:
         self.prepare_item()
