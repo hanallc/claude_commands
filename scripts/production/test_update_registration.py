@@ -381,16 +381,21 @@ class RegistrationTests(RegistrationFixture):
         self.assertFalse(self.config.exists())
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
 
-    def test_legacy_registration_requires_a_claude_session_even_with_a_codex_thread(self) -> None:
+    def test_live_registration_uses_the_codex_thread_without_a_claude_session(self) -> None:
         owner = staff.snapshot().by_id(self.owner_id)
         assert owner is not None
+        claude = self.run_command("register", env={**self.env, "CLAUDE_CODE_SESSION_ID": owner.current_session,
+                                                   "CODEX_THREAD_ID": ""})
+        self.assertEqual(claude.returncode, 0, claude.stdout + claude.stderr)
+        self.assertEqual(staff.snapshot().by_id(owner.id), owner)
         environment = {**self.env, "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": owner.current_session}
-        result = self.run_command("register", env=environment)
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("CLAUDE_CODE_SESSION_ID is required", result.stdout + result.stderr)
-        self.assertEqual(self.notifier_calls(), [])
-        self.assertFalse(self.config.exists())
-        self.assertEqual(staff.resolve_owner(staff.snapshot(), owner.id), staff.LegacyOwner(owner))
+        for _ in range(2):
+            result = self.run_command("register", env=environment)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(staff.snapshot().by_id(owner.id), replace(
+                owner, ownership=staff.RecordedOwnership(1, "codex", remote.local_machine())))
+        updates = [call for call in self.notifier_calls() if call[:2] == ["new", f"showrunner-{owner.id}"]]
+        self.assertTrue(all("--test-role" not in call for call in updates))
 
     def test_test_role_registration_uses_the_codex_thread_without_a_claude_session(self) -> None:
         from scripts.production.staff_test_support import use_test_tree

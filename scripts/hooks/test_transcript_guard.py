@@ -173,6 +173,87 @@ class TranscriptGuardTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command), "")
 
+    def test_a_quoted_greater_than_sign_is_no_redirection(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        search = ("import sys,json\nfor l in open(sys.argv[1]):\n    o=json.loads(l)\n"
+                  + "    if o.get(\"timestamp\",\"\")>\"2026-12-24T06:02\" and len(l)<9000: print(l[:3800])")
+        for command in (
+            f"python3 -c '{search}' '{self.conversation}'",
+            f"env -C /tmp ~/.claude/scripts/lib/py -I -c '{search}' {path}",
+            f"env -C /tmp -u NAME KEY=1 python3 -c '{search}' {path}",
+            f"python3 -c 'import json,sys\n[print(json.loads(l)) for l in open(sys.argv[1]) if len(l)>5]' {path}",
+            f"python3 -c 'import sys; print(1>0, open(sys.argv[1], \"r\", encoding=\"utf-8\", errors=\"replace\").read())' {path}",
+            f"grep -o 'check.py --map[^|>]*' {path} | sort",
+            f"jq 'select(.size > 5)' {path}",
+            f"rg a\\>b {path}",
+            f"python3 -c '{search}' {path} > /tmp/found.txt",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command), "")
+
+    def test_a_redirection_in_quoted_code_or_after_a_quoted_word_stays_refused(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        for command in (
+            f"bash -c 'echo x > {path}'",
+            f"sh -c 'echo x >> {path}'",
+            f"zsh -lc \"echo x > {path}\"",
+            f"bash -c 'cat > \"$0\"' {path}",
+            f"timeout 5 bash -c 'cat > \"$0\"' {path}",
+            f"eval 'echo x >' {path}",
+            f"ssh host 'cat >' {path}",
+            f"fish -c 'cat >' {path}",
+            f"php -r 'system(\"cat > \" . $argv[1]);' {path}",
+            f"lua -e 'os.execute(\"cat > \" .. arg[1])' {path}",
+            f"nix-shell --run 'cat >' {path}",
+            f"program-in-no-list 'cat >' {path}",
+            f"env -C /tmp program-in-no-list 'cat >' {path}",
+            f"env -C grep program-in-no-list 'cat >' {path}",
+            f"xargs grep 'a>b' {path}",
+            f"rg --pre 'cat >' {path}",
+            f"python3 tool.py 'cat >' {path}",
+            f"python3 tool.py -c 'cat >' {path}",
+            f"python3 -m tool -c 'cat >' {path}",
+            f"env -C /tmp python3 -c 'import sys; open(sys.argv[1], \"w\").write(\"a>b\")' {path}",
+            f"python3 -c 'import os,sys; getattr(os, \"sys\" + \"tem\")(\"cat > \" + sys.argv[1])' {path}",
+            f"awk '{{print > ARGV[1]}}' {path}",
+            f"perl -e 'open(F, \">$ARGV[0]\")' {path}",
+            f"python3 -c 'import os,sys; os.system(\"cat > \" + sys.argv[1])' {path}",
+            f"python3 -c 'import sys; open(sys.argv[1], \"w\").write(\"a>b\")' {path}",
+            f"python3 -c 'print(1 > 0)' > {path}",
+            f"python3 -c 'print(1 > 0)' 2>> {path}",
+            f"echo x &> {path}",
+            f"echo \"$(echo x > {path})\"",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.bash(command), "")
+
+    def test_python_code_with_a_quoted_greater_than_sign_that_can_write_stays_refused(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        for code in (
+            'import sys; print("a>b", file=open(str(sys.argv[1]),"w"))',
+            "import os,sys; os.open(sys.argv[1], os.O_WRONLY|os.O_TRUNC); 1>0",
+            'import io,sys; io.FileIO(sys.argv[1],"w"); 1>0',
+            'import sys; m="w"; open(sys.argv[1],m); 1>0',
+            'import sys; open(sys.argv[1], mode="r+"); 1>0',
+            'import sys; o=open; o(sys.argv[1], "w"); 1>0',
+            'import sys; open(*[sys.argv[1], "w"]); 1>0',
+            'import sys; open(sys.argv[1], **{"mode": "w"}); 1>0',
+            'import json,sys; json.codecs.open(sys.argv[1], "w"); 1>0',
+            'import sys; sys.modules["os"].truncate(sys.argv[1], 0); 1>0',
+            "import fileinput,sys; fileinput.input(sys.argv[1], inplace=True); 1>0",
+            "import sqlite3,sys; sqlite3.connect(sys.argv[1]); 1>0",
+            'import logging,sys; logging.basicConfig(filename=sys.argv[1]); logging.error("a>b")',
+            'import os,sys; os.link("/tmp/x", sys.argv[1]); 1>0',
+            'import os,sys; os.posix_spawn("/bin/tee", ["tee", sys.argv[1]], {}); 1>0',
+            'import asyncio,sys; asyncio.create_subprocess_shell("cat > " + sys.argv[1])',
+            'import asyncio,sys; asyncio.create_subprocess_exec("tee", sys.argv[1]); 1>0',
+            "import sys; print(1>0",
+        ):
+            for start in ("", "env -C /tmp "):
+                with self.subTest(code=code, start=start):
+                    self.assertNotEqual(self.bash(f"{start}python3 -c '{code}' {path}"), "")
+        self.assertNotEqual(self.bash(f'python3 -c "$CODE; 1>0" {path}'), "")
+
     def test_codex_patch_refuses_each_change_to_a_conversation_file(self) -> None:
         path = f"~/.claude/projects/{PROJECT}/session.jsonl"
         for header in ("Add File", "Update File", "Delete File"):
@@ -274,7 +355,8 @@ class TranscriptGuardTests(unittest.TestCase):
     def test_each_refusal_writes_one_record_line_with_no_file_content(self) -> None:
         output, lines = self.run_hook("Write", "on", file_path=str(self.conversation), content="SECRET-CONTENT")
         self.assertIn('"deny"', output)
-        self.assertIn("Or copy the file out with cp, then work on the copy.", output)
+        self.assertIn("send.py received NAME HH:MM", output)
+        self.assertNotIn(" cp", output)
         self.assertEqual(len(lines), 1)
         time, session, tool, reason = lines[0].split("\t")
         self.assertRegex(time, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$")

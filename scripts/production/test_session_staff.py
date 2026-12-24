@@ -249,7 +249,7 @@ class StatusDiscoveryTests(StaffTestCase):
                 assert saved is not None
                 self.assertEqual(staff.resolve_owner(record, producer.id), staff.LegacyOwner(saved))
                 self.assertEqual(staff.resolve_native_owner(record, producer.current_session), staff.LegacyOwner(saved))
-                self.assertEqual(staff.publish_owner(saved, saved.current_session, "codex", "natedev",
+                self.assertEqual(staff.publish_owner(saved, saved.current_session, "claude", "natedev",
                                                      started_at=started), saved)
                 self.assertEqual(self.staff_state(), before)
                 moved = staff.update_current_session(producer.current_session, successor)

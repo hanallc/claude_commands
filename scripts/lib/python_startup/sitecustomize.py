@@ -627,7 +627,8 @@ def _message_guard() -> _MessageGuard:
             from typing import cast
 
             return cast("_MessageGuard", cast(object, module))
-        return module
+        else:
+            return module
     finally:
         sys.dont_write_bytecode = previous
 
