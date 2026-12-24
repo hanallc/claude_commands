@@ -5804,8 +5804,9 @@ build_seconds() {
 # so a peer queued on the same call finds it. A record replaces the other kind
 # on the same tree. The third word names the remote target of a test pass, or of
 # the clippy judgment of a lint pass (`host=<target>`). A natedev-pinned call
-# reuses no remote pass, and a Mac call reuses only a Mac pass. Fails when there
-# is nothing to record, or when the tree has changed since that verdict.
+# reuses no remote pass. A Mac test call reuses only a Mac pass; a Mac lint call
+# reuses no record. Fails when there is nothing to record, or when the tree has
+# changed since that verdict.
 # The time in the user's zone setting, with its label; UTC (labeled) when the setting cannot be read.
 user_clock() {
     TZ="$("$PY" -S "$(dirname "${VERIFY_ENTRY_SCRIPT:-${BASH_SOURCE[0]}}")/../lib/user_zone.py" 2>/dev/null)" date '+%Y-%m-%d %H:%M:%S %Z'
