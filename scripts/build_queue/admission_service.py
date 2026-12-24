@@ -4446,13 +4446,14 @@ class AdmissionServer:
         if VerifyRunSlot(repository, owner).key in self.verify_run_slots:
             return (owner,)
         inherited = isinstance(run, wire.RunIdentity) and run.pid != owner.pid
-        if not save_lineage and not inherited and not any(
-                slot.repository == repository for slot in self.verify_run_slots.values()):
+        slot_exists = any(slot.repository == repository for slot in self.verify_run_slots.values())
+        if not save_lineage and not inherited and not slot_exists:
             return (owner,)
         child = self.proc.owner_process(owner.pid)
         if not isinstance(child, gate.ProcessIdentity) or child.start != owner.start_time:
             return (owner,)
         lineage = {owner.pid: child}
+        own_run: tuple[wire.Owner, ...] = ()
         while child.parent > 0 and child.parent not in lineage:
             pid = child.parent
             parent = self.proc.owner_process(pid)
@@ -4460,13 +4461,21 @@ class AdmissionServer:
                 break
             lineage[pid] = parent
             ancestor = VerifyRunSlot(repository, wire.Owner(pid, parent.start))
-            if (ancestor.key in self.verify_run_slots or
-                    isinstance(run, wire.RunIdentity) and run == wire.RunIdentity(pid, parent.start)):
+            holds_slot = ancestor.key in self.verify_run_slots
+            if holds_slot or isinstance(run, wire.RunIdentity) and run == wire.RunIdentity(pid, parent.start):
                 # Check for process exit or reparenting during the walk.
-                if all(self.proc.owner_process(pid) == identity for pid, identity in lineage.items()):
-                    return (ancestor.owner,)
-                return (owner,)
+                if not all(self.proc.owner_process(pid) == identity for pid, identity in lineage.items()):
+                    return own_run or (owner,)
+                if holds_slot:
+                    # A later local step of the inner run can take a slot of its own.
+                    return (ancestor.owner, *own_run) if save_lineage else (ancestor.owner,)
+                # A run above this run can hold the slot, as a merge run does for its push check.
+                own_run = (ancestor.owner,)
+                if not slot_exists:
+                    return own_run
             child = parent
+        if own_run:
+            return own_run
         if save_lineage and all(self.proc.owner_process(pid) == identity for pid, identity in lineage.items()):
             return tuple(wire.Owner(pid, identity.start) for pid, identity in lineage.items())
         return (owner,)
@@ -4477,12 +4486,9 @@ class AdmissionServer:
         repository = profile_repository_name(request.profile)
         owner = wire.Owner(request.owner.pid, request.owner.start_time)
         first, *ancestors = self._verify_slot_owners(owner, request.run, repository, save_lineage=True)
-        if ancestors:
-            self.remote_verify_slots[attempt] = RemoteVerifyLineage(frozenset(
-                VerifyRunSlot(repository, candidate).key for candidate in (first, *ancestors)))
-            return
         key = VerifyRunSlot(repository, first).key
-        self.remote_verify_slots[attempt] = key
+        self.remote_verify_slots[attempt] = RemoteVerifyLineage(frozenset(
+            VerifyRunSlot(repository, candidate).key for candidate in (first, *ancestors))) if ancestors else key
         if (slot := self.verify_run_slots.get(key)) is not None:
             self._release_unused_verify_slot(slot)
 
@@ -4501,8 +4507,8 @@ class AdmissionServer:
     def _release_unused_verify_slot(self, slot: VerifyRunSlot) -> None:
         if self._verify_slot_in_use(slot):
             return
-        if (any(key == slot.key and self._remote_verify_step_active(attempt)
-                for attempt, key in self.remote_verify_slots.items())
+        if (any((slot.key in saved.slot_keys if isinstance(saved, RemoteVerifyLineage) else saved == slot.key)
+                and self._remote_verify_step_active(attempt) for attempt, saved in self.remote_verify_slots.items())
                 or not owner_may_be_live(self.proc.owner_start(slot.owner.pid), slot.owner.start_time)):
             del self.verify_run_slots[slot.key]
 
@@ -11225,6 +11231,9 @@ done
         if isinstance(pinned, wire.Refused) and fact is not None:
             # The step's fact keeps it off the permitted machine, so the step goes where its fact sends it.
             return placing
+        if isinstance(pinned, wire.PlacementRequest) and self._machine_takes_no_run(pinned):
+            # The machine takes no such run now, so the run goes where it goes with no permission (List 2754).
+            return placing
         if not isinstance(pinned, wire.Refused) and held is not None:
             self.pinned_episodes[pinned.episode] = held[0]
             if isinstance(self._permission_run(permission, _permission_holder(placing)), wire.NoRun):
@@ -11232,6 +11241,22 @@ done
                 self.machine_permissions[held[0]] = replace(permission, pinned=_permission_holder(placing))
             self.persist()
         return pinned
+
+    def _machine_takes_no_run(self, pinned: wire.PlacementRequest) -> bool:
+        """True for a gate or a hand command whose pinned machine is off or has no open lane for it.
+
+        A verify step keeps its pin: verify.sh reads the same permission, and both must name one machine.
+        A configuration read error proves nothing, so the pin stays.
+        """
+        if pinned.identity.gate_targets is None and pinned.constraints.command_kind != placement.HAND_MADE_KIND:
+            return False
+        try:
+            lanes = [self._lane_eligibility(pinned, candidate.destination) for candidate in pinned.constraints.candidates]
+        except conf.Unusable:
+            return False
+        return all(isinstance(lane, placement.FixedExclusion)
+                   or isinstance(lane, placement.TemporaryExclusion) and lane.reason in placement.CLOSED_MACHINE_REASONS
+                   for lane in lanes)
 
     def permitted_candidates(self, request: wire.PlacementRequest, permission: wire.MachinePermission
                              ) -> wire.PlacementRequest:

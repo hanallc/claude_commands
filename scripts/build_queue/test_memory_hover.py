@@ -168,7 +168,20 @@ def aws_cost_fixture() -> dict[str, object]:
             "next_read_at": int(datetime(2026, 11, 19, 17, 43, tzinfo=UTC).timestamp()), "read_error": None,
             "price_day": "2026-11-17", "records_start": "2026-11-02", "today": "2026-11-19",
             "limits": {"day_usd": "35.00", "month_usd": "400.00"},
-            "days": days, "kept": {"month_usd": "28.20", "items": [
+            "days": days, "bill_days": {
+                "2026-11-17": {"state": "billed", "amount_usd": "2.53", "categories": [
+                    {"name": "Machines", "detail": "machine", "amount_usd": "1.204", "parts": [
+                        {"name": "c7i.8xlarge", "location": "us-east-1", "amount_usd": "1.204"}]},
+                    {"name": "AWS API requests", "detail": "charge", "parts": [
+                        {"name": "APIRequest", "location": "us-east-1", "amount_usd": "0.894"}]},
+                    {"name": "AmazonCloudWatch", "detail": "charge", "parts": [
+                        {"name": "AmazonCloudWatch-AlarmMonitorUsage", "location": "us-west-2", "amount_usd": "0.432"}]},
+                ]},
+                "2026-11-16": {"state": "final", "amount_usd": "3.06", "categories": [
+                    {"name": "Disks", "detail": "charge", "parts": [
+                        {"name": "EBS:SnapshotUsage", "location": "us-east-1", "amount_usd": "3.06"}]},
+                ]},
+            }, "kept": {"month_usd": "28.20", "items": [
                 {"name": "Hana data disk", "month_usd": "27.20"},
                 {"name": "shared storage for AWS runs", "month_usd": "1.00"}]}}
 
@@ -1094,19 +1107,22 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(len(set(forms.values())), len(forms))
         rendered = self.page_expression(
             'data.states.flatMap(state => data.names.map(name => machineIcon(name, state))).join("")',
-            {"states": ["run", "dim"], "names": list(forms)}, walk=True)
+            {"states": ["run", "dim", "off"], "names": list(forms)}, walk=True)
         icons = ElementTree.fromstring(f"<root>{rendered}</root>")
-        self.assertEqual(len(icons), 2 * len(forms))
-        for index, state in enumerate(("run", "dim")):
+        self.assertEqual(len(icons), 3 * len(forms))
+        for index, state in enumerate(("run", "dim", "off")):
             for offset, (name, (symbol, badge_symbol, emoji_badge)) in enumerate(forms.items()):
                 with self.subTest(name=name, state=state):
                     icon = icons[index * len(forms) + offset]
                     self.assertEqual(icon.get("class"), f"machine machine-icon {state}")
                     self.assertEqual(icon.get("data-machine"), name)
-                    self.assertEqual(icon.get("aria-label"), name)
+                    self.assertEqual(icon.get("aria-label"), f"{name} (not available)" if state == "off" else name)
                     self.assertEqual(icon.get("role"), "img")
                     self.assertEqual(icon.get("data-badge"), emoji_badge)
                     expected: list[tuple[str | None, list[str | None]]] = [(None, [symbol])]
+                    # The badge comes last, so it stays on top of the off mark.
+                    if state == "off":
+                        expected.append(("machine-off", []))
                     if badge_symbol is not None:
                         expected.append(("machine-badge", [badge_symbol]))
                     self.assertEqual([(svg.get("class"), [use.get("href") for use in svg.findall("use")])
@@ -1704,7 +1720,10 @@ document.querySelector('#result').textContent = JSON.stringify({
 const reading = __READING__;
 renderWalk(reading);
 renderOutsideQueue(reading);
+const table = document.querySelector('#outside-queue-rows table');
 document.querySelector('#result').textContent = JSON.stringify([
+  [...table.tHead.rows[0].cells].map(cell => cell.textContent),
+  [...table.tBodies[0].rows[0].cells].slice(-2).map(cell => cell.className),
   [...document.querySelectorAll('#walk .row-add, #outside-queue-rows .row-add')].map(button => button.ariaLabel),
   ['held:4242-99', 'outside:4321:7'].map(key => buildStepEvidence(
     key, reading, actionRow(key, reading), [], tooltipRows(key, reading), __LIMITS__).evidence.title)]);
@@ -1718,7 +1737,9 @@ document.querySelector('#result').textContent = JSON.stringify([
         self.assertEqual(result.returncode, 0, result.stderr)
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
         self.assertEqual(cast(list[list[str]], json.loads(html.unescape(output))),
-                         [["New item for queue kept place", "New item for cargo test"],
+                         [["Command", "Owner", "Age", "Current CPU", "CPU total", "", ""],
+                          ["row-action", "kill"],
+                          ["New item for queue kept place", "New item for cargo test"],
                           ["queue kept place", "cargo test"]])
 
     def test_new_item_evidence_uses_the_readings_memory_and_tooltip(self) -> None:
@@ -1830,6 +1851,14 @@ document.querySelector('#result').textContent = JSON.stringify([
             self.assertEqual(title, "Running, in start order (1)")
             rows = ElementTree.fromstring(f"<root>{filtered}</root>").findall(".//tbody/tr")
             self.assertEqual([row.get("data-tip") for row in rows], ["row:fixture-run-1"])
+        for machine_filter, expected in (("mac", ["wait:fixture-wait-0"]), ("natedev", ["wait:fixture-wait-1"])):
+            with self.subTest(off_machine_filter=machine_filter):
+                waiters = [{"name": name, "need": 1, "since": 120, "targets": [], "off_targets": [machine]}
+                           for name, machine in (("mac nextest", "mac"), ("hana nextest", "natedev"))]
+                filtered = self.page_expression(f"(machineFilter = '{machine_filter}', renderWalk(data), $('walk').innerHTML)",
+                                                {**data, "walk": [], "waiters": waiters}, walk=True)
+                rows = ElementTree.fromstring(f"<root>{filtered}</root>").findall(".//tbody/tr")
+                self.assertEqual([tip for row in rows if (tip := row.get("data-tip"))], expected)
         gib = 1024 ** 3
         for pool, expected in (({"kind": "TokenPool", "total": 31, "free": 4, "memory_floor_bytes": 12 * gib, "paused": True},
                                 [("Total", "31"), ("Available", "4")]),
@@ -3975,6 +4004,128 @@ document.querySelector('#result').textContent = JSON.stringify(results);
 """)
         self.assertEqual(json.loads(output), [[True, True, True]] * 4)
 
+    def test_aws_bill_period_rounds_exact_charges_once(self) -> None:
+        result = self.page_expression("""(() => {
+          const category = (name, amount_usd) => ({name, detail:"charge",
+            parts:[{name, location:"here", amount_usd}]});
+          const period = (values, disk) => {
+            const bills = values.map((value,i) => ({amount_usd:(Number(value) + (i ? 0 : disk)).toFixed(2),
+              categories:[category("Machines", value), ...(!i && disk ? [category("Disks","0.01")] : [])]}));
+            const groups = awsBillGroups(bills);
+            const html = awsBillCategories(bills, new Set(groups.map(group => group.key)), bills.length);
+            return [groups.map(group => group.cents), html.split('Total</td><td class="num">')[1].split("<")[0]];
+          };
+          return [period(["0.006","0.006","-0.012"],0), period(["1.006","1.006","-2.012"],0),
+            period(Array(3).fill("1.004"),0.01), period(Array(7).fill("1.004"),0),
+            period(Array(3).fill("0.014"),0), period(Array(7).fill("-1.004"),0)];
+        })()""", {}, walk=True)
+        self.assertEqual(result, [[[0], "$0.01"], [[0], "$0.01"], [[301, 1], "$3.01"],
+                                  [[703], "$7.00"], [[4], "$0.03"], [[-703], "$-7.00"]])
+
+    def test_aws_bill_half_cents_match_python_and_expanded_charges(self) -> None:
+        from decimal import Decimal
+        from scripts.aws_target import ledger
+        from scripts.build_queue import aws_bill_categories
+
+        for raw, count, daily, period in (("0.025", 28, "0.03", 70), ("-0.025", 28, "-0.03", -70),
+                                          ("0.125", 7, "0.13", 88), ("1.005", 1, "1.01", 101)):
+            with self.subTest(raw=raw):
+                usd = Decimal(raw)
+                bill = ledger.ChargeRead("2026-11-01", 86400, 0, 86400, usd, usd, Decimal(0),
+                                         (ledger.UsageTypeCost("USE2-EBS:Disk", usd),))
+                day = aws_bill_categories.category_day(bill)
+                self.assertEqual(day["categories"][0]["amount_usd"], raw)
+                self.assertEqual(day["amount_usd"], raw)
+                self.assertEqual(aws_bill_categories.history_amount(usd), daily)
+                result = self.page_expression("""(() => {
+                  const measure = n => {
+                    const [group] = awsBillGroups(Array(n).fill(data.bill));
+                    return [group.cents, [...group.parts.values()][0].cents];
+                  };
+                  return [measure(1), measure(data.count)];
+                })()""", {"bill": day, "count": count}, walk=True)
+                self.assertEqual(result, [[int(Decimal(daily) * 100)] * 2, [period, period]])
+
+    def test_aws_bill_shares_use_saved_charges_and_keep_the_history_estimate(self) -> None:
+        day, month = cast(list[str], self.page_expression("""(() => {
+          const bill = {state:"final", amount_usd:"12.00", categories:[{name:"Disks", detail:"charge",
+            parts:[{name:"EBS:Disk", location:"us-east-1", amount_usd:"12.00"}]}]};
+          const day = {day:"2026-11-01", state:"estimate", runs:0, amount_usd:"4.00"};
+          const days = [day, {...day, day:"2026-11-02", amount_usd:"12.00"}];
+          return [awsDayRuns(day, {groupBy:"bill", openGroups:new Set()}, bill),
+            awsPeriodDetail(awsPeriods("month", days)[0], {[day.day]:bill}, awsNewPeriodView())];
+        })()""", {}, walk=True, history=True))
+        for table, total in ((day, "~$4.00"), (month, "~$16.00")):
+            self.assertIn('Disks</button></td><td class="num">$12.00</td><td class="num">100.0%</td>', table)
+            self.assertIn(f'Total</td><td class="num">{total}</td>', table)
+
+    def test_aws_bill_small_charges_keep_the_history_total(self) -> None:
+        result = self.page_expression("""(() => {
+          const categories = ["Machines","Disks"].map(name => ({name, detail:"charge",
+            parts:[{name, location:"here", amount_usd:"0.004"}]}));
+          const bills = Array(28).fill({categories, amount_usd:"0.008"});
+          const days = Array(28).fill({amount_usd:"0.01", state:"final", runs:0});
+          const groups = awsBillGroups(bills);
+          const html = awsBillCategories(bills, new Set(groups.map(group => group.key)), 28, awsSum(days));
+          return [groups.map(group => group.cents), html];
+        })()""", {}, walk=True)
+        cents, html = cast(tuple[list[int], str], result)
+        self.assertEqual(cents, [11, 11])
+        self.assertEqual(html.count("$0.11"), 4)
+        self.assertIn('Total</td><td class="num">$0.28', html)
+        self.assertNotIn("adjustment", html)
+
+    def test_aws_bill_unknown_charges_expand_separately(self) -> None:
+        result = self.page_expression("""(() => {
+          const categories = ["Alarm","Dashboard"].map(usage => ({name:"AmazonCloudWatch", usage,
+            detail:"charge", parts:[{name:usage, location:"here", amount_usd:"1.00"}]}));
+          const bills = [{categories, amount_usd:"2.00"}];
+          const groups = awsBillGroups(bills);
+          const html = awsBillCategories(bills, new Set([groups[0].key]));
+          return [groups.length, html.includes(">Alarm<"), html.includes(">Dashboard<")];
+        })()""", {}, walk=True)
+        self.assertEqual(result, [2, True, False])
+
+    def test_aws_bill_chart_draws_credits_below_zero(self) -> None:
+        chart = cast(str, self.page_expression("""(() => {
+          const row = awsPeriods("week", data.days)[0];
+          return awsBillChart(row, {[row.days[0].day]:{amount_usd:"-5.00"},
+                                    [row.days[1].day]:{amount_usd:"1.00"}});
+        })()""", aws_cost_fixture(), walk=True, history=True))
+        self.assertIn("highest day $1.00", chart)
+        self.assertIn('class="aws-credit"', chart)
+        self.assertIn("--aws-bill-zero:16.666", chart)
+
+    def test_aws_bill_rounding_keeps_charge_signs_and_the_total(self) -> None:
+        result = self.page_expression("""(() => {
+          const categories = ["0.006","0.006","-0.012"].map((amount_usd,i) => ({name:String(i),
+            detail:"charge", parts:[{name:String(i), location:"here", amount_usd}]}));
+          const bills = [{categories, amount_usd:"0.00"}];
+          return [awsBillGroups(bills).map(row => row.cents), awsBillCategories(bills, new Set())];
+        })()""", {}, walk=True)
+        cents, html = cast(tuple[list[int], str], result)
+        self.assertEqual(cents, [1, 1, -1])
+        self.assertIn('Total</td><td class="num">$0.00', html)
+
+    def test_aws_bill_categories_show_saved_amounts_and_calendar_bars(self) -> None:
+        day, week, month, year = cast(list[str], self.page_expression("""(() => {
+          const bill = data.bill_days["2026-11-17"];
+          const day = {...data.days[2], state:"estimate"};
+          const view = {groupBy:"bill", openGroups:new Set()};
+          return [awsDayDetail(day, data.price_day, view, null, bill),
+            ...["week","month","year"].map(period =>
+              awsPeriodDetail(awsPeriods(period, data.days)[0], data.bill_days, awsNewPeriodView()))];
+        })()""", aws_cost_fixture(), walk=True, history=True))
+        self.assertIn("Billed, not final", day)
+        self.assertIn('Total</td><td class="num">~$2.53', day)
+        self.assertNotIn("no amount", day)
+        for detail, bars in ((week, 7), (month, 30), (year, 12)):
+            self.assertEqual(detail.count('class="aws-bill-slot"'), bars)
+            self.assertIn("Bill categories", detail)
+            self.assertIn('Total</td><td class="num">~$', detail)
+        self.assertIn("2026-11-17 · $2.53", week)
+        self.assertIn("November 2026 · $5.59", year)
+
     def test_aws_cost_breakdowns_use_bill_day_states_and_recorded_job_and_unit_names(self) -> None:
         estimate, units, billed, no_attempt, older, zero = cast(list[str], self.page_expression(
             "[awsDayDetail(data.days[0], data.price_day, {groupBy:'job', openGroups:new Set(['[\"hana\"]'])}),"
@@ -3984,16 +4135,18 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             + " awsDayDetail(data.days[16], data.price_day), awsDayDetail(data.days[17], data.price_day)]",
             aws_cost_fixture(), walk=True))
         for words in ("Hana check and lint", "integrate", "For one run", "Run time", "Group by", "Download CSV",
-                      "us-east-1", "c7i.8xlarge", "Spot", "9m 34s", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
+                      "us-east-1", "c7i.8xlarge", "Spot", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
             self.assertIn(words, estimate)
+        self.assertIn('test nightly</button></td><td class="num">1</td><td class="num">9m</td>', estimate)
         self.assertIn("<td class=\"num\">~$1.52</td><td class=\"num\">~$0.018</td>", estimate)
         self.assertIn('Hana check and lint</button></td><td class="num">7</td><td class="num">21s</td>'
                       + '<td class="num">~$0.78</td><td class="num">—</td>', estimate)
-        self.assertRegex(estimate, r'Hana machine with no run</td>.*<td class="num">2h 22m 55s</td>.*~\$0\.30</td>')
-        self.assertRegex(estimate, r'Total</td><td class="num">193</td><td class="num">29h 39m 45s</td>')
+        self.assertRegex(estimate, r'Hana machine with no run</td>(?:<td></td>)*<td class="num">2h 22m</td><td class="num">~\$0\.30</td>')
+        self.assertRegex(estimate, r'Total</td><td class="num">193</td><td class="num">1d 5h</td>')
         self.assertIn('Unit not recorded</button><span class="aws-dim aws-hint">Run records before this release have no unit.',
                       units)
-        self.assertRegex(units, r'Hana machine with no run</td>.*<td class="num">2h 22m 55s</td>.*~\$0\.30</td>')
+        self.assertIn('Hana machine with no run</td><td class="num">—</td><td class="num">2h 22m</td>'
+                      + '<td class="num">~$0.30</td>', units)
         self.assertRegex(units, r'Costs with no run.*<td class="num">~\$1\.27</td>')
         self.assertIn("Job not recorded", billed)
         self.assertNotIn("Our estimate before the AWS amount", billed)
@@ -4003,7 +4156,7 @@ document.querySelector('#result').textContent = JSON.stringify(results);
         self.assertRegex(no_attempt, r'Compute with no run record</td>.*\$4\.24</td>')
         self.assertRegex(no_attempt, r'Costs with no run.*<td class="num">\$1\.60</td>')
         self.assertNotIn("with no run", zero)
-        self.assertIn("no record", older)
+        self.assertIn("AWS has no amount for this day yet.", older)
         for detail in (estimate, billed, older):
             self.assertNotRegex(detail, r"(?i)\bgate\b|targeted test")
 
@@ -4050,7 +4203,7 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             "<td>Hana machine with no run</td>" + cells, detail)) else None for detail in details]
         group = [re.findall(r"<td[^>]*>([^<]*)</td>", match[1])[1] if (match := re.search(
             "Hana check and lint</button></td>" + cells, detail)) else None for detail in details]
-        self.assertEqual(idle, ["2h 22m 55s", "—", "58m 41s"])
+        self.assertEqual(idle, ["2h 22m", "—", "58m"])
         # A group with no run has no run time, as other groups with no run.
         self.assertEqual(group, ["21s", "—", "—"])
 
@@ -4267,6 +4420,21 @@ renderWalk = reading => { painted = reading; };
                           (value.text for value in tooltip.findall("dd")), strict=True))
         self.assertEqual(labels["Waits for"], "build space")
         self.assertEqual(labels["Reason"], reason)
+
+    def test_a_row_with_only_off_machines_shows_no_reason_line(self) -> None:
+        reason = "natedev: the target is off"
+        for wait in (admission_records.BuildSpaceLow(8, 10), admission_records.BehindHead("first", 1, "head-session")):
+            for off_targets in ([], ["natedev"]):
+                with self.subTest(wait=wait, off_targets=off_targets):
+                    row = {"name": "fixture", "need": 1, "since": 100, "why": memory_feed.wait_why(wait), "reason": reason,
+                           "because": reason, "show_reason": True, "targets": [], "off_targets": off_targets}
+                    chart, tip = cast(list[str], self.page_expression(
+                        "(renderWalk(data), [$('walk').innerHTML, tipText('wait:fixture-wait-0', data).join(' ')])",
+                        {"read_at": 200, "waiters": [row, {**row, "order_note": "Newest eligible copy starts first"}]}, walk=True))
+                    self.assertEqual(chart.count("the target is off"), 0 if off_targets else 2)
+                    # The order note is not a reason line, so it stays.
+                    self.assertIn("Newest eligible copy starts first", chart)
+                    self.assertIn("the target is off", tip)
 
     def test_gpu_floor_wait_shows_its_reason_without_a_place(self) -> None:
         reason = "memory safety floor (3.0 GiB)"

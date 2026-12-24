@@ -584,14 +584,14 @@ addEventListener('DOMContentLoaded', async () => {
   const send = dialog.querySelector('[type="submit"]');
   if (send.disabled) throw new Error('Send is unavailable.');
   send.click();
-  await filed;
+  const saved = await filed;
+  if (!saved.detail.id.startsWith(__PREFIX__)) failures.push('Send returned the wrong item number.');
  } catch (error) {
   failures.push(String(error));
  }
  await nativeFetch('/probe-result', {method:'POST', body:JSON.stringify(failures)});
 });
 </script>'''.replace("__MORTY__", json.dumps(morty.id))
-        _ = (folder / memory_files.PAGE_NAME).write_text(memory_feed.page_document(60).replace("</body>", probe + "</body>"))
         complete = threading.Event()
         failures: list[str] = []
 
@@ -619,27 +619,36 @@ addEventListener('DOMContentLoaded', async () => {
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         self.addCleanup(server.send_holds.stop_if_idle)
-        profile = self.root.parent / "profile"
-        profile.mkdir()
-        with (patch.object(server, "review_cache", cache), patch.object(server, "delivery_status", case.status),
-              capture_sender("send_message") as send):
-            result = run_process_group(
-                ["firefox", "--headless", "--no-remote", "--profile", str(profile), "--screenshot",
-                 str(self.root.parent / "builds.png"), f"http://127.0.0.1:{self.port}/memory_feed/{memory_files.PAGE_NAME}"],
-                timeout=20)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(complete.is_set(), "Firefox did not report the Send result.")
-        self.assertEqual(failures, [])
-        send.assert_called_once_with(f"session:{morty.current_session}", change_page.SENDER, ANY)
-        self.assertIn("\nYou assign it.\n", cast(str, send.call_args.args[2]))
-        bug, = investigation.records(morty.id)
-        item = next(item for item in cache.get().records.values() if item.title == bug.title and item.owner == morty.id)
-        details = review_items.submission_origin(item)
-        assert isinstance(details, new_item_dialog.ReviewSubmission)
-        self.assert_no_saved_submission_page(review_items.source_path(item))
-        self.assertEqual(details.assignment, new_item_dialog.ProducerAssigns())
-        row, = the_list.records(morty.id)
-        self.assertEqual((row.owner, row.producer, row.unit), (morty.id, morty.id, ""))
+        for route in (list_settings.Route.SOURCE, list_settings.Route.MOVED):
+            complete.clear()
+            list_settings.write_routes(list_records.folder(morty.id), {list_settings.Family.INVESTIGATIONS: route})
+            prefix = "I" if route is list_settings.Route.SOURCE else "L"
+            script = probe.replace("__PREFIX__", json.dumps(prefix))
+            _ = (folder / memory_files.PAGE_NAME).write_text(memory_feed.page_document(60).replace("</body>", script + "</body>"))
+            profile = self.root.parent / ("profile-" + route.value)
+            profile.mkdir()
+            with (patch.object(server, "review_cache", cache), patch.object(server, "delivery_status", case.status),
+                  capture_sender("send_message") as send):
+                result = run_process_group(
+                    ["firefox", "--headless", "--no-remote", "--profile", str(profile), "--screenshot",
+                     str(self.root.parent / "builds.png"), f"http://127.0.0.1:{self.port}/memory_feed/{memory_files.PAGE_NAME}"],
+                    timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(complete.is_set(), "Firefox did not report the Send result.")
+            self.assertEqual(failures, [])
+            send.assert_called_once_with(f"session:{morty.current_session}", change_page.SENDER, ANY)
+            self.assertIn("\nYou assign it.\n", cast(str, send.call_args.args[2]))
+            if route is list_settings.Route.MOVED:
+                self.assertEqual(len(the_list.records(morty.id)), 2)
+                continue
+            bug, = investigation.records(morty.id)
+            item = next(item for item in cache.get().records.values() if item.title == bug.title and item.owner == morty.id)
+            details = review_items.submission_origin(item)
+            assert isinstance(details, new_item_dialog.ReviewSubmission)
+            self.assert_no_saved_submission_page(review_items.source_path(item))
+            self.assertEqual(details.assignment, new_item_dialog.ProducerAssigns())
+            row, = the_list.records(morty.id)
+            self.assertEqual((row.owner, row.producer, row.unit), (morty.id, morty.id, ""))
         self.assertEqual(investigation.records(bob.id), [])
         self.assertEqual(investigation.records(builds.id), [])
 
@@ -1526,6 +1535,35 @@ addEventListener('DOMContentLoaded', async () => {
                         and call.args[2].request.place == settings_page.PAGE_PATH]
             self.assertEqual(len(captures), 1, screenshot.call_args_list)
             self.assertIn("<title>Settings</title>", captures[0].document)
+
+    def test_a_save_after_the_test_end_gets_its_answer_at_once(self) -> None:
+        fixture = type(self)("runTest")
+        fixture.setUp()
+        arrived, ended = threading.Event(), threading.Event()
+        do_post, result = serve.ReviewLinksHandler.do_POST, send_hold.Holds.result
+        waits: list[float] = []
+
+        def late_post(handler: serve.ReviewLinksHandler) -> None:
+            arrived.set()
+            self.assertTrue(ended.wait(TEST_HANG_GUARD_SECS))
+            do_post(handler)
+
+        def record_wait(holds: send_hold.Holds, hold_id: str, *, wait: float
+                        ) -> send_hold.HeldResponse | send_hold.HoldState:
+            waits.append(wait)
+            return result(holds, hold_id, wait=0)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve.ReviewLinksHandler, "do_POST", late_post),
+              patch.object(send_hold.Holds, "result", record_wait), ThreadPoolExecutor(1) as browser):
+            reply = browser.submit(fixture.held_http, "POST", review_page.NEW_ITEM_PATH,
+                                   json.dumps({"request_id": "r6-" + "a" * 32}).encode())
+            self.assertTrue(arrived.wait(TEST_HANG_GUARD_SECS))
+            fixture.tearDown()
+            ended.set()
+            _ = fixture.doCleanups()
+            self.assertEqual(reply.result(TEST_HANG_GUARD_SECS)[0], 202)
+        self.assertEqual(waits, [0])
 
     def check_new_item_capture(self, *, width: int = 1440, zoom: bool = False, fallback: str | None = None) -> None:
         morty = fixture_member("producer", name="morty")
@@ -7778,7 +7816,8 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertEqual((row.number, row.owner, row.producer),
                                          (saved['list_number'], owner.id, owner.id))
                     self.assertEqual(set(saved), fields)
-                    self.assertRegex(str(saved['id']), '^'+new_item_dialog.NATIVE_ID_PREFIX[kind]+r'[1-9][0-9]*$')
+                    prefix = {'question': 'Q', 'proposal': 'P', 'investigation': 'I', 'bug': 'I'}[kind.value]
+                    self.assertRegex(str(saved['id']), '^' + prefix + r'[1-9][0-9]*$')
                     snapshot = cache.get()
                     origin = review_items.submission_origin(snapshot.records[str(saved['key'])])
                     assert isinstance(origin, new_item_dialog.ReviewSubmission)

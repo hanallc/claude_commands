@@ -16,6 +16,7 @@
 // Use --ci-services with a private memory.json copy for the CI service proof.
 // Use --outside-queue after the output folder to check the outside command table.
 // Add a published page from main to save the before image.
+// Use --queue-drag with an optional baseline HTML file to compare the messages after a drop.
 // Use --queue-rows to capture the dark queue card, its tooltips, and its right edge.
 // Use the fourth argument to select the older page.
 // Use --guest-tip after the output folder for the guest row tooltip screenshot.
@@ -1033,7 +1034,7 @@ try {
       'from pathlib import Path; import json,sys; ' + fixtureBuild + runningFixtures + readSocketSettings, folder],
       {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
-  const beforePath = queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
+  const beforePath = queueDragProof || queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
   const beforePage = beforePath ? (await readFile(beforePath, 'utf8'))
     .replace('__MEMORY_FEED_INTERVAL_SECONDS__', '0.125') : null;
   const swapBeforePage = !gateMode && process.env.SWAP_BEFORE_PAGE
@@ -1196,16 +1197,7 @@ try {
     message:killMessage(killStep, 2712994)};
   const researchRef = 'c'.repeat(64);
   // A test run row on AWS and on the mac-linux guest: Kill stops its copies.py run (List 1010).
-  const everyRowOffers = Object.fromEntries([['f'.repeat(64), 'test affected'], ['9'.repeat(64), 'test all']]
-    .map(([reference, step]) => [reference, {handle:'a'.repeat(64), pid:3785160, started_by:'aws, a unit director',
-      recipient_name:'aws', step, message:killMessage(step, 3785160)}]));
-  if (killEveryRow) {
-    for (const row of readings.remote_verify_kill.walk.filter(row => row.kill_ref)) {
-      const pid = row.machine === 'mac' ? 101 : 102;
-      everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid, started_by:row.unit,
-        recipient_name:row.unit, step:'verify.sh', message:killMessage('verify.sh', pid)};
-    }
-  }
+  const everyRowOffers = {};
   const researchOffer = {handle:'e'.repeat(64),pid:2637799,started_by:'test, a worker of research',
     recipient_name:'test',step:'nextest',
     message:killMessage('nextest', 2637799)};
@@ -1242,6 +1234,11 @@ try {
   let queueFixture = null;
   let queuePost;
   let queuePostCount = 0;
+  let queueUndoSeconds = 5;
+  let queueRefusal = null;
+  const accessDelays = [];
+  let loseMoveReply = false;
+  const moveReplies = new Map();
   let unnamedPlace = -1;
   let confirmedQueueLine = null;
   const undoAnchors = new Map();
@@ -1322,7 +1319,11 @@ try {
         res.end(JSON.stringify(result));
       };
       if (!queueFixture) return json(403, {});
-      if (req.method === 'GET') return json(200, {token:'fixture-token', highlight_seconds:20});
+      if (req.method === 'GET') {
+        const access = {token:'fixture-token', highlight_seconds:20, undo_seconds:queueUndoSeconds};
+        await accessDelays.shift();
+        return json(200, access);
+      }
       req.setEncoding('utf8');
       let body = '';
       for await (const part of req) body += part;
@@ -1341,6 +1342,10 @@ try {
       assert.deepEqual(Object.keys(request).sort(), undo
         ? ['kind', 'move_request_id', 'request_id', 'revision', 'row_id', 'token']
         : ['destination', 'kind', 'request_id', 'revision', 'row_id', 'token']);
+      if (queueRefusal && (!queueRefusal.row || queueRefusal.row === row_id)) {
+        return json(queueRefusal.status, {reason:queueRefusal.reason, line:line()});
+      }
+      if (moveReplies.has(request.request_id)) return json(200, moveReplies.get(request.request_id));
       const previous = undoAnchors.get(request.move_request_id);
       const drop = undo
         ? previous === null ? {kind:'QueueHeadDrop'} : {kind:'QueueDrop', neighbor:previous, side:'after'}
@@ -1363,7 +1368,10 @@ try {
       // Readings of this fixture written after the answer hold the move.
       queueFixture.read_at += 1;
       confirmedQueueLine = line();
-      return json(200, {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5});
+      const reply = {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5};
+      moveReplies.set(request.request_id, reply);
+      if (loseMoveReply) return res.end();
+      return json(200, reply);
     }
     if (killHoldSeconds && req.url.startsWith('/send-hold/')) {
       res.setHeader('Content-Type','application/json');
@@ -1590,7 +1598,7 @@ try {
           const style = document.createElement('style');
           style.textContent = '* { transition: none !important; }';
           document.head.append(style);
-          await ${path === 'memory_live.html' ? 'pageRefresh.refresh(true)' : 'tick()'};
+          await ${path === 'memory_live.html' || queueDragProof ? 'pageRefresh.refresh(true)' : 'tick()'};
           if (typeof reportRequest !== 'undefined') await reportRequest;
           window.proofTip = (kind, index) => kind + ':' + (kind === 'row' ? latest.walk : latest.waiters)[index].key;
           window.proofRun = index => latest.walk[index].key;
@@ -2162,11 +2170,10 @@ try {
           break browserProof;
         }
         if (killEveryRow) {
-          const reading = readings.verify_calls;
-          const local = reading.walk.find(row => row.queued && row.verify);
-          const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
-          const aws = real.walk.find(row => row.queued && row.title.step === 'test affected');
-          const guest = readings.guest_gate.walk.find(row => row.guest_run);
+          const reading = readings.kill_running;
+          const local = reading.walk.find(row => row.queued);
+          const aws = reading.walk.find(row => row.scaler_run);
+          const guest = reading.walk.find(row => row.guest_unconfirmed);
           const remote = readings.remote_verify_kill;
           const gpu = remote.walk.find(row => row.machine === 'hana-gpu');
           const mac = remote.walk.find(row => row.kind === 'mac-build');
@@ -2174,37 +2181,90 @@ try {
           const ciMac = readings.step_ci.walk.find(row => row.kind === 'mac-build' && row.ci_label);
           assert.ok(local && aws && guest && gpu && mac && ciLinux && ciMac, 'The fixture needs each run type.');
           const rows = [
-            {...local, key:'every-verify', kill_ref:killRef, started_at:fixtureTime - 660},
-            {...aws, key:'every-aws', machine_name:aws.machine, kill_ref:'f'.repeat(64), started_at:fixtureTime - 180},
-            // The feed names a guest row by its job, never "gate" (List 834).
-            {...guest, key:'every-guest', kill_ref:'9'.repeat(64), started_at:fixtureTime - 120,
-              name:'queue: test all', unit:'queue', showrunner:'builds', title:{unit:'queue',step:'test all'},
-              name_parts:[{kind:'text',text:'queue: test all'}]},
+            {...local, key:'every-verify', started_at:fixtureTime - 660},
+            {...aws, key:'every-aws', started_at:fixtureTime - 180},
+            {...guest, key:'every-guest', started_at:fixtureTime - 120},
             {...gpu, key:'every-gpu', machine_name:'g6.2xlarge', started_at:fixtureTime - 100},
             {...mac, key:'every-mac', started_at:fixtureTime - 60},
             {...ciLinux, key:'every-ci-linux', started_at:fixtureTime - 55},
             {...ciMac, key:'every-ci-mac', started_at:fixtureTime - 45},
           ];
-          // A test command below the AWS test run shares its Kill reference, so both rows stop one run.
-          const below = readings.outside_queue?.outside_queue?.find(row => row.pid === 8102);
+          const below = readings.outside_gate.outside_queue.find(row => row.pid === 8102);
           assert.ok(below, 'The fixture needs an outside test command.');
-          const outsideBelow = {...below, command:'unittest', kill_ref:'f'.repeat(64)};
+          assert.equal(below.kill_ref, aws.kill_ref);
+          for (const row of [ciLinux, ciMac]) assert.equal(row.kill_ref, undefined);
+          for (const row of [local, aws, guest, gpu, mac]) {
+            assert.match(row.kill_ref ?? '', /^[a-f0-9]{64}$/);
+            everyRowOffers[row.kill_ref] = {...killOffer, step:row.title.step};
+          }
+          const outsideBelow = {...below, kill_ref:'f'.repeat(64)};
+          everyRowOffers[outsideBelow.kill_ref] = killOffer;
           servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[outsideBelow],
-            staff_names:{...real.staff_names, ...reading.staff_names, ...remote.staff_names}};
+            staff_names:{...reading.staff_names, ...remote.staff_names}};
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
-          const result = await evaluate(`(async () => {
+          const readControls = () => evaluate(`(async () => {
             await refreshKill();
             return [...[...document.querySelectorAll('#walk tr[data-tip^="row:every-"]')].map(row => [
               row.dataset.tip, row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null]),
               ...[...document.querySelectorAll('#outside-queue [data-kill-ref]')].map(row => [
                 'outside:' + row.dataset.killRef.slice(0, 4), row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null])];
           })()`);
+          const result = await readControls();
           assert.deepEqual(result, [
             ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
             ['row:every-guest', 'Kill this run'], ['row:every-gpu', 'Kill this run'],
             ['row:every-mac', 'Kill this run'], ['row:every-ci-linux', null],
             ['row:every-ci-mac', null], ['outside:ffff', 'Kill this run']]);
+          const target = await evaluate(`(() => {
+            const control = document.querySelector('#outside-queue .kill-run');
+            control.focus();
+            const tip = document.querySelector('#kill-tip:not([hidden]) .copy-pid').previousElementSibling.textContent;
+            control.click();
+            const dialog = document.querySelector('#kill-dialog[open] #kill-pid').textContent.split(' ')[0];
+            return {tip, dialog};
+          })()`);
+          assert.equal(target.dialog, String(everyRowOffers[outsideBelow.kill_ref].pid));
+          assert.equal(target.tip, target.dialog, 'The Kill tooltip and confirmation must show the same PID.');
+          const direct = readings.cloud.walk.find(row => row.kind === 'cloud');
+          const placed = readings.mac_plain.walk.find(row => row.kind === 'mac-build');
+          const unplaced = readings.mac_unplaced.walk.find(row => row.kind === 'mac-build');
+          const unknown = readings.outside_unknown.outside_queue.find(row => !row.owner && row.pid !== below.pid);
+          assert.ok(unplaced && unknown, 'The fixture needs an unplaced Mac run and an outside command without a caller.');
+          assert.equal(direct.kill_ref, undefined);
+          assert.equal(unplaced.kill_ref, undefined);
+          assert.equal(readings.macroute_running.walk.find(row => row.kind === 'mac-build').kill_ref, undefined);
+          for (const row of [placed, unknown]) {
+            assert.match(row.kill_ref ?? '', /^[a-f0-9]{64}$/);
+            everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid:row.pid, started_by:row.ci_label || 'Unknown',
+              recipient_name:'', step:row.command || row.title.step, message:''};
+          }
+          servedReading = {...servedReading, walk:[...rows, {...direct, key:'every-cloud', started_at:fixtureTime - 35},
+            {...placed, key:'every-placed', started_at:fixtureTime - 30},
+            {...unplaced, key:'every-unplaced', started_at:fixtureTime - 20}],
+            outside_queue:[below, unknown]};
+          await navigate('memory_live.html');
+          const withOffers = await readControls();
+          assert.equal(withOffers.length, servedReading.walk.length + servedReading.outside_queue.length);
+          for (const [name, button] of withOffers) {
+            const available = !['row:every-ci-linux', 'row:every-ci-mac', 'row:every-unplaced', 'row:every-cloud'].includes(name);
+            assert.equal(button, available ? 'Kill this run' : null, name);
+          }
+          const titles = await evaluate(`[...document.querySelectorAll('#walk tr[data-tip^="row:every-"] .kill')]
+            .filter(cell => !cell.querySelector('.kill-run')).map(cell => cell.title)`);
+          assert.deepEqual(titles, Array(4).fill('Kill is not available for this run yet'));
+          assert.equal(await evaluate(`(() => {
+            document.querySelector('#walk tr[data-tip="row:every-placed"] .kill-run').click();
+            const hidden = document.querySelector('#kill-dialog').open &&
+              getComputedStyle(document.querySelector('#kill-words')).display === 'none';
+            document.querySelector('#kill-cancel').click();
+            return hidden;
+          })()`), true);
+          killResults = [{...killedResult, reference:placed.kill_ref, stop:'Stop unconfirmed', reason:'Stop failed'}];
+          assert.deepEqual(await readControls(), withOffers);
+          assert.match(await evaluate(`document.querySelector('#walk tr[data-tip="row:every-placed"]').textContent`), /Stop failed/);
+          killResults = [];
+          await readControls();
           if (comparison) {
             const clip = await evaluate(`(() => {
               const top = document.querySelector('#walk').getBoundingClientRect();
@@ -2217,7 +2277,7 @@ try {
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
             await writeFile(resolve(comparison),Buffer.from(shot.data,'base64'));
           }
-          console.log(JSON.stringify({pass:true, rows:result}));
+          console.log(JSON.stringify({pass:true, rows:result, withOffers}));
           break browserProof;
         }
         if (killVerifyShot) {
@@ -2799,13 +2859,16 @@ try {
             const outside = await evaluate(`(async () => {
               await refreshKill();
               const control = document.querySelector('[data-kill-ref="${outsideRef}"] .kill-run');
+              control.focus();
+              const pid = document.querySelector('#kill-tip:not([hidden]) dd span')?.textContent;
+              const copy = !!document.querySelector('#kill-tip .copy-pid svg');
               control.click();
               const dialog = document.querySelector('#kill-dialog');
               const box = dialog.getBoundingClientRect();
               const table = document.querySelector('#outside-queue table').getBoundingClientRect();
               const unit = dialog.querySelector('#kill-name strong [data-color-text="role.unit-director"]');
               return {icons:document.querySelectorAll('#outside-queue .kill-run').length, icon:control.innerHTML,
-                pid:control.closest('.outside-pid')?.firstChild.textContent,
+                pid, copy, last:control.closest('td') === control.closest('tr').lastElementChild,
                 label:control.getAttribute('aria-label'), fields:[...dialog.querySelectorAll('dd')].map(field => field.textContent),
                 unit:unit?.textContent, unitWeight:unit ? getComputedStyle(unit).fontWeight : '',
                 labels:[...dialog.querySelectorAll('dt')].map(label => label.textContent),
@@ -2814,7 +2877,7 @@ try {
                 belowTable:box.top >= table.bottom, fits:box.top >= 0 && box.bottom <= innerHeight,
                 preview:document.querySelector('#kill-message').textContent, submit:document.querySelector('#kill-submit').textContent};
             })()`);
-            assert.deepEqual(outside,{icons:2,icon:confirmation.icon,pid:'8102',label:'Kill this run',
+            assert.deepEqual(outside,{icons:2,icon:confirmation.icon,pid:'8102',copy:true,last:true,label:'Kill this run',
               fields:['queue · gate.py','8102 and its child processes','5m','test, a worker of queue'],
               unit:'queue',unitWeight:'700',
               labels:['Run','Pid','Age','Started by'],warning:killWarning(outsideRow.owner),wordsLabel:killWordsLabel,
@@ -2907,7 +2970,7 @@ try {
               const rows = latest.outside_queue.map(row => ({...row,kill_ref:undefined}));
               renderReading({...latest,outside_queue:rows});
               const row = document.querySelector('.outside-queue-row');
-              return {label:row.querySelector('.outside-pid').title, icon:!!row.querySelector('.kill-run')};
+              return {label:row.querySelector('td.kill').title, icon:!!row.querySelector('.kill-run')};
             })()`);
             assert.deepEqual(unavailable,{label:'Kill is not available for this run yet',icon:false});
             console.log(JSON.stringify({pass:true,proof:'Kill control'}));
@@ -2926,10 +2989,11 @@ try {
                 && limits.nextElementSibling === targets && targets.nextElementSibling === memory,
               followsRunning:section.previousElementSibling?.matches('.running-card'),
               nextCard:section.nextElementSibling?.id,
-              headers:Array.from(section.querySelectorAll('thead th:not(.row-action)'), cell => cell.textContent),
+              headers:Array.from(section.querySelectorAll('thead th:not(.row-action, .kill)'), cell => cell.textContent),
+              pids:Array.from(section.querySelectorAll('.outside-queue-row > .row-action + .kill:last-child'), cell => cell.dataset.pid ?? '—'),
               actions:section.querySelectorAll('.outside-queue-row > .row-action > .row-add').length,
               rows:Array.from(section.querySelectorAll('.outside-queue-row'), row => ({
-                cells:Array.from(row.querySelectorAll(':scope > :not(.row-action)'), cell => cell.textContent),
+                cells:Array.from(row.querySelectorAll(':scope > :not(.row-action, .kill)'), cell => cell.textContent),
                 color:row.querySelector('[data-color-text]')?.getAttribute('data-color-text'),
               })),
               emptyText:section.querySelector('#outside-queue-rows').textContent,
@@ -2942,7 +3006,7 @@ try {
           };
           servedReading = readings.outside_first;
           await navigate('memory_live.html');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[4]), ['—', '—']);
+          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[3]), ['—', '—']);
           servedReading = readings.outside_queue;
           await navigate('memory_live.html', false);
           const result = await inspectOutside();
@@ -2952,12 +3016,13 @@ try {
             'Build limits must follow the pressure pill and precede Target availability and memory.');
           assert.equal(result.followsRunning, true, 'Tests outside the queue must follow Running.');
           assert.equal(result.nextCard, 'aws-costs', 'AWS costs must follow Tests outside the queue.');
-          assert.deepEqual(result.headers, ['Command', 'Owner', 'Pid', 'Age', 'Current CPU', 'CPU total']);
+          assert.deepEqual(result.headers, ['Command', 'Owner', 'Age', 'Current CPU', 'CPU total']);
+          assert.deepEqual(result.pids, ['8112', '8102']);
           assert.equal(result.actions, result.rows.length, 'List 595: each run outside the queue has a New item button.');
           assert.deepEqual(result.rows, [
-            {cells:['verify_cache_test.py', 'builds', '8112', '5m', '25%', '153 s'],
+            {cells:['verify_cache_test.py', 'builds', '5m', '25%', '153 s'],
               color:'role.showrunner'},
-            {cells:['gate.py', 'queue · test', '8102', '5m', '75%', '139 s'],
+            {cells:['gate.py', 'queue · test', '5m', '75%', '139 s'],
               color:'role.unit-director'},
           ]);
           assert.equal(await evaluate(`(() => {
@@ -2975,7 +3040,7 @@ try {
           servedReading = {...readings.outside_queue, outside_queue:readings.outside_queue.outside_queue
             .filter(row => row.pid !== 8102)};
           await evaluate('pageRefresh.refresh(true)');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[2]), ['8112']);
+          assert.deepEqual((await inspectOutside()).pids, ['8112']);
           servedReading = readings.outside_empty;
           await evaluate('pageRefresh.refresh(true)');
           const empty = await inspectOutside();
@@ -2987,8 +3052,10 @@ try {
             {command:'missing_pid.py', owner:'builds', cpu_seconds:139},
           ]};
           await evaluate('pageRefresh.refresh(true)');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells.slice(2)),
-            [['8112', '—', '—', '153 s'], ['—', '—', '—', '139 s']]);
+          const older = await inspectOutside();
+          assert.deepEqual(older.pids, ['8112', '—']);
+          assert.deepEqual(older.rows.map(row => row.cells.slice(2)),
+            [['—', '—', '153 s'], ['—', '—', '139 s']]);
           if (outsideQueueProof) {
             if (beforePage) {
               servedReading = readings.outside_queue;
@@ -3249,10 +3316,12 @@ try {
             title:{unit:'admin-console',step:'test affected'},targets:['natedev','hana-gpu']});
           const cloudWait = {...readings.cloud.waiters.find(row => row.kind === 'cloud'),
             key:'shot-aws-wait', targets:['aws']};
+          const cloudOff = {...cloudWait, key:'shot-aws-off', targets:[], off_targets:['aws']};
           const ci = {key:'shot-ci',name:'hana CI',ci_label:'hana CI',queued:true,started_at:reading.read_at-120,
             machine:'natedev',used:0.5,reserved:0,counted:0.5};
           reading.walk = [rust, guest, mac, ci];
           reading.waiters = [waiting];
+          reading.off_targets = ['mac', 'mac-linux', 'aws'];
           const runAgeMinutes = 3;
           const pacificTime = new Intl.DateTimeFormat('en-US', {
             timeZone:'America/Los_Angeles', hourCycle:'h23', hour:'2-digit', minute:'2-digit', timeZoneName:'short',
@@ -3281,7 +3350,7 @@ try {
           }
           const navigateQueueRows = async width => {
             const showHandle = !shootBefore && width === 1440;
-            servedReading = queueRowsProof && showHandle ? {...reading, waiters:[waiting,cloudWait]} : reading;
+            servedReading = queueRowsProof && showHandle ? {...reading, waiters:[waiting,cloudWait,cloudOff]} : reading;
             // The narrow layout checks use the read-only view.
             queueFixture = showHandle ? servedReading : null;
             await navigate(shootBefore ? 'before.html' : 'memory_live.html');
@@ -3305,6 +3374,7 @@ try {
           const expectedIcon = name => [name, name, ...machineGraphics[name]];
           const runningIcon = name => [...expectedIcon(name), 'img', 'run'];
           const waitingIcons = names => names.map(name => [...expectedIcon(name), 'img', 'dim']);
+          const offIcon = name => [`${name} (not available)`, ...expectedIcon(name).slice(1)];
           await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
           // At 800 px the walk uses compact gaps. At 900 px the font metrics determine the gaps.
           let rows;
@@ -3326,7 +3396,7 @@ try {
                 icon?.querySelector('svg use')?.getAttribute('href'),
                 icon?.querySelector('.machine-badge use')?.getAttribute('href') ?? icon?.getAttribute('data-badge')];
               const rowIcons = key => [...(table(key)?.querySelectorAll('td.machine .machine-icon') ?? [])].map(icon =>
-                [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim'].find(state => icon.classList.contains(state))]);
+                [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim', 'off'].find(state => icon.classList.contains(state))]);
               const sizes = selector => [...walk.querySelectorAll(selector)].map(icon => {
                 const {width, height} = icon.getBoundingClientRect();
                 return [width, height];
@@ -3341,6 +3411,7 @@ try {
                 names:keys.map(key => [name(chart(key)),owner(chart(key)),table(key).querySelector('.step').textContent]),
                 icons:keys.map(rowIcons),
                 cloudIcons:rowIcons('wait:shot-aws-wait'),
+                cloudOffIcons:rowIcons('wait:shot-aws-off'),
                 iconSizes:sizes('td.machine .machine-icon'),
                 badgeSizes:sizes('td.machine .machine-badge'),
                 wrappedIcons:[...walk.querySelectorAll('tbody td.machine')].filter(cell =>
@@ -3364,12 +3435,16 @@ try {
                 ['admin-console','builds','test affected']]);
               assert.deepEqual(rows.icons, [[runningIcon('natedev')],[runningIcon('mac-linux')],[runningIcon('mac')],
                 [runningIcon('natedev')],waitingIcons(waiting.targets)]);
-              if (queueRowsProof && width === 1440) assert.deepEqual(rows.cloudIcons, waitingIcons(cloudWait.targets));
+              if (queueRowsProof && width === 1440) {
+                assert.deepEqual(rows.cloudIcons, waitingIcons(cloudWait.targets));
+                assert.deepEqual(rows.cloudOffIcons, cloudOff.off_targets.map(name => [...offIcon(name), 'img', 'off']));
+              }
               const iconWidth = rows.tight ? 24 : 28;
               assert.ok(rows.iconSizes.every(([w,h]) => w === iconWidth && h === 24), 'A machine icon changed box size.');
               assert.ok(rows.badgeSizes.every(([w,h]) => w === 14 && h === 14), 'A symbol badge changed box size.');
               assert.deepEqual(rows.wrappedIcons, [], `A Machine icon row wraps at ${width} px.`);
-              assert.deepEqual(rows.legend, Object.keys(machineGraphics).map(name => [name, ...expectedIcon(name)]));
+              assert.deepEqual(rows.legend, Object.keys(machineGraphics).map(name =>
+                [name, ...(reading.off_targets.includes(name) ? offIcon(name) : expectedIcon(name))]));
               assert.deepEqual(rows.colors, Array.from({length:3},()=>['role.unit-director','role.showrunner']));
               assert.equal(rows.heading, 'Waiting, in queue order');
               assert.equal(rows.runAge, `${runAgeMinutes}m`);
@@ -3624,20 +3699,22 @@ try {
               targets:['natedev', 'claude-aws'], because:'natedev: AWS is on',
               machine_waits:[{machine:'natedev', place:1, reason:'AWS is on'},
                 {machine:'claude-aws', place:1, reason:'AWS slot'}]},
+            {...wait, place:undefined, key:'busy', name:'busy', targets:['natedev'], because:'natedev: the target is busy'},
           ];
           const reading = {...base, walk:running, waiters:waiting,
             held_places:[{kind:'held', key:'mac-kept', unit:'sample', position:2,
               kept_until:'20:00', step:'test', targets:['mac']}],
             move_revision:undefined};
           const cases = [
-            ['natedev', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6']]],
+            ['natedev', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6'], ['wait:busy', '9']]],
             ['mac', ['mac', 'mac-linux'],
               [['held:mac-kept', '2'], ['wait:mac', '3'], ['wait:mac-linux', '4'], ['wait:either', '6'], ['wait:fallback', '7']]],
             ['cloud', ['hana-gpu', 'aws', 'claude-aws'],
               [['wait:hana-gpu', '5'], ['wait:claude-aws', '8']]],
           ];
           const allWaiting = [['wait:natedev', '1'], ['held:mac-kept', '2'], ['wait:mac', '3'],
-            ['wait:mac-linux', '4'], ['wait:hana-gpu', '5'], ['wait:either', '6'], ['wait:fallback', '7'], ['wait:claude-aws', '8']];
+            ['wait:mac-linux', '4'], ['wait:hana-gpu', '5'], ['wait:either', '6'], ['wait:fallback', '7'], ['wait:claude-aws', '8'],
+            ['wait:busy', '9']];
           const filterCenters = `(() => {
             const bounds = selector => document.querySelector(selector).getBoundingClientRect();
             const group = bounds('#machine-filter'), machine = bounds('#walk thead .machine'), title = bounds('#walk-title');
@@ -3894,6 +3971,10 @@ try {
           console.log(JSON.stringify({pass:true,proof:'Queue conflict'}));
           break browserProof;
         }
+        if (queueDragProof) {
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:800,deviceScaleFactor:1,mobile:false});
+          if (beforePage) await checkQueueDrag(navigate, evaluate, call, true);
+        }
         await checkQueueDrag(navigate, evaluate, call);
         await checkLongQueueDrag(navigate, evaluate, call);
         if (queueDragProof) {
@@ -3996,7 +4077,7 @@ try {
         });
       }
 
-      async function checkQueueDrag(navigate, evaluate, call) {
+      async function checkQueueDrag(navigate, evaluate, call, before = false) {
         const template = readings.spacing.waiters.find(row => row.kind !== 'cloud');
         const units = ['natemerge', 'unit-board', 'aws', 'postmaster', 'typesafe'];
         unnamedPlace = -1;
@@ -4012,7 +4093,7 @@ try {
           queueFixture.waiters.push({...cloud, kind:'cloud', name:'cloud fixture', pid:600});
         }
         servedReading = queueFixture;
-        await navigate('memory_live.html');
+        await navigate(before ? 'before.html' : 'memory_live.html');
         await evaluate('window.render = window.renderReading; true');
         await waitForMoveHandle(evaluate, 'typesafe');
         const snapshot = () => evaluate(`({
@@ -4020,7 +4101,8 @@ try {
           lifted:document.querySelector('.wrow.queue-lift .queue-grip')?.dataset.moveId,
           places:[...document.querySelectorAll('tr.wait td.place')].map(cell => cell.textContent),
           line:document.querySelector('#queue-status').textContent,
-          action:document.querySelector('#queue-action').hidden ? '' : document.querySelector('#queue-action').textContent
+          action:document.querySelector('#queue-action').hidden ? '' : document.querySelector('#queue-action').textContent,
+          messages:[...document.querySelectorAll('[data-send-undo] span')].map(node => node.textContent)
         })`);
         await evaluate("document.querySelector('#walk .queue-title').scrollIntoView({block:'center'}); true");
         const point = selector => evaluate(`(() => {
@@ -4052,37 +4134,165 @@ try {
         await evaluate(`renderReading({...latest, read_at:${dragReadAt}}); true`);
         assert.deepEqual(await snapshot(),preview);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...target, button:'left', buttons:0, clickCount:1});
-        // The page writes the line in the same event as the drop, the key or the click. When the page has
-        // no drag and no move waits for its answer, another line is a failure: it ends at once with the page state.
-        const waitForLine = async line => {
-          const shown = await evaluate(`new Promise(resolve => {
-            const node = document.querySelector('#queue-status');
-            const ready = () => node.textContent === ${JSON.stringify(line)};
-            if (ready()) return resolve(true);
-            const observer = new MutationObserver(() => {
-              if (ready()) { observer.disconnect(); resolve(true); }
-            });
-            observer.observe(node, {childList:true, characterData:true, subtree:true});
-            // The action that writes the line also ends its drag, so an open drag here is part of the failure.
-            void queueSends.then(() => new Promise(next => setTimeout(next))).then(() => {
-              if (ready()) return;
-              observer.disconnect();
-              resolve({line:node.textContent, handles:[...document.querySelectorAll('.queue-grip')].map(grip => grip.dataset.moveId),
-                drag:queueDrag?.row.move.row_id ?? null, moves:queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
-                ready:displayedQueue?.queueReady ?? null});
-            });
-          })`);
-          assert.equal(shown, true, `The queue line is not ${JSON.stringify(line)}: ${JSON.stringify(shown)}`);
-        };
-        // Each move waits for its answer before the next step, so no answer changes the fixture during a step.
         const sent = () => evaluate('queueSends.then(() => true)');
-        await waitForLine('typesafe · test affected moved from 5 to 2');
+        const message = async text => assert.equal((await snapshot()).messages.at(-1), text);
+        const undo = async (id, place) => {
+          const restored = await evaluate(`(() => {
+            const button = [...document.querySelectorAll('[data-send-undo] button')].at(-1);
+            button.click();
+            return queuePlace(displayedQueue, ${JSON.stringify(id)});
+          })()`);
+          assert.equal(restored, place);
+          await sent();
+        };
         await sent();
-        assert.equal((await snapshot()).action,'Undo');
-        await evaluate("document.querySelector('#queue-action').click(); true");
-        await waitForLine('typesafe · test affected moved from 2 to 5');
-        await sent();
+        if (queueDragProof) {
+          const clip = await evaluate(`(async () => {
+            const bounds = selector => document.querySelector(selector).getBoundingClientRect();
+            const title = '#walk .queue-title';
+            const bottom = [...document.querySelectorAll('#walk tr.wait')].at(-1).getBoundingClientRect().bottom;
+            scrollBy(0, bottom - innerHeight + 105);
+            await new Promise(requestAnimationFrame);
+            const y = Math.floor(bounds(title).top) - 8;
+            return {x:0, y:y + scrollY, width:innerWidth, height:innerHeight-y, scale:1};
+          })()`);
+          const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
+          await writeFile(join(folder, before ? 'before.png' : 'drag-dark.png'), Buffer.from(shot.data,'base64'));
+          if (before) return;
+        }
+        await message('typesafe · test affected moved from 5 to 2');
+        assert.equal(await evaluate("document.querySelector('[data-send-undo] button').textContent"), 'Undo');
+        assert.equal((await snapshot()).action, '');
+        await undo('typesafe', 5);
         assert.deepEqual((await snapshot()).handles, units);
+        await evaluate(`(() => {
+          window.queueKeys = (id, ...keys) => {
+            for (const key of keys) document.querySelector('.queue-grip[data-move-id="' + id + '"]')
+              .dispatchEvent(new KeyboardEvent('keydown', {key, bubbles:true}));
+          };
+          window.liftQueueRow = async (id, seconds) => {
+            queueKeys(id, ' ');
+            const start = performance.now();
+            while (queueAccess.undo_seconds !== seconds) {
+              if (performance.now() - start > 3000) throw new Error('The lift did not refresh the Undo time.');
+              await new Promise(requestAnimationFrame);
+            }
+          };
+        })()`);
+        const keyMove = async (id, direction, seconds, undoNow = false) => {
+          queueUndoSeconds = seconds;
+          await evaluate(`(async () => {
+            const id = ${JSON.stringify(id)};
+            await liftQueueRow(id, ${seconds});
+            queueKeys(id, ...${JSON.stringify([direction].flat())}, 'Enter');
+            if (${undoNow}) document.querySelector('[data-send-undo] button').click();
+            await queueSends;
+          })()`);
+        };
+        const duration = () => evaluate(
+          "document.querySelector('[data-send-undo]').getAnimations()[0].effect.getTiming().duration");
+
+        // The first lift returns zero while the second read has no reply.
+        queueUndoSeconds = 0;
+        const secondRead = Promise.withResolvers();
+        accessDelays.push(null, secondRead.promise);
+        try {
+          await evaluate(`queueKeys('aws', ' ', 'Escape'); liftQueueRow('typesafe', 0)`);
+          await evaluate("queueKeys('typesafe', 'ArrowUp', 'Enter'); queueSends");
+          assert.deepEqual((await snapshot()).messages, []);
+          assert.equal((await snapshot()).handles[3], 'typesafe');
+        } finally {
+          secondRead.resolve();
+        }
+        await keyMove('typesafe', 'ArrowDown', 0);
+        queueUndoSeconds = 5;
+        await evaluate('refreshQueueAccess()');
+
+        // Send both moves before Chrome can process the first refusal.
+        queueRefusal = {row:'aws', status:409, reason:'The queue refused the move.'};
+        await evaluate(`queueKeys('aws', ' ', 'ArrowUp', 'Enter');
+          queueKeys('unit-board', ' ', 'ArrowUp', 'ArrowUp', 'Enter'); queueSends`);
+        queueRefusal = null;
+        assert.deepEqual((await snapshot()).handles, ['unit-board', 'natemerge', 'aws', 'postmaster', 'typesafe']);
+        await undo('unit-board', 2);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        // The feed shows the accepted move before Retry gets its saved reply.
+        loseMoveReply = true;
+        await keyMove('aws', ['ArrowUp', 'ArrowUp'], 5);
+        loseMoveReply = false;
+        const lostId = queuePost.request_id;
+        await evaluate('pageRefresh.refresh(true)');
+        assert.equal((await snapshot()).handles[0], 'aws');
+        assert.equal((await snapshot()).action, 'Retry');
+        await evaluate("document.querySelector('#queue-action').click(); queueSends");
+        assert.equal(queuePost.request_id, lostId);
+        await message('aws · test affected moved from 3 to 1');
+        await undo('aws', 3);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        // Click Undo while the keyboard holds another row.
+        await keyMove('typesafe', 'ArrowUp', 5);
+        await evaluate("queueKeys('aws', ' ', 'ArrowUp')");
+        assert.equal((await snapshot()).lifted, 'aws');
+        const undoPoint = await point('[data-send-undo] button');
+        await call('Input.dispatchMouseEvent',{type:'mousePressed', ...undoPoint, button:'left', buttons:1, clickCount:1});
+        await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...undoPoint, button:'left', buttons:0, clickCount:1});
+        await sent();
+        assert.equal((await snapshot()).lifted, undefined);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        await keyMove('unit-board', 'ArrowUp', 5);
+        const firstMove = queuePost.request_id;
+        assert.equal(await duration(), 5000);
+        await keyMove('typesafe', 'ArrowUp', 5);
+        const secondMove = queuePost.request_id;
+        assert.deepEqual((await snapshot()).messages, [
+          'unit-board · test affected moved from 2 to 1', 'typesafe · test affected moved from 5 to 4']);
+        await undo('typesafe', 5);
+        assert.equal(queuePost.move_request_id, secondMove);
+        await undo('unit-board', 2);
+        assert.equal(queuePost.move_request_id, firstMove);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        queueRefusal = {status:409, reason:'That step left the queue.'};
+        const posts = queuePostCount;
+        await keyMove('typesafe', 'ArrowUp', 5);
+        assert.equal((await snapshot()).line, queueRefusal.reason);
+        assert.deepEqual((await snapshot()).messages, []);
+        queueRefusal = {status:503, reason:'The queue could not confirm the move.'};
+        await keyMove('typesafe', 'ArrowUp', 5, true);
+        assert.equal(queuePostCount, posts + 2, 'A failed move must cancel its pending Undo.');
+        assert.deepEqual((await snapshot()).handles, units);
+        assert.equal((await snapshot()).line, queueRefusal.reason);
+        assert.equal((await snapshot()).action, 'Retry');
+        const failedId = queuePost.request_id;
+        queueRefusal = null;
+        await evaluate("document.querySelector('#queue-action').click(); queueSends");
+        assert.equal(queuePost.request_id, failedId);
+        await message('typesafe · test affected moved from 5 to 4');
+        queueRefusal = {status:409, reason:'The old neighbor left the queue.'};
+        await undo('typesafe', 5);
+        assert.equal((await snapshot()).line, 'Undo not available');
+        assert.equal((await snapshot()).handles[3], 'typesafe');
+        queueRefusal = null;
+        await keyMove('typesafe', 'ArrowDown', 0);
+        assert.deepEqual((await snapshot()).messages, []);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        await keyMove('typesafe', 'ArrowUp', 1);
+        await message('typesafe · test affected moved from 5 to 4');
+        assert.equal(await duration(), 1000);
+        await evaluate("document.querySelector('[data-send-undo]').getAnimations()[0].finished.then(() => true)");
+        assert.deepEqual((await snapshot()).messages, []);
+        assert.equal((await snapshot()).action, '');
+        assert.equal((await snapshot()).handles[3], 'typesafe');
+        await keyMove('typesafe', 'ArrowDown', 5, true);
+        assert.equal(queuePost.kind, 'QueueUndoRequest');
+        assert.equal((await snapshot()).handles[3], 'typesafe');
+        await keyMove('typesafe', 'ArrowDown', 0);
+        queueUndoSeconds = 5;
+        await evaluate('refreshQueueAccess()');
         unnamedPlace = 0;
         queueFixture.move_revision += 'head';
         await evaluate('pageRefresh.refresh(true)');
@@ -4095,13 +4305,20 @@ try {
         })()`);
         assert.equal((await snapshot()).line, 'Place 1');
         await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}))`);
-        await waitForLine('unit-board · test affected moved from 3 to 1');
+        await message('unit-board · test affected moved from 3 to 1');
+        assert.equal(await evaluate('document.activeElement.dataset.moveId'), 'unit-board');
         await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unit-board', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles, ['unit-board', 'natemerge', 'aws', 'postmaster', 'typesafe']);
-        await evaluate("document.querySelector('#queue-action').click(); true");
-        await waitForLine('unit-board · test affected moved from 1 to 3');
+        assert.equal(await evaluate(`(() => {
+          const button = document.querySelector('[data-send-undo] button');
+          button.focus();
+          return document.activeElement === button && button.tabIndex >= 0;
+        })()`), true);
+        await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',text:'\r',windowsVirtualKeyCode:13});
+        await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+        assert.equal(await evaluate("queuePlace(displayedQueue, 'unit-board')"), 3);
         await sent();
         unnamedPlace = -1;
         queueFixture.move_revision += 'named';
@@ -4114,7 +4331,7 @@ try {
           document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
           return true;
         })()`);
-        await waitForLine('unit-board · test affected moved from 2 to 3');
+        await message('unit-board · test affected moved from 2 to 3');
         await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'aws', 'unit-board', 'postmaster', 'typesafe']);
         const moveStart = await grip('typesafe');
@@ -4128,7 +4345,7 @@ try {
           move:{row_id:'remote-start', movable:false}}, ...queueFixture.waiters]);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...moveTarget, button:'left', buttons:0, clickCount:1});
         const changed = ['natemerge', 'typesafe', 'aws', 'unit-board', 'postmaster'];
-        await waitForLine('typesafe · test affected moved from 5 to 2');
+        await message('typesafe · test affected moved from 5 to 2');
         assert.deepEqual((await snapshot()).handles, changed);
         await sent();
         // A reading written before the answer keeps the move on the page.
@@ -4151,7 +4368,7 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...retryStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...retryTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...retryTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 4 to 3');
+        await message('typesafe · test affected moved from 4 to 3');
         await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'typesafe', 'new-unit', 'aws', 'unit-board', 'postmaster']);
         assert.deepEqual(await evaluate(`['remote-start', 'typesafe'].map(key =>
@@ -4167,7 +4384,7 @@ try {
         assert.ok(await evaluate('!latest.waiters.some(row => row.key === "remote-start")'));
         assert.ok(await evaluate(`Boolean(document.querySelector('tr[data-tip="wait:remote-start"]'))`));
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...nextTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 3 to 4');
+        await message('typesafe · test affected moved from 3 to 4');
         await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'new-unit', 'aws', 'typesafe', 'unit-board', 'postmaster']);
         assert.ok(await evaluate('!document.querySelector(\'tr[data-tip="wait:remote-start"]\')'));
@@ -4184,7 +4401,7 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...macStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...macTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...macTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 5 to 1');
+        await message('typesafe · test affected moved from 5 to 1');
         assert.deepEqual(await evaluate(`['typesafe', 'natemerge', 'new-unit', 'mac-only'].map(key =>
           document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '2', '3', '4']);
         assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr[data-tip="wait:mac-only"] td.machine .machine')]
@@ -4206,27 +4423,15 @@ try {
           document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
           return true;
         })()`);
-        await waitForLine('typesafe · test affected moved from 1 to 3');
+        await message('typesafe · test affected moved from 1 to 3');
         await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unnamed-wait', 'natemerge', 'typesafe']);
-        await evaluate("document.querySelector('#queue-action').click(); true");
-        await waitForLine('typesafe · test affected moved from 3 to 1');
-        await sent();
+        await undo('typesafe', 1);
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['typesafe', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles.slice(0, 2), ['typesafe', 'natemerge']);
 
-        if (queueDragProof) {
-          const clip = await evaluate(`(() => {
-            const walk = document.querySelector('#walk').getBoundingClientRect();
-            const top = document.querySelector('#walk .queue-title').getBoundingClientRect().top + scrollY - 10;
-            const bottom = document.querySelector('#queue-feedback').getBoundingClientRect().bottom + scrollY + 12;
-            return {x:Math.max(0,walk.left-10),y:top,width:Math.min(innerWidth-walk.left,walk.width+20),height:bottom-top,scale:1};
-          })()`);
-          const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
-          await writeFile(join(folder, 'drag-dark.png'), Buffer.from(shot.data,'base64'));
-        }
         queueFixture = null;
         servedReading = base;
       }
@@ -4294,6 +4499,7 @@ try {
             destination:{kind:'QueueDrop', neighbor:'drag-7', side:'before'},
             message:'That step left the queue.',
           });
+          assert.equal(await evaluate("document.querySelectorAll('[data-send-undo]').length"), 0);
           assert.ok(await evaluate(`(() => {
             const {top, bottom, height} = document.querySelector('#queue-feedback').getBoundingClientRect();
             return height > 0 && top >= 0 && bottom <= innerHeight;
@@ -4827,14 +5033,16 @@ try {
             .find(button => button.textContent.trim() === 'Hana check and lint');
           hana.click();
           const box = pane.getBoundingClientRect();
-          return {text:pane.innerText, counts:[23,22,21].map(day =>
+          const idle = [...detail.querySelectorAll('.aws-run-scroll tbody tr')]
+            .find(row => row.cells[0].textContent === 'Hana machine with no run');
+          return {text:pane.innerText, idleTime:idle.cells[idle.cells.length - 2].textContent, counts:[23,22,21].map(day =>
             [...row('2026-11-' + day).cells].slice(1,3).map(cell => cell.textContent.trim())),
             clip:{x:0,y:Math.floor(box.top+scrollY)-16,width:innerWidth,height:Math.ceil(box.height)+32,scale:1}};
         })()`);
         assert.match(shown.text, /In Pacific time, a day starts at 4:00 PM/);
         assert.match(shown.text, /No AWS read since Nov 19: AWS refuses the key/);
         assert.deepEqual(shown.counts, Array.from({length:3}, () => ['0','~$0.94']));
-        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2h 22m 52s/);
+        assert.equal(shown.idleTime, '2h 22m');
         const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
         const name = 'awscosts-main-dark.png';
         await writeFile(join(folder,name), Buffer.from(shot.data,'base64'));
@@ -4874,7 +5082,7 @@ try {
             const groupTime = hanaCells[2].textContent;
             const hanaRuns = day.runs_list.filter(run => run.kind === 'hana');
             const expectedGroupTime = hanaRuns.length
-              ? awsRunTime(hanaRuns.reduce((total, run) => total + run.seconds, 0)) : '—';
+              ? completedDuration(hanaRuns.reduce((total, run) => total + run.seconds, 0)) : '—';
             const perRun = hanaCells[4].textContent;
             const totalTime = detail.querySelector('.aws-total-row').cells[2].textContent;
             hana.click();
@@ -4886,7 +5094,7 @@ try {
             pane.scrollIntoView({block:'start'});
             return {group:hana.textContent.trim(), runs:rows.length - idle.length, expectedRuns:day.hana.runs,
               groupTime, expectedGroupTime, perRun, totalTime, idleTimes:idle.map(row => row.cells[row.cells.length - 2].textContent),
-              expectedIdleTime:day.hana.idle_seconds == null ? '—' : awsRunTime(day.hana.idle_seconds),
+              expectedIdleTime:day.hana.idle_seconds == null ? '—' : completedDuration(day.hana.idle_seconds),
               idleRows:idle.length, expectedIdleRows:Number(awsCents(day.hana.idle_usd) !== 0), dayCents, totals,
               csvHeader:csv[0], csvRows:csv.length - 2,
               recordedRuns:new Set(ids).size, hasRunIds:ids.every(Boolean)};
@@ -4930,8 +5138,6 @@ try {
         await evaluate(`(() => {
           const pane = document.querySelector('#aws-costs');
           pane.querySelector('[data-aws-view="month"]').click();
-          pane.querySelector('tr[data-period^="week-"] button').click();
-          pane.querySelector('[data-tip="aws-cost:day-2026-11-17"]').click();
         })()`);
         await capture('aws-cost-month-open-dark');
         return ['aws-cost-day-dark.png', 'aws-cost-month-open-dark.png'];
@@ -4964,6 +5170,9 @@ try {
           const sameContent = content === pane.querySelector('.aws-rule');
           const row = id => pane.querySelector('tr[data-period="' + id + '"]');
           const open = id => row(id).querySelector('button').click();
+          const panel = id => pane.querySelector('[data-aws-period-detail="' + id + '"]');
+          const showPeriods = id => panel(id).querySelector('[data-aws-period-view="periods"]').click();
+          const chart = id => [...panel(id).querySelectorAll('.aws-bill-slot')].map(slot => slot.getAttribute('aria-label'));
           const fields = key => {
             const trigger = pane.querySelector('[data-tip="aws-cost:' + key + '"]');
             const box = trigger.getBoundingClientRect();
@@ -5007,17 +5216,42 @@ try {
           idleTimes.push(idleCharge());
           groupBy('none');
           const rawRows = detail.querySelectorAll('.aws-run-scroll tbody tr').length;
+          groupBy('bill');
+          const missingBill = detail.querySelector('.aws-run-content').textContent.trim();
           groupBy('job');
           open('day-2026-11-19');
           select('week');
           const week = [...row('week-2026-11-16').cells].slice(1,3).map(cell => cell.textContent);
+          const weekChart = chart('week-2026-11-16');
           select('month');
-          const month = [...row('month-2026-11-01').cells].slice(1,3).map(cell => cell.textContent);
-          open('week-2026-11-16');
+          const monthId = 'month-2026-11-01';
+          const weekId = 'week-2026-11-16';
+          const month = [...row(monthId).cells].slice(1,3).map(cell => cell.textContent);
+          const monthChart = chart(monthId);
+          const monthPanel = panel(monthId);
+          const monthNote = monthPanel.querySelector('.aws-bill-categories .aws-note').textContent;
+          const monthControls = [...monthPanel.querySelectorAll('[data-aws-period-view]')]
+            .map(button => [button.textContent, button.getAttribute('aria-pressed')]);
+          const categoryBars = monthPanel.querySelectorAll('.aws-bill-categories i, .aws-bill-categories .aws-bar').length;
+          showPeriods(monthId);
+          open(weekId);
+          showPeriods(weekId);
           open('day-2026-11-17');
-          const billed = pane.querySelector('.aws-day-detail').innerText.replace(/\\s+/g, ' ');
+          const billedDay = pane.querySelector('[data-aws-day="2026-11-17"]');
+          const billed = billedDay.innerText.replace(/\\s+/g, ' ');
+          const firstGroup = billedDay.querySelector('[data-aws-group-by]');
+          firstGroup.click();
+          const categoryList = billedDay.querySelector('.aws-bill-categories');
+          const billState = categoryList.querySelector('.aws-state').textContent;
+          const categoryRows = [...categoryList.querySelector('tbody').rows]
+            .map(row => [...row.cells].map(cell => cell.textContent.trim()));
+          categoryList.querySelector('tbody button').click();
+          const machineDetail = [...billedDay.querySelector('.aws-group-detail tbody tr').cells]
+            .map(cell => cell.textContent);
           select('year');
-          const year = [...row('year-2026-01-01').cells].slice(1,3).map(cell => cell.textContent);
+          const yearId = 'year-2026-01-01';
+          const year = [...row(yearId).cells].slice(1,3).map(cell => cell.textContent);
+          const yearChart = chart(yearId);
           select('day');
           const savedDay = row('day-2026-11-19').querySelector('button').getAttribute('aria-expanded');
           select('month');
@@ -5025,7 +5259,9 @@ try {
           select('day');
           open('day-2026-11-19');
           return {sameContent,dayLimit,monthLimit,dayTip,count,missing,zero,runCount,runFields,hanaTime,hanaPerRun,hanaDetails,
-            totalTime,regions,machines,units,idleTimes,rawRows,week,month,year,billed,savedDay,savedMonthDay};
+            totalTime,regions,machines,units,idleTimes,rawRows,week,month,year,billed,savedDay,savedMonthDay,
+            weekChart,monthChart,yearChart,monthNote,monthControls,categoryBars,firstGroup:firstGroup.textContent,
+            billState,categoryRows,machineDetail,missingBill};
         })()`);
         assert.equal(result.sameContent,true);
         assert.deepEqual(result.dayLimit, [['Daily limit',''],['Limit','$35.00'],
@@ -5036,18 +5272,34 @@ try {
           ['Ends','Thu Nov 19, 7:00 PM EST']]);
         assert.deepEqual([result.count,result.missing,result.runCount,result.rawRows], [18,'no record',84,196]);
         assert.deepEqual(result.zero, ['$0.00','Billed, not final']);
-        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m 34s','~$0.02']);
+        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m','~$0.02']);
         assert.equal(result.hanaTime, '21s');
         assert.equal(result.hanaPerRun, '—');
-        assert.equal(result.totalTime, '29h 39m 45s');
-        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m 55s']);
-        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m 55s'));
+        assert.equal(result.totalTime, '1d 5h');
+        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m']);
+        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m'));
         assert.deepEqual(result.regions, ['us-east-1','us-west-2']);
         assert.deepEqual(result.machines, ['c7i.8xlarge','m7a.8xlarge']);
         assert.deepEqual(result.units, ['report','Unit not recorded']);
         assert.deepEqual(result.week,['934','~$19.87']);
         assert.deepEqual(result.month,['2,986','~$104.47']);
         assert.deepEqual(result.year,result.month);
+        assert.equal(result.weekChart.length,7);
+        assert.equal(result.weekChart[1],'2026-11-17 · $2.53 · Billed, not final');
+        assert.equal(result.monthChart.length,30);
+        assert.equal(result.monthChart[16],result.weekChart[1]);
+        assert.equal(result.monthChart[17],'2026-11-18 · No AWS amount');
+        assert.equal(result.yearChart.length,12);
+        assert.equal(result.yearChart[10],'November 2026 · $5.59 · Billed, not final');
+        assert.match(result.monthNote,/2 of 18 days billed/);
+        assert.deepEqual(result.monthControls,[['Bill categories','true'],['Weeks','false']]);
+        assert.equal(result.categoryBars,0);
+        assert.equal(result.firstGroup,'Bill category');
+        assert.equal(result.billState,'Billed, not final');
+        assert.deepEqual(result.categoryRows,[['Machines','$1.20','47.6%'],['AWS API requests','$0.89','35.3%'],
+          ['AmazonCloudWatch','$0.43','17.1%'],['Total','$2.53','100%']]);
+        assert.deepEqual(result.machineDetail,['c7i.8xlarge','us-east-1','$1.20']);
+        assert.equal(result.missingBill,'AWS has no amount for this day yet.');
         assert.match(result.billed,/Job not recorded/);
         assert.match(result.billed,/Runs before Thu Nov 19 have no unit record\./);
         assert.doesNotMatch(result.billed,/Our estimate before the AWS amount/);

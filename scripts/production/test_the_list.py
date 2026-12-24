@@ -46,7 +46,7 @@ from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import list_records, list_settings, plan_state, producer_map, readiness, unrouted_alert
 from scripts.production.list_records import ItemState, ItemType, NoStep, StepStarted, WorkStep, shown_step
-from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, new_records, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
 from scripts.review_links import list_question_delivery
@@ -5846,6 +5846,45 @@ the_list.fire_scheduled(timedelta(minutes=2))
             row, = the_list.handoff_list_records({report.evidence_key})
         self.assertEqual(row.item.number, destination.number)
 
+    def test_a_change_task_keeps_the_handoff_index_current(self) -> None:
+        _ = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+            saved = the_list.change_task("Show the margin", RUNNER.id, list_exchange.Nate.USER, "runner/C{}".format,
+                                         lambda item: item, 0, merge="a" * 40, check="Open the page", live=False)
+            self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+        self.assertEqual(list_records.load(MORTY.id, saved.item.id).reviews, saved.item.reviews)
+
+    def test_a_record_number_keeps_the_handoff_index_current(self) -> None:
+        first = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+            destination = the_list.reserve_record_number(MORTY.id, self.root / "reservation.json")
+            self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+        self.assertEqual(destination, list_destination.ListDestination(MORTY.id, first.number + 1))
+
+    def test_the_number_of_a_moved_efficiency_keeps_the_handoff_index_current(self) -> None:
+        """The row write of the move makes the index old on purpose, so the index is read before that write."""
+        _ = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        key = "efficiency/ledger.md/0"
+        report = list_records.ListReport(list_records.ReportKind.EFFICIENCY, key, "Save tokens")
+        details: new_records.EfficiencyDetails = {"night": "", "scope": "", "kind": "", "gain": "", "source_unit": "",
+                                                  "source_report": ""}
+        identity, _, save = the_list.prepare_efficiency_item(MORTY.id, RUNNER.id, report, details, ())
+        write = record_store.NumberedRecords.write
+
+        def read_then_write(store: record_store.NumberedRecords, record: str, fields: dict[str, str], body: str) -> None:
+            with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+                self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+            write(store, record, fields, body)
+
+        with patch.object(record_store.NumberedRecords, "write", autospec=True, side_effect=read_then_write) as written:
+            save()
+        written.assert_called_once()
+        row, = the_list.handoff_list_records({key})
+        self.assertEqual(row.item.id, identity)
+
     def test_a_report_filing_decodes_only_the_rows_that_name_the_report(self) -> None:
         others = [self.add(f"Other item {number}").id for number in range(3)]
         key, scope = "investigation/runner/I1", "runner/draft-1"
@@ -6156,6 +6195,90 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 with patch.object(review, "review_question") as repeated:
                     self.assertEqual(self.command(*args), (0, f"{item.id} A1\n", ""))
                 repeated.assert_not_called()
+
+    def test_a_fixed_rule_refusal_of_an_ask_is_its_one_refusal(self) -> None:
+        """List 2237, from L473: four sentences and the model findings give one refusal, and three sentences save."""
+        item = self.add()
+        args = ("ask", item.id, "--kind", "go", "--target", OWNER.id, "--what", "Merge the fix.",
+                "--team", RUNNER.id, "--stops", "The merge waits.", "--why")
+        refused = review.QuestionReviewFailed("", ("Name the fix.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused) as reader):
+            code, _, errors = self.command(*args, "The fix is in. It is small. It merges today. You do nothing.",
+                                           "--command", "x" * 201)
+            self.assertEqual(code, 1)
+            for finding in ("point-at-most-three-sentences", "Name the fix.", "Go command must have at most 200 characters"):
+                self.assertIn(finding, errors)
+            self.assertEqual(list_records.load(MORTY.id, item.id), item)
+            self.assertEqual(self.command(*args, "The fix is in. It is small. It merges today.", "--command", "x" * 200),
+                             (0, f"{item.id} A1\n", ""))
+            reader.assert_called_once()
+
+    def test_one_refusal_of_a_choice_names_each_faulty_text(self) -> None:
+        item = self.add()
+        refused = review.QuestionReviewFailed("", ("Name the report.",))
+        args = ("ask", item.id, "--kind", "choice", "--target", RUNNER.id, "--what", "Which view?",
+                "--why", "The report has two views.", "--answer", "Keep")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused) as reader):
+            code, _, errors = self.command(*args, "--answer", "Read /tmp/undo.txt", "--then", "We read /tmp/then.txt.")
+            self.assertEqual(code, 1)
+            for finding in ("omit-file-path: /tmp/undo.txt", "omit-file-path: /tmp/then.txt", "Name the report."):
+                self.assertIn(finding, errors)
+            self.assertEqual(self.command(*args, "--answer", "Undo", "--then", "The team updates the report."),
+                             (0, f"{item.id} A1\n", ""))
+            reader.assert_called_once()
+
+    def test_one_refusal_of_a_choice_also_names_the_needs_me_sentence(self) -> None:
+        """List 2237: the sentence rule comes with the first refusal, so the draft gets no second one."""
+        item = self.add()
+        self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--mark", "Needs me",
+                                      "--needs-me-sentence", "Which color?", "--source", "morty"), (0, "", ""))
+        marked = list_records.load(MORTY.id, item.id)
+        args = ("ask", item.id, "--kind", "choice", "--target", RUNNER.id, "--why", "The report has two views.",
+                "--answer", "Keep", "--then", "The team updates the report.")
+        rule = "Needs me says “Which color?”. Use the same words in --what"
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=review.QuestionReviewFailed("", ())) as reader):
+            code, _, errors = self.command(*args, "--what", "Which view?", "--answer", "Read /tmp/undo.txt")
+            self.assertEqual(code, 1)
+            self.assertIn("omit-file-path: /tmp/undo.txt", errors)
+            self.assertEqual(errors.count(rule), 1)
+            self.assertEqual(list_records.load(MORTY.id, item.id), marked)
+            self.assertEqual(self.command(*args, "--what", "Which color?", "--answer", "Undo"), (0, f"{item.id} A1\n", ""))
+            reader.assert_called_once()
+        # A later sentence does not refuse a repeat of the open choice.
+        self.assertEqual(self.command("update", "--id", item.id, "--needs-me-sentence", "Which size?",
+                                      "--source", "morty"), (0, "", ""))
+        self.assertEqual(self.command(*args, "--what", "Which color?", "--answer", "Undo"),
+                         (0, f"{item.id} A1, already open\n", ""))
+
+    def test_an_accepted_ask_text_is_accepted_again(self) -> None:
+        """List 2237: the model gives no finding on a text of an earlier ask, and it reviews the new words one time."""
+        item = self.add()
+        args = ("ask", item.id, "--kind", "go", "--target", OWNER.id, "--team", RUNNER.id, "--stops", "The merge waits.")
+        why = "The fix is ready."
+
+        def answer(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionOutcome:
+            # The verdict on the same words changes from one review to the next.
+            quotes = [quote for quote in (why, "Merge the page.") if quote in words]
+            return review.QuestionReviewFailed(words, (), tuple(
+                review.RuleFailure("console-standard-5", quote) for quote in quotes))
+
+        with patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}):
+            self.assertEqual(self.command(*args, "--what", "Merge the fix.", "--why", why), (0, f"{item.id} A1\n", ""))
+            with patch.object(staff, "runtime_id", return_value=MORTY.current_session):
+                self.assertEqual(self.command("withdraw-ask", item.id, "--ask", "A1", "--reason", "The fix changed."),
+                                 (0, f"withdrew {item.id} A1\n", ""))
+            with patch.object(review, "review_question", side_effect=answer) as reader:
+                self.assertEqual(self.command(*args, "--what", "Merge the fix.", "--why", why), (0, f"{item.id} A2\n", ""))
+                reader.assert_not_called()
+                code, _, errors = self.command(*args, "--what", "Merge the page.", "--why", why)
+                self.assertEqual(code, 1)
+                self.assertIn("console-standard-5: Merge the page.", errors)
+                self.assertNotIn(why, errors)
+                self.assertEqual(self.command(*args, "--what", "Merge the page.", "--why", why)[0], 0)
+                reader.assert_called_once()
 
     def test_go_request_cli_stores_team_stops_and_command(self) -> None:
         item = self.add()

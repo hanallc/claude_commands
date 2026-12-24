@@ -170,6 +170,20 @@ def member_sessions(member: staff.StaffRow, *, saved: list[str] | None = None) -
     return tuple(dict.fromkeys(identity for identity in identities if identity))
 
 
+def _drop_pauses(state: UnitRefusals, now: float) -> None:
+    """Drop each saved pause. A denial saved under a pause becomes its own refusal."""
+    for identity, refusal in list(state["refusals"].items()):
+        denials = {key: event for key, event in refusal.pop("denials", {}).items()
+                   if not rca.is_classifier_pause(event["reason"])}
+        if rca.is_classifier_pause(refusal["reason"]):
+            del state["refusals"][identity]
+            # The sent notice names this ID, so its "resumed" command still succeeds.
+            state["resumed"][identity] = now
+            state["refusals"].update({key: PendingRefusal(**event) for key, event in denials.items()})
+        elif denials:
+            refusal["denials"] = denials
+
+
 def _read_state(path: Path, job: RefusalScan) -> tuple[UnitRefusals, bool]:
     """Load the refusal state and report whether it needs a save."""
     fields = _state_fields(path)
@@ -181,6 +195,7 @@ def _read_state(path: Path, job: RefusalScan) -> tuple[UnitRefusals, bool]:
     fields["refusals"] = refusals
     _ = fields.setdefault("resumed", {})
     state = cast(UnitRefusals, cast(object, fields))
+    _drop_pauses(state, job.now)
     if starts_watch:
         _set_refusal_cutoff(state, job.now)
     return state, starts_watch or refusals != saved_refusals
@@ -230,6 +245,8 @@ def _classifier_reason(entry: transcripts.TranscriptEntry, block: transcripts.Co
     if not isinstance(body, str) or not body.startswith(rca.CLASSIFIER_REFUSAL):
         return ""
     reason = body.removeprefix(rca.CLASSIFIER_REFUSAL).strip().removeprefix("Reason: ")
+    if rca.is_classifier_pause(reason):
+        return ""
     return rca.one_line(reason.partition(" If you")[0]) or "The permission check refused the action."
 
 

@@ -437,7 +437,20 @@ class ImagesTests(ImagesFixture):
             self.assertEqual(images.main([*command, "--title", caption]), 0)
         self.assertEqual([record["title"] for record in images.records(self.root)], [caption])
 
-    def test_register_refuses_the_wrong_item_and_the_brief_before_model_review(self) -> None:
+    def test_a_title_limit_refusal_is_the_one_refusal(self) -> None:
+        """List 2237: the title limit refusal also gives the review, and the next title that keeps the limit is stored."""
+        refused = review.QuestionReviewFailed("", ("Name the card.",))
+        with patch.object(review, "review_question", return_value=refused) as reader:
+            with self.assertRaises(ValueError) as error:
+                _ = images.register(self.shot, "Cards " + "x" * 400, self.owner_id(), "Change sdlc/C9")
+            self.assertIn("Put the details in --look-for lines.", str(error.exception))
+            self.assertIn("Name the card.", str(error.exception))
+            self.assertEqual(images.records(self.root), [])
+            record = images.register(self.shot, "The cards show both labels", self.owner_id(), "Change sdlc/C9")
+            reader.assert_called_once()
+        self.assertEqual(images.records(self.root), [record])
+
+    def test_register_refuses_the_wrong_item_and_the_brief_with_the_model_review(self) -> None:
         title = "Item 585 (no control clears top priority): On main shows a dash"
         with (patch.object(review, "review_question") as reader,
               patch.object(review, "rewrite_console_text") as rewrite,
@@ -446,7 +459,7 @@ class ImagesTests(ImagesFixture):
                                 review_brief={"changes": "A whole-item change has no merge."})
         for word in ("Item 585", "On main", "whole-item", "merge", "what Nate does and sees on the screen"):
             self.assertIn(word, str(error.exception))
-        reader.assert_not_called()
+        reader.assert_called_once()
         rewrite.assert_not_called()
         self.assertEqual(images.records(self.root), [])
 
@@ -4005,7 +4018,12 @@ VIDEO_PROBE = """
    dispatchEvent(new MessageEvent('message', {source:window, origin:location.origin, data:'console-shown'}));
    await changed;
  };
- window.probe = {video, player, button, bar, once, refresh};
+ // The browser sets readyState before it sends the event that writes the length.
+ const loaded = async (target = video) => {
+   const length = target.parentElement.querySelector('time:last-child');
+   if (!target.error && (target.readyState < 2 || length.textContent === '0:00')) await once('loadeddata', target);
+ };
+ window.probe = {video, player, button, bar, once, refresh, loaded};
 """.replace("HANG_GUARD_MS", str(TEST_HANG_GUARD_SECS * 1000))
 
 
@@ -4147,11 +4165,11 @@ class ImagesServerTests(ImagesFixture):
 })()"""), [True, 0, 0.5], "A failed player keeps the selected time.")
         block()
         self.assertEqual(run("""(async () => {
- const {video, once, refresh} = probe;
+ const {video, refresh, loaded} = probe;
  await refresh();
  const fresh = probe.fresh = document.querySelector('video'), player = fresh.parentElement;
  if (fresh === video) return 'The failed player stays.';
- if (fresh.readyState < 2) await once('loadeddata', fresh);
+ await loaded(fresh);
  return [fresh.error, fresh.hidden, player.querySelector('p').hidden,
          player.querySelector('time:last-child').textContent, fresh.paused];
 })()"""), [None, False, True, "0:02", True])
@@ -4164,7 +4182,7 @@ class ImagesServerTests(ImagesFixture):
  return document.querySelector('video') === fresh;
 })()"""), True, "A player with loaded data stays.")
         self.assertEqual(run("""(async () => {
- const {fresh, once, refresh} = probe, original = window.fetch;
+ const {fresh, refresh, loaded} = probe, original = window.fetch;
  const shown = new Promise(resolve => new MutationObserver((_, observer) => {
    observer.disconnect(); resolve();
  }).observe(fresh.parentElement.querySelector('p'), {attributes:true}));
@@ -4175,7 +4193,7 @@ class ImagesServerTests(ImagesFixture):
  window.fetch = original;
  await refresh();
  const found = document.querySelector('video');
- if (found.readyState < 2) await once('loadeddata', found);
+ await loaded(found);
  return [fresh.hidden, found === fresh, found.hidden, found.parentElement.querySelector('p').hidden];
 })()"""), [True, False, False, True], "A missing file loads again after it returns.")
 
@@ -4188,7 +4206,7 @@ class ImagesServerTests(ImagesFixture):
         run = partial(self.video_script, browser)
 
         self.assertEqual(run("(async () => {" + VIDEO_PROBE + """
- if (video.readyState < 2 && !video.error) await once('loadeddata');
+ await loaded();
  return [video.paused, video.currentTime, video.readyState >= 2, button.ariaLabel, bar.ariaLabel,
          player.querySelector('time:last-child').textContent, !!document.querySelector('a[data-image-zoom]')];
 })()"""), [True, 0, True, "Play", "Video time", "0:02", False])

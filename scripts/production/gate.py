@@ -106,7 +106,7 @@ from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
     GateJobKind as GateJobKind, GateJobResult as GateJobResult, GateRun as GateRun, GuestGateBlocked,
     IMPORT_CHECK_JOB, ModuleCoverage, NoGateRecord, RecordSelection, SelectedModules as SelectedModules,
-    SuiteMode as SuiteMode, TreeSelection as TreeSelection,
+    SuiteMode as SuiteMode, TreeSelection as TreeSelection, whole_machine_jobs,
 )
 from scripts.production.affected_modules import (  # noqa: E402
     AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, RecordsFresh, RecordsTooOld, SelectionRun,
@@ -234,10 +234,6 @@ class BoxModuleMemoryStop:
 
 class NoBoxModuleMemoryStop(Enum):
     DISABLED = auto()
-
-
-def whole_machine_jobs(factor: float, cpus: int) -> int:
-    return max(1, math.floor(factor * cpus))
 
 
 def whole_machine_memory_mib() -> float:
@@ -1884,7 +1880,7 @@ def compile_bytecode(repo: Path) -> None:
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
     """Use private roots and remove the caller's launch variables.
 
-    Set tripwires for build tools and live memory.
+    Read the settings of this checkout, not the live ones. Set tripwires for build tools and live memory.
     """
     root = root.absolute()
     buildlog = root / "buildlog"
@@ -1909,6 +1905,8 @@ raise SystemExit(99)
     owner = admission_records.named_owner(inherited, GATE_MODULE_OWNER)
     roots = private_roots(root)
     paths = MessagePaths(environment.get("HOME") or str(Path.home()), environment.get("XDG_STATE_HOME", ""))
+    # A caller with its own settings folder, such as a gate fixture, keeps it.
+    _ = inherited.setdefault("CONF_DIR", str(Path(__file__).resolve().parents[2] / "config"))
     _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_STATE", str(Path(paths.state).parent.resolve()))
     _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_PAUSE", str(Path(paths.pause_holds).resolve()))
     return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
@@ -3151,7 +3149,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         root = folder_cleanup.enter_context(module_folder(recovery, folder_request))
                         log = root / "output.log"
                         job_environment = ({**environment, "TMPDIR": str(root)} if request.kind is GateJobKind.TYPE_CHECK
-                                           else test_module_environment(root, environment))
+                                           else test_module_environment(root, {"CONF_DIR": str(repo / "config"), **environment}))
                         if request.kind is GateJobKind.TYPE_CHECK:
                             _ = job_environment.pop("BUILDLOG_LIVE_MEMORY_TRIPWIRE", None)
                             node_options = job_environment.get("NODE_OPTIONS", "")

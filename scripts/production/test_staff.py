@@ -167,13 +167,13 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 
     def test_isolated_commands_keep_the_parent_guard(self) -> None:
         _ = self.outside.write_text("original")
-        for flags, container in ((["-I"], list), (["-S"], list), (["-I", "-S"], list), (["-I", "-S"], deque)):
+        for flags, container in ((["-I"], list[str]), (["-S"], list[str]), (["-I", "-S"], list[str]), (["-I", "-S"], deque[str])):
             with self.subTest(flags=flags, container=container):
                 command = container([sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()",
                                      str(self.outside)])
                 results: list[subprocess.CompletedProcess[str]] = []
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(self.outside)):
-                    results.append(subprocess.run(command, cwd=self.private if container is deque else None,
+                    results.append(subprocess.run(command, cwd=self.private if isinstance(command, deque) else None,
                                                   capture_output=True, text=True))
                 result, = results
                 self.assertNotEqual(result.returncode, 0, result.stderr)
@@ -3820,6 +3820,18 @@ class StaffTests(StaffCommandTestCase):
         with mock.patch.object(review_hold, "_start_release") as launch:
             _ = staff.update_current_session(producer.current_session, staff.native_id(fixture_runtime_id("next")))
         launch.assert_not_called()
+        self.assertEqual([json.loads(path.read_text()) for path in review_hold.release_inbox().glob("*.json")],
+                         [["deliver-kept", producer.id, "--unread", producer.current_session]])
+
+    def test_a_live_switch_requests_the_unread_messages_of_its_claude_source_once(self) -> None:
+        _ = self.enterContext(mock.patch.object(review_hold, "message_state_directory", return_value=self.root / "message"))
+        at = datetime.now(timezone.utc)
+        producer = fixture_member("producer", name="reader", doc=staff.LiveDoc("natedev", self.root / "plan.md"))
+        fenced = staff.fence_switch_owner(staff.record_switch_source(producer, "claude", "natedev", started_at=at))
+        published = staff.publish_switch_owner(fenced, staff.native_id(fixture_runtime_id("switch")),
+                                               staff.NativeOwnerStart("codex", "natedev", at),
+                                               home=staff.SessionHome(self.root / ".codex2"))
+        _ = staff.end_live_switch(published)
         self.assertEqual([json.loads(path.read_text()) for path in review_hold.release_inbox().glob("*.json")],
                          [["deliver-kept", producer.id, "--unread", producer.current_session]])
 

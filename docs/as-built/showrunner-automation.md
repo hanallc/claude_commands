@@ -186,6 +186,8 @@ Its `conf_value` uses shell builtins for valid integer and text settings and cal
 
 `/tune` saves one user-approved setting through `scripts/lib/tune.py`.
 It validates the requested value and preserves the line's comments and spacing.
+In a file with sections, `<section>.<key>` selects the row. The key alone selects it only when one section has the key.
+`conf.full_name` gives the one name that the live writes, the waiting list, the save orders and the commit use.
 Tune accepts a hex value such as `#af875f`.
 It refuses a `#` after whitespace and refuses outer whitespace.
 `scripts/lib/live_settings.py` writes the value live on natedev before any Git step.
@@ -1123,16 +1125,21 @@ The command resolves the caller's staff row from its current session.
 A caller without a staff row receives one refusal line.
 Units, showrunners, producers, and workers can own records.
 
-Records use `<SHOWRUNNER_STATE_DIR>/<owner staff id>/investigations/I<n>.md`.
-The default root is `~/.local/state/showrunner`.
-Each owner has its own number sequence.
-A file lock protects number selection and state changes.
-Number selection uses existing record filenames, including invalid records, so filing preserves their contents.
-Atomic replacement keeps each record complete.
+The investigation route selects the record and the number that `investigation.py file` prints.
+The default root for `SHOWRUNNER_STATE_DIR` is `~/.local/state/showrunner`.
 
-Frontmatter stores the id, fixed owner id, title, state, and filed, answered, and read times.
-The body contains the question and an `## Answer` section.
-A question length field preserves text that contains an Answer heading.
+- With `source`, the command prints `I<n>`. All owners share the investigation number sequence.
+  The record path is `<SHOWRUNNER_STATE_DIR>/<owner staff id>/investigations/I<n>.md`.
+  A file lock protects number selection and state changes.
+  Number selection preserves existing files, including invalid records.
+  Atomic replacement keeps each record complete.
+  The header stores the ID, fixed owner ID, title, state, and filing, answer and read times.
+  The body contains the question and an `## Answer` section.
+  A question length field preserves text that contains an Answer heading.
+- With `moved`, the command prints `L<n>`. The List item holds the investigation.
+  Its report key is `investigation/<owner staff id>/L<n>`.
+  The command uses only the List number sequence.
+
 The states are `open`, `answer ready` and `read`.
 Review maps them to Waiting, For you and Done.
 Ask question returns an answered investigation to Waiting and preserves its previous answer in the log.
@@ -1144,9 +1151,9 @@ An exact repeat of an answer-ready or read operation changes nothing.
 Other state changes receive one refusal line.
 
 1. File an investigation with `investigation.py file --title "<one line>" --question "<full question>" --waiting-why "<reason>"`.
-2. Save its answer with `investigation.py answer --id I<n> --text "<answer>"`.
+2. For an `I<n>` record, save its answer with `investigation.py answer --id I<n> --text "<answer>"`.
    The Console text check runs before the answer is saved. The review log records any model outage.
-3. Mark its answer read with `investigation.py read --id I<n>`.
+3. For an `I<n>` record, mark its answer read with `investigation.py read --id I<n>`.
 4. List waiting investigations with `investigation.py list`.
 5. Include read investigations with `investigation.py list --all`.
 6. Remove an entry from Review with `investigation.py remove --id I<n>`. Use `--owner <staff ID>` for an entry that a descendant owns.
@@ -1215,8 +1222,10 @@ New answers mark the navigation entry until the user visits the page.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
-  A filing with a stable key can receive one model refusal.
-  For List fields and `/new_item`, a fixed-rule refusal is that one refusal and also gives the model findings.
+  A filing with a stable key can receive one refusal by the model.
+  A fixed-rule refusal is that one refusal and also gives the model findings. The next draft that keeps the fixed rules passes.
+  A limit that the filing command checks itself, such as a title limit, counts in the same way.
+  The save of an answer of nate is different: it is never refused, so a fixed-rule finding goes directly to the rewrite.
   The sentence count reads a quoted text as one word, so a "?" inside the quote ends no sentence.
   Fixed rules apply on every retry.
   A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
@@ -1859,8 +1868,14 @@ It compares unwrapped text with unwrapped text when it checks for changes or ver
 The watcher leaves the pane alone if the owner or prompt is uncertain.
 A password, passphrase, or token input field in or after the dialog prevents the watcher from pressing a key.
 The watcher saves the skip reason and time. It writes the reason to stderr.
+It logs each new decision on a prompt one time in `~/.local/state/notifier/stall-watch/fire.log`, which stays after the prompt ends.
+The decisions are `Escape sent`, `not refused: <reason>`, `refused` and `no refusal notice: <result>`.
+A logged reason holds no command text. It names the last line of the prompt when the watcher cannot read that line.
 It saves a screen excerpt only if the screen shows a verified permission dialog.
 The watcher accepts wrapped choice text below its numbered choice.
+It reads the last line of a prompt as key hints between `·` marks, such as `tab to amend · esc to cancel`.
+One hint must cancel or confirm. The order, the capitals, the other hints, a cut hint and a wrapped line do not matter.
+Text below that line means that the pane shows no prompt.
 The watcher records Escape against the dialog and tool call.
 It sends the notice only after the dialog clears and the transcript proves refusal before execution.
 Codex can expose an approval request ID in its event stream.
@@ -1899,7 +1914,8 @@ The watcher treats those prompts as ordinary permission prompts when it cannot i
 Quoted text in a grep pattern, a message, or a quoted heredoc does not match a listed prefix.
 After `prompt_alert_seconds` plus `prompt_grace_seconds`, it verifies the pane and compares the displayed command with the pending call.
 It recognizes the `Bash command`, `Bash command (unsandboxed)` and `Run command` layouts.
-It uses the pane's text style to separate the description from the command.
+If two dotted rules enclose the command, it compares the text between them without spaces and line breaks.
+Otherwise it uses the pane's text style to separate the description from the command.
 It excludes the ask-rule explanation and the auto mode countdown from the command comparison.
 It saves a pending attempt before it presses Escape.
 It logs the latest skip reason and time in the attempt and writes the reason to stderr.
