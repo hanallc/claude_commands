@@ -3005,6 +3005,8 @@ window.fixtureRefreshList=async()=>{
  const loseHoldResult=LOSE_HOLD_RESULT,tellAfterFailure=TELL_AFTER_FAILURE,holdReads=[];
  const expectedDraft=tellAfterFailure ? '' : 'A separate edit for later.';
  const check=(ok,message)=>{if(!ok) failures.push(message);};
+ // The click below reads each reply of the page. A request of this test is not a reply of the page.
+ const testFetch=window.fetch.bind(window);
  const until=async(test,message)=>{
   const end=performance.now()+10000;
   while(!test()){
@@ -3080,7 +3082,7 @@ window.fixtureRefreshList=async()=>{
   check(words().value===expectedDraft,'Reload restores only unsent draft words.');
   const beforeRefresh=win().document.querySelector('[data-list]');
   const resuming=click();
-  if(saveFails) await fetch('/let-saves-work',{method:'POST'});
+  if(saveFails) await testFetch('/let-saves-work',{method:'POST'});
   const resumed=await resuming;
   check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
    'The original request confirms delivery after reload.');
