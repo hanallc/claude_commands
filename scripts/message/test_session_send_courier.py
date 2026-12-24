@@ -116,7 +116,7 @@ class CourierSelectionTests(StaffTestCase):
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (
                     2, f"REFUSED: odd ({row.id}): the staff row names an unknown mailbox owner: {value!r}\n", ""))
         # Each wrong value gives the holder of the message notices one notice.
-        notices = [text for path in Path(os.environ["XDG_STATE_HOME"]).glob("message/queue/*")
+        notices = [text for path in (self.root / "state/message/queue").glob("*")
                    for text in path.read_text().splitlines() if "unknown mailbox owner" in text]
         self.assertEqual(len(notices), 4)
         self.assertTrue(all(f"staff:{reader.id}" in text for text in notices), notices)
