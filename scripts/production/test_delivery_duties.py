@@ -2,7 +2,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
+import io
+import os
+from pathlib import Path
+import shutil
+from unittest.mock import patch
 
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
@@ -155,3 +161,43 @@ class DeliveryDutyTests(StaffTestCase):
         for wrong in ("1", 0, -1, 1.0, True, None):
             with self.subTest(value=wrong), self.assertRaisesRegex(staff.StaffUnreadable, "delivery_generation must be"):
                 _ = staff.StaffRow.from_json({**raw, "delivery_generation": wrong})
+
+    def test_each_staff_call_builds_the_courier_index_and_a_failure_keeps_the_write(self) -> None:
+        with patch.object(shutil, "which", side_effect=AssertionError("A private record started cargo-courier.")):
+            _ = self.unit("private")
+        _ = os.environ.pop("STAFF_FILE")
+        self.assertTrue(staff.record_path().is_relative_to(self.root), Path.home())
+        _ = self.enterContext(patch.object(staff, "_copy_to_mac"))
+        unit = staff.ensure("showrunner", name="courier", runtime_id="019b3a40-4250-7000-8000-000000000001")
+        tools = self.root / "courier-tools"
+        index = staff.record_path().with_name("staff.index.json")
+        tools.mkdir()
+        program = tools / "cargo-courier"
+        fault = "staff: no new cargo-courier index: "
+
+        def rename(name: str) -> str:
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(staff.rename(unit.id, name).name, name)
+            return errors.getvalue()
+
+        def install(end: str) -> None:
+            _ = program.write_text(f'#!/bin/sh\n[ "$1 $2 $3" = "staff-index build --staff" ] || exit 9\n{end}\n')
+            program.chmod(0o700)
+
+        with patch.object(shutil, "which", return_value=None):
+            self.assertEqual(rename("not-installed"), "")
+        self.assertFalse(index.exists())
+        with patch.dict(os.environ, {"PATH": f"{tools}:{os.environ['PATH']}"}):
+            install('/usr/bin/env cat "$4" > "$(dirname "$4")/staff.index.json"')
+            self.assertEqual(rename("indexed"), "")
+            self.assertEqual(index.read_bytes(), staff.record_path().read_bytes())
+            index.unlink()
+            _ = rename("indexed")
+            self.assertEqual(index.read_bytes(), staff.record_path().read_bytes())
+            install("echo 'bad record' >&2; exit 1")
+            self.assertEqual(rename("refused"), f"{fault}bad record\n")
+            install("exec sleep 30")
+            with patch.object(staff, "COURIER_INDEX_SECONDS", 0.05):
+                self.assertIn("timed out", rename("slow"))
+        with patch.object(shutil, "which", return_value=None):
+            self.assertEqual(rename("lost"), f"{fault}cargo-courier is not in the PATH of this process\n")

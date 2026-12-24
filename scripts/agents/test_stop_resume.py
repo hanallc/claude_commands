@@ -5856,9 +5856,15 @@ class StopResumeTests(unittest.TestCase):
         duty, session = staff.Duty.CLAUDE_DELIVERY, world.member.current_session
         real_fence = staff.fence_switch_owner
 
-        def take_duty_before_fence(expected: staff.StaffRow) -> staff.StaffRow:
+        def take_duty_before_fence(expected: staff.StaffRow, *, new_family: str = "") -> staff.StaffRow:
             _ = staff.move_duty(duty, world.member.id)
-            return real_fence(expected)
+            return real_fence(expected, new_family=new_family)
+
+        def take_duty_after_fence(expected: staff.StaffRow, *, new_family: str = "") -> staff.StaffRow:
+            fenced = real_fence(expected, new_family=new_family)
+            with self.assertRaisesRegex(staff.StaffRefused, "^l6211-holder changes its program now"):
+                _ = staff.move_duty(duty, world.member.id)
+            return fenced
 
         with world.connected():
             _ = staff.move_duty(duty, world.member.id)
@@ -5868,10 +5874,12 @@ class StopResumeTests(unittest.TestCase):
             with patch.object(staff, "fence_switch_owner", side_effect=take_duty_before_fence):
                 self.assertEqual(world.switch("codex", "race"), stop_resume.ProfileSwitchPending(text))
             self.assertEqual((world.running, world.stopped, world.launches), ({session: "claude"}, [], []))
+            # The refused change sets no fence, so the holder gets its mail and keeps its duty.
+            ownership = world.row.ownership
+            self.assertFalse(isinstance(ownership, staff.RecordedOwnership) and ownership.fenced)
             _ = staff.move_duty(duty, other.id)
-            with self.assertRaisesRegex(staff.StaffRefused, "^l6211-holder changes its program now"):
-                _ = staff.move_duty(duty, world.member.id)
-            result = world.switch("codex", "race")
+            with patch.object(staff, "fence_switch_owner", side_effect=take_duty_after_fence):
+                result = world.switch("codex", "race")
             assert isinstance(result, stop_resume.ProfileSwitchConfirmed), result
             world.assert_settled(result.member.current_session, "codex")
 
@@ -6943,8 +6951,8 @@ class StopResumeTests(unittest.TestCase):
                 return herdr.LiveConversation("codex", (124,))
             return herdr.StoppedConversation()
 
-        def fence(row: staff.StaffRow) -> staff.StaffRow:
-            fenced = real_fence(row)
+        def fence(row: staff.StaffRow, *, new_family: str = "") -> staff.StaffRow:
+            fenced = real_fence(row, new_family=new_family)
             if failure == "rollback-fence" and row.current_session == failed_destination and not fence_exits:
                 fence_exits.append(row.id)
                 raise SystemExit("Fixture exit after the rollback fence.")

@@ -445,6 +445,7 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
             return intent.launch()
         if (isinstance(intent, UnitLaunchIntent) and row.kind == "unit" and row.name == intent.name
                 and row.parent == staff.ReportsTo(staff.StaffId(intent.parent_id))):
+            # The intent has its family already. This is only the check of the duty.
             _ = duty_family(row, intent.account.tool)
             return intent.launch()
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
