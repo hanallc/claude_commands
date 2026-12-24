@@ -2169,9 +2169,9 @@ class WorkerGroupPendingTests(StaffTestCase):
 
     def stop_worker(self, move: pane_moves.WorkerMove,
                     hold: worker_panes.WorkerLockHold, claim_renewals: ExitStack, *,
-                    prepared: object = moves.NoAdmittedMemberMove.NONE
+                    prepared: object = moves.NoAdmittedMemberMove.NONE, idle: bool = False
                     ) -> accounts.SessionMoveOutcome | pane_moves.WorkerMoveNeedsAdmission:
-        del hold, claim_renewals
+        del hold, claim_renewals, idle
         if move.row.id == self.failed_worker and prepared is moves.NoAdmittedMemberMove.NONE:
             return pane_moves.WorkerMoveNeedsAdmission(move, "claude2")
         self.stop_requests.append(move.row.id)
