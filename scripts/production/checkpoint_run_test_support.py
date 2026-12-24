@@ -55,7 +55,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.message import process_table, session_records, session_send, sessions
 from scripts.production import (
     after_merge_gate, change_review, change_routing, checkpoint_gate, checkpoint_merge_test_support, fast_track, gate, land_queue,
-    delivery_store, land_runs, list_records, merge_bisect, merge_checkpoint, merge_group_record, merge_records,
+    delivery_store, item_changes, land_runs, list_records, merge_bisect, merge_checkpoint, merge_group_record, merge_records,
     production_doc, record_store, showrunners, staff, the_list, unit_lookup,
 )
 from scripts.review_links import image_store
@@ -141,7 +141,8 @@ def _reset_publisher() -> None:
         (change_review, ("_COMMON_DIRS", "_MAIN_TIPS", "_MAIN_COMMITS")),
         (conf, ("_repository_fixtures", "_reported_bad_edits")),
         (record_store, ("_history_cache", "_question_encoding")),
-        (list_records, ("_decoded_items",)),
+        (list_records, ("_decoded_items", "_kept_items")),
+        (item_changes, ("_kept_changes",)),
         (the_list, ("feedback_claims", "_projection_rejections", "_decoded_projections", "_after_indexes")),
         (staff, ("_PARSED", "_staff_lock_exports")),
         (main_push_lock, ("_HELD_LOCKS",)),

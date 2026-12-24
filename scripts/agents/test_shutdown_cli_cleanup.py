@@ -22,7 +22,7 @@ from scripts.agents.shutdown import retirement_production_of
 from scripts.copies import copies
 from scripts.herdr import herdr, herdr_types, pane_reader, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
-from scripts.lib import build_folder_lock, build_folders, conf, merged_branch, origin_deletion, process_group, process_start
+from scripts.lib import berth_board, build_folder_lock, build_folders, conf, merged_branch, origin_deletion, process_group, process_start
 from scripts.lib import session_move
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf import UseConfiguredValue
@@ -30,10 +30,14 @@ from scripts.message import roster, session_records, sessions
 from scripts.production import unit_move, staff
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, use_test_tree
 from scripts.agents import shutdown, remote, pane_record, unit_retirement
-from scripts.worktree import worktrees
+from scripts.worktree import worktree_records, worktrees
 from scripts.agents.shutdown_cli_test_support import (
     DIRECTOR, RUN_COMMAND, RetireUnitFixture, SEAT, git, session, setUpModule as setUpModule,
 )
+
+# The fixture replaces this reader, so keep the real one.
+RESERVATIONS = shutdown.retirement_reservations
+ABSENT = Path("/absent")
 
 
 @final
@@ -1097,25 +1101,103 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertIsNone(staff.by_id(self.unit_staff_id))
         self.assertFalse(self.worktree.exists())
 
+    @staticmethod
+    def open_reservation(identity: str = "reservation-1", *, target: str = "refs/heads/main", holder: Path = ABSENT,
+                         lifecycle: str = "outstanding") -> berth_board.Reservation:
+        return berth_board.Reservation(identity, target, holder, "refs/heads/alpha", ("a.txt",), lifecycle, "clear")
+
+    @contextmanager
+    def berth_answers(self, held: berth_board.Reservation, code: int, stdout: str, stderr: str = "") -> Generator[list[Path | None]]:
+        """Answer each release with one result; the list has the folder of each release."""
+        folders: list[Path | None] = []
+
+        def run(argv: list[str], cwd: Path | None = None, *,
+                settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> subprocess.CompletedProcess[str]:
+            if argv[0] != "cargo-berth":
+                return self.fake_run(argv, cwd, settings=settings)
+            self.assertEqual(argv, ["cargo-berth", "release", held.reservation_id, "--json"])
+            folders.append(cwd)
+            return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+        with (mock.patch.object(shutdown, "retirement_reservations", return_value=(held,)),
+              mock.patch.object(unit_retirement, "retirement_run", side_effect=run)):
+            yield folders
+
+    def released_output(self) -> str:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            shutdown.retirement_release_reservations(shutdown.retirement_find_unit("alpha", "alpha"), settings=conf.read("production"))
+        return output.getvalue()
+
     def test_a_finished_berth_reservation_is_released_on_replay(self) -> None:
-        unit = shutdown.retirement_find_unit("alpha", "alpha")
         ended = json.dumps({"output_contract_version": 7, "payload": {"kind": "no_facts", "reservation_state": "already_ended"}})
         for code, stdout, stderr in ((5, "already has a final disposition", ""),
                                      (5, "", "already has a final disposition"),
-                                     (5, ended, ""), (0, "", ""), (8, "", ""), (9, "", "")):
-            with self.subTest(code=code, stdout=stdout, stderr=stderr):
-                output = io.StringIO()
-                with (mock.patch.object(shutdown, "retirement_reservations", return_value=("reservation-1",)),
-                      mock.patch.object(unit_retirement, "retirement_run", return_value=subprocess.CompletedProcess(
-                          ["cargo-berth"], code, stdout, stderr)), redirect_stdout(output)):
-                    shutdown.retirement_release_reservations(unit, settings=conf.read("production"))
-                self.assertEqual(output.getvalue(), "")
-        output = io.StringIO()
-        with (mock.patch.object(shutdown, "retirement_reservations", return_value=("reservation-1",)),
-              mock.patch.object(unit_retirement, "retirement_run", return_value=subprocess.CompletedProcess(
-                  ["cargo-berth"], 5, "", "reservation could not be released")), redirect_stdout(output)):
-            shutdown.retirement_release_reservations(unit, settings=conf.read("production"))
-        self.assertIn("reservation could not be released", output.getvalue())
+                                     (5, ended, ""), (0, "", "")):
+            with self.subTest(code=code, stdout=stdout, stderr=stderr), self.berth_answers(self.open_reservation(), code, stdout, stderr):
+                self.assertEqual(self.released_output(), "")
+
+    def test_an_open_reservation_is_named_with_the_command_that_ends_it(self) -> None:
+        # List 3093: `cargo-berth release` cannot judge a reservation after the retire removed its checkout.
+        target = git(self.checkout, "symbolic-ref", "HEAD")
+        main = shlex.quote(str(worktree_records.main_checkout(self.worktree)))
+        self.assertNotEqual(main, str(self.worktree))
+        command = (f"When the work is on {target.removeprefix('refs/heads/')}, end it on {remote.local_machine()} with: env -C {main} "
+                   f'cargo-berth resolve reservation-1 --integrated-as "$(git -C {main} rev-parse {target})"\n')
+        opening = "Reservation reservation-1 stays open after this retire. cargo-berth: "
+        waits = json.dumps({"message": "It waits for a merge. Run `cargo-berth integrate reservation-1`."})
+        unread = json.dumps({"message": "Berth cannot read a.txt. Restore access to the holder worktree. "
+                                        + "Run `cargo-berth release reservation-1` again."})
+        for code, stdout, stderr, expected in (
+                (8, waits, "", opening + "It waits for a merge.\n"),
+                (9, unread, "", opening + "Berth cannot read a.txt.\n"),
+                (5, "", "the ledger is locked", "anomaly: " + opening + "the ledger is locked\n")):
+            with self.subTest(code=code), self.berth_answers(self.open_reservation(target=target), code, stdout, stderr):
+                self.assertEqual(self.released_output(), expected + command)
+        with self.subTest("unknown target"), self.berth_answers(self.open_reservation(target="refs/heads/gone"), 8, waits):
+            self.assertEqual(self.released_output(), opening + "It waits for a merge.\n")
+
+    def test_a_retire_reads_the_reservations_of_its_own_checkout(self) -> None:
+        unit = shutdown.retirement_find_unit("alpha", "alpha")
+        own = self.open_reservation(holder=self.worktree)
+        board = berth_board.Board((own, self.open_reservation("other", holder=self.checkout),
+                                   self.open_reservation("ended", holder=self.worktree, lifecycle="released")))
+        with mock.patch.object(berth_board, "read_board", return_value=board) as read:
+            self.assertEqual(RESERVATIONS(unit), (own,))
+            read.assert_called_once_with(self.worktree)
+            read.reset_mock()
+            self.assertEqual(RESERVATIONS(replace(unit, worktree=ABSENT)), ())
+            read.assert_called_once_with(unit.production.checkout)
+
+    def test_an_unreadable_board_is_named_and_a_repository_without_cargo_berth_is_not(self) -> None:
+        for board, expected in (
+                (berth_board.BoardUnavailable("the ledger\nis damaged."),
+                 f"The cargo-berth board of {self.worktree} is not readable: the ledger is damaged. "
+                 + "The retire cannot name the open reservations of this unit.\n"),
+                (berth_board.BoardUnavailable("no ledger", ledger_missing=True), ""),
+                (berth_board.Board((), configured=False), "")):
+            with (self.subTest(board=board), mock.patch.object(berth_board, "read_board", return_value=board),
+                  mock.patch.object(shutdown, "retirement_reservations", RESERVATIONS)):
+                self.assertEqual(self.released_output(), expected)
+
+    def test_a_remote_retire_names_an_open_reservation_again_after_an_interruption(self) -> None:
+        _ = self.move_to_other_machine()
+        reply = json.dumps({"message": "It waits for a merge."})
+        line = "Reservation reservation-1 stays open after this retire. cargo-berth: It waits for a merge."
+        held = self.open_reservation(target=git(self.checkout, "symbolic-ref", "HEAD"))
+        with self.berth_answers(held, 8, reply) as folders:
+            with mock.patch.object(shutdown, "retirement_close_idle_shell", return_value=False):
+                _, output = self.retire()
+            self.assertIn(line, output)
+            self.assertIn("cargo-berth resolve reservation-1 --integrated-as", output)
+            self.assertFalse(self.worktree.exists())
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn(line, output)
+        self.assertIn("cargo-berth resolve reservation-1 --integrated-as", output)
+        self.assertEqual(len(folders), 2)
+        self.assertEqual(folders[0], self.worktree)
+        self.assertNotEqual(folders[1], self.worktree)
 
     def test_dead_sessions_orphan_group_is_signalled_after_identity_checks(self) -> None:
         child = self.orphan_child(DIRECTOR)

@@ -1877,7 +1877,9 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
     try:
         with session_folder.helper_launch(os.environ) as environment:
             probe = subprocess.run([str(SCRIPTS / "lib" / "py"), str(SCRIPTS / "accounts" / "accounts.py"),
-                "exec", "--probe", label, "-p", "hello"], cwd=account_config.text("login_probe_directory"), env=environment,
+                "exec", "--probe", label, "-p", "hello"], cwd=account_config.text("login_probe_directory"),
+                # Claude Code on the Mac does not use TMPDIR for its own files.
+                env={**environment, "CLAUDE_CODE_TMPDIR": environment["TMPDIR"]},
                 stdin=subprocess.DEVNULL, timeout=timeout_seconds, capture_output=True)
     except subprocess.TimeoutExpired:
         return LoginRenewalFailed(f"timed out after {timeout_seconds:g} s")

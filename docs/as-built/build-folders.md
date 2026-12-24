@@ -403,6 +403,19 @@ Workers use `scratch.py new --worker` only for downloads and other files unrelat
 `build_copies.take_copy` takes the lowest free existing number for the repo and unit.
 If none is free, it takes the smallest unused number.
 A worker has no fixed number.
+
+`run` takes the copy, then replaces itself with the small Bash of `scripts/lib/build_copy_wait.sh`.
+The pid stays, so the lease still names the live owner. Bash keeps each lock open while it waits.
+Its memory stays below `wait_memory_limit_kb` in `config/waits.conf`.
+`scripts/lib/build_copy_wait.py` does the two Python steps:
+
+- `start` restores the signals and the environment, keeps only the locks of the command, and becomes the command.
+- `finish` ends each program that the command left, releases the copy and removes the private Git reference.
+
+Bash runs both steps through a descriptor that is open before the wait, so a revert does not break a run that waits.
+Ctrl-C ends the command and releases the copy with exit code 130.
+TERM ends only the waiter. The programs of the command keep the locks until they end.
+
 The scan uses the standard Git ignore rules.
 The maker skips a copy with untracked directories outside those rules.
 The maker saves work in `refs/rescue/` before it checks out the requested commit.
