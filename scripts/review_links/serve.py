@@ -2515,6 +2515,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         root = server.root
         route = urlsplit(self.path)
+        if route.path == "/console/health" and self.command == "GET":
+            try:
+                atomic_file.write_bytes_atomic(root / send_hold.HOLD_FOLDER / "health", b"ok", mode=0o600)
+            except OSError:
+                self.json_response(503, {"code": "console_down"})
+            else:
+                self.json_response(200, {"ok": True})
+            return None
         if route.path == PAGE_CAPTURE_RENDER_PATH:
             if (document := server.capture_documents.get(route.query)) is not None:
                 self.send_encoded_response(200, document, "text/html; charset=utf-8",
@@ -7997,9 +8005,9 @@ class StudioSendHolds(send_hold.Holds):
                     raise OSError("The stored note is unavailable.")
                 try:
                     if not unapplied_saves.finish(note, list_page.deliver):
-                        raise OSError("The producer message is pending.")
+                        raise send_hold.MessagePending("The producer message is pending.")
                 except ValueError as error:
-                    raise OSError("The producer message is pending.") from error
+                    raise send_hold.MessagePending("The producer message is pending.") from error
                 receipt = send_hold.Done(note.reply(), kept=True)
             if not isinstance(receipt, send_hold.Done):
                 return receipt
