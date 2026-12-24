@@ -1395,6 +1395,8 @@ class ImagesTests(ImagesFixture):
             ("go state changed", {"action": "Go state changed",
                                   "ask": {**given, "state": "done", "result": words, "result_at": stamp}},
              list_records.GoStateChanged(replace(cleaned_ask, status=list_records.GoDone(moment, "go-1", cleaned, moment)))),
+            ("go returned", {"action": "Go returned", "ask": given, "reason": words},
+             list_records.GoReturned(replace(cleaned_ask, status=accepted), cleaned)),
             ("go not delivered", {"action": "Go not delivered", "ask": given, "recipient": producer.id},
              list_records.GoNotDelivered(replace(cleaned_ask, status=accepted), producer.id)),
             ("change verdict", {"note": "Does not work (multiline) for change: " + json.dumps("First line.\n" + words),
@@ -4262,20 +4264,30 @@ class ImagesServerTests(ImagesFixture):
  return document.querySelector('video') === fresh;
 })()"""), True, "A player with loaded data stays.")
         self.assertEqual(run("""(async () => {
- const {fresh, refresh, loaded} = probe, original = window.fetch;
+ const {fresh, once, refresh} = probe, original = window.fetch;
  const shown = new Promise(resolve => new MutationObserver((_, observer) => {
    observer.disconnect(); resolve();
  }).observe(fresh.parentElement.querySelector('p'), {attributes:true}));
- window.fetch = async () => new Response(null, {status:404});
+ window.fetch = (url, options) => url === fresh.src ? Promise.resolve(new Response(null, {status:404})) : original(url, options);
  Object.defineProperty(fresh, 'error', {value:{code:MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED}, configurable:true});
  fresh.dispatchEvent(new Event('error'));
  await shown;
- window.fetch = original;
+ delete fresh.error;
+ const text = fresh.parentElement.querySelector('p'), changes = [];
+ const look = () => changes.push([document.querySelector('video') === fresh, fresh.hidden, text.hidden]);
+ const observer = new MutationObserver(look);
+ observer.observe(fresh, {attributes:true});
  await refresh();
- const found = document.querySelector('video');
- await loaded(found);
- return [fresh.hidden, found === fresh, found.hidden, found.parentElement.querySelector('p').hidden];
-})()"""), [True, False, False, True], "A missing file loads again after it returns.")
+ await new Promise(resolve => setTimeout(resolve, 100));
+ observer.disconnect();
+ look();
+ window.fetch = original;
+ const loaded = once('loadeddata', fresh);
+ await refresh();
+ await loaded;
+ look();
+ return changes;
+})()"""), [[True, True, False], [True, False, True]], "The text stays until the server sends the file.")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_mockups_video_controls_and_refresh(self) -> None:

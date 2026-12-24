@@ -38,7 +38,15 @@ At capacity, the store logs and removes the oldest record before it accepts a ne
 Slash-command classification is a heuristic, as described in `session-roster.md`.
 Raw agent calls to `herdr send-text` remain outside this source-marking rule.
 
-`scripts/hooks/user-prompt-submit-conversation-pause.py` classifies the prompt, records typed activity through `escalate.typed()` and the prompt record (`worker-holds.md`), and calls `message_arrived`.
+`scripts/hooks/user-prompt-submit-conversation-pause.py` classifies the prompt, runs the record steps and calls `message_arrived`.
+`scripts/hooks/prompt_steps.py` holds the record steps. The Claude hook and `codex_role_prompt` in `hook_dispatch.py` both call it:
+
+- `record_arrival` records the receipt of a move's resume message and adds a typed prompt to the prompt record (`worker-holds.md`).
+- `record_user` calls `escalate.typed()`, releases a saved review, records the prompt time for the batch wait and sends the session activity.
+- `mac_context` gives the copy commands for Mac files.
+
+`codex_role_prompt` runs these steps for a unit or a showrunner on Codex, also when the director is paused.
+The shared Codex prompt hook (`goal_card.py`) gives the goal and the holds, so `codex_role_prompt` does not repeat them.
 `scripts/hooks/pause_record.py` defines the pause record and scheduled prompt record.
 The Stop hook imports this module in its worker and calls:
 
@@ -81,7 +89,7 @@ notifier.sh new conversation-pause --every 1 \
   --run "$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/hooks/conversation_pause.py tick"
 ```
 
-`tick(now: int) -> tuple[str, ...]` looks up each session with `scripts/message/sessions.py`, asks the return question through `scripts/message/send.py`, restores updates after timeouts or a session exit, and removes the watcher when no pause record remains. `sessions.read_session(path) -> SessionRecord | UnreadableSessionRecord`; `sessions.py socket` exits 0 for a live match, 1 for no live match and 3 when the registry cannot answer. An uncertain lookup never counts as a dead session. `scripts/production/broadcast.py` also skips an unreadable session record instead of dropping the rest of a broadcast.
+`tick(now: int) -> tuple[str, ...]` looks up each session with `scripts/message/sessions.py`, asks the return question through `scripts/message/send.py`, restores updates after timeouts or a session exit, and removes the watcher when no pause record remains. `sessions.read_session(path) -> SessionRecord | UnreadableSessionRecord`; `sessions.py socket` exits 0 for a live match, 1 for no live match and 3 when the registry cannot answer. For a member on Codex, `tick` reads the thread with `herdr.read_conversation` and sends the question to `codex:<thread id>`. An uncertain lookup never counts as a dead session. `scripts/production/broadcast.py` also skips an unreadable session record instead of dropping the rest of a broadcast.
 
 The timers are:
 

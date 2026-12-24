@@ -193,6 +193,19 @@ def gpu_setup(transport: HanaGpuNextestTransport, *, standard_spot: bool = False
     return _gpu_granted_sizes(transport, standard_spot=standard_spot, configuration=configuration)
 
 
+def open_setup(transport: HanaGpuNextestTransport) -> tuple[str, ...] | HanaStepRefused:
+    """Read the setup of the Hana checks when the GPU test lane is closed, else the setup of the GPU tests."""
+    from scripts.build_targets import target_config
+    from scripts.lib import conf
+
+    try:
+        checks_only = isinstance(target_config.lane_limit(conf.read('build_targets'), 'hana-gpu', 'hana', gpu_tests=True,
+                                                          required=True), target_config.ClosedLane)
+    except conf.Unusable:
+        checks_only = False  # gpu_setup returns the refusal that names this key
+    return gpu_setup(transport, standard_spot=checks_only)
+
+
 def _gpu_lane_refusal(*, gpu_tests: bool = False) -> str:
     from scripts.aws_target import key_refusal
     from scripts.build_targets import target_config
@@ -382,7 +395,7 @@ def gpu_claim_is_held(assignment: placement.PlacementAssignment, holder: placeme
     if not isinstance(scope, claim_state.RepositoryScope):
         return False
     identity = (reference.claim_id, assignment.episode, assignment.attempt, holder.pid, holder.start_time,
-                claim_state.session_id(assignment.session), destination.host, destination.slot, scope.name, scope.key)
+                claim_state.session_id(assignment.session), destination.host, scope.name, scope.key)
     try:
         path = mac_test.claim_path(claim_state.state_paths(destination.target), scope)
         with cancellation.deferred_stops():
@@ -392,7 +405,7 @@ def gpu_claim_is_held(assignment: placement.PlacementAssignment, holder: placeme
                 if (not isinstance(record, claim_state.NoRun) and 'remote_host' in record
                         and not record.get('cleanup_pending')
                         and (record['claim_id'], record['episode'], record['attempt'], record['pid'], record['proc_start'],
-                             record['submitting_session'], record['remote_host'], record.get('slot'),
+                             record['submitting_session'], record['remote_host'],
                              record.get('repo_name'), record.get('repo_key', '')) == identity):
                     return True
     except (OSError, ValueError):
@@ -622,7 +635,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     identity = eligibility.repository_identity(repo)
     scope = destination.scope
     if (not is_box_target(destination.target) or destination.provider != 'ssh'
-            or destination.slot != 1 or not isinstance(scope, claim_state.RepositoryScope)
+            or not isinstance(scope, claim_state.RepositoryScope)
             or not isinstance(identity, eligibility.KnownRepository) or scope.key != identity.key or scope.name != identity.name
             or not isinstance(assignment.source_key, execution_identity.SourceKeyKnown) or not command):
         raise ValueError(f'The assignment does not identify the {label} step')

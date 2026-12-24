@@ -36,7 +36,9 @@ def main() -> None:
     else:
         text = (f"Refused: {reason}. No agent writes, edits, moves or removes a conversation file. "
                 + "To save a result read from one, print it and redirect the output to another file. "
-                + "Or copy the file out with cp, then work on the copy.")
+                + "To print a message again that this Claude session read, run "
+                + "~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py received NAME HH:MM. "
+                + "NAME is the sender. HH:MM is the time that the message shows.")
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": text + note,
     }}))

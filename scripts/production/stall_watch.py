@@ -2227,8 +2227,13 @@ def save_stretch(path: Path, stretch: Stretch) -> None:
                     print(f"stall-watch: cannot remove old stretch {previous}: {error}", file=sys.stderr)
 
 
-def delivery(path: Path, kind: str, socket: str, key: str, text: str, *, generation: int = 0) -> Delivery:
-    address = socket if socket.startswith("staff:") else f"uds:{socket}"
+def _send_address(route: str) -> str:
+    """Add the address prefix to a socket path. A staff or Codex address already has its prefix."""
+    return route if route.startswith(("staff:", "codex:")) else f"uds:{route}"
+
+
+def delivery(path: Path, kind: str, route: str, key: str, text: str, *, generation: int = 0) -> Delivery:
+    address = _send_address(route)
     qualification = ("--owner-generation", str(generation)) if generation else ()
     receipt = ("--delivery-id", key) if address.startswith("staff:") else ()
     return Delivery(path, kind, session_send.send_argv("--to", address, "--from", "stall-watch",
@@ -2236,13 +2241,15 @@ def delivery(path: Path, kind: str, socket: str, key: str, text: str, *, generat
 
 
 def _showrunner_route(configured: showrunners.Showrunner, record: staff.StaffSnapshot) -> str:
-    route = configured.get("address", "")
-    row = record.by_id(staff.StaffId(route.removeprefix("staff:"))) if route.startswith("staff:") else None
+    """Return the socket, or the staff or Codex address, that receives messages for the showrunner."""
+    address = configured.get("address", "")
+    route = configured["socket"] or address
+    row = record.by_id(staff.StaffId(address.removeprefix("staff:"))) if address.startswith("staff:") else None
     if row is None:
         try:
             row = staff.showrunner_owner(configured["name"], record)
         except ValueError:
-            return configured["socket"]
+            return route
     if is_test_kind(row.kind):
         match staff.resolve_owner(record, row.id):
             case staff.StaffOwner():
@@ -2251,7 +2258,7 @@ def _showrunner_route(configured: showrunners.Showrunner, record: staff.StaffSna
                 pass
             case _:
                 return ""
-    return configured["socket"]
+    return route
 
 
 def notice_handed_off(result: subprocess.CompletedProcess[str]) -> bool:
@@ -2515,7 +2522,7 @@ def checkpoint_routes(deadline: float) -> dict[staff.StaffId, CheckpointRecipien
     recipients: dict[staff.StaffId, CheckpointRecipient] = {}
     for configured in runners:
         identity = identities.get(configured["name"])
-        route = _showrunner_route(configured, record) or configured.get("address", "")
+        route = _showrunner_route(configured, record)
         if identity is None or not route:
             continue
         try:
@@ -2791,7 +2798,6 @@ def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dic
             write_text_atomic(cursor, identity + "\n")
         items = groups[identity]
         recipient = recipients[identity]
-        route = recipient.route if recipient.route.startswith("staff:") else f"uds:{recipient.route}"
         text = checkpoint_message([line for _, line in items], limit, commit=items[0][0].commit)
         if not text:
             checkpoint_diagnostic("the message limit cannot fit the first checkpoint")
@@ -2801,7 +2807,7 @@ def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dic
             names.insert(0, identity)
         digest = hashlib.sha256("\n".join(names).encode()).hexdigest()
         key = f"stall-watch:checkpoint:group:{digest}"
-        command = session_send.send_argv("--to", route, "--from", "stall-watch", "--key", key,
+        command = session_send.send_argv("--to", _send_address(recipient.route), "--from", "stall-watch", "--key", key,
                                          "--once-per-key", "--text", text, send_script=SEND, urgent=False)
         try:
             if not all(checkpoint_store.update(STATE_DIR, checkpoint, checkpoint) for checkpoint, _ in items):
@@ -2961,8 +2967,8 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
         runners = showrunners.registered_showrunners(deadline=inspection_deadline, membership=record)
         for configured in runners:
             # A showrunner that is not running has no one to tell: its units are not watched.
-            showrunner_socket = _showrunner_route(configured, record)
-            if not showrunner_socket:
+            showrunner_route = _showrunner_route(configured, record)
+            if not showrunner_route:
                 continue
             try:
                 zone = ZoneInfo(configured["zone"])
@@ -2982,8 +2988,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
                         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
                                 identity=session_staff.LiveSession(id=thread),
                                 process=session_staff.ProvedCodexPaneProcess(pid=pid)) as unit):
-                            codex_row = record.by_current_session(thread)
-                            if codex_row is None or not is_test_kind(codex_row.kind):
+                            if record.by_current_session(thread) is None:
                                 continue
                             agent = LiveCodexInspection(name, thread, pid)
                         case unit_lookup.ProvedAbsentUnit(pane=unit_lookup.LabeledSession(
@@ -3007,8 +3012,6 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
                         continue
                     elif not isinstance(ownership, staff.LegacyOwner):
                         print(f"stall-watch: {name}: {ownership.reason}", file=sys.stderr)
-                        continue
-                    elif isinstance(agent, LiveCodexInspection):
                         continue
                     if row.parent not in sibling_names_by_parent:
                         sibling_names_by_parent[row.parent] = {
@@ -3053,7 +3056,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
                 print(f"stall-watch: showrunner {watch.name}: prompt state: {error}", file=sys.stderr)
             continue
         production_name, configured, zone, peers, name, unit, agent, row = inspection
-        showrunner_socket = _showrunner_route(configured, record)
+        showrunner_route = _showrunner_route(configured, record)
         watch = watched_staff_unit(production_name, name, row)
         if any(item.state_path == watch.prompt_path for item in pending):
             continue
@@ -3114,7 +3117,8 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
                 continue
             ownership = staff.resolve_owner(record, row.id) if is_test_kind(row.kind) else staff.LegacyOwner(row)
             generation = ownership.generation if isinstance(ownership, staff.StaffOwner) else 0
-            socket = f"staff:{row.id}" if generation else agent.socket if isinstance(agent, unit_lookup.LiveClaude) else ""
+            unit_route = (f"staff:{row.id}" if generation else agent.socket if isinstance(agent, unit_lookup.LiveClaude)
+                          else f"codex:{session_id}")
             if not pane_budget_left(name, inspection_deadline):
                 continue
             state = herdr.AgentStatus.UNKNOWN
@@ -3134,8 +3138,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
                 # It waits on the user, not on itself: the idle clock starts again after the prompt.
                 save_stretch(path, Stretch(pane_hash=hashlib.sha256(pane.encode()).hexdigest(), since=now,
                                            bump_sent=False, tell_sent=False, reported_status=""))
-                address = showrunner_socket if showrunner_socket.startswith("staff:") else f"uds:{showrunner_socket}"
-                queue_prompt(watch, PromptRecipient(address), pane, session_id, observed_at, now, zone,
+                queue_prompt(watch, PromptRecipient(_send_address(showrunner_route)), pane, session_id, observed_at, now, zone,
                              alert_seconds, grace, pending, claude=claude, place=unit.place, pid=pid,
                              deadline=inspection_deadline)
                 continue
@@ -3165,7 +3168,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
                     text = f"{name}: the Claude login reached its time limit and needs /login."
                     login_since = stretch.get("login_since", now)
                     key = f"stall-watch:{path.stem}:login:{int(login_since)}:tell"
-                    pending.append(delivery(path, "tell", showrunner_socket, key, text))
+                    pending.append(delivery(path, "tell", showrunner_route, key, text))
                 continue
             if "login_since" in stretch:
                 stretch = Stretch(pane_hash=pane_hash, since=now, bump_sent=False, tell_sent=False,
@@ -3225,15 +3228,15 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
             if not switch.allowed(IDLE_ALERT):
                 report.decision = "idle alert switched off"
                 continue
-            if not holding and socket and not stretch["bump_sent"]:
+            if not holding and unit_route and not stretch["bump_sent"]:
                 report.decision = "idle bump requested"
                 text = (f"stall-watch: you have been idle since {since_text} with nothing running. "
                         + "Continue your run. If you wait for someone, name that person in your status line. "
                         + "Do not reply to stall-watch.")
-                pending.append(delivery(path, "bump", socket, f"{key}:bump", text, generation=generation))
-            if not holding and socket and not stretch["tell_sent"] and showrunner_socket:
+                pending.append(delivery(path, "bump", unit_route, f"{key}:bump", text, generation=generation))
+            if not holding and unit_route and not stretch["tell_sent"] and showrunner_route:
                 text = f"{name} idle since {since_text}, nothing running; bumped. Last status: {last}"
-                pending.append(delivery(path, "tell", showrunner_socket, f"{key}:tell", text))
+                pending.append(delivery(path, "tell", showrunner_route, f"{key}:tell", text))
     queue_top_priority_deliveries(pending, inspection_deadline)
     queue_permission_refusals(pending, inspection_deadline)
     send_all(pending, now, deadline=deadline, limits=sender.limits)

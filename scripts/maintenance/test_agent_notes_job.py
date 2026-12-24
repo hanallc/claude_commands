@@ -18,7 +18,7 @@ from typing import cast, override
 from unittest.mock import ANY, patch
 
 from scripts.hooks import stop_failure
-from scripts.lib import main_publish
+from scripts.lib import ssh_command
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.maintenance import agent_notes_job as job
@@ -70,7 +70,7 @@ class JobTests(unittest.TestCase):
             notify("authentication_failed")
             child.assert_not_called()
             with (patch.object(sys, "platform", "darwin"),
-                  patch.object(main_publish, "forward", return_value=0) as forward):
+                  patch.object(ssh_command, "forward", return_value=0) as forward):
                 notify("rate_limit")
                 child.assert_called_once()
                 forward.assert_called_once_with("maintenance/agent_notes_job.py", ["--refusals-if-idle"],

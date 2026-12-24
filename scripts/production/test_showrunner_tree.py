@@ -265,6 +265,9 @@ class ShowrunnerTreeTests(test_showrunners.ShowrunnerFixture):
                      runner("down", running=False), runner("orphan", running=True)]
             self.assertEqual([one["name"] for one in showrunner_tree.highest_running(below)], ["mid", "orphan"])
             self.assertEqual(showrunner_tree.highest_running([]), [])
+            # A showrunner on Codex runs with an address and no socket.
+            codex = showrunners.Showrunner(session="top", socket="", address="codex:thread", name="top", zone="UTC", doc="/d")
+            self.assertEqual([one["name"] for one in showrunner_tree.highest_running([codex, *every[1:]])], ["top", "alone"])
 
 
 if __name__ == "__main__":

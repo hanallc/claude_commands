@@ -28,7 +28,9 @@ A switch with a new model keeps the old entry for the other family.
 Use the same keys in `[compact_windows]` for Claude and in `[service_tiers]` for Codex.
 The resolver checks the named row, then the role default.
 `[code_mode]` has one row for `unit` and one row for `showrunner`, with the value `true` or `false`.
-`code_mode.start_mode()` reads it when `add_unit.py` or `add_showrunner.py` starts a new Claude session.
+Code Mode is the default: a missing row gives Code Mode, and only `false` turns it off.
+`code_mode.role_setting()` reads it at each new start, restart, resume and account move of a unit or showrunner on Claude.
+A cast, a promote and a demote keep the mode of their conversation.
 For a worker, it checks the staff ID, the kind, then the worker default.
 The worker kinds are implement, test, fix, and review.
 With no tier row, Codex uses its native setting.
@@ -66,8 +68,8 @@ showrunner=283800
 unit=283800
 
 [code_mode]
-unit=false
-showrunner=false
+unit=true
+showrunner=true
 
 [service_tiers]
 worker.test=flex
@@ -536,7 +538,8 @@ The command prints `100 percent` only after the default save and all required pa
 | `agent_exec.sh`, `cli_agent.sh` | Resolve task values before removing the operation snapshot. |
 | `unit_effort.py` | Shares one editor base through its command. |
 | `progress_history.py` | Reads the [configuration digest](unit-progress-history.md#configuration-digest) without publication. |
-| `add_unit.py`, `add_showrunner.py` | Resolve the member's own profile, then the role default. |
+| `add_unit.py` | Resolves the own profile of the unit, then the role default. The role selects the program only for a new unit. An enrolled unit and a pending start keep their program. If the role has no model for that program, an enrolled unit keeps the settings of its pending start or its saved launch. |
+| `add_showrunner.py` | Resolves the own profile of the showrunner, then the role default. The role selects the program for a new conversation. A resumed conversation and a pending Codex start keep their program. If the role has no model for that program, the saved launch supplies the settings of a resumed conversation. |
 | `worker_panes.launch_policy`, `assign.pane_policy` | Call `launch_settings`. Each catches `OSError` and `ValueError` and refuses the invalid role configuration. |
 
 [Long-lived workers](long-lived-workers.md) owns worker launch, handoff, and recovery behavior.
