@@ -381,7 +381,7 @@ An executable invocation runs `assign_gate.py` before dispatch.
 `assign.py` submits assignments through native worker panes.
 Live displays read staff membership and pane evidence.
 Only test roles use the recorded owner for delivery to a fixed staff ID.
-A live member uses it only while a [program change](shutdown-and-restart.md#program-change) fences its old session. A message then waits for the new session.
+A live member uses it only while a [program change](shutdown-and-restart.md#program-change) fences its old session. A message then waits for the new session. The words of the user from a page do not wait for the fence. They use the ordinary route: the live session, or the staff mailbox when no session is live.
 The fixed staff ID resolves to the current native address and owner generation.
 At all other times, live roles use their native session routes.
 The [worker design](long-lived-workers.md) describes admission, staff identity, family changes, retries, and messages.
