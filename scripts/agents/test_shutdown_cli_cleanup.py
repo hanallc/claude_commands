@@ -1214,7 +1214,8 @@ class RetireUnitTests(RetireUnitFixture):
     def test_retirement_names_the_checkout_tab_that_has_work_or_unknown_facts(self) -> None:
         shell = self.checkout_tab()
         world = self.pane_world
-        for case, reason in (("editor", "foreground"), ("job", "background job"), ("agent", "agent runs"),
+        for case, reason in (("editor", f"a program runs in the foreground: vim (process {shell + 88})"),
+                             ("job", "background job"), ("agent", "agent runs"),
                              ("text", "unsent text"), ("screen", "cannot read the screen")):
             with self.subTest(case=case), ExitStack() as changes:
                 inside = [shell]
@@ -1230,12 +1231,13 @@ class RetireUnitTests(RetireUnitFixture):
                 if case == "screen":
                     _ = changes.enter_context(mock.patch.object(world, "read", side_effect=herdr_types.HerdrFailure("offline")))
                 _ = changes.enter_context(mock.patch.object(unit_move, "processes_inside", return_value=inside))
+                _ = changes.enter_context(mock.patch.object(shutdown, "retirement_process_ended", return_value=False))
                 code, output = self.retire()
                 _ = world.foreground.pop("w1:p3", None)
                 self.assertEqual(code, 1, output)
                 self.assertIn('tab "notes" (agents:w1:p3) stays open', output)
                 self.assertIn(reason, output)
-                self.assertIn(f"agents retire {self.unit_staff_id}", output)
+                self.assertIn(f"End its work or close the tab, then run agents retire {self.unit_staff_id}.", output)
                 self.assertEqual(world.closed, [])
                 self.assertTrue(self.worktree.exists())
                 self.assertIsNotNone(staff.by_id(self.unit_staff_id))
@@ -1255,7 +1257,7 @@ class RetireUnitTests(RetireUnitFixture):
             code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIn('tab "notes" (agents:w1:p3) stays open', output)
-        self.assertIn("a program runs in the foreground", output)
+        self.assertIn(f"a program runs in the foreground: vim (process {shell + 88})", output)
         self.assertIn(f"agents retire {self.unit_staff_id}", output)
         self.assertIn("Cleanup journal retained", output)
         self.assertIn("w1:p3", world.locations)
@@ -1392,6 +1394,7 @@ class RetireUnitTests(RetireUnitFixture):
                     with (mock.patch.object(unit_move, "processes_inside", side_effect=inside),
                           mock.patch.object(shutdown, "retirement_process_session", return_value=""),
                           mock.patch.object(shutdown, "retirement_proc_start", return_value="TEST-start"),
+                          mock.patch.object(shutdown, "retirement_process_ended", return_value=False),
                           mock.patch.object(shutdown, "retirement_remove", side_effect=remove_worktree),
                           mock.patch.object(case.pane_world, "close_retained_pane", side_effect=close_last),
                           mock.patch.object(process_group, "send_process_group") as send):
@@ -1512,6 +1515,41 @@ class RetireUnitTests(RetireUnitFixture):
                     case.assertIsNone(staff.by_id(row.id))
                 finally:
                     case.doCleanups()
+
+    def test_a_process_that_ended_after_the_list_gives_no_line(self) -> None:
+        self.claude = []
+        unit = shutdown.retirement_find_unit("alpha", "alpha")
+        settings = conf.read("production")
+        child = self.orphan_child(DIRECTOR)
+        child.kill()
+        _ = child.wait()
+        self.assertEqual(shutdown.retirement_stop_orphan(unit, child.pid, DIRECTOR, settings=settings), [])
+        live = self.orphan_child(SEAT)
+        for observed, lines in ((process_start.Zombie("TEST-start"), 0), (process_start.Unreadable("TEST-unreadable"), 1)):
+            with (self.subTest(observed=observed),
+                  mock.patch.object(process_start, "process_start", return_value=observed)):
+                left = shutdown.retirement_stop_orphan(unit, live.pid, DIRECTOR, settings=settings)
+                self.assertEqual(len(left), lines, left)
+
+    def test_a_process_that_ended_after_the_list_does_not_refuse_the_retire(self) -> None:
+        self.claude = []
+        unit = shutdown.retirement_find_unit("alpha", "alpha")
+        settings = conf.read("production")
+        ended = self.orphan_child(DIRECTOR)
+        ended.kill()
+        _ = ended.wait()
+        live = self.orphan_child(SEAT)
+
+        def check(pid: int) -> None:
+            with mock.patch.object(unit_move, "processes_inside", return_value=[pid]):
+                shutdown.check_retirement_processes(unit, staff.snapshot(), pane_reader.NoPane("TEST-pane"), settings=settings)
+
+        check(ended.pid)
+        with self.assertRaisesRegex(shutdown.RetirementBeforeRemoval, f"unowned process {live.pid}"):
+            check(live.pid)
+        with (mock.patch.object(process_start, "process_start", return_value=process_start.Unreadable("TEST-unreadable")),
+              self.assertRaisesRegex(shutdown.RetirementBeforeRemoval, f"unowned process {ended.pid}")):
+            check(ended.pid)
 
     def test_orphan_start_time_change_before_signal_refuses_without_sending(self) -> None:
         child = self.orphan_child(DIRECTOR)

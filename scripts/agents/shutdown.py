@@ -63,9 +63,8 @@ def _release_live_director(row: staff.StaffRow) -> int:
 
     result = send.recover_director_groups(row)
     send.report_group_wait(f"director group for {row.id}", result)
-    if isinstance(result, send.DirectorBatchLockBusy):
-        return 1
-    if result.outcome not in ("sent", "queued", "kept", "skipped"):
+    # A busy lock is a normal wait. The report above starts and ends it in the journal.
+    if not isinstance(result, send.DirectorBatchLockBusy) and result.outcome not in ("sent", "queued", "kept", "skipped"):
         raise OSError(result.detail)
     return 0
 
@@ -172,6 +171,7 @@ from scripts.agents import (
     producer_transfer,
     restart,
     restart_support,
+    shutdown_failures,
     shutdown_record,
     stop_resume,
     status_entry,
@@ -496,6 +496,7 @@ def finish_producer_cleanup(path: Path, cleanup: PendingProducerCleanup, admissi
             sync_folder(transcript.parent)
         except FileNotFoundError:
             pass
+    _ = shutdown_failures.forget((cleanup.session,))
     cleanup = replace(cleanup, step=ProducerCleanupStep.COMPLETE)
     save_producer_cleanup(path, cleanup)
     path.unlink()
@@ -595,7 +596,8 @@ def remove_stray_producer(name: str, session: str) -> int:
             terminals.append(ProvedStrayTerminal(pane.pane, pane_reader.json_text(current.get("tab_id"), "stray tab"), pane.terminal))
         transcripts = tuple(sessions.transcript_locations(identity))
         if not processes and not panes and not transcripts and not admission_matches:
-            print(f"{identity}: unchanged")
+            forgotten = shutdown_failures.forget((identity,))
+            print(f"{identity}: {'removed the record of its failed start' if forgotten else 'unchanged'}")
             return 0
         cleanup = PendingProducerCleanup(name, identity, client.session, tuple(processes), tuple(terminals),
                                          admission_matches, saved, transcripts)
@@ -1724,6 +1726,9 @@ def retirement_proc_start(pid: int) -> str:
         return ""
     return stat.rsplit(")", 1)[-1].split()[19]
 
+def retirement_process_ended(pid: int) -> bool:
+    return isinstance(process_start.process_start(pid), (process_start.Gone, process_start.Zombie))
+
 def retirement_json(path: Path) -> dict[str, object]:
     try:
         value = cast(object, json.loads(path.read_text(encoding="utf-8")))
@@ -1872,6 +1877,8 @@ def retirement_stop_orphan(unit: RetiringUnit, pid: int, recorded_session_id: st
     except ProcessLookupError:
         return []
     except (OSError, ValueError, RetirementRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        if retirement_process_ended(pid):
+            return []
         return [f"{description} works inside {unit.worktree}; stop it first: {error}"]
     deadline = min(time.monotonic() + duration, operation_limit)
     def still_running() -> bool:
@@ -1943,7 +1950,7 @@ class CheckoutTab:
     def retained(self, member: staff.StaffRow, reason: str = "") -> str:
         reason = reason or self.refusal or "Herdr could not confirm closure"
         return (f"{self.description()} stays open: {reason.rstrip('.')}."
-                + f" End its work, close the tab, then run agents retire {member.id}.")
+                + f" End its work or close the tab, then run agents retire {member.id}.")
 
 
 def retirement_checkout_tabs(processes: set[int], recorded: RetiringPane | pane_reader.NoPane
@@ -2043,6 +2050,8 @@ def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
         except ProcessLookupError:
             continue
         except (OSError, ValueError, RetirementRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            if retirement_process_ended(pid):
+                continue
             if tab is not None:
                 reason = tab.retained(unit.staff_member)
             else:
@@ -3929,7 +3938,7 @@ def release_retirement_groups(row: staff.StaffRow) -> bool:
     return True
 
 
-def report_unowned_group(target: str, receipt: str, reason: str, record: staff.StaffSnapshot) -> None:
+def report_unowned_group(target: str, receipt: str, reason: str, saved: Path, record: staff.StaffSnapshot) -> None:
     from scripts.message import send
 
     key = f"missing-recipient:owner:director-group:{target}:{receipt}"
@@ -3937,7 +3946,7 @@ def report_unowned_group(target: str, receipt: str, reason: str, record: staff.S
         return
     reader = staff.require_duty_holder(record, staff.Duty.MESSAGE_OWNER_NOTICES)
     _ = send.queue_reader_notice(reader, record, key, target, "director group scan", reason,
-                                 "Check the saved group and restore its delivery route.")
+                                 f"Check the saved group in {saved} and restore its delivery route.")
     print(f"director group scan: {target}: {reason}", file=sys.stderr, flush=True)
 
 
@@ -3980,7 +3989,7 @@ def report_unowned_session(session: str, record: staff.StaffSnapshot) -> int:
         return 0
     first = saved[0]
     report_unowned_group(f"session:{session}", first.message_id or str(first.sent),
-                         "No current director owns this group.", record)
+                         "No current director owns this group.", key.state_path, record)
     return 1
 
 
@@ -3994,8 +4003,9 @@ def report_missing_journal(identity: staff.StaffId, record: staff.StaffSnapshot)
         pending |= report_unowned_session(session, record)
     mailbox = send.retired_director_mailbox(identity)
     if mailbox:
-        report_unowned_group(send.staff_queue_key(identity), mailbox[0][0],
-                             "The director's retirement journal is unavailable.", record)
+        target = send.staff_queue_key(identity)
+        report_unowned_group(target, mailbox[0][0], "The director's retirement journal is unavailable.",
+                             send.queue_path(target), record)
         return 1
     return pending
 
@@ -4025,13 +4035,14 @@ def scan_director_group_recovery() -> int:
                 row = record.by_current_session(session)
                 if row is not None and row.kind in ("unit", "showrunner"):
                     owners.add(row.id)
-                elif row is None:
-                    try:
-                        with send.recipient_release_budget(deadline):
-                            if report_unowned_session(session, record):
-                                failed = True
-                    except RETIREMENT_IO_ERRORS as error:
-                        report(f"{session}: {error}")
+                    continue
+                try:
+                    with send.recipient_release_budget(deadline):
+                        if report_unowned_session(session, record):
+                            failed = True
+                except Exception as error:
+                    # One bad notice must not stop the scan for the other directors.
+                    report(f"{session}: {error}")
             else:
                 owners.add(owner)
         for folder, pattern, prefix in ((retirement_journal_folder(), "*.json", ""),
@@ -4774,6 +4785,7 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     if not groups_delivered:
         return False
     cleanup_retired_test_state((row, *members.workers))
+    _ = shutdown_failures.forget([member.current_session for member in (row, *members.workers)])
     restart_members = [row.id, *(worker.id for worker in members.workers)]
     if not staff.is_owner():
         shutdown_record.forget([str(member) for member in restart_members])

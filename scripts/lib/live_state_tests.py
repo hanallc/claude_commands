@@ -477,6 +477,15 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_a_stop_of_the_caller_scope_leaves_the_after_merge_gate_running",
          'self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())'),
     )),
+    *kept_sites("scripts/production/test_old_numbers_end.py", Access.CONFIG, Effect.PRIVATE_WRITE,
+                "Write the producer map in the configuration folder of the investigation fixture.", (
+        ("test_investigations", '_ = conf.path("producer_map").write_text('),
+    )),
+    *kept_sites("scripts/production/test_old_numbers_end.py", Access.STATE, Effect.READ,
+                "Read the number folder in the state folder that the page fixture or the style fixture made.", (
+        ("test_proposals",
+         'self.assertEqual(list((record_store.state_root() / "record-ids").glob("proposal.*")), [])'),
+    )),
     *kept_sites("scripts/production/test_stall_watch.py", Access.PROCESS, Effect.READ,
                 "Read the state of the grandchild that the fixture sender records.", (
         ("test_sender_timeout_kills_a_grandchild_holding_the_output_pipe",
@@ -487,6 +496,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_test_chrome_writes_no_shared_memory_file_to_dev_shm",
          'for entry in Path("/proc").iterdir():'),
     )),
+    KeptPlace("scripts/review_links/test_console_shot.py", "test_term_stops_the_scope_and_removes_the_private_folder",
+              Access.SERVICE, "Read only the uniquely named scope that this test started.", Effect.READ,
+              'status = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True)'),
     *kept_sites("scripts/test_times/test_module_cost.py", Access.PROCESS, Effect.READ,
                 "Check the state of a child that the module cost fixture starts.", (
         ("test_command_leftover_limit_names_and_stops_a_live_orphan",

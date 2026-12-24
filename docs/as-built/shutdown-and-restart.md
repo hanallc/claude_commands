@@ -604,7 +604,10 @@ The producer upkeep, the unit watchdog and the start of a parked worker for a ru
 An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
 A standalone resume failure uses a keyed `accounts.restart_failed` push.
 If the account has 0% left, the push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
+A session of a test kind sends no phone push. One message goes to the holder of the `account-faults` duty.
+It names the session, the account and the reset time if the account has 0% left.
 Standalone failures, watchdog recovery, and manual retries share one active failure ID per session, on each account.
+The removal of the session deletes its entry in `restart-failures.json`.
 One outage of a session sends one phone message, whatever the number of starts.
 The alert key uses that ID. Once the sender accepts the alert, retries skip delivery even after the repeat window ends.
 The watchdog keeps the ID when it removes the outage.
@@ -661,6 +664,7 @@ It verifies these facts again at closure.
 An empty prompt ends with `%`, `$`, `#` or `❯` alone or directly after the prompt text, as in `natedev .claude%`.
 Retirement keeps the tab if the prompt has another form or a fact is unknown.
 For an unexplained process, the refusal names the tab, gives the reason and shows `agents retire STAFF_ID` for a retry.
+If a program runs in the foreground of the tab, the reason names the program and its process.
 A program that starts between the last check and closure stops with the tab.
 Cleanup excludes the recorded idle shell from the process check.
 It closes the recorded idle pane last on the pane's machine.
@@ -1076,7 +1080,8 @@ The command uses this order:
 5. Delete the admission record if its saved content still matches the proved admission record.
 6. Close its proved terminal through `Herdr.close_retained_pane`.
 7. Delete its transcripts across Claude account projects folders through `Path.unlink`.
-8. Delete the cleanup record after every step completes.
+8. Delete the failed start record of the session with `shutdown_failures.forget`.
+9. Delete the cleanup record after every step completes.
 
 The pane and terminal match also applies when no retained launch entry exists.
 The cleanup record path is `<pane record directory>/.producer-cleanup-<name>-<session>`.
@@ -1529,6 +1534,7 @@ The record holds only rows that a restart starts:
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.
+- Staff removal also deletes the failed start record of each removed session with `shutdown_failures.forget`.
 - An id stays only after a failure that a retry can fix, such as an unreadable dispatch record.
 `shutdown_record.update` holds the record lock for each change.
 If the command time limit ends first, the error names that limit.

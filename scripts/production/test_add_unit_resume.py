@@ -1005,7 +1005,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(Path(self.env["HOME"]) / ".claude2"))
         self.assertEqual(self.agent_arguments(), [
             "--model", "sonnet", "--effort", "high", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
-            "--remote-control", "alpha", "-n", "alpha", "--settings", '{"disableAgentView": true}',
+            "-n", "alpha", "--remote-control", "alpha", "--settings", '{"disableAgentView": true}',
         ])
         self.assert_director_flags("sonnet", "high")
         command = self.opening_prompt()

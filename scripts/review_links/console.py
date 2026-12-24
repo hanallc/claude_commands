@@ -28,7 +28,7 @@ from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
     change_page, console_theme, for_you, new_item_dialog, page_frame, quota_badge, record_table, review_link,
-    review_legacy, review_submissions,
+    review_legacy, review_submissions, save_outbox,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
 from scripts.for_you.action import FOR_YOU_QUERY
@@ -1030,7 +1030,7 @@ def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Una
     if any(map(list_settings.is_moved, list_settings.Family)):
         content = content.replace('/* resolve old addresses */',
                                   "if (identity === 'review' || legacyTypes.has(identity)) return;")
-    content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
+    content = content.replace('<script>', '<script>'+save_outbox.SCRIPT+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
     content = content.replace("/* Phone query */", PHONE_QUERY)
     return content.replace("<!-- NEEDS ME LABEL -->", html.escape(definition.word(list_records.ItemMark.NEEDS_ME)))

@@ -143,6 +143,7 @@ It denies EC2 instance attribute and Spot request reads because those calls can 
 
 Sessions use `plan_credentials()` to decrypt the key without a prompt.
 If the agent is cold, run `github-warmup` in a terminal on natedev.
+If natedev cannot open the key for a different reason, the AWS page shows: `natedev could not open the key for AWS.`
 The approved removal command removes the IAM resources before it removes `plan.gpg`.
 It removes `plan.gpg` even if it cannot decode the file.
 It refuses if the decoded key belongs to a different AWS account.
@@ -293,6 +294,7 @@ It groups recovered reads into one recovery notice.
 A read stays failed until a good read clears it.
 Each failure notice gives the cause and the AWS error code or exception class.
 For a permission failure, the notice also gives the AWS action.
+If natedev cannot open a plan key that is not locked, the notice gives only this cause: `natedev could not open the key for AWS`.
 The default publisher records notices in private state.
 The hourly publisher, the console, and `publish --notice-route=live` use the live sender.
 The settings reader starts `publish --notice-route=private`.
@@ -863,7 +865,9 @@ Only the final log footer contains `Cloud gate: uploading` before the UTC timest
 If the listing misses the result, the worker requests it as soon as it reads that footer.
 If the result is still absent, the normal poll continues.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
-The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
+The controller decodes a Python gate result one row at a time and keeps only the fields that prove the result.
+The test outputs and the module records stay in `remote-result.json`; a damaged or incomplete row still refuses the whole result.
+The controller adds `result_received_at` to the end of the local result after it validates the result and downloads the final log.
 If this write fails, the controller completes the gate with the downloaded result.
 The controller reports the write error when stderr is available.
 The receipt time bounds the PUT completion time from above and includes polling and download time.
@@ -1012,6 +1016,8 @@ It keeps the original booking facts and uses the saved pricing inputs to calcula
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
 Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
 A nonempty SQLite write-ahead log prevents history reuse.
+The reader selects the ended bookings since the first day without a complete bill.
+A cost floor above its bill adds only the bookings of its own period.
 The reader fetches ended bookings in groups.
 The pricing code selects launch terms in groups and applies bill corrections after the last group.
 It adds charges in the version 2 order to preserve the same Decimal rounding.
@@ -1773,8 +1779,9 @@ It keeps the newest launch in the window for each attempt.
 If an append interrupts the read after the journal bytes match, startup timing keeps the last validated snapshot.
 Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
-The worker reads startup times, module times and run durations from the newest complete build log index (`_gate_history`).
-During the rebuild after a schema change, that is the older complete index.
+The worker reads startup times, module times and run durations from the current build log index (`_gate_history`).
+During the rebuild after a schema change, it reads the newest older complete index with the same gate tables.
+With no such index, it has no known times.
 For each module, admission uses its slowest recent pass at the candidate vCPU count.
 The worker divides the sum of module times by the vCPU count to estimate the parallel work.
 The worker identifies full runs by the queue step (`test-all` or `test-nightly`).

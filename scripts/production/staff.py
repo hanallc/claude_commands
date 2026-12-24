@@ -7062,7 +7062,7 @@ def retire(staff_id: StaffId) -> StaffRow | None:
         require_stopped(staff_id)
         removed = _retirement_transaction(lambda rows: _retire_row(rows, staff_id))
     if removed is not None:
-        _forget_restart([staff_id])
+        _forget_members((removed,))
         # A caller with the row lock removes this state after local cleanup.
         if base_kind(removed.kind) == "producer" and not _joined_operation(*_row_lock(staff_id)):
             forget_retired_producer_state(removed)
@@ -7097,11 +7097,11 @@ def retire_unit(expected: StaffRow, *, expected_workers: Sequence[StaffRow] | No
                 _require_stopped(record, member.id)
             _ = _remote(["remove-unit-record", expected.id, "--expected-row", json.dumps(expected.to_json()),
                          "--expected-workers", json.dumps([worker.to_json() for worker in workers])])
-            _forget_restart([member.id for member in (row, *workers)])
+            _forget_members((row, *workers))
             return
         members = {member.id: member for member in (row, *workers)}
         _record_transaction(lambda rows, pending, cleanup: _remove_unit_members(rows, pending, row, members))
-    _forget_restart(list(members))
+    _forget_members(members.values())
 
 
 def remove_unit_for_retirement(unit: StaffRow, parent: StaffRow, workers: Sequence[StaffRow], token: str, *,
@@ -7118,7 +7118,7 @@ def remove_unit_for_retirement(unit: StaffRow, parent: StaffRow, workers: Sequen
             "unit": unit.to_json(), "parent": parent.to_json(), "workers": [worker.to_json() for worker in workers],
             **({"claim_path": str(claim.path)} if isinstance(claim, RetirementCheckoutClaim) else {}),
         }))
-        _forget_restart([unit.id, *(worker.id for worker in workers)])
+        _forget_members((unit, *workers))
         return
 
     members = {member.id: member for member in (unit, *workers)}
@@ -7148,7 +7148,7 @@ def remove_unit_for_retirement(unit: StaffRow, parent: StaffRow, workers: Sequen
         cleanup[unit.id] = claim
 
     _record_transaction(edit)
-    _forget_restart(list(members))
+    _forget_members(members.values())
 
 
 def require_showrunner_retirable(showrunner: StaffRow, rows: Sequence[StaffRow]) -> None:
@@ -7457,8 +7457,19 @@ def _remove_retired_unit(expected: StaffRow, origin: RetiredUnitOrigin) -> Retir
                 check(unit.id, branch, origin, location)
 
         _record_transaction(edit, before_replace=recheck)
-    _forget_restart(list(members))
+    _forget_members(removed)
     return RetiredUnitRemoved(receipt)
+
+
+def _forget_members(members: Iterable[StaffRow]) -> None:
+    """Remove each removed member from the restart record and the failed start record of this machine."""
+    removed = tuple(members)
+    _forget_restart([member.id for member in removed])
+    forget = cast(Callable[[list[str]], bool], import_module("scripts.agents.shutdown_failures").forget)
+    try:
+        _ = forget([member.current_session for member in removed])
+    except (OSError, ValueError) as error:
+        print(f"staff: failed start record anomaly: {error}", file=sys.stderr)
 
 
 def _forget_restart(staff_ids: list[StaffId], *, require_success: bool = False) -> None:
@@ -7519,7 +7530,7 @@ def _remove_test_fixture(staff_id: StaffId) -> FixtureRemoved | FixtureAlreadyAb
         return FixtureRemoved(row)
 
     removed = _transaction(edit)
-    _forget_restart(list(selected))
+    _forget_members(selected.values())
     return removed
 
 
@@ -7687,7 +7698,7 @@ def retire_pending() -> tuple[StaffId, ...]:
 
 def _retire_pending(record: StaffSnapshot, ids: Sequence[StaffId]) -> tuple[StaffId, ...]:
     """Check the requested members again under the staff lock."""
-    removed: list[StaffId] = []
+    removed: list[StaffRow] = []
 
     def edit(rows: list[StaffRow], pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> tuple[StaffId, ...]:
         selected = pending.intersection(ids)
@@ -7699,7 +7710,7 @@ def _retire_pending(record: StaffSnapshot, ids: Sequence[StaffId]) -> tuple[Staf
                 pending.remove(staff_id)
             elif base_kind(row.kind) == "unit":
                 if _retire_absent_unit(rows, pending, row, locked):
-                    removed.append(staff_id)
+                    removed.append(row)
             elif _wrap_pending_showrunner(rows, row):
                 pending.remove(staff_id)
         return tuple(sorted(pending))
@@ -7707,7 +7718,7 @@ def _retire_pending(record: StaffSnapshot, ids: Sequence[StaffId]) -> tuple[Staf
     with _lock_deferred_units(record, ids) as locked:
         remaining = _record_transaction(edit)
     if removed:
-        _forget_restart(removed)
+        _forget_members(removed)
     return remaining
 
 
@@ -7719,7 +7730,7 @@ def apply_seed(seed_input: SeedInput) -> StaffSnapshot:
             raise StaffUnreadable("staff snapshot must be an object")
         return _snapshot_value(cast(dict[str, object], value))
 
-    removed: list[StaffId] = []
+    removed: list[StaffRow] = []
 
     def edit(rows: list[StaffRow], pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> StaffSnapshot:
         entries = {member.key: member for member in seed_input.members}
@@ -7778,7 +7789,7 @@ def apply_seed(seed_input: SeedInput) -> StaffSnapshot:
             if row.parent != ReportsTo(retirement.parent):
                 print(f"seed: keeping unit {row.name}: parent changed", file=sys.stderr)
             elif _retire_absent_unit(rows, pending, row, locked):
-                removed.append(staff_id)
+                removed.append(row)
             else:
                 pending.add(staff_id)
         return StaffSnapshot(tuple(sorted(rows, key=lambda row: row.id)),
@@ -7787,7 +7798,7 @@ def apply_seed(seed_input: SeedInput) -> StaffSnapshot:
     with _lock_deferred_units(initial_snapshot(), [item.staff_id for item in seed_input.retire]) as locked:
         result = _record_transaction(edit)
     if removed:
-        _forget_restart(removed)
+        _forget_members(removed)
     return result
 
 

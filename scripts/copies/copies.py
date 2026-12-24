@@ -3267,8 +3267,8 @@ def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: 
 
 def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path, options: list[str],
                  *, receiver_setup: str = "", protect_fixed_recovery: bool = False,
-                 refusal_key: str = "") -> list[str]:
-    """Refresh a leased mirror through the remote copy owner."""
+                 refusal_key: str = "", added_folder: Path | None = None) -> list[str]:
+    """Refresh a leased mirror through the remote copy owner. An added folder goes to the top of the mirror."""
     from scripts.lib import build_folders
     from scripts.mac_test import floor_claims
 
@@ -3285,7 +3285,8 @@ def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path,
     return ["rsync", RSYNC_RECEIVER_WRITE_TIME_FLAGS, "--compress", "--delete", f"--rsync-path={receiver}",
             *(f"--exclude=/{name}" for name in exclusions),
             f"--exclude-from={excludes}", "-e", shlex.join(["ssh", *options]),
-            f"{source}/", f"{mirror.host}:{shlex.quote(mirror.path)}/"]
+            f"{source}/", *([str(added_folder)] if added_folder is not None else []),
+            f"{mirror.host}:{shlex.quote(mirror.path)}/"]
 
 
 def remote_use_command(mirror: RemoteFolderRegistration, command: str, *, clear_fetch: str = "") -> str:
@@ -4634,15 +4635,10 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
 def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ...]:
     """Read the --replace run ids; each is pid:start, as the submit reply prints it (List 590)."""
     from scripts.build_queue import admission_client
-    from scripts.build_queue.admission_wire import RunIdentity
-
-    runs: list[RunIdentity] = []
-    for value in values:
-        run = admission_client.parse_run_identity(value)
-        if not isinstance(run, RunIdentity):
-            raise CopyError(f"--replace {value} is not a run id; a run id is pid:start, as the submit reply prints it")
-        runs.append(run)
-    return tuple(runs)
+    try:
+        return tuple(admission_client.replacement_run(value) for value in values)
+    except argparse.ArgumentTypeError as error:
+        raise CopyError(str(error)) from error
 
 
 def start_copy_wait(state: CopyRunWait) -> NoReturn:
@@ -4884,7 +4880,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                       and Path(launcher[0]).is_absolute())
     replaces = replaced_runs(args.replaces)
     if replaces and isinstance(verification, VerifyCommand):
-        raise CopyError("--replace takes a gate or program run; a verify run takes its place in verify.sh")
+        command = [*command, *(word for value in args.replaces for word in ("--replace", value))]
     with ExitStack() as scope:
         # Enter first so the handler stays in place until the queue place and the copy are released.
         scope.enter_context(term_ends_run())
@@ -6067,8 +6063,18 @@ def detach_run(arguments: list[str]) -> int | None:
         return None
     scripts = Path(__file__).resolve().parents[1]
     python = str(scripts / "lib" / "py")
+    label: list[str] = []
+    words = iter(arguments)
+    for word in words:
+        if word == "--":
+            label.extend((word, *words))
+            break
+        if word == "--replace":
+            _ = next(words, None)
+        elif not word.startswith("--replace="):
+            label.append(word)
     status = subprocess.run([python, str(scripts / "agents" / "detached_runs.py"), "start",
-                             "--label", f"copies.py {shlex.join(arguments)}",
+                             "--label", f"copies.py {shlex.join(label)}",
                              "--", python, str(Path(__file__).resolve()), *arguments]).returncode
     if status in DETACH_END_STATUSES:
         return status

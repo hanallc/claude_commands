@@ -316,7 +316,7 @@ def open_transcript(path: Path, *, decode_timeout: float | None = None) -> Gener
         yield stream
 
 
-def compressed_transcript_lines(path: Path) -> Generator[bytes]:
+def compressed_transcript_lines(path: Path, *, offset: int = 0) -> Generator[bytes]:
     """Read compressed transcript lines in order through a pipe."""
     command = ["zstd", "-q", "-d", "-c"]
     with path.open("rb") as source, subprocess.Popen(
@@ -324,6 +324,13 @@ def compressed_transcript_lines(path: Path) -> Generator[bytes]:
     ) as decoder:
         assert decoder.stdout is not None
         with decoder.stdout:
+            if offset:
+                from scripts.lib import operation_deadline
+
+                # Blocks skip the prefix at the speed of the decoder.
+                while offset and (block := decoder.stdout.read(min(offset, 1 << 20))):
+                    operation_deadline.check()
+                    offset -= len(block)
             yield from decoder.stdout
         if status := decoder.wait():
             raise subprocess.CalledProcessError(status, command)
@@ -334,14 +341,7 @@ def transcript_lines(path: Path, *, offset: int = 0) -> Generator[bytes]:
     source = transcript_source(path)
     if source.suffix == ".zst":
         try:
-            for line in compressed_transcript_lines(source):
-                if offset:
-                    from scripts.lib import operation_deadline
-
-                    operation_deadline.check()
-                    offset -= len(line)
-                else:
-                    yield line
+            yield from compressed_transcript_lines(source, offset=offset)
         except subprocess.CalledProcessError as error:
             raise OSError(f"Cannot decompress transcript {source}: {error}") from error
         return

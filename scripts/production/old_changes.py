@@ -28,7 +28,7 @@ from scripts.list_stop.admission import admitted
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.production import (
-    change_reasons, change_review, item_refs, list_destination, list_records, producer_names, staff, the_list,
+    change_reasons, change_review, item_refs, list_destination, list_records, list_settings, producer_names, staff, the_list,
 )
 from scripts.review_links import review_events
 
@@ -269,6 +269,8 @@ def write_rows(path: Path, rows: Sequence[OldChange], production: Path, day: dat
 
     A row with no finish time goes straight to Reviewed with OLD_VERDICT. A row with one goes to To review.
     """
+    if list_settings.is_moved(list_settings.Family.CHANGES):
+        return []
     written: list[dict[str, str]] = []
 
     def write(lines: list[str]) -> bool:
@@ -313,6 +315,8 @@ def _add_to_review(path: Path, lines: list[str], cells: dict[str, str], row: Old
 
 def link_rows(owner: str, written: Sequence[Mapping[str, str]]) -> int:
     """Put each written row on its List item, as a new change row is. Return the links made."""
+    if list_settings.is_moved(list_settings.Family.CHANGES):
+        return 0
     records = the_list.change_item_records()
     linked = 0
     for cells in written:
@@ -327,6 +331,8 @@ def link_rows(owner: str, written: Sequence[Mapping[str, str]]) -> int:
 
 def run(production: Path, names: ListNames, *, write: bool, examples: int, every_item: bool = False) -> list[str]:
     """Plan and write the rows (or rehearse them). Return the report lines."""
+    if list_settings.is_moved(list_settings.Family.CHANGES):
+        return ["Changes are on the List now, so this command wrote nothing."]
     folder = change_review.lists_directory()
     paths = sorted(folder.glob(change_review.PREFIX + "*.md"))
     plan = planned(paths, names, every_item=every_item)

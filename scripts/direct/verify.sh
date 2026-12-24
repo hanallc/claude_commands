@@ -34,6 +34,7 @@
 #   --run-ignored only   test: run only ignored tests, with optional filters
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
+#   --replace <pid:start>  Take the place of a waiting run. Repeat for each run.
 #   --attached           build: stay in the foreground; never detach
 #   --linux-only         build: the output must be Linux
 #   --item LNNNN        name the List item for all steps
@@ -664,7 +665,9 @@ print(" ".join(targets))
     fi
 }
 
+# Keep queue options separate from the command that identifies the work.
 verify_item_args=()
+VERIFY_REPLACE_ARGS=()
 while (( $# )); do
     if [[ "$1" == --item ]]; then
         if [[ ! "${2:-}" =~ ^L[1-9][0-9]*$ ]]; then
@@ -672,6 +675,13 @@ while (( $# )); do
             exit 2
         fi
         export BUILDLOG_ITEM="$2" BUILDLOG_ITEM_SOURCE=SUBMITTED
+        shift 2
+    elif [[ "$1" == --replace ]]; then
+        if [[ ! "${2:-}" =~ ^0*[1-9][0-9]*:[0-9]+$ ]]; then
+            printf 'verify.sh: --replace %s is not a run id; a run id is pid:start, as the submit reply prints it\n' "${2:-}" >&2
+            exit 2
+        fi
+        VERIFY_REPLACE_ARGS+=("$1" "$2")
         shift 2
     elif [[ "$1" == --session-dir ]] || verify_option_takes_value "$1"; then
         verify_item_args+=("${@:1:2}")
@@ -889,7 +899,7 @@ pin_verify_scripts() {
     trap 'finish_verify_script_pin' EXIT
     export VERIFY_SCRIPT_PIN="$VERIFY_OWNED_PIN" VERIFY_SCRIPT_REPO="$repo" VERIFY_SCRIPT_COMMIT="$commit"
     shopt -s execfail
-    exec "$BASH" "$VERIFY_SCRIPT_PIN/scripts/direct/verify.sh" "$@" || true
+    exec "$BASH" "$VERIFY_SCRIPT_PIN/scripts/direct/verify.sh" "$@" ${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"} || true
     shopt -u execfail
     unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
     finish_verify_script_pin
@@ -1187,6 +1197,10 @@ if [[ "${VERIFY_QUERY_ARGS[0]:-}" == final-pass ]]; then
 fi
 VERIFY_FINAL_QUERY=0
 if [[ "${VERIFY_QUERY_ARGS[0]:-}" == final && " ${VERIFY_QUERY_ARGS[*]} " == *" --saved "* ]]; then
+    if [[ -n "${VERIFY_REPLACE_ARGS[0]:-}" ]]; then
+        echo 'verify.sh: --replace needs a run. A saved result query starts no run.' >&2
+        exit 2
+    fi
     CMD=final
     parse_command_arguments "${VERIFY_QUERY_ARGS[@]:1}"
     export CLAUDE_PYTHON="${CLAUDE_PYTHON:-python3}"
@@ -1250,7 +1264,7 @@ prepare_verify_environment() {
             VERIFY_NIX_ENV_REEXEC="$VERIFY_REPO_ROOT"
         fi
         VERIFY_NIX_COMMAND=("$PY" -S "${VERIFY_NIX_SCRIPT_DIR%/*}/lib/nix_env.py"
-            exec "$VERIFY_NIX_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@")
+            exec "$VERIFY_NIX_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@" ${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"})
         if [[ -z "$VERIFY_OWNED_PIN" ]]; then exec "${VERIFY_NIX_COMMAND[@]}"; fi
 
         # Keep the owner shell until the launcher and its command have ended.
@@ -1439,7 +1453,7 @@ run_verify_verbs() {
         env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 VERIFY_PLAN_OFFSET="$plan_offset" VERIFY_PLAN_TOTAL="$plan_total" \
             VERIFY_PLAN_REMAINING="$plan_remaining" VERIFY_PLAN_PROGRESS="$VERIFY_PLAN_PROGRESS" \
             bash "$VERIFY_START_DIR/verify.sh" \
-            ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" <&0 70>&- 71<&- &
+            ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" ${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"} <&0 70>&- 71<&- &
         status=0
         wait "$!" || status=$?
         VERIFY_VERB_PREVIOUS_JOB=$!
@@ -1885,7 +1899,7 @@ if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSI
     detach_item_args=()
     if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then detach_item_args+=(--item "$BUILDLOG_ITEM"); fi
     verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" "${detach_item_args[@]}" -- \
-        bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
+        bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} ${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"} || DETACH_STATUS=$?
     finish_verify_detach "$DETACH_STATUS"
 fi
 
@@ -4127,7 +4141,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 return 0
             fi
             if [[ "$selected_is_mac" == 0 ]]; then
-                record_mac_pass "$MAC_LOG_FILE" "$result_seconds"
+                record_remote_pass "$MAC_LOG_FILE" "$result_seconds" "$selected_target"
                 echo "verify.sh: PASS on $selected_target (Linux)."
                 note_event ran "${SECONDS}" 0 "" 0 0
                 finish_hana_gpu_cost
@@ -4146,7 +4160,7 @@ finish_mac_pass() {
     else
         BUILDLOG_MAC=passed_full
     fi
-    record_mac_pass "$1" "$2"
+    record_remote_pass "$1" "$2" mac
     echo "verify.sh: PASS on the Mac (macOS), so nothing ran on natedev."
     note_event ran "${SECONDS}" 0 "" 0 0
     exit 0
@@ -4623,7 +4637,10 @@ apply_placement_outcome() {
 placement_failed() {
     case "$1" in
         78|"$LINT_LEFT_QUEUE_STATUS") return 0 ;;
-        2) ;;
+        2)
+            if [[ -n "${VERIFY_REPLACE_ARGS[0]:-}" ]]; then
+                build_check_record_failure 'The queue refused the replacement.'
+            fi ;;
         *) printf 'verify.sh: step placement failed with status %s before the step started; this is a tooling failure, not a result of the tree\n' "$1" >&2 ;;
     esac
     PLACEMENT_FAILED=1
@@ -4916,6 +4933,7 @@ placement_once() {
         fi
         IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST STEP_ASSIGNED_SLOT \
             PLACEMENT_EPISODE PLACEMENT_ATTEMPT <<< "$route"
+        VERIFY_REPLACE_ARGS=()
         local metadata
         metadata=$(verify_helper "$BUILD_TARGETS_SCRIPT" assigned-info --assignment-file "$PLACEMENT_ASSIGNMENT_FILE") || {
             status=$?
@@ -4987,6 +5005,7 @@ placement_once() {
         --kind "$CMD" --source-key "$PLACEMENT_SOURCE_KEY" --session-id "$PLACEMENT_SESSION"
         --sidecar "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" --token "$token"
         --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" --shell-state "$PLACEMENT_GRANT_FILE")
+    placement_args+=(${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"})
     if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then placement_args+=(--item "$BUILDLOG_ITEM"); fi
     if [[ "${GPU_TEST_MODE:-}" == only && ( "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'cargo nextest'
             || "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'env HANA_GPU_TEST_MODE=only' ) ]]; then
@@ -5723,8 +5742,8 @@ cache_lookup() {
             esac
         done <<< "$record_text"
         if [[ "$kind" == pass ]]; then
-            # Pass records must match the requested host.
-            if [[ ( ( "$LOCAL_ONLY" == 1 || -n "${LOCAL_FACT:-}" ) && "$host" == mac ) || ( "$MAC_ONLY" == 1 && "$host" != mac ) ]]; then
+            # Pass records must match the requested host. A natedev test record has no host line.
+            if [[ ( ( "$LOCAL_ONLY" == 1 || -n "${LOCAL_FACT:-}" ) && -n "$host" ) || ( "$MAC_ONLY" == 1 && "$host" != mac ) ]]; then
                 continue
             fi
             outcome=reused word=PASS
@@ -5777,8 +5796,9 @@ build_seconds() {
 # Records a pass, or a lint failure, under the tree its verdict was judged on
 # (VERDICT_KEY; lint's rewrites are part of it), before the token is released
 # so a peer queued on the same call finds it. A record replaces the other kind
-# on the same tree. A third word `mac` marks a pass the Mac ran (`host=mac`),
-# which a natedev-pinned call does not reuse. Fails when there is nothing to record,
+# on the same tree. The third word names the remote target of a test pass
+# (`host=<target>`). A natedev-pinned call reuses no remote test pass, and a Mac
+# call reuses only a Mac pass. Fails when there is nothing to record,
 # or when the tree has changed since that verdict.
 # The time in the user's zone setting, with its label; UTC (labeled) when the setting cannot be read.
 user_clock() {
@@ -5814,39 +5834,41 @@ cache_record() {
         verb="failed with status ${EXIT_STATUS}" other=pass
     elif [[ "${host}" == mac ]]; then
         verb="passed on the Mac"
+    elif [[ -n "${host}" ]]; then
+        verb="passed on ${host}"
     fi
     mv -f "${RUN_LOG}" "${CACHE_DIR}/${key}.log"
     {
         printf '`verify.sh %s` %s %s, run by %s\nsaved_s=%d\nstatus=%d\n' \
             "$CMD${VERIFY_PACKAGE:+ $VERIFY_PACKAGE}${COMMAND_ARGS[*]:+ ${COMMAND_ARGS[*]}}" "${verb}" "$(user_clock)" \
             "${UNIT_TEAM_ROLE:-the unit director}" "${repeat}" "${EXIT_STATUS}"
-        if [[ "${host}" == mac ]]; then
-            printf 'host=mac\n'
+        if [[ -n "${host}" ]]; then
+            printf 'host=%s\n' "${host}"
         fi
     } > "${CACHE_DIR}/${key}.${kind}.tmp"
     mv -f "${CACHE_DIR}/${key}.${kind}.tmp" "${CACHE_DIR}/${key}.${kind}"
     rm -f "${CACHE_DIR}/${key}.${other}"
 }
 
-# Records a Mac pass, whose output is in the file $1, as this call's pass
-# record. The tree is read before the Mac run (VERDICT_KEY) and again now, so
-# an edit made while the Mac ran leaves nothing recorded. $2 is the Mac's
-# seconds, what a reuse saves.
-record_mac_pass() {
-    local log=$1 mac_seconds=${2%%.*}
+# Records a pass on the remote target $3, whose output is in the file $1, as this
+# call's pass record. The tree is read before the remote run (VERDICT_KEY) and
+# again now, so an edit made during that run leaves nothing recorded. $2 is the
+# run's seconds, what a reuse saves.
+record_remote_pass() {
+    local log=$1 remote_seconds=${2%%.*} target=$3
     if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
     if [[ -z "${CACHE_DIR}" ]] || ! mkdir -p "${CACHE_DIR}"; then
         rm -f "$log" "${RUN_LOG}"
         RUN_LOG=""
         return 0
     fi
-    # A natedev log from before the Mac took the call has nothing to keep.
+    # A natedev log from before the remote target took the call has nothing to keep.
     if [[ -n "${RUN_LOG}" && "${RUN_LOG}" != "$log" ]]; then
         rm -f "${RUN_LOG}"
     fi
     RUN_LOG="$log"
     EXIT_STATUS=0
-    if ! cache_record pass "${mac_seconds:-0}" mac; then
+    if ! cache_record pass "${remote_seconds:-0}" "$target"; then
         rm -f "$log"
     fi
     RUN_LOG=""

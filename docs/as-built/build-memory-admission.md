@@ -651,6 +651,7 @@ If a run starts with a local gate request, the grant saves its queue row ID and 
 Each later step receives its own queue row ID.
 The service uses the rank to sort queued steps of the run.
 A planned run keeps its memory hold until the next grant, including a grant on another target.
+The hold ends earlier when each waiting step of the run can use only another machine (see the verify run slot).
 An earlier request can take the memory from a later continuation that claims a hold.
 The last step releases the hold when it ends.
 A caller can end its plan early. Later releases from the active reservation create no hold.
@@ -665,23 +666,36 @@ Older run records use empty defaults for the queue row ID and repository name.
 
 ### Waiting runs of one unit
 
-A unit can have more than one waiting run in each repository (List 590).
-A new run enters the line as its own run. Without `--replace`, it replaces no other run.
-A run id is `pid:start`, the value of `BUILDLOG_RUN`.
-`copies.py run --replace <run id>` replaces a waiting run of the same unit and repository. The option can repeat.
-The new run takes the earliest place of the runs it replaces, of any job.
-Each replaced run ends with `Replaced: a newer run of <unit> took the place of this run.`
-The service refuses a `--replace` that names a run that does not wait, or a run of another unit or repository. The new run then does not enter the line.
-A verify run takes no `--replace`, because `verify.sh` makes its own first request.
-At the first wait of a copies run, the client reads the view once.
-It names the other waiting runs of the unit and repository, with run id, job and place, and the number of waiting steps in the line.
-For each run it prints `Submit with --replace <run id> to keep place <N>.`, and then the withdraw command.
-nate chose the name `--replace` (12-01, via bob).
-`queue_place.py withdraw <run id>` removes one waiting run of the caller's unit. It sends a `RunWithdrawRequest`, which needs the service account.
-The withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
-The service refuses a withdraw of a run with a grant, an ended run, or a run of another unit.
-A failed run keeps its place for the next run of its key: unit, repository and job kind.
-When runs of the key wait, only the oldest of them takes the failed place.
+A unit can have several waiting runs in one repository.
+Use the run id `pid:start` from `BUILDLOG_RUN`.
+Without `--replace`, a new run replaces no waiting run.
+
+1. Add `--replace <run id>` to `copies.py run` or `verify.sh` to change the tests of a waiting run.
+2. Repeat the option for each run to replace.
+
+Verify sends the ids with its first placement request, including when it starts through `copies.py run` or detaches.
+The ids do not change the command match, the build key or the saved result.
+The option works in each line, the AWS line included.
+
+Each named run must wait in the same unit and repository.
+If any id fails this check, the service refuses the new run before it enters the line.
+The new run takes the earliest place of the named runs, regardless of job.
+Each old run ends with `Replaced: a newer run of <unit> took the place of this run.`
+
+At the first wait, the copies client reads the queue view once.
+It shows the total number of waiting steps and the other waiting runs of the unit in the repository.
+Each entry gives the run id, job, place and the message `Submit with --replace <run id> to keep place <N>.`
+The withdraw command follows.
+
+Use `queue_place.py withdraw <run id>` to remove a waiting run or a kept place of your unit.
+The command sends a `RunWithdrawRequest` with the service account.
+A withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
+For a kept place, use the id of the failed run.
+The service records the unit and command when it removes the place.
+The service refuses a run of another unit, a run with a grant or an ended run without a kept place.
+
+A failed run keeps its place for the next run with the same unit, repository and job kind.
+If several runs match, only the oldest takes the place.
 
 ### The admission service
 
@@ -1894,6 +1908,14 @@ A `+<toolchain>` word or a set `RUSTUP_TOOLCHAIN` selects the toolchain, and the
 Before a building command, the wrapper reads `LoadState` and `ActiveState` of `sccache.service` with one `systemctl --user show` call.
 When the unit is loaded and not active, the wrapper runs `systemctl --user start sccache.service`. Its `ExecStartPre` stops a stray server first.
 Reason (List 890): a client that finds no server starts one in its own cgroup. That can be an agent pane with a memory limit, and a stop there ends the cache for all builds.
+sccache puts each variable that starts with `CARGO_` into its key.
+Verify, the numbered copies and the gates give Cargo the build folder of one worktree in `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR`.
+So the wrapper sets `RUSTC_WRAPPER` to `scripts/build_hold/shared_keys/sccache` when the nearest Cargo config with a `rustc-wrapper` names `sccache`.
+That script removes the folder, route and session variables and starts sccache, so worktrees share the compiled crates of the registry.
+With no `sccache` on PATH, it starts the compiler directly.
+Cargo and the tests keep the variables. A wrapper that the caller chose stays, also an empty one.
+`test_cargo_wrapper.test_worktrees_give_sccache_the_same_cargo_variables` proves the variables and the choice of the wrapper.
+A crate that includes a file from its `OUT_DIR`, such as `serde_core`, still has a result for each worktree, and so do the crates that use it.
 A call already in `builds.slice` runs at once, unless it runs under `builds-detached.slice`.
 Such a call comes from a queued step or an editor scope, so it has no second queue place.
 A queued step or a reserved `queue_place` program of a detached run also runs its calls at once.
@@ -2173,7 +2195,7 @@ On 2026-11-15 a natedev hold stopped two gates whose builds waited for or ran on
 The drain also keeps each run that natedev took, also between its steps (`hold_enforcer.taken_runs`).
 A kept run is its run controller process. A later step under that process is kept.
 A taken run is one of these:
-- the owner of a verify run slot, which holds natedev from the first local grant to the end of the outer verify call;
+- the owner of a verify run slot, which holds natedev from the first local grant until the queue releases the slot or the outer verify call ends. A run that gave its slot back is not a taken run by this rule;
 - the run of a live local reservation;
 - the owner of a live local reservation with no run.
 The drain keeps the run and the outermost working process of its step, so a step stays kept when its run controller exits.
@@ -2242,6 +2264,12 @@ A Verify run takes its natedev repository slot with its first local memory grant
 The slot belongs to the outer Verify process.
 If the caller returns all local grants before any step starts, the service releases the slot.
 The run keeps its slot between local steps.
+When the waiting steps of the run can use only another machine, the queue releases the slot and the planned memory hold in its next pass (List 5996).
+Only a fixed exclusion of natedev counts: a Mac fact, a pin to another machine, or a closed lane.
+A busy Mac, a full or switched-off natedev, or a wait for memory releases neither.
+While it waits, a Hana GPU mend or Clippy repair keeps both, because it runs on natedev after its AWS claim.
+A speculative copy releases neither, because it repeats a step of the run.
+A later natedev step of the run waits in the usual order for its slot and its full need.
 When the queue authorizes a remote step, it releases the run's natedev slot if no local step uses it.
 If a local grant still uses the slot, the queue checks again when that grant ends.
 The slot becomes free when the last local grant ends during the remote step.
@@ -2270,6 +2298,7 @@ Each other local run counts while it holds a memory reservation: `gate`, `test-a
 `REPOSITORY_RUN_STEPS` lists these steps. The queue knows a Cargo command by its step, so a script, a detached run, and a direct `cargo` call count too.
 `cargo run`, `cargo fmt`, and commands that build nothing do not count. A CI job of GitHub does not count.
 A Cargo command below a Verify run that holds a slot uses that slot. It does not count a second time and does not wait for its parent.
+The queue reads the parents of the command, also above its own run. So the push check of a merge run uses the slot of that merge run.
 Cargo inside a step that the queue started makes no queue row, so the step counts one time.
 `lanes.natedev.claude_commands` applies the same rule to its repository.
 

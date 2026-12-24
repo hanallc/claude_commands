@@ -4446,13 +4446,14 @@ class AdmissionServer:
         if VerifyRunSlot(repository, owner).key in self.verify_run_slots:
             return (owner,)
         inherited = isinstance(run, wire.RunIdentity) and run.pid != owner.pid
-        if not save_lineage and not inherited and not any(
-                slot.repository == repository for slot in self.verify_run_slots.values()):
+        slot_exists = any(slot.repository == repository for slot in self.verify_run_slots.values())
+        if not save_lineage and not inherited and not slot_exists:
             return (owner,)
         child = self.proc.owner_process(owner.pid)
         if not isinstance(child, gate.ProcessIdentity) or child.start != owner.start_time:
             return (owner,)
         lineage = {owner.pid: child}
+        own_run: tuple[wire.Owner, ...] = ()
         while child.parent > 0 and child.parent not in lineage:
             pid = child.parent
             parent = self.proc.owner_process(pid)
@@ -4460,13 +4461,21 @@ class AdmissionServer:
                 break
             lineage[pid] = parent
             ancestor = VerifyRunSlot(repository, wire.Owner(pid, parent.start))
-            if (ancestor.key in self.verify_run_slots or
-                    isinstance(run, wire.RunIdentity) and run == wire.RunIdentity(pid, parent.start)):
+            holds_slot = ancestor.key in self.verify_run_slots
+            if holds_slot or isinstance(run, wire.RunIdentity) and run == wire.RunIdentity(pid, parent.start):
                 # Check for process exit or reparenting during the walk.
-                if all(self.proc.owner_process(pid) == identity for pid, identity in lineage.items()):
-                    return (ancestor.owner,)
-                return (owner,)
+                if not all(self.proc.owner_process(pid) == identity for pid, identity in lineage.items()):
+                    return own_run or (owner,)
+                if holds_slot:
+                    # A later local step of the inner run can take a slot of its own.
+                    return (ancestor.owner, *own_run) if save_lineage else (ancestor.owner,)
+                # A run above this run can hold the slot, as a merge run does for its push check.
+                own_run = (ancestor.owner,)
+                if not slot_exists:
+                    return own_run
             child = parent
+        if own_run:
+            return own_run
         if save_lineage and all(self.proc.owner_process(pid) == identity for pid, identity in lineage.items()):
             return tuple(wire.Owner(pid, identity.start) for pid, identity in lineage.items())
         return (owner,)
@@ -4477,12 +4486,9 @@ class AdmissionServer:
         repository = profile_repository_name(request.profile)
         owner = wire.Owner(request.owner.pid, request.owner.start_time)
         first, *ancestors = self._verify_slot_owners(owner, request.run, repository, save_lineage=True)
-        if ancestors:
-            self.remote_verify_slots[attempt] = RemoteVerifyLineage(frozenset(
-                VerifyRunSlot(repository, candidate).key for candidate in (first, *ancestors)))
-            return
         key = VerifyRunSlot(repository, first).key
-        self.remote_verify_slots[attempt] = key
+        self.remote_verify_slots[attempt] = RemoteVerifyLineage(frozenset(
+            VerifyRunSlot(repository, candidate).key for candidate in (first, *ancestors))) if ancestors else key
         if (slot := self.verify_run_slots.get(key)) is not None:
             self._release_unused_verify_slot(slot)
 
@@ -4501,10 +4507,61 @@ class AdmissionServer:
     def _release_unused_verify_slot(self, slot: VerifyRunSlot) -> None:
         if self._verify_slot_in_use(slot):
             return
-        if (any(key == slot.key and self._remote_verify_step_active(attempt)
-                for attempt, key in self.remote_verify_slots.items())
+        if (any((slot.key in saved.slot_keys if isinstance(saved, RemoteVerifyLineage) else saved == slot.key)
+                and self._remote_verify_step_active(attempt) for attempt, saved in self.remote_verify_slots.items())
                 or not owner_may_be_live(self.proc.owner_start(slot.owner.pid), slot.owner.start_time)):
             del self.verify_run_slots[slot.key]
+
+    def _placement_can_use_natedev(self, request: wire.PlacementRequest) -> bool:
+        """A fixed exclusion closes natedev to the step. A busy target or a full lane does not."""
+        from scripts.aws_target.hana_placement_adapter import gpu_local_lint
+
+        candidates = self.placement_eligibility.get(request.episode, request.constraints.candidates)
+        if any(candidate.destination.provider == "local" and not isinstance(candidate.eligibility, placement.FixedExclusion)
+               for candidate in candidates):
+            return True
+        # Hana GPU mend and Clippy repair run on natedev after their AWS claim.
+        kind = request.constraints.command_kind
+        return (any(is_hana_gpu_destination(candidate.destination) for candidate in candidates)
+                and gpu_local_lint(kind if isinstance(kind, str) else "", request.constraints.command) is not None)
+
+    def _release_natedev_of_remote_waits(self) -> None:
+        """Take natedev back from a run whose waiting steps can all run only on another machine (List 5996).
+
+        The run gives back its verify run slot and its planned memory hold. A later natedev step of the run takes
+        both again with its local grant, in the usual order.
+        """
+        if not self.verify_run_slots and not self.slots:
+            return
+        remote: list[tuple[wire.PlacementRequest | wire.AdmitRequest, str]] = []
+        local: list[tuple[wire.PlacementRequest | wire.AdmitRequest, str]] = [
+            (waiting.request, waiting.row.get("repository_name", "")) for episode, waiting in self.waiters.items()
+            if episode not in self.placement_requests and isinstance(waiting.request, wire.AdmitRequest)
+            and isinstance(waiting.request.place, wire.LocalPlace)]
+        for request in self.placement_requests.values():
+            # A speculative copy repeats a step of the run, so it is not a step of its own.
+            if (request.owner.host == self.host and not isinstance(request.purpose, placement.SpeculativeCopy)
+                    and self._placement_waiting(request)):
+                step = (request, profile_repository_name(request.profile))
+                (local if self._placement_can_use_natedev(request) else remote).append(step)
+        if not remote:
+            return
+
+        def slot_key(request: wire.PlacementRequest | wire.AdmitRequest, repository: str) -> str:
+            owner = wire.Owner(request.owner.pid, request.owner.start_time)
+            first, = self._verify_slot_owners(owner, request.run, repository)
+            return VerifyRunSlot(repository, first).key
+
+        local_runs = {request.run for request, _ in local}
+        for request, _ in remote:
+            if request.run not in local_runs:
+                self._end_plan_slots(request.run, request.plan)
+        released = {slot_key(request, repository) for request, repository in remote} & self.verify_run_slots.keys()
+        if released:
+            released -= {slot_key(request, repository) for request, repository in local}
+        for key in released:
+            if not self._verify_slot_in_use(self.verify_run_slots[key]):
+                del self.verify_run_slots[key]
 
     def _verify_slot_requests(self, inputs: records.QueueInputs, limits: records.RepositoryRunLimits
                               ) -> dict[str, VerifyRunSlot]:
@@ -4745,14 +4802,18 @@ class AdmissionServer:
         return wire.Refused(status_wire.WITHDRAWN_REASON if withdrawn else status_wire.REPLACED_REASON)
 
     def _withdraw_run(self, request: wire.RunWithdrawRequest) -> list[wire.Reply]:
-        """End one waiting run of the caller's unit; a run with a grant or of another unit stays (List 590)."""
+        """Remove a waiting run or a kept place of the caller's unit."""
         key = "run-withdraw:" + request.request_id
         previous = self.ledger.get(key)
         if previous is not None:
             return [previous.reply]
         run = request.run
         name = f"{run.pid}:{run.start_time}"
-        place = self.run_places.get(records.run_owner(run.pid, run.start_time))
+        owner = records.run_owner(run.pid, run.start_time)
+        held = next((place for place in self.held_places if place.failed_run == owner), None)
+        if held is not None and request.unit and held.unit == request.unit:
+            return self._remove_kept_place(key, held, request.unit, f"queue_place.py withdraw {name}")
+        place = self.run_places.get(owner)
         if place is None or not request.unit or place.unit != request.unit:
             return self._mutation_reply(key, wire.Refused(
                 f"run {name} is not a run of unit {request.unit or '(none)'} in the line"))
@@ -4761,7 +4822,7 @@ class AdmissionServer:
                 waiting.run != run for waiting, _ in self._unit_waiting_runs(place.unit, line.repository)):
             return self._mutation_reply(key, wire.Refused(
                 f"run {name} has a grant or has ended; withdraw takes only a waiting run"))
-        self.run_places[records.run_owner(run.pid, run.start_time)] = replace(place, unit_place=replace(line, replaced_by=run))
+        self.run_places[owner] = replace(place, unit_place=replace(line, replaced_by=run))
         self._end_replaced_run(run)
         print(f"memory admission: unit {request.unit} withdrew waiting run {name}", file=sys.stderr, flush=True)
         self.pass_stale = True
@@ -4949,7 +5010,10 @@ class AdmissionServer:
         held = next((place for place in self.held_places if records.kept_id(place) == request.kept_id), None)
         if held is None:
             return self._mutation_reply(key, wire.Refused("the kept place is gone"))
-        self._depart_queue_id(request.kept_id)
+        return self._remove_kept_place(key, held, actor, words)
+
+    def _remove_kept_place(self, key: str, held: records.HeldPlace, actor: str, words: str) -> list[wire.Reply]:
+        self._depart_queue_id(records.kept_id(held))
         self.held_places = tuple(place for place in self.held_places if place is not held)
         self._record_held_place_end(held, self.clock.now(), {"killed_by": actor, "words": words})
         self.pass_stale = True
@@ -5625,6 +5689,7 @@ class AdmissionServer:
         mac_busy_refusals = self._prepare_placements(evidence_keys, remote_start_hold_seconds, slots_used)
         self._refresh_direct_landing_tests()
         self._mark_gpu_claims()
+        self._release_natedev_of_remote_waits()
         self.local_holds = self._local_hold_reasons()
         held_owners = self._held_owners()
         captured = self._inputs(config, self.configuration.progress_profile_rank, self.configuration.peak_history_share_percent,
@@ -8967,6 +9032,16 @@ done
                 request, key, saved, remote_start_hold_seconds)
             if not pending_remote and not self._placement_waiting(request):
                 continue
+            # An earlier request in this pass can take one of the named places.
+            if (refusal := self._replace_option_refusal(request.run, request.identity,
+                                                        profile_repository_name(request.profile))) is not None:
+                self._forget_waiting_placement(request)
+                place_key = _place_key(request.owner, request.since)
+                if (place := self.places.get(place_key)) is not None and place.episode == request.episode:
+                    del self.places[place_key]
+                replay_key = self._placement_replacement_key(request.episode, request.owner)
+                self.placement_replacements[replay_key] = ReplayEntry(refusal, self.clock.now())
+                continue
             candidates, local_holder, provider_holders = self._candidate_eligibility(
                 request, keys, mac_busy_refusals, slots_used=slots_used)
             self.placement_eligibility[request.episode] = candidates
@@ -9138,6 +9213,10 @@ done
     def _placement_reply(self, request: wire.PlacementRequest, local_holder: placement.ResourceHolder,
                          keys: PlacementEvidenceKeys | None = None
                          ) -> wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.Refused:
+        if request.episode not in self.placement_requests and request.identity.replaces:
+            replay = self.placement_replacements.get(self._placement_replacement_key(request.episode, request.owner))
+            if replay is not None and isinstance(replay.reply, wire.Refused):
+                return replay.reply
         if (reason := self._reused_guest_timeout(request)) is not None:
             return wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
                 placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason), reason, placement.DoNotRetry(reason))
