@@ -709,23 +709,25 @@ def profile_registry_host() -> str:
     return role_map.ROLE_MAP_HOST if role_map.is_role_map_host() else machines.this_machine()
 
 
-def _check_queued_profile_registry(registry: Path) -> None:
-    """Check the pilot registry on its own host."""
+def _check_queued_profile_registry(entry: ProfileNextMove) -> None:
+    """Check the registry on its own host. Only a role move uses the installed registry."""
     from scripts.lib import models_registry
 
-    if registry.resolve() == registry and registry != models_registry.DEFAULT_PATH.resolve() and registry.is_file():
+    registry = entry.registry
+    if (registry.resolve() == registry and registry.is_file()
+            and (not entry.scope.member or registry != models_registry.DEFAULT_PATH.resolve())):
         try:
             with registry.open("rb"):
                 return
         except OSError:
             pass
-    raise NextMoveError("The registry host cannot open this pilot registry.")
+    raise NextMoveError("The registry host cannot open this registry.")
 
 
 def add_profile_next_move(entry: ProfileNextMove) -> None:
     """Save the whole profile move in one queue entry."""
     if not role_map.is_role_map_host():
-        _check_queued_profile_registry(entry.registry)
+        _check_queued_profile_registry(entry)
         _send_profile_queue_edit("next-profile-write", json.dumps([encode_profile_next_move(entry)]))
         return
     with next_moves_lock():
@@ -734,7 +736,7 @@ def add_profile_next_move(entry: ProfileNextMove) -> None:
             if matches_profile_next_move(saved, entry):
                 return
         if entry.registry_host == role_map.ROLE_MAP_HOST:
-            _check_queued_profile_registry(entry.registry)
+            _check_queued_profile_registry(entry)
         for saved in current.profiles:
             if not saved.outcome and (saved.registry_host, saved.registry, saved.scope) == (
                     entry.registry_host, entry.registry, entry.scope):

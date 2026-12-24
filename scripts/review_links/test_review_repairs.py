@@ -394,7 +394,7 @@ class ReviewRepairsTests(unittest.TestCase):
                         if fields.get('view') == ['card']:
                             body = snapshot.linked_card(case.root, key)
                             setup = (b'<head><script>const cardFetch=fetch;'
-                                     + b"window.fetch=(url,options)=>cardFetch(options?.method==='POST'?'/action':url,options);"
+                                     + b"window.fetch=(url,options)=>cardFetch(options?.method==='POST'&&!String(url).endsWith('/confirm')?'/action':url,options);"
                                      + b'</script>')
                             _ = self.wfile.write(body.replace(b'<head>', setup, 1))
                         else:
@@ -644,7 +644,8 @@ window.fetch=(url,options)=>options?.method==='POST' ? nativeFetch(url,options) 
         ready = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
         _ = self.case.investigation(False, kind=investigation.InvestigationKind.BUG)
         setup = '''<script>const nativeFetch=fetch;window.setInterval=()=>0;
-window.fetch=(url,options={})=>nativeFetch(options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
+window.fetch=(url,options={})=>nativeFetch(String(url).endsWith('/confirm')?url:
+ options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
 let afterRefresh;
 const observeReviewRefresh=load=>async(supersede,current,pauseForTyping)=>{
  const complete=afterRefresh;
@@ -684,6 +685,7 @@ const observeReviewRefresh=load=>async(supersede,current,pauseForTyping)=>{
    const observer=new MutationObserver(()=>{if(!form.dataset.sending){observer.disconnect();resolve();}});
    observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
   });form.elements.feedback.value='Check the next case.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="question"]'));await complete;
  };
  try{
@@ -760,7 +762,8 @@ const observeReviewRefresh=load=>async(supersede,current,pauseForTyping)=>{
 let allowReviewRefresh=Promise.resolve();
 window.fetch=async(url,options={})=>{
  if(options.method!=='POST') await allowReviewRefresh;
- return nativeFetch(options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
+ return nativeFetch(String(url).endsWith('/confirm')?url:
+  options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
 };</script>'''
         markup = markup.replace('<head>','<head>'+setup,1)
         probe = r'''
@@ -797,6 +800,7 @@ window.fetch=async(url,options={})=>{
   const saveChange=async({frame,card},outcome,words='')=>{
    const form=card.querySelector('[data-review-form]');
    form.elements.feedback.value=words;
+   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
    const saved=new Promise((resolve,reject)=>{
     const limit=setTimeout(()=>reject(new Error('The change card did not save: '+card.dataset.key)),8000);
     frame.addEventListener('review-card-saved',()=>{clearTimeout(limit);resolve();},{once:true});
@@ -817,6 +821,7 @@ window.fetch=async(url,options={})=>{
    const asked=()=>document.querySelector('[data-key="'+key+'"]');
    asked().querySelector('.list-toggle').click();
    const asking=await readyReviewCard(asked());asking.elements.feedback.value='Check the next case.';
+   asking.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
    const openBeforeAsk=count('open');
    await save(asking,'question');
    check(count('open')===openBeforeAsk-1,'F021: Ask question reduces the Open count for '+key);

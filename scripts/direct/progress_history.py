@@ -32,7 +32,7 @@ from functools import cache
 from importlib import import_module
 from pathlib import Path
 from sys import platform
-from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, TypeGuard, cast
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeGuard, cast
 
 from scripts.production.development_roles import base_kind
 from scripts.agents import worker_lifecycle  # noqa: E402
@@ -47,6 +47,8 @@ from scripts.direct.pass_record import require_ordinary_review_run as require_or
 from scripts.direct.pass_record import worker_artifact as worker_artifact
 from scripts.direct.recorder_state import OPEN_PHASES_KEY as OPEN_PHASES_KEY  # noqa: E402
 from scripts.lib import conf, file_lock, git_files, session_folder, unit_runs
+if TYPE_CHECKING:
+    from scripts.lib import models_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic  # noqa: E402
 from scripts.lib.intervals import merged_spans  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -3154,6 +3156,30 @@ def record_worker_park(run: Path, identity: staff.StaffId, instance: str, stage:
                 _ = passed.pop("parked_launch", None)
             else:
                 return True
+            pass_recorder.write_state(run, state)
+            return True
+    return False
+
+
+def rebind_pass(run: Path, identity: staff.StaffId, instance: str, session: str,
+                settings: models_registry.LaunchSettings, *, source_family: staff.NativeFamily) -> bool:
+    """Give the open pass to the worker's new session, unless that session already has it."""
+    with pass_recorder.recorder_lock_path(run).open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = pass_recorder.read_state(run)
+        for passed in pass_recorder.open_passes(state).values():
+            if (passed.get("instance_id") != instance or passed.get("worker_id") != identity
+                    or passed.get("submitted_worker_thread") == session):
+                continue
+            stage = dispatch_delivery(passed).completion_id
+            passed["confirmed_delivery_ids"] = [item for item in pass_recorder.string_list(passed.get("confirmed_delivery_ids"))
+                                                if item != stage]
+            for name in ("submitted_worker_thread", "parked_completion_id", "parked_launch"):
+                _ = passed.pop(name, None)
+            # A retry of the saved launcher can name a model of this first program.
+            _ = passed.setdefault("launch_family", source_family)
+            passed["called_agent"] = {**(pass_recorder.object_dict(passed.get("called_agent")) or {}),
+                                      "family": settings.kind, "model": settings.model, "effort": settings.effort or "unset"}
             pass_recorder.write_state(run, state)
             return True
     return False
@@ -8652,6 +8678,10 @@ class DetachedRunEnd(Protocol):
     def run_execution_blocker(self, run: Path, *, admission_lock_held: bool = False) -> unit_runs.RunExecutionState: ...
 
 
+class LostRunRecovery(Protocol):
+    def recover_lost_runs(self, run: Path) -> None: ...
+
+
 def _run_execution_blocker(session_dir: Path, state: dict[str, object], record: staff.StaffSnapshot, owner: staff.StaffRow,
                            *, admission_lock_held: bool = False,
                            ) -> unit_runs.RunExecutionState:
@@ -8813,13 +8843,18 @@ def _open_run_record() -> staff.StaffSnapshot:
 
 def _recover_run_ends(args: argparse.Namespace) -> None:
     root = pass_recorder.arg_string(args, "root")
+    rows = () if root else _open_run_record().rows
     runs = (unit_runs.run_folders(root) if root else list(dict.fromkeys(
-        row.run.path for row in _open_run_record().rows if isinstance(row.run, staff.OpenRun))))
+        row.run.path for row in rows if isinstance(row.run, staff.OpenRun))))
     for run in runs:
         try:
             _ = end_run(run, RetryRunEnd.RECOVER)
         except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffRefused, staff.StaffNotFound) as error:
             print(f"{run}: run end recovery failed. {error}", file=sys.stderr)
+    detached = cast(LostRunRecovery, cast(object, import_module("scripts.agents.detached_runs")))
+    # A session with no open run keeps its detached runs in its staff folder.
+    for run in dict.fromkeys([*runs, *(unit_runs.staff_run_folder(row.id) for row in rows)]):
+        detached.recover_lost_runs(run)
 
 
 def _finding_lenses(event: dict[str, object]) -> set[str]:

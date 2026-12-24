@@ -17,6 +17,8 @@ The design gives a tip three possible end events.
 3. The named run or batch ends.
 
 This command handles the first event. It keeps a branch if its origin tip changed or a live use may need it.
+If the new commit does not contain the older tip, the command first saves the older tip under a hidden ref and prints the restore command.
+[Saved commits](as-built/worktrees.md#saved-commits) describes the ref. If the save fails, the branch stays.
 Queue steps of the same unit and steps with no recorded unit can keep a tip.
 The command checks saved batch records in the common Git directory and the Git directories of its worktrees.
 It keeps the tip if a record names its commit or cannot be read.

@@ -40,7 +40,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.message import repeat_guard
 
 if TYPE_CHECKING:
-    from scripts.production.staff import Kind, StaffId, StaffRow
+    from scripts.production.staff import Kind, StaffId, StaffRow, StaffSnapshot
 
 
 BATCH_READ_ERRORS = (OSError, ValueError, OverflowError, TypeError, KeyError, AttributeError, RecursionError)
@@ -208,7 +208,7 @@ KEY_FOOTER = b"\n}\n"
 LARGE_KEY_FILE = 1024 * 1024
 APPEND_KEY_CHANGES = False
 KEY_RETENTION = timedelta(days=7)
-EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:")
+EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:", "switched-input:")
 FINISHED_FIELDS = frozenset(("last", "pending", "once_accepted", "once_confirmed"))
 
 
@@ -485,33 +485,35 @@ def prepare_message_keys(directory: Path, at: datetime) -> None:
 def read_message_keys(directory: Path, *, require_readable: bool = False) -> object:
     path = directory / "keys.json"
     try:
-        for _attempt in range(3):
-            try:
-                stream = path.open("rb")
-            except FileNotFoundError:
-                records: dict[str, object] = {}
-                _apply_changes(records, _read_changes(directory / "keys.changes"))
-                if not path.exists():
-                    return records
-                continue
-            with stream:
-                source = os.fstat(stream.fileno())
-                data = stream.read()
-                changes = _read_changes(directory / "keys.changes")
+        for attempt in range(4):
+            # The lock stops other writers, so the last read can finish.
+            with nullcontext() if attempt < 3 else lock_message_state(directory):
                 try:
-                    current = path.stat()
+                    stream = path.open("rb")
                 except FileNotFoundError:
+                    records: dict[str, object] = {}
+                    _apply_changes(records, _read_changes(directory / "keys.changes"))
+                    if not path.exists():
+                        return records
                     continue
-                if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
-                    continue
-                if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
-                    return MessageKeyRecords(data, changes)
-                decoded = cast(object, json.loads(data))
-                if changes:
-                    if not isinstance(decoded, dict):
-                        raise ValueError(f"Invalid message keys in {path}")
-                    _apply_changes(cast(dict[str, object], decoded), changes)
-                return decoded
+                with stream:
+                    source = os.fstat(stream.fileno())
+                    data = stream.read()
+                    changes = _read_changes(directory / "keys.changes")
+                    try:
+                        current = path.stat()
+                    except FileNotFoundError:
+                        continue
+                    if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
+                        continue
+                    if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+                        return MessageKeyRecords(data, changes)
+                    decoded = cast(object, json.loads(data))
+                    if changes:
+                        if not isinstance(decoded, dict):
+                            raise ValueError(f"Invalid message keys in {path}")
+                        _apply_changes(cast(dict[str, object], decoded), changes)
+                    return cast(object, decoded)
         raise OSError(f"Message keys changed during every read of {path}")
     except (OSError, ValueError):
         if require_readable:
@@ -573,6 +575,15 @@ class KeyChanges[T](MutableMapping[str, T]):
     @override
     def __len__(self) -> int:
         return len(self.records)
+
+
+def scan_records[T](records: MutableMapping[str, T]) -> Generator[tuple[str, T]]:
+    """Read every record without a copy. Get a record by its key before you edit it."""
+    if not isinstance(records, MessageKeyRecords):
+        yield from records.items()
+        return
+    for key in records:
+        yield key, cast(T, records.loaded[key] if key in records.loaded else records.changes[key])
 
 
 class _ReleaseKeyState(TypedDict):
@@ -1302,8 +1313,13 @@ def kept_command(identity: StaffId) -> list[str]:
     return [sys.executable, str(Path(__file__).resolve().with_name("send.py")), "deliver-kept", identity]
 
 
-def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = "") -> None:
-    _start_release([*kept_command(identity), "--unread", previous, *([host] if host else [])])
+def unread_command(identity: StaffId, previous: StaffId, host: str = "", restarted: str = "") -> list[str]:
+    return [*kept_command(identity), "--unread", previous, *([host] if host else []),
+            *(["--restarted", restarted] if restarted else [])]
+
+
+def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = "", restarted: str = "") -> None:
+    _ = _start_release(unread_command(identity, previous, host, restarted))
 
 
 def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> bool:
@@ -1319,11 +1335,11 @@ def wake_kept_at_turn_end(address: str) -> None:
 
     native = staff.StaffId(address)
     if kept_marker(native).exists():
-        start_kept_delivery(native)
+        _ = start_kept_delivery(native)
     with suppress(OSError, staff.StaffUnreadable, staff.StaffRefused):
         row = staff.local_by_current_session(address.partition(":")[2])
         if row is not None and kept_marker(row.id).exists():
-            start_kept_delivery(row.id)
+            _ = start_kept_delivery(row.id)
 
 
 def mark_native_waiter(lock_id: StaffId, identity: StaffId) -> None:
@@ -1389,19 +1405,19 @@ def _after_pause_lock_release(identity: StaffId) -> None:
     for mark in _director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*"):
         with suppress(OSError, ValueError):
             key = BatchRecipientKey(mark.name)
-            _start_release(_release_command(key))
+            _ = _start_release(_release_command(key))
     wakes = _result_wakes.get().copy()
     if wake := wakes.pop(identity, None):
         _ = _result_wakes.set(wakes)
         _ = wake()
     elif kept_marker(identity).exists():
-        start_kept_delivery(identity)
+        _ = start_kept_delivery(identity)
     for mark in _director_release_marks(identity).glob("kept-*"):
         with suppress(OSError):
             mark.unlink()
             native = cast("StaffId", unquote(mark.name.removeprefix("kept-")))
             if kept_marker(native).exists():
-                start_kept_delivery(native)
+                _ = start_kept_delivery(native)
 
 
 class NoDirectorPause:
@@ -1549,6 +1565,44 @@ class PauseFiles:
 
     def reopen(self) -> None:
         self.sealed_path.unlink(missing_ok=True)
+
+
+# This line ends a pause file that had no reader when its notice was saved. A later message makes a new notice.
+PAUSE_FILE_REPORTED = "\n<!-- reported without a reader -->\n"
+
+
+def open_pause_files() -> list[Path]:
+    return sorted(_pause_root().glob("*.held.md"))
+
+
+def pause_files_without_reader(members: StaffSnapshot) -> list[Path]:
+    """List each open pause file that belongs to no staff member."""
+    from scripts.production import staff
+
+    owners: set[str] = set()
+    for row in members.all_rows:
+        owners.add(row.id)
+        # An older pause file has the name of its resume key.
+        if isinstance(row.paused, staff.Paused):
+            owners.add(row.paused.resume_key(row.id))
+        if isinstance(row.resume_pending, staff.ResumePending):
+            owners.add(row.resume_pending.key)
+    names = {hashlib.sha256(owner.encode()).hexdigest() + ".held.md" for owner in owners}
+    return [path for path in open_pause_files() if path.name not in names]
+
+
+def unreported_pause_messages(path: Path) -> tuple[str, str]:
+    """Return the full contents and the part that no notice has reported."""
+    contents = path.read_text(encoding="utf-8")
+    return contents, contents.rpartition(PAUSE_FILE_REPORTED)[2]
+
+
+def mark_pause_file_reported(path: Path, contents: str) -> None:
+    lock = path.with_name(path.name.removesuffix(".held.md") + ".lock")
+    with file_lock.exclusive_within(lock, 1) as result:
+        # A busy or changed file keeps its state. The notice key prevents a second notice for the same contents.
+        if result is file_lock.LockResult.ACQUIRED and path.read_text(encoding="utf-8") == contents:
+            write_text_atomic(path, contents + PAUSE_FILE_REPORTED, new_file_mode=0o600)
 
 
 @dataclass(frozen=True)
@@ -1884,7 +1938,7 @@ def kept_timer_active(identity: StaffId, deadline: float) -> bool:
 
 
 def start_reply_timer_check() -> None:
-    _start_release([sys.executable, str(Path(__file__).resolve().with_name("send.py")), "check-reply-timers"])
+    _ = _start_release([sys.executable, str(Path(__file__).resolve().with_name("send.py")), "check-reply-timers"])
 
 
 def arm_kept_timer(identity: StaffId, deadline: float) -> bool:
@@ -1937,7 +1991,7 @@ def renew_release_timer(key: BatchRecipientKey, unit: str = "") -> None:
 
 def enqueue_old_timer(key: BatchRecipientKey, unit: str) -> None:
     """A timer from an older checkout has no launch gate."""
-    _start_release([*_release_command(key), unit])
+    _ = _start_release([*_release_command(key), unit])
 
 
 def now() -> datetime:
@@ -2273,54 +2327,43 @@ def arm_director_group_scan() -> None:
     arm_director_group_retry()
 
 
+def _active_scan_timers(prefix: str) -> set[str]:
+    output = _timer_output(["systemctl", "--user", "show", "--property=Id,ActiveState", f"{prefix}*.timer"],
+                           report_failure=False)
+    if output is None:
+        raise OSError("cannot read the director group retry timers")
+    units = (dict(line.split("=", 1) for line in unit.splitlines() if "=" in line) for unit in output.split("\n\n"))
+    return {unit["Id"].removesuffix(".timer") for unit in units if "Id" in unit and unit.get("ActiveState") == "active"}
+
+
 def arm_director_group_retry() -> None:
-    unit = f"director-group-retry-{sys.platform}"
+    """Keep one scan timer. Its name changes with its command, so a new timer starts before the old one stops."""
+    def start() -> None:
+        if (not _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}", *timer], report_failure=False)
+                and unit not in _active_scan_timers(prefix)):
+            raise OSError("cannot start the group retry timer for the director scan")
+
+    prefix = f"director-group-retry-{sys.platform}"
     shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
     command, environment = _timer_invocation([str(shell), "--retry"])
-    # The remote systemd-run resolves ssh on natedev.
-    program = "/run/current-system/sw/bin/ssh" if command[0] == "ssh" else command[0]
-    expected = f" ; argv[]={' '.join([program, *command[1:]])} ; "
-    settings = {arg.removeprefix("--setenv=") for arg in environment}
-
-    def retry_state() -> Literal["missing", "current", "busy", "stale"]:
-        output = _timer_output(["systemctl", "--user", "show", "--property=ActiveState,ExecStart,Environment",
-                                f"{unit}.timer", f"{unit}.service"], report_failure=False)
-        timer, _, service = (output or "").partition("\n\n")
-        if timer.strip() in ("ActiveState=inactive", "ActiveState=failed"):
-            return "missing"
-        properties = dict(line.split("=", 1) for line in service.splitlines() if "=" in line)
-        if timer.strip() != "ActiveState=active" or not properties.get("ActiveState"):
-            raise OSError("cannot check the director group retry timer")
-        try:
-            actual = set(shlex.split(properties.get("Environment", "")))
-        except ValueError as error:
-            raise OSError("cannot read the director group retry environment") from error
-        if expected in properties.get("ExecStart", "") and actual == settings:
-            return "current"
-        if properties["ActiveState"] in ("inactive", "failed"):
-            return "stale"
-        return "busy"
-
-    try:
-        state = retry_state()
-    except OSError:
-        # A failed read cannot justify a stop. The unit name protects an existing timer.
-        state = "missing"
-    if state in ("current", "busy"):
-        return
-    if state == "stale" and not _stop_timer(unit, known_active=True):
-        # Another caller can replace the timer before the stop reaches systemd.
-        state = retry_state()
-        if state in ("current", "busy"):
-            return
-        if state == "stale":
-            raise OSError("cannot stop the old director group retry timer")
     interval = batch_retry_seconds()
-    if not _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}", "--on-active=30.000000s",
-                       f"--on-unit-active={interval}s", f"--on-unit-inactive={interval}s",
-                       f"--property=RuntimeMaxSec={2 * interval}s", "--timer-property=AccuracySec=1ms",
-                       *environment, *command], report_failure=False) and retry_state() != "current":
-        raise OSError("cannot start the group retry timer for the director scan")
+    timer = ["--on-active=30.000000s", f"--on-unit-active={interval}s", f"--on-unit-inactive={interval}s",
+             f"--property=RuntimeMaxSec={2 * interval}s", "--timer-property=AccuracySec=1ms", *environment, *command]
+    unit = f"{prefix}-{hashlib.sha256(json.dumps(timer).encode()).hexdigest()[:24]}"
+    try:
+        active = _active_scan_timers(prefix)
+    except OSError:
+        # Start the timer without the read. The unit name protects a timer that runs.
+        active = set[str]()
+    if unit not in active:
+        start()
+    others = active - {unit}
+    for old in others:
+        # An old timer that stays only repeats the scan. The next request tries the stop again.
+        _ = _stop_timer(old, known_active=True)
+    if others and unit not in _active_scan_timers(prefix):
+        # A caller with another command stopped this timer at the same time. The last stop leaves one timer.
+        start()
 
 
 def migrate_director_group_retry(unit: str, identity: str = "") -> int:
@@ -2344,7 +2387,7 @@ def start_director_batch_release(identity: StaffId) -> None:
         arm_director_group_retry()
     finally:
         shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
-        _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
+        _ = _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
 
 
 def start_legacy_review_release(session: str, *, previous_session: str = "") -> None:
@@ -2352,14 +2395,14 @@ def start_legacy_review_release(session: str, *, previous_session: str = "") -> 
     command = [sys.executable, str(send), "release-legacy-review", session]
     if previous_session:
         command.extend(("--previous-session", previous_session))
-    _start_release(command)
+    _ = _start_release(command)
 
 
 def release_after_unrecorded_clear(row: StaffRow, previous_session: str) -> None:
     """Release the hold with the session ID that the clear proved."""
     if isinstance(batch_wait(row.kind), BatchWait):
         command = _release_command(BatchRecipientKey(row.id))
-        _start_release([*command, "--previous-session", previous_session])
+        _ = _start_release([*command, "--previous-session", previous_session])
     else:
         start_legacy_review_release(row.current_session, previous_session=previous_session)
 
@@ -2381,7 +2424,7 @@ def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
                 for item in state.messages))
         _write_state(path, state)
         if ready or state.reservations or _pause_transfer_needs_recovery(key, state):
-            _start_release(_release_command(key))
+            _ = _start_release(_release_command(key))
         else:
             _ = _schedule_pending(key, state, at)
 
@@ -2404,7 +2447,7 @@ def deliver_at_session_start(key: BatchRecipientKey, *, session: str = "", previ
         command = _release_command(key)
         if previous_session:
             command.extend(("--previous-session", previous_session))
-        _start_release(command)
+        _ = _start_release(command)
 
 
 def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:

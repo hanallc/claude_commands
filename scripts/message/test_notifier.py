@@ -31,7 +31,7 @@ from scripts.production.update_registration import scheduled_prompt
 from scripts.production.staff_test_support import isolated_staff_file, fixture_runtime_id, recorded_showrunner
 from scripts.message.process_test_support import OwnedTestProcesses
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.checkout_test_support import copy_runtime
 from scripts.lib import user_zone
@@ -127,7 +127,7 @@ class NotifierTests(unittest.TestCase):
         launcher.chmod(0o755)
         self.launcher_dir = launcher_dir
         self.addCleanup(self.live_socket.close)
-        self.socket_path = Path(self.enterContext(short_socket_directory())) / "live.sock"
+        self.socket_path = Path(self.enterContext(shared_socket_directory())) / "live.sock"
         self.live_socket.bind(str(self.socket_path))
         self.record("sid-1")
 
@@ -291,7 +291,7 @@ def queue(daemon, thread, text, **options):
 
 with (patch.object(send, "machine", return_value=host),
       patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
-      patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED),
+      patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.ATTACHED),
       patch.object(codex_daemon, "queue", side_effect=queue)):
     result = send.send(send.parse(args))
 print(result.outcome.upper() + ": " + result.detail)
@@ -940,7 +940,7 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
         self.assertIn(" | skip hold", self.lines()[-1])
         other = socket.socket(socket.AF_UNIX)
         self.addCleanup(other.close)
-        new_path = Path(self.enterContext(short_socket_directory())) / "replacement.sock"
+        new_path = Path(self.enterContext(shared_socket_directory())) / "replacement.sock"
         other.bind(str(new_path))
         self.record("sid-1", new_path, updated=2)
         _ = self.successful("tick", now=MINUTE + 360)
@@ -1031,6 +1031,17 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
         self.assertEqual(output.read_text(), "run")
         _ = self.successful("tick", now=MINUTE + 120)
         self.assertEqual(self.wait_for_text(output, "runrun"), "runrun")
+
+    def test_a_marked_line_of_a_run_stays_in_the_fire_log(self) -> None:
+        job = self.root / "job"
+        _ = job.write_text("#!/bin/sh\necho 'plain line'\necho 'fire-log: unit-one: not refused: a | b' >&2\n")
+        job.chmod(0o755)
+        _ = self.successful("new", "example", "--every", "1", "--run", str(job))
+        _ = self.successful("tick", now=MINUTE + 60)
+        _ = self.wait_for_text(self.state_dir / "example" / "fire.log", "run result exit 0")
+        self.assertEqual([line.split(" | ", 1)[-1] for line in self.lines()],
+                         ["unit-one: not refused: a | b", "run result exit 0"])
+        self.assertEqual(self.run_cli("health", "example", now=MINUTE + 60).returncode, 0)
 
     def test_health_fails_after_one_run_timeout(self) -> None:
         slow = self.root / "slow-run"

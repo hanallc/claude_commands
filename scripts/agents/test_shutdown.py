@@ -24,7 +24,8 @@ from unittest.mock import call, patch
 
 from scripts.production import list_records
 from scripts.agents import (
-    pane_record, remote, restart, restart_support, shutdown, shutdown_record, stop_resume, test_stop_resume,
+    pane_record, remote, restart, restart_support, shutdown, shutdown_failures, shutdown_record, stop_resume,
+    test_stop_resume, unit_retirement,
 )
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
@@ -42,6 +43,7 @@ from scripts.production import (
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.production.test_production_doc import enrolled_document
 from scripts.whoami import quota_state
+from scripts.worktree import worktree_records, worktrees
 
 if TYPE_CHECKING:
     from scripts.accounts.test_accounts import PaneWorkerMoveTests
@@ -167,7 +169,7 @@ class RetirementProofTests(StaffTestCase):
         case.setUp()
         row = staff.by_id(case.unit_staff_id)
         assert row is not None
-        journal = shutdown.retirement_journal(row)
+        journal = unit_retirement.retirement_journal(row)
         case.check_retired_record_journal(row, journal, "a complete journal from the old writer")
         history = retired_units.read_records()
         self.assertEqual(history.problems, ())
@@ -189,7 +191,7 @@ class RetirementProofTests(StaffTestCase):
                 self.forget_rows(row.id)
                 if name == "short":
                     row = replace(row, id=staff.StaffId("s12345678901"))
-                journal = shutdown.retirement_journal(row)
+                journal = unit_retirement.retirement_journal(row)
                 facts: dict[str, object] = {
                     "session": row.current_session, "branch": name, "worktree": str(self.root / name),
                     "checkout": str(self.root), "pane_id": "", "pane_session": "", "cleanup_complete": True,
@@ -202,11 +204,11 @@ class RetirementProofTests(StaffTestCase):
                     obstacle = retired_units.record_folder() / f"{row.id}.json"
                     obstacle.mkdir(parents=True)
                     self.assertIs(shutdown.finish_retirement_from_journal(row), shutdown.RetirementResult.PENDING)
-                    self.assertEqual(shutdown.saved_retirement(row), facts)
+                    self.assertEqual(unit_retirement.saved_retirement(row), facts)
                     obstacle.rmdir()
                 expected = shutdown.RetirementResult.KEPT if name == "kept" else shutdown.RetirementResult.COMPLETE
                 self.assertIs(shutdown.finish_retirement_from_journal(row), expected)
-                self.assertEqual(shutdown.saved_retirement(row), {})
+                self.assertEqual(unit_retirement.saved_retirement(row), {})
                 history = retired_units.read_records()
                 self.assertEqual(history.problems, ())
                 self.assertEqual([(item.staff_id, item.name) for item in history.records], [(row.id, row.name)])
@@ -280,15 +282,15 @@ class EnrolledProductionShutdownTests(StaffTestCase):
             (collision, "collision", False, True),
         ):
             with self.subTest(branch=branch):
-                retiring = shutdown.RetiringUnit(production, unit.name, target, branch, unit)
+                retiring = unit_retirement.RetiringUnit(production, unit.name, target, branch, unit)
                 with (redirect_stderr(io.StringIO()) as notices,
                       patch.object(finished_output, "submit_unused_folder_sweep") as submit):
                     checked = shutdown.retirement_check(retiring, settings=settings)
                     if kept:
                         with self.assertRaisesRegex(shutdown.RetirementKeptWork, "protected production"):
-                            _ = shutdown.retirement_remove(retiring, checked, settings=settings)
+                            _ = shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings)
                     else:
-                        self.assertEqual(shutdown.retirement_remove(retiring, checked, settings=settings), [])
+                        self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings), [])
                 if kept:
                     self.assertEqual(notices.getvalue(), "")
                     submit.assert_not_called()
@@ -300,6 +302,38 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         self.assertTrue(self.integration.is_dir())
         self.assertTrue(self.git("branch", "--list", "integration"))
         self.assertTrue(self.git("ls-remote", "--heads", "origin", "integration"))
+
+    def test_retirement_saves_a_tip_that_only_the_merge_branch_holds(self) -> None:
+        origin = self.root / "origin.git"
+        _ = subprocess.run(["git", "init", "-q", "--bare", str(origin)], env=self.environment, check=True)
+        _ = self.git("remote", "add", "origin", str(origin))
+        feature = self.root / "feature"
+        _ = self.git("worktree", "add", "-qb", "feature", str(feature), "integration")
+        tip = commit_repository(feature, "Feature", allow_empty=True, env=self.environment)
+        _ = self.git("-C", str(self.integration), "merge", "-q", "--ff-only", "feature")
+        _ = self.git("push", "-q", "origin", "main", "integration", "feature")
+        unit = fixture_member("unit", name="feature", parent=self.owner.id,
+                              worktree=staff.PresentWorktree(remote.local_machine(), feature))
+        settings_path = self.root / "production.conf"
+        _ = write_config_fixture(settings_path, "retire_command_timeout_seconds=5\n")
+        settings = conf.read(settings_path)
+        retiring = unit_retirement.RetiringUnit(production_doc.read_production(self.owner), unit.name, feature, "feature", unit)
+        hidden = f"refs/rescue/discarded/feature/{tip[:12]}"
+        with (redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()) as output,
+              patch.object(finished_output, "submit_unused_folder_sweep")):
+            checked = shutdown.retirement_check(retiring, settings=settings)
+            with patch.object(worktrees, "check_discard_ref", side_effect=worktree_records.Refused(1, "TEST copy fault")):
+                self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings),
+                                 ["TEST copy fault"])
+            self.assertTrue(feature.is_dir())
+            self.assertEqual(self.git("rev-parse", "refs/heads/feature").strip(), tip)
+            self.assertTrue(self.git("ls-remote", "--heads", "origin", "feature"))
+            self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings), [])
+        self.assertFalse(feature.exists())
+        self.assertEqual(self.git("branch", "--list", "feature"), "")
+        self.assertEqual(self.git("ls-remote", "--heads", "origin", "feature"), "")
+        self.assertEqual(self.git("rev-parse", hidden).strip(), tip)
+        self.assertIn(f"{hidden}: git push origin {tip}:refs/heads/feature", output.getvalue())
 
     def test_retirement_git_keeps_the_checkout_prefix_after_its_parent_exits(self) -> None:
         tools = self.root / "retirement-git-bin"
@@ -318,13 +352,13 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         launch = """
 import sys
 from pathlib import Path
-from scripts.agents import shutdown
+from scripts.agents import unit_retirement
 from scripts.lib import build_folders, conf
 root, checkout, settings = map(Path, sys.argv[1:])
 name = build_folders.PublicationName(root, checkout)
 with build_folders.hold_publication_names((name,)):
-    shutdown.retirement_run(["git", "-C", str(root), "worktree", "remove", str(checkout)],
-                            settings=conf.read(settings))
+    unit_retirement.retirement_run(["git", "-C", str(root), "worktree", "remove", str(checkout)],
+                                   settings=conf.read(settings))
 """
         command = [sys.executable, "-c", launch, str(self.root), str(self.integration), str(settings)]
         with ExitStack() as scope:
@@ -366,7 +400,7 @@ with build_folders.hold_publication_names((name,)):
         _ = write_config_fixture(settings_path, "retire_command_timeout_seconds=5\n")
         settings = conf.read(settings_path)
         production = production_doc.read_production(parent)
-        retiring = shutdown.RetiringUnit(production, unit.name, worktree, "fixture", unit)
+        retiring = unit_retirement.RetiringUnit(production, unit.name, worktree, "fixture", unit)
         members = staff.authority_snapshot()
         saved: dict[str, object] = {"pane_only": True, "session": unit.current_session, "worktree": str(worktree),
                                     "checkout": str(self.integration), "branch": "fixture",
@@ -407,7 +441,7 @@ with build_folders.hold_publication_names((name,)):
             moved.append((keeper, item))
         with patch.object(shutdown, "run_retirement_cleanup", return_value=shutdown.RetirementResult.COMPLETE):
             result = shutdown.retire_local_unit(retiring, settings=settings, record=members,
-                                                saved=shutdown.saved_retirement(unit))
+                                                saved=unit_retirement.saved_retirement(unit))
         self.assertIs(result, shutdown.RetirementResult.COMPLETE)
         self.assertIsNone(staff.by_id(unit.id))
         for keeper, item in moved:
@@ -616,6 +650,7 @@ class PauseWorkersTests(StaffTestCase):
         processes = world.foreground.copy()
 
         with (patch.object(shutdown, "other_machine", return_value="mac"),
+              patch.object(unit_retirement, "other_machine", return_value="mac"),
               patch.object(herdr, "reboot_lock", side_effect=ExitStack),
               patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (123,))),
               patch.object(restart, "stop_row", side_effect=world.stop),
@@ -712,11 +747,13 @@ class PauseWorkersTests(StaffTestCase):
         def peer(arguments: list[str]) -> tuple[int, str]:
             self.assertEqual(arguments, ["_keep-workers-check", str(director.id), str(director.current_session)])
             with (patch.object(shutdown, "local_machine", return_value="mac"),
+                  patch.object(unit_retirement, "local_machine", return_value="mac"),
                   patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (123,))),
                   redirect_stdout(io.StringIO()) as reply):
                 return shutdown.main(arguments), reply.getvalue().strip()
 
         with (patch.object(shutdown, "local_machine", return_value="natedev"),
+              patch.object(unit_retirement, "local_machine", return_value="natedev"),
               patch.object(shutdown, "run_remote", side_effect=peer) as check_peer,
               patch.object(shutdown, "_message") as send,
               patch.object(stop_resume, "stop_unit_workers") as stop,
@@ -741,7 +778,9 @@ class PauseWorkersTests(StaffTestCase):
         world.add(director, "w1:p0")
         world.add(child, "w1:p1")
         with (patch.object(shutdown, "local_machine", return_value="natedev"),
+              patch.object(unit_retirement, "local_machine", return_value="natedev"),
               patch.object(shutdown, "other_machine", return_value="mac"),
+              patch.object(unit_retirement, "other_machine", return_value="mac"),
               patch.object(herdr, "reboot_lock", side_effect=ExitStack),
               patch.object(restart, "stop_row", side_effect=world.stop),
               patch.object(shutdown, "_message", return_value={"kind": "sent"}),
@@ -966,10 +1005,10 @@ class ProfileResumeTests(StaffTestCase):
         with patch.object(testing_folders, "run_environment", return_value=environment):
             super().setUp()
 
-    def private_pane_move(self) -> PaneWorkerMoveTests:
+    def private_pane_move(self, *, test_roles: bool = True) -> PaneWorkerMoveTests:
         from scripts.agents.test_set_model import set_up_pane_move
 
-        fixture = set_up_pane_move(self, self.root / "move-templates")
+        fixture = set_up_pane_move(self, self.root / "move-templates", test_roles=test_roles)
         config = fixture.root / "conf"
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(config / "models.conf"),
@@ -978,6 +1017,21 @@ class ProfileResumeTests(StaffTestCase):
 
     def test_resume_publishes_the_staged_profile_before_starting_a_worker(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=False)
+
+    def test_live_worker_resume_publishes_the_staged_profile(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True)
+
+    def test_live_worker_publishes_before_parent_restore(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True, route="parent")
+
+    def test_live_worker_publishes_before_forward_to_mac(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True, route="mac")
+
+    def test_live_worker_publishes_on_the_mac_after_forward(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True, route="mac", remote_receipt=True)
+
+    def test_live_worker_resume_keeps_the_published_profile(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True, pending=False)
 
     def test_resume_refuses_a_legacy_pilot_receipt_without_a_registry(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=True)
@@ -1006,17 +1060,18 @@ class ProfileResumeTests(StaffTestCase):
                 start.assert_not_called()
 
     def assert_resume_publishes_the_staged_profile(self, *, legacy_group: bool, alternate_registry: bool = False,
-                                                  remote_receipt: bool = False) -> None:
+                                                  remote_receipt: bool = False, live: bool = False,
+                                                  pending: bool = True, route: str = "local") -> None:
         from datetime import datetime, timezone
 
-        from scripts.accounts import accounts, moves, role_map
+        from scripts.accounts import accounts, moves, next_moves, role_map
         from scripts.accounts.test_moves import ProfileWorkerGroupTests
         from scripts.agents.test_set_model import set_fixture_test_route
         from scripts.agents import member_launch
         from scripts.lib import models_registry
 
-        fixture = self.private_pane_move()
-        member = fixture.worker("i1716-fixture-paused-publication", live=False)
+        fixture = self.private_pane_move(test_roles=not live)
+        member = fixture.worker("live-paused-publication" if live else "i1716-fixture-paused-publication", live=False)
         fixture.dispatch(member, status="completed")
         registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
         at = datetime.now(timezone.utc).isoformat()
@@ -1024,25 +1079,36 @@ class ProfileResumeTests(StaffTestCase):
         _ = checked_groups_file(role_map.groups_file())
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
         set_fixture_test_route(fixture.root / "home", claude="claude2")
-        self.assertTrue(moves.pin_member(member.id, "showrunners", "claude2", test_pin=True))
+        self.assertTrue(moves.pin_member(member.id, "showrunners", "claude2", test_member=not live))
         scope = (moves.ProfileMoveScope("impl") if legacy_group else
                  moves.ProfileMoveScope("worker", member.name if alternate_registry else member.id))
         if legacy_group or alternate_registry:
             _ = cast(object, self.enterContext(patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})))
         target = moves.ProfileMoveTarget("sonnet", "medium", "claude2")
         request = "paused-profile-resume-fixture"
+        if live:
+            reason = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "fixture")
+            capacity = accounts.ProfileAccountCapacity("claude2", (reason,))
+            _ = self.enterContext(patch.object(accounts, "profile_account_capacity", return_value=capacity))
         preview = accounts.preview_move(scope, target, request, pilot=legacy_group)
         self.assertTrue(preview["eligible"], preview)
         before = registry.read_bytes()
 
-        with patch.object(models_registry, "apply_profile_edit", side_effect=OSError("Fixture interruption.")):
-            with self.assertRaisesRegex(OSError, "Fixture interruption"):
-                _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=legacy_group)
-        self.assertEqual(registry.read_bytes(), before)
+        if pending:
+            with patch.object(models_registry, "apply_profile_edit", side_effect=OSError("Fixture interruption.")):
+                with self.assertRaisesRegex(OSError, "Fixture interruption"):
+                    _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=legacy_group)
+            self.assertEqual(registry.read_bytes(), before)
+        else:
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(result.exit_code, 0, result)
         marker = moves.paused_profile_publication(member.id, "showrunners")
-        assert marker is not None
-        self.assertIs(marker.action, moves.MemberPinAction.PROFILE if legacy_group else moves.MemberPinAction.MOVE)
-        self.assertEqual(marker.registry_host, role_map.ROLE_MAP_HOST)
+        if pending:
+            assert marker is not None
+            self.assertIs(marker.action, moves.MemberPinAction.PROFILE if legacy_group else moves.MemberPinAction.MOVE)
+            self.assertEqual(marker.registry_host, role_map.ROLE_MAP_HOST)
+        else:
+            self.assertIsNone(marker)
         if alternate_registry:
             saved = moves.profile_submission_for_request(request)
             assert saved is not None
@@ -1060,12 +1126,13 @@ class ProfileResumeTests(StaffTestCase):
         other_registry = self.root / "other-models.conf"
         _ = other_registry.write_bytes(before)
         if remote_receipt:
+            assert marker is not None
             groups = fixture_groups_file(fixture.root / "home")
             data = cast(dict[str, object], json.loads(groups.read_text()))
             pins = cast(dict[str, dict[str, object]], data["paused_profile_pins"])
-            pins[member.id]["registry_host"] = "registry-fixture"
+            pins[member.id]["registry_host"] = "mac"
             _ = groups.write_text(json.dumps(data))
-            marker = replace(marker, registry_host="registry-fixture")
+            marker = replace(marker, registry_host="mac")
 
         def start(_identity: str, **_options: object) -> stop_resume.ClaudeUp:
             self.assertEqual(moves.paused_profile_operation(member.id, "showrunners"), "")
@@ -1078,7 +1145,7 @@ class ProfileResumeTests(StaffTestCase):
         with (ExitStack() as stack,
               patch.object(accounts, "run_profile_on_registry_host", side_effect=AssertionError("Resume contacted a peer.")),
               patch.object(stop_resume, "member_machine", return_value=remote.local_machine()),
-              patch.object(shutdown, "unit_machine_is_local", return_value=True),
+              patch.object(unit_retirement, "unit_machine_is_local", return_value=True),
               patch.object(herdr, "reboot_lock", side_effect=ExitStack),
               patch.object(shutdown, "_paused_resume_needs_message", return_value=False),
               patch.object(stop_resume, "resume", side_effect=start) as resume,
@@ -1086,6 +1153,30 @@ class ProfileResumeTests(StaffTestCase):
               patch.object(shutdown, "_message", return_value={"kind": "accepted"}),
               patch.object(shutdown_record, "remove_started"), redirect_stdout(io.StringIO()),
               redirect_stderr(io.StringIO()) as errors):
+            if route != "local":
+                def launch(*_args: object, **_kwargs: object) -> int:
+                    if remote_receipt:
+                        self.assertEqual(registry.read_bytes(), before)
+                        with (patch.object(next_moves, "profile_registry_host", return_value="mac"),
+                              patch.object(unit_retirement, "unit_machine_is_local", return_value=True)):
+                            return shutdown.main(["resume", "--here", member.id])
+                    _ = start(member.current_session)
+                    return worker.ExitCode.OK
+
+                def machine(row: staff.StaffRow) -> str:
+                    if route == "mac":
+                        return "mac"
+                    return "" if row.id == member.id else remote.local_machine()
+
+                _ = stack.enter_context(patch.object(stop_resume, "member_machine", side_effect=machine))
+                _ = stack.enter_context(patch.object(unit_retirement, "unit_machine_is_local", return_value=route == "parent"))
+                endpoint = (worker, "restore") if route == "parent" else (shutdown, "_resume_on")
+                forwarded = stack.enter_context(patch.object(*endpoint, side_effect=launch))
+                self.assertEqual(shutdown.main(["resume", member.name]), 0, errors.getvalue())
+                forwarded.assert_called_once()
+                if remote_receipt:
+                    resume.assert_called_once()
+                return
             if alternate_registry:
                 _ = cast(object, stack.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(other_registry)})))
             if alternate_registry or legacy_group or remote_receipt:
@@ -1467,6 +1558,7 @@ class ProducerCommandsTests(unittest.TestCase):
                     case.client.rows.clear()
                     pane_record.save("agents", {})
                     receipt.unlink()
+                _ = shutdown_failures.reserve_notice_key(identity)
                 output = io.StringIO()
                 with patch.object(pane_reader, "native_process", NATIVE_PROCESS), redirect_stdout(output):
                     if failure_step:
@@ -1543,4 +1635,18 @@ class ProducerCommandsTests(unittest.TestCase):
                     elif target == "unrelated-unproved":
                         self.assertEqual([pane["pane_id"] for pane in case.client.panes()], ["w1:p9"])
                 self.assertEqual(staff.initial_snapshot().rows, expected)
+                # A refused removal keeps the record of the failed start.
+                self.assertEqual(shutdown_failures.any_active(), target == "current")
                 case.doCleanups()
+
+    def test_remove_stray_deletes_only_a_leftover_failed_start_record(self) -> None:
+        _ = self.world()
+        identity, other = fixture_runtime_id("stray"), fixture_runtime_id("other")
+        for session in (identity, other):
+            _ = shutdown_failures.reserve_notice_key(session)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(shutdown.remove_stray_producer("alpha", identity), 0)
+            self.assertEqual(shutdown.remove_stray_producer("alpha", identity), 0)
+        self.assertEqual(output.getvalue().splitlines(),
+                         [f"{identity}: removed the record of its failed start", f"{identity}: unchanged"])
+        self.assertIsInstance(shutdown_failures.active(other), shutdown_failures.ActiveRestartFailure)

@@ -74,14 +74,14 @@ class DetachRunTests(unittest.TestCase):
     """List 1079: a run that a Claude session typed lives through a stop of the session."""
 
     def detach(self, environment: dict[str, str], *, typed: bool = True,
-               status: int = 0) -> tuple[int | None, mock.MagicMock, str]:
+               status: int = 0, options: tuple[str, ...] = ()) -> tuple[int | None, mock.MagicMock, str]:
         base = {"UNIT_DETACHED_RUN": "", "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-session"}
         with (mock.patch.dict(os.environ, base | environment),
               mock.patch.object(session_call, "typed_by_session", return_value=typed),
               mock.patch.object(subprocess, "run",
                                 return_value=subprocess.CompletedProcess([], status)) as started,
               redirect_stderr(io.StringIO()) as errors):
-            result = copies.detach_run(["run", "--commit", "abc", "--", "gate.py"])
+            result = copies.detach_run(["run", "--commit", "abc", *options, "--", "gate.py"])
         return result, started, errors.getvalue()
 
     def test_a_typed_claude_run_starts_under_detached_runs_and_ends_the_call(self) -> None:
@@ -94,6 +94,14 @@ class DetachRunTests(unittest.TestCase):
         separator = arguments.index("--", 5)
         self.assertTrue(arguments[separator + 2].endswith("scripts/copies/copies.py"))
         self.assertEqual(arguments[separator + 3:], ["run", "--commit", "abc", "--", "gate.py"])
+
+    def test_detach_keeps_replacement_ids_only_in_the_command(self) -> None:
+        options = ("--replace", "11:22", "--replace", "33:44")
+        result, started, _ = self.detach({}, options=options)
+        self.assertEqual(result, 0)
+        arguments = cast(list[str], started.call_args.args[0])
+        self.assertEqual(arguments[4], "copies.py run --commit abc -- gate.py")
+        self.assertEqual(arguments[-6:], [*options, "--", "gate.py"])
 
     def test_a_run_stays_attached_when_it_is_detached_codex_or_not_typed(self) -> None:
         for name, environment, typed in (("already detached", {"UNIT_DETACHED_RUN": "1"}, True),
@@ -1064,7 +1072,7 @@ class RunCopyTests(unittest.TestCase):
                 handoff.assert_called_once()
                 self.assertEqual(result, 0)
 
-    def test_replace_gives_each_run_id_to_the_first_step_and_refuses_a_bad_id_or_a_verify_run(self) -> None:
+    def test_replace_gives_each_run_id_to_the_first_step_and_refuses_a_bad_id(self) -> None:
         tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
         command = ["python3", "scripts/production/gate.py", "--affected"]
         replaced: list[tuple[RunIdentity, ...]] = []
@@ -1078,8 +1086,7 @@ class RunCopyTests(unittest.TestCase):
             yield copies.AdmittedCommandCopy(tree, admitted)
 
         cases = ((("--replace", "11:22", "--replace", "33:44"), command, ""),
-                 (("--replace", "11",), command, "--replace 11 is not a run id"),
-                 (("--replace", "11:22"), ["verify.sh", "check"], "--replace takes a gate or program run"))
+                 (("--replace", "11",), command, "--replace 11 is not a run id"))
         for options, run_command, refusal in cases:
             with self.subTest(options=options, command=run_command[0]), redirect_stderr(io.StringIO()) as errors, \
                  mock.patch.object(copies, "caller_owner", return_value="fixture"), \
@@ -1093,6 +1100,21 @@ class RunCopyTests(unittest.TestCase):
             else:
                 self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
         self.assertEqual(replaced, [(RunIdentity(11, "22"), RunIdentity(33, "44"))])
+
+    def test_replace_passes_both_ids_to_verify(self) -> None:
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        options = ["--replace", "11:22", "--replace", "33:44"]
+        command = ["verify.sh", "check"]
+        with (redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(copies, "caller_owner", return_value="fixture"),
+              mock.patch.object(copies, "requested_source", return_value=nullcontext(tree)),
+              mock.patch.object(copies, "copy_source", return_value=tree),
+              mock.patch.object(build_folders, "build_folder_lock_fd", return_value=4),
+              mock.patch.object(copies, "launch_command", return_value=subprocess.CompletedProcess(command, 0)) as launch,
+              mock.patch.object(copies, "finish_copy_result", return_value=0)):
+            self.assertEqual(copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--item", "L2467",
+                                          *options, "--", *command]), 0, errors.getvalue())
+        self.assertEqual(launch.call_args.args[0], command + options)
 
 
 @final

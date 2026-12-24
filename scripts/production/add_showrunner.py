@@ -44,7 +44,7 @@ from scripts.herdr import herdr_types
 from scripts.lib import conf, models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.agents.remote import local_machine
-from scripts.agents import member_launch
+from scripts.agents import code_mode, member_launch
 from scripts.production.staff_sources import ensure_staff_showrunner as ensure_staff_showrunner
 
 from scripts.production import showrunners
@@ -62,6 +62,21 @@ SESSION_NOT_READY = 3
 
 
 @dataclass(frozen=True)
+class CallerParent:
+    """Use the session that runs the script."""
+
+
+@dataclass(frozen=True)
+class StaffParent:
+    name: str
+    retry: str
+
+
+CALLER = CallerParent()
+type Parent = CallerParent | StaffParent
+
+
+@dataclass(frozen=True)
 class EndingUnitTab:
     """The unit's tab that closes before the child's showrunner starts."""
 
@@ -75,6 +90,7 @@ class NoEndingTab:
 
 EndingTab = EndingUnitTab | NoEndingTab
 NO_ENDING_TAB = NoEndingTab()
+NO_CODE_MODE = staff.NoCodeMode()
 
 
 @dataclass(frozen=True)
@@ -197,7 +213,10 @@ def checked(child: ProductionDocument, caller: str | staff.StaffRow, ending: End
 
 
 def herdr_tab_open(name: str, ending: EndingTab) -> bool:
-    """Find the showrunner's native pane or retained shell after the ending pane closes."""
+    """Find the showrunner's native pane or retained shell after the ending pane closes.
+
+    The unit in the ending pane becomes this showrunner, so its other retained shells count too.
+    """
     shared = herdr.shared_session()
     if not any(session["name"] == shared for session in herdr.live_sessions()):
         return False
@@ -205,11 +224,16 @@ def herdr_tab_open(name: str, ending: EndingTab) -> bool:
     record = staff.initial_snapshot()
     entries = pane_launch.read(pane_launch.record_directory() / f"{shared}.json")
     references = pane_launch.named_references(name, record, entries)
-    return any(not isinstance(ending, EndingUnitTab) or pane["pane_id"] != ending.pane_id
-               for reference in references
-               if isinstance(reference, pane_launch.NativeLaunchReference)
-               or (owner := record.by_id(reference.id)) is not None and development_roles.base_kind(owner.kind) == "showrunner"
-               for pane in pane_launch.reference_panes(reference, record, client, entries))
+    showrunner = {reference for reference in references
+                  if isinstance(reference, pane_launch.NativeLaunchReference)
+                  or (owner := record.by_id(reference.id)) is not None and development_roles.base_kind(owner.kind) == "showrunner"}
+    panes: list[dict[str, object]] = [dict(pane) for pane in client.panes()]
+    if isinstance(ending, EndingUnitTab):
+        ends = [pane for pane in panes if pane["pane_id"] == ending.pane_id]
+        showrunner.update(pane_launch.StaffLaunchReference(owner) for owner in client.scan_row_panes(record, ends).found)
+        panes = [pane for pane in panes if pane["pane_id"] != ending.pane_id]
+    evidence = pane_launch.NativePaneEvidence(panes, client.scan_row_panes(record, panes))
+    return any(pane_launch.reference_panes(reference, record, client, entries, evidence=evidence) for reference in showrunner)
 
 
 def account_directory(selected: ClaudeLaunchAccount) -> Path:
@@ -281,7 +305,8 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
            test_role: bool = False, receipt_caller: str = "",
            bind_recipient: Callable[[herdr.ClaimedPromptRecipient], None] | None = None,
            before_type: Callable[[], None] | None = None,
-           opening_receipt: herdr.PromptSubmitted | None = None) -> herdr.PromptSubmitOutcome:
+           opening_receipt: herdr.PromptSubmitted | None = None,
+           mode: staff.CodeMode | staff.NoCodeMode = NO_CODE_MODE) -> herdr.PromptSubmitOutcome:
     """Start once and prove the opening prompt reached this showrunner's transcript."""
     from scripts.accounts import accounts
     from scripts.message import sessions
@@ -340,7 +365,8 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     configured = (member_launch.ConfiguredLaunch(accounts.numbered_account_label(selected.label, "claude"),
                     member_launch.ModelId(profile.settings.model), member_launch.Effort(profile.settings.effort), selected.dir)
                   if profile is not None else
-                  member_launch.configured_launch(owner.id) if owner is not None and development_roles.base_kind(owner.kind) == "showrunner"
+                  member_launch.configured_launch(owner.id, resume_family="claude" if resuming else "assigned")
+                  if owner is not None and development_roles.base_kind(owner.kind) == "showrunner"
                   else member_launch.director_launch("showrunner", test_role=test_role))
     if (model and model != configured.model) or (effort and effort != configured.effort):
         print(f"{child.name}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
@@ -351,13 +377,15 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     from scripts.agents.launch_names import LaunchNames
 
     name = LaunchNames.read().name(session_id, child.name)
-    arguments.extend(["--remote-control", name, "-n", name,
+    arguments.extend([*code_mode.launch_form(mode, name, remote_control=True),
                       *models_registry.compact_window_arguments("showrunner", configuration=configuration,
                           instance=child.name),
                       "--settings", '{"disableAgentView": true}'])
     environment = {"ENABLE_TOOL_SEARCH": "true"}
     environment.update(named_account_environment(selected.dir))
     environment.update(retained_environment)
+    environment = code_mode.launch_environment(mode, environment)
+    code_mode.ensure_launch(environment)
     host = herdr.shared_session()
     _ = herdr.start_server(host, 90_000)
     launched = herdr.launch_agent(host, child.name, name, str(cwd),
@@ -412,7 +440,7 @@ def showrunner_appeared(production_name: str) -> bool:
 
 
 
-def _main(argv: list[str]) -> int:
+def _main(argv: list[str], parent_source: Parent) -> int:
     parser = argparse.ArgumentParser(description="Start and attach a child showrunner in herdr. "
                                      + "A test producer can start a root showrunner.")
     _ = parser.add_argument("--production", required=True)
@@ -433,7 +461,7 @@ def _main(argv: list[str]) -> int:
     model, effort = cast(str, args.model), cast(str, args.effort)
     if bool(model) != bool(effort):
         parser.error("--model and --effort go together")
-    caller = showrunners.own_name()
+    caller = parent_source.name if isinstance(parent_source, StaffParent) else showrunners.own_name()
     try:
         from scripts.accounts import accounts
 
@@ -467,6 +495,8 @@ def _main(argv: list[str]) -> int:
         test_role = role_owner is not None and development_roles.is_test_kind(role_owner.kind)
         profile = showrunner_profile(child.name, owner, record, configuration)
         family = profile.settings.kind
+        mode = (code_mode.start_mode("showrunner", configuration) if family == "claude" and resume is None
+                else NO_CODE_MODE)
         if family == "codex":
             if cast(str, args.config_dir):
                 raise Refusal("a Codex showrunner uses the numbered workers account")
@@ -617,6 +647,8 @@ def _main(argv: list[str]) -> int:
         try:
             admitted = ensure_staff_showrunner(child, receipt_caller, runtime_id=native)
             _ = staff.publish_owner(admitted, native, family, local_machine(), started_at=identity.started_at)
+            if isinstance(mode, staff.CodeMode):
+                _ = staff.set_code_mode(admitted.id)
         finally:
             admitted = staff.initial_snapshot().by_current_session(native)
             if admitted is not None:
@@ -645,15 +677,15 @@ def _main(argv: list[str]) -> int:
                         place.pane, herdr.OpeningPrompt(prompt, transcript, may_type=False), identity.started_at, 90_000)
         else:
             launch_options: ShowrunnerLaunchOptions = {"test_role": True} if test_role else {}
-            if producer is not None:
-                launch_options["receipt_caller"] = producer.id
+            if producer is not None or isinstance(parent_source, StaffParent):
+                launch_options["receipt_caller"] = receipt_caller
             if (owner is not None and development_roles.is_test_kind(owner.kind)
                     and isinstance(owner.run, staff.OpenRun) and owner.current_session == identity.session_id):
                 launch_options["retained_owner"] = owner
             outcome = launch(child, model, effort, resume, where, selected,
                              identity=identity, before_prompt=published, configuration=configuration, profile=profile,
                              bind_recipient=bind_recipient, before_type=remember_attempt, opening_receipt=opening_receipt,
-                             **launch_options)
+                             mode=mode, **launch_options)
         if recorded_attempt and outcome.state == "not_sent":
             write_attempt(False)
     except herdr.AgentNotReady as error:
@@ -676,8 +708,8 @@ def _main(argv: list[str]) -> int:
     print(f"started {child.name}: {attach}")
     if producer is not None:
         return 0
-    later = (f"Its session is still running: look at it with `{attach}`, then run "
-             + f"`showrunners.py attach {child.name} {caller}` once it has an update timer.")
+    retry = parent_source.retry if isinstance(parent_source, StaffParent) else f"showrunners.py attach {child.name} {caller}"
+    later = f"Its session is still running: look at it with `{attach}`, then run `{retry}` once it has an update timer."
     try:
         appeared = showrunner_appeared(child.name)
     except OSError as error:
@@ -686,17 +718,13 @@ def _main(argv: list[str]) -> int:
     if not appeared:
         print(f"{child.name} has no running showrunner after {WAIT_S:g} s, so it is not attached. {later}")
         return 1
-    # A resumed child keeps the parent recorded for its stable staff id.
-    if showrunner_tree.parent_of(child.name) == caller:
-        print(f"{child.name} already reports to {caller}")
-        return 0
     return showrunners.main(["attach", child.name, caller])
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], *, parent: Parent = CALLER) -> int:
     def run() -> int:
         with staff.operation():
-            return _main(argv)
+            return _main(argv, parent)
     return staff.cli_result(run)
 
 

@@ -44,12 +44,13 @@ For a console page change, name `docs/console_pages.md` in the prompt.
    Run other long commands with
    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --label "<what>" -- <command>`.
    For Python test runs, pass `--kind python-tests` before `--`.
-   To limit memory, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
+   Background commands have an 8 GiB limit (`command.memory_max_gib`) that `systemd-run` can only reduce, so use `/build:hand_made` for more memory.
+   To set a smaller limit, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
    Include `--collect` in each `systemd-run` command that starts a transient unit.
    A successful start returns at once with the run, its pid and its log.
    Exit 3 means the caller has no registered worker route; run attached only for that exit.
    Keep working if you have other work; otherwise end your turn. The result
-   (pass or fail, exit code, log path, last lines) arrives as your next
+   (verdict, exit code or memory limit, log path, last lines) arrives as your next
    message, also after an account move or a stop. Never poll, sleep, call
    `wait`, loop on a status file, or post a waiting status.
    The run's record and log stay until your pass ends; then they are deleted.

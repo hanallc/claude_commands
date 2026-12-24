@@ -2105,7 +2105,7 @@ class ChangePageTests(unittest.TestCase):
         self.root = self.temporary / "snapshots"
         configuration = self.temporary / "config"
         configuration.mkdir()
-        for stem in ("change_review", "models", "nix_env", "notify", "the_list"):
+        for stem in ("change_review", "models", "nix_env", "notify", "send", "the_list"):
             _ = write_config_fixture(configuration / f'{stem}.conf')
         _ = write_config_fixture(configuration / "statusline.conf",
                                  f'role.showrunner=#a379fd\nrebuild.cache={self.temporary / "rebuild-cache"}\n')
@@ -2870,12 +2870,23 @@ class ChangePageTests(unittest.TestCase):
                     self.assertEqual(run.call_count, 2)
                     self.assertIn("Change review delivery needs attention", str(run.call_args))
 
+    def test_a_window_skip_with_a_failed_copy_keeps_the_words_unconfirmed(self) -> None:
+        output = "SKIPPED: key 'review:test' last sent to person inside its window\nSEND_NOT_ARRIVED: copy limit"
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, "")):
+            outcome, _ = change_page.console_words_outcome("session:fixture", "fixture", "Words", "review:test", "person")
+        self.assertIsInstance(outcome, change_page.UnprovedDelivery)
+
     def test_queued_and_unconfirmed_sends_do_not_confirm_delivery(self) -> None:
         from scripts.review_links import delivery_stops
 
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         status = change_page.DeliveryStatus(self.root)
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                  ["send.py"], 0, "SENT: delivered\nSEND_NOT_ARRIVED: the first copy expired", ""))):
+            self.assertIsInstance(change_page.send_to_staff(
+                runner.id, "fixture", "Saved answer", key="review:replacement"), change_page.DeliveryConfirmed)
         for code, output in ((0, "KEPT: sender holds the message"), (1, "QUEUED: recipient absent"), (5, "PENDING: delivery unconfirmed")):
             with self.subTest(output=output):
                 result = subprocess.CompletedProcess([], code, output, "")
@@ -2901,6 +2912,14 @@ class ChangePageTests(unittest.TestCase):
                         self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.NoFailedDelivery)
                         stop.assert_not_called()
                 self.assert_record_cleared()
+
+        ended = subprocess.CompletedProcess([], 6, "RETRY: waiting\nSEND_NOT_ARRIVED: No receipt.", "")
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=ended) as run):
+            attempt = status.begin(self.page, "C1", "verdict", recipients=(runner.id,))
+            delivery = change_page.MessageDelivery(self.page, "C1", (runner.id,), "Saved answer", attempt, (runner.id,))
+            self.assertIsInstance(change_page.deliver_with_outcome(delivery, status), change_page.DeliveryUnconfirmed)
+            run.assert_called_once()
 
     def test_console_words_pass_a_review_hold_and_a_kept_send_is_not_delivered(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
@@ -2937,16 +2956,29 @@ class ChangePageTests(unittest.TestCase):
         assert runner is not None
         refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        key = f"review:{uuid4().hex}"
+        path = state / limit_stops.RECORD_NAME
+        sent = subprocess.CompletedProcess([], 0, "SENT: accepted", "")
+        unproved = subprocess.CompletedProcess([], 0, "", "")
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}),
               patch.object(change_page, "send_message", wraps=SEND_MESSAGE) as send,
-              patch.object(subprocess, "run", return_value=refused)):
-            _ = change_page.send_once("fixture", (runner.id, runner.id), "Saved answer", key="review:fixture")
-        send.assert_called_once()
-        # List 1124: the limit that stopped the send writes one line to the shared stop record.
-        line, = (state / limit_stops.RECORD_NAME).read_text(encoding="utf-8").splitlines()
-        stop = cast(dict[str, object], json.loads(line))
-        self.assertEqual((stop["limit"], stop["value"], stop["work"], stop["count"]),
-                         ("review_links.conf delivery_tries", 1, "Review delivery review:fixture", 1))
+              patch.object(subprocess, "run", return_value=refused) as transport):
+            _ = change_page.send_once("fixture", (runner.id, runner.id), "Saved answer", key=key)
+            send.assert_called_once()
+            line, = path.read_text(encoding="utf-8").splitlines()
+            stop = cast(dict[str, object], json.loads(line))
+            self.assertEqual((stop["limit"], stop["value"], stop["work"], stop["count"]),
+                             ("review_links.conf delivery_tries", 1, f"Review delivery {key}", 1))
+            for delivery_key, recipient, result, count in (
+                    (key, runner.id, refused, 1), (key, runner.id, unproved, 1), (key, runner.id, refused, 1),
+                    (key, self.unit.id, refused, 2),
+                    (key, runner.id, sent, 2), (key, self.unit.id, refused, 2),
+                    (key, runner.id, refused, 3), (key + "-other", runner.id, refused, 4)):
+                with self.subTest(key=delivery_key, recipient=recipient, result=result.returncode, count=count):
+                    transport.return_value = result
+                    failures = change_page.send_once("fixture", (recipient,), "Saved answer", key=delivery_key)
+                    self.assertEqual(len(failures), int(result is refused))
+                    self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()), count)
 
     def test_a_busy_key_or_a_missing_header_alerts_after_the_last_try(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
@@ -4124,6 +4156,18 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn(delivery.message, cast(str, second.args[2]))
                 self.assertEqual(status.closeout_fields(self.page, delivery.row).get("pending_alerts"), [])
 
+    def test_a_repeated_studio_failure_keeps_one_pending_alert(self) -> None:
+        owner = fixture_member("unit", name="offline-unit", parent=showrunners.owner_for("page-owner").id)
+        status = change_page.DeliveryStatus(self.root)
+        failures = [change_page.DeliveryFailure(owner.id, "Offline")]
+        with patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")):
+            for attempt in ("first", "second", "first"):
+                delivery = change_page.MessageDelivery(self.page, "C1/Studio/repeat", (owner.id,), "Saved words.", attempt)
+                self.assertEqual(status.alert_studio_failure(delivery, failures, 3), ())
+        pending = status.closeout_fields(self.page, "C1/Studio/repeat").get("pending_alerts", [])
+        self.assertEqual(len(pending), 2)
+        self.assertEqual(len({alert.get("key") for alert in pending}), 2)
+
     def test_studio_alert_without_a_route_records_the_case_in_the_service_journal(self) -> None:
         owner = fixture_member("producer", name="offline-producer")
         _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=backup-alerts\n")
@@ -5230,7 +5274,7 @@ class ChangePageTests(unittest.TestCase):
             for render in renderers:
                 with self.subTest(height=height, render=render), patch.object(conf, "read", wraps=conf.read) as read:
                     content = render().decode()
-                    self.assertIn(f'<textarea id="feedback-C1" name="feedback" rows="{height}">\n</textarea>', content)
+                    self.assertRegex(content, rf'<textarea (?:data-[a-z-]+ )*id="feedback-C1" name="feedback" rows="{height}">\n</textarea>')
                     self.assertIn('label,textarea{display:block}', content)
                     self.assertIn('resize:vertical', content)
                     self.assertEqual(sum(call.args == ("review_links",) for call in read.call_args_list), 1)
@@ -6000,7 +6044,8 @@ class ChangePageTests(unittest.TestCase):
    let sent;
    window.fetch=async(url,request)=>{
     if(request.method!=='POST') return {headers:new Headers(),ok:false};
-    sent=request.body;return {headers:new Headers(),ok:true,json:async()=>({answer:outcome})};
+    if(String(url).endsWith('/confirm')) return Response.json({});
+    sent=new URLSearchParams(request.body);return Response.json({answer:outcome});
    };
    return ()=>sent;
   };
@@ -6109,7 +6154,10 @@ class ChangePageTests(unittest.TestCase):
      ['validate','Check the number'],['question','Which number?'],['feedback','Use larger numbers']]){
     for(const row of rows){row.dataset.pending='true';const form=row.querySelector('form');if(form) form.hidden=false;}
     navigate();check(current!==null,'the card exists before '+outcome+' with filter '+tab);
-    const row=current,form=row.querySelector('form');form.querySelector('textarea').value=comment;
+    const row=current,form=row.querySelector('form'),box=form.querySelector('textarea');
+    box.value=comment;box.dispatchEvent(new Event('input',{bubbles:true}));
+    for(const action of form.querySelectorAll('button[value="question"],button[value="feedback"]'))
+     check(action.disabled===!comment,'Question and feedback require words.');
     const sent=stubSave(outcome);
     await save(row,form,outcome);
     check(sent().get('outcome')===outcome && sent().get('feedback')===comment,outcome+' sends the shared field');
@@ -6122,18 +6170,19 @@ class ChangePageTests(unittest.TestCase):
    navigate();const row=current,form=row.querySelector('form'),field=form.querySelector('textarea');
    field.value='Keep <these> words';
    let answer;
-   window.fetch=()=>new Promise(resolve=>{answer=resolve;});
+   window.fetch=url=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) :
+    new Promise(resolve=>{answer=resolve;});
    const saving=save(row,form,'not works');
    check(current!==row && row.dataset.pending==='false','Does not work shows the next change before the server answers');
    check(saveNotice.hidden && !saveNotice.textContent,'The pending review shows no action status.');
    const shown=current;
-   answer({headers:new Headers(),ok:false,json:async()=>({reason:'Fixture save failed.'})});await saving;
+   answer(Response.json({reason:'Fixture save failed.'},{status:400}));await saving;
    check(current===shown,'a failed save does not move the shown change');
    check(row.dataset.pending==='true' && !form.hidden,'a failed save puts the change back in the list');
    check(field.value==='Keep <these> words','failed save keeps the text');
-   check(row.querySelector('[data-save-state]').textContent==='Not saved: Fixture save failed.','failed save shows the reason');
+   check(row.querySelector('[data-save-state]').textContent==='Fixture save failed.','failed save shows the reason');
    check(row.dataset.shown && [row.querySelector('h1').textContent, row.querySelector('.change-details dd')?.textContent].includes(row.dataset.shown),'the notice uses the item number or title the card shows');
-   check(saveNotice.textContent==='Not saved: '+row.dataset.shown+'. Fixture save failed. Open it','the notice names the change that was not saved');
+   check(saveNotice.textContent===row.dataset.shown+'. Fixture save failed. Open it','the notice names the change that was not saved');
    saveNotice.querySelector('button').click();
    check(current===row && saveNotice.hidden,'Open it shows the change again');
    for(const row of rows) row.dataset.pending='false';
@@ -6238,7 +6287,7 @@ class ChangePageTests(unittest.TestCase):
   if(String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
   if(request.method!=='POST') return new Promise(()=>{});
   const held=new Headers(request.headers).get('X-Undo-Hold');
-  posts.push([request.body.get('outcome'),held]);
+  posts.push([new URLSearchParams(request.body).get('outcome'),held]);
   if(held==='1') return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   return Response.json({answer:''});
  };
@@ -6281,7 +6330,8 @@ class ChangePageTests(unittest.TestCase):
    const row=current,form=row.querySelector('form'),field=form.elements.feedback;
    field.value='Keep my words.';
    let reply;
-   window.fetch=()=>new Promise(resolve=>{reply=resolve;});
+   window.fetch=url=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) :
+    new Promise(resolve=>{reply=resolve;});
    const saving=save(row,form,action);
    if(current===row || waiting().includes(row)) failures.push(action+' did not advance at once.');
    await motion.settled();
@@ -6290,7 +6340,7 @@ class ChangePageTests(unittest.TestCase):
    if(current!==row) saveNotice.querySelector('button').click();
    await motion.settled();
    if(current!==row || row.hidden || form.hidden || !waiting().includes(row) ||
-      field.value!=='Keep my words.' || row.querySelector('[data-save-state]').textContent!=='Not saved: Try again.')
+      field.value!=='Keep my words.' || row.querySelector('[data-save-state]').textContent!=='Try again.')
     failures.push(action+' did not restore the card, words and reason.');
   }
  }catch(error){failures.push(String(error));}
@@ -6392,7 +6442,7 @@ class ChangePageTests(unittest.TestCase):
  const row=current,form=row.querySelector('form');
  window.fetch=async(url,options)=>{
   if(String(url).endsWith('/undo')) return Response.json({outcome:'already sent'},{status:409});
-  if(String(url).startsWith('/send-hold/')) return Response.json({answer:''});
+  if(String(url).startsWith('/send-hold/')) return Response.json({answer:''},{headers:{'X-Send-Hold-Outcome':'result'}});
   return respond(url,options);
  };
  try{
@@ -6419,7 +6469,12 @@ class ChangePageTests(unittest.TestCase):
  const failures=[],realFetch=window.fetch.bind(window),row=current,form=row.querySelector('form');
  let reply,release;
  const response=new Promise(resolve=>{release=resolve;});
- window.fetch=async(url,options={})=>options.method==='POST' ? (reply=options.body,response) : realFetch(url,options);
+ window.fetch=async(url,options={})=>{
+  if(options.method!=='POST') return realFetch(url,options);
+  if(String(url).endsWith('/confirm')) return Response.json({});
+  reply=new URLSearchParams(options.body);
+  return response;
+ };
  const skipping=save(row,form,'skip');
  if(current!==null || waiting().length) failures.push('Skip hides the last question while it saves.');
  release(Response.json({answer:''}));
@@ -6789,7 +6844,8 @@ class ChangePageTests(unittest.TestCase):
         _ = (feature_log.state_dir() / "proposals/page-owner/C1.json").write_text("{", encoding="utf-8")
         reply = self.request(self.page_path, self.answer())
         self.assertEqual(reply.status, 503)
-        self.assertIn("Not saved: The feature log could not be updated.", reply.body)
+        self.assertIn("The feature log could not be updated.", reply.body)
+        self.assertNotIn("Not saved", reply.body)
         self.assertEqual(self.review_list.read_bytes(), before)
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
         self.assertIn("Change review stays open", self.messages[0][2])
@@ -6824,7 +6880,8 @@ class ChangePageTests(unittest.TestCase):
         with patch.dict(feature_log.PROJECTS, {"natedev": project}):
             reply = self.request(self.page_path, self.answer())
         self.assertEqual(reply.status, 503)
-        self.assertIn("Not saved: The feature log could not be updated.", reply.body)
+        self.assertIn("The feature log could not be updated.", reply.body)
+        self.assertNotIn("Not saved", reply.body)
         self.assertEqual(self.review_list.read_bytes(), before)
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
 
@@ -7069,7 +7126,8 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(reply.status, 503)
         self.assertIn("<style>", reply.body)
         self.assertIn("<main>", reply.body)
-        self.assertIn("Not saved: The feature log could not be updated.", reply.body)
+        self.assertIn("The feature log could not be updated.", reply.body)
+        self.assertNotIn("Not saved", reply.body)
         self.assertNotIn(str(self.temporary), reply.body)
         self.assertNotIn("Traceback", reply.body)
         self.assertNotIn("feature_log:", reply.body)

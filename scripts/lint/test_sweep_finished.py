@@ -21,6 +21,7 @@ import unittest
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, chdir, nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import ClassVar, cast, override
@@ -35,7 +36,7 @@ from scripts.lib import build_copies, build_folder_lock, build_folders, conf, fi
 from scripts.lib import removal_approval, target_leftovers
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
+from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, proved_build_output
 from scripts.lint import sweep, tmp_sweep
 from scripts.message import session_send
 from scripts.lib.berth_test_support import write_unconfigured_berth
@@ -44,7 +45,7 @@ from scripts.lint.test_removal_bwrap import CANARY
 from scripts.mac_test import floor_claims
 from scripts.production import retired_units, staff
 from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file
-from scripts.worktree import finished_worktrees, worktrees
+from scripts.worktree import finished_worktrees, worktree_records, worktrees
 
 # This exceeds the highest assignable PID on Linux and macOS.
 FIRST_FIXTURE_PID = 2**22
@@ -110,6 +111,14 @@ class FinishedFolderTests(unittest.TestCase):
         _ = self.enterContext(private_mac_process_reads())
         _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
         _ = self.enterContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
+        _ = self.enterContext(proved_build_output())
+
+    def test_removal_log_reports_a_non_utf8_folder_without_stopping(self) -> None:
+        folder = os.fsdecode(b"/scratch/name-\xff")
+        with (mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.base / "log")}),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertFalse(finished_output.record_sweep_removal(folder, "ended session scratch", 42, "whole", time.time()))
+        self.assertIn(b"could not record removal of /scratch/name-\\udcff", errors.getvalue().encode())
 
     def assess(self, guard: removal_guard.RemovalGuard, path: Path,
                plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
@@ -142,6 +151,34 @@ class FinishedFolderTests(unittest.TestCase):
         with build_folders.folder_removal_lease(path, create=True):
             pass
         return source, path
+
+    def test_git_work_near_the_top_keeps_a_folder_before_its_locks_and_walks(self) -> None:
+        """List 2901: 18 folders with Git work took 240 s of a 592 s sweep, because only the last walk found it."""
+        host = conf.local_host_key_name()
+        _ = write_config_fixture(conf.path("build_folders"),
+                                 f"removal.path_templates.{host}={self.build}/<repo>/<unit>/<short>\n")
+        plain = output(self.build, "plain")
+        guard = removal_guard.read(
+            build_top=self.build, names=removal_guard.KnownNames(frozenset({"proof"}), frozenset({"unit"})),
+            mount_reader=lambda: (Path("/"), self.build))
+
+        def check(path: Path) -> int | removal_guard.Kept:
+            return finished_output.check_whole_folder(
+                guard, path, removal_guard.ListMode.PRINT_ONLY, "idle build folder", check_use=lambda path, guard: "")
+
+        for name, place, near in (("top", ".git", True), ("temporary", "tmp/templates/pair/repository/.git", True),
+                                  ("deep", "work/repository/.git", False)):
+            with self.subTest(name=name):
+                path = output(self.build, name)
+                (path / place).mkdir(parents=True)
+                with (mock.patch.object(finished_output, "form_folder_locks",
+                                        wraps=finished_output.form_folder_locks) as locks,
+                      self.assertRaisesRegex(removal_guard.ChangedEntry, "^the folder contains Git metadata$")):
+                    _ = check(path)
+                self.assertEqual(locks.called, not near)
+        (plain / "tmp/empty").mkdir(parents=True)
+        (plain / "tmp/link").symlink_to(self.build / "proof/unit/top", target_is_directory=True)
+        self.assertIsInstance(check(plain), int)
 
     def test_a_stop_signal_ends_a_folder_walk_and_the_later_steps(self) -> None:
         """List 2901: the sweep was killed 90 s after its stop signal, while it walked folders or sent notices."""
@@ -743,8 +780,9 @@ class FinishedFolderTests(unittest.TestCase):
         def idle(_path: Path, _guard: removal_guard.RemovalGuard) -> str:
             return ""
 
-        for name, reason in (("gone", finished_output.FINISHED_REASON), ("idle", "idle build folder")):
-            with self.subTest(reason=reason):
+        for name, reason in (("gone", finished_output.FINISHED_REASON), ("idle", "idle build folder"),
+                             ("retirement", finished_output.FINISHED_REASON), ("both", finished_output.FINISHED_REASON)):
+            with self.subTest(name=name, reason=reason):
                 path = output(self.build, name)
                 guard = removal_guard.read(build_top=self.build, names=names,
                                            mount_reader=lambda: (Path("/"), self.build))
@@ -757,11 +795,17 @@ class FinishedFolderTests(unittest.TestCase):
                 with isolated_staff_file(staff_file, {}):
                     _ = finished_output.check_whole_folder(guard, path, plan, reason, check_use=idle)
                     (home / "target").symlink_to(path)
-                    self.register_home(home, local_machine())
+                    if name != "retirement":
+                        self.register_home(home, local_machine())
+                    if name in ("retirement", "both"):
+                        claim = staff.RetirementCheckoutClaim("a" * 32, local_machine(), home, home)
+                        record = replace(staff.authority_snapshot(), retirement_cleanup={staff.StaffId(str(uuid4())): claim})
+                        _ = staff_file.write_text(record.encode())
                     result = finished_output.remove_listed_output(
                         plan.rows[path], guard, check_use=idle, record_delete=deleted.append,
                     )
-                self.assertEqual(result, removal_guard.Kept(finished_output.STAFF_HOME_OUTPUT))
+                expected = "an open retirement holds this output" if name == "retirement" else finished_output.STAFF_HOME_OUTPUT
+                self.assertEqual(result, removal_guard.Kept(expected))
                 self.assertEqual((path / "debug" / "output").read_text(), CANARY)
                 self.assertEqual(deleted, [])
 
@@ -899,6 +943,7 @@ class FinishedWorktreeTests(unittest.TestCase):
     def setUp(self) -> None:
         _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
         _ = self.enterContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
+        _ = self.enterContext(proved_build_output())
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktrees-"))).resolve()
         self.workspace = self.base / "worktrees"
         self.source = self.base / "source"
@@ -963,9 +1008,10 @@ class FinishedWorktreeTests(unittest.TestCase):
             lock = held.enter_context(landed.with_name("landed.lock").open("a"))
 
             def check_then_take_lock(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
-                                     keep_unstarted: bool = False) -> tuple[Path, ...]:
+                                     keep_unfinished_work: finished_worktrees.UnfinishedWorkCheck,
+                                     ) -> tuple[Path, ...]:
                 # A process takes the checkout lock after the last check and before the removal.
-                found = check(source, unit_folder, unit, snapshot, keep_unstarted=keep_unstarted)
+                found = check(source, unit_folder, unit, snapshot, keep_unfinished_work=keep_unfinished_work)
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return found
 
@@ -986,6 +1032,17 @@ class FinishedWorktreeTests(unittest.TestCase):
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(late, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def other_run(self) -> Path:
+        run = self.base / "other-run"
+        phase = run / "phases/edit"
+        phase.mkdir(parents=True)
+        _ = (phase / "worktree").write_text(str(self.workspace / "proof/unit/landed"))
+        record = Path(os.environ["STAFF_FILE"])
+        data = cast(dict[str, list[dict[str, object]]], json.loads(record.read_text()))
+        data["rows"][0]["run"] = str(run)
+        _ = record.write_text(json.dumps(data))
+        return run / "progress_history_state.json"
+
     def test_report_mode_lists_only_a_landed_worktree(self) -> None:
         printed = self.sweep("report")
         units = self.workspace / "proof/unit"
@@ -995,6 +1052,83 @@ class FinishedWorktreeTests(unittest.TestCase):
             self.assertNotIn(f"{units / name} ", printed)
         for name in (*FINISHED, *KEPT):
             self.assertTrue((units / name / ".git").exists(), name)
+
+        state = self.other_run()
+        path = units / "landed"
+        busy = f"kept {path}: an open phase or worker task uses the worktree"
+        unreadable = f"kept {path}: the phase or worker task records cannot be read"
+        listed = f"kept for a manual removal list: {path} (sweep, finished worktree)"
+        (state.parent / "phases/invalid/worktree").mkdir(parents=True)
+        command = ["assign", "--cwd", str(path)]
+        alias = self.base / "alias"
+        alias.symlink_to(units)
+        move = worktree_records.WorktreeMove(units / "former", path, "proof", "unit", "landed",
+                                             worktree_records.MoveOutput.LIVE_UNIT)
+        identity = worktree_records.FolderIdentity.read(path)
+        with mock.patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.base / "moves")}):
+            worktree_records.write_move(worktree_records.MoveJournal(
+                move, identity, identity, "", path / ".git", (), worktree_records.MoveStage.FINISHED))
+            _ = state.write_text(json.dumps({"pass": {"impl": {
+                "status": "active", "launcher_command": ["assign", "--cwd", str(alias / "former")]}}}))
+            with self.subTest(case="moved checkout under an alias"):
+                self.assertIn(busy, self.sweep("report"))
+
+        def worker(*args: str) -> str:
+            return json.dumps({"pass": {"builder": {"status": "active", "launcher_command": args}}})
+
+        for case, contents, expected in (
+            ("invalid names", '{"open_phases":[{"id":"edit"}],"work_names":[]}', unreadable),
+            ("empty name", '{"open_phases":[{"id":"edit"}],"work_names":{"edit":""}}', unreadable),
+            ("worker missing command", '{"pass":{"builder":{"status":"active"}}}', unreadable),
+            ("worker empty command", worker(), unreadable),
+            ("worker no cwd", worker("assign"), unreadable),
+            ("worker relative", worker("assign", "--cwd", "landed"), unreadable),
+            ("worker home", worker("assign", "--cwd=~/worktrees/proof/unit/landed"), busy),
+            ("open phase", '{"open_phases":[{"id":"edit"}]}', busy),
+            ("worker", json.dumps({"pass": {"impl": {"status": "active", "launcher_command": command}}}), busy),
+            ("subfolder", json.dumps({"pass": {"impl": {
+                "status": "active", "launcher_command": ["assign", f"--cwd={path}/src"]}}}), busy),
+            ("closed", json.dumps({"open_phases": [], "pass": {"impl": {
+                "status": "completed", "launcher_command": command}}}), listed),
+            ("broken", "{", unreadable),
+            ("wrong shape", '{"open_phases":{}}', unreadable),
+            ("missing phase", '{"open_phases":[{"id":"missing"}]}', listed),
+            ("invalid checkout", '{"open_phases":[{"id":"invalid"}]}', unreadable),
+        ):
+            with self.subTest(case=case):
+                _ = state.write_text(contents)
+                printed = self.sweep("report")
+                self.assertIn(expected, printed)
+                if expected == unreadable:
+                    diagnostic = f"cannot read the phase and worker task records of {state.parent}: "
+                    self.assertEqual(printed.count(diagnostic), 1)
+                    self.assertTrue(printed.partition(diagnostic)[2].splitlines()[0].strip())
+                    if case.startswith("worker"):
+                        self.assertIn("builder", printed.partition(diagnostic)[2].splitlines()[0])
+                if expected != listed:
+                    self.assertNotIn(listed, printed)
+
+        record = Path(os.environ["STAFF_FILE"])
+        rows = cast(dict[str, list[dict[str, object]]], json.loads(record.read_text()))["rows"]
+        run = rows[0].pop("run")
+        _ = state.write_text('{"open_phases":[{"id":"edit"}]}')
+        producer = {"id": str(uuid4()), "kind": "producer", "name": "retired", "parent": None,
+                    "retired_producer": "old", "run": run}
+        unit = self.base / "unit"
+        unit.mkdir()
+        _ = (unit / state.name).write_text(state.read_text())
+        for case, fields, expected in (
+            ("incomplete", {"rows": rows, "completeness": "incomplete"}, unreadable),
+            ("retained producer", {"rows": [*rows, producer]}, busy),
+            ("unknown session root", {"rows": [*rows, {**producer, "run": str(unit)}]}, unreadable),
+        ):
+            with self.subTest(case=case):
+                _ = record.write_text(json.dumps({"schema": 2, **fields}))
+                printed = self.sweep("report")
+                self.assertIn(expected, printed)
+                self.assertNotIn(listed, printed)
+                if case == "incomplete":
+                    self.assertEqual(printed.count("the staff record is incomplete"), 1)
 
     def test_remove_mode_keeps_finished_worktrees_without_proof(self) -> None:
         record = sweep.FINISHED_WORKTREE_RULE.path()
@@ -1090,19 +1224,44 @@ class FinishedWorktreeTests(unittest.TestCase):
     def test_remove_mode_keeps_a_worktree_that_became_a_unit_home_after_the_list(self) -> None:
         units = self.workspace / "proof/unit"
         listed = sweep.finished_worktree_rows
+        state = self.other_run()
+        record = Path(os.environ["STAFF_FILE"])
+        original = record.read_text()
 
         def list_then_move_home(
                 plan: removal_guard.RemovalList | removal_guard.ListMode, *,
                 scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> list[sweep.FinishedWorktree]:
             rows = listed(plan, scope=scope)
-            staff = Path(os.environ["STAFF_FILE"])
-            _ = staff.write_text(staff.read_text().replace(str(units / "home"), str(units / "landed")))
+            if adoption == "phase":
+                _ = state.write_text('{"open_phases":[{"id":"edit"}]}')
+            else:
+                _ = record.write_text(original.replace(str(units / "home"), str(units / "landed")))
             return rows
 
-        with mock.patch.object(sweep, "finished_worktree_rows", list_then_move_home):
+        for adoption in ("home", "phase"):
+            with self.subTest(adoption=adoption), mock.patch.object(sweep, "finished_worktree_rows", list_then_move_home):
+                printed = self.sweep("remove")
+                self.assertIn(f"kept {str(units / 'landed')!r}: it is no longer a finished worktree", printed)
+                self.assertTrue((units / "landed/.git").exists())
+                if adoption == "phase":
+                    self.assertNotIn("cannot read the phase and worker task records", printed)
+                    self.assertIn("an open phase or worker task uses the worktree", printed)
+            _ = record.write_text(original)
+
+        _ = state.write_text("{}")
+        hold = finished_worktrees.hold_checkout_lock
+
+        def start_worker_before_lock(path: Path) -> AbstractContextManager[None]:
+            _ = state.write_text(json.dumps({"pass": {"impl": {
+                "status": "active", "launcher_command": ["assign", "--cwd", str(path)]}}}))
+            return hold(path)
+
+        with (self.subTest(adoption="worker before lock"),
+              mock.patch.object(finished_worktrees, "hold_checkout_lock", start_worker_before_lock),
+              mock.patch.object(worktrees, "git", wraps=worktrees.git) as git):
             printed = self.sweep("remove")
-        self.assertIn(f"kept {str(units / 'landed')!r}: it is no longer a finished worktree", printed)
-        self.assertTrue((units / "landed/.git").exists())
+            self.assertFalse(any(call.args[1:3] == ("worktree", "remove") for call in git.call_args_list))
+            self.assertIn(f"kept {str(units / 'landed')!r}: an open phase or worker task uses the worktree", printed)
 
     def test_checkout_adoption_after_the_final_read_conflicts_with_removal(self) -> None:
         from scripts.worktree import worktrees
@@ -1164,6 +1323,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
     def setUp(self) -> None:
         _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
         _ = self.enterContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
+        _ = self.enterContext(proved_build_output())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-copies-"))).resolve()
         configuration = private_copy_config(self.root)
         self.settings = configuration.settings
@@ -2193,6 +2353,115 @@ class LeftoverPartProofTests(unittest.TestCase):
         self.assertEqual(records.count('"leftover part"'), 3, records)
 
 
+BUILD_OUTPUT_PROOF = """
+from pathlib import Path
+import subprocess
+import sys
+
+checkout, hold, listing, digest, *folders = sys.argv[1:]
+holders = []
+for folder in folders:
+    child = subprocess.Popen([sys.executable, "-c", hold, folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True)
+    assert child.stdout.readline() == "ready\\n"
+    holders.append(child)
+result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lib/removal_guard.py"),
+                         "remove", "--list", listing, "--sha256", digest], capture_output=True, text=True)
+for child in holders:
+    child.stdin.close()
+    child.wait(timeout=10)
+print(result.stdout, end="")
+print(result.stderr, end="", file=sys.stderr)
+raise SystemExit(result.returncode)
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class BuildOutputProofTests(unittest.TestCase):
+    """List 2828: with its proof record, the build-output kind removes the listed rows of its four reasons only."""
+
+    def sweep(self, sandbox: RemovalSandbox, *arguments: str) -> Path:
+        """Run one sweep that only lists. Give its removal list."""
+        result = sandbox.script("scripts/lint/sweep.py", *arguments)
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        [listing] = [line.removeprefix("removal list: ") for line in result.stdout.splitlines()
+                     if line.startswith("removal list: ")]
+        return Path(listing)
+
+    def rows(self, sandbox: RemovalSandbox, listing: Path) -> list[removal_guard.ListedEntry]:
+        return [removal_guard.ListedEntry.parse(line) for line in sandbox.host_path(listing).read_text().splitlines()]
+
+    def remove(self, sandbox: RemovalSandbox, listing: Path, *used: Path) -> str:
+        """Remove the rows of one list while a process works in each used folder."""
+        digest = hashlib.sha256(sandbox.host_path(listing).read_bytes()).hexdigest()
+        result = sandbox.python("-c", BUILD_OUTPUT_PROOF, str(LINUX_CHECKOUT), HOLD, str(listing), digest, *map(str, used))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_only_unchanged_free_rows_of_the_four_reasons_go(self) -> None:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-build-output-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        proof = sandbox.host_path(sandbox.home / "sweep" / sweep.BUILD_OUTPUT_RULE.record)
+        proof.unlink()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "report")
+        outside = sandbox.outside.read_bytes()
+        build = sandbox.host_path(Path("/build"))
+        finished = {name: output(build, name) for name in ("gone", "gone-busy", "gone-used", "gone-changed", "gone-other")}
+        for name in ("idle", "live", "live-busy", "live-used", "live-changed"):
+            sandbox.host_path(sandbox.home / "worktrees/proof/unit" / name).mkdir(parents=True)
+        idle = output(build, "idle")
+        live = {name: cargo_output(build, name) for name in ("live", "live-busy", "live-used", "live-changed")}
+        parts = {PRIVATE / name / "debug" / part for name in live
+                 for part in ("deps", ".fingerprint", "incremental/proof-0abc/s-a-1-svh")}
+
+        listing = self.sweep(sandbox, "--unused-folders")
+        # The proof record names three lists. Copies of one list stand for the other two report runs.
+        lists = [listing, *(listing.with_name(f"sweep-{index:032x}.jsonl") for index in range(2))]
+        for copied in lists[1:]:
+            _ = shutil.copyfile(sandbox.host_path(listing), sandbox.host_path(copied))
+        rows = self.rows(sandbox, listing)
+        self.assertEqual({row.path for row in rows}, {*parts, *(PRIVATE / name for name in finished)})
+        rows += self.rows(sandbox, self.sweep(sandbox, "--target-dir", str(PRIVATE / "idle")))
+        self.assertEqual({row.reason for row in rows}, sweep.BUILD_OUTPUT_REASONS)
+        self.assertEqual({sweep.row_kind(row) for row in rows}, {removal_approval.RemovalKind.BUILD_OUTPUT})
+        other = "expired build folder"
+        rows = [replace(row, reason=other) if row.path == PRIVATE / "gone-other" else row for row in rows]
+        reviewed = listing.with_name("reviewed.jsonl")
+        _ = sandbox.host_path(reviewed).write_text("".join(f"{row.line()}\n" for row in rows))
+
+        before = inventory(build)
+        printed = self.remove(sandbox, reviewed)
+        self.assertEqual(printed.count("old build output waits for the build-output proof record"), len(rows) - 1, printed)
+        self.assertEqual(inventory(build), before, printed)
+
+        proved = sandbox.script("scripts/lint/sweep.py", "prove", "build-output", *map(str, lists))
+        self.assertEqual(proved.returncode, 0, proved.stdout + proved.stderr)
+        self.assertTrue(proof.is_file())
+        for folder in (finished["gone-changed"] / "debug", *(live["live-changed"][key] for key in ("deps", "fingerprint", "older"))):
+            _ = (folder / "new-output").write_text(CANARY)
+        before = inventory(build)
+        with ExitStack() as builds:
+            # A build in another process namespace holds these leases.
+            for name in ("gone-busy", "live-busy"):
+                fcntl.flock(builds.enter_context((build / "proof/unit" / f"{name}.lock").open("w")), fcntl.LOCK_EX)
+            printed = self.remove(sandbox, reviewed, PRIVATE / "gone-used/debug", PRIVATE / "live-used/debug")
+
+        removed = {finished["gone"], idle, *(live["live"][key] for key in ("deps", "fingerprint", "older"))}
+        for folder in removed:
+            self.assertFalse(folder.exists(), f"{folder}: {printed}")
+        after = inventory(build)
+        stays = {path: entry for path, entry in before.items()
+                 if not any((build / path).is_relative_to(folder) for folder in removed)}
+        self.assertEqual({path: after.get(path) for path in stays}, stays, printed)
+        self.assertEqual(len(re.findall(r"^removed ", printed, re.M)), len(removed), printed)
+        self.assertIn(f"kept {str(PRIVATE / 'gone-other')!r}: the reason {other!r} is in no approved kind", printed)
+        self.assertEqual(printed.count("holds a lease"), 4, printed)
+        self.assertEqual(len(re.findall(r"^kept '/build/proof/unit/(?:gone|live)-used[/'].*: pid \d+", printed, re.M)), 4, printed)
+        self.assertEqual(printed.count("contents changed since the list was written"), 4, printed)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+
 
 def unit_profile(profile: Path) -> dict[str, Path]:
     """Write one profile folder with two crate folders and two build units of one name. Give them by name."""
@@ -2206,7 +2475,12 @@ def unit_profile(profile: Path) -> dict[str, Path]:
         (part / "out").mkdir(parents=True)
         _ = (part / "out" / "output").write_text(CANARY)
         at = NEW if key.startswith("newest") else OLD
-        for path in (part / "out" / "output", part / "out", part):
+        if key == "old_unit":
+            # No unit holds this dependency now, so Cargo must build the old unit again in any case (List 6129).
+            (part / "fingerprint").mkdir()
+            _ = (part / "fingerprint" / "lib-proof").write_text("01" * 8)
+            _ = (part / "fingerprint" / "lib-proof.json").write_text('{"deps": [[7, "gone", false, 404]]}')
+        for path in (*part.rglob("*"), part):
             os.utime(path, (at, at))
     # A kind 2 session in the newest crate folder waits for the lease of its output.
     parts["session"] = parts["newest_crate"] / "s-a-1-svh"
@@ -2266,10 +2540,7 @@ class OldUnitProofTests(unittest.TestCase):
         live = unit_profile(build / "proof/unit/live/debug")
         held = unit_profile(build / "proof/unit/held/debug")
         if proved:
-            record = sandbox.host_path(sandbox.home / "sweep" / target_leftovers.OLD_UNIT_RULE.record)
-            record.parent.mkdir(parents=True, exist_ok=True)
-            names = [f"sweep-{index:032x}.jsonl" for index in range(3)]
-            _ = record.write_text(json.dumps({"removal_lists": names}))
+            sandbox.write_proof(target_leftovers.OLD_UNIT_RULE.record)
         with ExitStack() as locks:
             # A merge copy holds the lease of its output for most of each day; kind 3 does not wait for it.
             lease = locks.enter_context((build / "proof/unit/live.lock").open("w"))
@@ -2342,9 +2613,7 @@ class OldUnitProofTests(unittest.TestCase):
         for name in ("first", "second"):
             sandbox.host_path(sandbox.home / "worktrees/proof/unit" / name).mkdir(parents=True)
             _ = unit_profile(build / f"proof/unit/{name}/debug")
-        record = sandbox.host_path(sandbox.home / "sweep" / target_leftovers.OLD_UNIT_RULE.record)
-        record.parent.mkdir(parents=True, exist_ok=True)
-        _ = record.write_text(json.dumps({"removal_lists": [f"sweep-{index:032x}.jsonl" for index in range(3)]}))
+        sandbox.write_proof(target_leftovers.OLD_UNIT_RULE.record)
         result = sandbox.python("-c", LEFTOVER_PROOF, str(LINUX_CHECKOUT))
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
@@ -2380,9 +2649,7 @@ class OldUnitProofTests(unittest.TestCase):
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
         sandbox.host_path(sandbox.home / "worktrees/proof/unit/live").mkdir(parents=True)
         live = unit_profile(sandbox.host_path(Path("/build")) / "proof/unit/live/debug")
-        record = sandbox.host_path(sandbox.home / "sweep" / target_leftovers.OLD_UNIT_RULE.record)
-        record.parent.mkdir(parents=True, exist_ok=True)
-        _ = record.write_text(json.dumps({"removal_lists": [f"sweep-{index:032x}.jsonl" for index in range(3)]}))
+        sandbox.write_proof(target_leftovers.OLD_UNIT_RULE.record)
         prepare(live)
         result = sandbox.python("-c", script, str(LINUX_CHECKOUT), *extra)
         printed = result.stdout + result.stderr

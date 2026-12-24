@@ -80,8 +80,12 @@ class CutoverPlanTests(unittest.TestCase):
         before = (BLOCKED, QUESTION, TO_NATE, SCHEDULED, TASK, WORKING)
         changes = plan_changes(iter(before), MOMENT)
         self.assertEqual(changes, plan_changes(before, MOMENT))
-        self.assertEqual([change.before for change in changes], [WORKING, SCHEDULED, TO_NATE])
-        step, run, question = changes
+        self.assertEqual([change.before for change in changes], [WORKING, SCHEDULED, BLOCKED, TO_NATE])
+        step, run, link_mark, question = changes
+        self.assertEqual(link_mark.reasons, (ChangeReason.LINK_MARK,))
+        paused = frozenset({ItemMark.PAUSED})
+        self.assertEqual(replace(link_mark.after, log=BLOCKED.log, updated=BLOCKED.updated), replace(BLOCKED, marks=paused))
+        self.assertEqual(self.check_log(link_mark).what, FieldChange("Updated", {"marks": paused}))
         self.assertEqual(question.reasons, (ChangeReason.QUESTION_WORKING,))
         self.assertEqual(question.after, replace(TO_NATE, state=ItemState.WORKING, working_count=4))
         self.assertEqual(run.reasons, (ChangeReason.AFTER_RUN,))
@@ -90,7 +94,7 @@ class CutoverPlanTests(unittest.TestCase):
         event = self.check_log(run).what
         assert isinstance(event, FieldChange)
         self.assertEqual(set(event.fields), {"state", "not_before", "schedule"})
-        after = (step.after, run.after, BLOCKED, QUESTION, TASK, question.after)
+        after = (step.after, run.after, link_mark.after, QUESTION, TASK, question.after)
         self.assertEqual(faults(iter(before), iter(changes), iter(after)), ())
         self.assertEqual(plan_changes(after, MOMENT + timedelta(days=1)), ())
 
@@ -114,7 +118,17 @@ class CutoverPlanTests(unittest.TestCase):
                     self.assertEqual(transition(item, change.after, MOMENT, SOURCE), change.after)
 
     def test_after_run_keeps_marks(self) -> None:
-        item = replace(SCHEDULED, marks=MARKS)
+        words = ItemChange(START, FieldChange("Updated", {"marks": MARKS, "next_step": "Wait for approval."}), "owner")
+        for item in (replace(BLOCKED, log=(words,)), replace(BLOCKED, blocked_by=()),
+                     replace(BLOCKED, blocked_by=(ItemDependency(17, "Review"),))):
+            with self.subTest(item=item):
+                self.assertEqual(plan_changes([item], MOMENT), ())
+        linked, = plan_changes([replace(SCHEDULED, marks=MARKS)], MOMENT)
+        self.assertEqual(linked.reasons, (ChangeReason.AFTER_RUN, ChangeReason.LINK_MARK))
+        self.assertEqual(linked.after.marks, {ItemMark.PAUSED})
+        self.assertEqual(plan_changes([linked.after], MOMENT), ())
+
+        item = replace(SCHEDULED, marks=MARKS, log=(words, MOVED))
         change, = plan_changes([item], MOMENT)
         self.assertEqual(change.reasons, (ChangeReason.AFTER_RUN,))
         self.assertEqual(change.after.marks, item.marks)

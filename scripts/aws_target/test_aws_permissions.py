@@ -28,6 +28,7 @@ SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
     'cloud_gate.py': frozenset({('configure', 'export-credentials'), ('ec2', 'describe-instances'),
                                 ('ec2', 'describe-spot-price-history'), ('ec2', 'run-instances'),
                                 ('ec2', 'terminate-instances'), ('s3api', 'put-object')}),
+    'gate_wait.py': frozenset({('configure', 'export-credentials'), ('ec2', 'describe-instances')}),
     'gpu_size_trial.py': frozenset({
         ('configure', 'export-credentials'), ('ec2', 'describe-instance-type-offerings'),
         ('ec2', 'describe-instance-types'), ('ec2', 'describe-instances'), ('ec2', 'describe-spot-price-history'),

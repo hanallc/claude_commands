@@ -24,7 +24,7 @@ from typing import TypedDict, cast
 from scripts.production import list_records
 from scripts.lib import conf, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import change_review
+from scripts.production import change_review, item_changes
 from scripts.production.delivery_store import NO_VISIBLE_CHANGE as NO_VISIBLE_CHANGE
 from scripts.production.delivery_store import DeliveryKind as DeliveryKind
 from scripts.production.delivery_store import DeliveryRecord as DeliveryRecord
@@ -708,6 +708,7 @@ def _unrecorded(repo: Path, since: str, branch: str) -> list[DeliveryRecord]:
     return planned
 
 
+@item_changes.session
 def add_entries(repo: Path, production: Path, since: str, *, write: bool,
                 branch: str = "origin/main") -> AddedEntries:
     """List 2649: add the entry of each record with none; without write this is the rehearsal and changes nothing.
@@ -772,8 +773,8 @@ def _written_rows(written: Sequence[change_review.WrittenReviewRow],
 def _row_ids() -> set[str]:
     """Each row on a change list as owner/number: a written row with one of these numbers was filled, not added."""
     folder = change_review.lists_directory()
-    return {f"{path.stem.removeprefix(change_review.PREFIX)}/{row['#']}"
-            for path in (sorted(folder.glob(change_review.PREFIX + "*.md")) if folder.is_dir() else [])
+    return {item_changes.qualified(path.stem.removeprefix(change_review.PREFIX), row["#"])
+            for path in {*folder.glob(change_review.PREFIX + "*.md"), *item_changes.paths(folder)}
             for row in change_review.review_rows(path) if row.get("#")}
 
 
@@ -791,7 +792,7 @@ def _entry_report(wanted: int, rows: Sequence[tuple[str, dict[str, str]]], befor
     lines: list[str] = []
     filled = 0
     for owner, row in rows:
-        key = f"{owner}/{row['#']}"
+        key = item_changes.qualified(owner, row["#"])
         state = "Reviewed" if key in shut or row.get("Verdict") else "open"
         kind = "filled" if key in before else "added"
         filled += kind == "filled"

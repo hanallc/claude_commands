@@ -10,7 +10,7 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
-Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run or session.
+Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run, scratch or session.
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
@@ -312,7 +312,7 @@ def discover_cargo_outputs(roots: Sequence[str], *,
     known_trees: dict[str, list[str]] = {}
     checkouts: list[str] = []
     discovered = target_dirs(roots, lint_settings=lint_settings, known_trees=known_trees, checkouts=checkouts)
-    recorded = recorded_output_roots(build_index.index_path(), store.host_name())
+    recorded = recorded_output_roots(build_index.read_path_in(store.root()), store.host_name())
     cached = saved_cargo_output_roots()
     mappings: tuple[CargoOutputRoots, ...] = ()
     if isinstance(recorded, RecordedStepOutputs):
@@ -2326,6 +2326,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Kept("only the retired unit sweep can remove this folder")
     if fault := removal_approval.approval_fault(kind):
         return removal_guard.Kept(fault)
+    if kind is removal_approval.RemovalKind.BUILD_OUTPUT and not BUILD_OUTPUT_RULE.proved():
+        return removal_guard.Kept("old build output waits for the build-output proof record")
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
         if row.path != row.anchor:
@@ -5901,7 +5903,9 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
     from scripts.lint import session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
-    return {kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
+    return {kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
+            kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
+            kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
@@ -5925,6 +5929,9 @@ BUILD_OUTPUT_REASONS = frozenset({
     finished_output.FINISHED_REASON, IDLE_REASON,
     target_leftovers.Kind.OLD_LAYOUT.value, target_leftovers.Kind.OLDER_SESSION.value,
 })
+BUILD_OUTPUT_RULE = removal_proof.RemovalProof(
+    removal_approval.RemovalKind.BUILD_OUTPUT.value,
+    f"{removal_approval.RemovalKind.BUILD_OUTPUT.value}-removal-proof.json", BUILD_OUTPUT_REASONS)
 
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
@@ -5943,7 +5950,7 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
             return kinds.RETIRED_UNIT_RUN
         if row.reason == tmp_sweep.ENDED_WORK_REASON:
             return kinds.ENDED_WORK_FOLDER
-        return kinds.SCRATCH
+        return kinds.SCRATCH if row.reason == tmp_sweep.ENDED_SCRATCH_REASON else None
     if row.reason in (session_sweep.ENDED_REASON, session_sweep.TARGET_REASON):
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
@@ -6418,6 +6425,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
         print(f"kept every finished worktree: {removal_guard.single_line(error)}")
         return []
     units = {row.name for row in snapshot.rows if row.kind == "unit"}
+    unfinished = finished_worktrees.open_work(snapshot)
     rows: list[FinishedWorktree] = []
     notices = SWEEP_NOTICES.get()
     if isinstance(scope, finished_output.AllSweepFolders):
@@ -6439,7 +6447,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                 continue
             try:
                 assessed = finished_worktrees.assess_unit_worktrees(
-                    source, unit_folder, unit_folder.name, snapshot, keep_unstarted=True)
+                    source, unit_folder, unit_folder.name, snapshot, keep_unfinished_work=unfinished)
             except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
                 print(f"kept the worktrees of {unit_folder}: {removal_guard.single_line(error)}")
                 continue
@@ -6485,16 +6493,25 @@ def remove_finished_worktree(row: FinishedWorktree) -> int:
 def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.StaffSnapshot) -> int:
     from scripts.direct import phase_reservation
 
+    work = finished_worktrees.open_work(snapshot)
     still = finished_worktrees.finished_unit_worktrees(
-        row.source, row.unit_folder, row.unit_folder.name, snapshot, keep_unstarted=True)
+        row.source, row.unit_folder, row.unit_folder.name, snapshot,
+        keep_unfinished_work=work)
     if row.path not in still:
-        print(f"kept {str(row.path)!r}: it is no longer a finished worktree")
+        reason = finished_worktrees.open_work_keep_reason(row.path, work)
+        detail = f" ({reason.value})" if reason is not None else ""
+        print(f"kept {str(row.path)!r}: it is no longer a finished worktree{detail}")
         return 0
     size = directory_blocks(str(row.path))
     try:
         # A process that takes the checkout lock after the check above makes this removal stop.
         with finished_worktrees.hold_checkout_lock(row.path):
-            _ = phase_reservation.release_before_removal(row.path, row.source, snapshot)
+            current = staff.authority_snapshot()
+            reason = finished_worktrees.open_work_keep_reason(row.path, finished_worktrees.open_work(current))
+            if reason is not None:
+                print(f"kept {str(row.path)!r}: {reason.value}")
+                return 0
+            _ = phase_reservation.release_before_removal(row.path, row.source, current)
             result = worktrees.git(row.source, "worktree", "remove", str(row.path), check=False)
     except phase_reservation.StateRefused as error:
         print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
@@ -7541,5 +7558,14 @@ def _sweep_workspace(roots: list[str], budget_config: conf.ConfigRead, dry_run: 
         release(locks.held)
 
 
+def run_command(argv: list[str]) -> int:
+    """Run one typed command. A cleanup run can last longer than one version of the installed code (List 2901)."""
+    if argv[:1] == ["--unused-folders"]:
+        from scripts.production.gate import pin_checkout_code
+
+        pin_checkout_code()
+    return main(argv)
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(run_command(sys.argv[1:]))

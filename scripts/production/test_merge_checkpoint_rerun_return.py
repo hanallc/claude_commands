@@ -178,7 +178,7 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
         contents = f"alpha 2 {alpha.commit}\nbeta 2 {beta.commit}\n"
         _ = queued.write_text(contents, encoding="utf-8")
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
-            land_queue.add("queued batch", batch=str(queued), commits=[], first=False, before=None)
+            land_queue.add("queued batch", batch=str(queued), commits=[])
             with land_queue.edited() as items:
                 items[-1].update(destination="example", branch="production")
         save_outcome = merge_group_record.GroupRecord.set_outcome

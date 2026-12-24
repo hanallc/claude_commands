@@ -172,13 +172,13 @@ def switch_value(value: str) -> str:
     return value
 
 
-def target_switches(config: conf.ConfigRead) -> dict[str, TargetSwitch]:
+def target_switches(config: conf.ConfigRead, names: Iterable[str] = LANE_TARGETS) -> dict[str, TargetSwitch]:
     """Read the live switches for the target columns."""
     entries = config.settings
     if not isinstance(entries, dict):
         return {}
     switches: dict[str, TargetSwitch] = {}
-    for target in LANE_TARGETS:
+    for target in names:
         key = f"enabled.{target}"
         if key not in entries and config.effective_key(key) not in entries:
             continue
@@ -204,7 +204,13 @@ def lane_table_settings(config: conf.ConfigRead) -> LaneTableSettings:
         live = config.origin(key, str)
         if isinstance(live, conf.UsableLiveValue) and live.value.isascii() and live.value.isdecimal():
             quotas.setdefault(target, {})[HANA_GPU_TESTS if gpu_tests else repository] = live.value
-    return LaneTableSettings(lane_settings(config), target_switches(config), quotas)
+    # Waiting rows also need switches for targets outside the lane table.
+    try:
+        registered = target_config.machine_names(config)
+    except target_config.ConfigError:
+        registered = ()
+    names = dict.fromkeys((*LANE_TARGETS, *registered))
+    return LaneTableSettings(lane_settings(config), target_switches(config, names), quotas)
 
 
 def editable_lane_count(value: str) -> str:
@@ -1119,10 +1125,6 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         owner = repository_run_owner(reservation)
         waiter = reservation.get("queue_waiter")
         word = gpu_test_repository(reservation)
-        key = lane_key(word)
-        if key in local_limits and reservation["step"] in records.REPOSITORY_GATE_STEPS:
-            # A lane counts its gate steps.
-            admitted_lanes.setdefault(owner, set()).add(key)
         if gpu_test_reservation(reservation, gpu):
             count_key = gpu.count_key(word)
             gpu_used[count_key] += 1
@@ -1192,7 +1194,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             gpu_word = word or (next(iter(gpu.repositories)) if len(gpu.repositories) == 1 else "")
             destination = hana_gpu_waits if target_config.lane_repository_name(gpu_word) == "hana" else local_waits
         elif (key := lane_key(word)) in row_lanes and (
-                step.step in records.REPOSITORY_GATE_STEPS or not isinstance(step.verify, records.NotVerifyCall)):
+                step.step in records.REPOSITORY_RUN_STEPS and not step.ci_runner
+                or not isinstance(step.verify, records.NotVerifyCall)):
             destination = rows[key].natedev.waits
         elif isinstance(reason, (records.BuildSpaceLow, records.BuildSpaceUnreadable)):
             destination = metric_waits.setdefault("disk", {})

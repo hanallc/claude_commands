@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import conf, tailscale
+from scripts.lib import cancellation, conf, tailscale
 from scripts.list_copy import manifest, validation, validation_result
 from scripts.list_copy.box import CODE, HOME, REAL_CODE, REPORT, SealedCopy, fresh_copy
 from scripts.list_copy.proof import Check, Report, Request
@@ -57,7 +57,16 @@ def leaks(marker: str, settings: manifest.CopySettings, started: str) -> list[Ch
 
 def mount_checks(copy: SealedCopy, writable: Sequence[str]) -> list[Check]:
     """Each writable place of the box must be a folder of this copy."""
-    outside = [mount for mount in writable if f"/{copy.folder.name}/" not in mount.partition(" at ")[0]]
+    outside: list[str] = []
+    for mount in writable:
+        if mount.endswith(" (overlay)"):
+            source = Path(mount.rpartition(" at ")[0])
+            inside = source.is_relative_to(copy.folder) and ".." not in source.parts
+        else:
+            # A bind mount shows the root relative to its file system.
+            inside = f"/{copy.folder.name}/" in mount.partition(" at ")[0]
+        if not inside:
+            outside.append(mount)
     return [{"name": "seal: only the copy is writable", "passed": bool(writable) and not outside,
              "detail": "; ".join(outside)}]
 
@@ -99,6 +108,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
     program = commands.add_parser("run", help="run one program on a fresh copy")
     _ = program.add_argument("--parent", type=Path, help="the folder that holds the copy during the run")
     _ = program.add_argument("program", nargs="+", help="the program and its arguments, with their paths in the box")
+    for choice in (validate, program, proof):
+        _ = choice.add_argument("--new-base", action="store_true",
+                                 help="Make a new base only for the last sealed proof before a live stop.")
     options = parser.parse_args(arguments)
     command = cast(str, options.command)
     if command == "compare":
@@ -106,7 +118,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
     if command == "validate":
         validation.clear_report(cast(Path, options.report))
     settings = manifest.read()
-    with fresh_copy(settings, code=CODE, parent=cast(Path | None, options.parent)) as copy:
+    # A stop signal ends the block, so the run removes its copy and releases its base.
+    with (cancellation.exit_on_signal(),
+          fresh_copy(settings, code=CODE, parent=cast(Path | None, options.parent),
+                     new_base=cast(bool, options.new_base)) as copy):
         if command == "validate":
             return validation.validate(copy, cast(Path, options.report))
         if command == "run":

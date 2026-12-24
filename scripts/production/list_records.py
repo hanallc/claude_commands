@@ -392,7 +392,7 @@ class PageRequest:
     """Identify the action and its input for a retry."""
 
     request: str
-    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+    action: Literal["tell", "remove", "park", "unpark", "read", "question", "go-no", "scheduled-assignee", "follower-start", "action-words", "moved-form",
                     "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
@@ -432,10 +432,6 @@ class LegacyFeedbackRecipient(StrEnum):
 type FeedbackRecipient = staff.StaffId | LegacyFeedbackRecipient
 
 
-class NoAdditionalRecipient(Enum):
-    ABSENT = "absent"
-
-
 class PageNoticeOrigin(StrEnum):
     LIST_PAGE = "List page"
     STUDIO = "Studio"
@@ -465,18 +461,34 @@ class PageFeedback:
     state: Literal["pending", "sent", "alerted"] = "pending"
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
-    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "go-no", "scheduled-assignee", "follower-start", "action-words", "moved-form",
                     "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
     recipient: FeedbackRecipient = LegacyFeedbackRecipient.KEEPER
 
-    additional_recipient: staff.StaffId | NoAdditionalRecipient = NoAdditionalRecipient.ABSENT
+    additional_recipients: tuple[staff.StaffId, ...] = ()
     origin: PageNoticeOrigin = PageNoticeOrigin.LIST_PAGE
     carries_action_words: bool = False
     action_words_unconfirmed: bool = False
     priority: PriorityWordsRequest | NoPriorityWordsRequest = NoPriorityWordsRequest.ABSENT
+
+    typed_words: bool = False
+    choice_ids: tuple[str, ...] = ()
+    delivered_at: Timestamp = NoTimestamp.UNSET
+    recipient_names: tuple[tuple[staff.StaffId, str], ...] = ()
+    confirmed_recipients: tuple[staff.StaffId, ...] = ()
+    failed_recipients: tuple[staff.StaffId, ...] = ()
+
+    @property
+    def has_user_words(self) -> bool:
+        return self.typed_words or self.carries_action_words
+
+    @property
+    def retry_after_alert(self) -> bool:
+        # A record without saved failures is older than the automatic retry.
+        return self.typed_words or self.studio_save_notice or bool(self.failed_recipients)
 
     def can_deliver(self) -> bool:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
@@ -500,10 +512,18 @@ class PageFeedback:
 
     def recipient_ids(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
         recipient = self.recipient_id(keeper)
-        extra = self.additional_recipient
-        if extra is NoAdditionalRecipient.ABSENT or extra == recipient:
-            return (recipient,)
-        return recipient, extra
+        return tuple(dict.fromkeys((recipient, *self.additional_recipients)))
+
+    def with_failures(self, people: tuple[staff.StaffId, ...], members: staff.StaffSnapshot) -> PageFeedback:
+        """Keep the name if a recipient leaves the staff before delivery."""
+        names = dict(self.recipient_names)
+        for person in people:
+            if person not in names and (row := members.by_id(person)) is not None:
+                names[person] = row.name
+        return replace(self, failed_recipients=people, recipient_names=tuple(names.items()))
+
+    def remaining_recipients(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
+        return tuple(person for person in self.recipient_ids(keeper) if person not in self.confirmed_recipients)
 
 
 class AskKind(StrEnum):
@@ -1959,7 +1979,7 @@ def validate_review_keys(keys: tuple[str, ...]) -> None:
         validate_one_line(key, "review key")
 
 
-def _validate_ask(ask: Ask) -> None:
+def validate_ask(ask: Ask) -> None:
     if ASK_ID.fullmatch(ask.ask_id) is None or ask.kind not in AskKind:
         raise ListError("invalid List ask")
     validate_one_line(ask.what, "ask what")
@@ -2000,7 +2020,7 @@ def _validate_ask(ask: Ask) -> None:
 
 def _validate_asks(asks: tuple[Ask, ...]) -> None:
     for ask in asks:
-        _validate_ask(ask)
+        validate_ask(ask)
     if len({ask.ask_id for ask in asks}) != len(asks):
         raise ListError("an ask id must occur only once")
 
@@ -2055,7 +2075,7 @@ def _read_ask(value: object) -> Ask:
     status = _read_ask_status(state, text, fields)
     ask = Ask(text["ask_id"], kind, text["what"], text["why"], staff.StaffId(text["target"]),
               fields["config"], required_time(text["opened"]), details, status)
-    _validate_ask(ask)
+    validate_ask(ask)
     return ask
 
 
@@ -3098,6 +3118,32 @@ def held_list_items() -> Generator[None]:
         _held_items.reset(token)
 
 
+_kept_items: dict[str, _HeldItem] = {}
+_kept_items_lock = threading.Lock()
+
+
+def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, ScannedListRow]:
+    """Read the full List. Keep its items in this process for the next full read.
+
+    A page build and each press read the full List, and the detail cache keeps only a part of it. Threads that
+    read at the same time wait for one read of the files. Each read still looks at each file, and a read of one
+    item uses the kept item too.
+    """
+    if _held_items.get() is not None:
+        return read()
+    with _kept_items_lock:
+        token = _held_items.set(_kept_items)
+        try:
+            rows = read()
+        finally:
+            _held_items.reset(token)
+        if len(_kept_items) > len(rows):
+            present = {id(row.item) for row in rows.values()}
+            for path in [path for path, held in _kept_items.items() if id(held.item) not in present]:
+                del _kept_items[path]
+        return rows
+
+
 def _held_item(held: Mapping[str, _HeldItem], path: str, zone: ZoneInfo | None) -> ListItem | None:
     """The held item, or None when the scan did not read it or its file or the user zone changed."""
     if (saved := held.get(path)) is not None and saved.zone == zone and saved.stamp == _file_stamp(path):
@@ -3154,7 +3200,7 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
     """Decode a saved item again only when its text or the user zone changed."""
     path = store.path(identity)
     held = _held_items.get()
-    if held is not None and (saved := _held_item(held, str(path), zone)) is not None:
+    if (saved := _held_item(_kept_items if held is None else held, str(path), zone)) is not None:
         if sources is not None:
             sources.append(path)
         return saved
@@ -3512,6 +3558,38 @@ class ListSummary:
 _PLAIN_KEY = re.compile(r"[A-Za-z0-9 ._:/#-]+")
 
 
+# The header that this module writes: one JSON string on each line. The match costs far less than a decode.
+_WRITTEN_HEADER = re.compile(
+    r'---\n(?:[a-z_]+: "(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+"\n)++---\n\n')
+_LINK_FIELDS = ("reviews", "filed_exchanges", "later_reports")
+
+
+def _links_are_whole(store: record_store.NumberedRecords, identity: str, saved: bytes) -> bool:
+    """Check the header and the link fields of a row. Decode the full header only when it is not as written here."""
+    try:
+        text = saved.decode()
+        written = _WRITTEN_HEADER.match(text)
+        links: list[str] = []
+        if written is not None and f'\nid: "{identity}"\n' in written[0]:
+            header = written[0]
+            for name in _LINK_FIELDS:
+                _, found, rest = header.partition(f"\n{name}: ")
+                value = rest.partition("\n")[0]
+                if f"\n{name}: " in rest:
+                    return False
+                # Most rows have no link of this kind.
+                if found and value != '"[]"':
+                    links.append(cast(str, json.loads(value)))
+        else:
+            fields = store.parse_text(identity, text).fields
+            links.extend(fields.get(name, "") for name in _LINK_FIELDS)
+        for value in links:
+            _ = cast(object, json.loads(value or "[]"))
+    except (ValueError, ListError, RecursionError):
+        return False
+    return True
+
+
 def scan_list_records(*, require_root: bool = False,
                       only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
                       naming: tuple[str, ...] = (),
@@ -3519,15 +3597,15 @@ def scan_list_records(*, require_root: bool = False,
                       skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
 
-    With naming, decode only the rows whose saved text holds one of these keys. The search is much faster than
-    the decode of each row. A key that JSON or the record header can escape selects every row. A row with no
-    valid header still raises an error, because the scan cannot tell which keys the row held.
+    With naming, read only the rows whose saved text holds one of these keys. The search is much faster than
+    the decode of each row. A key that JSON or the record header can escape selects every row.
+    A row with damaged links can have lost a key, so the scan reads it too and reports its damage.
 
     A missing root is an incomplete scan when the caller requires the root.
     """
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
-    wanted = naming if all(_PLAIN_KEY.fullmatch(key) for key in naming) else ()
+    wanted = tuple(key.encode() for key in naming) if all(_PLAIN_KEY.fullmatch(key) for key in naming) else ()
     rows: list[ScannedListRow] = []
     path = record_store.list_root()
     seen: set[Path] = set()
@@ -3557,12 +3635,14 @@ def scan_list_records(*, require_root: bool = False,
                         or only_items is not AllItems.INCLUDED and stem not in only_items):
                     continue
                 location = f"{keeper}/{stem}"
-                try:
-                    if wanted:
-                        text = store.text(stem)
-                        _ = store.parse_text(stem, text)
-                        if not any(key in text for key in wanted):
+                if wanted:
+                    row = path / name
+                    # The read below reports a row that this read cannot open.
+                    with suppress(OSError):
+                        saved = row.read_bytes()
+                        if not any(key in saved for key in wanted) and _links_are_whole(store, stem, saved):
                             continue
+                try:
                     item = _held_item(held, f"{path}/{name}", zone) if held is not None else None
                     rows.append(ScannedListRow(keeper, load(keeper, stem) if item is None else item))
                 except (OSError, ListError, RecursionError) as error:
@@ -3641,6 +3721,11 @@ def own_page_entry(entry: ItemChange) -> bool:
                                              or _is_feedback(entry) or is_page_request_receipt(entry))
 
 
+def is_change_history(entry: ItemChange) -> bool:
+    """Tell if the entry belongs to a change on the item. It reads or ends nothing on the item itself."""
+    return entry.source == "change move" or any(name == "change" for name, _ in entry.extra_keys)
+
+
 def ask_or_park_change(log: tuple[ItemChange, ...], index: int) -> bool:
     change = log[index]
     event = change.what
@@ -3670,7 +3755,7 @@ def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Ge
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
-        if isinstance(content, FormatEvent):
+        if isinstance(content, FormatEvent) or is_change_history(change):
             continue
         if question and isinstance(content, MarkedReadKeepingUpdates):
             yield from _kept_question_changes(item.log, content.first_unseen, index)
@@ -3708,7 +3793,7 @@ def _question_reply_changes(log: Iterable[ItemChange], legacy_marks: frozenset[U
                             answered: tuple[datetime, ...]) -> Iterator[ItemChange]:
     read_times = list(answered)
     for change in log:
-        if change.source == IMAGE_ANSWER_SOURCE:
+        if change.source == IMAGE_ANSWER_SOURCE or is_change_history(change):
             continue
         content = change.what
         if (isinstance(content, MarkedRead) or content == "Marked read"
@@ -3831,12 +3916,20 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
-    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "go-no", "scheduled-assignee", "follower-start", "action-words", "moved-form",
                     "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")
     recipient = field_text(fields.get("recipient", ""), "feedback recipient")
-    additional = field_text(fields.get("additional_recipient", ""), "additional feedback recipient")
+
+    def recipients(name: str) -> tuple[staff.StaffId, ...]:
+        value = fields.get(name, [])
+        if isinstance(value, str) and name == "additional_recipient":
+            return (staff_id(value, name),) if value else ()
+        if not isinstance(value, list):
+            raise ListError(f"invalid {name}")
+        return tuple(staff_id(field_text(person, name), name) for person in cast(list[object], value))
+
     origin = PageNoticeOrigin(field_text(fields.get("origin", PageNoticeOrigin.LIST_PAGE), "feedback origin"))
     _validate_page_source(source, origin=origin, action=action)
     priority: PriorityWordsRequest | NoPriorityWordsRequest = NoPriorityWordsRequest.ABSENT
@@ -3853,12 +3946,24 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
                                             staff.PriorityRequestKey.read(saved.get("delivery_key")))
         except staff.StaffRefused as error:
             raise ListError("invalid priority words delivery key") from error
+    choices = fields.get("choice_ids", [])
+    if not isinstance(choices, list):
+        raise ListError("invalid feedback choices")
+    names = fields.get("recipient_names", {})
+    if not isinstance(names, dict):
+        raise ListError("invalid feedback names")
     return PageFeedback(request, words, state, alerted_to,
                         UnreadUpdate(target) if target else NoUnreadUpdate.ABSENT,
                         ReportVerdict.NOT_FIXED if action == "not works" else action,
                         form_words, parked_until,
                         recipient=staff_id(recipient, "feedback recipient") if recipient else LegacyFeedbackRecipient.KEEPER,
-                        additional_recipient=(staff_id(additional, "additional feedback recipient")
-                                              if additional else NoAdditionalRecipient.ABSENT), origin=origin,
+                        additional_recipients=recipients("additional_recipient"), origin=origin,
+                        typed_words=fields.get("typed_words") is True,
+                        choice_ids=tuple(field_text(value, "feedback choice") for value in cast(list[object], choices)),
+                        delivered_at=time_value(field_text(fields.get("delivered_at", ""), "delivery time")),
+                        recipient_names=tuple((staff_id(person, "recipient"), field_text(name, "recipient name"))
+                                              for person, name in cast(dict[str, object], names).items()),
+                        confirmed_recipients=recipients("confirmed_recipients"),
+                        failed_recipients=recipients("failed_recipients"),
                         carries_action_words=fields.get("carries_action_words") is True,
                         action_words_unconfirmed=fields.get("action_words_unconfirmed") is True, priority=priority)

@@ -21,6 +21,7 @@ import sys
 import time
 from typing import Final, Literal, NotRequired, Protocol, TypedDict, cast, get_args
 
+from scripts.build_queue.progress_profile import TYPE_CHECK_JOB as TYPE_CHECK_JOB
 from scripts.buildlog.store import CLOUD_GATE_SOURCE
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
@@ -56,8 +57,6 @@ class ModuleTimes(TypedDict):
     tests: list[TestTime]
 
 
-# The (suite, module) of the gate job that only checks types.
-TYPE_CHECK_JOB: Final = ("types", "basedpyright")
 # Older runs can lack test counts. A type check can have one job or one job per folder.
 TYPE_CHECK_ALONE_SQL: Final = f"""(
     EXISTS (SELECT 1 FROM gate_modules m WHERE m.run_id = r.id AND m.suite = '{TYPE_CHECK_JOB[0]}')

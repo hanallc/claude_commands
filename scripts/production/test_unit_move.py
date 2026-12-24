@@ -138,7 +138,12 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                         "session", "pane", "socket", "pid", "worktree", "unit_type", "launched_at"])
                 return True
 
+            timers = case.root / "notifier"
+            timer = timers / f"showrunner-{case.parent.id}" / "conf"
+            timer.parent.mkdir(parents=True)
+            write_text_atomic(timer, f"TARGET=session:{case.parent.id}\n")
             with (mock.patch.object(unit_lookup, "labeled_session", return_value=pane),
+                  mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", timers),
                   mock.patch.object(production_lifecycle, "require_new_document"),
                   mock.patch.object(add_showrunner, "checked"),
                   mock.patch.object(promote_showrunner, "stop", side_effect=stop_promotion),
@@ -146,8 +151,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                   mock.patch.object(add_showrunner, "main", return_value=0) as promote_launch,
                   mock.patch.object(worker, "restore", return_value=worker.ExitCode.OK),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(promote_showrunner.main([name, "--doc", str(case.child_doc), "--log", "child.log",
-                                                          "--model", "opus", "--effort", "high"]), 0, errors.getvalue())
+                self.assertEqual(promote_showrunner.main([f"{case.parent.name}/{name}", "--doc", str(case.child_doc), "--log", "child.log"]), 0, errors.getvalue())
             promotion_args = cast(list[str], promote_launch.call_args.args[0])
             self.assertIn(owner.current_session, promotion_args)
             if family == "codex":

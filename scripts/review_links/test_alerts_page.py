@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 import os
 import re
 import shutil
@@ -14,7 +15,7 @@ from unittest.mock import patch
 from scripts.alerts import active, registry, switch
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.production import duty_alert, staff
+from scripts.production import duty_alert, producer_map, staff
 from scripts.review_links import alerts_page, console_tune
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.setting_controls_test_support import assert_shared_switches
@@ -97,6 +98,26 @@ class AlertsPageTests(unittest.TestCase):
         active.record(21, SPEND)
         body = alerts_page.render(10_000.0).decode()
         self.assertIn('data-state="green"', self.row(body, 21))
+
+    def test_an_open_alert_names_the_present_member_and_shows_times_in_the_present_zone(self) -> None:
+        holder = replace(member("builds", "showrunner"), id=staff.StaffId("0a18dbb7-e8f7-4641-93dd-bb2071ab9d7a"))
+        midnight = datetime(2026, 12, 23, tzinfo=UTC).timestamp()
+        active.record(21, replace(SPEND, notice=f"The daily limit applies until {active.time_mark(midnight)}. "
+                                  + f"Sent to staff:{holder.id} · 4", sent_to=f"staff:{holder.id}"))
+        renamed = staff.StaffSnapshot((replace(holder, name="gates"),))
+        cases = ((renamed, "Asia/Ho_Chi_Minh", "gates", "Dec 23, 2026, 07:00 +07"),
+                 (staff.StaffSnapshot((holder,)), "America/New_York", "builds", "Dec 22, 2026, 19:00 EST"),
+                 (staff.StaffSnapshot(()), "America/New_York", "Name unavailable", "Dec 22, 2026, 19:00 EST"),
+                 (staff.StaffRefused("fixture"), "America/New_York", "Name unavailable", "Dec 22, 2026, 19:00 EST"))
+        for record, zone, name, end in cases:
+            with (self.subTest(name=name, zone=zone, record=type(record).__name__),
+                  patch.object(staff, "snapshot", side_effect=[record]), patch.dict(os.environ, {"USER_ZONE": zone})):
+                body = alerts_page.render(5_000.0).decode()
+                detail = re.search(r'<tr class="detail" data-detail="21"[^>]*>.*?</tr>', body)
+                assert detail is not None
+                self.assertIn(f"The daily limit applies until {end}. Sent to {name} · 4", detail.group(0))
+                self.assertIn(f"<dt>Sent to</dt><dd>{name}</dd>", detail.group(0))
+                self.assertNotIn(holder.id, detail.group(0))
 
     def test_active_disks_report_alert_opens_the_disks_repair_steps(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "disks.conf",
@@ -261,6 +282,24 @@ class AlertsPageTests(unittest.TestCase):
                 _ = alerts_page.move_receiver(number, duty, "bob")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_a_build_hold_clear_names_the_producer_of_the_duty_holder(self) -> None:
+        producer = member("bob", "producer")
+        holder = replace(member("builds", "showrunner"), duties=(staff.Duty.BUILD_QUEUE_ALERTS,))
+        mapped = producer_map.MappedProducer(producer, producer)
+        for rows, producers, clear in (
+            ((holder, producer), mapped, "Clear: <span data-receiver-name>bob</span>"),
+            ((holder, producer), producer_map.NO_ROW, "Receiver unavailable"),
+            ((producer,), mapped, "Receiver unavailable"),
+        ):
+            with (self.subTest(rows=len(rows), clear=clear), patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(rows)),
+                  patch.object(producer_map, "producer_for", return_value=producers)):
+                row = self.row(alerts_page.render().decode(), 65)
+                self.assertIn(clear, row)
+                self.assertEqual(row.count('class="receiver-line"'), 3)
+                self.assertNotIn("data-receiver=", row)
+        with self.assertRaises(staff.StaffRefused):
+            _ = alerts_page.move_receiver("65", staff.Duty.BUILD_QUEUE_ALERTS, "bob")
+
     def test_receiver_menu_searches_marks_the_holder_and_keeps_the_refusal_reason(self) -> None:
         runner = replace(member("builds", "showrunner"), duties=(staff.Duty.AWS_NOTICES,))
         record = staff.StaffSnapshot((runner, member("bob", "producer"), member("archive", "unit")))
@@ -273,9 +312,10 @@ class AlertsPageTests(unittest.TestCase):
  const q=selector=>document.querySelector(selector);
  const nativeFetch=fetch,requests=[];
  window.fetch=async(url,options)=>{
-  if(options?.body instanceof URLSearchParams){
-   if(options.body.has('switch')) return new Response(JSON.stringify({reason:'The switch is held.'}),{status:400});
-   requests.push(Object.fromEntries(options.body));
+  if(options?.method==='POST' && url===location.pathname){
+   const form=new URLSearchParams(options.body);
+   if(form.has('switch')) return new Response(JSON.stringify({reason:'The switch is held.'}),{status:400});
+   requests.push(Object.fromEntries(form));
    if(requests.length===1) return new Response(JSON.stringify({reason:'bob: choose an active unit, showrunner, or producer'}),
     {status:400});
    return new Response(JSON.stringify({receiver:'bob'}));
@@ -338,7 +378,7 @@ class AlertsPageTests(unittest.TestCase):
   turn.click();
   check(turn.getAttribute('aria-checked')!==before && !turn.disabled,'Move the switch at the press.');
   await held;
-  check(turn.getAttribute('aria-checked')===before && pageFailure.textContent==='Not saved: The switch is held.',
+  check(turn.getAttribute('aria-checked')===before && pageFailure.textContent==='The switch is held.',
    'Move a refused switch back and show the refusal.');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});

@@ -86,7 +86,7 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 4. Start the members in this order. Run each command directly, never in a detached run.
    1. The producer `i1716-pilot-producer`.
    2. The showrunner `i1716-pilot-showrunner`. nate types the command in the tab of the test producer.
-   3. The merge unit: `add_unit.py --production i1716-pilot-showrunner --unit-type merge --code-mode i1716-pilot-merge`. A new production refuses other units before its merge unit serves (`scripts/production/add_unit.py:285`). Code Mode starts a Claude unit without remote control (`scripts/production/add_unit.py:1861`).
+   3. The merge unit: `add_unit.py --production i1716-pilot-showrunner --unit-type merge --code-mode i1716-pilot-merge`. A new production refuses other units before its merge unit serves (`scripts/production/add_unit.py:285`). Code Mode starts a Claude unit with Remote Control.
    4. The unit `i1716-pilot-director`, with a Codex profile and the Codex test account.
    5. The worker `i1716-pilot-worker`, with `worker.py add` from the pane of the unit `i1716-pilot-director`.
 5. After each start, record the staff ID. Staff IDs are UUIDs and contain no name (`scripts/production/staff.py:3877`). Before each later action, check the ID, the test kind and the ID of the parent. Use the ID as the target.
@@ -441,7 +441,7 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 records 
 
 ### Phase 9 — Write the pilot launch code  · status: done
 
-The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
+The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). `docs/as-built/agent-registry.md` describes the result. The code was on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
 
 ### Phase 10 — Build the Accounts move form  · status: todo
 

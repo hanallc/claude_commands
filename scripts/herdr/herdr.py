@@ -57,6 +57,7 @@ from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix
 from scripts.lib import legacy_identity
 from scripts.lib import process_start, process_stop
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.relaunch_command import RELAUNCH_SCRIPT, WAIT_SCRIPT, is_relaunch_wait, relaunch_command
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import claude_transcript_candidates
 from scripts.message import sessions as runtime_sessions
@@ -2684,7 +2685,7 @@ class Herdr(pane_reader.HerdrReader):
                 run.reported.add(notice)
 
     @pane_evidence_run()
-    def retitle_row(self, row_id: str) -> bool:
+    def retitle_row(self, row_id: str, *, known: ExistingPane | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> bool:
         """Set each proved pane's title from its row."""
         record = _tab_staff()
         row = record.by_id(staff.StaffId(row_id))
@@ -2695,8 +2696,15 @@ class Herdr(pane_reader.HerdrReader):
             agent_name = cast(Callable[[staff.StaffRow, str], str], import_module("scripts.herdr.worker_panes").agent_name)
             title = agent_name(record.rows_by_id[cast(staff.ReportsTo, row.parent).id], row.name)
         with _LayoutLock(self.session):
-            scan = self.scan_row_panes(record, self.listed("pane"))
+            panes = self.listed("pane")
+            scan = self.scan_row_panes(record, panes)
             matches = scan.found.get(row.id, [])
+            if isinstance(known, ExistingPane):
+                saved = next((pane for pane in panes if pane.get("pane_id") == known.pane), None)
+                if saved is None or not known.terminal or saved.get("terminal_id") != known.terminal:
+                    raise HerdrFailure(f"{known.pane}: the saved terminal changed or is absent")
+                if saved not in matches and str(saved.get("label")).startswith(f"{row.name} profile "):
+                    matches = [*matches, saved]
             changed = any([self._retitle(pane, title, tab=base_kind(row.kind) != "worker") for pane in matches])
             if changed:
                 if base_kind(row.kind) != "worker":
@@ -2885,6 +2893,57 @@ class Herdr(pane_reader.HerdrReader):
     def close_tab_of(self, pane: str) -> None:
         """Close only the selected shell for outside callers."""
         _ = self.close_pane(pane, target="")
+
+    def check_empty_shell_pane(self, row: pane_reader.PaneIdentity, info: dict[str, object], *, terminal: str) -> None:
+        """Require the same terminal, an idle shell and an empty prompt."""
+        pane = row["pane_id"]
+        if not terminal or row.get("terminal_id") != terminal:
+            raise HerdrFailure("the terminal changed or has no ID")
+        foreground = pane_reader.pane_foreground(HerdrPlace(self.session, pane), info)
+        if isinstance(foreground, pane_reader.PaneWithNonAgentForeground):
+            programs = ", ".join(f"{process.command} (process {process.pid})" for process in foreground.processes)
+            raise HerdrFailure(f"a program runs in the foreground: {programs}")
+        if isinstance(foreground, pane_reader.UnknownPaneOwner):
+            raise HerdrFailure(f"the foreground process is unknown: {foreground.reason}")
+        if not isinstance(foreground, pane_reader.ObservedEmpty):
+            raise HerdrFailure("an agent runs in the tab")
+        children = _startup_processes(PaneShell(foreground.shell_pid), "claude", set())
+        if isinstance(children, PaneProcessesUnreadable):
+            raise HerdrFailure("the shell's child processes are unknown")
+        if isinstance(children, AgentProcessPresent):
+            raise HerdrFailure("an agent runs in the tab")
+        if isinstance(children, PaneRunning):
+            raise HerdrFailure("the shell has a background job")
+        try:
+            screen = self.read(pane, 10, joined=True, ansi=False)
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            raise HerdrFailure(f"cannot read the screen: {error}") from error
+        prompt = screen.rstrip().split("\n")[-1]
+        if not re.fullmatch(r"[^>%$#❯]*(?<!\s)[%$#❯]", prompt):
+            raise HerdrFailure("the last line is not an empty prompt; it can hold unsent text")
+
+    def require_empty_shell_close(self, pane: str, *, terminal: str) -> None:
+        """Raise a failure if the saved terminal stays open."""
+        row = self.pane_row(pane)
+        if isinstance(row, pane_reader.NoPane):
+            if self._pane_closed(pane, terminal):
+                return
+            raise HerdrFailure("the terminal moved")
+        forget_pane_evidence(self.session, pane)
+        info = pane_reader.json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"),
+                                       "pane process info")
+        self.check_empty_shell_pane(row, info, terminal=terminal)
+        if not self.close_tab_confirmed(pane, terminal=terminal):
+            raise HerdrFailure("Herdr could not confirm closure")
+
+    def close_empty_shell_pane(self, pane: str, *, terminal: str) -> bool:
+        """Close only the saved terminal at an empty shell prompt."""
+        try:
+            self.require_empty_shell_close(pane, terminal=terminal)
+            return True
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"anomaly: {self.session}:{pane}: pane retained: {error}", file=sys.stderr)
+            return False
 
     def close_tab_confirmed(self, pane: str, *, target: str = "", terminal: str = "") -> bool:
         """Return true only after the selected pane and terminal are absent."""
@@ -4331,13 +4390,16 @@ def _relaunch_leads_opening_group(leader: int, claude_pid: int) -> bool:
     try:
         identities = _claude_parent_identities(leader, claude_pid)
         command = _read_relaunch_parent_command(leader)
-        if len(command.argv) < 3 or command.argv[2] != "run":
+        argv = relaunch_command(command.argv)
+        if len(argv) < 3 or argv[2] != "run":
             return False
-        if re.fullmatch(r"python(?:3(?:\.\d+)?)?", command.executable.name, re.IGNORECASE) is None:
+        waits = is_relaunch_wait(command.argv)
+        program = r"bash" if waits else r"python(?:3(?:\.\d+)?)?"
+        if re.fullmatch(program, command.executable.name, re.IGNORECASE) is None:
             return False
-        script = Path(command.argv[1])
-        approved_script = Path(__file__).resolve().parents[1] / "lib/relaunch.py"
-        if not script.is_absolute() or script.resolve(strict=True) != approved_script.resolve(strict=True):
+        approved = [(argv[1], RELAUNCH_SCRIPT), *([(command.argv[2], WAIT_SCRIPT)] if waits else [])]
+        if any(not Path(script).is_absolute() or Path(script).resolve() != expected
+               for script, expected in approved):
             return False
         if identities != _claude_parent_identities(leader, claude_pid):
             return False
@@ -6381,6 +6443,19 @@ def launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane |
         return launched
 
 
+def open_split(client: Herdr, destination: SplitPane, directory: Path, environment: dict[str, str]) -> str:
+    """Open an empty shell beside another pane."""
+    if not 0 < destination.ratio < 1 or destination.direction not in {"right", "down"}:
+        print(f"herdr {client.session}: split direction or ratio adjusted to backend limits", file=sys.stderr)
+    options = ["pane", "split", destination.of_pane, "--direction",
+               destination.direction if destination.direction in {"right", "down"} else "right",
+               "--ratio", str(min(0.99, max(0.01, destination.ratio))), "--cwd", str(directory), "--no-focus"]
+    for key, value in _pane_environment(environment).items():
+        options.extend(["--env", f"{key}={value}"])
+    split = pane_reader.json_object(client.result(*options).get("pane"), "herdr split pane")
+    return pane_reader.json_text(split.get("pane_id"), "herdr split pane id")
+
+
 def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane | ExistingPane, prepared: PreparedAgentEnvironment,
                            kind: str, agent_arguments: list[str], opening: OpeningPrompt | NoOpeningPrompt,
                            timeout_ms: int, *, agent: str, reported_unknown: str,
@@ -6393,8 +6468,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
     session_id = ("" if isinstance(destination, ForkTab) else
                   next((agent_arguments[index + 1] for index, argument in enumerate(agent_arguments[:-1])
                         if argument in {"--resume", "--session-id", "resume"}), ""))
-    resuming_with_prompt = isinstance(opening, OpeningPrompt) and (
-        "--resume" in agent_arguments or kind == "codex" and "resume" in agent_arguments)
+    resuming = "--resume" in agent_arguments or kind == "codex" and "resume" in agent_arguments
+    resuming_with_prompt = isinstance(opening, OpeningPrompt) and resuming
     reuse_client = not isinstance(client, LaunchClientSource)
     client = Herdr(name) if isinstance(client, LaunchClientSource) else client
     member = ""
@@ -6419,7 +6494,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                                        unset_environment=prepared.unset_environment - {dialog})
                 if (owner.kind != "session" and kind in ("claude", "codex")
                         and isinstance(configured, member_launch.LaunchWithoutStaff)):
-                    configured = member_launch.configured_launch(owner.id, worker_family=kind)
+                    configured = member_launch.configured_launch(owner.id, worker_family=kind,
+                                                                 resume_family=kind if resuming else "assigned")
             observed = (read_conversation(session_id, kind,
                         **({"codex": codex} if isinstance(codex, CodexConversations) else {}))
                         if session_id else StoppedConversation())
@@ -6478,15 +6554,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 open_tab(name, destination.space, destination.title, str(prepared.directory), prepared.env,
                          **member_argument))
     elif isinstance(destination, SplitPane):
-        if not 0 < destination.ratio < 1 or destination.direction not in {"right", "down"}:
-            print(f"herdr {name}: split direction or ratio adjusted to backend limits", file=sys.stderr)
-        options = ["pane", "split", destination.of_pane, "--direction",
-                   destination.direction if destination.direction in {"right", "down"} else "right",
-                   "--ratio", str(min(0.99, max(0.01, destination.ratio))), "--cwd", str(prepared.directory), "--no-focus"]
-        for key, value in _pane_environment(prepared.env).items():
-            options.extend(["--env", f"{key}={value}"])
-        result = client.result(*options)
-        pane = pane_reader.json_text(pane_reader.json_object(result.get("pane"), "herdr split pane").get("pane_id"), "herdr split pane id")
+        pane = open_split(client, destination, prepared.directory, prepared.env)
     elif isinstance(destination, (ProfileSwitchPaneLaunch, ScopedRestartPane)):
         pane, terminal = destination.pane, destination.terminal
     else:

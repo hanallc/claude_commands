@@ -61,7 +61,7 @@ KIND_WORDS = {
     RemovalKind.OUTSIDE: "folders outside the model",
     RemovalKind.RETIRED_UNIT_RUN: "retired unit runs",
     RemovalKind.ENDED_WORK_FOLDER: "folders of ended work",
-    RemovalKind.SCRATCH: "idle agent scratch folders",
+    RemovalKind.SCRATCH: "scratch folders of ended sessions",
     RemovalKind.DATACLASS_CODE: "expired dataclass code cache files",
 }
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -45,7 +46,7 @@ from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import list_records, list_settings, plan_state, producer_map, readiness, unrouted_alert
 from scripts.production.list_records import ItemState, ItemType, NoStep, StepStarted, WorkStep, shown_step
-from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, new_records, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
 from scripts.review_links import list_question_delivery
@@ -559,11 +560,17 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (8, "copy", 0), (6, "copy", 0), (6, "same", 0),
-            (6, "design", 1), (6, "later_reports", 1), (8, "title", 1),
-            (7, "same", 0), (7, "step", 1), (7, "approval", 1), (7, "part_of", 1), (7, "closed_plan", 1),
-            (8, "same", 0), (8, "design", 1), (8, "not_before", 1), (8, "keyless", 1),
-            (8, "step", 0), (9, "copy", 0), (9, "title", 1),
+            (11, "copy", 0), (11, "same", 0), (11, "title", 1),
+            (10, "copy", 0), (10, "same", 0), (10, "step", 0), (10, "part_of", 0), (10, "not_before", 0), (10, "keyless", 0),
+            (10, "feedback", 1), (10, "legacy", 1), (10, "parked", 1), (10, "old alert", 1), (10, "title", 1),
+            (9, "copy", 0), (9, "same", 0), (9, "step", 0), (9, "part_of", 0), (9, "not_before", 0), (9, "keyless", 0),
+            (9, "feedback", 1), (9, "legacy", 1), (9, "parked", 1), (9, "old alert", 1), (9, "title", 1),
+            (8, "copy", 0), (8, "same", 0), (8, "step", 0), (8, "part_of", 0),
+            (8, "design", 1), (8, "not_before", 1), (8, "keyless", 1),
+            (8, "feedback", 1), (8, "legacy", 1), (8, "parked", 1), (8, "old alert", 1), (8, "title", 1),
+            (7, "copy", 0), (7, "same", 0), (7, "feedback", 1), (7, "legacy", 1), (7, "parked", 1), (7, "old alert", 1),
+            (7, "title", 1), (7, "step", 1), (7, "approval", 1), (7, "part_of", 1), (7, "closed_plan", 1),
+            (6, "copy", 0), (6, "same", 0), (6, "design", 1), (6, "later_reports", 1),
         ):
             with self.subTest(version=version, change=change):
                 item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
@@ -596,15 +603,48 @@ class TheListTests(unittest.TestCase):
                     for key in ("runner/C14", "runner/C13"):
                         _ = the_list.file_change_verdict_report(item.id, key, "Check this.", title=item.title)
                     item = list_records.load(MORTY.id, item.id)
+                if change == "parked":
+                    _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+                                        "needs_me_sentence": "Which date?"}, source=MORTY.name)
+                    choice = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=RUNNER.id,
+                        what="Which date?", why="Choose a date.", config=False, requester=MORTY.id, source=MORTY.name,
+                        details=list_records.ChoiceDetails(("Today", "Tomorrow"), "We set the date."))
+                    _ = the_list.park(MORTY.id, item.id, START + timedelta(days=1), source="nate")
+                    item = the_list.give_go(MORTY.id, item.id, choice.ask.ask_id, "a" * 32, source="nate", answer="Today").item
+                    self.assertIn(list_records.ItemMark.NEEDS_ME, item.marks)
+                if change == "old alert":
+                    old = list_records.PageFeedback("b" * 32, "Please check.", state="alerted", alerted_to="Sam",
+                                                    origin=list_records.PageNoticeOrigin.STUDIO)
+                    item = replace(item, log=(*item.log, list_records.ItemChange(START, old, list_records.PAGE_SOURCE)))
+                    store = list_records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, item)
+                    self.assertFalse(the_list.feedback_requests(list_records.load(MORTY.id, item.id))[old.request].typed_words)
+                if change in ("feedback", "legacy"):
+                    _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version in (6, 7, 8):
+                if version < 11:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
+                    if change in ("feedback", "legacy"):
+                        lines = path.read_text().splitlines()
+                        last = cast(dict[str, object], json.loads(lines[-1].removeprefix("- ")))
+                        feedback = cast(dict[str, object], last["feedback"])
+                        if change == "legacy":
+                            del last["feedback"]
+                            last["note"] = "Feedback to Sam: " + json.dumps(feedback)
+                        else:
+                            del feedback["alerted_to"]
+                        lines[-1] = "- " + json.dumps(last)
+                        _ = path.write_text("\n".join(lines) + "\n")
+                        cast(dict[str, object], data["studio_facts"])["revision"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                    if version < 10:
+                        del cast(dict[str, object], data["studio_facts"])["answer_deliveries"]
                     if version == 8:
                         work = cast(dict[str, object], data["work"])
                         del work["not_before"], work["is_question"]
-                    else:
+                    elif version < 8:
                         del data["work"]
                     if version == 6:
                         fields = cast(dict[str, str], data["studio_fields"])
@@ -635,7 +675,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 9)
+                self.assertEqual(repaired["version"], 11)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":
@@ -1144,6 +1184,7 @@ class TheListTests(unittest.TestCase):
                                          + f"item {second.number} (Second item). The item is Working now.")])
 
     def test_a_failed_start_notice_keeps_the_started_item(self) -> None:
+        alert = self.enterContext(patch.object(change_page, "alert_delivery_failures", return_value=True))
         first = self.add("First item", changes={"state": list_records.ItemState.WORKING})
         follower = self.add("Waits", changes={"state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.BLOCKED}), "blocked_by": (
             list_records.ItemDependency(first.number, list_records.AFTER_CONDITION),)})
@@ -1154,6 +1195,21 @@ class TheListTests(unittest.TestCase):
         self.assertIs(list_records.load(MORTY.id, follower.id).state, list_records.ItemState.WORKING)
         self.assertEqual(errors.getvalue(), f"the_list: {follower.id} started. The notice to its owner {RUNNER.id} "
                          + "failed. no delivery\n")
+
+        saved = list_records.load(MORTY.id, follower.id)
+        notice, = the_list.feedback_requests(saved).values()
+        self.assertEqual(notice.failed_recipients, (RUNNER.id,))
+        self.assertEqual(notice.state, "pending")
+        self.assertIsInstance(saved.log[-1].what, list_records.FieldChange)
+        with (patch.object(the_list, "_send_assignment_notice", side_effect=OSError("no delivery")),
+              redirect_stderr(errors)):
+            list_page.recover_notices(self.root / "reviews")
+        self.assertEqual(list_records.load(MORTY.id, follower.id), saved)
+        alert.assert_called_once()
+        list_page.recover_notices(self.root / "reviews")
+        delivered = list_records.load(MORTY.id, follower.id)
+        self.assertFalse(the_list.feedback_requests(delivered))
+        self.assertEqual(delivered.log[-1], saved.log[-1])
 
     def test_server_start_sends_a_saved_follower_notice_once_after_a_stop(self) -> None:
         first = self.add("First item", changes={"state": list_records.ItemState.WORKING})
@@ -5790,6 +5846,45 @@ the_list.fire_scheduled(timedelta(minutes=2))
             row, = the_list.handoff_list_records({report.evidence_key})
         self.assertEqual(row.item.number, destination.number)
 
+    def test_a_change_task_keeps_the_handoff_index_current(self) -> None:
+        _ = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+            saved = the_list.change_task("Show the margin", RUNNER.id, list_exchange.Nate.USER, "runner/C{}".format,
+                                         lambda item: item, 0, merge="a" * 40, check="Open the page", live=False)
+            self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+        self.assertEqual(list_records.load(MORTY.id, saved.item.id).reviews, saved.item.reviews)
+
+    def test_a_record_number_keeps_the_handoff_index_current(self) -> None:
+        first = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+            destination = the_list.reserve_record_number(MORTY.id, self.root / "reservation.json")
+            self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+        self.assertEqual(destination, list_destination.ListDestination(MORTY.id, first.number + 1))
+
+    def test_the_number_of_a_moved_efficiency_keeps_the_handoff_index_current(self) -> None:
+        """The row write of the move makes the index old on purpose, so the index is read before that write."""
+        _ = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        key = "efficiency/ledger.md/0"
+        report = list_records.ListReport(list_records.ReportKind.EFFICIENCY, key, "Save tokens")
+        details: new_records.EfficiencyDetails = {"night": "", "scope": "", "kind": "", "gain": "", "source_unit": "",
+                                                  "source_report": ""}
+        identity, _, save = the_list.prepare_efficiency_item(MORTY.id, RUNNER.id, report, details, ())
+        write = record_store.NumberedRecords.write
+
+        def read_then_write(store: record_store.NumberedRecords, record: str, fields: dict[str, str], body: str) -> None:
+            with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+                self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+            write(store, record, fields, body)
+
+        with patch.object(record_store.NumberedRecords, "write", autospec=True, side_effect=read_then_write) as written:
+            save()
+        written.assert_called_once()
+        row, = the_list.handoff_list_records({key})
+        self.assertEqual(row.item.id, identity)
+
     def test_a_report_filing_decodes_only_the_rows_that_name_the_report(self) -> None:
         others = [self.add(f"Other item {number}").id for number in range(3)]
         key, scope = "investigation/runner/I1", "runner/draft-1"
@@ -5809,6 +5904,31 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = (the_list.folder(MORTY.id) / f"{item.id}.md").write_text("Unreadable List row.")
         with self.assertRaisesRegex(list_records.IncompleteListScan, "missing frontmatter"):
             _ = list_records.scan_list_records(naming=("investigation/runner/I1",))
+
+    def test_a_scan_for_a_key_decodes_no_header_of_a_whole_row(self) -> None:
+        item = self.add('Say "yes" \\ then 日本')
+        _ = the_list.link(MORTY.id, item.id, ("runner/C1",), source="test")
+        with patch.object(record_store.NumberedRecords, "parse_text", side_effect=AssertionError("a full decode")):
+            self.assertEqual(list_records.scan_list_records(naming=("investigation/runner/I1",)), ())
+
+    def test_a_scan_for_a_key_refuses_each_kind_of_damaged_header(self) -> None:
+        item = self.add()
+        _ = the_list.link(MORTY.id, item.id, ("runner/C1",), source="test")
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        whole = path.read_text(encoding="utf-8")
+        reviews = next(line for line in whole.splitlines() if line.startswith("reviews: "))
+        for name, damaged in (
+                ("links that end early", whole.replace(reviews, 'reviews: "[\\"runner/C1"')),
+                ("a value that ends early", whole.replace(reviews, reviews[:-1])),
+                ("an unknown escape", whole.replace(reviews, 'reviews: "\\x"')),
+                ("a field two times", whole.replace(reviews, f"{reviews}\n{reviews}")),
+                ("the number of another row", whole.replace(f'id: "{item.id}"', 'id: "L999"')),
+                ("no end of the header", whole.replace("\n---\n", "\n"))):
+            with self.subTest(name):
+                self.assertNotEqual(damaged, whole)
+                _ = path.write_text(damaged, encoding="utf-8")
+                with self.assertRaises(list_records.IncompleteListScan):
+                    _ = list_records.scan_list_records(naming=("investigation/runner/I1",))
 
     def test_a_scan_for_a_key_with_an_escaped_character_reads_every_row(self) -> None:
         key = 'runner "quoted"/C1'
@@ -6076,6 +6196,90 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(self.command(*args), (0, f"{item.id} A1\n", ""))
                 repeated.assert_not_called()
 
+    def test_a_fixed_rule_refusal_of_an_ask_is_its_one_refusal(self) -> None:
+        """List 2237, from L473: four sentences and the model findings give one refusal, and three sentences save."""
+        item = self.add()
+        args = ("ask", item.id, "--kind", "go", "--target", OWNER.id, "--what", "Merge the fix.",
+                "--team", RUNNER.id, "--stops", "The merge waits.", "--why")
+        refused = review.QuestionReviewFailed("", ("Name the fix.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused) as reader):
+            code, _, errors = self.command(*args, "The fix is in. It is small. It merges today. You do nothing.",
+                                           "--command", "x" * 201)
+            self.assertEqual(code, 1)
+            for finding in ("point-at-most-three-sentences", "Name the fix.", "Go command must have at most 200 characters"):
+                self.assertIn(finding, errors)
+            self.assertEqual(list_records.load(MORTY.id, item.id), item)
+            self.assertEqual(self.command(*args, "The fix is in. It is small. It merges today.", "--command", "x" * 200),
+                             (0, f"{item.id} A1\n", ""))
+            reader.assert_called_once()
+
+    def test_one_refusal_of_a_choice_names_each_faulty_text(self) -> None:
+        item = self.add()
+        refused = review.QuestionReviewFailed("", ("Name the report.",))
+        args = ("ask", item.id, "--kind", "choice", "--target", RUNNER.id, "--what", "Which view?",
+                "--why", "The report has two views.", "--answer", "Keep")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused) as reader):
+            code, _, errors = self.command(*args, "--answer", "Read /tmp/undo.txt", "--then", "We read /tmp/then.txt.")
+            self.assertEqual(code, 1)
+            for finding in ("omit-file-path: /tmp/undo.txt", "omit-file-path: /tmp/then.txt", "Name the report."):
+                self.assertIn(finding, errors)
+            self.assertEqual(self.command(*args, "--answer", "Undo", "--then", "The team updates the report."),
+                             (0, f"{item.id} A1\n", ""))
+            reader.assert_called_once()
+
+    def test_one_refusal_of_a_choice_also_names_the_needs_me_sentence(self) -> None:
+        """List 2237: the sentence rule comes with the first refusal, so the draft gets no second one."""
+        item = self.add()
+        self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--mark", "Needs me",
+                                      "--needs-me-sentence", "Which color?", "--source", "morty"), (0, "", ""))
+        marked = list_records.load(MORTY.id, item.id)
+        args = ("ask", item.id, "--kind", "choice", "--target", RUNNER.id, "--why", "The report has two views.",
+                "--answer", "Keep", "--then", "The team updates the report.")
+        rule = "Needs me says “Which color?”. Use the same words in --what"
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=review.QuestionReviewFailed("", ())) as reader):
+            code, _, errors = self.command(*args, "--what", "Which view?", "--answer", "Read /tmp/undo.txt")
+            self.assertEqual(code, 1)
+            self.assertIn("omit-file-path: /tmp/undo.txt", errors)
+            self.assertEqual(errors.count(rule), 1)
+            self.assertEqual(list_records.load(MORTY.id, item.id), marked)
+            self.assertEqual(self.command(*args, "--what", "Which color?", "--answer", "Undo"), (0, f"{item.id} A1\n", ""))
+            reader.assert_called_once()
+        # A later sentence does not refuse a repeat of the open choice.
+        self.assertEqual(self.command("update", "--id", item.id, "--needs-me-sentence", "Which size?",
+                                      "--source", "morty"), (0, "", ""))
+        self.assertEqual(self.command(*args, "--what", "Which color?", "--answer", "Undo"),
+                         (0, f"{item.id} A1, already open\n", ""))
+
+    def test_an_accepted_ask_text_is_accepted_again(self) -> None:
+        """List 2237: the model gives no finding on a text of an earlier ask, and it reviews the new words one time."""
+        item = self.add()
+        args = ("ask", item.id, "--kind", "go", "--target", OWNER.id, "--team", RUNNER.id, "--stops", "The merge waits.")
+        why = "The fix is ready."
+
+        def answer(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionOutcome:
+            # The verdict on the same words changes from one review to the next.
+            quotes = [quote for quote in (why, "Merge the page.") if quote in words]
+            return review.QuestionReviewFailed(words, (), tuple(
+                review.RuleFailure("console-standard-5", quote) for quote in quotes))
+
+        with patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}):
+            self.assertEqual(self.command(*args, "--what", "Merge the fix.", "--why", why), (0, f"{item.id} A1\n", ""))
+            with patch.object(staff, "runtime_id", return_value=MORTY.current_session):
+                self.assertEqual(self.command("withdraw-ask", item.id, "--ask", "A1", "--reason", "The fix changed."),
+                                 (0, f"withdrew {item.id} A1\n", ""))
+            with patch.object(review, "review_question", side_effect=answer) as reader:
+                self.assertEqual(self.command(*args, "--what", "Merge the fix.", "--why", why), (0, f"{item.id} A2\n", ""))
+                reader.assert_not_called()
+                code, _, errors = self.command(*args, "--what", "Merge the page.", "--why", why)
+                self.assertEqual(code, 1)
+                self.assertIn("console-standard-5: Merge the page.", errors)
+                self.assertNotIn(why, errors)
+                self.assertEqual(self.command(*args, "--what", "Merge the page.", "--why", why)[0], 0)
+                reader.assert_called_once()
+
     def test_go_request_cli_stores_team_stops_and_command(self) -> None:
         item = self.add()
         command = "x" * 200
@@ -6150,10 +6354,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
         choice = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=RUNNER.id,
             what="Which view?", why="The report has two views.", config=False, requester=MORTY.id, source=MORTY.name,
             details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+        repeat = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=RUNNER.id,
+            what="Which view?", why="The report has two views.", config=False, requester=MORTY.id, source=MORTY.name,
+            details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+        self.assertIsInstance(choice, list_records.AskOpened)
+        self.assertIsInstance(repeat, the_list.ChoiceAlreadyOpen)
+        self.assertEqual(choice.ask, repeat.ask)
         with self.subTest("state"):
             self.assertIn("Which view? (Keep / Undo)", the_list.table(MORTY.id).splitlines()[-1].split("|")[5])
         with self.subTest("current owner"):
-            the_list.withdraw_ask(MORTY.id, item.id, choice.ask_id, "The report changed.", caller=RUNNER)
+            the_list.withdraw_ask(MORTY.id, item.id, choice.ask.ask_id, "The report changed.", caller=RUNNER)
             self.assertNotIn("Which view?", the_list.table(MORTY.id))
 
     def test_owner_names_answers_and_withdraws_the_choice(self) -> None:
@@ -6163,14 +6373,24 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 "--answer", "Keep", "--answer", "Undo")
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
             self.assertEqual(self.command(*args), (0, f"{item.id} A1\n", ""))
+            path = list_records.folder(MORTY.id) / f"{item.id}.md"
+            original_bytes = path.read_bytes()
+            for old, new, suffix in (("Which view?", "Which   view?", ""), ("Undo", "Cancel", ", Keep / Undo"),
+                                     (RUNNER.id, OWNER.id, f" to {RUNNER.name}, Keep / Undo"),
+                                     ("The team updates the report.", "We check it.", ", Keep / Undo")):
+                with self.subTest(new=new):
+                    repeat = tuple(new if word == old else word for word in args)
+                    self.assertEqual(self.command(*repeat), (0, f"{item.id} A1, already open{suffix}\n", ""))
+                    self.assertEqual(path.read_bytes(), original_bytes)
         ask, = list_records.load(MORTY.id, item.id).asks
         self.assertEqual(ask.details, list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
         with patch.object(staff, "runtime_id", return_value=RUNNER.current_session):
             self.assertEqual(self.command("withdraw-ask", item.id, "--ask", "A1", "--reason", "The report changed."),
                              (0, f"withdrew {item.id} A1\n", ""))
         self.assertTrue(list_records.load(MORTY.id, item.id).asks[0].withdrawn)
-        path = list_records.folder(MORTY.id) / f"{item.id}.md"
         lines = path.read_text().splitlines(keepends=True)
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
+            self.assertEqual(self.command(*args), (0, f"{item.id} A2\n", ""))
         index = next(i for i, line in enumerate(lines) if line.startswith("asks: "))
         original, = cast(list[dict[str, object]], json.loads(cast(str, json.loads(lines[index][6:]))))
         for key, value in (("kind", "approval"), ("answer", "Keep"), ("answers", ["Only"]), ("then", "a\nb"),
@@ -6537,6 +6757,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
                      for target in targets)
         return list_records.load(MORTY.id, item.id), asks
 
+    def test_go_clears_a_separate_sentence_and_asks_for_the_next_step(self) -> None:
+        item, (ask,) = self.read_with_go_asks(ItemState.WORKING, OWNER.id)
+        _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+                            "needs_me_sentence": "Which date?"}, source=BOB.name)
+        given = the_list.give_go(MORTY.id, item.id, ask.ask_id, "a" * 32, source="nate").item
+        self.assertNotIn(list_records.ItemMark.NEEDS_ME, given.marks)
+        self.assertEqual(given.needs_me_sentence, "")
+        notice, = the_list.feedback_requests(given).values()
+        self.assertEqual((notice.recipient, notice.request), (BOB.id, the_list.go_next_step_request("a" * 32)))
+
     def test_go_keeps_the_reply_after_a_partial_mark_read(self) -> None:
         item, (ask,) = self.read_with_go_asks(list_records.ItemState.WORKING, OWNER.id,
                                             marks=frozenset({list_records.ItemMark.NEEDS_ME}))
@@ -6750,6 +6980,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.object(the_list, "now", return_value=START + timedelta(minutes=1)):
             changed = the_list.update(MORTY.id, item.id, {"latest_status": "Morty acts."}, source="owner report")
         self.assertIs(the_list.feedback_notice_time(changed), list_records.NoTimestamp.UNSET)
+
+        for others in ((OWNER.id,), (OWNER.id, BOB.id)):
+            with self.subTest(others=others):
+                saved = self.add()
+                note = list_records.PageFeedback("copies", words, recipient=MORTY.id, additional_recipients=others)
+                _ = the_list.save_feedback(MORTY.id, saved.id, note)
+                path = list_records.folder(MORTY.id) / f"{saved.id}.md"
+                value = json.dumps(others[0] if len(others) == 1 else others)
+                self.assertIn(f'"additional_recipient": {value}', path.read_text())
+                self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, saved.id))["copies"], note)
 
         stale = "/console/images.html#image=abcdef123456"
         reviews = self.root / "reviews"
@@ -7347,16 +7587,41 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                list_records.ItemDependency(before.number, the_list.AFTER_CONDITION)),
             })
 
-        ready, waiting = follower(delivered), follower(working)
-        plan = the_list.make_plan(MORTY.id, source.id, (ready.number, waiting.number), "convert")
-        for member, before, marks in ((ready, delivered, list_records.NO_ITEM_MARKS), (waiting, working, blocked)):
+        ready, held, waiting = follower(delivered), follower(delivered), follower(working)
+        ready = the_list.update(MORTY.id, ready.id, {"marks": list_records.NO_ITEM_MARKS}, source="runner")
+        active: list[list_records.ListItem] = []
+        for kind in (ItemType.BUG, ItemType.QUESTION):
+            active.append(self.add("Check the draft", changes={
+                "item_type": kind, "state": ItemState.WORKING, "marks": blocked,
+                "blocked_by": (list_records.ItemDependency(source.number, the_list.AFTER_CONDITION),),
+            }))
+        moment = START + timedelta(hours=1)
+        with patch.object(the_list, "now", return_value=moment):
+            numbers = tuple(item.number for item in (ready, held, waiting, *active))
+            plan = the_list.make_plan(MORTY.id, source.id, numbers, "convert")
+        for member, expected in zip(active, (ItemState.QUEUED, ItemState.WORKING), strict=True):
+            with self.subTest(kind=member.item_type):
+                saved = list_records.load(MORTY.id, member.id)
+                self.assertEqual((saved.state, saved.marks, saved.blocked_by), (expected, list_records.NO_ITEM_MARKS, ()))
+                self.assertEqual(saved.state_entered, moment if expected is ItemState.QUEUED else member.state_entered)
+                change, removal = saved.log[len(member.log):]
+                fields: list_records.LogFields = {"marks": list_records.NO_ITEM_MARKS}
+                if expected is ItemState.QUEUED:
+                    fields["state"] = expected
+                self.assertEqual((change.time, change.what), (moment, list_records.FieldChange("Updated", fields)))
+                self.assertIsInstance(removal.what, str)
+                self.assertIn(f"After item {source.number}", str(removal.what))
+        for member, before, marks in ((ready, delivered, list_records.NO_ITEM_MARKS),
+                                      (held, delivered, list_records.NO_ITEM_MARKS), (waiting, working, blocked)):
             with self.subTest(before=before.state):
                 saved = list_records.load(MORTY.id, member.id)
                 self.assertEqual(saved.part_of, plan.number)
                 self.assertIs(saved.state, ItemState.QUEUED)
                 self.assertEqual(saved.marks, marks)
                 self.assertEqual(saved.blocked_by, (list_records.ItemDependency(before.number, the_list.AFTER_CONDITION),))
-                self.assertEqual(saved.log[:-1], member.log)
+                changes = (list_records.ItemChange(moment, list_records.FieldChange("Updated", {"marks": marks}),
+                                                   saved.log[-1].source),) if marks != member.marks else ()
+                self.assertEqual(saved.log[:-1], (*member.log, *changes))
                 note = saved.log[-1].what
                 assert isinstance(note, str)
                 self.assertIn("removed", note.lower())
@@ -8975,16 +9240,25 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("not-fixed", "--id", identity, "--words", words, "--reason", "Again.",
                                       "--source", "morty"), (1, "", f"the_list: {the_list.NOT_FIXED_STATES}\n"))
 
-        for index, eta in enumerate((list_records.EtaStatus.NOT_ASKED, list_records.EtaStatus.PENDING,
-                                     list_records.EtaStatus.DELIVERED, START)):
-            with self.subTest(action="Studio Not fixed", eta=eta):
+        cases = ((list_records.EtaStatus.NOT_ASKED, words), (list_records.EtaStatus.PENDING, words),
+                 (list_records.EtaStatus.DELIVERED, words), (START, words),
+                 (list_records.EtaStatus.DELIVERED, "Cannot scroll. ".ljust(12000, "x")))
+        for index, (eta, feedback) in enumerate(cases):
+            with self.subTest(action="Studio Not fixed", eta=eta, length=len(feedback)):
                 delivered = the_list.update(MORTY.id, identity, {"state": list_records.ItemState.DELIVERED,
                                             "next_step": "Scroll the List page.", "eta": eta}, source="morty")
-                saved = the_list.check_report(MORTY.id, identity, list_records.ReportVerdict.NOT_FIXED, words,
+                saved = the_list.check_report(MORTY.id, identity, list_records.ReportVerdict.NOT_FIXED, feedback,
                                               request=f"not-fixed-{index}", revision=delivered.repair_revision)
                 expected = START if eta is START else list_records.EtaStatus.NO_ETA_YET
                 self.assertEqual((saved.state, saved.eta), (list_records.ItemState.WORKING, expected))
-                self.assertEqual(list_records.load(MORTY.id, identity).eta, expected)
+                current = list_records.load(MORTY.id, identity)
+                self.assertEqual(current.eta, expected)
+                request = f"not-fixed-{index}"
+                self.assertEqual(the_list.feedback_requests(current)[request].words, feedback)
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+                    list_page.deliver(list_page.RepairFeedbackDelivery(MORTY.id, identity, request))
+                messages = [call.args[2] for call in sent.call_args_list if call.args[0] == MORTY.id]
+                self.assertEqual(messages, [f"Studio: Not fixed for item {current.number}\n{feedback}"])
 
     def test_park_until_delivered_through_the_cli(self) -> None:
         item = self.add(changes={"state": list_records.ItemState.WORKING})
@@ -9589,6 +9863,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
         held = the_list.wait_after(MORTY.id, queued.id, (), words, source="runner")
         self.assertIn(list_records.ItemMark.BLOCKED, held.marks)
         self.assertEqual(held.next_step, words)
+
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        target = self.add(changes={"item_type": ItemType.BUG})
+        for extra in ("", words):
+            with self.subTest(extra=extra):
+                item = self.add(changes={"item_type": ItemType.BUG, "state": ItemState.WORKING})
+                linked = the_list.wait_after(MORTY.id, item.id, (target.number,), extra, source="runner")
+                self.assertEqual(list_records.load(MORTY.id, item.id), linked)
+                self.assertEqual(the_list.after_numbers(linked), (target.number,))
+                self.assertIs(linked.state, ItemState.QUEUED)
+                self.assertEqual(list_records.ItemMark.BLOCKED in linked.marks, bool(extra))
+                self.assertEqual(linked.next_step, extra)
 
     def test_queue_row_end_by_state_owner_and_origin(self) -> None:
         state = list_records.ItemState

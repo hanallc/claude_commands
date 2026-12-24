@@ -122,6 +122,7 @@ class ListPageFirefoxTests(ListPageFixture):
             f"| C1 | Check the change | {NOW.date().isoformat()} | Read the result. |\n\n## Reviewed"))
         key = "sdlc/C1"
         item = self.add("Check the linked review")
+        _ = self.add("Another item", number=2)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
         members = staff.StaffSnapshot((MORTY, replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))))
         with (patch.object(staff, "snapshot", return_value=members),
@@ -133,7 +134,8 @@ class ListPageFirefoxTests(ListPageFixture):
 (async()=>{
  const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
  const dialog=document.querySelector('[data-list-review-dialog]');
- const row=document.querySelector('[data-list-item]');
+ const row=document.querySelector('[data-list-item][data-number="1"]');
+ const other=document.querySelector('[data-list-item][data-number="2"]');
  const link=row.querySelector('a[data-list-review-card]');
  const until=(node,ready)=>new Promise((resolve,reject)=>{
   const observer=new MutationObserver(finish);
@@ -144,19 +146,48 @@ class ListPageFirefoxTests(ListPageFixture):
   observer.observe(node,{attributes:true,childList:true,subtree:true});finish();
  });
  try{
+  for(const method of ['close','escape']){
+   link.click();
+   const opened=dialog.querySelector('iframe');
+   await new Promise(resolve=>opened.addEventListener('load',resolve,{once:true}));
+   const field=opened.contentDocument.querySelector('textarea[name=feedback]');
+   if(method==='close'){
+    field.value='Keep the review draft.';
+    field.dispatchEvent(new opened.contentWindow.Event('input',{bubbles:true}));
+    dialog.querySelector('[data-close]').click();
+   }else{
+    check(field.value==='Keep the review draft.','Close keeps the review draft.');
+    dialog.dispatchEvent(new Event('cancel',{cancelable:true}));
+   }
+   if(dialog.open) throw new Error(method+' did not close the dialog.');
+  }
+  const search=document.querySelector('#list-search');
+  search.value='no matching title';
+  search.dispatchEvent(new Event('input',{bubbles:true}));
+  await until(document.body,()=>other.hidden);
+  check(!row.hidden,'The linked draft keeps the parent item.');
+  search.value='';
+  search.dispatchEvent(new Event('input',{bubbles:true}));
+  await until(document.body,()=>!other.hidden);
   link.click();
   const frame=dialog.querySelector('iframe');
   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const view=frame.contentWindow,card=frame.contentDocument,form=card.querySelector('[data-review-form]');
+  check(form.elements.feedback.value==='Keep the review draft.','Escape keeps the review draft.');
+  form.elements.feedback.value='';
+  form.elements.feedback.dispatchEvent(new view.Event('input',{bubbles:true}));
   const toast=()=>top.document.querySelector('[data-send-undo]');
   const hold='a'.repeat(24);
   view.fetch=async(url)=>{
+   if(String(url).endsWith('/confirm')) return view.Response.json({});
    if(url.endsWith('/undo')) return view.Response.json({outcome:'undone'});
-   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},{status:400});
+   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},
+    {status:400,headers:{'X-Send-Hold-Outcome':'result'}});
    return view.Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   };
   const words='Keep these words.';
   form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new view.Event('input',{bubbles:true}));
   for(const undo of [true,false]){
    form.requestSubmit(form.querySelector('[value="feedback"]'));
    await until(top.document.body,toast);
@@ -169,7 +200,7 @@ class ListPageFirefoxTests(ListPageFixture):
    check(dialog.querySelector('iframe:not([hidden])')===frame && frame.contentDocument===card,
     'The original form returns.');
    check(form.elements.feedback.value===words,'The original words remain.');
-   const message=undo ? 'Undone. Edit and send again.' : 'Not saved: The test save failed.';
+   const message=undo ? 'Undone. Edit and send again.' : 'The test save failed.';
    check(card.querySelector('[data-review-card-notice]').textContent===message,'The form shows the result.');
   }
  }catch(error){failures.push(String(error));}
@@ -207,12 +238,14 @@ class ListPageFirefoxTests(ListPageFixture):
   const words='Can I use it on a phone?';
   let releaseHold,replyUndo,finishSend;
   view.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(view.Response.json({}));
    if(String(url).endsWith('/undo')) return new Promise(resolve=>{replyUndo=resolve;});
    if(options?.method!=='POST') return new Promise(resolve=>{finishSend=resolve;});
    return new Promise(resolve=>{releaseHold=()=>resolve(view.Response.json({hold:'a'.repeat(24),seconds:30},
     {status:202,headers:{'X-Send-Hold':'held'}}));});
   };
   form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new view.Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(()=>releaseHold,'The follow-up did not request a hold.');
   check(!dialog.open && frame.hidden && !toast(),'The List dialog closes before the hold response.');
@@ -228,7 +261,8 @@ class ListPageFirefoxTests(ListPageFixture):
    await until(()=>finishSend,'The card did not request the result.');
    check(!dialog.open && frame.hidden && toast()?.textContent==='Too late to undo. Checking the result\u2026',
     'A late Undo must hide the dialog and show the reason.');
-   finishSend(view.Response.json({answer:'feedback sent',words_saved:true,detail_closed:true}));
+   finishSend(view.Response.json({answer:'feedback sent',words_saved:true,detail_closed:true},
+    {headers:{'X-Send-Hold-Outcome':'result'}}));
    await until(()=>!frame.hasAttribute('data-saving'),'The card stayed busy after the result.');
    return;
   }
@@ -306,14 +340,29 @@ class ListPageFirefoxTests(ListPageFixture):
   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const view=frame.contentWindow,form=frame.contentDocument.querySelector('[data-review-form]');
   const words='Keep the words until the outcome is known.';
-  view.fetch=(_url,options)=>{
-   const sent=new view.Headers(options?.headers).get('X-Review-Save-Attempt');
-   if(sent) attempt=sent;
-   return Promise.reject(new TypeError('Connection lost.'));
+  const attempts=[];
+  let connected=false;
+  view.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return view.Response.json({});
+   const headers=new view.Headers(options?.headers);
+   const sent=headers.get('X-Review-Save-Attempt');
+   if(!sent || url==='/console/review-save-failure') return window.fetch(url,options);
+   attempt ??=sent;
+   attempts.push(headers.get('X-Undo-Request'));
+   if(!connected) throw new TypeError('Connection lost.');
+   if(sent!==attempt) failures.push('The retry changed the attempt ID.');
+   return view.Response.json({});
   };
   form.elements.feedback.value=words;
   form.requestSubmit(form.querySelector('[value="read"]'));
-  await until(()=>!frame.hasAttribute('data-saving') && dialog.open,'The unresolved card did not return.');
+  await until(()=>attempts.length,'The first save did not start.');
+  const pending=JSON.parse(localStorage.getItem('console-save:'+attempts[0]));
+  if(new URLSearchParams(pending?.body).get('feedback')!==words) failures.push('The outbox lost the words.');
+  connected=true;
+  window.dispatchEvent(new Event('online'));
+  view.dispatchEvent(new view.Event('online'));
+  await until(()=>attempts.length>1 && !frame.hasAttribute('data-saving') && dialog.open,'The unresolved card did not return.');
+  if(attempts.some(id=>id!==attempts[0])) failures.push('The retry changed the hold ID.');
   dialog.querySelector('[data-close]').click();
   const copy=()=>document.querySelector('[data-unsaved-review-key]');
   if(dialog.querySelector('iframe') || copy()?.querySelector('textarea').value!==words)
@@ -651,6 +700,7 @@ async function inspect(){
   readyLink=link('sdlc/C1');
   const draft=await readCard(readyLink);
   draft.querySelector('[name=feedback]').value='Keep this draft when I switch tabs.';
+  draft.querySelector('[name=feedback]').dispatchEvent(new draft.defaultView.Event('input',{bubbles:true}));
   for(const visibility of ['hidden','visible']){
    Object.defineProperty(doc,'visibilityState',{configurable:true,value:visibility});
    doc.dispatchEvent(new win.Event('visibilitychange'));
@@ -703,8 +753,9 @@ async function inspect(){
    }
    return fetchList(url,options);
   };
-  savedWindow.fetch=(_url,options)=>Promise.resolve(savedWindow.Response.json({
-   answer:'works',words_saved:Boolean(options.body.get('feedback').trim()),detail_unavailable:true}));
+  savedWindow.fetch=async(url,options)=>String(url).endsWith('/confirm') ? savedWindow.Response.json({}) :
+   savedWindow.Response.json({answer:'works',words_saved:Boolean(new URLSearchParams(options.body).get('feedback').trim()),
+    detail_unavailable:true});
   savedForm.requestSubmit(savedForm.querySelector('[value=works]'));
   await reading;
   check(!dialog.open && doc.activeElement===link('sdlc/C1'),
@@ -765,13 +816,14 @@ async function inspect(){
   let undoRequests=0,sendReads=0,releaseUndo;
   const hold='/send-hold/'+'a'.repeat(24);
   cardWin.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return cardWin.Response.json({});
    if(url===hold+'/undo'){
     undoRequests++;
     return new Promise(resolve=>{releaseUndo=()=>resolve(cardWin.Response.json({outcome:'undone'}));});
    }
    if(url===hold){
     sendReads++;
-    return cardWin.Response.json({reason:'The test save failed.'},{status:400});
+    return cardWin.Response.json({reason:'The test save failed.'},{status:400,headers:{'X-Send-Hold-Outcome':'result'}});
    }
    if(url===cardWin.location.pathname && options?.method==='POST' && ++reviewPosts<=2){
     return cardWin.Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
@@ -780,6 +832,7 @@ async function inspect(){
   };
   const words='Keep these words through the failure and conflict.';
   formInCard().elements.feedback.value=words;
+  formInCard().elements.feedback.dispatchEvent(new cardWin.Event('input',{bubbles:true}));
   submit('feedback');
   check(!dialog.open && sendingFrame.isConnected,'Send closes the modal and keeps the card frame.');
   const toast=()=>document.querySelector('[data-send-undo]');
@@ -807,7 +860,7 @@ async function inspect(){
   await changed(document.body,()=>toast()?.querySelector('button'),'the next Review Undo toast shows');
   toast().getAnimations()[0].finish();
   await changed(dialog,()=>dialog.open && !close.disabled,'the refusal reopens the card');
-  check(status()==='Not saved: The test save failed.','The failure remains visible.');
+  check(status()==='The test save failed.','The failure remains visible.');
   check(sendReads===1 && formInCard().elements.feedback.value===words,'Failure restores the card and its words.');
   await checkReviewCardConflict(card,'short',check,advance);
   delayRefresh=true;
@@ -816,7 +869,7 @@ async function inspect(){
  const refreshed=new Promise((resolve,reject)=>{
   const notice=card.querySelector('[data-review-card-notice]');
   const saveObserver=new card.defaultView.MutationObserver(()=>{
-   if(notice.textContent.startsWith('Not saved:')){
+   if(!notice.hidden && notice.textContent){
     saveObserver.disconnect();observer.disconnect();reject(new Error(notice.textContent));
    }
   });
@@ -838,8 +891,9 @@ async function inspect(){
    'the refused List action ends');
   check(listReads===1 && !dialog.open && button('works').disabled,
    'A refused List action starts one refresh and keeps the saved form disabled.');
+  const sentPosts=reviewPosts;
   submit('works');
-  check(reviewPosts===3,'The saving form sends no second POST during the refresh.');
+  check(reviewPosts===sentPosts,'The saving form sends no second POST during the refresh.');
   releaseRefresh();
  }
  await refreshed;

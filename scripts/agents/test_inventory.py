@@ -22,7 +22,7 @@ from typing import ClassVar, IO, cast, final, override
 from unittest.mock import call, patch
 
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.production.staff_test_support import fixture_member, unit_membership, recorded_showrunner, StaffTestCase, fixture_worker
 from scripts.production import staff, worker_admission
 from scripts.lib.atomic_file import write_text_atomic
@@ -572,7 +572,7 @@ class InventoryTests(ShutdownTestCase):
         )
 
         self.director_pid = os.getpid()
-        socket_path = Path(self.enterContext(short_socket_directory())) / "director.sock"
+        socket_path = Path(self.enterContext(shared_socket_directory())) / "director.sock"
         self.live_socket.close()
         self.live_socket = socket.socket(socket.AF_UNIX)
         self.live_socket.bind(str(socket_path))
@@ -1127,13 +1127,15 @@ elif "comm=" in joined:
         rows[str(supervisor_pid)] = [DIRECTOR_SHELL_PID, "python3"]
         read_bytes = Path.read_bytes
 
+        python_command = b"python3\0/tmp/relaunch.py\0run\0--\0claude\0"
+        command = python_command
+
         def cmdline(path: Path) -> bytes:
-            if path == Path(f"/proc/{supervisor_pid}/cmdline"):
-                return b"python3\0/tmp/relaunch.py\0run\0--\0claude\0"
-            return read_bytes(path)
-        for refresh in (True, False):
+            return command if path == Path(f"/proc/{supervisor_pid}/cmdline") else read_bytes(path)
+        for refresh, command in ((True, python_command), (False, python_command),
+                                 (False, b"bash\0-p\0/tmp/relaunch_wait.sh\0" + python_command)):
             with (
-                self.subTest(refresh=refresh),
+                self.subTest(refresh=refresh, command=command),
                 patch.dict(os.environ, {"SHUTDOWN_TEST_PARENT_ROWS": json.dumps(rows)}),
                 patch.object(Path, "read_bytes", autospec=True, side_effect=cmdline),
             ):
