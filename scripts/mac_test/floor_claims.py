@@ -20,6 +20,7 @@ import shlex
 import signal
 import stat
 import subprocess
+import sys
 import time
 from typing import Protocol, cast
 
@@ -39,7 +40,7 @@ class HeldMacClaim(Protocol):
 class ClaimReader(Protocol):
     """The existing claim decoder and admission lock used by the lazy loader."""
 
-    def state_paths(self) -> ClaimState: ...
+    def state_paths(self, target: str = "") -> ClaimState: ...
     def locked(self, path: Path) -> AbstractContextManager[None]: ...
     def read_claims(self, paths: ClaimState) -> Sequence[HeldMacClaim]: ...
     def read_lost_mac_fences(self, paths: ClaimState) -> Sequence[HeldMacClaim]: ...
@@ -328,7 +329,7 @@ def read_claims(timeout: float, *, mirror_host: str = "", local_only: bool = Fal
     holders: dict[str, RepositoryClaimHolder] = {}
     worktrees: list[WorktreeClaim] = []
     script = Path(__file__).resolve()
-    commands = [[str(script.parents[1] / "lib/py"), str(script), "--serve"]]
+    commands = [[str(script.parents[1] / "lib/py"), str(script), "--serve", "--host", host_name()]]
     claim_host = "natedev"
     if not local_only and (host_name() != claim_host or mirror_host not in ("localhost", claim_host)):
         remote_source = script.read_text().replace(
@@ -340,7 +341,7 @@ def read_claims(timeout: float, *, mirror_host: str = "", local_only: bool = Fal
         commands.append(
             ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={max(1, int(timeout))}",
              "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1", claim_host,
-             "~/.claude/scripts/lib/py -c " + shlex.quote(remote_source)])
+             f"~/.claude/scripts/lib/py -c {shlex.quote(remote_source)} --host {shlex.quote(host_name())}"])
     try:
         for command in commands:
             value = claim_reader_reply(command, deadline)
@@ -423,25 +424,51 @@ def claim_reader_reply(command: list[str], deadline: float) -> object:
                 process.stdin.close()
 
 
-def serve() -> int:
+@dataclass(frozen=True)
+class ClaimSources:
+    """The Mac targets whose claims a reader needs, and the hosts of the other Macs."""
+
+    targets: tuple[str, ...]
+    other_hosts: frozenset[str] = frozenset()
+
+
+def claim_sources(host: str) -> ClaimSources:
+    """A Mac reads the claims of its own target. Each other reader takes the claims of every Mac (List 2782)."""
+    from scripts.build_targets import target_config
+    from scripts.buildlog import record
+
+    registry = target_config.read_registry()
+    # An empty name reads the state folder of MAC_TARGET with no registry entry.
+    names = {"" if target.name == target_config.MAC_TARGET else target.name: record.target_hosts(target.name)
+             for target in target_config.read_targets(purpose=target_config.RegistryRead.PLACEMENT, configuration=registry)
+             if target.platform == "macos"} or {"": ()}
+    own = tuple(name for name, hosts in names.items() if host in hosts)
+    if not own:
+        return ClaimSources(tuple(names))
+    return ClaimSources(own, frozenset(alias for name, hosts in names.items() if name not in own for alias in hosts))
+
+
+def serve(host: str = "") -> int:
     """Use the claim writer's lock and decoder without deleting stale records."""
     mac_test = cast(ClaimReader, cast(object, import_module('scripts.mac_test.mac_test')))
 
-    paths = mac_test.state_paths()
-    with mac_test.locked(paths.lock):
-        if paths.claims.exists():
-            with os.scandir(paths.claims) as entries:
-                _ = list(entries)
-        names: set[str] = set()
-        holders: dict[str, dict[str, str]] = {}
-        worktrees: list[dict[str, str]] = []
-        held_remote_mirrors = cast(Callable[[], tuple[HeldMirror, ...]],
-            import_module("scripts.copies.remote_copy_records").held_remote_mirrors)
-        mirrors = [{"host": held.identity.host, "path": held.identity.path,
-                    "session": claim_display_field(held.session)}
-                   for held in held_remote_mirrors()]
-        claims = mac_test.read_claims(paths)
-        fences = mac_test.read_lost_mac_fences(paths)
+    sources = claim_sources(host)
+    held_remote_mirrors = cast(Callable[[], tuple[HeldMirror, ...]],
+        import_module("scripts.copies.remote_copy_records").held_remote_mirrors)
+    names: set[str] = set()
+    holders: dict[str, dict[str, str]] = {}
+    worktrees: list[dict[str, str]] = []
+    leases: dict[HeldMirror, None] = {}
+    for target in sources.targets:
+        # Hold one lock at a time, so two targets cannot block each other.
+        paths = mac_test.state_paths(target)
+        with mac_test.locked(paths.lock):
+            if paths.claims.exists():
+                with os.scandir(paths.claims) as entries:
+                    _ = list(entries)
+            leases.update(dict.fromkeys(held_remote_mirrors()))
+            claims = mac_test.read_claims(paths)
+            fences = mac_test.read_lost_mac_fences(paths)
         for index, claim in enumerate((*claims, *fences)):
             record = claim.record
             # A fence or a remote job can outlive its owner.
@@ -473,14 +500,16 @@ def serve() -> int:
                         _ = holders.setdefault(name, holder)
                         entry.update(holder)
                 worktrees.append(entry)
-        reply: dict[str, object] = {"repositories": sorted(names), "mirrors": mirrors}
-        if worktrees and "*" not in names:
-            reply["worktrees"] = worktrees
-        if holders and "*" not in names:
-            reply["holders"] = holders
+    mirrors = [{"host": held.identity.host, "path": held.identity.path, "session": claim_display_field(held.session)}
+               for held in leases if held.identity.host not in sources.other_hosts]
+    reply: dict[str, object] = {"repositories": sorted(names), "mirrors": mirrors}
+    if worktrees and "*" not in names:
+        reply["worktrees"] = worktrees
+    if holders and "*" not in names:
+        reply["holders"] = holders
     print(json.dumps(reply), flush=True)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(serve())
+    raise SystemExit(serve(sys.argv[-1] if "--host" in sys.argv[:-1] else ""))

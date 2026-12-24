@@ -1179,8 +1179,10 @@ The replacement process ends the old threads at `os.execv`.
 An interrupted sweep releases the natedev floor lock and leaves the interruption message.
 
 `floor_claims.serve()` reads claims and mirror leases under `state.lock`.
-It builds the reply under the lock and prints after the lock closes.
+It holds the lock of one target at a time and prints after the last lock closes.
 It exits without reading stdin.
+`--host` names the reading machine. A Mac gets the claims of its own target (`sync.hosts.<target>`), so a run on one Mac stops no cleanup on the other Mac.
+Each other reader gets the claims of every macOS target. The reply leaves out the mirror leases of the other Mac.
 `read_claims()` closes both reader processes before it returns a `ClaimSnapshot`.
 A lost SSH session cannot retain the state lock while the sweep runs.
 An unavailable or unreadable claim reply protects all output.

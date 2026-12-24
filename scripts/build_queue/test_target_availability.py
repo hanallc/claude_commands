@@ -204,6 +204,13 @@ class MacRouteTests(unittest.TestCase):
         self.assertEqual(unreadable.holds("/r"), "state unreadable, targets.conf: missing")
         self.assertEqual(target_availability.MacRoutes((snapshot(NATEDEV, targets.Free()),), {}, UTC).holds("/r"), "")
 
+    def test_a_second_mac_first_in_the_order_does_not_take_the_place_of_the_mac(self) -> None:
+        second = replace(MAC, name="second")
+        snapshots = (snapshot(second, targets.Unreachable("away")), snapshot(MAC, targets.Free()))
+        self.assertEqual(target_availability.MacRoutes(snapshots, {}, UTC).holds("/r"), "")
+        self.assertEqual(target_availability.macos_snapshot(snapshots), snapshots[1])
+        self.assertEqual(target_availability.macos_snapshot(snapshots[:1]), snapshots[0])
+
     def test_a_busy_mac_holds_a_repository_only_with_its_own_claims(self) -> None:
         self.use_target_config()
         cargo_liner = claim_state.RepositoryScope("cargo-liner", "github.com/natepiano/cargo-liner")

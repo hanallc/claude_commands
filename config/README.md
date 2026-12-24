@@ -837,7 +837,7 @@ The Build limits table shows one row for each repository in this list.
 `lanes.<target>.<repository>` sets the concurrent run limit.
 A missing lane or zero disables new work for that repository.
 Each lane is 0 or a positive whole number.
-The native Mac and Mac Linux lanes accept zero or one.
+The native Mac lanes, for each macOS target, and the Mac Linux lane accept zero or one.
 The Mac Linux lane and native Mac lane use separate claims.
 `lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
 `lanes.exempt_unit` holds the staff ID, the current session ID or the unique name of one unit that can exceed a positive local run limit.
@@ -846,6 +846,7 @@ A value that matches no staff row, a name that matches more than one row, or a s
 Active claims can report completion after a switch or a lane turns off.
 
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.
+With two macOS targets, this order places only the runs that can use either Mac. A step that needs macOS uses `mac`, else the first macOS target.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
 

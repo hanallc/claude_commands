@@ -39,6 +39,12 @@ if (( agent_call )); then
     [[ -n $episode && -n $attempt && $episode != *[^A-Za-z0-9._-]* && $attempt != *[^A-Za-z0-9._-]* ]] || refuse 'no placement'
     mkdir -p "$state/checks" || exit 2
     recheck=$(conf_value mac_gate placement_recheck_seconds) || exit 2
+    # mac needs no configuration read. Another name must be a configured macOS target.
+    is_mac_target() {
+        [[ $1 != mac ]] || return 0
+        [[ -n $1 && $1 != *[^a-z0-9-]* ]] || return 1
+        [[ $(conf_value build_targets "platform.$1" 2>/dev/null) == macos ]]
+    }
     parse_answer() {
         local answer_text=$1 answer_status=$2
         local -a fields
@@ -46,7 +52,7 @@ if (( agent_call )); then
         [[ $answer_text != *$'\n'* ]] || return 1
         (( $#fields == 6 )) || return 1
         case $answer_status in
-            0) [[ $fields[1] == current && $fields[2] == mac ]] || return 1 ;;
+            0) [[ $fields[1] == current ]] && is_mac_target "$fields[2]" || return 1 ;;
             1) [[ $fields[1] == closed || $fields[1] == unknown ]] || return 1
                reason=$fields[6]; [[ -n $reason ]] || return 1 ;;
             *) return 1 ;;

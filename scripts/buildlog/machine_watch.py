@@ -626,17 +626,18 @@ def scaler_reading(target: ScalerTarget, now: float, *, blocked_scalers: tuple[s
 
 
 def read_machine(target: RegisteredTarget, transport: Transport, paths: WatchPaths, now: float) -> Reading:
-    from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
+    from scripts.build_targets.target_config import MAC_TARGET, ScalerTarget
 
     if isinstance(target, ScalerTarget):
         saved = mac_idle.read_record(paths.state / f"{target.name}-daily-limit.json")
         day = saved.get("day")
         return scaler_reading(target, now, notified_day=day if isinstance(day, str) else "")
-    if isinstance(target, SshTarget) and uses_legacy_mac_layout(target.platform):
+    if target.name == MAC_TARGET:
         return mac_reading(paths, now)
     broken = unusable(target, transport)
     if isinstance(broken, Outage):
-        return broken
+        # Another Mac can leave and return at any time, so its absence is no outage (List 2782).
+        return NO_OUTAGE if target.platform == "macos" else broken
     count = waiting_steps(target)
     return Outage(StepsWait(count), FIRST_SEEN) if count else NO_OUTAGE
 
@@ -811,11 +812,12 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
 
 def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
     """Apply the notice rule to one machine."""
-    from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
+    from scripts.build_targets.target_config import MAC_TARGET, ScalerTarget
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     notice = notice_seconds(target.name, settings)
-    if isinstance(target, SshTarget) and uses_legacy_mac_layout(target.platform):
+    # The idle file and the block file hold the facts of MAC_TARGET only.
+    if target.name == MAC_TARGET:
         try:
             watch_idle_block(target.name, paths, now, notice)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
