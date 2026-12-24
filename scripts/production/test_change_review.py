@@ -2376,6 +2376,44 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual((entry[change_review.ITEM], entry["Merged"].split(" · ")[-1][:change_review.SHORT]), (item, short))
         self.assertIn((item, short), change_review.entry_keys())
 
+    def test_a_scan_adds_no_second_entry_for_one_that_a_person_withdrew(self) -> None:
+        """List 2607: a withdrawn wrong entry came back at the next scan after one row of its merge lost its link."""
+        item, merged = self.recorded_merge("Work on a wrong item")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.promote()
+        self.assertEqual(self.ready()[0], 0)
+        entry = change_review.pending(self.listing)[-1]["#"]
+        self.assertTrue(change_review.withdraw_row(self.listing, entry, "Wrong item", datetime.now(UTC), self.doc, off_item=True))
+        before = self.listing.read_text(encoding="utf-8")
+        with mock.patch.object(change_review, "merge_commits", wraps=change_review.merge_commits) as read:
+            self.assertEqual(self.ready()[0], 0)
+        self.assertNotIn(merged, {cast(str, call.args[1]) for call in read.call_args_list}, "the merge is not read again")
+        change_review._scan_record(self.doc, "integration", ".txt").unlink()  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(self.ready()[0], 0)
+        self.assertEqual(self.listing.read_text(encoding="utf-8"), before, "a full scan adds no row")
+        self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+
+    def test_the_count_names_an_entry_that_was_taken_back_and_not_one_that_a_person_withdrew(self) -> None:
+        """List 2607: the alert named nine wrong entries that a person had withdrawn."""
+        from scripts.production import merge_records
+
+        item, merged = self.recorded_merge("Work with an answer")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+
+        def named() -> list[str]:
+            result = merge_records.count(self.repo, "2000-01-01", published=change_review.entry_keys())
+            return [record.item for record in result.not_added]
+
+        entry = change_review.pending(self.listing)[-1]["#"]
+        self.assertEqual(named(), [])
+        self.assertTrue(change_review.withdraw_row(self.listing, entry, "Wrong item", datetime.now(UTC), self.doc))
+        self.assertEqual(named(), [], "a person answered the entry")
+        change_review.reopen_row(self.listing, entry, "Right item", datetime.now(UTC), self.doc)
+        self.assertEqual(len(change_review.take_back_changes([merged], self.doc)), 1)
+        self.assertEqual(named(), [item], "the entry is missing")
+
     def test_a_stale_origin_main_adds_no_entry_for_a_merge_that_main_has(self) -> None:
         """Opus read point 5: add_changes fetches origin main first, so a merge on main adds no entry."""
         item, merged = self.recorded_merge("Work that main already has")

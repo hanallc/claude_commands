@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo
 from xml.etree import ElementTree
 from scripts.aws_target import aws_page
 from scripts.agents.remote import local_machine
-from scripts.build_queue import memory_feed
+from scripts.build_queue import kill_action, memory_feed
 from scripts.for_you.action import ActionClearCheck, ActionListItem, ActionStore, NoActionListItem, UserAction
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
@@ -47,7 +47,7 @@ from scripts.production.staff_test_support import fixture_member, production_sta
 from scripts.rebuild import need
 from scripts.review_links import (
     accounts_page, go_ledger, list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
-    linked_review_reads, record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console,
+    item_details, linked_review_reads, record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console,
     console_tune, for_you,
     image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page, unapplied_saves,
@@ -85,6 +85,40 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertTrue(self.go_posts.wait_until_none_run())
             self.assertCountEqual([(call.args[0], call.args[2]) for call in sent.call_args_list],
                 [(person, f"nate answered Undo on item {item.number}.\nQuestion: Which view?") for person in (unit.id, item.producer)])
+
+    def test_each_action_with_words_accepts_200_000_characters(self) -> None:
+        # List 6182: only the total save size limits the words.
+        keeper, unit, item, _, body = self.go_fixture()
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        words = "Keep every word of this text. ".ljust(200_000, "x")
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
+        tell = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                          "action": "tell", "words": words, "until": ""})
+        kill = {"token": self.server.new_item_token, "reference": "a" * 64, "handle": "b" * 64, "words": words, "kill_number": "0"}
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(serve, "builds_operator", return_value=True),
+              patch.object(self.server.kill_actions, "stop", return_value={"reference": "a" * 64}) as stop):
+            status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, tell.encode(), headers=form)
+            self.assertEqual(status, 200, reply)
+            saved = list_records.load(keeper.id, item.id)
+            self.assertEqual(the_list.feedback_requests(saved)[request].words, words)
+            status, _, reply = self.held_http("POST", kill_action.PATH, urlencode(kill).encode(), headers=form)
+            self.assertEqual(status, 200, reply)
+            self.assertEqual(stop.call_args.args[2], words)
+            status, _, reply = self.held_http("POST", go_ledger.GO_PATH, (body + "&" + urlencode({"words": words})).encode(), headers=form)
+            self.assertEqual(status, 200, reply)
+            record, = self.go_ledger_records()
+            self.assertEqual(json.loads(record.read_text())["feedback"], words)
+            refused = the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.GO, target=unit.id, what="Merge it again.",
+                                       why="The merge needs nate's go.", config=False, requester=keeper.id, source="morty")
+            token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id, go_ledger.token_prefix(refused.ask_id))
+            decline = urlencode({"keeper": keeper.id, "id": item.id, "ask": refused.ask_id, "token": token,
+                                 "page": studio_page.PAGE_PATH + "?" + "x" * 200_000})
+            status, _, reply = self.held_http("POST", go_ledger.GO_NO_PATH, decline.encode(), headers=form)
+            self.assertEqual(status, 200, reply)
+        asks = {saved.ask_id: saved for saved in list_records.load(keeper.id, item.id).asks}
+        self.assertIsInstance(asks[refused.ask_id].status, list_records.GoClosedNo)
 
     def test_go_words_state_names_what_the_server_has(self) -> None:
         keeper, unit, item, _, body = self.go_fixture()
@@ -4212,6 +4246,96 @@ const until=async(test,message)=>{
             ready = self.request(path, headers={"X-Studio-Refresh": pending.headers["x-studio-refresh"]})
             self.assertEqual((ready.status, ready.body), (200, page_frame.complete_detail(b"read 4")))
         self.assertEqual(queries, [list_page.COUNTS_AND_LINKS_QUERY] * 4)
+
+    def request_detail(self, item: str, *, copy: bool = False, headers: dict[str, str] | None = None) -> HttpReply:
+        query = {"item": item, "detail": "1", **({"copy": "1"} if copy else {})}
+        return self.request(f"{studio_page.PAGE_PATH}?{urlencode(query)}", headers=headers or {})
+
+    def test_a_detail_copy_needs_no_wait_and_shows_each_save_of_the_user(self) -> None:
+        keeper, item = self.list_keeper_item("Read the kept detail")
+        key = f"{keeper.id}/{item.id}"
+        forms = re.compile(rb'name="request" value="([0-9a-f]{32})')
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+            first = self.request_detail(key, copy=True)
+            self.assertEqual(first.status, 200)
+            self.assertNotIn("x-detail-copy", first.headers)
+            entered, release = threading.Event(), threading.Event()
+            build = self.server.item_details.build
+
+            def held(query: str) -> item_details.ItemDetail | item_details.MissingItem:
+                entered.set()
+                if not release.wait(TEST_HANG_GUARD_SECS):
+                    raise ValueError("The test did not release the read.")
+                return build(query)
+
+            with patch.object(self.server.item_details, "build", held):
+                try:
+                    with patch.object(serve.ReviewLinksHandler, "refresh_deadline", return_value=0):
+                        pending = self.request_detail(key, headers={"X-Studio-Refresh": "new"})
+                    self.assertEqual(pending.status, 202)
+                    self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                    copies = [self.request_detail(key, copy=True) for _ in range(2)]
+                finally:
+                    release.set()
+                ready = self.request_detail(key, headers={"X-Studio-Refresh": pending.headers["x-studio-refresh"]})
+            for reply in copies:
+                self.assertEqual((reply.status, reply.headers["x-detail-copy"]), (200, "1"))
+            replies = [first, *copies, ready]
+            self.assertEqual(len({reply.headers["x-detail-revision"] for reply in replies}), 1)
+            # Two devices never send the same form.
+            values = [set(forms.findall(reply.body)) for reply in replies]
+            self.assertTrue(all(values))
+            self.assertEqual(len(set[bytes]().union(*values)), sum(map(len, values)))
+            # A save on another item does not change this detail.
+            with self.server.studio_cache.saving():
+                pass
+            self.assertIn("x-detail-copy", self.request_detail(key, copy=True).headers)
+            # An old detail can miss the change of an agent, but not a save of the user.
+            _ = self.request_detail(key)
+            _ = the_list.update(keeper.id, item.id, {"next_step": "The agent step."}, source="morty")
+            old = self.request_detail(key, copy=True)
+            self.assertIn("x-detail-copy", old.headers)
+            self.assertNotIn(b"The agent step.", old.body)
+            with self.server.studio_cache.saving():
+                _ = the_list.update(keeper.id, item.id, {"next_step": "The user step."}, source="nate")
+            saved = self.request_detail(key, copy=True)
+            self.assertNotIn("x-detail-copy", saved.headers)
+            self.assertIn(b"The user step.", saved.body)
+            self.assertEqual(self.request_detail(f"{keeper.id}/L999").status, 404)
+
+    def test_a_slow_detail_writes_its_source_in_the_log(self) -> None:
+        keeper, item = self.list_keeper_item("Log the slow detail")
+        key = f"{keeper.id}/{item.id}"
+        errors = StringIO()
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))), redirect_stderr(errors),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(item_details, "SLOW_DETAIL_SECONDS", -1)):
+            _ = self.request_detail(key)
+            _ = self.request_detail(key, copy=True)
+        lines = [line for line in errors.getvalue().splitlines() if "Studio detail" in line]
+        self.assertEqual([line.rpartition(", ")[2] for line in lines], ["disk", "kept copy"])
+
+    def test_a_go_from_an_old_detail_copy_on_a_withdrawn_ask_is_refused(self) -> None:
+        morty, unit, item, _, _ = self.go_fixture()
+        # Needs me shows a Go request, and the item detail shows an approval. Both use the same form and route.
+        ask = the_list.add_ask(morty.id, item.id, kind=list_records.AskKind.APPROVAL, target=unit.id, what="Publish.",
+                               why="It needs nate.", config=False, requester=morty.id, source="morty")
+        key = f"{morty.id}/{item.id}"
+        signature = list_page.signed_token(list_page.form_secret(self.root), morty.id, item.id,
+                                           go_ledger.token_prefix(ask.ask_id))
+        token = signature.encode()
+        body = urlencode({"keeper": morty.id, "id": item.id, "ask": ask.ask_id, "token": signature,
+                          "page": f"http://127.0.0.1:{self.port}{list_page.PAGE_PATH}"})
+        self.assertTrue(token in self.request_detail(key).body, "The detail has the form of the ask.")
+        _ = the_list.withdraw_ask(morty.id, item.id, ask.ask_id, "The merge is done.", caller=morty)
+        old = self.request_detail(key, copy=True)
+        self.assertIn("x-detail-copy", old.headers)
+        self.assertTrue(token in old.body, "The old copy keeps the form.")
+        # The server applies nothing and keeps a note of the press.
+        note = self.post_kept(go_ledger.GO_PATH, body, "Approved", "")
+        self.assertEqual((note.keeper, note.identity), (morty.id, item.id))
+        self.assertEqual(self.go_ledger_records(), [])
 
     def test_list_applies_address_filters_before_javascript_runs(self) -> None:
         _ = self.add_list_filter_items()

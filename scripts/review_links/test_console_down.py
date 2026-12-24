@@ -321,7 +321,9 @@ localStorage.setItem('console-save:applied',JSON.stringify({id:'applied',stored:
 """, [])
         self.start_read_after_failure()
         self.until("dialog.open")
-        self.assertTrue(self.browser.script("return document.querySelector('#down-press').hidden;", []))
+        # The browser could not store this press. Only the open page keeps it.
+        self.assertIn("Go on “Show the disk page and its new alert”, with your words, at ",
+                      str(self.browser.script("return document.querySelector('#down-press').innerText;", [])))
         self.assertEqual(self.browser.script("""
 const dialog=document.querySelector('#console-down');
 const expected=document.body.dataset.expected;

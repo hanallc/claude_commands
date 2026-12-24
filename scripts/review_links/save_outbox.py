@@ -17,7 +17,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
  const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
  function sender(entry){return senders.get(entry) || window;}
  const frameSignals=new WeakMap();
- const canceled=new WeakSet();
  const unavailable=Symbol('storage unavailable');
  let order=0;
  const staged=new Map(),files=new Map(),returns=new WeakMap(),writes=new WeakMap();
@@ -143,12 +142,9 @@ SCRIPT = r'''window.saveOutbox || (() => {
    .filter(entry=>entry?.stored && !entry.final && entry.pressedAt);
  }
  function lastPress(){
-  let last;
-  for(const entry of waiting()){
-   if(!last || entry.pressedAt>last.pressedAt ||
-      entry.pressedAt===last.pressedAt && entry.order>last.order) last=entry;
-  }
-  return last;
+  // Only the open page keeps a press that the browser cannot store.
+  return [...active.values()].filter(entry=>!entry.stored && !entry.confirmed && !entry.final && entry.pressedAt)
+   .concat(waiting()).sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
  }
  function returnPictures(entry){
   returns.get(entry)?.();
@@ -191,18 +187,20 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  // Give each attempt a new deadline. A signal from the caller applies only to the first attempt.
  async function exchange(entry,url,options,stage,initialSignal){
+  const left=frameSignals.get(entry);
+  // The browser completes a keepalive request after its frame closes, but its answer never arrives here.
+  const closedFrame=options.keepalive && left && new Promise((_,reject)=>left.addEventListener('abort',()=>reject(left.reason),{once:true}));
+  if(closedFrame) closedFrame.catch(()=>{});
   for(let attempt=0;;attempt++){
-   if(stage==='post' && canceled.has(entry)){
-    remove(entry);
-    throw new DOMException('Canceled','AbortError');
-   }
    let code,signal,closed=false;
    const frame=frameSignals.get(entry);
+   const keepalive=!attempt && Boolean(options.keepalive);
+   const answered=answer=>keepalive && closedFrame ? Promise.race([answer,closedFrame]) : answer;
    try{
     const timeout=AbortSignal.timeout(entry.timeout);
-    const ends=[!attempt && initialSignal,!frame?.aborted && frame].filter(Boolean);
+    const ends=[!attempt && initialSignal,!keepalive && !frame?.aborted && frame].filter(Boolean);
     signal=ends.length ? AbortSignal.any([...ends,timeout]) : timeout;
-    const response=await sender(entry).fetch(url,{...options,signal,keepalive:!attempt && Boolean(options.keepalive)});
+    const response=await answered(sender(entry).fetch(url,{...options,signal,keepalive}));
     const state=response.headers.get('X-Send-Hold');
     const outcome=response.headers.get('X-Send-Hold-Outcome');
     if(stage==='confirm'){
@@ -213,12 +211,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
       continue;
      }
     }else{
-     if(stage==='picture' && response.status>=400 && response.status<500){
-      failed(entry);
-      return response;
-     }
      // Fetch can resolve before the last byte arrives.
-     const body=await response.clone().text();
+     const body=await answered(response.clone().text());
      const json=stage==='picture' || state==='held' || state==='pending' || response.headers.get('Content-Type')?.includes('application/json');
      const reply=json && response.status!==204 ? JSON.parse(body) : null;
      code=reply?.code;
@@ -256,15 +250,11 @@ SCRIPT = r'''window.saveOutbox || (() => {
     }
    }catch{
     // A page that closes stops its request. This is not a failed send, so it gives no outage time.
-    closed=signal?.aborted && signal.reason?.name==='AbortError';
+    closed=signal?.aborted && signal.reason?.name==='AbortError' || keepalive && Boolean(frame?.aborted);
    }
    if(stage!=='picture' && !closed) failed(entry,code);
    await retryAfter(delays[Math.min(attempt,delays.length-1)]);
   }
- }
- function cancelRetry(id){
-  const entry=active.get(prefix+id);
-  if(entry && !entry.hold && !entry.final) canceled.add(entry);
  }
  function find(id){
   const key=prefix+id;
@@ -291,7 +281,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    for(const row of batch.rows) writes.set(row,keepPicture(row,batch.pictures[row.number-1]).catch(()=>{}));
   }
   entry.stored=existing!==unavailable && write(entry);
-  if(entry.stored) changed();
+  changed();
   if(slot && replace){
    for(const older of active.values()){
     if(older!==entry && older.slot===slot && !older.sent && (!older.stored || entry.stored && read(older.key)!==unavailable)){
@@ -349,7 +339,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    const refused=read(key);
    if(refused?.path!==path) return [];
    localStorage.removeItem(key);
-   return [{body:refused.body,response:new Response(refused.reply.body,refused.reply)}];
+   return [{id:key.slice(refusedPrefix.length),body:refused.body,response:new Response(refused.reply.body,refused.reply)}];
   });
  }
  async function finish(entry,response){
@@ -382,7 +372,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return response;
  }
  async function result(entry,onPending){
-  let missing=0;
+  let missing=0,pending=0;
   for(;;){
    const headers=onPending ? {[requestHeader]:entry.hold} : {};
    const response=await exchange(entry,base+entry.hold,{cache:'no-store',headers},'result');
@@ -406,6 +396,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
    }
    if(response.headers.get('X-Send-Hold')!=='pending') return finish(entry,response);
    if(onPending && await onPending(response)) onPending=null;
+   // The server can answer at once while a delivery waits.
+   await retryAfter(Math.min(250*2**Math.min(pending++,2),delays[0]));
   }
  }
  async function deliver(entry,options,onHeld,onPending){
@@ -457,6 +449,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    }
   }
   return promise.then(response=>{
+   changed();
    const copy=response.clone();
    if(entry.failedAt!==undefined) retried.add(copy);
    return copy;
@@ -482,7 +475,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();

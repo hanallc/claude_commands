@@ -18,6 +18,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import zlib
 from bisect import bisect_right
@@ -32,8 +33,8 @@ from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast, overload
-from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
+from typing import IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast, overload, override
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 if __name__ == "__main__":
@@ -262,7 +263,6 @@ class NoScheduledAssigneeCopy(Enum):
 GO_UNDO_WINDOW = timedelta(seconds=10)
 
 
-LIST_POST_MAX_BYTES = 100_000
 _IMAGE_ANSWER_NEXT_STEP = "act on nate's answer to picture "
 feedback_claims: dict[tuple[Path, str], threading.Event] = {}
 feedback_claims_lock = threading.Lock()
@@ -1753,6 +1753,7 @@ class _SavedListProjection(TypedDict):
 
 
 _LIST_PROJECTION_VERSION = 11
+_TEAM_TURN = "nate_waits_for_team"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
@@ -1811,14 +1812,15 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             pending = False
             allowed = tuple(data["allowance_stamp"]) in (record_store.MISSING_STAMP, allowance_stamp)
             older = data["version"] != _LIST_PROJECTION_VERSION
-            if not allowed or older or tuple(data["stamp"]) != stamp:
+            turn_known = _TEAM_TURN in data["studio_fields"] or not _question_of_nate_waits(data["studio_fields"])
+            if not allowed or older or not turn_known or tuple(data["stamp"]) != stamp:
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
                     return UnindexedListRevision.MISSING, True
                 revision = hashlib.sha256(content).hexdigest()
                 # A saved unread mark must agree with the Studio unread time.
                 unread = data["fields"]["unread_since"]
-                if (allowed and revision == data["studio_facts"]["revision"]
+                if (allowed and turn_known and revision == data["studio_facts"]["revision"]
                         and (not unread or unread == data["studio_facts"]["unread_at"])
                         and (data["version"] != 6 or _compatible_version_six(content))
                         and (not older or (_no_work_facts(data["version"], data["fields"]["kind"], content)
@@ -1913,6 +1915,14 @@ def _kept_projection(store: record_store.NumberedRecords, path: Path, index_stam
     return kept[1]
 
 
+def _saved_sources(data: _SavedListProjection) -> tuple[tuple[int, NewItemSource], ...]:
+    return tuple((target, NewItemSource(
+        number, question,
+        list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
+        datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
+        for target, number, question, answerer, recorded, answered in data["sources"])
+
+
 def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListProjection:
     keeper = store.owner
     fields = data["fields"]
@@ -1935,11 +1945,7 @@ def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListP
         work["part_of"] if work["part_of"] is not None else list_records.NoPlan.ABSENT,
         work["delivered_in_plan"], work["plan_approved"], projected.design, time_value(work["not_before"]),
         work["is_question"], tags)
-    sources = tuple((target, NewItemSource(
-        number, question,
-        list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
-        datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
-        for target, number, question, answerer, recorded, answered in data["sources"])
+    sources = _saved_sources(data)
     related = read_related_items(cast(object, json.loads(fields["related_to"])))
     closed = data["closed"]
     return ListProjection(summary, related, sources, tuple(tag.text for tag in tags),
@@ -1952,6 +1958,11 @@ def _cache_projection(path: Path, index_stamp: record_store.FileStamp,
         _ = _decoded_projections.pop(path, None)
         _decoded_projections[path] = index_stamp, saved
         _trim_projections(limit)
+
+
+def _question_of_nate_waits(fields: Mapping[str, str]) -> bool:
+    """Tell if a published row has a question that a producer or a unit must answer."""
+    return "questions" in fields or fields.get("conversation_turn", "") not in ("", *list_exchange.ConversationTurn)
 
 
 def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListItem:
@@ -1972,7 +1983,8 @@ def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListPr
                     list_exchange.ConversationTurn(turn) if turn in list_exchange.ConversationTurn else staff.StaffId(turn), ())
                     if direction and turn else None)
     return replace(item, state=ItemState(fields["state"]), conversation=conversation, display_only=True, unknown_fields=(),
-                   marks=read_marks(cast(object, json.loads(fields["marks"]))))
+                   marks=read_marks(cast(object, json.loads(fields["marks"]))),
+                   published_team_turn=cast(bool, json.loads(fields[_TEAM_TURN])) if _TEAM_TURN in fields else None)
 
 
 
@@ -2125,6 +2137,8 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
     if item.conversation is not None:
         fields["conversation_origin"] = item.conversation.origin
         fields["conversation_turn"] = item.conversation.turn
+    if (team_turn := nate_waits_for_team(item)) or _question_of_nate_waits(fields):
+        fields[_TEAM_TURN] = json.dumps(team_turn)
     return fields
 
 
@@ -2555,6 +2569,11 @@ def _handoff_index_lock() -> Path:
     return record_store.state_root() / ".list-handoffs.lock"
 
 
+def _handoff_rebuild_lock() -> Path:
+    """Name the lock of a rebuild. It is not the index lock, because a List save must not wait for a rebuild."""
+    return record_store.state_root() / ".list-handoffs-rebuild.lock"
+
+
 def _handoff_stamps_path() -> Path:
     return record_store.state_root() / ".list-handoffs.stamps"
 
@@ -2632,6 +2651,11 @@ def _handoff_key(keeper: staff.StaffId, identity: str) -> str:
     return f"{keeper}/{identity}"
 
 
+def handoff_index_files() -> tuple[Path, ...]:
+    """Name the index and each file that its writers make beside it."""
+    return handoff_index_path(), _handoff_index_lock(), _handoff_rebuild_lock(), _handoff_stamps_path()
+
+
 def _string_list(value: object) -> list[str] | None:
     if not isinstance(value, list):
         return None
@@ -2696,17 +2720,57 @@ def _write_handoff_index(index: HandoffIndex) -> None:
     write_bytes_atomic(path, text.encode())
 
 
+# A rebuild adds these names to the stamps file until it ends. The file then matches no folder state, so a rebuild that
+# stopped early leaves the index out of date for the next reader.
+_SCAN_STAMP = "scan "
+_SAVED_ROW = "saved "
+
+
+def _start_handoff_scan() -> None:
+    """Record the folder stamps before the scan, so a List save during the scan can add its own write."""
+    # A write during the scan that no List save records then shows as a changed stamp at the next read.
+    _write_handoff_stamps(_handoff_stamps_without_scan() | {_SCAN_STAMP + path: stamp for path, stamp in _list_folder_stamps().items()})
+
+
+def _handoff_stamps_without_scan() -> dict[str, str]:
+    return {name: stamp for name, stamp in (_read_handoff_stamps() or {}).items()
+            if not name.startswith((_SCAN_STAMP, _SAVED_ROW))}
+
+
+def _end_failed_handoff_scan() -> None:
+    """Keep the earlier stamps, which differ from the folders, so the next reader rebuilds the index again."""
+    _write_handoff_stamps(_handoff_stamps_without_scan())
+
+
+def _finish_handoff_scan(scanned: HandoffIndex) -> HandoffIndex:
+    """Write the scanned index and keep each row that a List save recorded during the scan."""
+    stamps, now = _read_handoff_stamps() or {}, _read_handoff_index()
+    rows = dict(scanned["rows"])
+    if now is not None:
+        for key in [name.removeprefix(_SAVED_ROW) for name in stamps if name.startswith(_SAVED_ROW)]:
+            _ = rows.pop(key, None)
+            if row := now["rows"].get(key):
+                rows[key] = row
+    index: HandoffIndex = {"version": HANDOFF_INDEX_VERSION, "rows": rows}
+    _write_handoff_index(index)
+    _write_handoff_stamps({name.removeprefix(_SCAN_STAMP): stamp for name, stamp in stamps.items()
+                           if name.startswith(_SCAN_STAMP)})
+    return index
+
+
 def _rebuilt_handoff_index(failures: list[tuple[Path, Exception]],
                            on_read_success: Callable[[Path], None] | None = None, *,
                            zone: ZoneInfo | None = None) -> HandoffIndex:
-    # Stamp before the scan: a write during the scan then shows as a changed stamp at the next read.
-    stamps = _list_folder_stamps()
+    """Read each List row, then write the index. No List save waits for the reads."""
+    with exclusive(_handoff_index_lock()):
+        _start_handoff_scan()
     index = _scanned_handoff_index(on_read_error=lambda path, error: failures.append((path, error)),
                                    on_read_success=on_read_success, zone=zone)
-    if not failures:
-        _write_handoff_index(index)
-        _write_handoff_stamps(stamps)
-    return index
+    with exclusive(_handoff_index_lock()):
+        if failures:
+            _end_failed_handoff_scan()
+            return index
+        return _finish_handoff_scan(index)
 
 
 _backup_handoffs: dict[Path, tuple[HandoffIndex, list[tuple[Path, Exception]], list[Path]]] = {}
@@ -2751,12 +2815,13 @@ def _current_handoff_index(on_read_error: HandoffReadErrorHandler,
                 return _scanned_handoff_index(
                     on_read_error=lambda path, error: on_read_error(path, error, SavedHandoffMatch.UNKNOWN),
                     on_read_success=on_read_success, zone=zone)
-        _ = locks.enter_context(exclusive(_handoff_index_lock()))
+        # One reader at a time does the rebuild.
+        _ = locks.enter_context(exclusive(_handoff_rebuild_lock()))
         saved = _read_handoff_index()
         if saved is not None and _read_handoff_stamps() == _list_folder_stamps():
             return saved
         index = _rebuilt_handoff_index(failures, None if on_read_success is None else successes.append, zone=zone)
-    # Send alerts after releasing the index lock.
+    # Send alerts after releasing the rebuild lock.
     if failures:
         _report_handoff_failures(failures, saved, on_read_error)
     if on_read_success is not None:
@@ -2791,8 +2856,20 @@ def _report_handoff_failures(failures: list[tuple[Path, Exception]], saved: Hand
 def _keep_handoff_stamp(path: Path, before: str) -> None:
     """Record the new folder stamp when the index held the stamp from before the write; the caller holds the index lock."""
     stamps = _read_handoff_stamps()
-    if stamps is not None and stamps.get(str(path), "") == before:
-        _write_handoff_stamps({**stamps, str(path): _folder_stamp(path)})
+    if stamps is None:
+        return
+    names = [str(path)]
+    if any(name.startswith(_SCAN_STAMP) for name in stamps):
+        names.append(_SCAN_STAMP + str(path))
+    if held := [name for name in names if stamps.get(name, "") == before]:
+        _write_handoff_stamps(stamps | dict.fromkeys(held, _folder_stamp(path)))
+
+
+def _keep_saved_row(key: str) -> None:
+    """Tell a rebuild in progress that the index has the newer row; the caller holds the index lock."""
+    stamps = _read_handoff_stamps()
+    if stamps is not None and any(name.startswith(_SCAN_STAMP) for name in stamps):
+        _write_handoff_stamps(stamps | {_SAVED_ROW + key: ""})
 
 
 @contextmanager
@@ -2825,16 +2902,18 @@ def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None
     path = folder(keeper)
     with exclusive(_handoff_index_lock()):
         index = _read_handoff_index()
-        if index is None or _read_handoff_stamps() is None:
-            _ = _rebuilt_handoff_index([])
+        if index is not None and _read_handoff_stamps() is not None:
+            rows = dict(index["rows"])
+            if row is None:
+                _ = rows.pop(key, None)
+            else:
+                rows[key] = row
+            _write_handoff_index({"version": HANDOFF_INDEX_VERSION, "rows": rows})
+            _keep_saved_row(key)
+            _keep_handoff_stamp(path, before)
             return
-        rows = dict(index["rows"])
-        if row is None:
-            _ = rows.pop(key, None)
-        else:
-            rows[key] = row
-        _write_handoff_index({"version": HANDOFF_INDEX_VERSION, "rows": rows})
-        _keep_handoff_stamp(path, before)
+    with exclusive(_handoff_rebuild_lock()):
+        _ = _rebuilt_handoff_index([])
 
 
 def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = None,
@@ -2865,6 +2944,24 @@ class ReviewHandoffIndex:
         rows = {_handoff_key(entry.keeper, entry.item.id): row for entry in records
                 if (row := _handoff_row(entry.keeper, entry.item)) is not None}
         index = cls(zone)
+        index._current = ({"version": HANDOFF_INDEX_VERSION, "rows": rows}, [], [])
+        return index
+
+    @classmethod
+    def for_page(cls, zone: ZoneInfo, opened: Iterable[ScannedListRow] = ()) -> ReviewHandoffIndex:
+        """Use the saved index for a page request, with the current keys of the opened items."""
+        index = cls(zone)
+        # A stopped List shows the rows of its backup, which has its own index.
+        if (record_store.list_view().backup is not record_store.LiveList.CURRENT
+                or (saved := _read_handoff_index()) is None):
+            return index
+        rows = dict(saved["rows"])
+        for entry in opened:
+            key = _handoff_key(entry.keeper, entry.item.id)
+            if (row := _handoff_row(entry.keeper, entry.item)) is None:
+                _ = rows.pop(key, None)
+            else:
+                rows[key] = row
         index._current = ({"version": HANDOFF_INDEX_VERSION, "rows": rows}, [], [])
         return index
 
@@ -6908,7 +7005,8 @@ def _held_copies() -> Callable[[str], bool]:
     return lambda key: waiting_keys()(key)
 
 
-def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunNotice) -> list[str]:
+def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunNotice) -> tuple[list[str], str]:
+    """Return the sender command and the message for its stdin."""
     due = schedule_time_text(delivery.run.start)
     number = identity[1:]
     key = _scheduled_notice_key(identity, delivery, notice)
@@ -6923,9 +7021,8 @@ def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunN
         message = f"Scheduled List item {number} {problem}. {delivery.title} was due at {due}."
     recipient = delivery.owner if notice is RunNotice.OWNER_START else delivery.producer
     # The owner acts at the start time, so the instruction does not wait for a message group.
-    return session_send.send_argv("--from", "the List", "--key", key, *repeat,
-                                  "--to", f"staff:{recipient}", "--text", message,
-                                  urgent=notice is RunNotice.OWNER_START)
+    return session_send.send_argv("--from", "the List", "--key", key, *repeat, "--to", f"staff:{recipient}",
+                                  urgent=notice is RunNotice.OWNER_START), message
 
 
 # Adopt and reap children that remain in the sender group after the sender exits.
@@ -6974,7 +7071,7 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
     # Keep the sender output available even if a child keeps its descriptors open.
     report, output, errors = capture.report, capture.output, capture.errors
     try:
-        sender = _scheduled_notice_command(identity, delivery, notice)
+        sender, message = _scheduled_notice_command(identity, delivery, notice)
         report_fd = report.fileno()
         command = [sys.executable, "-I", "-c", _WAIT_FOR_SENDER_GROUP,
                    str(Path(__file__).resolve().parents[2]), str(report_fd), *sender]
@@ -6987,9 +7084,13 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
             return NoticeState.READY
         budget = min(time_left, send_seconds)
         deadline = min(inherited_deadline, launch_time + send_seconds)
-        child = subprocess.Popen(["timeout", "--signal=KILL", "--kill-after=1", str(budget), *command],
-                                 stdout=output, stderr=errors, start_new_session=True,
-                                 pass_fds=(report_fd,), env=environment)
+        # A file as stdin holds a message of any length before the sender starts.
+        with tempfile.TemporaryFile() as words:
+            _ = words.write(message.encode(errors="replace"))
+            _ = words.seek(0)
+            child = subprocess.Popen(["timeout", "--signal=KILL", "--kill-after=1", str(budget), *command],
+                                     stdin=words, stdout=output, stderr=errors, start_new_session=True,
+                                     pass_fds=(report_fd,), env=environment)
     except TimeoutError:
         return NoticeState.READY
     timed_out = False
@@ -8295,6 +8396,25 @@ _after_index_lock = threading.Lock()
 _after_indexes: dict[Path, dict[Path, _FolderRow]] = {}
 
 
+def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: record_store.FileStamp,
+                      zone: str) -> _FolderRow | None:
+    """Read only the links of a current index entry. The complete row costs several times as much."""
+    try:
+        data = cast(_SavedListProjection, json.loads(zlib.decompress(_projection_path(path.parent, path.stem).read_bytes())))
+        if (data["version"] != _LIST_PROJECTION_VERSION or data["zone"] != zone or tuple(data["stamp"]) != stamp
+                or tuple(data["allowance_stamp"]) not in (record_store.MISSING_STAMP, allowance)):
+            return None
+        fields = data["fields"]
+        links = read_dependencies(cast(object, json.loads(fields["blocked_by"])))
+        return _FolderRow(stamp, int(fields["number"]),
+                          tuple(link.number for link in links if link.condition == AFTER_CONDITION),
+                          read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_sources(data),
+                          tuple(tag.text for tag in read_tags(cast(object, json.loads(fields["tags"])))),
+                          tuple(link.number for link in links))
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
+        return None
+
+
 def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
     """Index the links of each item. A call reads again only the rows that changed."""
     store = item_store(keeper)
@@ -8310,6 +8430,8 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
             stamp = record_store.file_stamp(path)
             row = known.get(path)
             if row is None or row.stamp != stamp:
+                row = _saved_folder_row(physical / path.name, stamp, allowance, zone.key) if zone is not None else None
+            if row is None:
                 try:
                     projected, pending = (_read_list_projection(store, physical / path.name, allowance, zone.key, limit, None)
                                           if zone is not None else (UnindexedListRevision.MISSING, True))
@@ -8366,7 +8488,7 @@ def _folder_sequence_links(rows: tuple[ListProjection | _FolderRow, ...]) -> tup
 class ListProjectionLinks:
     """Give the references and Sequence from the same projected rows."""
 
-    references: Mapping[int, ListSummary]
+    references: Mapping[int, ListItem | ListSummary]
     sequence: SequenceLinkIndex
     sources: Mapping[int, NewItemSource]
     tags: frozenset[str]
@@ -8380,6 +8502,50 @@ def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
     sequence, sources = _folder_sequence_links(rows)
     return ListProjectionLinks({row.number: row.summary for row in rows}, sequence, sources,
                                frozenset(tag for row in rows for tag in row.tags))
+
+
+class _FolderReferences(Mapping[int, ListItem | ListSummary]):
+    """Read an item of the folder only when a link shows it."""
+
+    def __init__(self, keeper: staff.StaffId, numbers: Iterable[int]) -> None:
+        self._store: record_store.NumberedRecords = item_store(keeper)
+        self._numbers: dict[int, None] = dict.fromkeys(numbers)
+
+    @override
+    def __getitem__(self, number: int) -> ListItem | ListSummary:
+        if number not in self._numbers:
+            raise KeyError(number)
+        path = record_store.folder_identity(self._store.folder()) / f"{self._store.prefix}{number}.md"
+        zone = kept_zone()
+        try:
+            if zone is not None:
+                row, _ = _read_list_projection(self._store, path, _projection_allowance_stamp(), zone.key,
+                                               _projection_cache_limit(), None)
+                if isinstance(row, ListProjection):
+                    return row.summary
+            return _load(self._store, path.stem, zone, retain=False)
+        except (OSError, ListError, UnicodeError) as error:
+            raise KeyError(number) from error
+
+    @override
+    def __iter__(self) -> Iterator[int]:
+        return iter(self._numbers)
+
+    @override
+    def __len__(self) -> int:
+        return len(self._numbers)
+
+
+def folder_projection_links(keeper: staff.StaffId) -> tuple[ListProjectionLinks, ListLinkVersion | None]:
+    """Read the links of one List folder, and the version that they agree with. The items are read when a link shows them."""
+    folder = list_folder_identity(keeper)
+    version = list_link_version(folder)
+    # The Studio page orders the links by file name, so the two Sequence versions agree.
+    rows = tuple(sorted(_folder_rows(keeper), key=lambda row: f"{row.number}."))
+    sequence, sources = _folder_sequence_links(rows)
+    links = ListProjectionLinks(_FolderReferences(keeper, (row.number for row in rows)), sequence, sources,
+                                frozenset(tag for row in rows for tag in row.tags))
+    return links, version if rows and version == list_link_version(folder) else None
 
 
 def list_folder_projections(keeper: staff.StaffId) -> ListProjectionScan:
@@ -12557,6 +12723,67 @@ def locked_staff_question_followup_check(source_key: str) -> Generator[Callable[
         yield partial(_staff_question_followup_refusal, item, keeper)
 
 
+def _marked_for_nate(item: ListItem) -> bool:
+    """The mark of a question item stays while its unit answers nate, so the turn of the conversation decides."""
+    return ItemMark.NEEDS_ME in item.marks and (
+        item.conversation is None or item.question_kind is NoQuestionItem.ORDINARY)
+
+
+def mark_time(item: ListItem) -> Timestamp:
+    """Find the start of the current Needs me mark. Later edits to other marks keep that start."""
+    start: Timestamp = NoTimestamp.UNSET
+    marked = False
+    for event in item.log:
+        if isinstance(event.what, FieldChange) and "marks" in event.what.fields:
+            active = ItemMark.NEEDS_ME in event.what.fields["marks"]
+            if active and not marked:
+                start = event.time
+            marked = active
+    return start
+
+
+def _mark_request_time(item: ListItem) -> Timestamp:
+    """Find the latest start of the Needs me mark or of its sentence."""
+    times = [event.time for event in item.log
+             if isinstance(event.what, FieldChange) and event.what.fields.get("needs_me_sentence")]
+    start = mark_time(item)
+    return max((moment for moment in (start, *times) if isinstance(moment, datetime)), default=start)
+
+
+def nate_waits_for_team(item: ListItem) -> bool:
+    """Tell if nate's open question is newer than each ask, mark and question that waits for him.
+
+    Needs me, its Go rows and all its counts use this rule. A request after his question shows at once.
+    A request with no recorded time also shows.
+    """
+    if item.published_team_turn is not None:
+        return item.published_team_turn
+    asked = [moment for question in item.questions
+             if question.answer is None and (moment := _stored_moment(question.asked_at)) is not None]
+    if item.conversation is not None and item.conversation.turn is not list_exchange.ConversationTurn.CLOSED:
+        asked += [message.time for message in item.conversation.waiting() if isinstance(message.time, datetime)]
+    exchanges = displayed_exchanges(item)
+    asked += [exchange.asked_at for exchange in exchanges
+              if exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+              and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN and isinstance(exchange.asked_at, datetime)]
+    if not asked:
+        return False
+    requests: list[Timestamp | list_exchange.TimeNotRecorded] = [ask.opened for ask in open_asks(item)]
+    if _marked_for_nate(item):
+        requests.append(_mark_request_time(item))
+    if has_open_question_to_nate(item):
+        requests += [exchange.asked_at for exchange in exchanges
+                     if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+                     and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN]
+    newest = max(asked)
+    return all(isinstance(moment, datetime) and moment < newest for moment in requests)
+
+
+def question_needs_nate(item: ListItem) -> bool:
+    """Tell if an agent's question waits for nate and he waits for no answer to a later question."""
+    return has_open_question_to_nate(item) and not nate_waits_for_team(item)
+
+
 def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
     """Find the asks nate can answer on an open item with a staff target for each ask."""
     if item.state is ItemState.CLOSED:
@@ -12565,24 +12792,24 @@ def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, 
 
 
 def go_requests(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
-    """Find the open Go requests that nate can answer. Needs me shows them as rows that stop work now."""
+    """Find the open Go requests that wait for nate now. Needs me shows them as rows that stop work now."""
+    if nate_waits_for_team(item):
+        return ()
     return tuple(ask for ask in answerable_asks(item, members) if ask.kind is AskKind.GO)
 
 
 def needs_me_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
-    """Find the open asks that nate can answer and that are not Go requests. These make an item Needs me."""
+    """Find the open asks that wait for nate now and that are not Go requests. These make an item Needs me."""
+    if nate_waits_for_team(item):
+        return ()
     return tuple(ask for ask in answerable_asks(item, members) if ask.kind is not AskKind.GO)
 
 
 def needs_nate(item: ListItem, members: staff.StaffSnapshot, *, parked: bool, asked_after_park: bool) -> bool:
     """Use the published parking history and the current question turn for the Needs me filter."""
-    if item.state is ItemState.CLOSED or (parked and not asked_after_park):
+    if item.state is ItemState.CLOSED or (parked and not asked_after_park) or nate_waits_for_team(item):
         return False
-    if needs_me_asks(item, members):
-        return True
-    # The mark of a question item stays while its unit answers nate, so the turn of the conversation decides.
-    marked = ItemMark.NEEDS_ME in item.marks
-    if marked and (item.conversation is None or item.question_kind is NoQuestionItem.ORDINARY):
+    if needs_me_asks(item, members) or _marked_for_nate(item):
         return True
     if item.conversation is not None:
         return item.conversation.membership() is list_exchange.ConversationMembership.QUESTIONS
@@ -12893,12 +13120,12 @@ def previous_page_request(
             if target != request.parked_until:
                 raise ListError("this request already has a different parking time")
             if not picture_links.same_request_words((key.form_words, request.form_words)):
-                raise ListError("this request already has a different action or words")
+                raise ListError(list_records.REQUEST_USED_REFUSAL)
         elif key.action == request.action and request.action in ("unpark", "unpause"):
             if not picture_links.same_request_words((key.form_words, request.form_words)):
-                raise ListError("this request already has a different action or words")
+                raise ListError(list_records.REQUEST_USED_REFUSAL)
         elif not key.matches(request):
-            raise ListError("this request already has a different action or words")
+            raise ListError(list_records.REQUEST_USED_REFUSAL)
     return previous
 
 
@@ -13875,46 +14102,6 @@ OWNER_KINDS: tuple[staff.Kind, ...] = ("showrunner", "unit", "producer")
 OWNER_REFUSAL = "owner must name a showrunner, unit or producer staff id"
 
 
-def _check_cli_description_size(keeper: staff.StaffId, identity: str, description: str) -> None:
-    def field_size(value: str) -> int:
-        # Match the form encoding of URLSearchParams.
-        return len(quote_plus(value, safe="*").replace("~", "%7E"))
-
-    def form_size(old_words: str) -> int:
-        words = json.dumps([old_words, "x"], ensure_ascii=False, separators=(",", ":"))
-        return form_overhead + field_size(words)
-
-    form_overhead = len(urlencode({"keeper": "", "id": "", "request": "0" * 32 + "." + "0" * 32,
-                                   "token": "0" * 64, "action": "edit-description", "words": "", "until": ""}))
-    form_overhead += field_size(identity)
-    keeper_size = field_size(keeper)
-    root = record_store.state_root()
-    try:
-        name_max = os.pathconf(root, "PC_NAME_MAX")
-    except OSError:
-        name_max = -1
-    if name_max > 0:
-        # A character uses at most four UTF-8 bytes. The form can triple each byte.
-        longest_words = 12 * len(description)
-        longest_keeper = max(keeper_size, 3 * name_max)
-        if form_size("") + longest_words + longest_keeper <= LIST_POST_MAX_BYTES:
-            return
-
-    physical = list_folder_identity(keeper)
-    # Studio can use another keeper for the same List folder.
-    for path in root.glob("*/list"):
-        if record_store.folder_identity(path) != physical:
-            continue
-        try:
-            alias_size = field_size(path.parent.name)
-        except UnicodeEncodeError:
-            continue
-        keeper_size = max(keeper_size, alias_size)
-    if form_size(description) + keeper_size > LIST_POST_MAX_BYTES:
-        byte_limit = f"{LIST_POST_MAX_BYTES:,}"
-        raise ListError(f"The description must leave room for an edit in the List page's {byte_limit}-byte form limit.")
-
-
 def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot) -> ItemChanges:
     options = cast(dict[str, object], vars(args))
     changes: ItemChanges = {}
@@ -14196,11 +14383,10 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
         delivery = review_send_options(once_key, recipient.id)
     else:
         delivery = ("--key", once_key, "--once-per-key") if once_key else ()
-    command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", list_sender_name(staff.snapshot()), "--text", text, *delivery, urgent=urgent)
     remaining = operation_deadline.remaining()
-    result = subprocess.run(command, capture_output=True, text=True, check=False,
-                            timeout=None if math.isinf(remaining) else remaining)
+    result = session_send.send_words(text, "--to", recipient.id, "--recipient-kind", recipient.kind,
+                                     "--from", list_sender_name(staff.snapshot()), *delivery, urgent=urgent,
+                                     timeout=None if math.isinf(remaining) else remaining)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if (isinstance(outcome, send_result.ConfirmedSendOutcome)
             and (outcome.header.outcome in ("sent", "kept", "skipped")
@@ -15179,8 +15365,6 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             if ItemMark.PAUSED in mark_edit.clear_marks:
                 source = caller.name
             changes = _cli_changes(args, record)
-            if "description" in changes:
-                _check_cli_description_size(keeper, identity, changes["description"])
             draft = console_text.draft_key("list-field", keeper, identity, caller.id)
             saved_title = list_records.load(keeper, identity).title if "title" in changes else None
             review_keys = _review_cli_fields(draft, changes, add_evidence or "", saved_title=saved_title)

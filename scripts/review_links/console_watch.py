@@ -113,7 +113,7 @@ def send_alert(recipient: duty_alert.Recipient, since: datetime, cause: Health, 
         print(f"Cannot send the console alert. {error}", file=sys.stderr)
         return False
     # A skip means that the sender already has this alert.
-    if send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True):
+    if send_result.handed_over(result.returncode, result.stdout, accept_skipped=True):
         return True
     print(f"Cannot send the console alert. {result.stderr.strip()}", file=sys.stderr)
     return False

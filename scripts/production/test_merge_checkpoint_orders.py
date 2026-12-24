@@ -53,6 +53,9 @@ class CheckpointUrgentTests(MergeCheckpointFixture):
 
     def notice_recipient(self, notice: list[str]) -> str:
         address = notice[notice.index("--to") + 1]
+        member = staff.local_snapshot().by_id(staff.StaffId(address.removeprefix("staff:")))
+        if address.startswith("staff:") and member is not None:
+            address = f"session:{member.current_session}"
         for path in (self.root / "sessions").glob("*.json"):
             row = cast(dict[str, object], json.loads(path.read_text()))
             session_id, socket = cast(str, row["sessionId"]), cast(str, row["messagingSocketPath"])

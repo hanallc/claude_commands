@@ -125,8 +125,8 @@ def snapshot_generation() -> str:
     return _snapshot_generation
 
 
-OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "aws_machines",
-                         "placement_disk", "rebuilds", "review", "settings", "studio", "workflow"))
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "machines", "placement_disk",
+                         "rebuilds", "review", "settings", "studio", "workflow"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'
@@ -588,11 +588,14 @@ PAGE_SAVE_SCRIPT = ("const pageSaveReportPath=" + json.dumps(PAGE_SAVE_REPORT_PA
 const failedPages=new Set();
 const pageSaveFetch=window.fetch.bind(window);
 class PageSaveRefusal extends Error{}
+// The server marks a failed action that it does not repeat. The page sends one fault report for it.
+class PageActionFault extends Error{}
 async function pageSaveReply(response){
  let reply;
  try{reply=await response.json();}catch{throw new Error('The server reply is unreadable.');}
  if(response.ok) return reply;
  const reason=typeof reply?.reason==='string' && reply.reason ? reply.reason : 'HTTP '+response.status;
+ if(reply?.fault) throw new PageActionFault(reason);
  throw response.status<500 ? new PageSaveRefusal(reason) : new Error(reason);
 }
 async function reportPageSave(page,report,command=false){
@@ -2071,7 +2074,9 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  }
  try{
   onStored?.(entry.stored);
-  const signal=init.signal ? AbortSignal.any([closing.signal,init.signal]) : closing.signal;
+  // A keepalive request must continue after the page closes.
+  const ends=[!keepalive && closing.signal,init.signal].filter(Boolean);
+  const signal=ends.length ? AbortSignal.any(ends) : undefined;
   const response=await saveOutbox.send(entry,{...init,signal,keepalive},held,onPending && (async pending=>{
    if(!await onPending(await pending.json())) return false;
    if(typeof undo==='function') await undo(pending,true);

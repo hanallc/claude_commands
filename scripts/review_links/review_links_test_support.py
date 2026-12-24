@@ -60,7 +60,7 @@ from scripts.review_links.browser_test_support import (
     firefox_test_environment, shared_firefox, marionette_command, marionette_limit,
     USE_SESSION_TIMEOUT, wait_for_firefox_load,
 )
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.setting_controls_test_support import (
     MODEL_CONFIG_FIXTURE, write_accounts_console_config, write_model_config_fixture,
 )
@@ -277,7 +277,7 @@ from pathlib import Path
 
 options = sys.argv[1:]
 rows = sorted(path.stem for path in Path({str(list_records.folder(keeper))!r}).glob("L*.md"))
-notice = dict(address=options[options.index("--to") + 1], words=options[options.index("--text") + 1], rows=rows,
+notice = dict(address=options[options.index("--to") + 1], words=sys.stdin.read(), rows=rows,
               urgent="--urgent" in options)
 with Path({str(log)!r}).open("a") as stream:
     print(json.dumps(notice), file=stream)
@@ -1016,11 +1016,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
         item, = the_list.records(morty.id, include_closed=True)
         notice, copy = read_new_item_notices(log)
         self.assertEqual(copy["rows"], [item.id])
-        self.assertEqual(copy["address"], f"session:{unit.current_session}")
+        self.assertEqual(copy["address"], f"staff:{unit.id}")
         self.assertIn(words, copy["words"])
         self.assertNotIn("answer-question --item", copy["words"])
         self.assertEqual(notice["rows"], [item.id])
-        self.assertEqual(notice["address"], f"session:{producer.current_session}")
+        self.assertEqual(notice["address"], f"staff:{producer.id}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
         reference = f"List item {item.number}"
@@ -2788,7 +2788,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             return lambda path, headers, data: replay(path, {
                 name: value.replace(f":{self.port}", f":{port}") for name, value in headers.items()}, data)
         with (patch.object(send_hold, "replay_to", replay_from_the_new_port),
-              serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted, patch.object(restarted, "service_actions")):
+              ReviewLinksTestServer(("127.0.0.1", 0), self.root) as restarted):
             answering = threading.Thread(target=restarted.serve_forever, daemon=True)
             answering.start()
             try:
@@ -2871,17 +2871,19 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                            server: serve.ReviewLinksServer | None = None) -> tuple[int, dict[str, object]]:
         """Post an Accounts move. For a submitted move, wait for its end and give its result."""
         status, reply = self.accounts_move_start(fields, port=port)
-        if status != 202:
+        if status != 200 or fields["action"] != "submit" or "when" in fields:
             return status, reply
         run = (server or self.server).profile_moves.find(str(fields["request_id"]))
         assert run is not None
         return run.reply.result(timeout=TEST_HANG_GUARD_SECS)
 
-    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
+    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None,
+                            press: str = "") -> tuple[int, dict[str, object]]:
         port = self.port if port is None else port
         with contextlib.closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as connection:
             connection.request("POST", accounts_page.PAGE_PATH, json.dumps(dict(fields)),
-                               {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"})
+                               {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json",
+                                **({send_hold.REQUEST_HEADER: press} if press else {})})
             response = connection.getresponse()
             return response.status, cast(dict[str, object], json.loads(response.read()))
 

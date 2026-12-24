@@ -1,10 +1,14 @@
 """Build commands that send messages to sessions."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from enum import Enum, auto
+from hashlib import sha256
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 
 from scripts.lib import conf
@@ -13,6 +17,10 @@ from scripts.lib.conf import UseConfiguredValue
 
 SEND_SCRIPT: Path = Path(__file__).resolve().with_name("send.py")
 PYTHON_LAUNCHER: Path = Path(__file__).resolve().parents[1] / "lib/py"
+# The options that `cargo-courier send` accepts. It refuses each other option of send.py.
+COURIER_VALUE_OPTIONS = frozenset({"--file", "--from", "--machine", "--summary", "--text", "--timeout", "--to"})
+COURIER_FLAGS = frozenset({"--here", "--human", "--urgent"})
+REFUSE = "--refuse"
 
 
 def _test_environment(environment: Mapping[str, str]) -> bool:
@@ -58,11 +66,86 @@ def send_arguments(*arguments: str, urgent: bool) -> list[str]:
     return [*arguments, "--urgent"] if urgent else list(arguments)
 
 
+@dataclass(frozen=True)
+class CourierForm:
+    """Sender arguments that `cargo-courier send` accepts, without their one recipient."""
+
+    to: str
+    others: tuple[str, ...]
+
+
+class PythonSenderOnly(Enum):
+    """Only send.py can take these arguments."""
+
+    REQUIRED = auto()
+
+
+def _courier_form(arguments: Sequence[str]) -> CourierForm | PythonSenderOnly:
+    """Separate the recipient from arguments that both senders accept."""
+    recipients: list[str] = []
+    others: list[str] = []
+    remaining = iter(arguments)
+    for argument in remaining:
+        name, equals, value = argument.partition("=")
+        if argument in COURIER_FLAGS:
+            others.append(argument)
+            continue
+        if name not in COURIER_VALUE_OPTIONS:
+            return PythonSenderOnly.REQUIRED
+        if not equals:
+            try:
+                value = next(remaining)
+            except StopIteration:
+                return PythonSenderOnly.REQUIRED
+        if name == "--to":
+            recipients.append(value)
+        else:
+            others.extend((name, value))
+    return CourierForm(recipients[0], tuple(others)) if len(recipients) == 1 else PythonSenderOnly.REQUIRED
+
+
+def _select_sender(arguments: Sequence[str], python: list[str]) -> list[str]:
+    """Select the program that owns the mailbox of the recipient.
+
+    This read only selects a program. The owner of the mailbox checks the staff row again before it writes.
+    """
+    form = _courier_form(arguments)
+    if isinstance(form, PythonSenderOnly):
+        return [*python, *arguments]
+    from scripts.production import staff
+
+    try:
+        member = staff.local_recipient(form.to)
+    except (OSError, ValueError, staff.StaffRefused):
+        # send.py reads the record again and reports the fault.
+        return [*python, *arguments]
+    if isinstance(member, staff.UnresolvedStaffName):
+        return [*python, *arguments]
+    match member.mailbox_owner:
+        case staff.MailboxOwner.SEND_PY:
+            return [*python, *arguments]
+        case staff.MailboxOwner.CARGO_COURIER:
+            program = conf.read("send").value("courier.program", str, default="cargo-courier")
+            return [program, "send", "--to", f"staff:{member.id}", *form.others]
+        case staff.UnknownMailboxOwner(value):
+            return [python[0], str(Path(__file__).resolve()), REFUSE, member.id,
+                    f"{member.name} ({member.id}): the staff row names an unknown mailbox owner: {value!r}"]
+
+
 def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
               python_interpreter: str | Path = sys.executable) -> list[str]:
-    """Build a sender command with the selected Python interpreter."""
-    script = default_send_script() if isinstance(send_script, UseConfiguredValue) else send_script
-    return [str(python_interpreter), str(script), *send_arguments(*arguments, urgent=urgent)]
+    """Build a sender command. An explicit script or an option that only send.py accepts selects send.py."""
+    selected = send_arguments(*arguments, urgent=urgent)
+    if isinstance(send_script, UseConfiguredValue):
+        return _select_sender(selected, [str(python_interpreter), str(default_send_script())])
+    return [str(python_interpreter), str(send_script), *selected]
+
+
+def send_words(words: str, *arguments: str, urgent: bool, timeout: float | None = None,
+               environment: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run the sender and give it the words on stdin. One command argument cannot hold 128 KiB."""
+    return subprocess.run(send_argv(*arguments, urgent=urgent), input=words, capture_output=True, text=True,
+                          errors="replace", check=False, timeout=timeout, env=environment)
 
 
 def installed_sender_command(*arguments: str, urgent: bool) -> str:
@@ -71,30 +154,60 @@ def installed_sender_command(*arguments: str, urgent: bool) -> str:
     return '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/send.py" ' + options
 
 
-def session_send_argv(to: str, *,
+def session_send_argv(to: str, *options: str,
     urgent: bool,
     sender: str = "disk_floor",
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     once_key: str = "",
 ) -> list[str]:
-    """Build the session message command. Read the message text from stdin."""
+    """Build the session message command. Read the message text from stdin.
+
+    Give each more option here. An option that a caller adds to the command can go to a program that refuses it.
+    """
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    command = send_argv("--to", to, "--from", sender,
-                        "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}", urgent=urgent)
+    key: tuple[str, ...] = ()
     if once_key:
         # send.py refuses --once-per-key with --urgent (List 2893), so an urgent send keeps a plain key.
-        command.extend(("--key", once_key) if urgent else ("--key", once_key, "--once-per-key"))
-    return command
+        key = ("--key", once_key) if urgent else ("--key", once_key, "--once-per-key")
+    return send_argv("--to", to, "--from", sender,
+                     "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}", *options, *key, urgent=urgent)
+
+
+def _report_unknown_mailbox(member: str, reason: str) -> None:
+    """Tell the holder of the message notices one time about each wrong value. The sender cannot correct the row."""
+    from scripts.message import send
+    from scripts.production import staff
+
+    key = f"missing-recipient:owner:mailbox:{sha256(reason.encode()).hexdigest()}"
+    target = f"staff:{member}"
+    if send.once_accepted(key):
+        return
+    record = staff.snapshot()
+    reader, _role = send.notice_reader(record, target)
+    _ = send.queue_reader_notice(reader, record, key, target, "session_send.py", f"REFUSED: {reason}.",
+                                 "Each send to this member is refused. Correct the mailbox field of its staff row.")
+
+
+def _refuse(member: str, reason: str) -> None:
+    """Refuse the send, and report the wrong staff row. No fault in the notice changes the exit code of a refusal."""
+    print(f"REFUSED: {reason}", flush=True)
+    try:
+        _report_unknown_mailbox(member, reason)
+    except Exception as error:
+        print(f"session_send: no notice about {member}: {error}", file=sys.stderr)
+    raise SystemExit(2)
 
 
 def main() -> None:
     """Run the sender with the urgency selected by a shell caller."""
     arguments = sys.argv[1:]
+    if len(arguments) == 3 and arguments[0] == REFUSE:
+        _refuse(arguments[1], arguments[2])
     if not arguments or arguments[0] not in {"--routine", "--urgent"}:
         raise SystemExit("usage: session_send {--routine|--urgent} SENDER_ARGUMENTS...")
     command = send_argv(*arguments[1:], urgent=arguments[0] == "--urgent", python_interpreter=PYTHON_LAUNCHER)
-    os.execv(command[0], command)
+    os.execvp(command[0], command)
 
 
 if __name__ == "__main__":
