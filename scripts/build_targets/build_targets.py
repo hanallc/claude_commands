@@ -644,7 +644,7 @@ def fixed_remote_candidates(
             else:
                 policy = hana_placement_adapter.fixed_gpu_step(transport, key, package, kind, command,
                                                                configuration=configuration)
-            destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
+            destination = placement.PlacementDestination('ssh', target.name, transport.host, scope)
             return (placement.PlacementCandidate(destination, policy, settings),)
 
         paths = claim_state.state_paths(target.name)
@@ -674,8 +674,7 @@ def fixed_remote_candidates(
         destination = placement.PlacementDestination(provider, target.name, target.name, claim_state.WHOLE_MAC)
         return (placement.PlacementCandidate(destination, placement.FixedExclusion("state unreadable"), settings),)
 
-    destination = placement.PlacementDestination(provider, target.name, host, scope,
-                                                 1 if target.platform == "linux" else 0)
+    destination = placement.PlacementDestination(provider, target.name, host, scope)
     return (placement.PlacementCandidate(destination, policy, settings),)
 
 
@@ -725,7 +724,7 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
             policy = placement.FixedExclusion("repo")
         except (conf.Unusable, mac_linux.GuestUnavailable):
             policy = placement.FixedExclusion("mac_linux_settings_unreadable")
-    destination = placement.PlacementDestination("ssh", target.name, host, claim_state.RepositoryScope("claude"), 1)
+    destination = placement.PlacementDestination("ssh", target.name, host, claim_state.RepositoryScope("claude"))
     return placement.PlacementCandidate(destination, policy, settings)
 
 

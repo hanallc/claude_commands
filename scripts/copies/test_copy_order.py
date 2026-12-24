@@ -210,12 +210,12 @@ verify_helper() {
         printf 'settings\tmacos\tsession\n'
     else
         printf '%s\0' "$@" >> "$TEST_PLACEMENT_ARGUMENTS"
-        printf 'ssh\tmac\tmac\t1\tparent-episode\tattempt\n'
+        printf 'ssh\tmac\tmac\tparent-episode\tattempt\n'
     fi
 }
 placement_failed() { exit "$1"; }
 BUILDLOG_FIRST_STEP_ASSIGNMENT="$HOLD_WAIT_DIR/parent-assignment.json"
-BUILDLOG_FIRST_STEP_ROUTE=$'ssh\tmac\tmac\t1\tparent-episode\tattempt'
+BUILDLOG_FIRST_STEP_ROUTE=$'ssh\tmac\tmac\tparent-episode\tattempt'
 BUILDLOG_FIRST_STEP_SINCE=123.25
 BUILDLOG_RUN=4242:parent-start
 BUILDLOG_MEM_ADMIT_SCRIPT=admission-client

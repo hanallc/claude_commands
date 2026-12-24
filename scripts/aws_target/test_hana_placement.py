@@ -82,7 +82,7 @@ class HanaGpuPlacementTests(CostFixture):
         process = process_start.process_start(pid)
         assert isinstance(process, process_start.Started)
         self.assignment = placement.PlacementAssignment('episode', 'attempt',
-            placement.PlacementDestination('ssh', 'hana-gpu', 'hana-gpu', claim_state.RepositoryScope('hana', KEY), 1),
+            placement.PlacementDestination('ssh', 'hana-gpu', 'hana-gpu', claim_state.RepositoryScope('hana', KEY)),
             execution_identity.SourceKeyKnown('source'), placement.SubmittingOwner(store.host_name(), pid, process.start),
             OwningSession('fixture-session'), 0)
 

@@ -849,7 +849,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             provider: Literal["mac", "ssh"] = "mac" if target == "mac" else "ssh"
             scope = (claim_state.target_claim_scope(claim_state.StatePaths(self.state_directory), str(repository))
                      if provider == "mac" else claim_state.RepositoryScope(repository.name))
-            destination = placement.PlacementDestination(provider, target, host, scope, 1 if provider == "ssh" else 0)
+            destination = placement.PlacementDestination(provider, target, host, scope)
             local = admission.request(owner=owner, episode=uuid.uuid4().hex, step=verb)
             source_path = source.root if isinstance(source, offload.StagedDocSnapshot) else repository
             source_key = treekey.tree_key(str(source_path))

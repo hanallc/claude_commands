@@ -463,7 +463,7 @@ class MemoryFeedFixture(unittest.TestCase):
         now = 1796265980.1695676
         memory = admission_records.RemoteMemoryUnavailable("remote memory is unavailable")
         gpu_destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
-            RepositoryScope("hana", "https://github.com/hanallc/hana"), slot=1)
+            RepositoryScope("hana", "https://github.com/hanallc/hana"))
         gpu = admission_records.RunningStep("51505394-82db-43d3-a528-136f4ee38d7a", "builds", "nextest",
             "/home/natepiano/worktrees/hana/chana/gpu", 0, memory,
             pid=admission_records.PidNotRecorded(), project="hana", started_at=1796263642.4159706,
@@ -587,7 +587,7 @@ class MemoryFeedFixture(unittest.TestCase):
         now = base.explanation.now
         folder = "/fixture/hana"
         run = LiveBuildRun(8123, "12345", now - 3600)
-        destination = placement.PlacementDestination("ssh", target, host, RepositoryScope("hana"), slot=1)
+        destination = placement.PlacementDestination("ssh", target, host, RepositoryScope("hana"))
         step = admission_records.RunningStep("hana-session", "fixture", name, folder, 0,
             admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
             pid=admission_records.PidNotRecorded(), started_at=run.started_at,

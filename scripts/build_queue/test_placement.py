@@ -77,7 +77,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
     def test_renamed_hana_checkout_uses_the_hana_gpu_lane(self) -> None:
         with PlacementFixture() as fixture:
             destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
-                RepositoryScope("checkout", HANA_REPOSITORY), 1)
+                RepositoryScope("checkout", HANA_REPOSITORY))
             initial = placement_request(fixture)
             request = replace(initial, constraints=replace(initial.constraints,
                 selection=placement.PinnedHost("hana-gpu"), hana_gpu_region=Pinned("us-east-1"),
@@ -93,7 +93,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
             fixture.free(0)
             local = local_candidate(fixture)
             box = placement.PlacementCandidate(placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
-                RepositoryScope("hana", HANA_REPOSITORY), 1))
+                RepositoryScope("hana", HANA_REPOSITORY)))
             step = placement_request(fixture, since=fixture.clock.now() - 60)
             step = replace(step, constraints=replace(step.constraints, candidates=(box, local)))
             _ = publish_candidate(fixture, step)
@@ -146,7 +146,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 fixture.configure(remote_decline_wait_seconds=wait_seconds)
                 fixture.free(0)
                 box = placement.PlacementCandidate(placement.PlacementDestination("ssh", target, target,
-                    RepositoryScope("hana", HANA_REPOSITORY), 1))
+                    RepositoryScope("hana", HANA_REPOSITORY)))
                 local = local_candidate(fixture)
                 answers = [limited, room]
                 asked: list[placement.SpendingRun] = []
@@ -210,7 +210,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
 
     def test_only_a_spending_limit_lets_a_hana_step_ask_aws_again(self) -> None:
         for target in ("hana-gpu", "cargo-aws"):
-            destination = placement.PlacementDestination("ssh", target, target, RepositoryScope("hana", HANA_REPOSITORY), 1)
+            destination = placement.PlacementDestination("ssh", target, target, RepositoryScope("hana", HANA_REPOSITORY))
             for reason in ("daily_limit", "monthly_limit"):
                 with self.subTest(target=target, reason=reason):
                     self.assertEqual(placement.retry_decision(destination, reason, 10, 180), placement.RetryAt(190))
@@ -232,7 +232,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 "execution_transport=hana-gpu\nspot_candidate_regions=us-east-1 us-east-2 us-west-2\n"
                 + "# range: 1..60\napi_timeout_s=30\n# whole: 1..\nhana_gpu_runs_per_region=1\n")
             destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
-                RepositoryScope("hana", HANA_REPOSITORY), 1)
+                RepositoryScope("hana", HANA_REPOSITORY))
 
             def submit(region: str) -> tuple[wire.PlacementRequest, wire.Reply]:
                 fixture.allow_next_start()
@@ -369,7 +369,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             request = placement_request(fixture)
             scope = RepositoryScope("hana", HANA_REPOSITORY)
-            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", scope, 1)
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", scope)
             reference = placement.ProviderClaimReference("ssh", "hana-gpu", scope, "older-claim", "older-run", "attempt")
             key = placement.HostEvidenceKey(destination, request.constraints.session, request.constraints.command, "fixture")
             allowed = placement.AllowedHost()

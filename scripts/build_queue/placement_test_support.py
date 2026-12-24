@@ -138,7 +138,7 @@ def mac_linux_fixture(fixture: AdmissionFixture, *, enabled: str = "on", registe
 
 def mac_linux_candidate() -> placement.PlacementCandidate:
     return placement.PlacementCandidate(placement.PlacementDestination(
-        "ssh", "mac-linux", "fixture-guest", RepositoryScope("claude"), 1))
+        "ssh", "mac-linux", "fixture-guest", RepositoryScope("claude")))
 
 
 def publish_candidate(fixture: PlacementFixture, request: wire.PlacementRequest,

@@ -189,7 +189,7 @@ class CargoPlacementTests(unittest.TestCase):
         from scripts.build_queue import admission_wire, execution_identity, kill_action
 
         destination = placement.PlacementDestination('ssh', 'cargo-aws', 'cargo-aws',
-                                                    claim_state.RepositoryScope('cargo-liner'), 1)
+                                                    claim_state.RepositoryScope('cargo-liner'))
         assignment = placement.PlacementAssignment('episode', 'attempt', destination,
             execution_identity.SourceKeyKnown('source'), placement.SubmittingOwner('local', getpid(), 'start'),
             NoOwningSession(), 0)
@@ -229,11 +229,11 @@ class CargoPlacementTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_text(json.dumps(dict(claim_id='a' * 32, episode='episode', attempt='attempt',
                 submitting_session='', pid=getpid(), proc_start='other', what='Cargo test', worktree=directory,
-                since='2026-12-21T00:00:00+00:00', repo_name='cargo-liner', repo_key='cargo-liner', slot=1,
+                since='2026-12-21T00:00:00+00:00', repo_name='cargo-liner', repo_key='cargo-liner',
                 remote_host='cargo-aws', instance_generation='source', gpu_region='', gpu_region_pin='',
                 cleanup_pending=True)))
             destination = placement.PlacementDestination('ssh', 'cargo-aws', 'cargo-aws',
-                claim_state.RepositoryScope('cargo-liner', 'cargo-liner'), 1)
+                claim_state.RepositoryScope('cargo-liner', 'cargo-liner'))
             constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown('source'), COMMAND,
                 directory, 'sample', NoOwningSession(), (placement.PlacementCandidate(destination),), command_kind='test')
             profile = records.StepProfile('cargo-liner', 'nextest', 'fixture', records.ExpectedPeak(1024, 'fallback', 0))
@@ -293,7 +293,7 @@ class CargoControllerTests(CostFixture):
         source = treekey.tree_key(str(repo))
         assert source
         destination = placement.PlacementDestination('ssh', 'cargo-aws', 'cargo-aws',
-            claim_state.RepositoryScope(identity.name, identity.key), 1)
+            claim_state.RepositoryScope(identity.name, identity.key))
         assignment = placement.PlacementAssignment('episode', 'attempt', destination,
             execution_identity.SourceKeyKnown(source), placement.SubmittingOwner('local', getpid(), 'start'),
             NoOwningSession(), 0)

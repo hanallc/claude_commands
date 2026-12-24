@@ -36,7 +36,7 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         return fixture
 
     def test_a_gpu_destination_is_never_a_guest_destination(self) -> None:
-        gpu = placement.PlacementDestination('ssh', 'hana-gpu', 'hana-gpu', claim_state.RepositoryScope('hana', 'https://github.com/team/hana'), slot=1)
+        gpu = placement.PlacementDestination('ssh', 'hana-gpu', 'hana-gpu', claim_state.RepositoryScope('hana', 'https://github.com/team/hana'))
         guest = replace(gpu, target='fixture-guest', scope=claim_state.RepositoryScope('claude'))
         for number in (0, 1):
             with self.subTest(number=number):
