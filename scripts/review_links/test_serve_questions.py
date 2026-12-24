@@ -365,9 +365,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             return change_page.DeliveryConfirmed()
 
         with ThreadPoolExecutor(1) as timer, patch.object(list_page, "NOTICE_LOCK_SECONDS", 0):
-            def save_before_the_timer(root: Path, ledger: Path, body: str, client: str, *, go_id: str,
+            def save_before_the_timer(root: Path, ledger: Path, body: str, client: str, *, go_id: str, token_checked: bool,
                                       review_records: list_page.ImmediateReviewRecords) -> object:
-                saved = save_go(root, ledger, body, client, go_id=go_id, review_records=review_records)
+                saved = save_go(root, ledger, body, client, go_id=go_id, token_checked=token_checked,
+                                review_records=review_records)
                 _ = timer.submit(list_page.recover_goes, self.root)
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 return saved
