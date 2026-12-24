@@ -462,7 +462,7 @@ class TargetCommandTests(PrivateReleaseBroadcastTest):
                     if action != "release":
                         arguments.extend(["--for", "private test"])
                     self.assertEqual(build_hold.main(arguments), 2)
-                    self.assertEqual(output.getvalue(), f"build_hold: unknown hold target {target}; valid targets: mac, mac-linux, natedev\n")
+                    self.assertEqual(output.getvalue(), f"build_hold: unknown hold target {target}; valid targets: max, mac, mac-linux, natedev\n")
                     self.assertFalse((self.scratch / "holders").exists())
                     self.assertFalse((self.scratch / "release").exists())
 

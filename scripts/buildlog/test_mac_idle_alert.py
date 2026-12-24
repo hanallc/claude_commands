@@ -176,6 +176,6 @@ class MacIdleConfigTests(unittest.TestCase):
                         _ = write_idle_config(Path(directory), f"{key}={value}\n")
                         with redirect_stderr(io.StringIO()), self.assertRaises(conf.Unusable):
                             _ = mac_idle_alert.read_idle_config()
-            _ = path.write_text("")
+            _ = path.write_text("delete_build_output=on\n")
             with redirect_stderr(io.StringIO()), self.assertRaises(conf.Unusable):
                 _ = mac_idle_alert.read_idle_config()

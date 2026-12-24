@@ -1118,7 +1118,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                                 env={**os.environ, "HOME": mac_home}, timeout=5, check=True)
         data = cast(dict[str, object], json.loads(result.stdout.removesuffix("rc=0\n")))
         self.assertEqual(data["home"], mac_home)
-        _ = (self.root / "mac_test.conf").write_text("host=private-mac\n# range: 5e-324..\nconnect_timeout_s=2\n")
+        _ = (self.root / "mac_test.conf").write_text("host=private-mac\n# range: 5e-324..\nconnect_timeout_s=2\ndelete_build_output=on\n")
         with mock.patch.object(subprocess, "run", return_value=result) as remote:
             refresh_mac_builds()
             remote.assert_called_once()

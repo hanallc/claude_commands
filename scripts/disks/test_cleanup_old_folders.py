@@ -85,7 +85,7 @@ class CleanupTests(unittest.TestCase):
             + f"cleanup.list_only.natedev={self.build / 'sccache'}\n"
             + "cleanup.list_only.mac=~/build/kept\ncleanup.list_only_reason.natedev=shared tool cache\n"
             + "cleanup.list_only_reason.mac=kept by hand\n")
-        _ = (self.configuration.parent / "mac_test.conf").write_text("# range: 5e-324..\nfloor_sweep_timeout_s=17\n")
+        _ = (self.configuration.parent / "mac_test.conf").write_text("# range: 5e-324..\nfloor_sweep_timeout_s=17\ndelete_build_output=on\n")
 
     def candidate(self, name: str = "old", *, home: Path | None = None) -> Path:
         path = (self.home if home is None else home) / name

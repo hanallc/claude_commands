@@ -6915,7 +6915,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
     def test_blocked_remote_evidence_keeps_socket_requests_fast_and_retains_the_claim(self) -> None:
         with PlacementFixture() as fixture:
             fixture.configure(waiting_pass_seconds=0.05)
-            _ = (fixture.root / "mac_test.conf").write_text("# range: 0.001..60\nprobe_timeout_s=0.05\n")
+            _ = (fixture.root / "mac_test.conf").write_text("# range: 0.001..60\nprobe_timeout_s=0.05\ndelete_build_output=on\n")
             _ = fixture.run_pass()
             request = placement_request(fixture)
             _ = publish_candidate(fixture, request)

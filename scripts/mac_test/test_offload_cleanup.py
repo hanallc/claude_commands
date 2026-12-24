@@ -874,7 +874,7 @@ class MacActivityShellTests(unittest.TestCase):
         configuration = self.root / "config"
         configuration.mkdir()
         _ = (configuration / "build_targets.conf").write_text(MAC_TARGET_CONFIG)
-        _ = (configuration / "mac_test.conf").write_text("mirror_root=~/.local/state/mac-test/test-mirror\n")
+        _ = (configuration / "mac_test.conf").write_text("mirror_root=~/.local/state/mac-test/test-mirror\ndelete_build_output=on\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         self.bin_directory = self.root / "bin"
         self.bin_directory.mkdir()

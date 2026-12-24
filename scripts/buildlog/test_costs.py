@@ -234,7 +234,7 @@ class CostTests(unittest.TestCase):
                               + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                               + "sync.hosts.mac=replacement-mac\nsync.hosts.aws=cloud-host\nsync.hosts.natedev=local-host\n"
                               + UNREACHABLE_WAIT_FIXTURE)
-        _ = config.with_name("mac_test.conf").write_text("host=fixture\n")
+        _ = config.with_name("mac_test.conf").write_text("host=fixture\ndelete_build_output=on\n")
         with closing(self.fixture.connection(
             fixtures.build("new-mac", 3600, target="mac", host="different-name", duration_s=120),
             fixtures.build("legacy-mac", 3800, host="replacement-mac", mem_wait_s=60),

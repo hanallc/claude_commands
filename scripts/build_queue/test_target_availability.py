@@ -80,7 +80,7 @@ class AvailabilityRowTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(targets, "utc_now", return_value=LATER))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"USER_ZONE": "UTC"})))
         settings = Path(self.enterContext(tempfile.TemporaryDirectory())) / "mac_test.conf"
-        _ = settings.write_text("# range: 5e-324..\nclaim_idle_minutes=15\n", encoding="utf-8")
+        _ = settings.write_text("# range: 5e-324..\nclaim_idle_minutes=15\ndelete_build_output=on\n", encoding="utf-8")
         self.mac = replace(MAC, settings=settings)
 
     def test_a_kept_claim_from_an_earlier_day_shows_its_date(self) -> None:

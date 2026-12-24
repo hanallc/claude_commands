@@ -104,7 +104,7 @@ class RemovalGuardTests(unittest.TestCase):
             with self.subTest(path=output), guard.check(output) as checked:
                 self.assertIs(checked.form, form)
 
-        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/.local/state/mac-test/mirror\n")
+        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/.local/state/mac-test/mirror\ndelete_build_output=on\n")
         mirror = self.home / ".local/state/mac-test/mirror/.claude"
         mirror.parent.mkdir(parents=True)
         with (mock.patch.object(sys, "platform", "darwin"),
@@ -477,7 +477,7 @@ class RemovalGuardTests(unittest.TestCase):
 
     def test_planned_mac_mirror_uses_the_configured_root(self) -> None:
         root = self.home / "configured/mirror"
-        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/configured/mirror\n")
+        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/configured/mirror\ndelete_build_output=on\n")
         guard = self.guard()
         mirror = root / "sample"
         with (mock.patch.object(sys, "platform", "darwin"),
@@ -515,7 +515,7 @@ class RemovalGuardTests(unittest.TestCase):
         build.mkdir()
         _ = self.config.write_text("removal.path_templates=" + " ".join(
             str(build.joinpath(*form.value)) for form in removal_guard.Form) + "\n")
-        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/build/mirrors\n")
+        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/build/mirrors\ndelete_build_output=on\n")
         names = removal_guard.KnownNames(frozenset(("mirrors", "sample")), frozenset(("sample", "unit")))
         guard = removal_guard.read(mount_reader=lambda: (Path("/"), build), build_top=build, names=names)
         root = build / "mirrors"

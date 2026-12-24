@@ -302,7 +302,7 @@ class MacQueueViewTests(unittest.TestCase):
             self.assertEqual([row["pid"] for row in data["unplaced_runs"]], [50, 90, 100])
             self.assertEqual({row["pid"]: row["gate_label"] for row in data["builds"]},
                 {11: "placement episode/attempt", 21: "user", 40: "hana-ci", 70: "unplaced"})
-            _ = (fixture.root / "mac_test.conf").write_text("host=fixture-mac\n# range: 5e-324..\nconnect_timeout_s=2\n")
+            _ = (fixture.root / "mac_test.conf").write_text("host=fixture-mac\n# range: 5e-324..\nconnect_timeout_s=2\ndelete_build_output=on\n")
             path = fixture.root / "mac-builds.json"
             with (mock.patch.object(subprocess, "run", return_value=result),
                   mock.patch.object(queue_view, "mac_reading_path", return_value=path)):
@@ -522,7 +522,7 @@ class MacQueueViewTests(unittest.TestCase):
     def test_periodic_reader_preserves_folders_and_elapsed_days(self) -> None:
         with QueueFixture(captured=False) as fixture:
             _ = (fixture.root / "mac_test.conf").write_text(
-                "host=fixture-mac\n# range: 5e-324..\nconnect_timeout_s=2\nmirror_root=~/.local/state/mac-test/mirror\n")
+                "host=fixture-mac\n# range: 5e-324..\nconnect_timeout_s=2\nmirror_root=~/.local/state/mac-test/mirror\ndelete_build_output=on\n")
             path = fixture.root / "mac-builds.json"
             now = NOW
             for elapsed, seconds, samples in (
@@ -709,7 +709,7 @@ class MacQueueViewTests(unittest.TestCase):
 
     def test_mac_reader_logs_raw_errors_without_publishing_them(self) -> None:
         with QueueFixture(captured=False) as fixture:
-            _ = (fixture.root / "mac_test.conf").write_text("host=fixture\n# range: 5e-324..\nconnect_timeout_s=2\nmirror_root=~/.local/state/mac-test/mirror\n")
+            _ = (fixture.root / "mac_test.conf").write_text("host=fixture\n# range: 5e-324..\nconnect_timeout_s=2\nmirror_root=~/.local/state/mac-test/mirror\ndelete_build_output=on\n")
             path = fixture.root / "mac-builds.json"
             _ = path.write_text('{"read_at":0,"builds":[],"error":""}')
             result = subprocess.CompletedProcess(["ssh"], 0, stdout="rc=0\n", stderr="awk: private raw error")

@@ -47,6 +47,7 @@ class AwsReportTests(MeasurementFixture):
         source = mac_settings.read_text().splitlines()
         _ = mac_settings.write_text("\n".join(
             "host=fixture-mac" if line.startswith("host=") else line for line in source) + "\n")
+        _ = (self.root / "max_test.conf").write_text("host=fixture-max\n")
         _ = cast(object, self.enterContext(mock.patch.object(store, "host_name", return_value="natedev")))
         _ = cast(object, self.enterContext(mock.patch.object(time, "time", return_value=float(NOW))))
 
