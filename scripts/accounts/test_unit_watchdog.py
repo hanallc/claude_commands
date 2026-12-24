@@ -34,6 +34,7 @@ from scripts.lint.memory_test_support import copy_config_file_fixture, write_con
 from scripts.accounts import accounts, moves, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
 from scripts.accounts import test_refusal_watch as fixtures
 from scripts.production import fake_unit_host, showrunners, staff
+from scripts.mac_test.mac_ssh_test_support import real_exit_codes
 from scripts.message import sessions as reader_sessions
 from scripts.agents.remote import local_machine
 from scripts.production.staff_test_support import (
@@ -525,10 +526,10 @@ class QualifiedRecoveryTests(StaffTestCase):
         first_delivery = f"{prefix}-notice-1"
         options = send.parse(["--announcement", "--from", parent.name, "--to", f"staff:{director.id}",
                               "--delivery-id", first_delivery, "--text", "Fixture notice"])
-        with (patch.object(send, "STATE", self.root / "message"),
+        with (real_exit_codes(), patch.object(send, "STATE", self.root / "message"),
               patch.object(send, "machine", return_value="natedev"),
               patch.object(roster, "roster", return_value=visible(first.current_session, "natedev")),
-              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED),
+              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.ATTACHED),
               patch.object(codex_daemon, "queue", side_effect=queue),
               patch.object(herdr, "Herdr", return_value=world),
               patch.object(pane_reader, "native_process", side_effect=world.native_process),
@@ -670,7 +671,7 @@ class QualifiedRecoveryTests(StaffTestCase):
         with (patch.object(send, "STATE", self.root / "message"),
               patch.object(send, "machine", return_value="natedev"),
               patch.object(roster, "roster", return_value=visible(first.current_session)) as observed,
-              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED),
+              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.ATTACHED),
               patch.object(codex_daemon, "queue", side_effect=queue)):
             with patch.object(staff, "mark_delivery_proof", side_effect=lose_proof):
                 result = send.send(options)

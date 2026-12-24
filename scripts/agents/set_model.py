@@ -600,12 +600,18 @@ def _report_default_save(saved: models_registry.SavedRegistry) -> bool:
     return saved.publication != models_registry.RegistryPublication.UNCONFIRMED
 
 
+def _refuse_codex_production(kind: str, family: str) -> None:
+    """Units and showrunners go on Codex only after its hooks run."""
+    if kind in ("unit", "showrunner") and family == "codex":
+        raise ValueError("units and showrunners start only on Claude until the pilot ends")
+
+
 def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings,
                   configuration: models_registry.RegistryEditBase,
                   ) -> tuple[tuple[models_registry.RoleDefaultOwner, ...], tuple[registry_rows.RowChange, ...]]:
     names: tuple[str, ...] = (role.kind,)
-    if role.kind == "unit" and target.kind == "codex":
-        raise ValueError("units and showrunners start only on Claude until the pilot ends")
+    if role.kind == "unit":
+        _refuse_codex_production(role.kind, target.kind)
     if role.kind == "worker":
         passes = staff.ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
@@ -983,6 +989,8 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     if enrolled is not None and not is_test_kind(enrolled.kind):
         if scheduled:
             raise ValueError("Only test members can schedule a move.")
+        if native_family != target.kind:
+            _refuse_codex_production(enrolled.kind, target.kind)
     actual_account = _profile_member_account(enrolled, native_family) if enrolled is not None else ""
     pin = (_profile_removal_pin(enrolled, target.kind) if remove_override and enrolled is not None
            and not is_test_kind(enrolled.kind) and native_family == target.kind else "")
@@ -1122,6 +1130,7 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
     role, _ = _profile_role(scope.role)
     configuration = models_registry.preview_snapshot({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
     settings = models_registry.requested_model(target.model, target.effort, configuration)
+    _refuse_codex_production(role.kind, settings.kind)
     owners, _ = _default_edit(role, target.model, settings, configuration)
     owner = owners[0]
     actual = models_registry.resolve_owned_profile(owner, configuration).settings
@@ -1336,7 +1345,7 @@ def _restart_role_members(prepared: PreparedRoleMove, waiting: list[ProfileMembe
         # A worker of another role, or with its own setting, moves to the account and keeps its settings.
         inherits = {row.id for row in _live_role_rows(prepared.record, prepared.role, prepared.configuration)}
         restarts = {row: restart if row in inherits else "" for row, restart in restarts.items()}
-        outcomes = accounts.restart_workers(restarts, account, why=why)
+        outcomes = accounts.restart_workers(restarts, account, why=why) if restarts else {}
     else:
         for selected in sorted({results[row]["account"] for row in rows}):
             members = tuple(row for row in rows.values() if results[row.id]["account"] == selected)

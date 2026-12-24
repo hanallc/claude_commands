@@ -41,6 +41,7 @@ from scripts.lib import urgency
 from scripts.review_links import family_routes
 from scripts.review_links import change_browser, change_page, console, for_you, full_cleanup, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content
+from scripts.nightly_review import candidates
 from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
@@ -1416,10 +1417,14 @@ def linked_review_keys(item: list_records.ListItem) -> tuple[str, ...]:
     """Name the linked Review records that the List item displays."""
     if item.question_kind is not list_records.NoQuestionItem.ORDINARY:
         return ()
+    keys = item.reviews
+    if item.record_details:
+        moved = set(investigation.moved_keys(item))
+        keys = tuple(key for key in keys if key not in moved)
     origin = item.native_question
     if isinstance(origin, list_records.NativeQuestionItem) and origin.kind is list_records.QuestionItemKind.TO_NATE:
-        return tuple(key for key in item.reviews if key != origin.source_key)
-    return item.reviews
+        return tuple(key for key in keys if key != origin.source_key)
+    return keys
 
 
 def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS,
@@ -1432,9 +1437,22 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
         if question_key and question_key not in change_keys and question_key not in keys:
             keys = (*keys, question_key)
     for report in list_records.item_reports(item):
+        if item.record_details and any(key in (report.evidence_key, report.original_evidence_key)
+                                       for key in investigation.moved_keys(item)):
+            continue
         if report.evidence_key not in change_keys and report.evidence_key not in keys:
             keys = (*keys, report.evidence_key)
     return keys
+
+
+def _efficiency_path(key: str) -> Path:
+    if candidates.moved():
+        try:
+            return candidates.efficiency_item(key).path
+        except candidates.OutcomeRefused:
+            pass
+    path, _, position = key.removeprefix("efficiency/").rpartition("/")
+    return Path(path) if position.isdecimal() else Path()
 
 
 def read_linked_project_records(root: Path, kind: str, key: str, value: str, members: staff.StaffSnapshot,
@@ -1442,8 +1460,8 @@ def read_linked_project_records(root: Path, kind: str, key: str, value: str, mem
     """Use the main projection for linked proposals and efficiency ledger rows."""
     if kind == 'proposal':
         path, review_type = Path(value), ReviewType.PROPOSAL
-    elif kind == 'efficiency' and value.rpartition('/')[2].isdecimal():
-        path, review_type = Path(value.rpartition('/')[0]), ReviewType.EFFICIENCY
+    elif kind == 'efficiency':
+        path, review_type = _efficiency_path(key), ReviewType.EFFICIENCY
     else:
         return []
     if not path.is_absolute():
@@ -1474,8 +1492,8 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
                         if value.startswith(proposals_table.BACKLOG_KEY) else value)
             if path.is_absolute():
                 projects[ReviewType.PROPOSAL].setdefault(path, set()).add(key)
-        elif kind == 'efficiency' and value.rpartition('/')[2].isdecimal():
-            path = Path(value.rpartition('/')[0])
+        elif kind == 'efficiency':
+            path = _efficiency_path(key)
             if path.is_absolute():
                 projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
 
@@ -1675,7 +1693,7 @@ def prepare_review_questions(root: Path, *,
     change_folder = change_review.lists_directory()
     ranges = change_review.prepare_reviewed_ranges(
         source_paths(change_folder, change_review.PREFIX+'*.md', sources=sources))
-    ledgers = tuple(review_items.production_efficiency_ledgers(actions.members, documents, sources))
+    ledgers = () if candidates.moved() else tuple(review_items.production_efficiency_ledgers(actions.members, documents, sources))
     indexes: dict[Path, review_items.PreparedEfficiencyLedger] = {}
     for path, _ in ledgers:
         sources.append(path)
@@ -1912,6 +1930,10 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
                                           read_at=read_at), started)
 
 
+class SnapshotNotReady(ValueError):
+    """The first build for this List has not ended. No save has started."""
+
+
 @dataclass(frozen=True)
 class SnapshotUnavailable:
     """No complete snapshot has passed its first read."""
@@ -2142,7 +2164,7 @@ class ReviewSnapshotCache:
                     lambda: ready() or (not self._busy and not self._wake.is_set()), timeout=15)
             current = self._snapshot
         if isinstance(current, SnapshotUnavailable) or current.list_view != view:
-            raise ValueError('The Review snapshot is not available.')
+            raise SnapshotNotReady('The Review snapshot is not available.')
         return current
 
     def published(self) -> ReviewSnapshot | SnapshotUnavailable:

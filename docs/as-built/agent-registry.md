@@ -440,6 +440,7 @@ An active job keeps its launch profile.
 
 `agents set-model ROLE MODEL [EFFORT] --member NAME [--account ACCOUNT]` moves one member at once.
 A live producer, showrunner, unit director or worker can move between Claude and Codex through the [program change](shutdown-and-restart.md#program-change).
+Until the Codex pilot ends, a live unit or showrunner cannot move to Codex.
 A worker keeps its open task. A worker with no open task changes at its next task.
 Only a role or a test member can schedule a move.
 Without `--account`, the member uses the account of its role. For Codex, this is the workers account.
@@ -448,6 +449,7 @@ Without `--account`, the member uses the account of its role. For Codex, this is
 `--dry-run` prints a preview without changes.
 With `--remove-override`, it also says when a new conversation starts.
 Without `--member`, `--account ACCOUNT` saves the role default, selects the account for the role and restarts each live session that uses the default.
+Until the Codex pilot ends, this form refuses a Codex model for units and showrunners.
 Add `--dry-run` to see the sessions that restart. For workers, the account changes for all worker roles.
 `--request-id` identifies the request.
 Use the same request ID with `--preview-id` to submit or retry a model change.

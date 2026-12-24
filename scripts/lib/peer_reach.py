@@ -7,6 +7,11 @@ short record (`peer.not_reached_seconds`). Until the record ends, `run` answers
 "not reached" at once, so the next peer call does not wait again. A call that
 connects removes the record. A connection lost after it opened leaves no record.
 
+SSH from natedev to the Mac ends with 0 for each command, also for one that failed. So
+`confirmed` makes the Mac print the exit code, and `run` returns that code. When the Mac
+prints no code, the result is not known, and the answer is the same as after a lost
+connection: 255. SSH from the Mac to natedev gives the real code.
+
 A test run keeps no record, so each fixture SSH call runs. test_peer_reach gives
 the record a private folder.
 """
@@ -16,18 +21,20 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import conf, testing_marker
+from scripts.lib import conf, machines, testing_marker
 from scripts.lib.atomic_file import write_text_atomic
 
 CONNECT_KEY = "peer.connect_seconds"
 NOT_REACHED_KEY = "peer.not_reached_seconds"
 SSH_NOT_CONNECTED = 255
+NO_EXIT_CODE = "The Mac printed no exit code."
 RECORD_FOLDER = "peer_reach"
 # SSH prints these lines when it could not open the connection. A connection lost later is not a record.
 NOT_CONNECTED = re.compile(r"^ssh: (connect to host |Could not resolve hostname )", re.MULTILINE)
@@ -39,9 +46,13 @@ class NotReached:
     reason: str
 
 
-def _seconds(key: str) -> float:
+def _configured() -> conf.ConfigRead:
     # A fixture folder without these keys uses the repository values; a peer call never fails on them.
-    return conf.read_or_repository("machines", missing_keys_from_repository=True).number(key)
+    return conf.read_or_repository("machines", missing_keys_from_repository=True)
+
+
+def _seconds(key: str) -> float:
+    return _configured().number(key)
 
 
 def ssh_options() -> list[str]:
@@ -90,9 +101,55 @@ def run(host: str, remote: Sequence[str], call: Callable[[list[str]], Reply], *,
     """Run SSH to host through call, or answer (255, "", reason) at once while the host is not reached."""
     if (down := recent_not_reached(host)) is not None:
         return SSH_NOT_CONNECTED, "", down.reason
-    reply = call(["ssh", *ssh_options(), *options, host, *remote])
-    note(host, reply[0], reply[2])
-    return reply
+    def noted(command: list[str]) -> Reply:
+        reply = call(command)
+        note(host, reply[0], reply[2])
+        return reply
+
+    return confirmed(host, ["ssh", *ssh_options(), *options, host], " ".join(remote), noted)
+
+
+def _ends_with_zero(host: str) -> bool:
+    """Tell if SSH to host hides the exit code. Tailscale SSH on the Mac does."""
+    name = host.rpartition("@")[2].casefold()
+    return any(workstation.platform == "darwin"
+               and name in {value.casefold() for value in (workstation.alias, *workstation.host_names)}
+               for workstation in machines.workstations(_configured()))
+
+
+def confirmed(host: str, ssh: Sequence[str], work: str, call: Callable[[list[str]], Reply]) -> Reply:
+    """Run work on host through call, and return the exit code of the work."""
+    if not _ends_with_zero(host):
+        return call([*ssh, work])
+    from scripts.mac_test import mac_transport
+
+    def capture(command: list[str]) -> mac_transport.CommandOutput | Reply:
+        reply = call(command)
+        code, output, errors = reply
+        return reply if code is None else mac_transport.CommandOutput(code, output, errors)
+
+    result = mac_transport.run_mac_command(ssh, work, capture, final_marker=True,
+                                           marker=mac_transport.MacStatusMarker.APPEND_PEER_EXIT)
+    if isinstance(result, mac_transport.MacCommandExited):
+        return result.status, result.output.removesuffix("\n"), result.stderr
+    if isinstance(result, mac_transport.MacCommandUnconfirmed):
+        errors = result.stderr
+        if result.ssh_status != SSH_NOT_CONNECTED:
+            errors = "\n".join((NO_EXIT_CODE, *errors.splitlines()))
+        return SSH_NOT_CONNECTED, result.stdout, errors
+    return result
+
+
+def confirmed_process(host: str, ssh: Sequence[str], work: str,
+                      start: Callable[[list[str]], subprocess.CompletedProcess[str]]) -> subprocess.CompletedProcess[str]:
+    """Run work on host through start, and return the process result with the exit code of the work."""
+    def call(command: list[str]) -> Reply:
+        done = start(command)
+        return done.returncode, done.stdout, done.stderr or ""
+
+    code, output, errors = confirmed(host, ssh, work, call)
+    assert code is not None
+    return subprocess.CompletedProcess([*ssh, work], code, output, errors)
 
 
 def note(host: str, returncode: int | None, errors: str) -> None:

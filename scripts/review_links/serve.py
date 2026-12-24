@@ -1852,6 +1852,8 @@ def inherited_listener(address: tuple[str, int]) -> socket.socket | None:
 
 def restart(server: ReviewLinksServer) -> None:
     """Run the changed code in this process and keep the listening socket open, so no request is refused."""
+    for line in full_cleanup.PAGE_SERVER.short_lines():
+        journal_line(line)
     descriptor = server.socket.fileno()
     os.set_inheritable(descriptor, True)
     os.execve(sys.executable, sys.orig_argv, os.environ | {LISTEN_FD: str(descriptor)})
@@ -4205,7 +4207,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             started = time.monotonic()
             try:
                 snapshot = cast(ReviewLinksServer, self.server).review_cache.get()
-                question = snapshot.stored_question(key)
+                if moved_saves.stored_efficiency(key):
+                    records = review_items.records_by_key(review_link.review_root(), key, snapshot.members)
+                    question = next((item for item in records if item.state == review_items.ReviewState.DONE), None)
+                else:
+                    question = snapshot.stored_question(key)
                 if question is None:
                     raise LookupError(key)
                 body = snapshot.render_list_history(question, review_page.list_review_copy(question))
@@ -5217,6 +5223,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(400, {"reason": str(error), "refusal": "parking-deadline-passed"})
             return
         except ValueError as error:
+            if replay and isinstance(error, review_page.SnapshotNotReady):
+                # The page build after a List stop can take longer than one send. The hold sends the form again.
+                self.json_response(503, {"pending": True})
+                return
             self.review_refusal(400, str(error), error, fields, attempt, hold_id)
             return
         except (OSError, RuntimeError, change_page.Refusal, change_review.ChangeReviewError) as error:
@@ -5390,7 +5400,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(403, {"reason": "Queue moves require the operator's Tailscale account."})
             return
         server = cast(ReviewLinksServer, self.server)
-        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight})
+        seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
+        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight, "undo_seconds": seconds})
 
     def queue_move_post(self, query: str) -> None:
         settings = conf.read_or_repository("build_queue")

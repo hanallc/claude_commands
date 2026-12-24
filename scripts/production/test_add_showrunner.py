@@ -1404,6 +1404,24 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.refused(self.run_command("kid", "--check"), "a tab named kid is already open in herdr session agents")
         self.assertIn(["--session", "agents", "pane", "list"], self.herdr_calls())
 
+    def test_the_check_before_a_promotion_finds_another_retained_shell_of_the_live_unit(self) -> None:
+        """List 5673: a promotion stopped its unit, then found the shell that a cast had left open."""
+        case = StaffTestCase()
+        case.setUp()
+        try:
+            world = PaneWorld()
+            world.setup(case)
+            unit = fixture_member("unit", name="demo", parent=fixture_member("showrunner", name="parent").id)
+            world.add(unit, "w1:p1")
+            ending = add_showrunner.EndingUnitTab("w1:p1")
+            with patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]):
+                self.assertFalse(add_showrunner.herdr_tab_open("child", ending))
+                world.add(unit, "w1:p2", live=False, label="Test session")
+                world.record(unit, "w1:p2")
+                self.assertTrue(add_showrunner.herdr_tab_open("child", ending))
+        finally:
+            case.doCleanups()
+
     def test_each_refusal_names_its_cause_and_starts_nothing(self) -> None:
         not_a_doc = self.invoke(["--production", "unknown", "--model", "opus", "--effort", "high"])
         self.assertEqual(not_a_doc.returncode, 2, not_a_doc.stdout + not_a_doc.stderr)

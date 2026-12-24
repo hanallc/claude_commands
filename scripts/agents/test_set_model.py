@@ -1273,6 +1273,7 @@ unit.director=flex
         routes = role_map.RoleMap(role_map.StoredGroupSelections(producers=label, units=label, showrunners=label), workers)
         choice = accounts.PickReason(ready, accounts.NoWindow(), accounts.NoWindow(), "ready")
         with (staff.supplied_snapshot(staff.StaffSnapshot(tuple(row for row, _ in members))),
+              patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(accounts, "read_authoritative_role_map", return_value=routes),
               patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(ready, (choice,))),
               patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(
@@ -2148,6 +2149,8 @@ unit.director=flex
 
             _ = stack.enter_context(patch.object(accounts, "profile_account_capacity", side_effect=capacity))
             _ = stack.enter_context(world.connected())
+            # These cases prove the switch to Codex, which the commands refuse until the hooks run.
+            _ = stack.enter_context(patch.object(set_model, "_refuse_codex_production"))
             yield world, key
 
     def model_row(self, key: str) -> str:
@@ -3159,7 +3162,8 @@ unit.director=flex
                 self.assertEqual(claim.request.operation, pending.report.get("operation_id"))
             self.assertIsInstance(staff.resolve_owner(staff.snapshot(), workers[1].id), staff.OwnerFenced)
             refused = False
-            with redirect_stdout(io.StringIO()):
+            # The registry of the test workers holds the test defaults.
+            with redirect_stdout(io.StringIO()), patch.object(moves, "is_profile_pilot_registry", return_value=True):
                 code = set_model.run(scope.role, target.model, target.effort, account=target.account, request_id=request,
                                      preview_id=preview["preview_id"])
             self.assertEqual(code, 0)
@@ -3192,6 +3196,54 @@ unit.director=flex
         settings = models_registry.launch_settings("direct", "impl")
         self.assertEqual((settings.kind, settings.model, settings.effort), ("codex", "gpt-6.2-sol", "high"))
 
+    def test_a_live_unit_or_showrunner_cannot_move_to_codex(self) -> None:
+        for kind in ("unit", "showrunner"):
+            with self.subTest(kind=kind):
+                parent = self.member("parent", "showrunner")
+                row = self.row(kind, FakePane("claude", "Fixture history"), member=replace(
+                    self.member(kind, kind), parent=staff.ReportsTo(parent.id) if kind == "unit" else staff.StaffRoot()))
+                before = self.registry.read_text()
+                code, _output, error = self.invoke(kind + "s", "sol", "high", "--member", row[0].id,
+                                                   panes=(row,), absent=(parent,))
+                self.assertEqual(code, 2)
+                self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
+                self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
+
+    def test_a_role_move_cannot_put_live_units_or_showrunners_on_codex(self) -> None:
+        for kind in ("unit", "showrunner"):
+            home = self.root / ".claude1"
+            self.write_catalog(home, OPUS_ID)
+            member = replace(self.member(kind, kind), home=staff.SessionHome(home))
+            row = self.row(kind, FakePane("claude", "Fixture history", account_home=home), member=member)
+            before = self.registry.read_text()
+            for options in ((), ("--dry-run",)):
+                with (self.subTest(kind=kind, options=options), self.live_role(row),
+                      patch.object(accounts, "swap", side_effect=AssertionError("The account changed.")),
+                      patch.object(stop_resume, "switch_profile", side_effect=AssertionError("The program changed.")),
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as error):
+                    code = shutdown.main(["set-model", kind + "s", "gpt-6.1-sol", "high", "--account", "codex1", *options])
+                    self.assertEqual(code, 2)
+                    self.assertIn("units and showrunners start only on Claude until the pilot ends", error.getvalue())
+                    self.assertEqual((self.registry.read_text(), tuple(moves.profile_submissions())), (before, ()))
+
+    def test_an_override_removal_cannot_put_live_units_or_showrunners_on_codex(self) -> None:
+        for kind in ("unit", "showrunner"):
+            with self.subTest(kind=kind):
+                parent = self.member("parent", "showrunner")
+                row = self.row(kind, FakePane("claude", "Fixture history"), member=replace(
+                    self.member(kind, kind), parent=staff.ReportsTo(parent.id) if kind == "unit" else staff.StaffRoot()))
+                own = models_registry.resolve_profile_owner(kind, row[0].id, staff.StaffSnapshot((parent, row[0]))).key
+                _ = self.registry.write_text(REGISTRY.replace(
+                    f"{kind}=claude:opus:medium\n",
+                    f"{kind}=codex:sol:high, claude:opus:medium\n{own.removesuffix('.model')}=claude:opus:high\n"))
+                before = self.registry.read_text()
+                with patch.object(stop_resume, "switch_profile", side_effect=AssertionError("The program changed.")):
+                    code, _output, error = self.invoke(kind + "s", "--member", row[0].id, "--remove-override",
+                                                       panes=(row,), absent=(parent,))
+                self.assertEqual(code, 2)
+                self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
+                self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
+
     def test_f007_update_live_codex_showrunners(self) -> None:
         with patch.object(state_backup_peer, "restore_for_switch", side_effect=AssertionError("Restored a live role.")):
             before = self.registry.read_text()
@@ -3211,6 +3263,15 @@ unit.director=flex
             self.assertEqual(FakeHerdr.calls, [
                 ("showrunner", "native-showrunner", "/model gpt-6.2-sol --reasoning=high")
             ])
+
+    def test_a_plain_showrunner_default_keeps_the_live_session_on_claude(self) -> None:
+        row = self.row("showrunner", FakePane("claude", "Fixture history"), "showrunner")
+        with patch.object(stop_resume, "switch_profile", side_effect=AssertionError("The program changed.")):
+            code, output, _error = self.invoke("showrunners", "sol", "high", panes=(row,))
+        self.assertEqual((code, output), (1, "showrunner: the session runs Claude. gpt-6.2-sol requires Codex.\n"))
+        roles = models_registry.parse_registry(self.registry.read_text())["roles"]
+        self.assertEqual(roles["showrunner"], "codex:sol:high, claude:opus:medium")
+        self.assertEqual(FakeHerdr.calls, [])
 
     def test_retry_saved_producer_override_removal(self) -> None:
         cases = (

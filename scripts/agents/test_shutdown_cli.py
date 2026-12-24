@@ -19,7 +19,7 @@ from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, cast, final
+from typing import Literal, cast, final, override
 from unittest import mock
 from scripts.accounts import accounts, role_map
 from scripts.agents import set_model, shutdown_failures, shutdown_record, status_entry, test_stop_resume
@@ -33,6 +33,7 @@ from scripts.lib import live_settings, main_push_lock, session_move
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import unchanged_profile, write_registry
+from scripts.mac_test.mac_ssh_test_support import real_exit_codes
 from scripts.message import roster, sessions
 from scripts.production import showrunners, staff, staff_test_support, unit_config, add_unit, the_list, update_registration
 from scripts.production.cli_fixture import ImmutableGitSeed
@@ -51,6 +52,10 @@ from scripts.agents.shutdown_cli_test_support import (
 
 
 class AgentsUsageTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(real_exit_codes())
+
     def test_resume_forwards_a_mac_staff_row_through_ssh(self) -> None:
         for kind in ("unit", "showrunner"):
             with self.subTest(kind=kind):
@@ -275,21 +280,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             (["units", "sol", "--member"], "argument --member: expected one argument"),
             (["units", "sol", "--member", "i1716-00e4a339-5-unit", "--remove-override"],
              "--remove-override needs --member and accepts no model, effort or account"),
-            (["producers", "fable", "high", "--account", "claude2"], "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "sol", "high", "--account", "codex2", "--preview-id", "fixture-preview"],
-             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
-            (["units", "sol", "high", "--account", "codex2", "--request-id", "fixture-request"],
-             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
+             "Use --account with --dry-run, with MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "--member", identity, "--account", "codex2", "--dry-run"],
              "the following arguments are required: MODEL"),
             (["units", "--member", test_id, "--account", "codex2", "--dry-run"],
              "the following arguments are required: MODEL"),
             (["units", "sol", "--member", identity, "--account", "codex2", "--request-id", "request", "--preview-id", "preview"],
-             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
+             "Use --account with --dry-run, with MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "sol", "--member", test_id, "--account", "codex2", "--request-id", "request", "--preview-id", "preview"],
-             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
+             "Use --account with --dry-run, with MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "sol", "--member", "live-option-unit", "--account", "codex2", "--request-id", "request", "--preview-id", "preview"],
-             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
+             "Use --account with --dry-run, with MODEL, or with the --request-id and --preview-id of a saved move"),
         ):
             with (self.subTest(arguments=arguments), staff.supplied_snapshot(staff.StaffSnapshot(())),
                   mock.patch.object(staff, "authority_snapshot", side_effect=AssertionError("read the staff authority")),
@@ -343,7 +345,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             with mock.patch.object(set_model, "apply_move", return_value=moves.ProfileMoveResult(report, 0)) as apply:
                 code, output, errors = self.invoke(command.split()[1:])
             self.assertEqual(code, 0, errors or output)
-            apply.assert_called_once_with("group-preview", "group-request", scope=scope, target=target, pilot=False)
+            apply.assert_called_once_with("group-preview", "group-request", scope=scope, target=target, pilot=True)
 
     def check_producer_switch(self, name: str, *options: str) -> None:
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES

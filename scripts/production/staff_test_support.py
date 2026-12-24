@@ -489,7 +489,7 @@ def fixture_list_producer(name: str = "list-producer") -> staff.StaffRow:
     A producer rename or retire needs this row: the List producer check refuses it otherwise.
     """
     folder = conf.directory().resolve()
-    shared = (Path("~/.claude/config").expanduser().resolve(), Path(__file__).resolve().parents[2] / "config")
+    shared = (Path("~/.claude/config").expanduser().resolve(), CHECKOUT / "config")
     if "CONF_DIR" not in os.environ or folder in shared:
         raise AssertionError(f"a fixture List producer needs a private CONF_DIR, not {folder}")
     row = fixture_member("producer", name=name)
@@ -681,7 +681,8 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
     _ = environment.setdefault("SHUTDOWN_STATE_DIR", os.environ.get("SHUTDOWN_STATE_DIR", str(path.parent / "shutdown")))
     with ExitStack() as contexts:
         configured = environment.get("CONF_DIR") or os.environ.get("CONF_DIR")
-        if private_model_config or configured is None:
+        # The gate selects the settings of the checkout for each module. A fixture writes to its own folder.
+        if private_model_config or configured is None or Path(configured).resolve() == CHECKOUT / "config":
             configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir="/tmp"))
             folder = Path(configured)
             if private_model_config:

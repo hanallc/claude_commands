@@ -26,10 +26,16 @@ from scripts.notify import push_texts, pushover
 from scripts.production import unit_lookup
 from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.production.stall_watch_test_support import (
-    AUTO_DENY_NOTICE, AUTO_DENY_PROMPT, BASH_PROMPT, DELETE_CALL, DELETE_REQUEST, EDIT_PROMPT, OUTSIDE_PROMPT,
+    AUTO_DENY_NOTICE, AUTO_DENY_PROMPT, BASH_PROMPT, CLAUDE_CREATE_PROMPT, CLAUDE_FOOTER, CLAUDE_PROMPT_160,
+    CLAUDE_PROMPT_24, CLAUDE_PROMPT_50, DELETE_CALL, DELETE_REQUEST, EDIT_PROMPT, OUTSIDE_PROMPT,
     PANE, PROMPT_KEY, RETIRE, SCRIPT, SCROLLED_VIEW, START, StallWatchFixture, TOP_PRIORITY_COMMAND,
     host_prompt_key, rejected_tool, tool_call, tool_result, unit_session, setUpModule as setUpModule,
 )
+
+
+def warnings(output: str) -> str:
+    """Leave out the decision lines, which each refusal prints for fire.log."""
+    return "".join(line for line in output.splitlines(keepends=True) if not line.startswith(stall_watch.FIRE_LOG_MARK))
 
 
 @final
@@ -426,7 +432,7 @@ class StallWatchTests(StallWatchFixture):
         at = START + self.priority_delay()
         with mock.patch.object(herdr, "check_target", wraps=herdr.check_target) as target:
             result = self.tick(at)
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
         self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
         target.assert_called_once()
         self.assertEqual(target.call_args.args, (session,))
@@ -519,7 +525,7 @@ class StallWatchTests(StallWatchFixture):
                     _ = transcript.write(json.dumps(result_entry) + "\n")
                 self.panes["unit-one"].update(pane=PANE, agent_status="idle")
                 result = self.tick(at + 1)
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
                 self.assertEqual(len(self.priority_messages()), previous + (2 if notice else 0))
                 self.assertEqual(self.priority_escapes(), [])
         self.assertEqual(len(self.priority_messages()), 6)
@@ -535,7 +541,7 @@ class StallWatchTests(StallWatchFixture):
         path = self.stage_priority_prompt("priority-producer")
         self.panes["other-producer"].update(pane=PANE, agent_status="idle")
         result = self.tick(START + self.priority_delay())
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
         self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
         rejected_tool(path)
         self.panes["priority-producer"].update(pane=PANE, agent_status="idle")
@@ -561,7 +567,7 @@ class StallWatchTests(StallWatchFixture):
         self.assertEqual(self.priority_escapes(), [])
         self.assertEqual(self.sent(), [])
         result = self.tick(due)
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
         self.assertCountEqual(self.priority_escapes(), [
             ["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"],
             ["--session", "agents", "pane", "send-keys", "w3:p1", "Escape"],
@@ -655,7 +661,7 @@ class StallWatchTests(StallWatchFixture):
                 path = self.stage_priority_prompt(name, command=command, at=start, tool=tool)
                 due = start + self.priority_delay()
                 result = self.tick(due)
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
                 self.assertEqual(len(self.priority_escapes()), index + 1)
                 self.assertEqual(self.sent(), [])
                 records = [(session, start - 1, "delivered"), (unit_session("other-producer"), due, "delivered"),
@@ -667,7 +673,7 @@ class StallWatchTests(StallWatchFixture):
                 rejected_tool(path, tool)
                 self.panes[name].update(pane=PANE, agent_status="idle")
                 result = self.tick(due + 1)
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
                 self.assertEqual(len(self.sent()), 0 if delivered else 2)
 
     def test_other_bash_prompt_keeps_its_normal_owner_notice_and_alert(self) -> None:
@@ -734,6 +740,58 @@ class StallWatchTests(StallWatchFixture):
         parent = unit_membership("showrunner", "unit-one")
         _ = fixture_member("worker", name="worker-one", parent=parent.id, runtime_id=unit_session("worker-one"))
         self.check_permission_refusal("worker-one")
+
+    def decisions(self, stderr: str) -> list[str]:
+        return [line.removeprefix(stall_watch.FIRE_LOG_MARK) for line in stderr.splitlines()
+                if line.startswith(stall_watch.FIRE_LOG_MARK)]
+
+    def test_each_width_of_the_claude_prompt_is_read(self) -> None:
+        for screen in (CLAUDE_PROMPT_160, CLAUDE_PROMPT_50, CLAUDE_PROMPT_24, CLAUDE_CREATE_PROMPT):
+            with self.subTest(screen=screen):
+                self.assertTrue(stall_watch.permission_screen(screen, claude=True))
+        for footer in ("tab to amend · ctrl+x r to report\n unwanted prompt · esc to cancel",
+                       "tab to amend · ctrl+x r to report unwanted prompt\n · esc to\n cancel",
+                       "Esc to cancel · Tab to amend", "Esc to cancel · Tab to amend · ctrl+e to explain",
+                       "? for help · ESC TO CANCEL"):
+            with self.subTest(footer=footer):
+                self.assertTrue(stall_watch.permission_screen(CLAUDE_PROMPT_160.replace(CLAUDE_FOOTER, footer), claude=True))
+        for footer in ("tab to amend", "The dialog closes · esc to cancel", "Press esc to cancel the turn"):
+            with self.subTest(footer=footer):
+                self.assertFalse(stall_watch.permission_screen(CLAUDE_PROMPT_160.replace(CLAUDE_FOOTER, footer), claude=True))
+
+    def test_a_current_claude_prompt_is_refused_and_each_decision_is_logged_once(self) -> None:
+        path = self.stage_priority_prompt(command="git push")
+        self.panes["unit-one"].update(pane=CLAUDE_PROMPT_50)
+        at = START + self.priority_delay()
+        self.assertEqual(self.decisions(self.tick(at - 1).stderr), [])
+        self.assertEqual(self.decisions(self.tick(at).stderr), ["unit-one: permission prompt: Escape sent"])
+        self.assertEqual(len(self.priority_escapes()), 1)
+        self.assertEqual(self.decisions(self.tick(at + 1).stderr), [])
+        self.assertEqual(self.decisions(self.tick(at + 2).stderr), [])
+        rejected_tool(path)
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.decisions(self.tick(at + 3).stderr),
+                         ["unit-one: permission prompt: refused: the session has the notice"])
+        self.assertEqual(len(self.permission_refusals()), 1)
+
+    def test_an_unread_prompt_gets_no_escape_and_a_reason_without_its_command(self) -> None:
+        _ = self.stage_priority_prompt(command="git push")
+        at = START + self.priority_delay()
+        unknown = "hold q for the other choices"
+        for index, (pane, reason) in enumerate((
+            (CLAUDE_PROMPT_160.replace(CLAUDE_FOOTER, unknown), f"the last line of the prompt is unknown: {unknown}"),
+            (CLAUDE_PROMPT_160 + "\n That is the prompt that git push shows.\n", "unknown text stands below the prompt"),
+            (CLAUDE_PROMPT_160.replace(CLAUDE_FOOTER, "It shows git push.\n\n ❯ "), "unknown text stands below the prompt"),
+            (CLAUDE_PROMPT_160.replace("   3. Yes, and", " git push"), "the options of the prompt are unknown"),
+        )):
+            with self.subTest(reason=reason, index=index):
+                self.panes["unit-one"].update(pane=pane)
+                logged = self.decisions(self.tick(at + index).stderr)
+                self.assertEqual(self.priority_escapes(), [])
+                self.assertEqual(logged, [] if index == 2 else [f"unit-one: permission prompt: not refused: {reason}"])
+                saved = stall_watch.saved_prompt(self.prompt_state())
+                assert saved is not None
+                self.assertEqual(saved.get("last_skip"), reason)
 
     def test_permission_refusal_retries_the_notice_after_the_prompt_closes(self) -> None:
         path = self.stage_priority_prompt(command="git push")
@@ -1014,7 +1072,7 @@ class StallWatchTests(StallWatchFixture):
                 with (mock.patch.object(stall_watch, "read_place", side_effect=read),
                       mock.patch.object(stall_watch, "visible_permission", return_value=wrapped)):
                     result = self.tick(at + self.priority_delay())
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
                 self.assertEqual(len(self.priority_escapes()), index + 1)
 
     def test_wrapped_bash_approval_choice_is_part_of_the_menu(self) -> None:
@@ -1027,7 +1085,7 @@ class StallWatchTests(StallWatchFixture):
         self.assertFalse(stall_watch.permission_screen(pane + "[Esc] Cancel\n      Other input\n", claude=True))
         self.panes["unit-one"]["pane"] = pane
         result = self.tick(START + self.priority_delay())
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
         self.assertEqual(len(self.priority_escapes()), 1)
 
     def test_top_priority_attempt_keeps_only_the_latest_skip_and_screen(self) -> None:
@@ -1185,12 +1243,26 @@ class StallWatchTests(StallWatchFixture):
                 self.panes["unit-one"].update(pane=layout.format(command=TOP_PRIORITY_COMMAND))
                 with mock.patch.object(herdr, "check_target", wraps=herdr.check_target) as target:
                     result = self.tick(at)
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
                 target.assert_called_once()
                 self.assertEqual(target.call_args.args, (unit_session("unit-one"),))
                 self.assertEqual(target.call_args.kwargs["text"], anchor)
                 self.assertEqual(len(self.priority_escapes()), index + 1)
                 self.assertEqual(self.priority_messages(), [])
+
+    def test_top_priority_refusal_reads_the_command_between_two_rules(self) -> None:
+        transcript = self.stage_priority_prompt()
+        _ = transcript.write_text(tool_call("Bash", {"command": TOP_PRIORITY_COMMAND, "description": "Push the branch"},
+                                           START, "toolu_priority"))
+        at = START + self.priority_delay()
+        wrong = TOP_PRIORITY_COMMAND.replace("--id L1", "--id L2")
+        cut = 40
+        for index, (command, escapes) in enumerate((("git push", 0), (wrong, 0), (TOP_PRIORITY_COMMAND, 1))):
+            with self.subTest(command=command):
+                shown = f"{command[:cut]}\n │ {command[cut:]}" if command != "git push" else command
+                self.panes["unit-one"].update(pane=CLAUDE_PROMPT_50.replace("│ git push", f"│ {shown}"))
+                self.assertEqual(self.tick(at + index).returncode, 0)
+                self.assertEqual(len(self.priority_escapes()), escapes)
 
     def test_top_priority_refusal_matches_a_continued_command_on_screen(self) -> None:
         continued = TOP_PRIORITY_COMMAND.replace(" --id ", " \\\n  --id ")
@@ -1269,7 +1341,7 @@ class StallWatchTests(StallWatchFixture):
         self.priority_delivery_hook = after_escape
         at = START + self.priority_delay()
         result = self.tick(at)
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
         self.assertEqual(arguments, [])
         rejected_tool(path)
         self.panes["unit-one"].update(pane=PANE, agent_status="idle")

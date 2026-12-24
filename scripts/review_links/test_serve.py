@@ -520,7 +520,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude2"))
         reading = accounts.StatusReading((replace(status_row("claude1"), selected_roles=("units",), read_at=now),
                                          replace(status_row("codex2"), tool="codex", resets_at=reset, read_at=now)),
-                                         (), (), timezone.utc, now)
+                                         (), (), timezone.utc, now, role_accounts={"units": {"claude": "claude1"}})
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
                                   test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         queue = self.root / "next_moves.json"
@@ -2157,7 +2157,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         configuration.mkdir()
         _ = write_config_fixture(configuration / "build_queue.conf",
             "move_timeout_seconds=3\nmove_request_bytes=512\nmove_highlight_seconds=2\n")
-        _ = write_config_fixture(configuration / "review_links.conf")
+        _ = write_config_fixture(configuration / "review_links.conf", "undo_seconds=7\n")
         origin = f"http://127.0.0.1:{self.port}"
         request = admission.QueueMoveRequest("1" * 32, "2" * 32, "3" * 32, admission.QueueDrop("4" * 32, "before"))
         line = records.QueueMoveLine("5" * 32, (records.QueueMoveMember(request.row_id),))
@@ -2195,6 +2195,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             del self_node["Tags"]
             token = self.request(serve.QUEUE_MOVE_PATH)
             self.assertEqual(token.status, 200)
+            self.assertEqual(json.loads(token.body),
+                             {"token": self.server.new_item_token, "highlight_seconds": 2, "undo_seconds": 7})
             content["token"] = undo_content["token"] = self.server.new_item_token
             body = json.dumps(content)
             for sent, sent_origin, status in (

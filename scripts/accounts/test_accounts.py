@@ -59,6 +59,7 @@ from scripts.lib import atomic_file, conf, file_lock, folder_publication, proces
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import models_registry, peer_reach
+from scripts.mac_test.mac_ssh_test_support import answer, hidden_exit_codes, real_exit_codes
 from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, private_publication_peer,
@@ -1714,7 +1715,8 @@ class AccountsTests(unittest.TestCase):
         model, unknown, total = board.rows
         self.assertEqual(model.get("session_names"), {
             "producers": (producer.name,), "showrunners": (showrunner.name,), "units": ("A registry name", unit.name),
-            "workers": (worker.name,), "total": ("A registry name", producer.name, showrunner.name, unit.name, worker.name),
+            "workers": ("suite-unit/suite-worker",),
+            "total": ("A registry name", producer.name, showrunner.name, unit.name, "suite-unit/suite-worker"),
         })
         self.assertEqual(unknown.get("session_names"), {"units": (short_id,), "total": (short_id,)})
         self.assertEqual(total.get("session_names", {}).get("units"),
@@ -3793,6 +3795,16 @@ class AccountsTests(unittest.TestCase):
         environment = cast(dict[str, str], launch.call_args.args[2])
         self.assertEqual(Path(environment["TMPDIR"]), session_folder.temp_folder(session_root / environment["CLAUDE_SESSION_FOLDER"]))
 
+    def test_a_helper_session_keeps_the_folder_of_its_caller(self) -> None:
+        self.login_directory("claude2", "main@example.invalid")
+        program = str(self.home / ".local/bin/claude")
+        with (session_folder.helper_launch(os.environ) as helper, patch.dict(os.environ, helper, clear=True),
+              patch.object(session_folder, "prepare_launch") as claim, patch.object(os, "execvpe") as launch):
+            self.assertEqual(self.run_cli("exec", "--probe", "claude2", "-p", "hello"), (0, "", ""))
+        claim.assert_not_called()
+        self.assertEqual(launch.call_args.args[:2], (program, [program, "-p", "hello"]))
+        self.assertEqual(cast(dict[str, str], launch.call_args.args[2])["TMPDIR"], helper["TMPDIR"])
+
     def test_program_resolver_rejects_missing_and_non_executable_installs(self) -> None:
         program = self.home / ".local/bin/claude"
         for mode in ("missing", "not executable", "directory"):
@@ -3827,7 +3839,7 @@ class AccountsTests(unittest.TestCase):
                       patch.object(accounts, "role_account") as role,
                       patch.object(accounts, "check_codex_target") as target,
                       patch.object(remote, "local_machine", return_value=machine),
-                      patch.object(remote, "other_machine", return_value=peer),
+                      patch.object(remote, "other_machine", return_value=peer), real_exit_codes(),
                       patch.object(os, "execvpe") as launch,
                       patch.object(subprocess, "run", side_effect=[
                           subprocess.CompletedProcess[str]([], 0),
@@ -3862,11 +3874,25 @@ class AccountsTests(unittest.TestCase):
                   patch.object(accounts, "launch_shell_environment", return_value={}),
                   patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
                   patch.object(remote, "local_machine", return_value="natedev"),
-                  patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(remote, "other_machine", return_value="mac"), real_exit_codes(),
                   patch.object(subprocess, "run", side_effect=[subprocess.CompletedProcess[str]([], 0),
                       subprocess.CompletedProcess[str]([], 0, "codex-cli 0.166.0\n", ""), failure])):
                 self.assertEqual(self.run_cli("exec", "workers", "update"),
                     (1, f"natedev: codex-cli 0.166.0\nmac: {detail}\n", ""))
+
+    def test_codex_update_that_fails_on_the_mac_or_gives_no_exit_code_reports_it(self) -> None:
+        version = "codex-cli 0.166.0\n"
+        for reply, status, detail in ((answer(0, version), 0, version), (answer(7, version), 1, "update failed (exit 7)\n"),
+                                      (subprocess.CompletedProcess[str]([], 0, version), 1,
+                                       "the update result is not known; run codex update there\n")):
+            with (self.subTest(detail=detail), hidden_exit_codes(),
+                  patch.object(accounts, "launch_shell_environment", return_value={}),
+                  patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
+                  patch.object(remote, "local_machine", return_value="natedev"),
+                  patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(subprocess, "run", side_effect=[
+                      subprocess.CompletedProcess[str]([], 0), subprocess.CompletedProcess[str]([], 0, version, ""), reply])):
+                self.assertEqual(self.run_cli("exec", "workers", "update"), (status, f"natedev: {version}mac: {detail}", ""))
 
     def test_codex_update_still_updates_the_peer_after_a_local_failure(self) -> None:
         for failure, detail in ((subprocess.CompletedProcess[str]([], 9), "update failed (exit 9)"),
@@ -3875,7 +3901,7 @@ class AccountsTests(unittest.TestCase):
                   patch.object(accounts, "launch_shell_environment", return_value={}),
                   patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
                   patch.object(remote, "local_machine", return_value="natedev"),
-                  patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(remote, "other_machine", return_value="mac"), real_exit_codes(),
                   patch.object(subprocess, "run", side_effect=[failure,
                       subprocess.CompletedProcess[str]([], 0, "codex-cli 0.166.0\n")]) as run):
                 self.assertEqual(self.run_cli("exec", "codex1", "update"),
@@ -3893,7 +3919,7 @@ class AccountsTests(unittest.TestCase):
                   patch.object(accounts, "launch_shell_environment", return_value={}),
                   patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
                   patch.object(remote, "local_machine", return_value="natedev"),
-                  patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(remote, "other_machine", return_value="mac"), real_exit_codes(),
                   patch.object(subprocess, "run", side_effect=[subprocess.CompletedProcess[str]([], 0), failure,
                       subprocess.CompletedProcess[str]([], 0, "codex-cli 0.166.0\n")])):
                 self.assertEqual(self.run_cli("exec", "codex2", "update"),
@@ -9053,8 +9079,11 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"private", b"private")) as probe:
             self.assertEqual(accounts.renew_login("claude2"), accounts.LoginRenewed())
         probe.assert_called_once_with([str(accounts.SCRIPTS / "lib/py"), str(accounts.SCRIPTS / "accounts" / "accounts.py"),
-            "exec", "--probe", "claude2", "-p", "hello"], cwd="/tmp", stdin=subprocess.DEVNULL,
+            "exec", "--probe", "claude2", "-p", "hello"], cwd="/tmp", env=ANY, stdin=subprocess.DEVNULL,
             timeout=120, capture_output=True)
+        environment = cast(dict[str, str], probe.call_args.kwargs["env"])
+        self.assertEqual(environment[session_folder.HELPER_ENV], "1")
+        self.assertFalse(Path(environment["TMPDIR"]).exists())
         self.live_reads.assert_called_once_with(accounts.account_dir("claude2"))
         self.assertEqual(usage_store.latest_read_outcome(usage_store.load()["idle@example.invalid"]),
                          agent_accounts.UsageReadOutcome.OK)
@@ -9848,7 +9877,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 calls: list[tuple[staff.StaffId, str]] = []
 
                 def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
-                         why: str, run: Path) -> accounts.SessionMoveOutcome:
+                         why: str, run: Path, **_options: object) -> accounts.SessionMoveOutcome:
                     del record, why, run
                     lock_path = moves.store_file().with_name("workers_move.run.lock")
                     with lock_path.open("a") as lock:
@@ -9914,7 +9943,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 calls: list[staff.StaffId] = []
 
                 def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
-                         why: str, run: Path) -> accounts.SessionMoveOutcome:
+                         why: str, run: Path, **_options: object) -> accounts.SessionMoveOutcome:
                     del record, target_label, why, run
                     calls.append(row.id)
                     return accounts.SessionMoveRefused(row.id, "fixture worker refused")
@@ -10299,7 +10328,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
         observed: list[Path] = []
         def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
-                 why: str, run: Path) -> accounts.SessionMoveOutcome:
+                 why: str, run: Path, **_options: object) -> accounts.SessionMoveOutcome:
             del why
             self.assertEqual(record.backends[row.id].family, "codex")
             self.assertEqual((target_label, run), ("codex1", self.root / "worker-run"))

@@ -5491,8 +5491,8 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
             accounts.record_accounts_page_observation()
             restarted = accounts_page.page()
 
-        self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: fixture-worker"', page)
-        self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: fixture-worker"', restarted)
+        self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: fixture-unit/fixture-worker"', page)
+        self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: fixture-unit/fixture-worker"', restarted)
         self.assertNotIn(b'id="model-count-gpt-6.2-astra-xhigh-workers"', restarted)
 
     def test_models_table_total_tooltips_use_each_session_name_once(self) -> None:
@@ -7364,6 +7364,33 @@ window.fetch=async(path,options)=>{
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_a_live_unit_or_showrunner_offers_only_claude_models(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  for(const role of ['unit','showrunner']) members.push({id:'live-'+role,name:'live '+role,live:true,role,group:role+'s',
+   profile:'claude:opus:high',family:'claude',account:'claude1',override:true});
+  releaseMoveData();await flush();
+  const dialog=document.querySelector('[data-move-dialog]');
+  for(const role of ['unit','showrunner']){
+   document.querySelector('[data-role-toggle='+role+']').click();
+   for(const row of ['[data-pilot-role='+role+'] [data-move-profile-entry=role]','[data-profile-member=live-'+role+'] [data-move-profile-entry=change]']){
+    document.querySelector(row).click();await flush();
+    dialog.querySelector('[data-pilot-model]').click();await flush();
+    const models=dialog.querySelector('[role=listbox]').innerText;
+    if(!models.includes('opus') || models.includes('gpt-')) failures.push(row+': '+models);
+    dialog.querySelector('[data-move-cancel]').click();
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_queued_profile_row_shows_the_pending_reason(self) -> None:
         probe = r"""<script>
 (async()=>{
@@ -8444,7 +8471,7 @@ window.fetch=async(path,options)=>{
         observed = accounts.LocalRoleSessions(
             {(home, "workers"): {member.current_session: "busy" for member in workers}}, {}, (), (), (), False,
             frozenset(), models={(home, member.current_session): model for member in workers},
-            model_session_names={(home, member.current_session): member.name for member in workers})
+            model_session_names={(home, member.current_session): f"{director.name}/{member.name}" for member in workers})
         row = replace(status_row("codex1"), tool="codex", folder=str(home), roles=("workers",))
         rows, _ = accounts._count_role_sessions((row,), observed)  # pyright: ignore[reportPrivateUsage]
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, local_sessions=observed)
@@ -8469,7 +8496,7 @@ window.fetch=async(path,options)=>{
         read.assert_called_once()
         authority.assert_called_once()
         self.assertIn('id="model-count-gpt-6.2-astra-xhigh-designer" tabindex="0"'
-                      + ' aria-label="1: fixture-designer"', markup)
+                      + ' aria-label="1: fixture-director/fixture-designer"', markup)
         self.assertNotIn('id="model-count-gpt-6.2-astra-xhigh-workers"', markup)
         self.assertNotIn(stale.name, markup)
 
@@ -8503,7 +8530,7 @@ window.fetch=async(path,options)=>{
         for role in ("designer", "reviewer"):
             with self.subTest(role=role):
                 self.assertIn(f'data-model-sort="{role}"', models[0])
-                self.assertIn(f'aria-label="1: fixture-astra-{role}"', models[0])
+                self.assertIn(f'aria-label="1: fixture-director/fixture-astra-{role}"', models[0])
 
     def test_document_jobs_show_local_counts_and_names_independently_of_the_peer(self) -> None:
         models = Path(os.environ["MODELS_CONFIG_FILE"])
@@ -8639,9 +8666,9 @@ window.fetch=async(path,options)=>{
             models={(folder, designer.current_session): astra, (folder, reviewer.current_session): astra,
                     (folder, ordinary.current_session): sol,
                     **{(folder, member.current_session): non_job_model for member in (finished, unbound, *completed_jobs)}},
-            model_session_names={(folder, member.current_session): member.name for member, _ in panes_by_member},
-            document_workers={designer.current_session: accounts.DocumentJobSession("designer", designer.name),
-                              reviewer.current_session: accounts.DocumentJobSession("reviewer", reviewer.name)})
+            model_session_names={(folder, member.current_session): membership.name_with_runner(member) for member, _ in panes_by_member},
+            document_workers={designer.current_session: accounts.DocumentJobSession("designer", f"{director.name}/{designer.name}"),
+                              reviewer.current_session: accounts.DocumentJobSession("reviewer", f"{director.name}/{reviewer.name}")})
         rows = (fixture, replace(status_row("codex2"), tool="codex", roles=("spare",),
                                  role_counts=(accounts.NoRoleCount(),)))
         local_reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
@@ -8724,8 +8751,8 @@ window.fetch=async(path,options)=>{
                                            **completed_states},
             },
             document_workers={**observed.document_workers,
-                finished.current_session: accounts.DocumentJobSession("designer", finished.name),
-                unbound.current_session: accounts.DocumentJobSession("reviewer", unbound.name),
+                finished.current_session: accounts.DocumentJobSession("designer", f"{second_director.name}/{finished.name}"),
+                unbound.current_session: accounts.DocumentJobSession("reviewer", f"{second_director.name}/{unbound.name}"),
             }))
 
         for heading in ("Roles", "Models"):
@@ -8740,7 +8767,7 @@ window.fetch=async(path,options)=>{
         live_models = re.search(r'<table aria-label="Models">.*?</table>', live, re.S)
         assert live_models is not None
         self.assertIn(f'id="model-count-{sol.model}-{sol.effort}-workers" tabindex="0"'
-                      + f' aria-label="1: {ordinary.name}"', live_models[0])
+                      + f' aria-label="1: {second_director.name}/{ordinary.name}"', live_models[0])
         for member in (designer, reviewer, *completed_jobs):
             self.assertNotIn(member.name, live_models[0])
         for role in ("designer", "reviewer"):
@@ -8763,8 +8790,9 @@ window.fetch=async(path,options)=>{
         partial = render(replace(local_reading, rows=(no_worker_role, rows[1])), capacity=True)
         for role, member in (("designer", designer), ("reviewer", reviewer)):
             with self.subTest(missing_worker_role=role):
+                name = f"{director.name}/{member.name}"
                 cell = (f'id="model-count-{astra.model}-{astra.effort}-{role}" tabindex="0"'
-                        f' aria-label="1: {member.name}" data-model-sessions="{member.name}"')
+                        f' aria-label="1: {name}" data-model-sessions="{name}"')
                 self.assertTrue(cell in partial, f"The Models table omits {member.name} from {role}.")
 
         models = re.search(r'<table aria-label="Models">.*?</table>', available, re.S)
@@ -8773,15 +8801,16 @@ window.fetch=async(path,options)=>{
         for role, member, model in (("designer", designer, astra), ("reviewer", reviewer, astra),
                                     ("workers", ordinary, sol)):
             with self.subTest(finding="F004", role=role):
+                name = membership.name_with_runner(member)
                 self.assertIn(f'data-model-sort="{role}"', markup)
                 self.assertIn(f'id="model-count-{model.model}-{model.effort}-{role}" tabindex="0"'
-                              + f' aria-label="1: {member.name}" data-model-sessions="{member.name}"', markup)
+                              + f' aria-label="1: {name}" data-model-sessions="{name}"', markup)
         self.assertNotIn("held", markup.casefold())
-        non_jobs = ", ".join(sorted(member.name for member in (finished, unbound)))
+        non_jobs = ", ".join(sorted(f"{second_director.name}/{member.name}" for member in (finished, unbound)))
         self.assertIn(f'aria-label="2: {non_jobs}"', markup)
         for role in ("designer", "reviewer"):
             self.assertNotIn(f'id="model-count-{non_job_model.model}-{non_job_model.effort}-{role}"', markup)
-        self.assertIn(f"1 paused ({reviewer.name})", available)
+        self.assertIn(f"1 paused ({director.name}/{reviewer.name})", available)
         for role in ("designer", "reviewer"):
             address = "design_reviewer" if source.startswith("roles.") and role == "reviewer" else role
             setting = source.format(role=address)
