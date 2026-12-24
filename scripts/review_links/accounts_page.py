@@ -4045,6 +4045,11 @@ function profileDisplay(profile,compact=pilotEntry?.live){
  values[1]=profileModelLabel(family,model,compact);
  return values.filter(Boolean);
 }
+// The account, model and effort. The program shows without an account, or when the caller asks for it.
+function profileLine(profile,account,compact=pilotEntry?.live,program=false){
+ const [family,...setting]=profileDisplay(profile,compact);
+ return [program || !account ? family : '',account,...setting].filter(Boolean).join(' · ');
+}
 const openProfileRoles=new Set();
 try{
  for(const role of JSON.parse(sessionStorage.getItem('accounts-open-roles') || '[]')) openProfileRoles.add(role);
@@ -4281,8 +4286,7 @@ function configurePilotMove(button,accountRole){
   'Move '+(member?.name ?? role.name);
  const current=moveForm.querySelector('[data-move-current]');
  current.hidden=false;
- const [familyName,model,effort]=profileDisplay(profile);
- current.textContent='Current · '+[account || familyName,model,effort].join(' · ');
+ current.textContent='Current · '+profileLine(profile,account);
  pilotFields.hidden=entry==='remove';pilotFields.disabled=pilotFields.hidden;
  const targetFamily=member?.live ? nextFamily || family : pilotAccountFamily(target) ?? nextFamily;
  if(targetFamily===nextFamily) selectPilotModel(nextModel,nextEffort);
@@ -4630,9 +4634,12 @@ function moveMemberRow(member,state=''){
  }
  const values=document.createElement('div');
  values.className='move-row-values';
+ const compact=state ? moveEndpoint.members.some(row=>row.id===member.member_id && row.live) : pilotEntry.live;
+ const programs=new Set([member.actual_profile,member.desired_profile].filter(Boolean).map(profile=>profile.split(':')[0]));
+ const line=(profile,account)=>profileLine(profile,account,compact,programs.size>1);
  for(const [label,value] of [
-  [state==='proved' ? 'Before move' : 'Current', [member.actual_profile,member.actual_account].filter(Boolean).join(' · ')],
-  [member.next_job ? 'Next job' : 'Destination', [member.desired_profile,member.desired_account].filter(Boolean).join(' · ')],
+  [state==='proved' ? 'Before move' : 'Current',line(member.actual_profile,member.actual_account)],
+  [member.next_job ? 'Next job' : 'Destination',line(member.desired_profile,member.desired_account)],
   ['Source',moveProfileSource(member.source)],['Reason',refused ? '' : member.reason],
  ]){
   if(value===undefined || value===null || value==='') continue;
