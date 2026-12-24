@@ -382,9 +382,12 @@ def _previous_setting(stem: str, settings: dict[str, conf.Setting], key: str) ->
 
 
 def _saved_setting_text(source: str, stem: str, key: str, value: str) -> str:
-    settings = conf.settings(source)
+    settings = conf.named_settings(source)
     current = settings.get(key)
     previous = _previous_setting(stem, settings, key)
+    if current is None and conf.has_sections(source):
+        # A row that main removed has no section to go back to.
+        return source
     if previous is None:
         return replace_value(source, current.line, value) if current else append_setting(source, key, value)
     # An earlier restore can leave the current AWS key without its limit.
@@ -412,12 +415,12 @@ def publish_setting_text(head: str, local: str, change: WaitingChange) -> str:
     if cli_tier_key(change.stem, change.key):
         return cli_tier_text(head, change.key, change.value, change.action)
     text = _saved_setting_text(head, change.stem, change.key, change.value)
-    local_setting = conf.settings(local).get(change.key)
+    local_setting = conf.named_settings(local).get(change.key)
     if local_setting is None or local_setting.value != change.value:
         return text
     lines = text.splitlines(keepends=True)
     local_line = local.splitlines(keepends=True)[local_setting.line]
-    _replay_inline_comment(lines, conf.settings(text).get(change.key), local_line, change.value)
+    _replay_inline_comment(lines, conf.named_settings(text).get(change.key), local_line, change.value)
     return "".join(lines)
 
 
@@ -478,7 +481,7 @@ def tree_text(checkout: Path, commit: str, path: str) -> str | None:
 
 
 def tree_value(checkout: Path, commit: str, stem: str, key: str) -> str | None:
-    setting = conf.settings(tree_text(checkout, commit, f"config/{stem}.conf") or "").get(key)
+    setting = conf.named_settings(tree_text(checkout, commit, f"config/{stem}.conf") or "").get(key)
     return setting.value if setting else None
 
 

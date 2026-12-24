@@ -6,21 +6,25 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qsl, urlsplit
 
+from scripts.alerts import registry, switch
 from scripts.build_queue import admission_state, admission_wire, kill_action, limits_view
 from scripts.buildlog import store
 from scripts.for_you.action import ActionNotFound, ActionStore
-from scripts.lib import conf
-from scripts.production import change_review, list_exchange, list_records, queue_order, staff, the_list, update_registration
+from scripts.lib import autocompact, conf, live_settings, models_registry, user_zone
+from scripts.production import change_review, list_exchange, list_records, pause_tree, producer_map, queue_order, staff, the_list, update_registration
 from scripts.review_links import (
-    answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger, image_store, images,
-    list_page, list_question_delivery, moved_saves, new_item, new_item_dialog, org_chart, question_record, review_actions, review_events, review_items, review_link, review_page,
-    review_submissions, send_hold, serve, studio_page, unapplied_saves,
+    accounts_page, alerts_page, answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger,
+    image_store, images, list_page, list_question_delivery, moved_saves, new_item, new_item_dialog, org_chart, pause_actions, question_record,
+    review_actions, review_events, review_items, review_link, review_page, review_save_bug, review_submissions, send_hold, serve,
+    settings_page, settings_zone, studio_page, unapplied_saves,
 )
+from scripts.whoami import agent_accounts
+from scripts.whoami.note_file import InvalidAccountLabel
 from scripts.review_links.send_hold import Done as Done, NotDone as NotDone, Partly as Partly, Receipt as Receipt
 
 
@@ -45,15 +49,29 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
                 and feedback.recipient_id(note.keeper) == note.producer):
             return Done(note.reply(), kept=True)
         return Partly("not-applied")
+    pictures = any(key.lower() == send_hold.PICTURES_HEADER.lower() for key in headers)
     if route.path in serve.NEW_ITEM_PATHS or route.path == serve.QUEUE_MOVE_PATH:
         payload = cast(dict[str, object], json.loads(body))
         request = str(payload.get("request_id", send_hold.action_id(request_id)))
-        return _build_move(request) if route.path == serve.QUEUE_MOVE_PATH else _filing(root, request)
+        return _build_move(request) if route.path == serve.QUEUE_MOVE_PATH else _filing(root, request, pictures=pictures)
     if route.path == studio_page.PAGE_PATH and route.query == list_page.DELIVERED_SEEN_QUERY:
         keys = cast(dict[str, list[str]], json.loads(body))["keys"]
         missing = console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, frozenset(keys))
         return NotDone() if missing else Done({})
+    if route.path == pause_actions.PATH:
+        return _pause(pause_actions.Request.read(cast(object, json.loads(body))))
     fields = dict(parse_qsl(body.decode(), keep_blank_values=True))
+    if route.path == review_page.SAVE_FAILURE_PATH:
+        return _review(root, fields.get("failure_attempt", ""), card=fields.get("row", ""))
+    if route.path == settings_page.PAGE_PATH:
+        preference = _preference(root, fields)
+        if isinstance(preference, Done):
+            settings_page.sync_folder(root)
+        return preference
+    if route.path == alerts_page.PAGE_PATH:
+        return _alert(fields)
+    if route.path == accounts_page.PAGE_PATH:
+        return _account(root, fields)
     if route.path == kill_action.PATH:
         result = kill_action.KillActions(root).receipt(fields["reference"], int(fields["kill_number"]))
         return NotDone() if isinstance(result, kill_action.NoStopRoute) else Done({"result": result})
@@ -95,7 +113,7 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     if route.path == console_tune.PAGE_PATH:
         return _setting(fields)
     if route.path == images.PAGE_PATH:
-        return _picture(root, fields)
+        return _picture(root, fields, pictures=pictures)
     if route.path in serve.CARD_SAVE_PATHS:
         header = review_page.SAVE_ATTEMPT_HEADER.lower()
         attempt = next((value for key, value in headers.items() if key.lower() == header), send_hold.action_id(request_id))
@@ -119,7 +137,7 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
             notice = the_list.feedback_requests(item).get(fields["request"])
             if notice is not None and notice.action == "park" and notice.state != "sent":
                 return Partly("owner-message")
-        outcome = _review(root, attempt)
+        outcome = _review(root, attempt, path=route.path)
         if fields.get("row", "").startswith(("question/", "submission/question/")) and fields.get("outcome") in ("question", "answer"):
             notice = _conversation(root, fields["row"], attempt)
             if isinstance(notice, Partly) or isinstance(outcome, NotDone):
@@ -302,7 +320,7 @@ def _conversation_item(root: Path, row: list_records.ScannedListRow, attempt: st
     return NotDone()
 
 
-def _review(root: Path, attempt: str) -> Receipt:
+def _review(root: Path, attempt: str, *, card: str = "", path: str = "") -> Receipt:
     if not re.fullmatch("[0-9a-f]{32}", attempt):
         return NotDone()
     attempts = serve.ReviewSaveAttempts(root / serve.REVIEW_SAVE_ATTEMPTS_FOLDER)
@@ -311,8 +329,11 @@ def _review(root: Path, attempt: str) -> Receipt:
     if not isinstance(saved, (serve.ReservedResponseSave, serve.SavedReviewAttempt)):
         return NotDone()
     receipt = saved.confirmed_save() if isinstance(saved, serve.ReservedResponseSave) else saved
+    target = receipt.response_delivery
+    if isinstance(target, serve.ResponseFeedbackDeliveryTarget):
+        if card and target.card_key != card:
+            return NotDone()
     if isinstance(receipt.delivery_outcome, (serve.ReviewDeliveryInProgress, serve.ReviewDeliveryFailure)):
-        target = receipt.response_delivery
         if isinstance(target, serve.ReviewDeliveryRetryAbsent) or not isinstance(receipt.delivery_id, str):
             return Partly("owner-message")
         status = change_page.DeliveryStatus(root)
@@ -327,6 +348,9 @@ def _review(root: Path, attempt: str) -> Receipt:
                     return NotDone()
             return Partly("owner-message")
         receipt = receipt.with_delivery_result(outcome, receipt.delivery_outcome.failure_attempt)
+    if path and isinstance(target, serve.ResponseFeedbackDeliveryTarget):
+        page = review_save_bug.SavePage.STUDIO if path == list_page.STUDIO_CARD_PATH else review_save_bug.SavePage.REVIEW
+        serve.ReviewLinksHandler.clear_review_save_fault(page)
     return Done({"outcome": "saved", **receipt.reply_fields()})
 
 
@@ -530,7 +554,7 @@ def _build_move(request: str) -> Receipt:
     return Done(response)
 
 
-def _filing(root: Path, request: str) -> Receipt:
+def _filing(root: Path, request: str, *, pictures: bool = False) -> Receipt:
     folder = review_submissions._request_folder(request)  # pyright: ignore[reportPrivateUsage]
     filing = review_submissions._draft_filing(folder, repair_index=False)  # pyright: ignore[reportPrivateUsage]
     if isinstance(filing, review_submissions.NativeDraftAwaitingReceipt):
@@ -584,7 +608,11 @@ def _filing(root: Path, request: str) -> Receipt:
             assignment = submission.details.assignment
             if isinstance(assignment, new_item_dialog.ChosenAssignee) and assignment.id != submission.owner:
                 return Partly("assignee-message")
-    return Done({"id": saved.id, "key": review_items.submission_review_key(submission)})
+    reply: dict[str, object] = {"id": saved.id, "key": review_items.submission_review_key(submission), "reply_owner": submission.owner,
+                                **review_actions.submission_list_receipt(submission, staff.snapshot())}
+    if pictures:
+        reply["picture_submission"] = submission.key
+    return Done(reply)
 
 
 def _deleted(root: Path, identity: str) -> Receipt:
@@ -593,7 +621,7 @@ def _deleted(root: Path, identity: str) -> Receipt:
     return Done({"state": "saved", "delivery_pending": False})
 
 
-def _picture(root: Path, fields: dict[str, str]) -> Receipt:
+def _picture(root: Path, fields: dict[str, str], *, pictures: bool = False) -> Receipt:
     action, identity = fields["action"], fields["image"]
     if not image_store.IDENTITY.fullmatch(identity):
         return NotDone()
@@ -632,7 +660,7 @@ def _picture(root: Path, fields: dict[str, str]) -> Receipt:
             continue
         if image_store.answer_needs_delivery(answer):
             return Partly("owner-message")
-        return Done({"state": "done"})
+        return Done({"state": "done", "picture_answer": key} if pictures else {"state": "done"})
     return NotDone()
 
 
@@ -666,3 +694,97 @@ def _setting(fields: dict[str, str]) -> Receipt:
         expected = format(checked, "f")
         live = conf.read(setting.document).text(key)
     return Done({"state": "saved", "live_value": live}) if live == expected else NotDone()
+
+
+def _preference(root: Path, fields: dict[str, str]) -> Receipt:
+    if "theme" in fields:
+        theme = settings_page.theme(root)
+        return Done({"theme": theme.value}) if isinstance(theme, settings_page.Theme) and theme == fields["theme"] else NotDone()
+    if "studio-closed" in fields:
+        shown = settings_page.studio_shows_closed(root)
+        return Done({"show_closed": shown}) if fields["studio-closed"] == ("on" if shown else "off") else NotDone()
+    if "seconds" in fields:
+        config = conf.read("review_links")
+        seconds = settings_page.undo_seconds(root, config)
+        if str(seconds) != fields["seconds"]:
+            return NotDone()
+        receipt = settings_page.UNDO_TIME.read(root)
+        if isinstance(receipt, settings_page.UndoReceipt) and receipt.current == seconds:
+            saved = settings_page.saved_time(receipt, settings_page.undo_range(config), config)
+            return Done({**saved, "processing_seconds": 0})
+        return Done({"seconds": seconds, "previous": seconds, "remaining_seconds": 0, "hold": "", "processing_seconds": 0})
+    if "zone" in fields and user_zone.configured_zone_name() == fields["zone"]:
+        name = fields["zone"]
+        change = settings_page.ZONE_UNDO.read(root)
+        if not isinstance(change, settings_page.UndoReceipt) or change.current != name or not change.previous:
+            return NotDone()
+        previous, hold, remaining, reason = change.previous, change.undo_id, change.remaining_seconds(), change.reason
+        now = datetime.now(UTC)
+        return Done({"zone": name, "label": settings_zone.clock_label(name, now), "previous": previous,
+                     "previous_label": settings_zone.clock_label(previous, now), "hold": hold,
+                     "remaining_seconds": remaining, "reason": reason, "processing_seconds": 0})
+    return NotDone()
+
+
+def _alert(fields: dict[str, str]) -> Receipt:
+    alert = next((row for row in registry.alerts() if str(row.number) == fields.get("alert")), None)
+    if alert is None:
+        return NotDone()
+    if "switch" in fields:
+        enabled = alerts_page.switch_state(alert, switch.switched_off(), alerts_page.own_settings())
+        if enabled is not None and fields["switch"] == ("on" if enabled else "off"):
+            return Done({"switch": fields["switch"]})
+    elif "duty" in fields:
+        receiver = staff.duty_holder(staff.snapshot(), staff.Duty(fields["duty"]))
+        if isinstance(receiver, staff.StaffRow) and receiver.id == fields.get("recipient"):
+            return Done({"receiver": receiver.name})
+    return NotDone()
+
+
+def _account(root: Path, fields: dict[str, str]) -> Receipt:
+    if "key" in fields:
+        if conf.read("statusline").values().get(fields["key"]) == fields["value"]:
+            return Done({"state": "saved"})
+    elif "credit_account" in fields:
+        label = fields["credit_account"]
+        account = live_settings.credit_use_account(label)
+        if isinstance(account, InvalidAccountLabel):
+            return NotDone()
+        credits = (agent_accounts.claude_credits_setting(label) if account.tool == "claude"
+                   else agent_accounts.codex_credits_setting(label))
+        if fields["credit_use"] == ("on" if isinstance(credits, agent_accounts.CreditsOn) else "off"):
+            return Done({"state": "saved"})
+    elif "quota_account" in fields:
+        receipt = accounts_page.cleared_quotas(accounts_page.quota_state(root)).get(fields["quota_account"])
+        if (receipt and (receipt["level"] == fields["quota_level"] or receipt["level"] is accounts_page.QuotaLevel.URGENT)
+                and accounts_page.quota_alert_settings().same_weekly_window(receipt["reset"], fields["quota_reset"])):
+            return Done({"state": "saved"})
+    elif "context_role" in fields:
+        role = fields["context_role"]
+        if role not in models_registry.COMPACT_ROLES:
+            return NotDone()
+        windows = accounts_page.RoleContextWindows.from_registry(models_registry.RegistryReadSnapshot.read().text)
+        window = windows.windows.get(role, 0)
+        if fields["context_tokens"] == (str(window - accounts_page.CONTEXT_RESERVE) if window else autocompact.AUTO):
+            return Done({"state": "saved", "window": window, "notice": accounts_page.context_notice(role, window)})
+    return NotDone()
+
+
+def _pause(request: pause_actions.Request) -> Receipt:
+    record = staff.snapshot()
+    root = record.by_id(staff.StaffId(request.target))
+    if root is None:
+        return NotDone()
+    mapping = producer_map.read_rows()
+    rows = pause_tree.tree(root, record, mapping)
+    if request.verb == "resume" and root.id in pause_tree.paused_descendants(record, mapping):
+        rows = (root,)
+    members = {row.id: pause_tree.can_run(row) for row in rows if not isinstance(row.exited, staff.Exited)}
+    if not members or any(isinstance(row.resume_pending, staff.ResumePending) for row in rows):
+        return NotDone()
+    if any(running != (request.verb == "resume") for running in members.values()):
+        return NotDone()
+    if request.verb == "pause" and any(row.id in members and not pause_actions.workers_stopped(row, record)
+                                       for row in rows):
+        return NotDone()
+    return Done({"state": "done", "members": members})

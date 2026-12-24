@@ -24,9 +24,10 @@ from scripts.lib.process_group import send_process_group
 from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.accounts import accounts
 from scripts.agents.test_support import ShutdownTestCase
-from scripts.lib import relaunch, session_folder
+from scripts.lib import relaunch, relaunch_command, session_folder
 from scripts.lib.state_home_test_support import isolate_state_home
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 from scripts.production import staff, worker
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.lib.resume_message import AccountMove, ResumeWorkers, resume_message
@@ -46,11 +47,6 @@ class RelaunchObservation(TypedDict):
     cwd: str
     marker: str
     removed: bool
-
-
-class FinishedChild:
-    def wait(self) -> int:
-        return 23
 
 
 class UnitResumeCommandTests(StaffTestCase):
@@ -137,10 +133,12 @@ class RelaunchTests(ShutdownTestCase):
         self.environment = {"HOME": str(self.root), "PATH": os.defpath, "SHUTDOWN_STATE_DIR": str(self.state),
                             session_folder.ROOT_ENV: str(self.root / "session")}
 
-    def start(self, child: str) -> ManagedProcess[str]:
+    def start(self, *command: str, verb: str = "run", environment: dict[str, str] | None = None) -> ManagedProcess[str]:
+        """Start a relaunch of this command. One word is the text of a Python child."""
+        child = command if len(command) > 1 else (sys.executable, "-c", *command)
         process = self.enterContext(launch_process(
-            with_default_sigint([sys.executable, str(SUPERVISOR), "run", "--", sys.executable, "-c", child]),
-            cwd=self.root, env={**self.environment, "REMOVE_ON_RELAUNCH": "old"},
+            with_default_sigint([sys.executable, str(SUPERVISOR), verb, "--", *child]),
+            cwd=self.root, env={**self.environment, "REMOVE_ON_RELAUNCH": "old", **(environment or {})},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True,
         ))
@@ -305,14 +303,15 @@ class RelaunchTests(ShutdownTestCase):
         with (patch.dict(os.environ, {"HOME": str(self.root),
                   "SHUTDOWN_STATE_DIR": str(self.state), "PRESERVED_MARKER": "keep",
                   "SESSION_TEMP_ROOT": str(session_root)}, clear=True),
-              patch.object(subprocess, "Popen", return_value=FinishedChild()) as launch):
-            self.assertEqual(relaunch.run(["claude", "--resume", "conversation-id"]), 23)
+              patch.object(os, "set_inheritable"), patch.object(os, "execvpe", side_effect=SystemExit) as launch):
+            with self.assertRaises(SystemExit):
+                relaunch.start(["claude", "--resume", "conversation-id"])
             self.assertNotIn("RELAUNCH_SUPERVISED", os.environ)
         launch.assert_called_once()
-        command = cast(list[str], launch.call_args.args[0])
+        command = cast(list[str], launch.call_args.args[1])
         self.assertEqual(command[:4], [sys.executable, str(Path(accounts.__file__).resolve()),
                                       "exec-prepared", "claude"])
-        environment = cast(dict[str, str], launch.call_args.kwargs["env"])
+        environment = cast(dict[str, str], launch.call_args.args[2])
         with (patch.dict(os.environ, environment, clear=True),
               patch.object(os, "execvpe") as execute):
             _ = accounts.main(command[2:])
@@ -458,6 +457,20 @@ class RelaunchTests(ShutdownTestCase):
         self.assertEqual(restored["CLAUDE_CODE_REMOTE_MEMORY_DIR"], environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"])
         self.assertEqual(restored["ENABLE_TOOL_SEARCH"], "true")
 
+    def test_the_start_selects_the_mode_and_a_saved_normal_mode_adds_no_variable(self) -> None:
+        from scripts.agents import code_mode, pane_record
+        from scripts.production import session_staff
+
+        for saved, start, expected in (("0", "", ""), ("0", "1", "1"), ("1", "", "1")):
+            with self.subTest(saved=saved, start=start):
+                entry = pane_record.launch("w1:p2", "session", str(self.root), {code_mode.CODE_MODE_ENV: saved}, ["claude"])
+                environment = {"HERDR_ENV": "1", "HERDR_PANE_ID": "w1:p2", "RELAUNCH_PROMPT_DELIVERY": "pane",
+                               **({code_mode.CODE_MODE_ENV: start} if start else {})}
+                with (patch.object(pane_record, "matching_launch", return_value=entry),
+                      patch.object(session_staff, "record_membership", return_value=entry)):
+                    _, restored = relaunch.restored_launch(["claude", "--resume", "session"], environment)
+                self.assertEqual(restored.get(code_mode.CODE_MODE_ENV, ""), expected)
+
     def test_pane_delivery_does_not_add_a_second_prompt(self) -> None:
         from scripts.agents import pane_record
         from scripts.production import session_staff
@@ -513,6 +526,86 @@ class RelaunchTests(ShutdownTestCase):
         self.assertEqual(observed["cwd"], str(new))
         self.assertFalse(request.exists())
         self.assertFalse(os.path.lexists(old))
+
+    def test_the_wait_for_a_child_keeps_to_the_memory_limit(self) -> None:
+        process = self.start(self.waiting_child())
+        self.wait_for_file(self.root / "ready", process)
+        with sampled(process.pid) as peak:
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            while not peak.samples and time.monotonic() < deadline:
+                time.sleep(0.01)
+        assert_waiter_memory(self, peak, "relaunch wait")
+        command = Path(f"/proc/{process.pid}/cmdline").read_bytes().decode().split("\0")
+        self.assertTrue(relaunch_command.is_relaunch_wait(command))
+        self.assertEqual(relaunch_command.relaunch_command(command)[1:4], [str(SUPERVISOR.resolve()), "run", "--"])
+        (self.root / "release").touch()
+        _, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((process.returncode, errors), (7, ""))
+
+    def test_the_child_gets_the_environment_and_signals_of_a_start_with_no_shell(self) -> None:
+        startup = self.root / "bash-env"
+        _ = startup.write_text(f"touch {self.root}/bash-env-ran\n")
+        environment = {"BASH_ENV": str(startup), "BASH_FUNC_shopt%%": "() { :; }", "BASH_FUNC_exec%%": "() { exit 9; }",
+                       "SHLVL": "3", "_": "/fixture/program", "OLDPWD": "/fixture", "LINES": "7", "COLUMNS": "11",
+                       "IFS": "x", "SHELLOPTS": "xtrace", "odd.name": "kept", "EMPTY": ""}
+        child = ("import json,os; from pathlib import Path\n"
+                 "states = [line for line in Path('/proc/self/status').read_text().splitlines()"
+                 " if line.startswith(('SigBlk', 'SigIgn', 'SigCgt'))]\n"
+                 "files = [name for name in os.listdir('/proc/self/fd') if int(name) > 2"
+                 " and os.path.exists('/proc/self/fd/' + name)]\n"
+                 "print(json.dumps([dict(os.environ), states, files]))")
+        observed: list[object] = []
+        for verb in ("start", "run"):
+            stdout, errors = self.start(child, verb=verb, environment=environment).communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(errors, "")
+            observed.append(cast(object, json.loads(stdout)))
+        self.assertEqual(observed[1], observed[0])
+        child_environment = cast(tuple[dict[str, str], object, object], observed[1])[0]
+        self.assertEqual({name: child_environment.get(name) for name in environment}, environment)
+        self.assertFalse((self.root / "bash-env-ran").exists())
+
+    def test_a_restart_keeps_the_shell_level(self) -> None:
+        process = self.start(self.waiting_child(), environment={"SHLVL": "3"})
+        self.wait_for_file(self.root / "ready", process)
+        request = self.request(process.pid)
+        saved = cast(relaunch.RelaunchRequest, json.loads(request.read_text()))
+        saved["argv"] = [sys.executable, "-c",
+                         "import os; print(sorted((k, v) for k, v in os.environ.items() if k.startswith(('SHLVL', 'RELAUNCH_'))))"]
+        _ = request.write_text(json.dumps(saved))
+        (self.root / "release").touch()
+        stdout, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((process.returncode, errors), (0, ""))
+        self.assertIn(str([("RELAUNCH_MARKER", "new account"), ("RELAUNCH_SUPERVISED", "1"), ("SHLVL", "3")]), stdout)
+
+    def test_a_signal_or_a_failed_start_of_the_child_gives_the_exit_code(self) -> None:
+        for number in (signal.SIGKILL, signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=number.name):
+                process = self.start(f"import os,signal; signal.signal({int(signal.SIGINT)}, signal.SIG_DFL); os.kill(os.getpid(), {int(number)})")
+                self.assertEqual(process.communicate(timeout=TEST_HANG_GUARD_SECS), ("", ""))
+                self.assertEqual(process.returncode, 128 + number)
+        with self.subTest("missing program"):
+            process = self.start("/fixture/missing-program", "argument")
+            stdout, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual((process.returncode, stdout), (1, ""))
+            self.assertRegex(errors, r"\Acould not start child: .*No such file or directory.*\n\Z")
+
+    def test_a_stopped_group_continues_to_the_end_of_the_child(self) -> None:
+        process = self.start(self.waiting_child())
+        self.wait_for_file(self.root / "ready", process)
+        send_process_group(process.pid, signal.SIGSTOP)
+        (self.root / "release").touch()
+        send_process_group(process.pid, signal.SIGCONT)
+        _, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((process.returncode, errors), (7, ""))
+
+    def test_claude_is_the_direct_child_of_the_wait(self) -> None:
+        program = self.root / ".local/bin/claude"
+        program.parent.mkdir(parents=True)
+        _ = program.write_text(f"#!{sys.executable}\nimport os\nprint(os.getppid(), os.getpgrp())\n")
+        program.chmod(0o700)
+        process = self.start("claude", "--version")
+        stdout, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((process.returncode, stdout.split()), (0, [str(process.pid)] * 2), errors)
 
     def test_hold_keeps_supervisor_alive_until_a_late_request_arrives(self) -> None:
         process = self.start(self.waiting_child())

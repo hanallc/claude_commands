@@ -127,6 +127,9 @@ A fixed-rule refusal also gives the model feedback, so one edit can fix all find
 The sentence count reads a quoted screen text as one word, so a "?" inside the quote ends no sentence.
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
 A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
+An `ask` draft gets one refusal too. That refusal names the findings of the question, each choice answer, `--then`, `--stops` and the command limit.
+For a choice, it also names a different Needs me sentence on the item.
+When a new `ask` repeats a what, why or stops text of an earlier ask on the item, the model gives no finding on that text. New words get the review one time.
 Review answers use the saved item and exchange as the draft identity.
 Image captions, change text, nightly candidates, and For You decision text also use the shared check.
 The image caption check covers the title, Look for lines, picture names, and all three review answers together.
@@ -134,8 +137,16 @@ Only the linked List number can appear in the caption.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
-With the new model, a waiting Task has no Blocked mark. The link gives the reason.
-For other types and the old model, an open After link sets Blocked. The end of the wait clears it.
+With the new model, an After link changes no mark. Blocked means that the next step names work without an item.
+A new After link to an open item moves a Working item to place 1 in its owner's queue.
+The List clears the work group. This rule includes Tasks.
+The page and `update --blocked-by 531:Delivered` use the same rule.
+An explicit Working state in the update keeps a Working Bug in that state.
+A link to a completed item leaves the state unchanged. A Question keeps its state.
+A waiting Task stays Queued when its type changes.
+A change to Task removes Blocked only when links alone explain the mark.
+If the same edit changes the next step and keeps Blocked, the mark stays.
+With the old model, an open After link can set Blocked. The end of the wait clears it.
 The old model starts an item when only completed After links hold it.
 A start delay sends that item to Scheduled. Both models clear the delay when the last After link goes.
 
@@ -149,14 +160,22 @@ The new model omits unchanged `blocked_by` values from the update log.
 A move to Queued at the end of the wait keeps that end until the List saves the notice.
 Removing the last open dependency also ends the wait in the same write.
 
-- A Queued Task starts at once. A start delay sends it to Scheduled.
+- An item loses Blocked when After links alone explain the mark. Its owner gets the notice.
+- When the next step names other work, a Queued item keeps Blocked and gets no notice until its owner removes the mark.
+- A Queued Task without Blocked starts at once. A start delay sends it to Scheduled.
+  With a `not_before` time and a start delay, it starts at the later time. The start clears both.
+- If the links remain, the scheduled job checks the Task after the owner removes Blocked.
+  The job moves the Task to Scheduled for a future `not_before` time. Otherwise it starts the Task at once.
+  The job clears `not_before` in both cases.
+- If the owner removes the last link while Blocked remains, the Task stays Queued.
+  The owner removes Blocked and starts the Task like other Queued work.
 - Other Queued items keep their places.
-- A Working item with the wait mark moves to the end of its owner's queue.
+- A Working item with Blocked moves to the end of its owner's queue.
 - A New item stays New and gets no message.
 
-For other types, the List adds the delay to the time of the change and saves the result in `not_before`.
+When an item does not start, the List adds the delay to the time of the change. It saves the later of that time and `not_before` in `not_before`.
 It clears `start_delay_hours`.
-**Work on now** clears Paused and the wait mark. A later end leaves the item Working.
+**Work on now** clears Paused and Blocked. A later end leaves the item Working.
 
 The List saves a `follower-start` notice with the result and then sends it to the owner.
 A missing owner prevents the notice. A hold prevents it only if the item stays Queued.
@@ -309,7 +328,7 @@ A title states the work to do. A Bug title states the fix.
 An Enhancement title states the new ability. Put results and details in the status.
 The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
 New item makes the title from the first line with words.
-The page accepts up to 40,000 characters by default (`new_item.max_words_chars`).
+New item saves the full text. The byte limit applies to the whole request.
 The title limit is 100 characters for a Question and 120 for other types.
 If the line exceeds the limit, the List ends the title at a full word and adds an ellipsis.
 If no word fits, the List cuts the first word. The limit includes the ellipsis.
@@ -675,6 +694,16 @@ No command changes these settings in this release.
   A repeat of a night report creates no second item. The ledger and its review file stay read only.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 
+At cutover, `cutover_plan.plan_changes` removes Blocked from Queued items when After links alone explain it.
+This includes items that the cutover moves from Scheduled to Queued.
+Every dependency must have the After condition.
+An Updated entry with Blocked and `next_step` since the mark began identifies other work.
+The List keeps the mark for that work. It keeps all links and other marks.
+For `LINK_MARK`, the log records the remaining marks, the cutover time and the source.
+The cutover report lists these items in number order under **Items that lose Blocked**.
+Each line gives the number, title, After links and next step.
+An empty section or next step reads **None.**
+
 The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
@@ -687,9 +716,9 @@ If the queue finds no item for unfinished work, it records the reference as word
 
 `reserve_numbers` reserves consecutive List numbers without creating items.
 `add` accepts a `ReservedNumber` once. Unused numbers stay empty.
-`wait_after` saves all After links together. A link leaves a Queued item in its queue without a Blocked mark.
+`wait_after` saves all After links together. A link leaves a Queued item in its queue and keeps its marks.
 It rejects circles. A repeat adds no log entry.
-A Queued item with only After links stays Queued when the last linked item finishes. In the new model, a Task starts then.
+A Queued item with only After links stays Queued when the last linked item finishes. In the new model, a Task without Blocked can start then.
 For work without an item, it adds the words to the next step, marks the item Blocked and logs the change.
 
 `end_queue_row` saves the Queue done entry and the item change together.
@@ -740,7 +769,7 @@ A refused start keeps the old flag. A failed flag save leaves the item Working.
 A retry of the same request reuses the start notice. The producer receives any words in the text box.
 A New item with a design choice shows **Mockup first** and **No mockup** above the text box.
 The filled chip shows the current choice. Select the other chip to change it. The setting disappears when work starts.
-**Work on now** clears Paused and the wait mark. A priority start keeps **Mark read** available.
+**Work on now** clears Paused and Blocked. A priority start keeps **Mark read** available.
 The other page actions mark what nate saw as read.
 The List saves Working and one pending start message together without a readiness check.
 Both start buttons replace a retired ETA with No ETA yet.
@@ -907,8 +936,10 @@ An empty sequence leaves the Plan **New**.
 For each item, including Delivered and Closed items, `make_plan` sets `part_of`.
 In the same save, it removes any After link to the Plan and records the reason in the item log.
 It keeps all other links. It clears the start delay if it removes the last After link.
-It clears the Blocked mark only if the item waited for the Plan and all remaining links are After links to Delivered or Closed items.
-The item keeps its state. The conversion starts no work and sends no message to the item owner.
+When the Plan ends the last wait, an item loses Blocked only when After links alone explain the mark.
+A Working item that waited for the Plan moves to the end of the owner's queue when the wait ends.
+A Question keeps its state. The log records state and mark changes in an Updated entry before the removal note.
+The conversion starts no work and sends no message to the item owner.
 The final save sets the Plan to **Queued** and records the request and time in the log.
 A Queued Plan takes no place in the owner's queue. `plan_state.counted` calculates the state that the List shows.
 After a stop, repeat the same request with the same sequence.
@@ -953,7 +984,7 @@ The result lists each item and its outcome.
 It reports unreadable lines, missing or repeated numbers, unresolved owners and problems with After entries to the producer.
 The first line with a repeated number controls its item.
 If any After title has no unique match, the approval saves all After entries as text without links.
-The item stays Blocked until the producer corrects the dependency.
+The next step names the missing work. The owner removes Blocked after the producer corrects the dependency.
 
 After a failure, repeat the request to finish the approval.
 The first log entry identifies items that this revision created.
@@ -1015,6 +1046,16 @@ It skips unreadable records. An unreadable root or List folder stops the read.
 Each summary includes the step, Plan membership, delivery within a Plan, Plan approval, design, earliest start time and tags.
 It identifies Questions even when an older item has no recorded type.
 One read for several owners groups items by owner and calculates the links and counted Plan states once.
+
+With the new model, Rank follows Owner on the List page.
+Rank shows the place of a Queued item in its owner's queue. A Plan has no rank.
+The page uses the summaries from the same scan. It reads an order file only for an owner with Queued work.
+An unreadable order file leaves that owner's ranks empty. The page still shows readiness.
+Both sort directions put empty ranks last and sort equal ranks by owner name from A to Z.
+
+For Queued items except Plans, the page shows Ready or the reasons for a wait below the state.
+The page omits reasons that the marks already show. An item with no owner shows No owner.
+A start delay replaces the After reason with the delay and the items that must finish.
 
 With the new model, the org chart uses the same rows for each count and the open queue.
 It shows Working, Queued, Scheduled and New in order. A Plan has no queue place.

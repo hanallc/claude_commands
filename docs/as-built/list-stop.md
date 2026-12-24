@@ -24,7 +24,7 @@ An operation opens the locks read only, so a read-only sandbox also waits in a s
 Another refusal of the state folder, such as no permission, runs the function without admission.
 The List tools put it on `main`. Long programs, such as the merge, the land queue and shutdown, put it on each List writer
 that they call: the change review writers, `file_blocking`, the proposal writers and the List ownership moves.
-The New item command does not hold admission while it sends to the page server. It follows a held send to its result.
+The New item command does not hold admission while it sends to the page server. In a stop, it follows a held send to its result.
 During the drain or a stop, `fire-scheduled` sends nothing and exits with status 0.
 The next scheduled check handles due notices.
 

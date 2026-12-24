@@ -873,6 +873,10 @@ class NativePaneSessionTests(StaffTestCase):
                 evidence = pane_reader.pane_foreground(place, {**info, "foreground_processes": processes})
                 self.assertIsInstance(evidence, pane_reader.UnknownPaneOwner)
             self.assertEqual(pane_reader.pane_foreground(place, named_shell), pane_reader.ObservedEmpty(place, shell))
+            foreground_test_support.write_argv(proc, shell, [
+                "bash", "-p", "/fixture/relaunch_wait.sh", "python3", "/fixture/relaunch.py", "run", "--", "claude"])
+            waiting = pane_reader.pane_foreground(place, {**info, "foreground_processes": [{**process, "name": "bash"}]})
+            self.assertIsInstance(waiting, pane_reader.PaneWithNonAgentForeground, "A waiting relaunch holds its pane.")
             (proc / str(shell) / "cmdline").unlink()
             self.assertEqual(pane_reader.pane_foreground(place, named_shell), pane_reader.ObservedEmpty(place, shell))
 
@@ -2325,6 +2329,8 @@ class PromptSubmissionTests(unittest.TestCase):
 
         for label, program, script_path, command, parent, recipient, accepted in (
             ("approved script", "python3", script, "run", leader, agent, True),
+            ("waiting shell", "bash", script, "run", leader, agent, True),
+            ("waiting shell of another package", "bash", other_script, "run", leader, agent, False),
             ("other script", "python3", other_script, "run", leader, agent, False),
             ("parent generation changes", "python3", script, "run", leader, agent, False),
             ("child generation changes", "python3", script, "run", leader, agent, False),
@@ -2346,7 +2352,8 @@ class PromptSubmissionTests(unittest.TestCase):
                 _ = parent_stat.write_text(stat_line(leader, program, 23455, 100))
                 parent_exe.unlink(missing_ok=True)
                 parent_exe.symlink_to(self.root / "bin" / program)
-                _ = parent_cmdline.write_bytes(os.fsencode(f"{program}\0{script_path}\0{command}\0"))
+                wait = f"bash\0-p\0{script_path.with_name('relaunch_wait.sh')}\0python3" if program == "bash" else program
+                _ = parent_cmdline.write_bytes(os.fsencode(f"{wait}\0{script_path}\0{command}\0"))
                 command_reads = 0
 
                 def read_command(path: Path) -> bytes:
@@ -4524,6 +4531,21 @@ class LaunchDestinationTests(StaffTestCase):
                 self.assertIsInstance(result.outcome, herdr.PromptSubmissionNotRequired)
                 self.assertEqual(errors.getvalue().splitlines(), [
                     "agent_scope: target.scope: stderr: refused the update"] if refused else [])
+
+    def test_a_staff_resume_uses_the_program_of_the_conversation(self) -> None:
+        member = fixture_member("showrunner", name="resume-family")
+        cases: tuple[tuple[member_launch.Family, list[str], str], ...] = (
+            ("claude", ["--resume", member.current_session], "claude"), ("codex", ["resume", member.current_session], "codex"),
+            ("claude", ["--session-id", member.current_session], "assigned"))
+        for family, arguments, expected in cases:
+            with (self.subTest(family=family, arguments=arguments),
+                  patch.object(member_launch, "configured_launch",
+                               side_effect=member_launch.LaunchConfigurationRefused("fixture")) as configured):
+                result = herdr.launch_prepared_agent("agents", herdr.NewTab("showrunners", member.name),
+                    herdr.PreparedAgentEnvironment(self.root, {}), family, arguments, herdr.NoOpeningPrompt(), 5000,
+                    agent=member.id)
+            self.assertEqual(result.outcome, herdr.AgentNotStarted("fixture"))
+            configured.assert_called_once_with(member.id, worker_family=family, resume_family=expected)
 
     def test_worker_launch_refuses_before_creating_a_pane_during_reboot(self) -> None:
         from scripts.herdr import test_worker_panes, worker_panes

@@ -51,6 +51,8 @@ from scripts.production.development_roles import base_kind, staff_kind
 if TYPE_CHECKING:
     from scripts.message import send
 
+# A live worker moves only with an open task, so its tests are in test_worker_switch.py.
+LIVE_DIRECTOR_KINDS: tuple[staff.Kind, ...] = ("producer", "showrunner", "unit")
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 # A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
 # stderr that the test reads, so the folder is removed at exit instead (List 2840).
@@ -67,9 +69,10 @@ def foreign_hostname() -> Generator[None]:
         _ = startup.write_text('import os, socket\nsocket.gethostname = lambda: os.environ.get("GATE_TEST_HOST", "gate-fixture")\n')
         pythonpath = os.pathsep.join((directory, os.environ.get("PYTHONPATH", "")))
         from scripts.production import production_lifecycle, update_registration
-        from scripts.agents import shutdown
+        from scripts.agents import shutdown, unit_retirement
 
         with (mock.patch.object(shutdown, "local_machine", side_effect=lambda: remote.local_machine()),
+              mock.patch.object(unit_retirement, "local_machine", side_effect=lambda: remote.local_machine()),
               mock.patch.object(production_lifecycle, "local_machine", side_effect=lambda: remote.local_machine()),
               mock.patch.object(update_registration, "local_machine", side_effect=lambda: remote.local_machine()),
               mock.patch.object(socket, "gethostname", return_value="gate-fixture"),
@@ -487,7 +490,7 @@ def fixture_list_producer(name: str = "list-producer") -> staff.StaffRow:
     A producer rename or retire needs this row: the List producer check refuses it otherwise.
     """
     folder = conf.directory().resolve()
-    shared = (Path("~/.claude/config").expanduser().resolve(), Path(__file__).resolve().parents[2] / "config")
+    shared = (Path("~/.claude/config").expanduser().resolve(), CHECKOUT / "config")
     if "CONF_DIR" not in os.environ or folder in shared:
         raise AssertionError(f"a fixture List producer needs a private CONF_DIR, not {folder}")
     row = fixture_member("producer", name=name)
@@ -679,7 +682,8 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
     _ = environment.setdefault("SHUTDOWN_STATE_DIR", os.environ.get("SHUTDOWN_STATE_DIR", str(path.parent / "shutdown")))
     with ExitStack() as contexts:
         configured = environment.get("CONF_DIR") or os.environ.get("CONF_DIR")
-        if private_model_config or configured is None:
+        # The gate selects the settings of the checkout for each module. A fixture writes to its own folder.
+        if private_model_config or configured is None or Path(configured).resolve() == CHECKOUT / "config":
             configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir="/tmp"))
             folder = Path(configured)
             if private_model_config:
@@ -1304,10 +1308,9 @@ def isolated_unread_requests(root: Path) -> Generator[None]:
         yield
 
 
-def save_unread_request(identity: staff.StaffId, previous: staff.StaffId, host: str = "") -> None:
+def save_unread_request(identity: staff.StaffId, previous: staff.StaffId, host: str = "", restarted: str = "") -> None:
     """Save the release request that request_unread_delivery saves, without its worker."""
-    path, payload = review_hold.release_request(
-        [*review_hold.kept_command(identity), "--unread", previous, *([host] if host else [])])
+    path, payload = review_hold.release_request(review_hold.unread_command(identity, previous, host, restarted))
     write_text_atomic(path, payload)
 
 

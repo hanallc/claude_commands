@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
@@ -50,8 +50,8 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
-    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, send_hold, serve, settings_page, studio_page,
+    for_you_page, console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
+    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -66,6 +66,223 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
+
+    def test_direct_post_keeps_a_temporary_failure_and_finishes_once(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=1\n")
+        form = "application/x-www-form-urlencoded"
+        for identified in (False, True):
+            for path, media, body in (
+                (images.PAGE_PATH, form, b"image=bad&action=delete"),
+                (review_page.NEW_ITEM_PATH, "application/json", b"[]"),
+                (kill_action.PATH, form, b"reference=bad"),
+                (console_tune.PAGE_PATH, form, urlencode({"token": self.server.new_item_token, "bad": "field"}).encode()),
+                (serve.QUEUE_MOVE_PATH, "application/json", b"[]"),
+                (review_page.PAGE_PATH, form, b"bad=field"),
+            ):
+                headers = {"Content-Type": media}
+                if identified:
+                    headers[send_hold.REQUEST_HEADER] = send_hold.new_hold_id()
+                with (self.subTest(path=path, identified=identified, refused=True),
+                      patch.object(serve.ReviewLinksHandler, "queue_move_allowed", return_value=True),
+                      patch.object(serve.ReviewLinksHandler, "build_kill_allowed", return_value=True)):
+                    status, marker, reply = self.held_http("POST", path, body, headers=headers)
+                    self.assertEqual(status, 400, reply)
+                    self.assertNotEqual(marker, "held")
+                    self.assertEqual(self.server.send_holds.active_bodies(path), ())
+        for route in (self.check_picture_delete, self.check_tune_save,
+                      self.check_kill, self.check_new_item_save, self.check_review_save):
+            for identified in (False, True):
+                for after in (False, True):
+                    with self.subTest(route=route.__name__, identified=identified, after=after):
+                        route(identified, after)
+
+    def test_the_server_does_not_store_or_repeat_a_queue_move(self) -> None:
+        from scripts.build_queue import admission_client, admission_protocol as wire
+
+        self.server.verified_tailscale_address = self.server.bound_address
+        path, origin = serve.QUEUE_MOVE_PATH, f"http://{self.server.bound_address}:{self.port}"
+        request = wire.QueueMoveRequest("1" * 32, "2" * 32, "3" * 32, wire.QueueDrop("4" * 32, "before"))
+        fields = cast(dict[str, object], json.loads(wire.encode_record(request)))
+        del fields["code_version"]
+        body = json.dumps({**fields, "token": self.server.new_item_token}).encode()
+
+        def restart() -> serve.StudioSendHolds:
+            restarted = serve.StudioSendHolds(self.server.root / send_hold.HOLD_FOLDER,
+                                              send_hold.replay_to(self.server.bound_address, self.port))
+            _ = self.enterContext(patch.object(self.server, "send_holds", restarted))
+            restarted.recover()
+            return restarted
+
+        with (patch.object(serve.ReviewLinksHandler, "queue_move_allowed", return_value=True),
+              patch.object(admission_client, "move_queue", side_effect=OSError("The queue is busy.")) as move):
+            for headers in ({}, {send_hold.REQUEST_HEADER: send_hold.new_hold_id()}):
+                with self.subTest(headers=headers):
+                    status, marker, reply = self.held_http("POST", path, body, headers=headers)
+                    self.assertEqual(status, 503, reply)
+                    self.assertNotEqual(marker, "held")
+                    self.assertEqual(self.server.send_holds.active_bodies(path), ())
+            self.assertEqual(move.call_count, 2)
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+            self.assertEqual(restart().active_bodies(path), ())
+            # A stop of an older server during a move leaves it stored. A restart refuses it.
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+            key = self.server.send_holds.hold(path, {"Origin": origin, "Content-Type": "application/json"}, body, 0,
+                                              immediate=True)["hold"]
+            stored = self.server.root / send_hold.HOLD_FOLDER / f"{key}.json"
+            _ = stored.write_text(json.dumps({**cast(dict[str, object], json.loads(stored.read_text())), "state": "applying"}))
+            restarted = restart()
+            result = restarted.result(key, wait=TEST_HANG_GUARD_SECS)
+            assert isinstance(result, send_hold.HeldResponse), result
+            self.assertEqual(result.status, 409, result.body)
+            self.assertTrue(restarted.stop_when_idle(TEST_HANG_GUARD_SECS))
+            # No open save remains, so no alert goes out.
+            self.assertEqual(restarted.open_saves(), {})
+            self.assertEqual(move.call_count, 2)
+
+    def test_direct_form_without_a_valid_token_is_not_stored(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        kill = {"reference": "a" * 64, "handle": "b" * 64, "words": "", "kill_number": "1"}
+        for path, form in ((console_tune.PAGE_PATH, {"page": "aws_machines", "key": "limit", "value": "1.50"}),
+                           (for_you_page.CLEAR_PATH, {"card": "card"}), (kill_action.PATH, kill)):
+            for token in ("", "wrong", self.server.new_item_token):
+                with (self.subTest(path=path, token=token),
+                      patch.object(serve.ReviewLinksHandler, "build_kill_allowed", return_value=True),
+                      patch.object(self.server.send_holds, "direct", side_effect=OSError("The disk is busy.")) as store):
+                    status, _, reply = self.held_http("POST", path, urlencode({**form, "token": token}).encode(), headers=headers)
+                    valid = token == self.server.new_item_token
+                    self.assertEqual((status, store.call_count), (503, 1) if valid else (403, 0), reply)
+
+    def check_direct_reply(self, path: str, body: bytes, identified: bool, after: bool,
+                           owner: object, name: str, action: Callable[..., object]) -> None:
+        handler = serve.ReviewLinksHandler
+        respond = handler.json_response
+        completed: list[object] = []
+        failed = False
+
+        def apply(*args: object, **options: object) -> object:
+            nonlocal failed
+            if not after and not failed:
+                failed = True
+                if path == console_tune.PAGE_PATH:
+                    return console_tune.SaveFailed("The disk is busy.")
+                if path in serve.CARD_SAVE_PATHS:
+                    raise conf.Unusable("Review cannot read the settings.")
+                raise OSError("The disk is busy.")
+            result = action(*args, **options)
+            completed.append(result)
+            return result
+
+        def reply(post: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object], *,
+                  hold: send_hold.HoldHeader | None = None,
+                  hold_outcome: Literal["undone", "missing"] | None = None) -> None:
+            nonlocal failed
+            if after and not failed and post.path == path and status == 200:
+                failed = True
+                respond(post, 503, {"reason": "The reply failed."})
+            else:
+                respond(post, status, fields, hold=hold, hold_outcome=hold_outcome)
+
+        key = send_hold.new_hold_id()
+        headers = {"Content-Type": "application/json" if body.startswith(b"{") else "application/x-www-form-urlencoded"}
+        if identified:
+            headers[send_hold.REQUEST_HEADER] = key
+        if path in serve.CARD_SAVE_PATHS:
+            headers[review_page.SAVE_ATTEMPT_HEADER] = uuid4().hex
+        with (patch.object(send_hold, "result_wait", return_value=0),
+              patch.object(owner, name, apply), patch.object(handler, "json_response", reply)):
+            status, marker, fields = self.held_http("POST", path, body, headers=headers)
+            if path in serve.CARD_SAVE_PATHS:
+                self.assertEqual(status, 503, fields)
+                self.assertNotEqual(marker, "held")
+                if not identified:
+                    self.assertEqual(len(completed), int(after))
+                    return
+            else:
+                self.assertEqual((status, marker), (202, "held"), fields)
+                key = cast(str, fields["hold"])
+            result = self.server.send_holds.result(key, wait=TEST_HANG_GUARD_SECS)
+            assert isinstance(result, send_hold.HeldResponse), result
+            self.assertEqual(result.status, 200, result.body)
+            self.assertEqual(len(completed), 1)
+            self.assertEqual(self.server.send_holds.active_bodies(path), ())
+
+    def check_picture_delete(self, identified: bool, after: bool) -> None:
+        from scripts.review_links.test_images import PNG
+
+        shot = self.root.parent / "picture.png"
+        _ = shot.write_bytes(PNG)
+        directory = images.images_root(self.root)
+        identity = image_store.register_file(shot, directory, "Picture", "owner", "Test")["id"]
+        token = images.request_token(images.console_token(self.root), identity)
+        body = urlencode(dict(image=identity, token=token, action="delete")).encode()
+        self.check_direct_reply(images.PAGE_PATH, body, identified, after, images, "delete", images.delete)
+        self.assertTrue(image_store.is_removed(directory / identity))
+
+    def check_tune_save(self, identified: bool, after: bool) -> None:
+        document, key = "console_tune_test", "faster_box_max_cost_ratio"
+        setting = console_tune.TunableSetting(document, "AWS Machines", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
+        config = conf.path(document)
+        _ = config.write_text(f"{key}=1.00\n")
+
+        def publish(file: str, field: str, value: str, *, why: str, user_words: str) -> console_tune.Saved:
+            del why, user_words
+            _ = conf.path(file).write_text(f"{field}={value}\n")
+            return console_tune.Saved()
+
+        body = urlencode(dict(page="aws_machines", key=key, value="1.50", token=self.server.new_item_token)).encode()
+        with patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}):
+            self.check_direct_reply(console_tune.PAGE_PATH, body, identified, after, console_tune, "publish_setting", publish)
+        self.assertEqual(conf.read(document).text(key), "1.50")
+
+    def check_kill(self, identified: bool, after: bool) -> None:
+        run = kill_action.OutsideKillCandidate(17, str(123 + 2 * identified + after), "check")
+        target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
+                                              "fixture, worker", "fixture", "worker")
+        actions = kill_action.KillActions(self.root, lambda reads: {run.reference: target})
+        with (patch.object(serve.ReviewLinksHandler, "build_kill_allowed", return_value=True),
+              patch.object(self.server, "kill_actions", actions),
+              patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_gate_targets", return_value={}),
+              patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideTreeEmpty()) as stop,
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.QUEUED)):
+            offers, _ = actions.options(15)
+            offer = offers[run.reference]
+            body = urlencode(dict(token=self.server.new_item_token, reference=run.reference, handle=offer["handle"],
+                                  words="Use the next slot.", kill_number=offer["kill_number"])).encode()
+            self.check_direct_reply(kill_action.PATH, body, identified, after, actions, "stop", actions.stop)
+            stop.assert_called_once()
+            self.assertNotIsInstance(actions.receipt(run.reference, offer["kill_number"]), kill_action.NoStopRoute)
+
+    def check_new_item_save(self, identified: bool, after: bool) -> None:
+        from scripts.production import investigation
+
+        case, owner, body = self.held_new_item()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=1\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            self.check_direct_reply(review_page.NEW_ITEM_PATH, body, identified, after,
+                                    cache, "create_submission", cache.create_submission)
+            self.finish_new_item_posts()
+            self.assertEqual(len(investigation.records(owner.id)), 1)
+            sent.assert_called_once()
+
+    def check_review_save(self, identified: bool, after: bool) -> None:
+        case = self.review_fixture(changes=1)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=1\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        attempts = serve.ReviewSaveAttempts(case.root / serve.REVIEW_SAVE_ATTEMPTS_FOLDER)
+        with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "review_attempts", attempts),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            body = case.card_body(cache.get(), "page-owner/C1", "question", "Which layout?").encode()
+            self.check_direct_reply(review_page.PAGE_PATH, body, identified, after, cache, "save", cache.save)
+            self.assertTrue(self.review_posts.wait_until_none_run())
+            self.assertEqual(sent.call_count, int(identified or after))
 
     def test_old_review_reads_after_the_question_move(self) -> None:
         from scripts.production import family_move, update_registration
@@ -520,7 +737,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude2"))
         reading = accounts.StatusReading((replace(status_row("claude1"), selected_roles=("units",), read_at=now),
                                          replace(status_row("codex2"), tool="codex", resets_at=reset, read_at=now)),
-                                         (), (), timezone.utc, now)
+                                         (), (), timezone.utc, now, role_accounts={"units": {"claude": "claude1"}})
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
                                   test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         queue = self.root / "next_moves.json"
@@ -588,6 +805,52 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             status, reply = self.accounts_move_post({"action": "cancel-profile-next", "request_id": saved.id})
             self.assertEqual(status, 400, reply)
             self.assertIn("started", str(reply["reason"]))
+
+    def test_accounts_http_queues_a_role_move_outside_the_pilot_registry(self) -> None:
+        from scripts.accounts import accounts, next_moves, role_map
+        from scripts.lib.test_models_registry import write_registry
+        from scripts.review_links.test_accounts_page import status_row
+
+        registry = self.root / "models.conf"
+        _ = write_registry(registry, {"roles": {"producer": "claude:fable:high"}}, base_text=MODEL_CONFIG_FIXTURE)
+        now = datetime.now(timezone.utc)
+        reading = accounts.StatusReading((replace(status_row("claude1"), selected_roles=("producers",), read_at=now),
+                                         replace(status_row("claude2"), read_at=now)), (), (), timezone.utc, now,
+                                        role_accounts={"producers": {"claude": "claude1", "codex": "codex1"}})
+        current = moves.PreviewProfile(family="claude", model="fable", effort="high")
+        wanted = moves.PreviewProfile(family="claude", model="opus", effort="high")
+
+        def preview(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget, request_id: str, *,
+                    pilot: bool = False, scheduled: bool = False) -> moves.ModelPreview:
+            self.assertEqual((scope, pilot, scheduled), (moves.ProfileMoveScope("producer"), True, True))
+            return moves.ModelPreview(role="producer", key="producer", source="producer", account=target.account,
+                                      requested_account=target.account, account_verified=True, eligible=True, reason="",
+                                      actual_profile=current, profile=wanted, revision="1", request_id=request_id,
+                                      preview_id="fixture-preview", members=[])
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(next_moves, "next_moves_file", return_value=self.root / "next_moves.json"),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "preview_move", side_effect=preview),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ())),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), moves.PROFILE_PILOT_REGISTRY_ENV: ""})):
+            target = {"profile": "claude:opus:high", "account": "claude2"}
+            submit = self.accounts_move_preview({"role": "producer"}, target, scheduled=True)
+            request = {**submit, "when": {"source": "claude1", "percent": 5, "measure": "all-models"}}
+            self.assertEqual(self.accounts_move_post(request), (200, {"state": "scheduled"}))
+            [saved] = next_moves.read_profile_next_moves()
+            self.assertEqual((saved.registry, saved.scope, saved.target),
+                             (registry.resolve(), moves.ProfileMoveScope("producer"),
+                              moves.ProfileMoveTarget("opus", "high", "claude2")))
+            [listed] = cast(list[dict[str, object]], self.accounts_move_data(self.port)["queued_profiles"])
+            self.assertEqual((listed["id"], listed["role"]), (submit["request_id"], "producer"))
+            self.assertEqual(self.accounts_move_post({"action": "cancel-profile-next", "request_id": saved.id}),
+                             (200, {"state": "saved"}))
+            self.assertEqual(next_moves.read_profile_next_moves(), ())
+            status, reply = self.accounts_move_post({"action": "preview", "request_id": "timed-member",
+                "scope": {"group": "producers", "member": "live-producer"}, "target": target})
+            self.assertEqual((status, reply["state"]), (400, "refused"), reply)
 
     def test_accounts_http_preserves_pilot_data_when_the_queue_host_lacks_profile_read(self) -> None:
         from scripts.accounts import accounts, role_map
@@ -747,6 +1010,52 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(runs.current([entry], [row, *others], []), [entry])
                 self.assertEqual(runs.current([entry], [{**row, "account": "claude2"}], []), [])
                 self.assertNotIn(scope, [entry["scope"] for entry in runs.entries()])
+        roles: list[dict[str, object]] = [{"role": "unit", "group": "units", "profile": "claude:opus:high", "live": True}]
+        for scope, group in (({"role": "unit"}, "units"), ({"role": "worker"}, "workers")):
+            with self.subTest(installed=scope):
+                inherits: dict[str, object] = {"id": "live-1", "role": "unit", "group": group, "live": True,
+                                               "profile": "claude:opus:high", "account": "claude1", "override": False}
+                named = {**inherits, "id": "live-2", "override": True}
+                _ = runs.start(scope, {"account": "claude2"}, "installed" + group, lambda: refused, run_now)
+                [entry] = [entry for entry in runs.entries() if entry["request_id"] == "installed" + group]
+                for other in (named, {**named, "account": "claude3"}):
+                    self.assertEqual(runs.current([entry], [inherits, other], roles), [entry])
+                self.assertEqual(runs.current([entry], [{**inherits, "account": "claude2"}, named], roles), [])
+
+    def test_a_role_move_shows_the_sessions_that_it_waits_for(self) -> None:
+        runs = profile_move_runs.ProfileMoveRuns()
+
+        def run_now(name: str, work: Callable[[], None]) -> bool:
+            del name
+            work()
+            return True
+
+        waits = profile_move_runs.MoveReply(200, {"state": "pending", "members": [
+            {"name": "bob", "operation_id": "one", "state": "saved", "reason": ""},
+            {"name": "morty", "operation_id": "two", "state": "pending", "reason": "The resume waits."}]})
+        row: dict[str, object] = {"id": "live-1", "role": "producer", "group": "producers", "live": True,
+                                  "profile": "claude:opus:high", "account": "claude1", "override": False}
+        roles: list[dict[str, object]] = [{"role": "producer", "group": "producers", "live": True}]
+        for scope, state, reason in (({"role": "producer"}, "pending", "morty: The resume waits."),
+                                     ({"member": "live-1"}, "ended", "")):
+            with self.subTest(scope=scope):
+                _ = runs.start(scope, {"account": "claude2"}, json.dumps(scope), lambda: waits, run_now)
+                [entry] = [entry for entry in runs.entries() if entry["scope"] == scope]
+                self.assertEqual((entry["state"], entry["reason"]), (state, reason))
+                self.assertEqual(runs.current([entry], [row], roles), [entry])
+        [entry] = [entry for entry in runs.entries() if entry["scope"] == {"role": "producer"}]
+        self.assertEqual(runs.current([entry], [{**row, "account": "claude2"}], roles), [])
+
+    def test_an_account_move_of_a_role_requires_the_configured_pilot_registry(self) -> None:
+        from scripts.accounts import accounts
+
+        request = console.accounts_move_request({"action": "submit", "request_id": "fixture-move", "preview_id": "preview-1",
+                                                 "scope": {"role": "unit"}, "target": {"account": "claude2"}})
+        assert isinstance(request, console.AccountsMoveSubmission)
+        with (patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: ""}),
+              patch.object(accounts, "apply_move", side_effect=AssertionError("The account moved.")),
+              self.assertRaisesRegex(ValueError, "configured pilot registry")):
+            _ = console.accounts_move(request)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Accounts browser test.")
     def test_served_accounts_form_submits_a_named_profile(self) -> None:
@@ -922,7 +1231,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 [proved] = cast(list[dict[str, object]], self.accounts_move_data(self.port)["receipts"])
                 self.assertEqual((proved["state"], proved["operation_id"]), ("proved", pending["operation_id"]))
 
-    def test_accounts_role_defaults_require_the_configured_pilot_registry(self) -> None:
+    def test_accounts_role_defaults_are_editable_on_both_registries(self) -> None:
         from scripts.accounts import accounts, role_map
         from scripts.lib.test_models_registry import write_registry
 
@@ -940,30 +1249,23 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(accounts, "read_authoritative_role_map", return_value=routes),
               patch.dict(os.environ, env)):
             with patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)}):
-                valid = self.accounts_move_preview({"role": "unit"}, {"profile": "claude:opus:medium"})
                 roles = cast(list[dict[str, object]], self.accounts_move_data(self.port)["roles"])
                 unit = next(row for row in roles if row["role"] == "unit")
                 self.assertTrue(unit["editable"])
                 self.assertEqual(unit["group"], "units")
-            original = registry.read_bytes()
+                self.assertTrue(all(row["editable"] for row in roles if row["profile"]))
+                self.assertFalse(any(row["live"] for row in roles))
             for opt_in, installed in (("", registry.with_name("installed.conf")),
                                       (str(registry.with_name("other.conf")), registry.with_name("installed.conf")),
                                       (str(registry), registry)):
                 with (self.subTest(opt_in=opt_in, installed=installed.name),
                       patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: opt_in}),
                       patch.object(models_registry, "DEFAULT_PATH", installed)):
-                    data = self.accounts_move_data(self.port)
-                    roles = cast(list[dict[str, object]], data["roles"])
-                    self.assertFalse(any(row["editable"] for row in roles))
-                    for action in ("preview", "submit"):
-                        fields = {**valid, "action": action}
-                        if action == "preview":
-                            del fields["preview_id"]
-                        status, reply = self.accounts_move_post(fields)
-                        self.assertEqual((status, reply["state"]), (400 if action == "preview" else 409, "refused"), reply)
-                        self.assertIn("configured pilot registry", str(reply["reason"]))
-                    self.assertEqual(registry.read_bytes(), original)
-                    self.assertEqual(self.accounts_move_data(self.port)["receipts"], [])
+                    roles = cast(list[dict[str, object]], self.accounts_move_data(self.port)["roles"])
+                    self.assertEqual({row["role"] for row in roles if row["editable"]},
+                                     {row["role"] for row in roles if row["profile"] and row["group"]})
+                    self.assertTrue(next(row for row in roles if row["role"] == "unit")["editable"])
+                    self.assertTrue(all(row["live"] for row in roles))
 
     def test_accounts_resolve_shared_worker_profiles_once_per_read(self) -> None:
         from scripts.accounts import accounts
@@ -1027,9 +1329,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_FILE": str(registry),
                                       moves.PROFILE_PILOT_REGISTRY_ENV: "",
                                       "MODELS_LAUNCH_CONFIGURATION": "", "MODELS_CONFIG_TIER_ONLY": "1"})):
-            self.assertEqual(self.accounts_move_data(self.port)["capacity"], {})
-            picker.assert_not_called()
             expected = [{"label": "codex2", "left": "", "fable": "", "picked": True}]
+            installed = self.accounts_move_data(self.port)
+            self.assertEqual(cast(dict[str, object], installed["capacity"])["codex:sol"], expected)
+            picker.assert_called()
             with patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)}):
                 data = self.accounts_move_data(self.port)
                 rows = cast(list[dict[str, object]], data["members"])
@@ -1809,7 +2112,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = path.write_text("[compact_windows]\nunit=333000\n", encoding="utf-8")
             raise OSError("Fixture publication error.")
 
-        status, content = self.post_context_after_failed_publication(advance_then_fail)
+        with patch.dict(os.environ, REVIEW_LINKS_ROOT=str(self.root), MODELS_CONFIG_FILE=str(self.root / "models.conf")):
+            status, content = self.post_context_after_failed_publication(advance_then_fail)
+            recovered = save_receipts.check(accounts_page.PAGE_PATH, {}, b"context_role=unit&context_tokens=300000",
+                                            send_hold.new_hold_id())
+            self.assertEqual(recovered, send_hold.Done(cast(dict[str, object], json.loads(content))))
         self.assertEqual((status, json.loads(content)), (200, {
             "state": "saved", "window": 333000,
             "notice": "Max context is saved locally. Publication failed. Fixture publication error.",
@@ -2071,7 +2378,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         configuration.mkdir()
         _ = write_config_fixture(configuration / "build_queue.conf",
             "move_timeout_seconds=3\nmove_request_bytes=512\nmove_highlight_seconds=2\n")
-        _ = write_config_fixture(configuration / "review_links.conf")
+        _ = write_config_fixture(configuration / "review_links.conf",
+            "undo_seconds=7\npage_request_timeout_seconds=9\nframe_retry_seconds=0.5\n")
         origin = f"http://127.0.0.1:{self.port}"
         request = admission.QueueMoveRequest("1" * 32, "2" * 32, "3" * 32, admission.QueueDrop("4" * 32, "before"))
         line = records.QueueMoveLine("5" * 32, (records.QueueMoveMember(request.row_id),))
@@ -2109,6 +2417,9 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             del self_node["Tags"]
             token = self.request(serve.QUEUE_MOVE_PATH)
             self.assertEqual(token.status, 200)
+            self.assertEqual(json.loads(token.body),
+                             {"token": self.server.new_item_token, "highlight_seconds": 2, "undo_seconds": 7,
+                              "reply_seconds": 9, "repeat_seconds": 0.5})
             content["token"] = undo_content["token"] = self.server.new_item_token
             body = json.dumps(content)
             for sent, sent_origin, status in (
@@ -2141,6 +2452,10 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             answered = cast(dict[str, object], json.loads(reply))["answered_at"]
             assert isinstance(answered, float)
             self.assertGreaterEqual(answered, before)
+            move.return_value = admission.Refused("The move is invalid.")
+            status, reply = self.post(serve.QUEUE_MOVE_PATH, body, origin=origin, headers=headers)
+            self.assertEqual((status, json.loads(reply)), (400, {"reason": "The move is invalid."}))
+            self.assertEqual(self.server.send_holds.active_bodies(serve.QUEUE_MOVE_PATH), ())
 
     def test_build_kill_requires_origin_operator_token_and_bounded_body(self) -> None:
         settings = self.root.parent / "kill-config"
@@ -2256,9 +2571,10 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             stop.assert_not_called()
             status, hold, fields = self.held_http("POST", kill_action.PATH, form, headers=marked)
             self.assertEqual((status, hold), (202, "held"))
-            # The operator check ran when the hold started. The replay from this server does not repeat it.
+            # The operator and token checks ran when the hold started. The replay from this server does not repeat them.
             operator.return_value = False
-            status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            with patch.object(self.server, "new_item_token", "token-of-a-later-start"):
+                status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, answer), (200, "", {"result": result}))
             stop.assert_called_once_with(reference, handle, "Use the next slot.", 0, stored=True)
             # A replay without a valid proof is refused.
@@ -2582,9 +2898,26 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     assert isinstance(closed, send_hold.HeldResponse), closed
                     self.assertEqual(closed.status, 400)
             publish.assert_not_called()
+            # A save that waits for an earlier save of the setting answers with the result of its repeat.
+            holds = self.server.send_holds
+            with holds._lock:  # pyright: ignore[reportPrivateUsage]
+                self.assertTrue(holds._lock.wait_for(  # pyright: ignore[reportPrivateUsage]
+                    lambda: not holds._releasing, TEST_HANG_GUARD_SECS))  # pyright: ignore[reportPrivateUsage]
             form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
-            status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
-            self.assertEqual((status, json.loads(body)), (503, {"reason": "The setting stays live.", "live_value": "1.50"}))
+            # The test starts the repeat itself, so a slow machine cannot start it before the first answer.
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=3600\n")
+            with patch.object(send_hold, "result_wait", return_value=0):
+                status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
+            self.assertEqual(status, 202, body)
+            hold = cast(dict[str, str], json.loads(body))["hold"]
+            publish.assert_called_once()
+            until = time.monotonic() + TEST_HANG_GUARD_SECS
+            while not self.server.send_holds.send_now(hold):
+                self.assertLess(time.monotonic(), until, "The repeat timer did not start.")
+                time.sleep(0.01)
+            result = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+            assert isinstance(result, send_hold.HeldResponse), result
+            self.assertEqual((result.status, json.loads(result.body)), (200, {"state": "saved", "live_value": "1.50"}))
             publish.assert_called_once_with((*console_tune.TUNE, document, key, "1.50",
                 "--why", "The user confirmed the change with Go on the AWS Machines page.",
                 "--user-words", f"{key} set to 1.50 with Go on the AWS Machines page",

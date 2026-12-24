@@ -14,8 +14,10 @@ from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
 from threading import Barrier, Event
+from typing import TextIO
 from unittest.mock import patch
 
+from scripts.lib import cancellation
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.list_copy import base, box, list_copy, manifest, proof
 
@@ -164,6 +166,54 @@ with base.acquire(manifest.BaseSettings(Path(sys.argv[2]), 1, (store,)), box.cop
                 self.assertIn(f"{left} (12 bytes)", errors.getvalue())
                 self.assertEqual((left / self.store.path.relative_to("/") / "note").read_text(), "original")
                 self.assertEqual(record.exists(), case == "free lock")
+
+    @unittest.skipUnless(shutil.which("bwrap"), "this machine has no bwrap")
+    def test_stopped_run_removes_its_copy_and_its_base(self) -> None:
+        child = """
+import sys
+from functools import partial
+from pathlib import Path
+from unittest.mock import patch
+from scripts.list_copy import box, list_copy, manifest
+store = manifest.Store("example", Path(sys.argv[1]))
+settings = manifest.CopySettings("", 5, (store,), base=manifest.BaseSettings(Path(sys.argv[2]), 60, (store,)))
+with (patch.object(manifest, "read", return_value=settings),
+      patch.object(list_copy, "fresh_copy", new=partial(box.fresh_copy, with_library=False))):
+    raise SystemExit(list_copy.main(["run", "--parent", sys.argv[3], "--", "/bin/sh", "-c", "echo ready; exec sleep 60"]))
+"""
+        copies = self.root / "copies"
+        copies.mkdir()
+        for number in (signal.SIGTERM, signal.SIGINT):
+            for held in (False, True):
+                with self.subTest(signal=number.name, held=held), ExitStack() as other:
+                    if held:
+                        _ = other.enter_context(base.acquire(self.settings, box.copy_store))
+                    with subprocess.Popen([sys.executable, "-c", child, self.store.path, self.settings.folder, copies],
+                                          stdout=subprocess.PIPE, text=True) as process:
+                        assert process.stdout is not None
+                        self.assertEqual(process.stdout.readline(), "ready\n")
+                        process.send_signal(number)
+                        self.assertEqual(process.wait(timeout=90), 128 + number)
+                    self.assertEqual(list(copies.iterdir()), [])
+                    # A base and its lock file stay only for the other run.
+                    self.assertEqual(len(list(self.settings.folder.glob("base-*"))), 2 if held else 0)
+
+    def test_stop_during_the_removal_waits_for_its_end(self) -> None:
+        settings = manifest.CopySettings("", 5, (), base=self.settings)
+
+        release = base.Base.release
+
+        def stop(entry: base.Base, handle: TextIO) -> None:
+            signal.raise_signal(signal.SIGTERM)
+            release(entry, handle)
+
+        with (patch.object(base.Base, "release", new=stop),
+              self.assertRaises(SystemExit) as stopped, cancellation.exit_on_signal(),
+              box.fresh_copy(settings, with_library=False) as copy):
+            pass
+        self.assertFalse(copy.folder.exists())
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(list(self.settings.folder.glob("base-*")), [])
 
     def test_replacement(self) -> None:
         for case in ("old", "future", "other stores", "other path", "new base"):

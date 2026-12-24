@@ -3246,8 +3246,7 @@ def _task_start(keeper: staff.StaffId, kind: ItemType, owner: ItemOwner, changes
     if any(not _done_before(keeper, link.number) for link in changes.get("blocked_by", ())):
         if scheduled or changes.get("state") is ItemState.SCHEDULED:
             raise ListError(_WAIT_TIME)
-        marks = followers.wait_marks(changes.get("marks", NO_ITEM_MARKS), waits=False)
-        return {**changes, "state": ItemState.QUEUED, "work_group": "", "marks": marks}
+        return {**changes, "state": ItemState.QUEUED, "work_group": ""}
     if scheduled:
         return {**changes, "state": ItemState.SCHEDULED}
     if changes.get("state") is ItemState.SCHEDULED:
@@ -3265,12 +3264,13 @@ def _settle_task(keeper: staff.StaffId, before: ListItem, changed: ListItem,
     waiting = before.state is ItemState.QUEUED and bool(before.blocked_by)
     if target is not ItemType.TASK:
         if waiting and target in list_workflows.QUEUE_BUTTON_TYPES:
-            marks = followers.wait_marks(changed.marks, waits=True)
-            return with_marks(replace(changed, state=ItemState.QUEUED), marks)
+            return replace(changed, state=ItemState.QUEUED)
         return changed
     if changed.state is ItemState.CLOSED:
         return changed
     if previous is not target and not before_done(changed):
+        if changed.next_step == before.next_step and followers.blocked_by_links_only(before):
+            changed = with_marks(changed, followers.wait_marks(changed.marks, waits=False))
         fields = _task_start(keeper, ItemType.TASK, changed.owner,
                              {"blocked_by": changed.blocked_by, "schedule": changed.schedule, "marks": changed.marks})
         changed = _with_item_changes(changed, fields)
@@ -3280,8 +3280,7 @@ def _settle_task(keeper: staff.StaffId, before: ListItem, changed: ListItem,
         if changed.schedule is not NoSchedule.UNSET:
             raise ListError(_WAIT_TIME)
         _ = _queue_owner(changed)
-        marks = followers.wait_marks(changed.marks, waits=False)
-        return with_marks(replace(changed, state=ItemState.QUEUED, work_group=""), marks)
+        return replace(changed, state=ItemState.QUEUED, work_group="")
     return changed
 
 
@@ -5727,7 +5726,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
         from scripts.production import change_review
         change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews)
     if isinstance(result, SavedEdit):
-        _after_task_write(keeper, result.before, result.item)
+        _after_task_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (
             isinstance(result, SavedEdit) and not before_done(result.before)
             or isinstance(result, UnchangedEdit) and _new_model(keeper) and not isinstance(what, _FollowerStart)):
@@ -5837,7 +5836,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             else:
                 ended = followers.removal_ends_wait(item, changed, befores)
             if ended:
-                changed = followers.finish(changed, moment, follow_start)
+                changed = followers.finish(item, changed, moment, _start_task)
             elif direct:
                 return UnchangedEdit(item)
         if changed.owner != item.owner:
@@ -5903,8 +5902,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 if direct:
                     event = FieldChange("Updated", {})
             if (changed.state != item.state and isinstance(event, FieldChange) and event.action == "Updated"
-                    and item_type(changed) is ItemType.TASK and _new_model(keeper)):
-                mark_fields["state"] = changed.state
+                    and (item_type(changed) is ItemType.TASK or "blocked_by" in event.fields) and _new_model(keeper)):
+                mark_fields.update(followers.changed_fields(item, changed))
                 if changed.eta != item.eta:
                     mark_fields["eta"] = changed.eta
             if item.design != changed.design:
@@ -6087,8 +6086,6 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
     verdict_label = "Works" if verdict is ReportVerdict.WORKS else "Not fixed"
     if verdict is ReportVerdict.NOT_FIXED:
         words = words.strip(REPORT_WORD_WHITESPACE)
-        if len(words) > 10000:
-            raise RepairCheckRefused(request, "Use at most 10,000 characters for Not fixed.")
 
     guarded = open_question_ids(list_records.load(keeper, identity)) if verdict is ReportVerdict.WORKS else frozenset[str]()
 
@@ -7796,18 +7793,24 @@ def _done_before(keeper: staff.StaffId, number: int) -> bool:
         return False
 
 
-def follow_start(item: ListItem, moment: datetime) -> ListItem:
-    """Start a follower whose items before are done (List 1126).
-
-    With no start delay it is Working at once. With a delay it is Scheduled to start that many hours later.
-    A parked item or an item with a series keeps the start at once, because a schedule cannot replace either.
-    """
+def follow_start(item: ListItem, moment: datetime, model: list_settings.Model) -> ListItem:
+    """Start the item when its links finish. The new model uses the later of the start time and the delay."""
     item = with_marks(item, followers.wait_marks(item.marks, waits=False))
-    if (not item.start_delay_hours or item.parked_until is not NoTimestamp.UNSET
-            or item.schedule is not NoSchedule.UNSET):
+    start = moment
+    if (item.start_delay_hours and item.parked_until is NoTimestamp.UNSET
+            and item.schedule is NoSchedule.UNSET):
+        start = moment + timedelta(hours=item.start_delay_hours)
+    if model is list_settings.Model.NEW and isinstance(item.not_before, datetime):
+        start = max(start, item.not_before)
+        item = replace(item, not_before=NoTimestamp.UNSET, start_delay_hours=0)
+    if start <= moment:
         return _with_working_eta(replace(item, state=ItemState.WORKING))
-    run = ScheduledRun(moment + timedelta(hours=item.start_delay_hours), item.next_step.strip() or item.title)
+    run = ScheduledRun(start, item.next_step.strip() or item.title)
     return replace(item, state=ItemState.SCHEDULED, schedule=run)
+
+
+def _start_task(item: ListItem, moment: datetime) -> ListItem:
+    return follow_start(item, moment, list_settings.Model.NEW)
 
 
 def follow_scheduled(item: ListItem) -> ScheduledRun | None:
@@ -7910,7 +7913,7 @@ def _wait_befores(keeper: staff.StaffId, numbers: set[int]) -> dict[int, ListIte
     return rows
 
 
-def _task_order(keeper: staff.StaffId, before: ListItem, changed: ListItem) -> None:
+def _task_order(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, top: bool = False) -> None:
     """Repair the order after the item write. The item determines queue membership."""
     owners = {row.owner for row in (before, changed) if row.state is ItemState.QUEUED}
     for owner in owners:
@@ -7920,7 +7923,7 @@ def _task_order(keeper: staff.StaffId, before: ListItem, changed: ListItem) -> N
             with queue_order.locked(owner):
                 current = list_records.load(keeper, changed.id)
                 if current.owner == owner and current.state is ItemState.QUEUED:
-                    _place_in_queue(owner, changed.id, top=False, repeat=before.state is not ItemState.WORKING)
+                    _place_in_queue(owner, changed.id, top=top, repeat=before.state is not ItemState.WORKING)
                 else:
                     order = queue_order.read(owner)
                     if changed.id in order:
@@ -7930,10 +7933,11 @@ def _task_order(keeper: staff.StaffId, before: ListItem, changed: ListItem) -> N
                   file=sys.stderr)
 
 
-def _after_task_write(keeper: staff.StaffId, before: ListItem, changed: ListItem) -> None:
+def _after_task_write(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, follower: bool = False) -> None:
     if (before.state is ItemState.WORKING and changed.state is ItemState.QUEUED
-            and followers.has_wait_mark(before) and not followers.has_wait_mark(changed) and _new_model(keeper)):
-        _task_order(keeper, before, changed)
+            and (follower or before.blocked_by != changed.blocked_by) and _new_model(keeper)):
+        added = any(link not in before.blocked_by for link in changed.blocked_by)
+        _task_order(keeper, before, changed, top=added)
     elif (ItemType.TASK in (item_type(before), item_type(changed)) and _new_model(keeper)
             and (before.owner != changed.owner or before.blocked_by != changed.blocked_by
                  or before.state is ItemState.QUEUED and changed.state is not ItemState.QUEUED
@@ -7959,7 +7963,7 @@ def _start_follower(keeper: staff.StaffId, number: int, trigger: int | datetime,
                 and all(_done_before(keeper, link.number) for link in item.blocked_by))
 
     def start(item: ListItem, moment: datetime) -> ListItem:
-        return follow_start(item, moment) if not new and ready(item) else item
+        return follow_start(item, moment, list_settings.Model.OLD) if not new and ready(item) else item
 
     identity = f"L{number}"
     try:
@@ -8184,6 +8188,10 @@ class ListProjectionLinks:
     sources: Mapping[int, NewItemSource]
     tags: frozenset[str]
 
+    @cached_property
+    def done_plans(self) -> frozenset[int]:
+        return followers.done_plans(self.references)
+
 
 def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
     sequence, sources = _folder_sequence_links(rows)
@@ -8363,8 +8371,17 @@ def _shown_link(words: str) -> tuple[int, list[object]]:
     return number, fields[1:]
 
 
+def _queue_after_link(keeper: staff.StaffId, before: ListItem, changed: ListItem) -> ListItem:
+    """Return active work to its queue for a new open After link."""
+    if (before.state is ItemState.WORKING and changed.state is ItemState.WORKING and not is_question_type(changed)
+            and any(link.condition == AFTER_CONDITION and link not in before.blocked_by
+                    and not _done_before(keeper, link.number) for link in changed.blocked_by)):
+        return replace(changed, state=ItemState.QUEUED, work_group="")
+    return changed
+
+
 def _wait_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
-    """A Task waits in its queue. Other items keep their state and get the Blocked mark."""
+    """Add an After link and return active work to its queue when the target is open."""
     blocked = (*item.blocked_by, ItemDependency(number, AFTER_CONDITION))
     try:
         _check_links(item.number, {"blocked_by": blocked}, require_related=lambda _: None,
@@ -8373,8 +8390,11 @@ def _wait_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
         if str(error) != _LINK_CYCLE:
             raise
         raise ListError(f"Item {number} already comes after this item. An After link cannot make a circle.") from error
-    if item_type(item) is ItemType.TASK and _new_model(keeper):
-        return _settle_task(keeper, item, replace(item, blocked_by=blocked), requested={})
+    if _new_model(keeper):
+        changed = replace(item, blocked_by=blocked)
+        if item_type(item) is ItemType.TASK:
+            return _settle_task(keeper, item, changed, requested={})
+        return _queue_after_link(keeper, item, changed)
     waits = item.state in MARKABLE_STATES and not _done_before(keeper, number)
     marks = followers.wait_marks(item.marks, waits=True) if waits else item.marks
     return replace(item, blocked_by=blocked, marks=marks)
@@ -8396,12 +8416,20 @@ def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], w
             if number in after_numbers(item):
                 continue
             linked = _wait_after(keeper, item, number)
-            # The end of the last link starts a Blocked item. A Queued item stays in its queue until its owner starts it.
+            # The old model exempts Queued items from the automatic mark.
             item = replace(linked, marks=item.marks) if item.state is ItemState.QUEUED else linked
         return replace(item, **wait_for_words(words, item.next_step, item.marks))
 
     change, event = _link_edit(edit)
-    return _change(keeper, identity, change, event, source, unread=False).item
+
+    def wait_event(changed: ListItem) -> ListEvent:
+        result = event(changed)
+        if (isinstance(result, FieldChange) and "next_step" in result.fields
+                and followers.has_wait_mark(changed) and _new_model(keeper)):
+            result.fields["marks"] = changed.marks
+        return result
+
+    return _change(keeper, identity, change, wait_event, source, unread=False).item
 
 
 def _remaining_links(item: ListItem, number: int) -> tuple[ItemDependency, ...]:
@@ -8423,7 +8451,7 @@ def _drop_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
         # The locked write handles all removed links together.
         return replace(item, blocked_by=_remaining_links(item, number))
     changed, released = _without_after(keeper, item, number)
-    return follow_start(changed, now()) if released else changed
+    return follow_start(changed, now(), list_settings.Model.OLD) if released else changed
 
 
 def _link_edit(edit: Callable[[ListItem], ListItem]) -> tuple[Callable[[ListItem, datetime], ListItem],
@@ -9026,6 +9054,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             _require_model_state(item.state, changed, changes)
         if "state" in changes or "item_type" in changes or "blocked_by" in changes or "schedule" in changes or schedule_edits:
             changed = _settle_task(keeper, item, changed, requested=changes)
+            if "blocked_by" in changes and "state" not in changes and _new_model(keeper):
+                changed = _queue_after_link(keeper, item, changed)
         validate_item(changed)
         _check_links(changed.number, changes, require_related=require_related, read_dependency=read_reference)
         if schedule_fields(changed.schedule) != schedule_fields(item.schedule):
@@ -9039,6 +9069,9 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         field_changes = changes.copy()
         _ = field_changes.pop("tags", ())
         fields: LogFields = {**field_changes}
+        if (fields.get("item_type") is ItemType.TASK and "next_step" in fields
+                and followers.has_wait_mark(changed) and _new_model(keeper)):
+            fields["marks"] = changed.marks
         if "state" in fields:
             fields["state"] = changed.state
             if "eta" in fields and changed.state is ItemState.SCHEDULED:
@@ -9995,6 +10028,7 @@ def make_plan(keeper: staff.StaffId, identity: str, items: tuple[int, ...], requ
     if not items:
         return plan
     store = item_store(keeper)
+    queued_members: list[SavedEdit] = []
     with store.locked():
         plan = list_records.load(keeper, identity)
         source = f"plan conversion {plan.number}, request {request}"
@@ -10004,18 +10038,29 @@ def make_plan(keeper: staff.StaffId, identity: str, items: tuple[int, ...], requ
         for number in items:
             item = list_records.load(keeper, f"L{number}")
             if plan.number in after_numbers(item):
+                before = item
                 item, released = _without_after(keeper, item, plan.number)
+                moment = now()
                 if released:
-                    item = with_marks(item, followers.wait_marks(item.marks, waits=False))
+                    item = followers.finish(before, item, moment, _start_task)
                 note = f'Removed "After item {plan.number}" because this item is now part of that Plan.'
-                item = replace(item, log=(*item.log, ItemChange(now(), note, source)))
+                fields = followers.changed_fields(before, item)
+                fields.update(_mark_log_fields(before, item))
+                if fields:
+                    change = ItemChange(moment, FieldChange("Updated", fields), source)
+                    item = replace(item, log=(*item.log, change))
+                item = replace(item, log=(*item.log, ItemChange(moment, note, source)))
+                if before.state is ItemState.WORKING and item.state is ItemState.QUEUED:
+                    queued_members.append(SavedEdit(before, item))
             elif item.part_of == plan.number:
                 continue
             _save(store, replace(item, part_of=plan.number))
         queued = ItemChange(now(), FieldChange("Updated", {"state": ItemState.QUEUED}), source)
         plan = replace(plan, state=ItemState.QUEUED, log=(*plan.log, queued))
         _save(store, plan)
-        return plan
+    for result in queued_members:
+        _after_task_write(keeper, result.before, result.item)
+    return plan
 
 
 def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kind: WorkItemKind | PageRequest,
@@ -11677,6 +11722,21 @@ def _save_ask_changes(store: record_store.NumberedRecords, before: ListItem, aft
             notify(f"{after.id}/{ask.ask_id}", ask)
 
 
+def _other_needs_me_sentence(item: ListItem, what: str, keeper: staff.StaffId, requester: staff.StaffId) -> str:
+    """Give the finding when nate reads another question on the item, or an empty string."""
+    if ItemMark.NEEDS_ME not in item.marks:
+        return ""
+    members = staff.snapshot()
+    sentence = separate_needs_me_sentence(item, members)
+    if not sentence or _same_question(sentence, what):
+        return ""
+    producer = members.by_id(item.producer)
+    name = f" {producer.name}" if producer else ""
+    remedy = ("change the sentence with update" if producer_update_allowed(item.producer, producer_scope(keeper, requester))
+              else f"ask the item producer{name} to change the sentence")
+    return f"Needs me says “{sentence}”. Use the same words in --what or {remedy}."
+
+
 class _ChoiceAlreadyOpen(Exception):
     def __init__(self, ask: Ask) -> None:
         super().__init__(ask.ask_id)
@@ -11722,15 +11782,8 @@ def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staf
             for existing in open_asks(item):
                 if existing.kind is AskKind.CHOICE and _same_question(existing.what, what):
                     raise _ChoiceAlreadyOpen(existing)
-        if kind is AskKind.CHOICE and ItemMark.NEEDS_ME in item.marks:
-            members = staff.snapshot()
-            sentence = separate_needs_me_sentence(item, members)
-            if sentence and not _same_question(sentence, what):
-                producer = members.by_id(item.producer)
-                name = f" {producer.name}" if producer else ""
-                remedy = ("change the sentence with update" if producer_update_allowed(item.producer, producer_scope(keeper, requester))
-                          else f"ask the item producer{name} to change the sentence")
-                raise ListError(f"Needs me says “{sentence}”. Use the same words in --what or {remedy}.")
+        if kind is AskKind.CHOICE and (finding := _other_needs_me_sentence(item, what, keeper, requester)):
+            raise ListError(finding)
         ask = Ask(f"A{len(item.asks) + 1}", kind, what, why, target, config, moment, details)
         return replace(item, asks=(*item.asks, ask))
     try:
@@ -12435,9 +12488,9 @@ def _settle_priority_words(store: record_store.NumberedRecords, item: ListItem, 
     try:
         outcome = staff.settle_priority_request(priority.delivery_key, command)
     except OSError:
-        if (command is staff.RefuseUnappliedPriority.REQUEST
+        if (command is staff.RefuseUnappliedPriority.REQUEST or notice.origin is PageNoticeOrigin.LIST_PAGE
                 or has_priority_start(item, notice.request.removesuffix("-words"))):
-            # A repeated start request can finish this write with the same staff receipt.
+            # A page save and a start request are repeated. The repeat finishes this write with the same staff receipt.
             raise
         # Resolve a lost writer reply under the same staff transaction lock.
         outcome = staff.settle_priority_request(priority.delivery_key, staff.RefuseUnappliedPriority.REQUEST)
@@ -12461,10 +12514,11 @@ def save_priority_words(keeper: staff.StaffId, identity: str, request: str, word
         if isinstance(previous, PageFeedback):
             if not picture_links.same_request_words((previous.form_words, words)):
                 raise ListError("this request already has different words")
-            if (origin is PageNoticeOrigin.LIST_PAGE and item.state is ItemState.WORKING
+            # The browser and the server repeat a save that stopped before the priority write. A settled refusal stays final.
+            if (origin is PageNoticeOrigin.LIST_PAGE and item.state is not ItemState.CLOSED
                     and isinstance(previous.priority, PriorityWordsRequest)
                     and previous.priority.save is PriorityWordsSave.PREPARED
-                    and previous.recipient == item.producer and has_priority_start(item, request)):
+                    and previous.recipient == item.producer):
                 apply = staff.ApplyPriorityRequest(item.producer, staff.TopItem(item.number))
                 settled = _settle_priority_words(store, item, previous, apply)
                 return PriorityWordsSubmission(settled, new_request=True)
@@ -13679,7 +13733,7 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evid
     for name, words, key in sent:
         limit = limits.get(name, "")
         outcome = console_text.check(words, "list field", key=None if spent else key,
-                                     one_refusal=console_text.OneRefusal.ANY, caller_refused=bool(limit))
+                                     caller_refused=bool(limit))
         if found := " ".join(filter(None, (limit, console_text.refusal_reason(outcome, "list field", name_fixed_rules=False)))):
             reasons.append(f"{name}: {found}")
     if reasons:
@@ -14308,6 +14362,24 @@ def _cli_go_details(args: argparse.Namespace, kind: AskKind, record: staff.Staff
     return GoRequestDetails(team_id, stops, command or "")
 
 
+def _ask_findings(ask: Ask) -> str:
+    """Give the findings of the fixed rules that the text check of the question does not make."""
+    findings: list[str] = []
+    try:
+        list_records.validate_ask(ask)
+    except ListError as error:
+        findings.append(str(error))
+    if isinstance(ask.details, ChoiceDetails):
+        findings.extend(console_text.fast_refusal(line, "list field") for line in (*ask.details.answers, ask.details.then))
+    return "\n".join(filter(None, findings))
+
+
+def _accepted_ask_lines(asks: Iterable[Ask]) -> frozenset[str]:
+    """Give each line of an earlier ask in each place that a new ask can use it (List 2237)."""
+    texts = {text for ask in asks for text in (ask.what, ask.why, ask.stops) if text}
+    return frozenset(f"{place}{text}" for text in texts for place in ("## ", "", "- Wait: ")) | {"Choices:"}
+
+
 def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper: staff.StaffId, caller: staff.StaffRow,
                   kind: AskKind, details: AskDetails) -> None:
     identity = _cli_item_id(cast(str, args.id))
@@ -14317,11 +14389,13 @@ def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper:
     what, why = cast(str, args.what), cast(str, args.why)
     key = console_text.draft_key("list-ask", keeper, identity, caller.id, kind, target)
     context = f"{why}\n\nChoices:\n- Wait: {details.stops}" if isinstance(details, GoRequestDetails) else why
-    if isinstance(details, ChoiceDetails):
-        for line in (*details.answers, details.then):
-            console_text.require(line, "list field", refusal=ListError)
-    console_text.require(context, "question", identity=key, title=what, refusal=ListError,
-                         keep_title=True)
+    item = list_records.load(keeper, identity)
+    findings = [_ask_findings(Ask("A1", kind, what, why, target, False, now(), details))]
+    already_open = any(ask.kind is AskKind.CHOICE and _same_question(ask.what, what) for ask in open_asks(item))
+    if kind is AskKind.CHOICE and not already_open:
+        findings.append(_other_needs_me_sentence(item, what, keeper, caller.id))
+    console_text.require(context, "question", identity=key, title=what, refusal=ListError, keep_title=True,
+                         caller_findings="\n".join(filter(None, findings)), accepted_lines=_accepted_ask_lines(item.asks))
     result = add_ask(keeper, identity, kind=kind, target=target, what=what, why=why, config=cast(bool, args.config),
                      requester=caller.id, source=caller.name, details=details)
     opened = result if isinstance(result, Ask) else result.ask

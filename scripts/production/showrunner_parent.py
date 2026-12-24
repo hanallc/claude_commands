@@ -52,6 +52,13 @@ def save_notice(child: str, notice: PendingParentNotice) -> None:
     write_text_atomic(path, json.dumps({"action": notice.action, "parent": notice.parent}, sort_keys=True) + "\n")
 
 
+def discard_attach(child: str) -> None:
+    """Drop the notice of an attachment that never finished."""
+    pending = _pending_notice(child)
+    if isinstance(pending, PendingParentNotice) and pending.action == "attach":
+        _notice_file(child).unlink()
+
+
 def _tell(child: str, texts: dict[str, str]) -> None:
     notices = showrunners.tell_others(texts, f"showrunner-tree:{child}")
     for line in notices.lines:
