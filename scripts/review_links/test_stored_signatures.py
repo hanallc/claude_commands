@@ -73,6 +73,20 @@ class StoredSignatureTests(ReviewLinksServerFixture):
         closed, = (entry for entry in list_records.load(keeper.id, item.id).asks if entry.ask_id == ask.ask_id)
         self.assertIsInstance(closed.status, list_records.GoClosedNo)
 
+    def test_a_checked_no_status_answers_after_the_secret_changed(self) -> None:
+        _ = change_page.console_folder(self.root)
+        _, _, _, _, body = self.go_fixture()
+        with capture_sender("send_message"), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            with self.list_stop():
+                hold = self.press(go_ledger.GO_NO_PATH, body)
+            self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+            with self.list_stop():
+                hold = self.press(go_ledger.GO_NO_PATH, body + "&" + urlencode({"delivery-mode": "status"}))
+                self.write_secret("{")
+            status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{hold}")
+        self.assertEqual(status, 200, result)
+        self.assertIn("words_delivery", result)
+
     def test_checked_words_without_a_go_are_kept_after_the_secret_changed(self) -> None:
         _ = change_page.console_folder(self.root)
         _, _, _, _, body = self.go_fixture()

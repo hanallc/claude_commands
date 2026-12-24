@@ -6686,7 +6686,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if self.send_continues(fields):
                     return
                 with server.list_store_access():
-                    outcome = server.take_send_result(fields) or list_page.go_no_status(server.root, body)
+                    outcome = server.take_send_result(fields) or list_page.go_no_status(
+                        server.root, body, token_checked=self.stored_token_checked())
                 result = words_delivery_result(outcome)
                 if isinstance(outcome, change_page.FailedDelivery):
                     result["send_failure"] = list_page.NO_NOT_RECEIVED

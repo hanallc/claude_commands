@@ -6440,9 +6440,9 @@ def deliver_go_no(closed: GoNo) -> str:
     return NO_DELIVERY_UNCONFIRMED if isinstance(result, change_page.DeliveryUnconfirmed) else ""
 
 
-def go_no_status(root: Path, body: str) -> change_page.DeliveryOutcome:
+def go_no_status(root: Path, body: str, *, token_checked: bool = False) -> change_page.DeliveryOutcome:
     """Read the delivery of a saved No."""
-    keeper, identity, ask_id, _, _, _ = _signed_go(root, body)
+    keeper, identity, ask_id, _, _, _ = _signed_go(root, body, token_checked=token_checked)
     return words_delivery_status(ListFeedbackDelivery(keeper, identity, ask_id + "-no"))
 
 
