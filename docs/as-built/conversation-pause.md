@@ -24,6 +24,8 @@ message_arrived(
 **Only the user's own prompt is `TYPED`.** The hook passes the source and session identity to `auto_silence.py active`.
 Only `UserTypedPrompt` changes `last_active` or ends automatic silence.
 Peer prompts, script prompts, harness notices, and unknown prompts preserve silence.
+A script types each prompt of a probe session (`CLAUDE_PROBE_SESSION=1`).
+So the `hello` of a login check is a script prompt.
 Claude Code supplies no trusted keyboard-origin field in the hook input.
 
 `Herdr.prompt` encloses generated prose in a script envelope.

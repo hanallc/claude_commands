@@ -11,6 +11,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.lib import script_prompts  # noqa: E402
+from scripts.lib.probe_session import PROBE_ENV
 
 
 class ScriptPromptTests(unittest.TestCase):
@@ -43,6 +44,22 @@ class ScriptPromptTests(unittest.TestCase):
             source = conversation_pause.prompt_source(text, lambda: frozenset(), lambda: ())
         self.assertIs(source, conversation_pause.PromptSource.SCHEDULED)
         self.assertFalse(script_prompts.typed_by_script("w1:p1", text))
+
+    def test_the_hello_of_a_login_check_sends_no_user_activity(self) -> None:
+        from scripts.hooks import conversation_pause, prompt_steps
+        from scripts.production import staff
+
+        for marker, sent in (("1", []), ("", ["UserTypedPrompt"])):
+            # A login check has no pane.
+            with (self.subTest(marker=marker),
+                  patch.dict(os.environ, {PROBE_ENV: marker, "HERDR_PANE_ID": "", "CLAUDE_CODE_SESSION_ID": "check",
+                                          "AUTO_SILENCE_COMMAND": "auto-silence-fixture"}),
+                  patch("os.posix_spawnp") as spawn):
+                source = conversation_pause.prompt_source("hello", lambda: frozenset(), lambda: ())
+                prompt_steps.record_activity("check", prompt_steps.activity_name(source, "hello"), "hello",
+                                             staff.StaffSnapshot(()))
+                commands = [cast(list[str], call.args[1]) for call in spawn.call_args_list]
+                self.assertEqual([command[3] for command in commands], sent)
 
     def test_old_record_classifies_as_script_until_the_hook_consumes_it(self) -> None:
         from scripts.hooks import conversation_pause
