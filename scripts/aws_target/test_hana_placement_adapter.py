@@ -86,6 +86,14 @@ class HanaPlacementAdapterTests(unittest.TestCase):
                     self.assertEqual(adapter.gpu_setup(HanaGpuNextestTransport(path, 'hana-gpu'), standard_spot=not gpu_tests),
                                      HanaStepRefused(adapter.GPU_SETUP_REQUIRED))
 
+    def test_a_gpu_destination_is_never_a_guest_destination(self) -> None:
+        gpu = placement.PlacementDestination('ssh', 'hana-gpu', 'hana-gpu', claim_state.RepositoryScope('hana', 'https://github.com/team/hana'), slot=1)
+        guest = replace(gpu, target='fixture-guest', scope=claim_state.RepositoryScope('claude'))
+        for number in (0, 1):
+            with self.subTest(number=number):
+                self.assertFalse(placement.is_saved_gate_guest_destination(replace(gpu, slot=number)))
+                self.assertTrue(placement.is_gate_guest_destination(replace(guest, slot=number)))
+
     def test_queue_keeps_the_spot_reason_until_the_claim_is_released(self) -> None:
         fixture = self.fixture()
         reason = 'Spot reclaimed: Spot capacity was reclaimed'

@@ -11,7 +11,7 @@ from typing import Literal
 from urllib.parse import quote
 
 from scripts.accounts import accounts
-from scripts.agents import member_account, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
+from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.lib import build_folders, claude_flags, models_registry, session_footer
 from scripts.message import sessions
@@ -172,7 +172,8 @@ def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, na
     launched = claude_flags.parse_claude_arguments(source.launch.arguments)
     arguments = pane_record.claude_conversation_arguments(source.identity, name,
         pane_record.ClaudeResumeSettings(settings.model, settings.effort),
-        launched.plugin_directories, remote_control=True, fork=True)
+        launched.plugin_directories, remote_control=True, fork=True,
+        mode=code_mode.live_mode(None, source.launch.process.environment))
     return [*arguments, "--", prompt]
 
 
@@ -368,6 +369,13 @@ def run(reference: str, name: str) -> int:
                            unset_environment=(prepared.unset_environment | unset).difference(environment))
         if configuration is not None:
             prepared = replace(prepared, env=configuration.environment(prepared.env))
+        if source.kind == "claude":
+            # A clone continues the conversation of its source, so it keeps the mode of its source.
+            mode = code_mode.live_mode(None, source.launch.process.environment)
+            removed = frozenset({code_mode.CODE_MODE_ENV}) if isinstance(mode, staff.NoCodeMode) else frozenset[str]()
+            prepared = replace(prepared, env=code_mode.launch_environment(mode, prepared.env),
+                               unset_environment=prepared.unset_environment | removed)
+            code_mode.ensure_launch(prepared.env)
         if client.foreground_launch(source.pane, source.kind) != source.launch:
             raise ValueError(f"{reference}: source changed before the fork")
         arguments = _arguments(source, settings, name)

@@ -751,7 +751,8 @@ def write_workflow_fixture(folder: Path) -> None:
     _ = write_config_fixture(folder / "workflow.conf", "".join(
         f"{section}.{member.name.lower()}.shown={workflow.FIXED.word(member)}\n"
         for section, members in (("states", list_records.ItemState), ("marks", list_records.ItemMark),
-                                 ("types", list_records.ItemType)) for member in members))
+                                 ("types", list_records.ItemType), ("steps", list_records.WorkStep),
+                                 ("buttons", workflow.Button)) for member in members))
 
 
 @contextmanager
