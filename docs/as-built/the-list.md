@@ -995,6 +995,9 @@ For a Closed Plan, the log must contain an approval or an earlier state other th
 It uses `~/` for paths under the home folder and an absolute path elsewhere.
 The same write sets the design to ready only if the design still names the run.
 `plan_document.document` expands `~` on the local machine and returns `NoDocument.ABSENT` when the item has no text path.
+An owner move stores the document revision that it writes in `record_details["plan"]["moved_revision"]`.
+`plan_document.awaits_press` is false for the moved revision and for the revision of the last press. The page then shows no buttons.
+The buttons return after the next document change.
 
 With the new model, the List groups members by List folder and `part_of`.
 For an approved, open Plan, `plan_state.counted` supplies the state, Needs me mark and count of closed items.
@@ -1278,8 +1281,8 @@ The report lists missing files and open List items whose Unit names this owner w
 - Use `--item <number>` for existing work or the item that holds a plan.
 - Use `--proof` for unfinished proof or `--approval "<sentence>"` for work that needs approval from nate.
 - Use `--working` for a phase in the merge line.
-- Use `--approved "<exact words>" --approved-at <ISO time with zone>` on a plan entry only after nate approves that plan.
-  Copy his words without a change. Omit both options if he gave no approval.
+- Use `--approved "<exact words>" --approved-at <ISO time with zone>` on a plan entry only after nate answers the check of that plan.
+  Copy his words without a change. Omit both options if he gave no answer.
 - For an add-on, give the action, answer and target with `--action`, `--answer` and `--target`.
   Use `--target L17` with `--answer current` to select the phase that uses L17.
   A missing entry or an unavailable phase needs a new review.
@@ -1309,9 +1312,10 @@ Otherwise, the command saves a backup before it changes the List.
 Each Plan without a document gets a new `<plan stem>-list.md` document beside the old plan.
 If the container has a document, the move adds the lines of the owner to it and makes no second file. The backup includes it.
 A document that has unfinished phases or unread lines needs a correction before the move.
-The move saves the words of nate from the mapping as the approval of the new revision, with their time.
-It saves no approval without his words, or if the earlier lines of the document have none.
-A move without his words into an approved document makes a revision that he did not approve.
+The move saves its new document revision on the Plan, so the page shows no buttons for that revision.
+If the shared document has an earlier change that waits for a press, the move saves no revision and the buttons stay.
+The move writes the words of nate from the mapping, with their time, into the log of the Plan as his answer to the check.
+It records no Plan approval, because nate pressed no button.
 The log and the message to the former owner name the move as the source of a conversion.
 The log line that stores this message has the source "nate via Studio". The record format accepts no other source for a Studio message.
 The command preserves existing files and reports a name conflict for review.

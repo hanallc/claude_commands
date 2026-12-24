@@ -21,7 +21,7 @@ from scripts.lib import atomic_file, conf, file_lock
 from scripts.list_stop import admission, list_stop
 from scripts.production import item_refs, list_records, owner_mapping, owner_work, plan_document, queue_order, staff
 from scripts.production import the_list, unit_queue, unit_queue_list, unit_queue_map
-from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, PlanApproved
+from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem
 from scripts.production.owner_mapping import (
     AddOnKeep, AddToPlan, Entry, FoundQuestion, MakePlan, NateApproval, NewItem, NewProposal, NotMoved, NotReviewed,
     OwnerMapping, RemovalQuestion, Result, Source, StyleTeamItem, UseItem,
@@ -85,10 +85,10 @@ def _takes_lines(path: Path) -> bool:
     return not (sequence.unread_lines or plan_sequence.order_problems(sequence) or plan_history.pending_phase_sections(text))
 
 
-def _approval_source(approval: NateApproval) -> str:
-    """Keep the exact words in one log line. A log source cannot contain a spaced em dash."""
-    words = json.dumps(approval.words, ensure_ascii=" — " in approval.words)
-    return f"nate, {approval.said.isoformat()}: {words}"
+def _answer(owner: staff.StaffRow, approval: NateApproval) -> str:
+    """Keep the exact words of nate in one log line."""
+    words = json.dumps(approval.words, ensure_ascii=False)
+    return f"nate answered the check of the plan of {owner.name} at {approval.said.isoformat()}: {words}"
 
 
 _LABEL: dict[type[Result], str] = {
@@ -359,21 +359,13 @@ class Transfer:
             item = self.item(line)
             if item.state not in ENDED and item.part_of != plan.number:
                 _ = the_list.update(self.keeper, item.id, {"part_of": plan.number}, source=SOURCE)
-        before, revision = self._document(key, plan)
-        if result.approved is not None:
-            if before is None or before == self._approved_revision(key):
-                _ = the_list.record_plan_approval(self.keeper, plan.id, PlanApproved(revision, "Add to queue"),
-                                                  _approval_source(result.approved))
-            else:
-                report = replace(report, note="No approval saved. The earlier lines have no approval of nate.")
+        revision = self._document(key, plan)
+        answer = _answer(self.owner, result.approved) if result.approved is not None else ""
+        _ = the_list.record_plan_move(self.keeper, plan.id, revision, answer, source=SOURCE)
         self.reports[key] = report
 
-    def _approved_revision(self, key: str) -> str | None:
-        return next((change.what.revision for change in reversed(self.item(key).log)
-                     if isinstance(change.what, PlanApproved)), None)
-
-    def _document(self, key: str, plan: ListItem) -> tuple[str | None, str]:
-        """Write the lines. Return the new revision, after the revision that they join or None."""
+    def _document(self, key: str, plan: ListItem) -> str:
+        """Write the lines. Return the new revision, or "" if the earlier text still waits for a press of nate."""
         path = self.paths[key]
         earlier = plan_sequence.read(path.read_text()) if path.exists() else None
         parts = [self.heads[key]]
@@ -395,11 +387,11 @@ class Transfer:
             raise ValueError(f"Check the lines of {path}. Expected {numbers}. {sequence.unread_lines} {problems}")
         if earlier is not None:
             atomic_file.write_text_atomic(path, text)
-            return earlier.revision, sequence.revision
+            return "" if plan_document.awaits_press(plan, earlier.revision) else sequence.revision
         if not atomic_file.create_text_atomic(path, text):
             raise FileExistsError(path)
         _ = plan_document.save_document(self.keeper, plan.id, path, "")
-        return None, sequence.revision
+        return sequence.revision
 
     def _question(self, key: str) -> None:
         entry, result = self.entries[key], self.results[key]

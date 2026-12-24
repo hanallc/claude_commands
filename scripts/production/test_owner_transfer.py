@@ -312,8 +312,15 @@ class OwnerTransferTests(unittest.TestCase):
                                         "eta": list_records.EtaStatus.NO_ETA_YET})
         yes = NateApproval('Yes.\n"Go" — both', datetime(2026, 12, 25, 10, 12, tzinfo=UTC))
 
-        def approvals() -> list[list_records.ItemChange]:
-            return [change for change in self.item(project.number).log if isinstance(change.what, PlanApproved)]
+        def answers() -> list[tuple[str, str]]:
+            """Read the answers of nate. The move records no press of a button."""
+            log = self.item(project.number).log
+            self.assertFalse(any(isinstance(change.what, PlanApproved) for change in log))
+            return [(change.source, change.what) for change in log
+                    if isinstance(change.what, str) and change.what.startswith("nate answered")]
+
+        def waits() -> bool:
+            return plan_document.awaits_press(self.item(project.number), plan_sequence.read(document.read_text()).revision)
 
         def lines() -> tuple[int, ...]:
             sequence = plan_sequence.read(document.read_text())
@@ -327,10 +334,8 @@ class OwnerTransferTests(unittest.TestCase):
         self.end("release")
         plan = self.item(project.number)
         self.assertEqual((first.documents, plan_document.document(plan), len(lines())), ((document,), document, 1))
-        approval, = approvals()
-        self.assertEqual(approval.what, PlanApproved(plan_sequence.read(document.read_text()).revision, "Add to queue"))
-        said, _, words = approval.source.removeprefix("nate, ").partition(": ")
-        self.assertEqual((datetime.fromisoformat(said), json.loads(words)), (yes.said, yes.words))
+        said = "nate answered the check of the plan of {} at 2026-12-25T10:12:00+00:00: " + json.dumps(yes.words, ensure_ascii=False)
+        self.assertEqual((answers(), waits()), ([(owner_transfer.SOURCE, said.format("letters"))], False))
         # The move is not an action of nate.
         moved = plan.log[len(project.log):]
         notice, = the_list.feedback_requests(plan).values()
@@ -349,14 +354,16 @@ class OwnerTransferTests(unittest.TestCase):
 
         _ = self.join("stamps", project.number, yes)
         self.end("release")
-        self.assertEqual(len(approvals()), 2)
-        unapproved = self.join("covers", project.number, None)
+        self.assertEqual((len(answers()), waits()), (2, False))
+        _ = self.join("covers", project.number, None)
         self.end("release")
-        self.assertEqual([row.note for row in unapproved.entries], ["", ""])
-        late = self.join("cards", project.number, yes)
+        self.assertEqual((len(answers()), waits()), (2, False))
+        # A move must not hide a change that nate did not see.
+        _ = document.write_text(document.read_text() + "\nSend each letter two times.\n")
+        self.assertTrue(waits())
+        _ = self.join("cards", project.number, yes)
         self.end("release")
-        self.assertIn("No approval saved. The earlier lines have no approval of nate.", [row.note for row in late.entries])
-        self.assertEqual((len(approvals()), len(lines())), (2, 4))
+        self.assertEqual((len(answers()), waits(), len(lines())), (3, True, 4))
         self.assertEqual(plan_document.document(self.item(project.number)), document)
 
         _ = document.write_text("# Letters\n\n### Phase 1 — Old draft  · status: todo\n")

@@ -3222,8 +3222,7 @@ def record_step(keeper: staff.StaffId, identity: str, event: list_records.StepSt
 
 
 @admitted
-def record_plan_approval(keeper: staff.StaffId, identity: str, event: list_records.PlanApproved,
-                         source: str = PAGE_SOURCE) -> ListItem:
+def record_plan_approval(keeper: staff.StaffId, identity: str, event: list_records.PlanApproved) -> ListItem:
     """Record the approval once. Keep the Plan state and unread mark."""
     store = item_store(keeper)
     with store.locked():
@@ -3233,8 +3232,25 @@ def record_plan_approval(keeper: staff.StaffId, identity: str, event: list_recor
                 if entry.what == event:
                     return item
                 break
-        changed = replace(item, log=(*item.log, ItemChange(now(), event, source)))
+        changed = replace(item, log=(*item.log, ItemChange(now(), event, PAGE_SOURCE)))
         _save(store, changed)
+        return changed
+
+
+@admitted
+def record_plan_move(keeper: staff.StaffId, identity: str, revision: str, answer: str, *, source: str) -> ListItem:
+    """Save the document revision that an owner move wrote and the answer of nate. An empty value saves nothing."""
+    store = item_store(keeper)
+    with store.locked():
+        item = list_records.load(keeper, identity)
+        changed = item
+        if revision:
+            plan = {**item.record_details.get("plan", {}), "moved_revision": revision}
+            changed = replace(changed, record_details={**item.record_details, "plan": plan})
+        if answer:
+            changed = replace(changed, log=(*item.log, ItemChange(now(), answer, source)))
+        if changed != item:
+            _save(store, changed)
         return changed
 
 

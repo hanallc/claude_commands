@@ -326,6 +326,18 @@ class PlanPanelTests(ListPageFixture):
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.OLD)
         self.assertNotIn("plan_count", list_page.action_state(MORTY.id, closed, status=status))
 
+    def test_a_moved_plan_shows_the_buttons_only_after_a_document_change(self) -> None:
+        plan = self.add("Release", ItemState.QUEUED, item_type=ItemType.PLAN)
+        texts = line(2, "Draft", owner=OWNER.name), line(3, "Publish", owner=OTHER.name)
+        for text in (texts[0], "".join(texts)):
+            path = self.document(plan, text)
+            self.assertEqual(self.detail(plan).count('value="approve-plan"'), 2)
+            revision = hashlib.sha256(text.encode()).hexdigest()
+            _ = the_list.record_plan_move(MORTY.id, plan.id, revision, "", source="Owner move")
+            self.assertNotIn('value="approve-plan"', self.detail(plan))
+        _ = path.write_text("".join(texts) + line(4, "Review", owner=OWNER.name), encoding="utf-8")
+        self.assertEqual(self.detail(plan).count('value="approve-plan"'), 2)
+
     def test_old_model_omits_plan_controls_styles_and_script(self) -> None:
         plan = self.add("Release", item_type=ItemType.PLAN)
         _ = self.member(plan, ItemState.QUEUED)
