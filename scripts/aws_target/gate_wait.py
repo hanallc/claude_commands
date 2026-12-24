@@ -240,7 +240,11 @@ def main() -> int:
     except Exception:
         # The controller reads the box again and decides.
         traceback.print_exc()
-    save_record(folder, replace(record, calls=tuple(box.calls), running_seen_at=box.running_seen_at))
+    try:
+        save_record(folder, replace(record, calls=tuple(box.calls), running_seen_at=box.running_seen_at))
+    except OSError:
+        # The first record is complete. Only the AWS call times of this wait are lost.
+        traceback.print_exc()
     replace_program(CONTROLLER_MODULE, [RESUME, str(record.status), *record.arguments], record.status, held)
     return 1
 
