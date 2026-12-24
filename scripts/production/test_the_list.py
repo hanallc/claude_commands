@@ -562,7 +562,9 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (11, "copy", 0), (11, "same", 0), (11, "title", 1),
+            (12, "copy", 0), (12, "same", 0), (12, "title", 1),
+            (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 0), (11, "parked", 0),
+            (11, "title", 1),
             (10, "copy", 0), (10, "same", 0), (10, "step", 0), (10, "part_of", 0), (10, "not_before", 0), (10, "keyless", 0),
             (10, "feedback", 1), (10, "legacy", 1), (10, "parked", 1), (10, "old alert", 1), (10, "title", 1),
             (9, "copy", 0), (9, "same", 0), (9, "step", 0), (9, "part_of", 0), (9, "not_before", 0), (9, "keyless", 0),
@@ -626,10 +628,10 @@ class TheListTests(unittest.TestCase):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 11:
+                if version < 12:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
-                    if change in ("feedback", "legacy"):
+                    if version < 11 and change in ("feedback", "legacy"):
                         lines = path.read_text().splitlines()
                         last = cast(dict[str, object], json.loads(lines[-1].removeprefix("- ")))
                         feedback = cast(dict[str, object], last["feedback"])
@@ -677,7 +679,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 11)
+                self.assertEqual(repaired["version"], 12)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":
@@ -915,8 +917,8 @@ class TheListTests(unittest.TestCase):
         _ = self.enterContext(patch.object(the_list, "question_wait_minutes", return_value=(owner_wait, 10)))
         moment = START + timedelta(minutes=owner_wait)
         due = the_list.due_question_reminders(store, moment)
-        self.assertEqual([(question.question_id, reminder) for _, question, reminder in due],
-                         [("Q1", the_list.QuestionReminder.OWNER)])
+        self.assertEqual([(question, reminder) for _, question, reminder in due],
+                         [(naive, the_list.QuestionReminder.OWNER)])
         self.assertEqual(the_list.due_question_reminders(store, moment - timedelta(minutes=1)), [])
         current = list_records.load(MORTY.id, item.id)
         the_list._save(store, replace(current, parked_until=moment + timedelta(days=1)))  # pyright: ignore[reportPrivateUsage]
@@ -1088,7 +1090,7 @@ class TheListTests(unittest.TestCase):
 
                 def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str,
                            sent: list[tuple[staff.StaffId, int]] = sent) -> None:
-                    self.assertTrue(urgent and once_key.endswith("-producer"))
+                    self.assertTrue(urgent and once_key.endswith(f"-producer:{recipient.id}"), once_key)
                     self.assertIn(", and it has no answer. ", text)
                     sent.append((recipient.id, minutes))
 

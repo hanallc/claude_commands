@@ -76,6 +76,7 @@ from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, record_table, refusal_answer_index, save_log, settings_zone
 from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, SequenceUnlinkTarget
+from scripts.review_links.start_order import StartJob
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -1913,12 +1914,13 @@ def inherited_listener(address: tuple[str, int]) -> socket.socket | None:
 
 
 def inherit_studio_page(cache: studio_cache.StudioPageCache) -> None:
-    """Take the start page that a restart passed on, so a page load does not wait for the first render."""
+    """Take the start page that a restart passed on. A page load does not wait then, so the start jobs wait."""
     descriptor = os.environ.pop(STUDIO_PAGE_FD, None)
     if descriptor is None:
         return
     try:
         cache.inherit_page(int(descriptor))
+        cache.readers.start_order.hold()
     except (OSError, ValueError, KeyError) as error:
         print(f"review-links Studio page of the last server: {error!r}", file=sys.stderr)
 
@@ -6064,9 +6066,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if len(tokens) != 1 or (not token_checked and not self.valid_request_token(tokens[0])):
             raise PermissionError("The Go token expired. Confirm again.")
         expected = {"page", "key", "value"}
-        machines = fields.get("page") == [machines_page.PAGE]
-        lane = (fields.get("page") == [console_tune.BUILDS_PAGE]
-                or (machines and any(key.startswith(("lanes.", "switch.")) for key in fields.get("key", ()))))
+        lane = (fields.get("page") == [machines_page.PAGE]
+                and any(key.startswith(("lanes.", "switch.")) for key in fields.get("key", ())))
         if lane:
             expected.add("shown_value")
         if set(fields) != expected or any(len(values) != 1 for values in fields.values()):
@@ -7738,15 +7739,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
         if route.path == console_tune.PAGE_PATH:
-            try:
-                if self.tune_form(body)["page"] != console_tune.BUILDS_PAGE:
-                    raise ValueError("Use Undo on the Builds page.")
-            except PermissionError as error:
-                self.hold_admission_refusal(route.path, 403, str(error))
-                return
-            except ValueError as error:
-                self.hold_admission_refusal(route.path, 400, str(error))
-                return
+            self.hold_admission_refusal(route.path, 400, "This setting has no Undo.")
+            return
         if self.is_preview_request(route.path, body):
             self.apply_capture(body)
             return
@@ -8099,7 +8093,9 @@ class StudioSendHolds(send_hold.Holds):
             return frozenset()
         fields = dict(parse_qsl(base64.b64decode(saved["body"]).decode(errors="replace")))
         if path == console_tune.PAGE_PATH:
-            return frozenset(("setting/" + fields.get("key", ""),))
+            # Different Machines keys can change the same machine, so an old choice must apply before a newer one.
+            page = fields.get("page", "")
+            return frozenset((f"setting/{page if page == machines_page.PAGE else fields.get('key', '')}",))
         action = fields.get("action", "")
         if action not in org_chart.QUEUE_ACTIONS and action not in ("top", "clear-top"):
             return frozenset()
@@ -8676,8 +8672,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.source_watcher = studio_cache.SourceWatcher.open()
             if isinstance(self.source_watcher, studio_cache.SourceWatcher):
                 self.review_cache.watch = self.source_watcher.subscribe()
-        self.review_cache.start()
         inherit_studio_page(self.studio_cache)
+        self.review_cache.start()
         self.studio_cache.start()
         try:
             capture_recovery = threading.Thread(target=self.recover_page_captures, name="Capture recovery", daemon=True)
@@ -9068,7 +9064,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         """Render the detail of one List item from its current file."""
         keeper_id, _, identity = key.partition("/")
         keeper = staff.StaffId(keeper_id)
-        with self.list_store_access(), self.staff_read_scope():
+        with self.studio_cache.readers.start_order.item_read(), self.list_store_access(), self.staff_read_scope():
             try:
                 stamp = item_details.item_stamp(key)
                 item = list_records.load(keeper, identity)
@@ -9383,6 +9379,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if isinstance(self.accounts_program, ReadyProgram):
             self.accounts_program.close()
         self._stopping.set()
+        self.studio_cache.readers.start_order.stop()
         deadline = time.monotonic() + self._shutdown_timeout
         with self._capture_workers_lock:
             captures = tuple(self._capture_workers)
@@ -9464,6 +9461,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def refresh_list_projections(self) -> None:
         """Start one background index repair when a List folder changed or work is left."""
         def rebuild() -> bool:
+            if not self.studio_cache.readers.start_order.wait_turn(StartJob.INDEX):
+                return False
             try:
                 with self.list_operation(wait=True) as entered:
                     if entered is list_admission.Admission.ADMITTED:

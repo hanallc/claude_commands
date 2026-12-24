@@ -746,9 +746,7 @@ The page renders these controls with the following functions.
 Go reads the request token from `GET /console/tune`.
 `POST /console/tune` accepts the fields `page`, `key`, `value`, and `token`.
 The POST requires a same-origin Origin header and the current request token.
-A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
-The console saves a held request when the hold ends. Undo cancels it before the save.
-The console refuses a held request from any other page with HTTP 400.
+A setting save has no Undo. The console refuses a request to hold one with HTTP 400.
 The server checks the token before it stores a request that waits for an earlier save. Clear in For you and Kill use the same check.
 A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
@@ -1638,7 +1636,9 @@ A retry after the wait ends returns the existing item without sending another me
 
 Both `/new_item` and the New item window send the reply command to the owner through Review delivery.
 The CLI and browser return the public filing receipt. Keep the reply command in the owner session.
-Use the delivered `change_page.py answer-question` command for every New item type.
+Use the delivered `change_page.py answer-question` command for a Proposal, Investigation or Bug.
+A Question on the List has the `the_list.py answer` command, which needs no reply token.
+A `change_page.py answer-question` command with a token from an earlier message still saves the answer.
 
 Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
 Use the native item ID or the full submission key. The command sends to the current owner session.
@@ -2505,6 +2505,14 @@ A page load does not wait for a render that only brings news from the files.
   The old server holds the save lock and writes the page to a memory file. The memory file has no path on the disk.
   The first render of the new server replaces the page.
   The old server passes on no page if a save runs or if a save is newer than the page.
+- With this start page, the start jobs of the new server let the item reads of the user run first (`start_order.py`, List 5924).
+  - The jobs are the first Review build, the first Studio render and the check of the List index. They run in this order, one at a time.
+  - They wait until no item read runs and 2 seconds passed without one. They run 15 seconds after the start at the latest.
+  - A Review visit starts the Review build at once. A save starts the Review build and the Studio render at once.
+    A Studio load that needs a new page starts the Studio render at once.
+  - The refresh of an open tab waits with the first Studio render, because the tab shows the page before the restart.
+  - A stop of the server ends each wait, and the job does not run.
+  - Without a start page from the server before the restart, no job waits. The recovery of open sends never waits.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
@@ -5758,7 +5766,7 @@ After restart, the server restores saved results and resumes pending actions.
 The server retries pending actions in its existing maintenance cycle.
 The Builds page reads these results at `page_refresh_seconds` intervals through its existing refresh cycle.
 
-- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. A background worker then repairs the List index. The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
+- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. A background worker then repairs the List index; after a code restart it runs last of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
