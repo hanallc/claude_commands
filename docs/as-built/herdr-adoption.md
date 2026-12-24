@@ -96,6 +96,7 @@ Direct starts outside the desktop (`herdr_sessions.py start` and `resume`) refus
 - If `PromptNotSubmitted` has `never_typed` set, `add_unit` closes the new session with `close_untyped_session`. The staff row and worktree let the same command start the session again.
 - `agent_not_ready` reads the visible screen and raises `AgentNotReady(screen)`. No key is sent.
 - After a ready start, `OpeningPrompt(text)` is sent once with `agent prompt`. `NoOpeningPrompt` sends nothing.
+- A prompt of 128 KiB or more goes through the herdr socket request `agent.prompt`, because it does not fit in one command argument. Herdr types it whole and presses Enter once. A request above 1 MiB is refused before any key: `HerdrCommandNotStarted`.
 
 **Placement.** `HerdrPlace(session, pane)` is where a process lives. `NotInHerdr` means the process has no place.
 

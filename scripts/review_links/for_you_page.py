@@ -13,8 +13,10 @@ from typing import Literal, NamedTuple
 
 from scripts.for_you.action import ActionListItem
 from scripts.lib import conf
-from scripts.lib.user_zone import user_zone
+from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import refused_actions, staff, the_list, update_registration
+from scripts.rebuild import need
+from scripts.statusline import rebuild_row
 from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, new_item_dialog, page_frame, review_items, staff_names, unapplied_saves
 from scripts.review_links.for_you_rows import ActionRequesterName, ForYouRow, Requesters, machine_location
 from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, RefusalAnswerSending
@@ -28,6 +30,56 @@ OPEN_NEEDS_ME = ('<script>document.documentElement.hidden=true;location.replace(
 READ_ERROR = "Some actions could not be read."
 PARTIAL_READ = "At least one record could not be read."
 REFUSAL_HEADING = re.compile(r"(?m)^(Why the unit ran the command|Answers)$")
+
+
+def request_stamp(created_at: str, zone: tzinfo) -> str:
+    """Keep the other requests visible when a time has no local date."""
+    try:
+        shown = need.request_time(created_at).astimezone(zone)
+    except (ValueError, OverflowError):
+        return 'Not recorded'
+    label = f'{shown:%b} {shown.day}, {shown:%H:%M %Z}'
+    return f'<time datetime="{shown.isoformat()}">{label}</time>'
+
+
+class ActionDetails(NamedTuple):
+    facts: str
+    rebuild: str
+
+
+def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo) -> ActionDetails:
+    """Show the request time, the place that no instruction names, and the rebuild history."""
+    asked = row.request_time(zone)
+    stamp = 'Not recorded'
+    if asked is not None:
+        try:
+            stamp = f'<time datetime="{asked.isoformat()}">{html.escape(shown_time(asked, zone, labeled=True))}</time>'
+        except OverflowError:
+            pass
+    fields = [('Asked at', stamp)]
+    show_location = bool(row.tab or row.card_kind.direction)
+    if show_location:
+        fields.append(('Machine', html.escape(row.machine)))
+    if show_location or not row.cwd:
+        fields.append(('Working directory', html.escape(row.cwd or 'Not recorded')))
+    facts = ''.join(f'<dt>{label}</dt><dd>{text}</dd>' for label, text in fields)
+    if row.kind != 'rebuild':
+        return ActionDetails(facts, '')
+    why: list[str] = []
+    for request in row.requests:
+        name = names.html(request.requester_reference, request.requested_by or 'Not recorded')
+        when = request_stamp(request.created_at, zone)
+        text = ('<span>' + html.escape(request.reason) + '</span>' if request.reason
+                else f'<span class="rebuild-secondary">{need.NO_REASON}</span>')
+        why.append(f'<li>{text}<small>{name} · {when}</small></li>')
+    history = '<ul class="rebuild-why">' + ''.join(why) + '</ul>' if why else ''
+    comparison = (f'<p>{html.escape(row.reason or rebuild_row.CHANGES_NOT_READ)}</p>'
+                  if row.reason or not why else '')
+    reason = '<section><h3>Why</h3>' + history + comparison + '</section>'
+    if not row.running_revision:
+        reason += '<p class="rebuild-secondary">The running revision is unknown.</p>'
+    reason += '<p><a href="/console/?page=rebuilds" target="_top">Rebuild details</a></p>'
+    return ActionDetails(facts, reason)
 
 
 def _item_targets(rows: tuple[ForYouRow, ...],
@@ -192,13 +244,10 @@ class StopRequester(NamedTuple):
     fact: str
 
 
-def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_names.StaffNames, *,
-                   no_item: bool) -> StopRequester:
-    """Show the owner and keep the full chain available to screen readers."""
+def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_names.StaffNames) -> StopRequester:
+    """Show the owner and the requester roles."""
     parts = [html.escape(member) if isinstance(member, str)
              else f'{html.escape(member.kind.capitalize())} {names.html(member.id, member.name)}' for member in chain]
-    if no_item:
-        parts.append('no List item')
     owner = next(iter(chain), "")
     name = owner if isinstance(owner, str) else owner.name
     shown = html.escape(owner) if isinstance(owner, str) else names.html(owner.id, owner.name)
@@ -207,8 +256,9 @@ def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_na
 
 
 def stop_row(*, title: str, kind: StopKind, reason: str, controls: str, number: str, requester: str,
-             waits: str, stops: str, outcome_label: str, outcome: str, title_button: bool = False) -> str:
-    """Place the question and controls beside the facts. The reason, controls, number, requester and waits contain HTML."""
+             waits: str, stops: str, outcome_label: str, outcome: str, title_button: bool = False,
+             action_facts: str = "") -> str:
+    """Place the controls beside the facts. The reason, controls, number, requester, waits and action facts contain HTML."""
     heading = html.escape(title)
     if title_button:
         heading = f'<button type="button" data-wait-title>{heading}</button>'
@@ -217,7 +267,8 @@ def stop_row(*, title: str, kind: StopKind, reason: str, controls: str, number: 
             + f'<h2>{heading}</h2><span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span></div>'
             + reason + controls + '</div><dl class="stop-facts">'
             + f'<dt>Item</dt><dd class="stop-number">{number}</dd><dt>Asked by</dt><dd>{requester}</dd>'
-            + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{html.escape(outcome)}</dd></dl>')
+            + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{html.escape(outcome)}</dd>'
+            + action_facts + '</dl>')
 
 
 def _number(row: ForYouRow, targets: Mapping[int, item_links.ItemLinkTarget]) -> str:
@@ -278,8 +329,9 @@ def card(row: ForYouRow, *,
                                'Answer saved. Delivery failed.</p>')
         else:
             delivery_status = '<p data-refusal-status role="status">Sending answer.</p>'
-    requester = stop_requester(row.requester_chain, names, no_item=not isinstance(row.item, ActionListItem))
+    requester = stop_requester(row.requester_chain, names)
     kind = stop_kind(row)
+    action_facts = ""
     outcome_label = "Then"
     outcome = f"{requester.name} continues its work" if requester.name else "Work continues"
     if kind == GO_KIND:
@@ -308,34 +360,40 @@ def card(row: ForYouRow, *,
         reason = item_links.link_html(legacy.reason, targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
         controls = '<div class="stop-controls">' + (delivery_status or question_link(row)) + close + '</div>' + legacy.detail
     else:
-        if (decision := row.decision) is not None:
+        shared = action_details(row, names, zone)
+        action_facts = shared.facts
+        if shared.rebuild:
+            details = shared.rebuild
+        elif (decision := row.decision) is not None:
             sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
                          ("If you do nothing:", decision.if_nothing))
             details = '<div class="for-you-facts">' + "".join(
                 f'<p><strong>{label}</strong> {html.escape(sentence)}</p>' for label, sentence in sentences) + '</div>'
         else:
-            reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
-            reason = "\n".join(reasons) or row.reason
-            details = f'<p>{html.escape(reason)}</p>' if reason else ''
+            details = change_browser.question_paragraphs(row.reason)
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
         reason = details + f'<p class="for-you-instruction">{html.escape(where)}</p>'
-        outcome = ("The row closes by itself" if kind == REBUILD_KIND and row.completion == "automatic"
-                   else row.card_kind.close_line(row.machine))
-        details_link = ('<a href="/console/?page=rebuilds" target="_top">Rebuild details</a>'
-                        if kind == REBUILD_KIND else "")
+        if kind == REBUILD_KIND and row.completion == "automatic":
+            outcome = "The row closes by itself"
+        elif row.completion == "automatic" and not row.card_kind.check:
+            outcome = "Automatic"
+        else:
+            outcome = row.card_kind.close_line(row.machine)
         controls = (page_frame.copy_code_block(row.command) + '<div class="stop-controls">'
-                    + '<button type="button" class="button-outline" data-for-you-clear>Clear</button>' + details_link + '</div>')
+                    + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div>')
         clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
     focus_attr = (f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
                   if row.refusal is not None or row.is_question_card or isinstance(row.item, ActionListItem) else "")
     style = ' data-stop-refusal' if row.refusal is not None else ''
+    if kind == COMMAND_KIND and any(isinstance(member, ActionRequesterName) for member in row.requester_chain):
+        style += ' data-action-roles'
     # The question has its own List row, so the Studio counts the two rows once.
     if (question := row.question_target) is not None:
         style += f' data-list-key="{html.escape(f"{question.keeper}/L{question.number}", quote=True)}"'
     content = stop_row(title=row.title, kind=kind, reason=reason, controls=controls, number=_number(row, targets),
                        requester=requester.fact, waits=wait_value(moment, today), stops=row.waits,
-                       outcome_label=outcome_label, outcome=outcome)
+                       outcome_label=outcome_label, outcome=outcome, action_facts=action_facts)
     revision = hashlib.sha256((card_id + "\0" + content).encode()).hexdigest()
     attributes = (f' data-action="{html.escape(row.key, quote=True)}"' + style + clear_attr + focus_attr + delivery_attr
                   + f' data-card-revision="{revision}"')
@@ -464,7 +522,15 @@ REFUSAL_STYLE = '''
 '''
 
 
-STOPS_STYLE = REFUSAL_STYLE + '''
+REBUILD_STYLE = '''
+.rebuild-why{padding:0;margin:0;list-style:none}
+.rebuild-why li+li{margin-top:12px}
+.rebuild-why li>span{white-space:pre-wrap;overflow-wrap:anywhere}
+.rebuild-why small{display:block;margin-top:4px;font-size:12px;overflow-wrap:anywhere}
+.rebuild-why small,.rebuild-secondary{color:var(--ink-3)}
+'''
+
+STOPS_STYLE = REFUSAL_STYLE + REBUILD_STYLE + '''
 .stops-now{margin:0 0 16px;border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
 .stops-now[hidden],.stops-now [hidden]{display:none}
 .stops-group{margin:0;padding:11px 20px;font-size:13px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-3)}
@@ -499,6 +565,11 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 .stop-row .stop-number a{font-size:inherit;font-weight:600}
 .stop-row .stop-controls a{font:inherit}
 .stop-chain{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
+[data-action-roles] .stop-owner{display:none}
+[data-action-roles] .stop-chain{position:static;width:auto;height:auto;clip-path:none}
+.stop-main:has(.stop-rebuild) h3{font:inherit;font-weight:600;margin:7px 0 4px}
+.stop-main .rebuild-why li+li{margin-top:6px}
+.stop-main .rebuild-why small{margin:0}
 .stop-controls{gap:8px 16px;margin-top:14px}
 .stop-controls form{margin:0}
 .stop-answers{display:flex;max-width:100%;min-width:0;gap:12px}
@@ -720,7 +791,7 @@ function createStopsNow({section,openItem,itemKey,itemRoot,dialog,seconds,change
    void refresh();
   }catch(error){
    if(!(error instanceof SendUndone)){
-    notice.textContent=(closing ? 'Could not close ' : 'Could not clear ')+title+'. '+(error.message || 'Try again.');
+    notice.textContent=(closing ? 'Could not close ' : 'Could not clear ')+title+'. '+error.message;
     notice.hidden=false;
    }
   }finally{

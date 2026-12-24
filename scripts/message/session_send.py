@@ -8,6 +8,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 
 from scripts.lib import conf
@@ -138,6 +139,13 @@ def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredVa
     if isinstance(send_script, UseConfiguredValue):
         return _select_sender(selected, [str(python_interpreter), str(default_send_script())])
     return [str(python_interpreter), str(send_script), *selected]
+
+
+def send_words(words: str, *arguments: str, urgent: bool, timeout: float | None = None,
+               environment: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run the sender and give it the words on stdin. One command argument cannot hold 128 KiB."""
+    return subprocess.run(send_argv(*arguments, urgent=urgent), input=words, capture_output=True, text=True,
+                          errors="replace", check=False, timeout=timeout, env=environment)
 
 
 def installed_sender_command(*arguments: str, urgent: bool) -> str:

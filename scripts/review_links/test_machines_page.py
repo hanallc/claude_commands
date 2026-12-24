@@ -593,7 +593,7 @@ global.requestSettingSave = fields => {
             new_item_token: str = 'fixture-token'
             studio_cache: mock.Mock = mock.Mock(saving=nullcontext, record_save=nullcontext)
             review_cache: mock.Mock = mock.Mock()
-            largest_save_bytes: int = the_list.LIST_POST_MAX_BYTES
+            largest_save_bytes: int = serve.FALLBACK_SAVE_BYTES
             send_holds: serve.StudioSendHolds = serve.StudioSendHolds(
                 folder / send_hold.HOLD_FOLDER, replay,
                 tracked_paths=frozenset((console_tune.PAGE_PATH,)))

@@ -235,6 +235,9 @@ send.py ack KEY | reopen KEY | pending [NAME] | retire --to ADDRESS --from SENDE
 send.py drain-sockets
 ```
 
+The pages give the words of a message to the sender on stdin through `session_send.send_words`.
+A scheduled notice gives them as a file on stdin. Linux refuses one command argument of 128 KiB or more.
+
 The argparse boundary builds `RosterLookup(to)` for each recipient.
 `RecipientResolutionScope` is `LocalOnly`, `LocalThenPeer`, or `NamedMachine(host)`.
 `--here` selects `LocalOnly`.
