@@ -2991,6 +2991,37 @@ const until=async(test,message)=>{
                     self.assertEqual(first.result(timeout=TEST_HANG_GUARD_SECS)[0], 400)
                     saved.assert_called_once()
 
+    def test_two_wrong_forms_in_quick_succession_change_nothing(self) -> None:
+        """A refused form stays open until its handler ends. The next form must not wait behind it."""
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        origin = f"http://127.0.0.1:{self.port}"
+        forms = ((for_you_page.CLEAR_PATH, {"card": "action/release"}, "for_you_clear_form", for_you, "clear_card"),
+                 (console_tune.PAGE_PATH, {"page": "aws", "key": "daily_limit", "value": "20"}, "tune_form", console_tune, "save"))
+        for path, fields, check, module, save in forms:
+            with self.subTest(path=path):
+                entered, finish = threading.Event(), threading.Event()
+
+                def refuse(*_arguments: object, started: threading.Event = entered, release: threading.Event = finish,
+                           **_options: object) -> None:
+                    if not started.is_set():
+                        started.set()
+                        _ = release.wait(TEST_HANG_GUARD_SECS)
+                    raise PermissionError("The console token expired.")
+
+                body = urlencode({**fields, "token": "invalid"})
+                with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+                      patch.object(serve.ReviewLinksHandler, check, side_effect=refuse),
+                      patch.object(module, save) as saved, ThreadPoolExecutor(max_workers=2) as pool):
+                    try:
+                        first = pool.submit(self.post, path, body, origin=origin)
+                        self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                        second = pool.submit(self.post, path, body, origin=origin)
+                        self.assertEqual(second.result(timeout=TEST_HANG_GUARD_SECS)[0], 403)
+                    finally:
+                        finish.set()
+                    self.assertEqual(first.result(timeout=TEST_HANG_GUARD_SECS)[0], 403)
+                    saved.assert_not_called()
+
     def test_a_stored_form_repeats_only_with_a_checked_or_valid_token(self) -> None:
         headers = {"Content-Type": "application/x-www-form-urlencoded", "Host": f"127.0.0.1:{self.port}",
                    "Origin": f"http://127.0.0.1:{self.port}"}

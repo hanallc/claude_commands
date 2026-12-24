@@ -45,8 +45,10 @@ def run_import_check(repo: Path, *action: str) -> subprocess.CompletedProcess[st
 import sys
 from pathlib import Path
 from unittest.mock import patch
-from scripts.style import style_ledger
+from scripts.style import style_config, style_ledger
 
+# The fixture shifts numeric settings. The installed reader uses protocol 1.
+patch.object(style_config, "reader_protocol", return_value=1).start()
 before = set()
 def observe(action):
     def start(*args, **kwargs):

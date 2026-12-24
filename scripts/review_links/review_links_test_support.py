@@ -372,6 +372,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         super().__init__(methodName)
         self.save_alerts: list[str] = []
         self.review_posts: HandlerCalls = HandlerCalls()
+        self.change_posts: HandlerCalls = HandlerCalls()
         self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
         self.go_posts: HandlerCalls = HandlerCalls()
@@ -389,6 +390,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         """Finish each write that can reach the state folders, so none reaches the live folders after the test."""
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
         self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
+        self.assertTrue(self.change_posts.wait_until_none_run(), "A POST of a change or question page did not finish.")
         self.assertTrue(self.list_posts.wait_until_none_run(), "A List POST did not finish.")
         self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
         self.assertTrue(self.go_posts.wait_until_none_run(), "A Go POST did not finish.")
@@ -503,6 +505,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         # Handler threads and held sends can outlive the test body. They finish before the state folders are restored.
         self.addCleanup(self.finish_background_writes)
         review_posts = self.review_posts
+        change_posts = self.change_posts
         list_posts = self.list_posts
         new_item_posts = self.new_item_posts
         go_posts = self.go_posts
@@ -541,6 +544,12 @@ class ReviewLinksServerFixture(unittest.TestCase):
                                hold_admission: bool = False) -> None:
                 with review_posts.running():
                     super().review_refusal(status, reason, error, fields, attempt, hold_id, hold_admission=hold_admission)
+
+            @override
+            def browser_answer(self, browser: change_browser.ReviewBrowser) -> None:
+                # The handler sends the message after its reply.
+                with change_posts.running():
+                    super().browser_answer(browser)
 
             @override
             def list_post(self, received: bytes | None = None) -> None:
@@ -1408,7 +1417,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
         def on_mac(ssh: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(ssh[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
-            forwarded = shlex.split(ssh[4])[2:]
+            command = shlex.split(ssh[4])
+            forwarded = command[3:command.index(")")]
             self.assertEqual(forwarded[0], "answer-question")
             self.assertNotIn("--machine", forwarded)
             output = StringIO()
@@ -1416,7 +1426,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                   patch.object(reply_tokens, "path", return_value=case.root / "absent-reply-token.key"),
                   patch.object(record_store, "local_machine", return_value=mac), redirect_stdout(output)):
                 status = change_page.main(forwarded)
-            return subprocess.CompletedProcess(ssh, status, output.getvalue(), "")
+            # SSH to the Mac ends with 0 for each command.
+            return subprocess.CompletedProcess(ssh, 0, output.getvalue() + f"\nrc={status}\n", "")
 
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(natedev / "review"),
                                     "SHOWRUNNER_STATE_DIR": str(natedev / "state")}),
@@ -2306,8 +2317,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
             connection.request("POST", path, body, {**sent, **(headers or {})})
             response = connection.getresponse()
             content = response.read()
-            if review_post and wait_for_delivery:
-                self.assertTrue(self.review_posts.wait_until_none_run())
+            if wait_for_delivery:
+                posts = self.review_posts if review_post else self.change_posts
+                self.assertTrue(posts.wait_until_none_run())
             return response.status, content
         finally:
             connection.close()

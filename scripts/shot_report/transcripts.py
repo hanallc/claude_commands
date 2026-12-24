@@ -344,13 +344,50 @@ def _compact_tool_input(value: object) -> object:
     return value
 
 
+def _script_bytes(text: str) -> bytes:
+    # A transcript can contain half of a surrogate pair. SQLite text cannot.
+    return text.encode("utf-8", "surrogatepass")
+
+
+@dataclass(frozen=True)
+class SavedScriptText:
+    """The event file has the text. The state file has only this mark."""
+
+
+@dataclass(frozen=True)
+class ReadableScriptText:
+    """The event file is open. Read the text only when a command uses the script."""
+
+    db: sqlite3.Connection
+    path: str
+
+    def read(self) -> str:
+        row = cast(tuple[bytes], self.db.execute("SELECT content FROM scripts WHERE path=?",
+                                                 (_script_bytes(self.path),)).fetchone())
+        return row[0].decode("utf-8", "surrogatepass")
+
+
 @dataclass
 class RememberedScript:
-    content: str
+    text: str | SavedScriptText | ReadableScriptText
     classification_state: Literal["unread", "not_related", "shot", "other"] = "unread"
     source: str = ""
     screenshot_calls: int = 0
     selected_content: dict[tuple[str, ...], str] = field(default_factory=dict)
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        # Older states have the text itself.
+        if "content" in state:
+            state["text"] = state.pop("content")
+        self.__dict__.update(state)
+
+    @property
+    def content(self) -> str:
+        if isinstance(self.text, SavedScriptText):
+            raise ValueError("The event file of the script text is not open")
+        if isinstance(self.text, ReadableScriptText):
+            self.text = self.text.read()
+        return self.text
 
 
 @dataclass(frozen=True)
@@ -615,7 +652,7 @@ def _release_large_write(target: BinaryIO) -> None:
 
 
 class _RecordWriter:
-    """Keep parser state separate from the ordered event index."""
+    """Keep parser state separate from the ordered event index and the script texts."""
 
     def __init__(self, path: Path, db: sqlite3.Connection) -> None:
         self.path: Path = path
@@ -639,13 +676,34 @@ class _RecordWriter:
                 os.fdatasync(source.fileno())
             release_cache_pages(source.fileno())
 
+    def open_scripts(self, scripts: dict[str, RememberedScript]) -> None:
+        for path, script in scripts.items():
+            if isinstance(script.text, SavedScriptText):
+                script.text = ReadableScriptText(self.db, path)
+
+    def save_scripts(self, scripts: dict[str, RememberedScript]) -> None:
+        """Write only the texts that changed. A text that is not in memory did not change."""
+        kept = {_script_bytes(path) for path in scripts}
+        saved = cast(list[tuple[bytes]], self.db.execute("SELECT path FROM scripts").fetchall())
+        _ = self.db.executemany("DELETE FROM scripts WHERE path=?", [row for row in saved if row[0] not in kept])
+        _ = self.db.executemany(
+            "INSERT INTO scripts VALUES (?,?) ON CONFLICT(path) DO UPDATE SET content=excluded.content " +
+            "WHERE scripts.content<>excluded.content",
+            ((_script_bytes(path), _script_bytes(script.text)) for path, script in scripts.items()
+             if isinstance(script.text, str)))
+
     def save(self, entry: CachedTranscriptEvidence) -> TranscriptCheckpoint:
-        for script in entry.progress.remembered_scripts.values():
-            script.selected_content.clear()
-        with self.path.open("wb") as target:
-            pickle.dump(replace(entry, evidence=replace(entry.evidence, tool_events=[])), target, protocol=5)
-            _release_large_write(target)
+        # Write the texts, then the state. The caller writes the index last. After a stop between
+        # these writes, the index signature does not match, and the next run reads the transcript again.
+        scripts = entry.progress.remembered_scripts
+        self.save_scripts(scripts)
         self.flush()
+        marked = {path: replace(script, text=SavedScriptText(), selected_content={})
+                  for path, script in scripts.items()}
+        with self.path.open("wb") as target:
+            pickle.dump(replace(entry, evidence=replace(entry.evidence, tool_events=[]),
+                                progress=replace(entry.progress, remembered_scripts=marked)), target, protocol=5)
+            _release_large_write(target)
         return TranscriptCheckpoint(entry.device, entry.inode, entry.observed_size, entry.modified_ns,
                                     entry.cursor, entry.candidate, self.path.name,
                                     _signature(self.path), _checkpoint_report(entry))
@@ -663,6 +721,7 @@ def _writer(cache: PersistentScanCache, record: str = "") -> Generator[_RecordWr
         _ = db.execute("PRAGMA cache_size=-1024")
         _ = db.execute("PRAGMA journal_mode=OFF")
         _ = db.execute("PRAGMA synchronous=OFF")
+        _ = db.execute("CREATE TABLE IF NOT EXISTS scripts (path BLOB PRIMARY KEY, content BLOB)")
         if not path.stat().st_size:
             _ = db.executescript("""
                 CREATE TABLE events (begin INTEGER, finish INTEGER, name TEXT, tool TEXT,
@@ -2597,6 +2656,7 @@ def _new_file_evidence(file: tuple[Agent, Path, str], scratchpad_roots: tuple[Pa
 def _append_file_evidence(prior: CachedTranscriptEvidence, path: Path, stat: os.stat_result,
                           scratchpad_roots: tuple[Path, ...], writer: _RecordWriter) -> int:
     read = TranscriptContentRead(prior.cursor)
+    writer.open_scripts(prior.progress.remembered_scripts)
     fresh = _parse_lines(path, prior.agent, _appended_lines(path, prior.agent, read), prior.progress, scratchpad_roots, writer)
     prior.evidence.calls.extend(replace(call, source_host=prior.source_host) for call in fresh.calls)
     prior.evidence.citations.extend(fresh.citations)

@@ -4388,8 +4388,15 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
 ASK_DESCRIPTION = "File a question for the user. Write its parts as ~/.claude/docs/question_template.md says."
 
 
-@admitted
 def main() -> int:
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("questions", "open", "next", "mark-important", "ask", "answer", "withdraw", "reply", "questions-table"):
+        return staff.record_command(__file__, argv, _local_main)
+    return _local_main(argv)
+
+
+@admitted
+def _local_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     for action in ("prompt", "delivery"):
@@ -4437,7 +4444,7 @@ def main() -> int:
             _ = subcommand.add_argument("--unit", default="", help="the asking unit's staff id; without --production, select its parent")
             _ = subcommand.add_argument("--urgency", default="", help="user, blocks, soon (with --due), normal or later")
             _ = subcommand.add_argument("--due", default="")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     action = cast(str, args.action)
     try:
         if action in ("prompt", "delivery"):
