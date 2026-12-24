@@ -45,6 +45,7 @@ from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import use_default_code_mode
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
 from scripts.review_links import (
@@ -3987,14 +3988,18 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
             identity = staff.native_id(f"00000000-0000-0000-0000-{index:012d}")
             return staff.StaffRow(identity, kind, name, staff.StaffRoot(), current_session=identity)
 
+        use_default_code_mode()
         configured = replace(member(1, "staff-mode", "unit"), code_mode=staff.CodeMode())
         launched = member(2, "launch-mode", "showrunner")
-        standard = member(3, "standard-mode", "unit")
+        ordinary = member(3, "ordinary-mode", "unit")
+        marked = replace(member(5, "marked-ordinary-mode", "unit"), code_mode=staff.CodeMode())
+        for row in (ordinary, marked):
+            self.assertIsInstance(code_mode.role_mode(row), staff.CodeMode)
         paused = replace(member(4, "paused-mode", "unit"), code_mode=staff.CodeMode(),
                          paused=staff.Paused("now", "user", "fixture"))
         live = [sessions.SessionRecord(pid=pid, sessionId=row.current_session, name=row.name,
                                       messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="idle")
-                for pid, row in enumerate((configured, launched, standard), 100)]
+                for pid, row in enumerate((configured, launched, ordinary, marked), 100)]
         root = self.review_root.parent
         directory = root / ".claude1"
         scan = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_observed_role_sessions"))
@@ -4005,13 +4010,13 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(sessions, "running_sessions", return_value=live),
               patch.object(pane_launch, "record_directory", return_value=root / "launches"),
               patch.object(staff, "local_snapshot",
-                           return_value=staff.StaffSnapshot((configured, launched, standard, paused))),
+                           return_value=staff.StaffSnapshot((configured, launched, ordinary, marked, paused))),
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts, "_local_codex_processes", return_value={}),
               patch.object(accounts, "account_dir", return_value=directory),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
               patch.object(pane_reader, "process_environment",
-                           side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
+                           side_effect=[{code_mode.CODE_MODE_ENV: "1"}, {code_mode.CODE_MODE_ENV: "1"}, {}, {}]),
               patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown()),
               patch.object(transcripts, "open_transcript", side_effect=AssertionError("status opened a transcript")),
               patch.object(transcripts, "transcript_paths", side_effect=AssertionError("status searched transcripts")),
@@ -4027,6 +4032,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 row = roles.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
                 last_cell = row.rsplit('<td class="right">', 1)[1]
                 self.assertRegex(last_cell, rf"(?:^|>){expected}(?:</span>|</td>)")
+        self.assertIn("1 in code mode (staff-mode)", roles)
         self.assertIn("1 not running: 1 paused (paused-mode)", roles)
 
     def test_code_mode_count_names_sessions_in_the_not_running_tooltip_form(self) -> None:
