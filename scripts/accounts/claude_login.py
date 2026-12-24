@@ -4,7 +4,8 @@ import re
 
 COMMAND = "login"
 _LOGIN_EXPIRED_LINE = re.compile(
-    r"^[ \t]*(?:login expired|login reached its time limit)\b", re.IGNORECASE | re.MULTILINE)
+    r"^[ \t]*(?:failed to authenticate: this )?(?:login expired|login reached its time limit)\b",
+    re.IGNORECASE | re.MULTILINE)
 
 
 def step(label: str) -> str:

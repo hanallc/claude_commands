@@ -49,7 +49,8 @@ OPTIONS_TARGET = f"{review_page.NEW_ITEM_PATH}?page=list"
 FORM = "/new_item <type> <assignee> <description> [extra, such as a time]"
 RESEND_FORM = "new_item.py resend-reply <item-id>"
 MAY_BE_FILED = "The result is not known. You can safely run the same command again: it files the item only one time."
-SAVE_REPEATS = "The console server has the item and repeats the save until the List has it. Do not send the item again."
+SAVE_REPEATS = ("The console server has the item and repeats the save until the List has it. "
+                "Run the same command again later to read the List number: it files the item only one time.")
 
 
 class ItemType(StrEnum):
@@ -1240,7 +1241,8 @@ def test_filing_caller(session: str) -> bool:
 
 def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:
     """Carry the Mac hook identity to the natedev filing process."""
-    variables = ["env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}"]
+    variables = (["env", f"CODEX_THREAD_ID={session}", "CLAUDE_CODE_SESSION_ID="] if os.environ.get("CODEX_THREAD_ID")
+                 else ["env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}"])
     if "--for-nate" not in arguments and test_filing_caller(session):
         try:
             owner = current_filing_caller(session, staff.snapshot())
@@ -1248,8 +1250,6 @@ def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:
             print(f"new_item: {error}", file=sys.stderr)
             return Outcome.REFUSED
         if isinstance(owner, staff.StaffOwner):
-            if owner.family == "codex":
-                variables[1:] = [f"CODEX_THREAD_ID={session}", "CLAUDE_CODE_SESSION_ID="]
             variables.append("NEW_ITEM_CALLER_PROOF=" + json.dumps(FilingCaller.from_owner(owner).fields()))
     environment = shlex.join(variables)
     command = ('"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/new_item.py" '

@@ -496,7 +496,7 @@ class StatusBoardTests(unittest.TestCase):
         members = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), kind, "fixture-" + kind, staff.STAFF_ROOT,
                                        current_session=staff.StaffId(str(uuid4()))) for kind, _, _, _ in cases)
         stopped = replace(members[0], name="stopped", id=staff.StaffId(str(uuid4())),
-                          current_session=staff.StaffId(str(uuid4())), home=staff.SessionHome(root / ".codex1"))
+                          current_session=staff.StaffId(str(uuid4())))
         left = replace(stopped, name="left", id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())),
                        exited=staff.Exited("2000-01-01T00:00:00+00:00", "operator", "fixture"))
         denied = replace(members[1], name="denied", id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())))
@@ -515,8 +515,10 @@ class StatusBoardTests(unittest.TestCase):
         profiles: tuple[tuple[Literal["claude", "codex"], bool], ...] = (
             ("claude", False), ("codex", False), ("claude", True))
         for family, unreadable in profiles:
+            closed = claude if family == "claude" else root / ".codex1"
+            closed_members = tuple(replace(member, home=staff.SessionHome(closed)) for member in (stopped, left))
             with (self.subTest(family=family, unreadable=unreadable), scratch_account_home(root, {}),
-                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((*members, stopped, left, denied))),
+                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((*members, *closed_members, denied))),
                   patch.object(sessions, "read_registry", return_value=session_records.RegistryRead(
                       (), (root / "denied",) if unreadable else ())),
                   patch.object(sessions, "running_sessions", return_value=[]),
@@ -534,7 +536,7 @@ class StatusBoardTests(unittest.TestCase):
                 expected = {(codex, role): {member.current_session: state}
                             for member, (_, role, _, state) in zip(members, cases, strict=True)}
                 if not unreadable:
-                    expected[claude if family == "claude" else root / ".codex1", "producers"] = {
+                    expected[closed, "producers"] = {
                         stopped.current_session: "exited", left.current_session: "exited"}
                 self.assertEqual(saved.counts, expected)
                 status = "unknown" if unreadable else "exited"
@@ -544,7 +546,6 @@ class StatusBoardTests(unittest.TestCase):
                 models: dict[tuple[Path, str], accounts.CountedSessionModel] = {
                     (codex, member.current_session): accounts.ObservedSessionModel("gpt-6.2-sol", "high") for member in members}
                 if not unreadable:
-                    closed = claude if family == "claude" else root / ".codex1"
                     models[closed, left.current_session] = accounts.SavedSessionExit()
                     closed_rows, _ = project((replace(row(family + "1", ("producers",), (), None, None, None),
                                                       folder=str(closed), tool=family),), saved)

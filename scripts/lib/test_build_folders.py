@@ -5687,12 +5687,12 @@ assert not loaded, loaded
         cases: list[tuple[folders.BuildFolderKind, str]] = [
             ("temporary", "hana-key/unit-proof-abcdef"), ("gate", "proof-abcdef"),
             ("standing", "hana-key/unit-gate"), ("editable", "hana-key-unit/proof"),
-            ("mirror", "hana-key/unit-s3"), ("target", "proof"),
+            ("target", "proof"),
         ]
         for kind, expected in cases:
             with self.subTest(kind=kind):
                 spec = folders.BuildFolderSpec(kind=kind, parent=self.root, suffix_length=6,
-                                                repository="hana-key", owner="unit", purpose="proof", number=3,
+                                                repository="hana-key", owner="unit", purpose="proof",
                                                 suffix="abcdef" if kind in ("temporary", "gate") else "")
                 self.assertEqual(folders.build_folder_path(spec), self.root / expected)
         with mock.patch.object(folders, "build_folder_path", wraps=folders.build_folder_path) as naming:

@@ -28,7 +28,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_exchange, new_records
 from scripts.production import delivery_state, record_store, repeat_rule, staff
-from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType
+from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType, WorkStep as WorkStep
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 from scripts.production.list_destination import ListDestination
@@ -72,18 +72,6 @@ class ReportKind(StrEnum):
 
 OFFERED_TYPES = tuple(kind for kind in ItemType if kind not in (ItemType.PLAN, ItemType.SCHEDULED))
 OFFERED_MARKS = tuple(mark for mark in ItemMark if mark is not ItemMark.WAITING_ON_QUESTION)
-
-
-class WorkStep(StrEnum):
-    DESIGN = "design"
-    WRITING = "writing"
-    REVIEWING = "reviewing"
-    TESTING = "testing"
-    MERGING = "merging"
-    PROVING = "proving"
-    INVESTIGATING = "investigating"
-    REPORTING = "reporting"
-    TASK_WORKING = "task_working"
 
 
 class NoStep(Enum):

@@ -929,6 +929,9 @@ def submit_command(argv):
                 cwd = kwargs.get("cwd")
                 assert cwd is None or isinstance(cwd, (str, Path))
                 return git_run(command, cwd=cwd, capture_output=True, text=True, check=False)
+            if command[:2] == ["bash", "-c"] and command[3:4] == ["launch-settings"]:
+                return git_run(command, input=cast(str, kwargs["input"]), env=cast(dict[str, str], kwargs["env"]),
+                               capture_output=True, text=True, check=False)
             if "show-options" in command:
                 return subprocess.CompletedProcess(command, 0, "", "")
             commands.append(command)

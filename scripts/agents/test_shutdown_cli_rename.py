@@ -2020,6 +2020,19 @@ class UnitRenameTests(UnitRenameFixture):
         self.assertEqual(renamed.name, "gamma")
         self.assertEqual(staff.by_id(foreign.id), foreign)
 
+    def test_bare_unit_rename_selects_the_unit_of_a_codex_showrunner(self) -> None:
+        parent = next(row for row in staff.find(kind="showrunner") if row.name == "demo")
+        own = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        foreign_parent = fixture_member("showrunner", name="foreign")
+        foreign = fixture_member("unit", name="alpha", parent=foreign_parent.id)
+        self.env.update({"CODEX_THREAD_ID": parent.current_session, "CLAUDE_CODE_SESSION_ID": ""})
+        with RenameDisplays(own).installed():
+            self.assert_ok(self.invoke(["rename", "alpha", "gamma"]))
+        renamed = staff.by_id(own.id)
+        assert renamed is not None
+        self.assertEqual(renamed.name, "gamma")
+        self.assertEqual(staff.by_id(foreign.id), foreign)
+
     def test_bare_unit_name_with_two_matches_outside_the_caller_requires_a_path(self) -> None:
         caller = next(row for row in staff.find(kind="showrunner") if row.name == "demo")
         for name in ("first", "second"):

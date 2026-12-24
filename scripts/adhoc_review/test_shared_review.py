@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from scripts.adhoc_review import shared_review
 from scripts.copies.copies_test_support import copies_environment
+from scripts.herdr import herdr
 from scripts.lib import atomic_file, process_start, scratch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
@@ -143,6 +144,37 @@ class SharedReviewTests(unittest.TestCase):
             self.assertEqual(self.cli(OWNER, "resume", expected=2).strip(),
                              "adhoc review: This conversation is no longer bob. Run `resume` in the current conversation of bob.")
             self.assertEqual(json.loads(self.cli(OTHER, "resume")), review)
+
+    def codex_member(self) -> None:
+        member = staff.StaffRow(staff.StaffId(CLONE), "showrunner", "codex", staff.StaffRoot(),
+                                current_session=staff.StaffId(CLONE))
+        _ = self.enterContext(patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((member,))))
+
+    def test_a_codex_member_owns_or_joins_a_review(self) -> None:
+        handle = (OWNER, self.start("first", "second")["review"])
+        self.liveness[CLONE] = sessions.SessionNotLive()
+        thread = {"CODEX_THREAD_ID": CLONE}
+        self.codex_member()
+        with (patch.dict(os.environ, thread),
+              patch.object(herdr, "codex_conversations",
+                           return_value=herdr.CodexConversations({CLONE: (PIDS[CLONE],)}, ()))):
+            _ = self.cli("", "join", "bob")
+            claimed = cast(shared_review.ClaimedItem, json.loads(self.cli("", "next", *handle)))
+            self.assertEqual(claimed["text"], "first")
+            _ = self.cli("", "record", *handle, "1", "Accept")
+        self.assertIn("first → Accept", self.cli(OWNER, "show", *handle))
+        with patch.dict(os.environ, thread):
+            self.assertEqual(self.start("mine", actor="")["owner"], CLONE)
+
+    def test_an_unknown_codex_lookup_does_not_confirm_or_stop_the_member(self) -> None:
+        _ = self.start("first")
+        self.liveness[CLONE] = sessions.SessionNotLive()
+        self.codex_member()
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": CLONE}),
+              patch.object(herdr, "codex_conversations",
+                           return_value=herdr.CodexConversations({}, ("fixture process is unknown",)))):
+            self.assertIn("Cannot confirm your process.", self.cli("", "join", "bob", expected=2))
+            self.assertIsInstance(shared_review.codex_liveness(CLONE), sessions.SessionLivenessUnknown)
 
     def test_owner_resumes_and_closes_the_review_after_a_copy(self) -> None:
         review = self.start("first")
