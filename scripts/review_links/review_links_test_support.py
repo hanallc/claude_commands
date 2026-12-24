@@ -204,7 +204,6 @@ def write_server_config(configuration: Path) -> dict[str, str]:
     _ = write_config_fixture(configuration / "change_review.conf")
     _ = write_config_fixture(configuration / "review_links.conf",
         "code_check_seconds=5\ntailscale_check_seconds=60\nsnapshot_sweep_seconds=3600\n"
-        + "# whole: 1..40000\nnew_item.max_words_chars=40000\n"
         + "# whole: 1..4\nnew_item.max_images=4\n"
         + "# whole: 1..5242880\nnew_item.max_image_bytes=5242880\n"
         + "# whole: 1..12582912\nnew_item.max_total_image_bytes=12582912\n"
@@ -350,7 +349,6 @@ class FailedHoldDelivery(NamedTuple):
     attempts: list[str]
     hold_id: str
     original_key: str
-    retry: str
 
 
 class ReviewLinksServerFixture(unittest.TestCase):
@@ -379,6 +377,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.go_posts: HandlerCalls = HandlerCalls()
         self.held_replies: HandlerCalls = HandlerCalls()
         self.new_item_deliveries: list[threading.Thread] = []
+        self.held_new_items: dict[bytes, str] = {}
 
     @property
     def server(self) -> serve.ReviewLinksServer:
@@ -496,6 +495,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         go_posts = self.go_posts
         held_replies = self.held_replies
         self.new_item_deliveries.clear()
+        self.held_new_items.clear()
         start_delivery = server.start_new_item_delivery
 
         def track_delivery(deliver: Callable[[], object], *,
@@ -528,11 +528,6 @@ class ReviewLinksServerFixture(unittest.TestCase):
                                hold_admission: bool = False) -> None:
                 with review_posts.running():
                     super().review_refusal(status, reason, error, fields, attempt, hold_id, hold_admission=hold_admission)
-
-            @override
-            def review_delivery_retry_post(self, query: str) -> None:
-                with review_posts.running():
-                    super().review_delivery_retry_post(query)
 
             @override
             def list_post(self, received: bytes | None = None) -> None:
@@ -647,6 +642,67 @@ class ReviewLinksServerFixture(unittest.TestCase):
             if finished:
                 self.finish_new_item_posts()
 
+    def failed_new_item(self, body: bytes) -> HttpReply:
+        """Send an item that the server cannot save now. Return the failure that the server keeps from the page.
+
+        The page gets "held". The save waits for repeat_new_item, so a test can read the state between the two.
+        """
+        holds = self.server.send_holds
+        failures: list[send_hold.HeldResponse] = []
+        defer = send_hold.DirectSave.defer_reply
+
+        def record(save: send_hold.DirectSave, response: send_hold.HeldResponse) -> bool:
+            failures.append(response)
+            return defer(save, response)
+
+        with patch.object(send_hold.DirectSave, "defer_reply", record), self.new_item_repeats_wait():
+            status, header, held = self.held_http("POST", review_page.NEW_ITEM_PATH, body)
+        self.assertEqual((status, header, set(held)), (202, "held", {"hold", "seconds"}))
+        hold = str(held["hold"])
+        self.assertIn(hold, holds.open_saves())
+        self.held_new_items[body] = hold
+        failure, = failures
+        return HttpReply(failure.status, failure.content_type, failure.body)
+
+    def repeat_new_item(self, body: bytes) -> HttpReply:
+        """Let the server repeat the kept save of failed_new_item one time, and return the answer of that repeat."""
+        holds = self.server.send_holds
+        hold = self.held_new_items[body]
+        answers: list[send_hold.HoldReplayOutcome] = []
+        repeated = threading.Event()
+        replay = holds._replay  # pyright: ignore[reportPrivateUsage]
+        finish = holds._finish_release  # pyright: ignore[reportPrivateUsage]
+
+        def record(path: str, headers: Mapping[str, str], data: bytes) -> send_hold.HoldReplayOutcome:
+            answers.append(replay(path, headers, data))
+            return answers[-1]
+
+        def finish_and_report(key: str) -> None:
+            finish(key)
+            if key == hold:
+                repeated.set()
+
+        with (patch.object(holds, "_replay", record), patch.object(holds, "_finish_release", finish_and_report),
+              self.new_item_repeats_wait()):
+            self.assertTrue(holds.send_now(hold))
+            self.assertTrue(repeated.wait(TEST_HANG_GUARD_SECS), "The server did not repeat the save.")
+        self.finish_new_item_posts()
+        answer = answers[-1] if hold in holds.open_saves() else holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+        assert isinstance(answer, send_hold.HeldResponse)
+        return HttpReply(answer.status, answer.content_type, answer.body)
+
+    @contextmanager
+    def new_item_repeats_wait(self) -> Generator[None]:
+        """Give each new timer of a held save a time that a test does not reach."""
+        holds = self.server.send_holds
+        start = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+        def start_late(hold: str, _seconds: float) -> None:
+            start(hold, 3600)
+
+        with patch.object(holds, "_start_timer", start_late):
+            yield
+
     def finish_new_item_posts(self) -> None:
         self.assertTrue(self.new_item_posts.wait_until_none_run())
         for thread in self.new_item_deliveries:
@@ -682,18 +738,27 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "".join(f"{owner} = {keeper.id}\n" for owner in owners), encoding="utf-8")
         return keeper
 
+    def lose_reply(self, active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
+        """Record the result as the server does, then close the connection before the page gets it."""
+        active.close_connection = True
+        if active.direct_save is not None:
+            active.direct_save.result = send_hold.HeldResponse(
+                status, "application/json; charset=utf-8", json.dumps(fields).encode())
+            active.direct_save.reply_started = True
+
     @contextmanager
     def lose_list_send_response(self) -> Generator[list[Mapping[str, object]]]:
         handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
         respond = handler.json_response
         saved: list[Mapping[str, object]] = []
 
-        def lose_first(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
+        def lose_first(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object], *,
+                       hold: send_hold.HoldHeader | None = None) -> None:
             if active.path == review_page.NEW_ITEM_PATH and status == 200 and not saved:
                 saved.append(fields)
-                active.close_connection = True
+                self.lose_reply(active, status, fields)
             else:
-                respond(active, status, fields)
+                respond(active, status, fields, hold=hold)
 
         with patch.object(handler, "json_response", lose_first):
             yield saved
@@ -809,11 +874,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
     def check_new_item_command(
         self, *, fail_retry: bool = False, change_mapping: bool = False, kind: new_item.ItemType = new_item.ItemType.BUG,
         review_type: review_items.ReviewType = review_items.ReviewType.BUG,
-        words_for_limit: Callable[[int], str] = lambda _limit: "The frame time graph has a gap.", prefix: str = "",
+        words: str = "The frame time graph has a gap.", prefix: str = "",
         legacy_notice: bool = False,
     ) -> list_records.ListItem:
         case = self.review_fixture()
-        words = words_for_limit(conf.read("review_links").whole("new_item.max_words_chars"))
         filed_words = prefix + words
         owner = case.ready_submission_recipient()
         unit = case.fixture.unit
@@ -886,6 +950,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
               patch.object(self.server, "delivery_status", case.status),
               patch.object(for_you, "console_address", return_value=for_you.ConsoleAddress("127.0.0.1", self.port)),
               patch("platform.system", return_value="Linux"),
+              patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}),
               patch.object(new_item, "exchange", post),
               patch.object(case.status, "locked", track_delivery_lock),
               patch.object(record_store.NumberedRecords, "locked", track_list_lock),
@@ -897,7 +962,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 code = new_item.main(arguments)
             self.finish_new_item_posts()
             if fail_retry:
-                self.assertEqual(code, new_item.Outcome.FAILED)
+                self.assertEqual(code, new_item.Outcome.FAILED, errors.getvalue())
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn("The automatic retry could not connect.", errors.getvalue())
                 self.assertEqual(len(the_list.records(morty.id)), 1)
@@ -905,7 +970,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 if change_mapping:
                     _ = conf.path("producer_map").write_text("", encoding="utf-8")
             else:
-                self.assertEqual(code, new_item.Outcome.FAILED)
+                self.assertEqual(code, new_item.Outcome.FAILED, errors.getvalue())
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn("Pick a producer.", errors.getvalue())
                 self.assertEqual(investigation.records(owner.id), [])
@@ -1189,7 +1254,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 # Keep coverage for a filing staged before investigations moved to List reports.
                 _ = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
             with stop:
-                response = self.new_item_http(body, finished=True)
+                response = self.failed_new_item(body) if stop_before_row else self.new_item_http(body, finished=True)
             self.assertEqual(response.status, 503 if stop_before_row else 200, response.body)
             before = the_list.records(morty.id, include_closed=True)
             if not stop_before_row:
@@ -1228,7 +1293,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                       patch.object(restarted, "locked", wraps=restarted.locked) as delivery_lock):
                     review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
                 read_staff.assert_called_once_with()
-                self.assertEqual(delivery_lock.call_count, int(answered_marker))
+                # The failed marker takes no claim. The check of its alert reads the state one time.
+                self.assertEqual(delivery_lock.call_count, int(answered_marker) + 1)
                 self.assertIn(str(failure), errors.getvalue())
                 self.assertEqual([item.address.request_id for item in
                                   review_submissions.pending_initial_deliveries(case.root)], [pending_request_id])
@@ -1243,6 +1309,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
             notice, = read_new_item_notices(log)
             self.assertEqual(notice["rows"], [row.id for row in rows])
             self.assertIn(request.words, notice["words"])
+            if stop_before_row:
+                self.assertIn(self.repeat_new_item(body).status, (200, 409))
+                self.assertEqual(the_list.records(morty.id, include_closed=True), rows)
+                self.assertEqual(read_new_item_notices(log), [notice])
 
             if retire_producer:
                 _ = legacy_producer_fixture(owner.id, "")
@@ -1803,6 +1873,58 @@ class ReviewLinksServerFixture(unittest.TestCase):
                                  (200, {'outcome': 'saved', 'words_saved': True}))
         self.assertEqual(self.save_alerts, [])
 
+    def assert_pending_response(self, reply: dict[str, object]) -> None:
+        self.assertIs(reply.get("words_saved"), True, reply)
+        self.assertIs(reply.get("delivery_pending"), True)
+        self.assertIs(reply.get("detail_closed"), True)
+        self.assertTrue({"send_failure", "retry_delivery", "save_fault"}.isdisjoint(reply))
+
+    def release_pending_response(self, hold_id: str) -> None:
+        holds = self.server.send_holds
+        scheduled = threading.Event()
+        start = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+        def schedule(key: str, seconds: float) -> None:
+            start(key, seconds)
+            if key == hold_id:
+                scheduled.set()
+
+        with patch.object(holds, "_start_timer", side_effect=schedule):
+            self.assertTrue(holds.send_now(hold_id))
+            self.assertTrue(scheduled.wait(TEST_HANG_GUARD_SECS))
+        status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}",
+                                          headers={send_hold.REQUEST_HEADER: hold_id})
+        self.assertEqual(status, 202, reply)
+        self.assert_pending_response(reply)
+
+    def restart_response(self, hold_id: str) -> None:
+        """Recover a Response from disk and let the hold timer send the message."""
+        server = self.server
+        self.assertTrue(server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        _ = self.enterContext(patch.object(review_link, "review_root", return_value=server.store_folder))
+        server.review_attempts = serve.ReviewSaveAttempts(server.review_attempts.folder)
+        server.send_holds = serve.StudioSendHolds(server.root / send_hold.HOLD_FOLDER,
+            send_hold.replay_to(server.bound_address, self.port), attempts=server.review_attempts)
+        server.send_holds.recover()
+        self.assertIsInstance(server.send_holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
+        self.assert_response_saved(hold_id)
+
+    def finish_response(self, hold_id: str) -> None:
+        holds = self.server.send_holds
+        with holds._lock:  # pyright: ignore[reportPrivateUsage]
+            self.assertTrue(holds._lock.wait_for(  # pyright: ignore[reportPrivateUsage]
+                lambda: hold_id not in holds._releasing, TEST_HANG_GUARD_SECS))  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(holds.send_now(hold_id), holds.result(hold_id, wait=0))
+        self.assert_response_saved(hold_id)
+
+    def assert_response_saved(self, hold_id: str) -> None:
+        status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}")
+        self.assertEqual(status, 200, reply)
+        self.assertIs(reply.get("words_saved"), True)
+        self.assertFalse(reply.get("delivery_pending"))
+        self.assertNotIn("send_failure", reply)
+        self.assertTrue(self.review_posts.wait_until_none_run())
+
     def failed_delivery_on_one_hold(self) -> FailedHoldDelivery:
         morty, case, cache = self.review_save_fault_fixture()
         key, owner, snapshot = self.answered_review_submission(case, cache)
@@ -1817,13 +1939,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
             self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)[:2],
                              (202, 'held'))
         with patch.object(change_page, 'send_to_staff', side_effect=OSError('The owner is offline.')) as send:
-            self.assertTrue(self.server.send_holds.send_now(hold_id))
-            self.assertEqual(self.held_result(f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+            self.release_pending_response(hold_id)
             self.assertTrue(self.review_posts.wait_until_none_run())
             original_key = next(cast(str, call.kwargs['key']) for call in send.call_args_list if call.args[0] == owner.id)
-        fields = review_page.review_fields(form)
-        retry = urlencode({'row': key, 'token': fields['token'][0], 'failure_attempt': attempts[1]})
-        return FailedHoldDelivery(morty, owner, form, words, attempts, hold_id, original_key, retry)
+        return FailedHoldDelivery(morty, owner, form, words, attempts, hold_id, original_key)
 
     def filed_studio_team_question(self, *, changes: int = 0) -> tuple[ReviewPageFixture, str, list_page.ListRecord]:
         case = self.review_fixture(changes=changes)
@@ -2636,7 +2755,14 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
         """Start a second server on the same root that answers requests, because a recovery sends each held action to it.
 
         Its periodic work stays off, so only the recovery changes the records."""
-        with serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted, patch.object(restarted, "service_actions"):
+        replay_to = send_hold.replay_to
+        def replay_from_the_new_port(address: str, port: int) -> send_hold.Replay:
+            # The live server starts again on its old port. This one has a new port, so each stored origin must name it.
+            replay = replay_to(address, port)
+            return lambda path, headers, data: replay(path, {
+                name: value.replace(f":{self.port}", f":{port}") for name, value in headers.items()}, data)
+        with (patch.object(send_hold, "replay_to", replay_from_the_new_port),
+              serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted, patch.object(restarted, "service_actions")):
             answering = threading.Thread(target=restarted.serve_forever, daemon=True)
             answering.start()
             try:
@@ -2662,7 +2788,9 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
               patch.object(list_page, "recover_goes", side_effect=set_at_end(list_page.recover_goes, recovered)),
-              self.restarted_server()):
+              self.restarted_server() as restarted):
+            for hold in restarted.send_holds.open_saves():
+                self.assertIsInstance(restarted.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
             self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
         return [cast(str, sent_call.args[0]) for sent_call in delivery.call_args_list]
 
@@ -3520,26 +3648,28 @@ class ReviewPageFixture(unittest.TestCase):
         sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+        receipt = serve.SavedReviewAttempt(
+            words_saved=True, hold_id='a'*24,
+            response_delivery=serve.ResponseFeedbackDeliveryTarget(sent.key, sent.path, 'Thank you for the answer.'),
+            delivery_outcome=serve.ReviewDeliveryInProgress('a'*24))
+        pending = {'pending': True, **receipt.reply_fields()}
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,until}=fixtureUndo(),heldFetch=window.fetch,failures=[];
- const content=document.querySelector('[data-review]'),message='Delivery failed: The owner is offline.';
- const retryFailure='Delivery failed: The relay stopped.';
- const lost=LOST;
- let report,reported,retried,retries=0;
+ const content=document.querySelector('[data-review]'),lost=LOST;
  const row=()=>content.querySelector('[data-list-item][data-type="response"]');
  const empty={version:'after-save',index:{n:[],r:[]},facts:pageRefreshFacts()};
+ const key=row().dataset.key;
+ let reads=0,finish;
  window.fetch=(url,options)=>{
-  if(url===reviewSaveFailurePath) return new Promise(resolve=>{report=resolve;reported=new URLSearchParams(options.body);});
-  if(url==='/console/review-delivery-retry'){
-   retried=new URLSearchParams(options.body);
-   if(++retries===1) return Promise.resolve(Response.json({outcome:'saved',words_saved:true,
-    send_failure:retryFailure,retry_delivery:true}));
-   return Promise.resolve(Response.json({outcome:'saved',words_saved:true}));
+  if(url===reviewSaveFailurePath) failures.push('A saved Response needs no report from the page.');
+  if(String(url).endsWith('/'+'a'.repeat(24))){
+   reads++;
+   if(lost && reads===1) return Promise.reject(new TypeError('Lost reply.'));
+   if(reads===(lost ? 2 : 1)) return Promise.resolve(Response.json(PENDING_REPLY,
+    {status:202,headers:{'X-Send-Hold':'pending'}}));
+   return new Promise(resolve=>{finish=resolve;});
   }
-  if(String(url).endsWith('/'+'a'.repeat(24)))
-   return lost ? Promise.resolve(Response.json({hold_state:'missing'},{status:404})) :
-    Promise.resolve(Response.json({answer:'feedback sent',words_saved:true,detail_closed:true,send_failure:message}));
   const query=new URL(url,location.href).searchParams;
   if(query.get('version')==='1' || query.has('index')) return Promise.resolve(Response.json(empty));
   return heldFetch(url,options);
@@ -3553,53 +3683,17 @@ class ReviewPageFixture(unittest.TestCase):
   await until(()=>toast()?.getAnimations().length,'The Undo toast did not show.');
   toast().getAnimations()[0].finish();
   await until(()=>content.dataset.version===empty.version,'The refreshed index did not arrive.');
-  await until(()=>report,'Review did not check the delivery failure.');
-  report(Response.json({outcome:'saved',words_saved:true,send_failure:message,hold:'a'.repeat(24),
-   retry_delivery:true,save_fault:'Save failed at 7:30 AM; sent to save-holder'}));
-  await until(()=>!reviewSaveReports.active,'The outcome check did not finish.');
-  const entry=document.querySelector('[data-draft-list-key]');
-  if(!entry?.textContent.includes('Save failed at 7:30')) failures.push('Show the alert for the failed delivery.');
-  if(lost){
-   if(entry?.querySelector('textarea').value!==words || entry?.querySelector('p').textContent!=='Save failed at 7:30 AM; sent to save-holder' ||
-    entry?.querySelector('button').textContent!=='Got it')
-    failures.push('The receipt keeps the words, the delivery failure, and Got it in Not saved.');
-  }
-  const current=row() && recordDetails(row()).querySelector('[data-review-form]');
-  if(!current?.isConnected || !recordIsOpen(row()) || current.elements.feedback.value!==words ||
-   current.querySelector('[data-send-status]').textContent!==message)
-   failures.push('A failed delivery keeps the Response, the words, and the failure after refresh.');
-  if(lost){
-   document.querySelector('[data-review-draft-toggle]').click();
-   const button=entry.querySelector('button');
-   if(button.disabled) failures.push('Got it remains enabled for the closed Response.');
-   row().querySelector('.list-toggle').click();
-   await until(()=>!row() || !recordIsOpen(row()),'The Response stayed open.');
-   const originalReport=reported;
-   report=null;
-   button.click();
-   if(!button.disabled || !entry.querySelector('p').hidden || entry.getAttribute('aria-busy')!=='true')
-    failures.push('Got it must hide the old failure while delivery starts.');
-   await until(()=>retried,'Got it did not retry delivery.');
-   if(retried.get('row')!==originalReport.get('row') || retried.get('token')!==originalReport.get('token') ||
-    retried.get('failure_attempt')!==originalReport.get('failure_attempt') || retried.has('feedback'))
-    failures.push('Got it retries the signed delivery without submitting the feedback again.');
-   await until(()=>report && !button.disabled,'Got it did not report the failed retry.');
-   if(entry.querySelector('p').hidden || entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!==retryFailure ||
-      entry.querySelector('textarea').value!==words)
-    failures.push('Show the new failure and keep the words before the report arrives.');
-   report(Response.json({outcome:'saved',words_saved:true,send_failure:retryFailure,hold:'a'.repeat(24),
-    retry_delivery:true,save_fault:'Save failed at 7:31 AM; sent to save-holder'}));
-   await until(()=>!reviewSaveReports.active,'The retry report did not finish.');
-   if(!entry.textContent.includes('Save failed at 7:31') || entry.textContent.includes('Save failed at 7:30') ||
-    entry.querySelector('p').textContent!=='Save failed at 7:31 AM; sent to save-holder')
-    failures.push('Show the alert from the latest failed retry.');
-   button.click();
-   await until(()=>!document.querySelector('[data-draft-list-key]'),'A successful retry did not clear Not saved.');
-  }
+  await until(()=>finish,'The server did not receive the next result read.');
+  if(reviewDraftWords(key)) failures.push('The draft stayed after the save.');
+  if(row() && recordIsOpen(row())) failures.push('The card stayed open after the save.');
+  if(content.querySelector('.review-drafts') || /Delivery failed|Save failed|Got it/.test(content.innerText))
+   failures.push('A pending message needs no action on the page.');
+  finish(Response.json({answer:'feedback sent',words_saved:true,detail_closed:true},{headers:{'X-Send-Hold-Outcome':'result'}}));
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        markup = browser_markup(self.root).replace('</body>', probe.replace('LOST', json.dumps(lost))+'</body>')
+        probe = probe.replace('PENDING_REPLY', json.dumps(pending)).replace('LOST', json.dumps(lost))
+        markup = browser_markup(self.root).replace('</body>', probe+'</body>')
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     def check_response_refusal_notice(self, *, retry: bool) -> None:
@@ -3620,9 +3714,11 @@ class ReviewPageFixture(unittest.TestCase):
  let refused=false;
  window.fetch=(url,options)=>{
   if(String(url).endsWith('/'+'a'.repeat(24))){
-   if(refused) return Promise.resolve(Response.json({answer:'feedback sent',words_saved:true,detail_closed:true,state:'Done'}));
+   const headers={'X-Send-Hold-Outcome':'result'};
+   if(refused) return Promise.resolve(Response.json(
+    {answer:'feedback sent',words_saved:true,detail_closed:true,state:'Done'},{headers}));
    refused=true;
-   return Promise.resolve(Response.json({reason},{status:409}));
+   return Promise.resolve(Response.json({reason},{status:409,headers}));
   }
   const query=new URL(url,location.href).searchParams;
   if(refused && (query.has('index') || query.get('version')==='1')) return Promise.resolve(Response.json(fresh));
@@ -3632,6 +3728,7 @@ class ReviewPageFixture(unittest.TestCase):
   first.querySelector('.list-toggle').click();
   const form=await readyReviewCard(first),words='These words belong to the Response.';
   form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>toast()?.getAnimations().length,'The Undo toast did not show.');
   other().querySelector('.list-toggle').click();
@@ -3697,6 +3794,7 @@ class ReviewPageFixture(unittest.TestCase):
  const check=(ok,message)=>{if(!ok) failures.push(message);};
  const requests=[],filings=[];
  window.fetch=(url,options)=>{
+  if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
   if(url===reviewSaveFailurePath)
    return new Promise(respond=>filings.push({respond,body:new URLSearchParams(options.body)}));
   if(options?.method==='POST') return new Promise(resolve=>requests.push(resolve));
@@ -3710,10 +3808,11 @@ class ReviewPageFixture(unittest.TestCase):
   row.querySelector('.list-toggle').click();
   return readyReviewCard(row);
  };
- const draftButton=document.querySelector('[data-review-draft-toggle]');
- const list=document.querySelector('#review-draft-list');
  const inline=key=>content.querySelector('[data-unsaved-review-key="'+CSS.escape(key)+'"]');
- const entry=key=>list.querySelector('[data-draft-list-key="'+CSS.escape(key)+'"]');
+ const entry=key=>reviewDrafts.get(key);
+ const noAlert=()=>!/(Save failed at|save-holder)/.test(content.innerText);
+ const visibleReason=reason=>content.innerText.includes(reason);
+ const currentForm=key=>recordDetails(row(key))?.querySelector('[data-review-form]');
  try{
   top.document.body.style.margin='0';
   frameElement.style.cssText='display:block;width:100vw;height:100vh;border:0';
@@ -3743,6 +3842,7 @@ class ReviewPageFixture(unittest.TestCase):
         setup = r"""
   const fetchSnapshot=window.fetch,posts=[],replies=[];
   window.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(options?.method!=='POST') return fetchSnapshot(url,options);
    posts.push(new URLSearchParams(options.body));
    return new Promise(resolve=>replies.push(resolve));
@@ -3753,17 +3853,13 @@ class ReviewPageFixture(unittest.TestCase):
    row.querySelector('.list-toggle').click();
    return readyReviewCard(row);
   };
-  const list=document.querySelector('#review-draft-list');
   const refuse=async key=>{
    await until(()=>posts.length===1,'the first POST');
    await open(OTHER_KEY);
    shown='fresh';
    replies[0](Response.json({reason:'this item changed while Review was open.'},{status:409}));
    await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the refreshed index');
-   document.querySelector('[data-review-draft-toggle]').click();
-   const entry=list.querySelector('[data-draft-list-key="'+CSS.escape(key)+'"]');
-   await until(()=>entry && !entry.querySelector('button').disabled,'the list action');
-   return entry;
+   return open(key);
   };
 """.replace('OTHER_KEY', json.dumps(other_key))
         self.assertEqual(firefox_probe_results(snapshot_probe_page(
@@ -4379,7 +4475,13 @@ STEPS
                 _ = self.wfile.write(body)
 
             def do_POST(self) -> None:
-                payload = self.rfile.read(int(self.headers['Content-Length']))
+                payload = self.rfile.read(int(self.headers['Content-Length'] or 0))
+                if self.path.endswith('/confirm'):
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    _ = self.wfile.write(b'{}')
+                    return
                 results.append(cast(list[str], json.loads(payload)))
                 self.send_response(204)
                 self.end_headers()
@@ -4719,11 +4821,12 @@ const selection={owner:fixture.owner,type:fixture.matches?fixture.kind:'question
 history.replaceState(null,'','#'+new URLSearchParams(selection));
 window.fetch=async(url,options={})=>{
  const route=new URL(url,location.href);
+ if(route.pathname.endsWith('/confirm')) return Response.json({});
  if(route.pathname==='/send-hold/'+hold){
   filing.resolve();
   await confirmFiling.promise;
   sent=true;
-  return Response.json(fixture.receipt);
+  return Response.json(fixture.receipt,{headers:{'X-Send-Hold-Outcome':'result'}});
  }
  if(route.pathname==='/console/review/new-item'){
   if(options.method==='POST'){
@@ -4883,6 +4986,7 @@ let postCount=0;
 window.setInterval=()=>0;
 window.fetch=(url,options)=>{
  if(options?.method!=='POST') return realFetch(url,options);
+ if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
  postCount++;
  return new Promise(resolve=>posts.set(new URLSearchParams(options.body).get('row'),resolve));
 };

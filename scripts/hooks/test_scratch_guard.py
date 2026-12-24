@@ -15,6 +15,7 @@ from pathlib import Path
 from collections.abc import Callable
 from typing import Protocol, TypedDict, cast, override
 from unittest import mock
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.in_process_test_support import call_main
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -26,8 +27,8 @@ class RootCache(Protocol):
 
 
 HOOK = Path(__file__).with_name("pre-tool-use-scratch-guard.py")
-# One bytecode folder serves every hook start in this module. A fresh copy has no
-# bytecode, so without it each start compiles every imported module again.
+# Without compiled files of the checkout, one bytecode folder serves every hook start in
+# this module, so that not each start compiles every imported module again.
 BYTECODE = tempfile.TemporaryDirectory(prefix="scratch-guard-bytecode-")
 scratch_guard = importlib.import_module(f"scripts.hooks.{HOOK.stem}")
 hook_main = cast(Callable[[], None], scratch_guard.main)
@@ -79,7 +80,8 @@ class ScratchGuardTests(unittest.TestCase):
 
     def hook_environment(self, temp: Path | None = None) -> dict[str, str]:
         environment = {key: value for key, value in os.environ.items() if key != "PYTHONDONTWRITEBYTECODE"}
-        return {**environment, "HOME": str(self.home), "TMPDIR": str(temp or self.temp), "PYTHONPYCACHEPREFIX": BYTECODE.name}
+        return {**environment, "HOME": str(self.home), "TMPDIR": str(temp or self.temp),
+                **child_bytecode_environment(Path(BYTECODE.name))}
 
     def call_hook(self, payload: str, temp: Path | None = None) -> subprocess.CompletedProcess[str]:
         environment = self.hook_environment(temp)

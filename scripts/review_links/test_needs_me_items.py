@@ -642,7 +642,7 @@ window.refreshChoice=snapshot=>{
   button.focus();button.click();finishPost(reply);await flush();await flush();
  };
  const cardUndo=recordDetails(row).querySelector(undo);
- await press(cardUndo,{status:503,reason:'Offline.'});
+ await press(cardUndo,{status:400,reason:'Offline.'});
  check(document.activeElement===cardUndo,'Restore card Undo.');
  const snapshot=listSnapshot();
  const next=new DOMParser().parseFromString(snapshot,'text/html');
@@ -652,10 +652,10 @@ window.refreshChoice=snapshot=>{
  row.querySelector('[data-wait-title]').click();await flush();
  const wide=row.querySelector('.wait-item '+undo);
  const second=row.querySelectorAll('.wait-item '+undo)[1];
- await press(second,{status:503,reason:'Second offline.'});
+ await press(second,{status:400,reason:'Second offline.'});
  check(second.closest('.wait-item').innerText.includes('Second offline.') &&
   !wide.closest('.wait-item').innerText.includes('Second offline.'),'Name the second question only.');
- await press(wide,{status:503,reason:'Offline.'});
+ await press(wide,{status:400,reason:'Offline.'});
  check(document.activeElement===wide,'Restore row Undo.');
  const changed='This question changed. Your answer was not sent.';
  refreshMarkup=studioFixtureMarkup(next.documentElement);
@@ -786,30 +786,30 @@ window.restoreFailures=restoreAnswerFailures;
  await refreshList();await flush();
  check(reads.length===2 && lostPosts().length===1 && lostPosts()[0].get('words')==='Keep the total of L2.',
   'After a page load, a refresh sends the lost words of a closed card.');
- finishPost({status:503,reason:'Try again.'});await flush();
- check(saved().length===2,'Keep the words after a failed send.');
- check(document.body.innerText.includes('Not sent: Try again.'),'Show the failed send.');
+ await repeatPost();
+ check(saved().length===2 && lostPosts().length===2 && lostPosts()[1].get('words')==='Keep the total of L2.',
+  'The page keeps the words and sends them again.');
  await refreshList();await flush();
- check(JSON.stringify(reads.at(-1))==='["L1","L2"]' && lostPosts().length===2,'The next refresh sends the words again.');
+ check(JSON.stringify(reads.at(-1))==='["L1"]' && lostPosts().length===2,'A refresh does not send the words a second time.');
  finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
  check(saved().length===1 && saved()[0].includes('/L1/A1\\n'),'Forget the words that the server has.');
- check(!document.body.innerText.includes('Not sent: Try again.'),'Remove the failure.');
  void checkGo(row,goWords(row),{retry:true});finishPost({words_receipt:true,words_delivery:'lost'});await flush();
  check(lostPosts().length===3 && lostPosts()[2].get('id')==='L1','A retry of a lost Go sends its words to the producer.');
- finishPost({status:503,reason:'Try later.'});await flush();
- check(document.body.innerText.includes('Not sent: Try later.'),'Show the failed retry.');
+ finishPost({reason:'Try later.'});await flush();
+ check(document.body.innerText.includes('Not sent: Try later.'),'Show the refused retry.');
  loadPage();
  states.L1='delivered';
  await refreshList();await flush();
  check(!saved().length,'Forget the delivered words.');
- void checkGo(second,goWords(second),{unknown:true});finishPost({status:503,reason:'Offline.'});await flush();
+ // The status request of an unknown Go gets no answer.
+ void checkGo(second,goWords(second),{unknown:true});await flush();
  states.L2='lost';
  await refreshList();await flush();
  check(lostPosts().length===4 && lostPosts()[3].get('id')==='L2','Send the lost words of a Go whose result is unknown.');
  finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
  check(!saved().length,'Forget the words of the unknown Go.');
  for(const item of [row,second]){
-  void checkGo(item,goWords(item),{unknown:true});finishPost({status:503,reason:'Offline.'});await flush();
+  void checkGo(item,goWords(item),{unknown:true});await flush();
  }
  loadPage();
  states={L1:'unsaved',L2:'unsaved'};
@@ -889,13 +889,9 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
  void checkGo(second(),goWords(second(),'Gone words.'),{unknown:true,confirmed:()=>confirmed++});
  finishPost({words_receipt:true,words_delivery:'lost'});await flush();
  confirmed=0;
- finishPost({status:503,reason:'Try again.'});await flush();
- check(!confirmed && kept()==='Gone words.','The field keeps the words until the server has them.');
- states={'Gone words.':'stored'};
- await read();
- check(page().includes('Saved. Delivery is pending.') && !page().includes('Not sent: '),'The server holds the lost words.');
- states={'Gone words.':'delivered'};
- await read();
+ await repeatPost();
+ check(!confirmed && kept()==='Gone words.' && !page().includes('Not sent: '),'The field keeps the words until the server has them.');
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
  check(!kept() && confirmed===1,'The server has the lost words.');
 
  keepWords(goWords(second(),'Stored words.'));keepWords(goWords(second(),'Second words.','','A2'));
@@ -944,15 +940,17 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
  const unsent=()=>requests.filter(request=>request.get('delivery-mode')==='unsent').map(request=>request.get('words')).sort().join('|');
  await load();
  check(unsent()==='Undo words.' && kept()==='Undo words.','A closed item sends its words to the producer: '+unsent());
- finishPost({status:503,reason:'Try again.'});await flush();await flush();
- check(kept()==='Undo words.' && page().includes('Not sent: Try again. You wrote: “Undo words.”'),'A failed send shows the words.');
+ finishPost({reason:'Refused.'});await flush();await flush();
+ await read();
+ check(kept()==='Undo words.' && page().includes('Not sent: Your words are not in the saved answer. You wrote: “Undo words.”'),
+  'A refused send shows the words.');
  second().dataset.answerFailures=JSON.stringify({A1:''});restoreFailures([second()]);
  check(page().includes('You wrote: “Undo words.”'),'A row update keeps the notice.');
  check(!document.querySelector('[data-action-words-retries] button'),'No retry without a saved answer.');
  states={'Undo words.':'stored'};
  await read();
  check(kept()==='Undo words.' && page().includes('Saved. Delivery is pending.') && !page().includes('You wrote: '),
-  'The server stored the send that answered 503.');
+  'The server has the refused words after all.');
  states={'Undo words.':'delivered'};
  await read();
  check(!kept() && unsent()==='Undo words.' && !page().includes('Delivery is pending.'),'The text ends when the server has the words.');
@@ -1041,14 +1039,15 @@ window.placeNotice=placeAnswerNotice;
  check(field().value==='Card words.' && !unsent(),'The card gets the words.');
  clear();
 
+ const detail=recordDetails(second),body=[...detail.childNodes];
+ detail.innerHTML='<div data-list-item-content>The card of the closed item.</div>';
  goItemClosed=()=>true;
  await start('Closed words.');
  check(unsent()===1,'A closed item sends the words.');
- finishPost({status:503,reason:'Try again.'});await flush();await flush();
- check(page().includes('You wrote: “Closed words.”'),'The failed send shows the words.');
+ finishPost({reason:'Refused.'});await flush();await flush();
+ await read();
+ check(page().includes('You wrote: “Closed words.”'),'The refused send shows the words.');
  goItemClosed=()=>false;
- const detail=recordDetails(second),body=[...detail.childNodes];
- detail.innerHTML='<div data-list-item-content>The card of the closed item.</div>';
  await read();
  check(unsent()===1 && kept()===1,'An old card body of the closed item does not send the words again.');
  detail.replaceChildren(...body);
@@ -1095,11 +1094,8 @@ window.reloadRetries=async row=>{
  const lostPosts=()=>requests.filter(request=>request.get('delivery-mode')==='lost');
  check(lostPosts().length===1 && lostPosts()[0].get('words')==='Check the date too.' && lostPosts()[0].get('answer')==='Undo',
   'Send the words of a Go whose record is gone.');
- finishPost({status:503,reason:'Try again.'});await flush();
- const lostRow=recordDetails(row).querySelector('[data-words-retry]');
- check(lostRow?.innerText.includes('Check the date too.'),'Keep the words after a failed send.');
- lostRow.querySelector('button').click();await flush();
- check(lostPosts().length===2,'Send the words again.');
+ await repeatPost();
+ check(lostPosts().length===2,'The page sends the words again.');
  finishPost({state:'saved',kept:true,applied:false});await flush();
  check(!recordDetails(row).querySelector('[data-words-retry]'),'Remove the words that the server has.');
  check(!recordDetails(row).innerText.includes('Not sent to '),'Remove the failure of the words that the server has.');
@@ -1250,11 +1246,9 @@ window.reloadRetries=async row=>{
  for(let turn=0;turn<2;turn++){await refreshRetries();await flush();}
  check(reads===0,'Read a lost Go record only once.');
  check(lostPosts().length===3,'One send of the lost words runs at a time.');
- finishPost({status:503,reason:'Try again.'});await flush();
- check(recordDetails(current).querySelector('[data-words-retry]')?.innerText.includes('Check the date too.'),
-  'Keep the lost words after a refresh.');
+ await repeatPost();
  await refreshRetries();await flush();
- check(lostPosts().length===4,'A refresh sends the lost words again.');
+ check(lostPosts().length===4,'A refresh does not send the words a second time.');
  readback=()=>{reads++;return {complete:true,words_retries:answers};};
  finishPost({reason:'The server has the record of this Go.'});await flush();
  await refreshRetries();await flush();
@@ -1414,7 +1408,8 @@ window.reloadRetries=async row=>{
   let sent;
   window.fetch=(path,options)=>{
    if(options?.method!=='POST') return send(path,options);
-   check(path===form.action,'Wrong approval path.');
+   if(String(path).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+   check(new URL(path,location.href).href===form.action,'Wrong approval path.');
    sent=send('/accounts',options);
    return sent;
   };
@@ -1543,6 +1538,9 @@ window.reloadRetries=async row=>{
  check(!usable(first) && !usable(copy),'The saved approval stays unavailable.');
  row.querySelector('[data-wait-title]').click();await flush();
  check(recordDetails(row).querySelector('textarea[name=words]').value==='Keep this draft.','Keep the closed draft.');
+ // A row with unsent words stays in each filter.
+ const kept=recordDetails(row).querySelector('textarea[name=words]');
+ kept.value='';kept.dispatchEvent(new Event('input'));
  row.querySelector('[data-wait-title]').click();await flush();
  last.click();show('parked');
  finishPost({reason:'Choice expired.'});await flush();
