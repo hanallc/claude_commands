@@ -5454,7 +5454,8 @@ class _WorkerMoveProgress:
                 return
             try:
                 if progress.members:
-                    moves.finish_move_progress(replace(self._tracked, updated=datetime.now(timezone.utc)))
+                    ended = replace(self._tracked, updated=datetime.now(timezone.utc))
+                    moves.finish_move_progress(replace(ended, progress=moves.ended_move_progress(ended)) if progress.active else ended)
                 else:
                     moves.remove_move_progress(progress.batch_id)
             except (OSError, ValueError, RecursionError) as error:
@@ -5486,6 +5487,10 @@ class _WorkerMoveProgress:
         print(f"accounts: could not write move progress ({type(error).__name__})", file=sys.stderr)
 
 
+def _raised_worker_move(row: staff.StaffRow, error: Exception) -> SessionMoveRefused:
+    return SessionMoveRefused(row.id, " ".join(str(error).splitlines()) or type(error).__name__)
+
+
 @settings_report_scope()
 def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget, why: str, *, target: str,
                       cause: moves.MoveCause, user_command: bool) -> GroupMoveStarted | GroupMoveStartFailed:
@@ -5495,7 +5500,7 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
     results: dict[staff.StaffId, SessionMoveOutcome] = {}
     attempted: dict[staff.StaffId, str] = {}
     family = "codex" if isinstance(destination, FollowWorkersRole) else "claude"
-    with _worker_moves_run():
+    with _worker_moves_run(), ExitStack() as record_end:
         if isinstance(destination, FollowWorkersRole):
             with _workers_move_lock("schedule"):
                 if isinstance(_read_pending_worker_moves(), NoPendingWorkerMoves):
@@ -5505,6 +5510,7 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
         pending_rows = list(selection.selected)
         # A Codex session in this group has the record of its own session move.
         progress = _WorkerMoveProgress(record, target, why, cause)
+        _ = record_end.callback(progress.end)
         while True:
             progress.queue([row for row in pending_rows if row.kind == "worker"], record)
             for row in selection.empty:
@@ -5540,8 +5546,7 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
                         return destination_label, _move_worker_row(
                             pane_moves, row, record, destination_label, why, cause=cause, user_command=user_command)
                 except Exception as error:
-                    reason = " ".join(str(error).splitlines()) or type(error).__name__
-                    return destination_label, SessionMoveRefused(row.id, reason)
+                    return destination_label, _raised_worker_move(row, error)
 
             def move(row: staff.StaffRow) -> tuple[str, SessionMoveOutcome]:
                 destination_label, outcome = attempt(row)
@@ -5571,7 +5576,6 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
                                                        tuple(results.values()))
                         _workers_move_file().unlink()
                 break
-        progress.end()
     outcomes = tuple(results.values())
     stdout, stderr, code = _move_output(outcomes, ())
     finished = GroupMoveStartFailed if code else GroupMoveStarted
@@ -6733,17 +6737,21 @@ def _move_pane_worker(row: staff.StaffRow, target: str, *, dry_run: bool, why: s
         preview = _worker_move_preview(pane_moves, row, record, target, why) or "nothing to move"
         return MoveDryRun(row.id, (*checked, f"{row.name}: {preview}"))
     progress = _WorkerMoveProgress(record, target, why, "by hand", retry_of=retry_of)
-    progress.queue([row], record)
-    progress.start(row, target)
-    checked = _check_pane_worker_target(row, record, target, repair=True, account_config=account_config)
-    if isinstance(checked, SessionMoveRefused):
-        progress.finish(row, target, checked)
-        progress.end()
-        return MoveRefused(checked.reason)
-    with _worker_moves_run():
-        result = _move_worker_row(pane_moves, row, record, target, why or "by hand", cause="by hand", user_command=True)
-    progress.finish(row, target, result)
-    progress.end()
+    with ExitStack() as record_end:
+        _ = record_end.callback(progress.end)
+        progress.queue([row], record)
+        progress.start(row, target)
+        try:
+            checked = _check_pane_worker_target(row, record, target, repair=True, account_config=account_config)
+            if isinstance(checked, SessionMoveRefused):
+                progress.finish(row, target, checked)
+                return MoveRefused(checked.reason)
+            with _worker_moves_run():
+                result = _move_worker_row(pane_moves, row, record, target, why or "by hand", cause="by hand", user_command=True)
+        except Exception as error:
+            progress.finish(row, target, _raised_worker_move(row, error))
+            raise
+        progress.finish(row, target, result)
     stdout, stderr, code = _move_output((result,), checked)
     return (MoveStartFailed if code else MoveStarted)(row.id, target, stdout, stderr, code)
 

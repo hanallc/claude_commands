@@ -3270,7 +3270,7 @@ def record_ended_moves(owner: ClaimOwner, deliver: Callable[[str, str], MoveResu
         now = datetime.now(timezone.utc)
         for record in _local_moves_of(owner):
             ended = replace(record, updated=now, ended=now)
-            progress = _ended_move_progress(ended)
+            progress = ended_move_progress(ended)
             path = _progress_path(progress.batch_id)
             _write_move_progress(replace(ended, progress=progress), path)
             if not progress.stopped and not progress.stop_requested:
@@ -3306,10 +3306,11 @@ def visible_move_progress(record: TrackedMove) -> MoveProgress:
         return progress
     if group_batch_live(record):
         return progress
-    return _ended_move_progress(record)
+    return ended_move_progress(record)
 
 
-def _ended_move_progress(record: TrackedMove) -> MoveProgress:
+def ended_move_progress(record: TrackedMove) -> MoveProgress:
+    """Mark each member that the move did not finish as not moved."""
     progress = record.progress
     members: list[MoveMemberProgress] = []
     for row in progress.members:

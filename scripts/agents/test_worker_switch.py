@@ -396,6 +396,53 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(moves.read_move_progress(), ())
 
+    def test_a_workers_move_that_raises_leaves_no_running_record(self) -> None:
+        source = self.worker("codex")
+        self.set_workers_role("codex2")
+        fault = RuntimeError("Fixture fault.")
+        with self.connected(source):
+            with patch.object(accounts, "_move_worker_row", side_effect=fault), self.assertRaises(RuntimeError):
+                _ = accounts.move(source.id, "codex2")
+            with patch.object(accounts, "_move_worker_row", side_effect=fault):
+                self.assertEqual(self.fixture.move("codex2").returncode, 1)
+            refused = moves.read_move_progress()
+            with patch.object(accounts, "_worker_move_state", side_effect=fault), self.assertRaises(RuntimeError):
+                _ = self.fixture.move("codex2")
+        self.assertEqual(len(refused), 2)
+        for record in refused:
+            self.assertFalse(record.active)
+            state = record.members[0].state
+            assert isinstance(state, moves.MemberMoveFailed)
+            self.assertEqual(state.reason, "Fixture fault.")
+        records = moves.read_move_progress()
+        self.assertEqual((len(records), any(record.active for record in records)), (3, False))
+
+    def test_a_workers_card_has_no_stop_or_move_back_and_clears_after_its_end(self) -> None:
+        source = self.worker("codex")
+        self.set_workers_role("codex2")
+        run = cast(Callable[..., accounts.SessionMoveOutcome], vars(accounts)["_move_worker_row"])
+        pages: list[str] = []
+
+        def during(*arguments: object, **options: object) -> accounts.SessionMoveOutcome:
+            running, = moves.read_move_progress()
+            pages.append(self.moves_window())
+            self.assertEqual(accounts_page.clear_moves(running.batch_id), accounts_page.Refused("A running move cannot be cleared."))
+            return run(*arguments, **options)
+
+        with self.connected(source), patch.object(accounts, "_move_worker_row", side_effect=during):
+            _ = self.fixture.move("codex2")
+        ended, = moves.read_move_progress()
+        pages.append(self.moves_window())
+        self.assertEqual(ended.moved_count, 1)
+        for page in pages:
+            self.assertIn("workers → codex2", page)
+            self.assertNotIn("data-stop-move", page)
+            self.assertNotIn("data-move-back", page)
+        self.assertEqual(accounts_page.clear_moves(f"back/{ended.batch_id}"),
+                         accounts_page.Refused("Choose a stopped move with members to move back."))
+        self.assertEqual(accounts_page.clear_moves(ended.batch_id), accounts_page.Saved())
+        self.assertEqual(moves.read_move_progress(), ())
+
     def test_a_worker_stays_when_the_new_account_has_no_usage(self) -> None:
         source = self.worker("codex")
         self.set_workers_role("codex2")
