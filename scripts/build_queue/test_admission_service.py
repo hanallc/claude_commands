@@ -12628,7 +12628,8 @@ class ServiceTests(unittest.TestCase):
                 send.assert_called_once()
 
                 clear_ready.set()
-                fixture.server.persist()
+                fixture.clock.advance(5)
+                fixture.server.run_once()
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 fixture.server.persist()
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
