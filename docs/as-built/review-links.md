@@ -6014,6 +6014,7 @@ An open row then says who closed the item and when. **Tell** can send the words.
 If the page cannot show the closed card yet, the old card stays and says only "This item is closed."
 The old card also stays while it has a picture that is not saved.
 An open card does not stay if its closed item has an unread reply and the row order is the same. The page then stops the upload.
+An open card of an open item shows a new detail at once and keeps the words, the caret and each picture in its message box that is not saved.
 A new row for a collapsed open item keeps the old detail while a picture is not saved.
 When the user opens the card, the page reads the current detail. It replaces the old detail after the picture is saved, sent or removed.
 A card and its dialog show the same draft. The dialog shows only the saved pictures of the card.
