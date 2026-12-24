@@ -1952,11 +1952,11 @@ def finish_gate_job(job: RunningGateJob, status: int) -> GateJobResult:
         except ValueError:
             detail = f"(unreadable record): {line}"
         captured += f"\n{job.module}: a test read live memory {detail}\n"
-    config_marker = job.log.parent / "live-config-writes"
+    config_marker = job.log.parent / "live-config-violations"
     config_violation = config_marker.is_file()
     if config_violation:
-        path = config_marker.read_text(encoding="utf-8", errors="replace").partition("\n")[0]
-        captured += f"\n{job.module}: a test attempted to write live configuration at {path or '(path unavailable)'}\n"
+        attempt = config_marker.read_text(encoding="utf-8", errors="replace").partition("\n")[0]
+        captured += f"\n{job.module}: a test attempted to {attempt or 'use live configuration (path unavailable)'}\n"
     times = (gate_record.TimingNotApplicable() if job.kind is not GateJobKind.TEST_MODULE
              else gate_record.read_module_times(job.log.parent / "test-times.json"))
     job.folder_cleanup.close()

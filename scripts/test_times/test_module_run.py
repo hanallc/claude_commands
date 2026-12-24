@@ -477,7 +477,7 @@ class LiveConfigGuardTests(unittest.TestCase):
         runner = f"""import subprocess, sys
 from pathlib import Path
 from scripts.test_times import module_run
-with module_run.guard_live_config(Path({str(config)!r}), Path({str(startup)!r}), Path({str(root / 'violations')!r})):
+with module_run.guard_live_config(Path({str(root / 'live-config')!r}), Path({str(startup)!r}), Path({str(root / 'violations')!r})):
     subprocess.run([sys.executable, '-c', sys.argv[1]], check=True)
 """
         environment = {**direct_test_fixture_environment(root), "CONF_DIR": str(config),
@@ -684,6 +684,51 @@ config.write_text("expired")
         _ = self.enterContext(patch.object(message_guard, "_record"))
         return (live, message), (message, live)
 
+    def test_guard_refuses_a_read_through_the_live_path_only(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        checkout = root / "checkout-config"
+        checkout.mkdir()
+        # A test machine links the live folder to the checkout.
+        (root / "protected").symlink_to(checkout, target_is_directory=True)
+        guard = self.capture_guard(root)
+        live = root / "protected/console.conf"
+        guard("open", (str(checkout / "console.conf"), "r", os.O_RDONLY))
+        guard("open", (str(root / "protected-other"), "r", os.O_RDONLY))
+        self.assertFalse((root / "violations").exists())
+        for path in (str(live), os.fsencode(live), str(root / "other/../protected/console.conf")):
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, f"read live configuration at {live}"):
+                guard("open", (path, "r", os.O_RDONLY))
+        self.assertEqual((root / "violations").read_text(), f"read live configuration at {live}\n")
+
+    def test_runner_rejects_a_caught_read_in_a_python_child(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = root / "fixture-home"
+        config = home / ".claude/config/console.conf"
+        config.parent.mkdir(parents=True)
+        _ = config.write_text("original\n")
+        child = """
+from pathlib import Path
+import sys
+try:
+    print(Path(sys.argv[1]).read_text())
+except AssertionError:
+    print("refused")
+"""
+        children: list[subprocess.CompletedProcess[str]] = []
+
+        def fixture_test() -> None:
+            children.append(subprocess.run([sys.executable, "-c", child, str(config)], cwd=root,
+                                           capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS))
+
+        suite = unittest.TestSuite([unittest.FunctionTestCase(fixture_test)])
+        with (patch.object(Path, "home", return_value=home),
+              patch.object(sys, "argv", ["module_run.py", str(root), "test_*.py"]),
+              patch.object(unittest.defaultTestLoader, "loadTestsFromNames", return_value=suite),
+              redirect_stderr(StringIO())):
+            with self.assertRaisesRegex(AssertionError, "Test attempted to read live configuration"):
+                module_run.run_module(module_run.NoConfigReadLog(), root, root / "violations")
+        self.assertEqual([(result.returncode, result.stdout, result.stderr) for result in children], [(0, "refused\n", "")])
+
     def test_two_guards_ask_the_kernel_once_for_one_write(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         (root / "private").mkdir()
@@ -811,7 +856,7 @@ config.write_text("expired")
             guard("os.truncate", (fd, 0))
         self.assertNotEqual(protected.stat().st_dev, os.stat(os.devnull).st_dev)
         guard("open", (os.devnull, "w", os.O_WRONLY))
-        self.assertEqual((root / "violations").read_text(), f"{target}\n")
+        self.assertEqual((root / "violations").read_text(), f"write live configuration at {target}\n")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux has O_PATH")
     def test_kernel_and_realpath_guards_agree(self) -> None:

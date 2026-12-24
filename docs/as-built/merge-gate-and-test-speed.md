@@ -2221,15 +2221,18 @@ Memory-growth reproductions use a bounded scope, such as `MemoryMax=3G` with swa
 The gate owns each module folder through a `tool_folder` context.
 The gate passes the absolute path of the module folder in `MERGE_GATE_MODULE_DIR`.
 The runner puts its config-read log, scratch root, and review root inside that folder.
-Before test discovery, the runner guards the real home’s `.claude/config` against Python writes.
+Before test discovery, the runner guards the real home’s `.claude/config` against Python reads and writes.
 Python child processes inherit the guard through a temporary startup hook.
 The runner removes the hook at the end of the run. A child checks that the hook still exists before it records a violation.
 The guard records a violation in the module folder even when a test catches the error.
 The gate reads that record as a tripwire and fails the module without a rerun.
 For directory entry changes, the guard resolves symlinks in the parent path.
 For file content writes, it also resolves the final symlink.
+For a read, the guard compares the path as the program gives it and resolves no symlink.
+On an AWS test machine, the live folder is a link to the settings of the tested checkout, so a resolved path cannot show a live read.
 
-The guard covers Python file operations that emit audit events. Non-Python programs run outside the guard.
+The guard covers Python file operations that emit audit events. Non-Python programs, such as shell scripts, run outside the guard.
+All modules of one run share the settings folder of the tested checkout. The guard does not protect that folder.
 Python children can bypass the hook by replacing `PYTHONPATH` or disabling Python startup hooks.
 Writes through an already open file descriptor also fall outside the guard.
 The Python open audit event omits the directory descriptor. The guard skips relative paths in this event.

@@ -784,7 +784,7 @@ def start_watch(module_folder: Path, log: Path) -> ChildReadWatch | NoChildReadW
 
 
 def install_live_config_guard(folder: str, violation_log: str, startup_hook: str) -> None:
-    """Reject Python writes to the live config and record the first attempt."""
+    """Reject Python reads and writes of the live config and record the first attempt."""
     realpath = os.path.realpath
     open_path, read_link, close, lstat = os.open, os.readlink, os.close, os.lstat
     path_flag = getattr(os, "O_PATH", 0) if sys.platform == "linux" else 0
@@ -830,6 +830,9 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
 
     roots = (entry_path(folder, {}), canonical(folder, {}))
     prefixes = tuple(root.rstrip(os.sep) + os.sep for root in roots)
+    # A test machine can link the live folder to the checkout. A read is live only through this spelling.
+    normalize = os.path.normpath
+    read_prefix = normalize(folder).rstrip(os.sep) + os.sep
     reported = False
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 
@@ -840,8 +843,23 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
             return os.fsdecode(raw)
         return read_link(f"/proc/self/fd/{descriptor}")
 
-    def check(value: object, directory_fd: object, answers: dict[str, str], *, follow_entry: bool) -> None:
+    def refuse(operation: str, path: str) -> None:
         nonlocal reported
+        if not os.path.isfile(startup_hook):
+            return
+        attempt = f"{operation} live configuration at {path}"
+        if not reported:
+            try:
+                with open(violation_log, "a", encoding="utf-8", errors="backslashreplace") as log:
+                    _ = log.write(f"{attempt}\n")
+            except FileNotFoundError:
+                if not os.path.isfile(startup_hook):
+                    return
+                raise
+            reported = True
+        raise AssertionError(f"Test attempted to {attempt}")
+
+    def check(value: object, directory_fd: object, answers: dict[str, str], *, follow_entry: bool) -> None:
         try:
             if isinstance(value, int):
                 path = descriptor_path(value)
@@ -859,18 +877,7 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
         except (OSError, ValueError):
             return
         if resolved in roots or resolved.startswith(prefixes):
-            if not os.path.isfile(startup_hook):
-                return
-            if not reported:
-                try:
-                    with open(violation_log, "a", encoding="utf-8", errors="backslashreplace") as log:
-                        _ = log.write(f"{absolute}\n")
-                except FileNotFoundError:
-                    if not os.path.isfile(startup_hook):
-                        return
-                    raise
-                reported = True
-            raise AssertionError(f"Test attempted to write live configuration at {absolute}")
+            refuse("write", absolute)
 
     def check_entry(value: object, directory_fd: object, answers: dict[str, str]) -> None:
         check(value, directory_fd, answers, follow_entry=False)
@@ -881,8 +888,14 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
 
     def audit(event: str, arguments: tuple[object, ...]) -> None:
         if event == "open":
-            flags = arguments[2]
-            if not isinstance(flags, int) or not flags & write_flags:
+            path, flags = arguments[0], arguments[2]
+            if not isinstance(flags, int):
+                return
+            if not flags & write_flags:
+                # The guards resolve a path with O_PATH, which reads no content.
+                if (isinstance(path, (str, bytes)) and not flags & path_flag
+                        and (spelled := normalize(os.fsdecode(path))).startswith(read_prefix)):
+                    refuse("read", spelled)
                 return
         elif event not in write_events:
             return
@@ -968,7 +981,7 @@ if spec is not None and spec.loader is not None:
         hook.unlink(missing_ok=True)
         if violation_log.exists():
             with violation_log.open(encoding="utf-8") as log:
-                raise AssertionError(f"Test attempted to write live configuration at {log.readline().rstrip()}")
+                raise AssertionError(f"Test attempted to {log.readline().rstrip()}")
 
 
 @dataclass(frozen=True)
@@ -1472,7 +1485,7 @@ def main(owner: RunnerFolderOwner, run_root: Path) -> None:
     # A test that starts gate code or a nested runner must not inherit the gate's recording state.
     _ = os.environ.pop(RECORD_USED_READS, None)
     record_inputs = os.environ.pop(RECORD_MODULE_INPUTS, None) == "1"
-    violation_log = (owner.root if isinstance(owner, GateModuleLease) else run_root) / "live-config-writes"
+    violation_log = (owner.root if isinstance(owner, GateModuleLease) else run_root) / "live-config-violations"
     try:
         from scripts.lib import conf_reads
     except ImportError:
