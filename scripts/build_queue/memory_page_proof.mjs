@@ -4239,15 +4239,19 @@ try {
         assert.equal((await snapshot()).line, queueRefusal.reason);
         assert.deepEqual((await snapshot()).messages, []);
         queueRefusal = {status:503, reason:'The queue could not confirm the move.'};
-        await keyMove('typesafe', 'ArrowUp', 5, true);
-        assert.equal(queuePostCount, posts + 2, 'A failed move must cancel its pending Undo.');
-        assert.deepEqual((await snapshot()).handles, units);
-        assert.equal((await snapshot()).line, queueRefusal.reason);
-        assert.equal((await snapshot()).action, 'Retry');
-        const failedId = queuePost.request_id;
+        // The page sends the move again until the queue answers. Its Undo waits behind it.
+        const busyMove = keyMove('typesafe', 'ArrowUp', 5, true);
+        while (queuePostCount < posts + 2) await new Promise(resolve => setTimeout(resolve, 20));
+        const busyId = queuePost.request_id;
+        const busy = await snapshot();
+        assert.deepEqual([busy.handles, busy.line, busy.action], [units, '', '']);
         queueRefusal = null;
-        await evaluate("document.querySelector('#queue-action').click(); queueSends");
-        assert.equal(queuePost.request_id, failedId);
+        await busyMove;
+        assert.equal(queuePostCount, posts + 4, 'The refused move repeats one time, and its Undo follows.');
+        assert.deepEqual([queuePost.kind, queuePost.move_request_id], ['QueueUndoRequest', busyId]);
+        assert.equal(confirmedQueueLine.members.at(-1).row_id, 'typesafe');
+        assert.deepEqual((await snapshot()).handles, units);
+        await keyMove('typesafe', 'ArrowUp', 5);
         await message('typesafe · test affected moved from 5 to 4');
         queueRefusal = {status:409, reason:'The old neighbor left the queue.'};
         await undo('typesafe', 5);
