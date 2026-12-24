@@ -37,7 +37,7 @@ Use the `agents` program.
   It stops the showrunner's workers and removes their records. It keeps the document and merge branch.
 - Use `agents retire STAFF_ID` to remove an old retired unit record. The command checks each branch tip and keeps the Git refs and folders.
 - Use `agents duty list` to show the holder of each duty.
-- Use `agents duty move DUTY --to STAFF` to assign a duty to an active unit, showrunner, or producer. Only a showrunner can hold `sample-alert-message-agent`.
+- Use `agents duty move DUTY --to STAFF` to assign a duty to an active unit, showrunner, or producer. Only a showrunner can hold `sample-alert-message-agent`. Only a producer can hold `missing-agent-questions`.
   Only a unit on Claude can hold `claude-delivery`. Only a unit on Codex can hold `codex-delivery`.
   Supply a staff ID or unique name. An exited member cannot receive duties.
   Use `--duty-to STAFF` when you retire a holder.
