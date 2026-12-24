@@ -12605,6 +12605,8 @@ async function restoreSavedWordsRetries(item,source,retry,view=tableView){
    pendingIds.add(identity);
    const existing=records.get(identity);
    if(checked.has(identity) || existing?.sending) continue;
+   // This page made the send and waits for its result already.
+   if(delivery && latestActionWordsChecks.has(key+'\n'+identity)) continue;
    if(delivery) running.push([identity,delivery]);
    if(go && (delivery || preview.failed?.length))
     answerNotice(item,delivery ? '' : goMissing(preview),true,fields.ask,true);
@@ -12761,7 +12763,8 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  const previousRecords=unresolvedActionWords.get(key) ?? new Map();
  const previous=previousRecords.get(identity);
  const checking=priority || previous || typedTell || go && unknown ?
-  {data,path,go,priority,typedTell,unknown:go && unknown,confirmed:confirmed ?? previous?.confirmed,preview:previous?.preview,failed:previous?.failed,saved:previous?.saved,sending} : undefined;
+  {data,path,go,priority,typedTell,unknown:go && unknown,confirmed:confirmed ?? previous?.confirmed,preview:previous?.preview,failed:previous?.failed,saved:previous?.saved,
+   sending:sending || Boolean(previous?.sending)} : undefined;
  if(checking){
   previousRecords.set(identity,checking);
   unresolvedActionWords.set(key,previousRecords);

@@ -13,6 +13,7 @@ import time
 import unittest
 import unittest.mock as mock
 from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Mapping
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
@@ -3356,6 +3357,62 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_retry_answer_shows_the_pending_text_until_its_send_ends(self) -> None:
         self.check_pending_retry("answer", "Retry answer delivery")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_refresh_during_the_first_send_keeps_the_end_of_the_answer(self) -> None:
+        item = self.add("Fix the menu", item_type=list_records.ItemType.BUG)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id,
+                             what="Check the totals.", why="The report needs a check.", config=False,
+                             requester=OWNER.id, source=OWNER.name,
+                             details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+        send: Future[None] = Future()
+        entered = threading.Event()
+        deliveries: list[str] = []
+        read_retries = list_page.saved_words_retries
+
+        def hold(*_args: object, **_options: object) -> None:
+            entered.set()
+            send.result(TEST_HANG_GUARD_SECS)
+
+        def retries(root: Path, ledger: Path, fields: dict[str, list[str]],
+                    sends: Mapping[str, str] | None = None) -> list_page.SavedWordsRetries:
+            result = read_retries(root, ledger, fields, sends)
+            deliveries.extend(retry.get("delivery", "") for retry in result.retries)
+            return result
+
+        row = f"""document.querySelector('[data-number="{item.number}"]')"""
+        details = f"recordDetails({row})"
+        field = f"{details}?.querySelector('[data-feedback-form] textarea[name=words]')"
+        retry = f"{details}?.querySelector('[data-action-words-retries] button')"
+        script = (list_page.SCRIPT.removesuffix("})();")
+                  + "Object.assign(window,{refresh,readingSavedWords,latestActionWordsChecks});})();")
+        with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}),
+              patch.object(list_page, "SCRIPT", script),
+              patch.object(change_page, "send_to_staff", side_effect=hold),
+              patch.object(list_page, "saved_words_retries", side_effect=retries),
+              self.studio_review_server() as origin):
+            try:
+                self.open_studio_review_fixture(origin, "?show=all")
+                self.studio_wait(f"Boolean({row}?.getClientRects().length)")
+                _ = self.studio_evaluate(f"recordIsOpen({row}) || {row}.querySelector('.list-toggle').click()")
+                self.studio_wait(f"Boolean({field}) && !readingSavedWords.size")
+                _ = self.studio_evaluate(f"""Object.assign({field},{{value:'The menu shows the choice again.'}});
+{field}.dispatchEvent(new Event('input'));
+{details}.querySelector('[data-ask] button[value="Undo"]').click()""")
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                _ = self.studio_evaluate("""(async()=>{
+ const wait=()=>new Promise(resolve=>setTimeout(resolve,25));
+ while(!latestActionWordsChecks.size) await wait();
+ await refresh();
+})()""")
+                self.studio_wait(f"Boolean({field}) && !readingSavedWords.size")
+                self.assertTrue(any(deliveries), "The refresh did not read the running send.")
+                self.assertIs(self.studio_evaluate(f"Boolean({retry})"), False)
+            finally:
+                send.set_result(None)
+            self.studio_wait("!latestActionWordsChecks.size")
+            self.studio_wait(f"{row}.innerText.includes('You answered Undo.') && !{field}.value && !{retry}")
+            self.assertIs(self.studio_evaluate("document.body.innerText.includes('Sent the saved words.')"), False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_closed_bug_offers_retry_after_works_words_fail(self) -> None:
