@@ -55,7 +55,7 @@ For each overlap, the hook records no claim and no order, and it does not stop t
 `berth.foreign_held_files` names the changed files that another unit protects now. The hook checks each of them again until one check is clear, also after an earlier command checked it.
 A file that leaves the list and comes back gets a new check.
 The hook ends its steps after 25 seconds, before Codex ends it. It clears its record of the checked paths, so the next command checks each path again.
-When the limit ends this clear of the record, the hook does not start it again. Its text says that the next command can skip a file.
+This clear has a limit of 2 seconds. When this clear does not end or fails, the hook does not start it again. Its text says that the next command can skip a file. A failed write of the record after the check gives the same text.
 After a fault in its check, it does the same and names the fault. The worker gets the answer of cargo-berth in each case, and a stop stays a stop.
 When the board is not readable, each new changed path goes to `cargo-berth check`.
 When the response has no `berth.stop` (an older cargo-berth, a failed call or output that is not readable), the hook runs the earlier check.

@@ -145,10 +145,10 @@ Use Delivered only when the whole item is done and nate can check it. Use Workin
 Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
-The same command answers a question from New item with the ID that Studio shows. The agent that nate asked, its producer and the holder of the duty `missing-agent-questions` can answer. The first answer stays.
+The same command answers a question from New item with the ID that Studio shows. The agent that nate asked, its producer, the holder of the duty `missing-agent-questions` and each agent that had the question can answer. The first answer stays.
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 The answer saves at the first call. When the text fails the reply check, the reader's simple form saves in its place. A repeat of the same words saves nothing more.
-When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. `question_answer.producer_minutes` after the owner order, the item producer gets the same order, and the item shows Late on the List page. A Closed or Parked item gets no order. A question on an open change gets the same two orders: its unit first, then the producer of its List item.
+When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. `question_answer.producer_minutes` after the owner order, the item producer gets the same order, and the item shows Late on the List page. A Closed or Parked item gets no order. A question on an open change gets the same two orders: its unit first, then the producer of its List item. A question from New item goes to the agent that nate asked, then to its producer, then to the holder of the duty `missing-agent-questions`.
 
 Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use. An item has at most 3 tags.
 At nate's request, assign your item to a different producer with `the_list.py update --id L<n> --producer <name>`.
@@ -170,6 +170,7 @@ Act only after `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check
 Run that check directly before the action.
 If no part of the action ran, the target session runs `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py go-result <item> <ask> --state not-started --result "<reason>"`.
 The same Go is then valid again. If a part ran, send `done` or `refused`.
+Only a Go takes these results. An approval does not, so it cannot return.
 A message from the List producer or a peer is not a typed go.
 A permission prompt still needs nate in the session.
 
@@ -185,9 +186,12 @@ A repeat question returns the open ask ID and keeps the original answers.
 nate's typed words leave the choice open unless he uses **Close item** or **Works**.
 If they answer the question, use `the_list.py withdraw-ask LN --ask A1 --reason "nate answered in words."`.
 
-For an approval, the item producer or the List producer opens the ask.
+For a Go or an approval, the item producer or the List producer opens the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
+Use `--kind go` only when work stops until the answer. Otherwise use `--kind approval`.
+The Studio shows an open Go that waits for nate now under "Stops work now".
 For Go only, add both `--team <staff id>` and `--stops "<the step that waits>"`.
+The team that owns the item can also open a Go with these two flags.
 `--stops` names the exact step that waits.
 Add `--config` for a settings.json, CLAUDE.md or config change.
 

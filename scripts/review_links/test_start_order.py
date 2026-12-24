@@ -1,14 +1,18 @@
 """Test that the item reads of the user run before the start jobs of a restarted server."""
 from __future__ import annotations
 
+import math
 import os
 import queue
 import sys
+import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from typing import override
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -58,6 +62,37 @@ class Turns:
             yield
 
 
+class NewsWaits(threading.Condition):
+    """Count the waits. Only an event ends a wait."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.count: int = 0
+        self.started: threading.Event = threading.Event()
+
+    @override
+    def wait_for[T](self, predicate: Callable[[], T], timeout: float | None = None) -> T:
+        self.count += 1
+        self.started.set()
+        return super().wait_for(predicate, TEST_HANG_GUARD_SECS)
+
+
+class NewsReviewCache(review_page.ReviewSnapshotCache):
+    @override
+    def __post_init__(self) -> None:
+        self._condition: threading.Condition = NewsWaits()
+        super().__post_init__()
+
+    @property
+    def news_waits(self) -> NewsWaits:
+        assert isinstance(self._condition, NewsWaits)
+        return self._condition
+
+    @override
+    def _build_from_stores(self) -> review_page.ReviewSnapshot:
+        raise OSError("The fixture build fails.")
+
+
 class StartOrderTests(unittest.TestCase):
     def start_jobs(self, order: StartOrder) -> Turns:
         turns = Turns()
@@ -98,6 +133,27 @@ class StartOrderTests(unittest.TestCase):
                 turns = self.start_jobs(order)
                 self.assertEqual({turns.next() for _ in StartJob}, {(job, True) for job in StartJob})
             self.assertGreaterEqual(time.monotonic(), opened + 0.1)
+
+    def test_only_one_news_request_waits_for_the_first_review_build(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cache = NewsReviewCache(root, start_worker=False)
+        with limits(NEVER, NEVER), ThreadPoolExecutor(max_workers=1) as worker:
+            cache.readers.start_order.hold()
+            cache.start()
+            first = worker.submit(cache.read_news)
+            try:
+                self.assertTrue(cache.news_waits.started.wait(TEST_HANG_GUARD_SECS))
+                cache.read_news()
+                self.assertEqual(cache.news_waits.count, 1)
+                # The build fails, so a request after the next quiet period waits again.
+                cache.readers.start_order.need(StartJob.REVIEW)
+                first.result(timeout=TEST_HANG_GUARD_SECS)
+                cache.readers.review.last_read = -math.inf
+                cache.read_news()
+                self.assertEqual(cache.news_waits.count, 2)
+            finally:
+                cache.readers.start_order.stop()
+                cache.close()
 
 
 @unittest.skipUnless(sys.platform == "linux", "The memory file needs Linux.")
@@ -172,7 +228,9 @@ class RestartedServerTests(ReviewLinksServerFixture):
     def test_a_review_visit_starts_the_review_build_at_once(self) -> None:
         with self.restarted():
             self.wait_for_all_jobs()
-            self.assertEqual(self.request(review_page.PAGE_PATH + "?index=1").status, 200)
+            # The server holds a browser visit until the first build ends.
+            visit = self.request(review_page.PAGE_PATH + "?index=1", headers={"Accept": "text/html"})
+            self.assertEqual(visit.status, 200)
             self.assertEqual(self.turns.next(), (StartJob.REVIEW, True))
             self.assertTrue(self.turns.ended.empty())
 

@@ -18,7 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPConnection
+from functools import partial
+from http.client import HTTPConnection, HTTPResponse, IncompleteRead
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -1346,19 +1347,35 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.object(for_you, "console_address", side_effect=failed), self.assertRaisesRegex(OSError, "console server address"):
             _ = go_check.server_address()
 
+    def run_go_command(self, command: Callable[[list[str]], int], *args: str, session: str) -> tuple[int, str]:
+        output = StringIO()
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": session}),
+              redirect_stdout(output), redirect_stderr(output)):
+            result = command(list(args))
+        return result, output.getvalue()
+
+    def test_go_commands_ask_for_a_repeat_when_the_server_stops_during_its_answer(self) -> None:
+        _morty, unit, item, ask, body = self.go_fixture()
+        self.assertEqual(self.post_go(body)[0], 200)
+        entry, = self.go_ledger_records()
+        _ = self.enterContext(patch.object(go_check, "server_address", return_value=("127.0.0.1", self.port)))
+        _ = self.enterContext(patch.object(serve.ReviewLinksHandler, "log_message"))  # Its lines go to the same stderr.
+        run = partial(self.run_go_command, session=unit.current_session)
+        give_back = ("go-result", item.id, ask.ask_id, "--state", "not-started", "--result", "The answer was lost.")
+        with patch.object(HTTPResponse, "read", side_effect=IncompleteRead(b"{", 9)):
+            answers = (run(go_check.main, entry.stem), run(the_list.main, *give_back))
+        reason = "the server is not available (the answer is not complete: IncompleteRead(1 bytes read, 9 more expected)). "
+        self.assertEqual(answers, ((1, f"go refused: {reason}Run the same command again.\n"),
+                                   (1, f"the_list: {reason}Run the same command again\n")))
+        self.assertEqual(run(the_list.main, *give_back), (0, f"{item.id} {ask.ask_id} given\n"))
+
     def test_go_result_not_started_frees_the_go_through_the_server(self) -> None:
         morty, unit, item, ask, body = self.go_fixture()
         self.assertEqual(self.post_go(body)[0], 200)
         entry, = self.go_ledger_records()
         address = self.enterContext(patch.object(go_check, "server_address", return_value=("127.0.0.1", self.port)))
         _ = self.enterContext(patch.object(serve.ReviewLinksHandler, "log_message"))  # Its lines go to the same stderr.
-
-        def run(command: Callable[[list[str]], int], *args: str, session: str = unit.current_session) -> tuple[int, str]:
-            output = StringIO()
-            with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": session}),
-                  redirect_stdout(output), redirect_stderr(output)):
-                result = command(list(args))
-            return result, output.getvalue()
+        run = partial(self.run_go_command, session=unit.current_session)
         give_back = ("go-result", item.id, ask.ask_id, "--state", "not-started", "--result", "The session stopped & lost 1 + 1.")
         accepted = (0, "go ok: Merge needsme to main.\n")
         self.assertEqual(run(go_check.main, entry.stem), accepted)

@@ -44,9 +44,11 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
 6. The hook has one time limit for all its steps and its start, a little shorter than the limit of Codex. At this limit
    it stops its steps and tells the worker. It clears the record of the checked paths, so the next shell command does the
    check again.
-   After a fault in its check, it does the same. When the limit ends this clear of the record, the hook does not start it
-   again, and its text says so. The answer of cargo-berth is read before the check, so the worker gets
-   that answer in each case, and a stop stays a stop.
+   After a fault in its check, it does the same. A clear after the limit or a fault has 2 seconds. When this clear does
+   not end or fails, the hook does not start it again, and its text says that the next command can skip a file. A failed
+   write of the record after the check gives the same text. A clear at a stop that does not end or fails gives it too.
+   When that clear fails, the hook still does the check, and a refusal stops the turn.
+   The answer of cargo-berth is read before the check, so the worker gets that answer in each case, and a stop stays a stop.
    cargo-berth can then hold a claim that the run state does not record. docs/direct/phase_reservation.md states what follows.
 
 The hook adds no new refusal of its own: a fail-open status allows the command.
@@ -87,6 +89,7 @@ CHECKED_HELD = 1
 BERTH_HOOK = ("cargo-berth", "hook", "post-tool-use")
 CHECKED_PREFIX = "berth-shell-checked-"
 EVENT = "PostToolUse"
+CAN_SKIP = "The next shell command can skip a file that an earlier command checked. Tell your unit director."
 # The values of `berth.stop_causes` for an overlap with another holder.
 OVERLAP_CAUSES = {"incursion", "scope_overlap"}
 # An older cargo-berth has no field for the cause of a stop, so the hook reads its lines. These are the complete
@@ -281,14 +284,12 @@ def _record_place(fields: dict[str, object], cwd: str) -> tuple[str, Path] | Non
 
 
 def _write_record(record: Path, paths: Mapping[str, int | Released]) -> None:
+    """Write the record. A failed write raises OSError: the old record can stay, and the next command can skip a path."""
     import json
 
     from scripts.lib.atomic_file import write_text_atomic
 
-    try:
-        write_text_atomic(record, json.dumps(paths, sort_keys=True))
-    except OSError:
-        pass
+    write_text_atomic(record, json.dumps(paths, sort_keys=True))
 
 
 def _forget_checked(fields: dict[str, object], cwd: str) -> None:
@@ -404,7 +405,11 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False,
     later = {path for overlap in overlaps for path in (*overlap.paths, *overlap.unclaimed.paths)} | unknown
     kept = {path: state for path, state in recorded.items() if path in later and not isinstance(state, int)}
     done = {path: CHECKED_HELD if path in held_now else CHECKED for path in new if path not in later}
-    _write_record(record, {**checked, **kept, **done, **released})
+    try:
+        _write_record(record, {**checked, **kept, **done, **released})
+    except OSError as fault:
+        lost = _not_forgotten(f"ended, but its record was not written: {_named(fault)}")
+        return _with_check(str(notice["systemMessage"]), str(notice["systemMessage"]), lost) if notice else lost
     return notice
 
 
@@ -505,40 +510,63 @@ def _overlap_answer(text: str, found: Answer | None) -> Answer:
     return _with_check(told, told, found)
 
 
-def _unfinished(fields: dict[str, object], cwd: str, cause: str) -> Answer:
+def _clear_fault(fields: dict[str, object], cwd: str, ends: float) -> Exception | hook_limit.OutOfTime | None:
+    """Clear the record of the checked paths. Return what stopped the clear: a fault, or OutOfTime at the time limit."""
+    try:
+        with hook_limit.time_limit(ends):
+            _forget_checked(fields, cwd)
+    except (Exception, hook_limit.OutOfTime) as fault:
+        return fault
+    return None
+
+
+def _named(fault: BaseException) -> str:
+    return f"{type(fault).__name__}: {fault}"
+
+
+def _cause(fault: BaseException) -> str:
+    if isinstance(fault, hook_limit.OutOfTime):
+        return f"did not finish in {berth_bound.limit_seconds():g} seconds"
+    return f"failed: {_named(fault)}"
+
+
+def _not_forgotten(cause: str) -> Answer:
+    """Tell the worker that the old record can stay."""
+    text = f"The check of the changed files {cause}. {CAN_SKIP}"
+    return _notice(text, text)
+
+
+def _unfinished(fields: dict[str, object], cwd: str, fault: BaseException) -> Answer:
     """Tell the worker that the check did not end, and make the next command check each path."""
-    import contextlib
-
-    with contextlib.suppress(Exception):
-        _forget_checked(fields, cwd)
-    text = f"The check of the changed files {cause}. The next shell command does this check again."
+    # A second try of this clear can wait or fail too, so there is none.
+    if _clear_fault(fields, cwd, time.monotonic() + berth_bound.CLEAR_SECONDS) is not None:
+        return _not_forgotten(_cause(fault))
+    director = "" if isinstance(fault, hook_limit.OutOfTime) else " Tell your unit director."
+    text = f"The check of the changed files {_cause(fault)}. The next shell command does this check again.{director}"
     return _notice(text, text)
 
 
-def _not_forgotten(_fields: dict[str, object], _cwd: str, cause: str) -> Answer:
-    """Tell the worker that the clear of the record did not end. A second try can wait too, so there is none."""
-    text = (f"The check of the changed files {cause}. The next shell command can skip a file that an earlier command "
-            + "checked. Tell your unit director.")
-    return _notice(text, text)
+def _with_clear(fault: Exception | hook_limit.OutOfTime | None, found: Answer | None) -> Answer | None:
+    """Add what stopped the clear at a stop to the result of the check. CAN_SKIP is in the text one time."""
+    if fault is None:
+        return found
+    cause = _cause(fault) if isinstance(fault, hook_limit.OutOfTime) else f"could not clear its record: {_named(fault)}"
+    text = f"The check of the changed files {cause}."
+    if CAN_SKIP not in str(found):
+        text += f" {CAN_SKIP}"
+    return _with_check(text, text, found)
 
 
-def _late(fields: dict[str, object], cwd: str, tell: Callable[[dict[str, object], str, str], Answer] = _unfinished) -> Answer:
-    return tell(fields, cwd, f"did not finish in {berth_bound.limit_seconds():g} seconds")
+def _run_step(step: Callable[[], Answer | None], fields: dict[str, object], cwd: str, ends: float) -> Answer | None:
+    """Run the check. At the time limit or after a fault, stop it and return the notice of `_unfinished`.
 
-
-def _run_step(step: Callable[[], Answer | None], fields: dict[str, object], cwd: str, ends: float,
-              tell: Callable[[dict[str, object], str, str], Answer] = _unfinished) -> Answer | None:
-    """Run this step of the check. At the time limit or after a fault, stop it and return the notice of `tell`.
-
-    Only this step can end early. The answer of cargo-berth is read before it, so the caller always has that answer.
+    The answer of cargo-berth is read before this step, so the caller always has that answer.
     """
     try:
         with hook_limit.time_limit(ends):
             return step()
-    except hook_limit.OutOfTime:
-        return _late(fields, cwd, tell)
-    except (Exception, SystemExit) as fault:
-        return tell(fields, cwd, f"failed. Tell your unit director: {type(fault).__name__}: {fault}")
+    except (Exception, SystemExit, hook_limit.OutOfTime) as fault:
+        return _unfinished(fields, cwd, fault)
 
 
 def _check_command(fields: dict[str, object], cwd: str, *, whole_process: bool) -> Answer | None:
@@ -553,25 +581,28 @@ def _check_command(fields: dict[str, object], cwd: str, *, whole_process: bool) 
     try:
         result = _run_berth_hook({**fields, "session_id": identity} if identity else fields, cwd, ends - time.monotonic())
     except TimeoutExpired:
-        return _late(fields, cwd)
+        return _unfinished(fields, cwd, hook_limit.OutOfTime())
     answer = _berth_answer(result)
     verdict = _verdict(answer)
     stop = verdict.get("stop") if isinstance(verdict.get("stop"), bool) else None
     protected = _names(verdict, "foreign_held_files")
     summary, text = _said(answer)
-    if stop is False and text and not protected:
+    if stop is False and text and protected is None:
         return _notice(summary, text)
     # An overlap can be one of the causes of a stop, so the next check reads each path again.
-    found = _run_step(lambda: _forget_checked(fields, cwd), fields, cwd, ends, _not_forgotten) if stop else None
+    clear_fault = _clear_fault(fields, cwd, ends) if stop else None
     if stop and not _is_overlap_only(_names(verdict, "stop_causes"), text):
         told = (f"cargo-berth stopped this shell command's change: {text or 'it gave no reason.'} Do not retry "
                 + "around it; tell your unit director, who answers berth overlaps.")
-        return _stop_answer(told if found is None else f"{told} {found['systemMessage']}")
-    if found is None:
+        lost = _with_clear(clear_fault, None)
+        return _stop_answer(told if lost is None else f"{told} {lost['systemMessage']}")
+    found = None
+    # After a clear that failed, there is time for the check, and its refusal stops the turn.
+    if not isinstance(clear_fault, hook_limit.OutOfTime):
         silent = stop is not None or _found_no_change(result)
         found = _run_step(lambda: _legacy_check(fields, cwd, silent=silent, protected=protected), fields, cwd, ends)
     if stop:
-        return _overlap_answer(text, found)
+        return _overlap_answer(text, _with_clear(clear_fault, found))
     return _with_check(summary, text, found) if stop is False and text else found
 
 
