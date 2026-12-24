@@ -1085,6 +1085,19 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
         self.assertFalse(record_path.exists())
 
+    def test_cli_uses_the_thread_of_a_codex_session(self) -> None:
+        thread = fixture_member("showrunner", name="codex").current_session
+        _ = self.create_instance(self.showrunner_timer("demo"), enabled=False, paused=True)
+        record_path = self.write_record({"kind": "replying", "user_wrote_at": 1},
+                                        instances=(self.showrunner_timer("demo"),), session_id=thread, scheduled=False)
+        for action, words in (("status", "paused: "), ("keep", "automatic updates stay off"),
+                              ("resume", "automatic updates on: status reports")):
+            with self.subTest(action=action):
+                result = self.run_cli(action, session_id="", extra_env={"CODEX_THREAD_ID": thread})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(words, result.stdout)
+        self.assertFalse(record_path.exists())
+
     def test_a_timer_stopped_during_the_pause_stay_stopped_at_resume(self) -> None:
         reports = self.create_instance(self.showrunner_timer("demo"))
         unit_report = self.create_instance("unit-abc")
@@ -1384,6 +1397,35 @@ class ConversationPauseTests(ConversationPauseFixture):
         after = self.run_cli("tick", now=1_050)
         self.assertEqual(after.returncode, 0, after.stderr)
         self.assertEqual(len(self.calls(self.send_log)), 1)
+
+    def test_tick_reads_the_thread_of_a_member_on_codex(self) -> None:
+        owner = fixture_member("showrunner", name="codex-runner")
+        _ = staff.set_home(owner.id, staff.SessionHome(self.root / ".codex1"))
+        quiet: dict[str, object] = {"kind": "quiet", "user_wrote_at": 10, "reply_ended_at": 100}
+        for observed, exists, sent in (
+            (herdr.UnknownConversation("not proved"), True, 0),
+            (herdr.LiveConversation("codex", (4242,)), True, 1),
+            (herdr.StoppedConversation(), False, 0),
+        ):
+            with (self.subTest(observed=observed),
+                  patch.object(herdr, "read_conversation", return_value=observed) as read):
+                self.send_log.unlink(missing_ok=True)
+                path = self.write_record(quiet, session_id=owner.current_session, instances=("unit-abc",))
+                result = self.run_cli("tick", now=1_000, extra_env={"SESSION_RUNNING": "0"})
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(path.exists(), exists)
+                calls = self.calls(self.send_log)
+                self.assertEqual([call[:2] for call in calls], [["--to", f"codex:{owner.current_session}"]] * sent)
+                read.assert_called_with(owner.current_session, "codex")
+
+    def test_tick_keeps_a_pause_when_the_staff_record_cannot_be_read(self) -> None:
+        path = self.write_record({"kind": "quiet", "user_wrote_at": 10, "reply_ended_at": 100}, instances=("unit-abc",))
+        with patch.object(staff, "local_by_current_session", side_effect=staff.StaffUnreadable("fixture read failed")):
+            result = self.run_cli("tick", now=1_000, extra_env={"SESSION_RUNNING": "0"})
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("fixture read failed", result.stderr)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.calls(self.send_log), [])
 
     def test_tick_waits_thirty_minutes_for_a_reply_that_never_ends(self) -> None:
         _ = self.write_record(

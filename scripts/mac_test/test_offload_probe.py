@@ -196,7 +196,7 @@ class OffloadCommandTests(MacCommandFixture):
         self.assertEqual(arguments[arguments.index("-S") + 1], "none")
 
     def test_battery_power_does_not_decline_mac_tests(self) -> None:
-        self.assertNotIn("pmset", offload.probe_script(eligibility.KnownRepository("hana")))
+        self.assertNotIn("pmset", offload.probe_script())
         self.fixture["probe_lines"] = ["power=battery", "free_gib=120", "host=Mac", "rc=0"]
         self.sync_fixture()
         self.use_fixture_probe()

@@ -18,7 +18,7 @@ from scripts.direct import verify_doc_test_support as doc_support
 from scripts.build_targets import test_ssh_eligibility as eligibility_support
 from scripts.build_targets import build_targets
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.mac_test import mac_test, claim_state, offload_folder_record
+from scripts.mac_test import mac_test, claim_state
 
 from scripts.lib import process_start as process_identity
 
@@ -174,25 +174,6 @@ class SshResultBoundaryTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         _ = set_up_fixture(self.addCleanup, self.fixture)
-
-    def test_linux_result_keeps_completion_separate_from_unconfirmed_cleanup(self) -> None:
-        offload = eligibility_support.offload
-        destination = self.fixture.root / "result"
-        evidence = offload.AttemptEvidence(slot=2, completion="confirmed", cleanup="unconfirmed",
-                                          unresolved_count=offload_folder_record.UnresolvedLeftoverCount(), evidence_at=150.5)
-        with redirect_stdout(io.StringIO()):
-            status = offload.write_result(offload.PassedOnTarget(4.5), offload.ResultFile(destination),
-                                          target="linux", evidence=evidence)
-        self.assertEqual(status, 0)
-        fields = dict(line.split("=", 1) for line in destination.read_text().splitlines())
-        self.assertEqual(fields["outcome"], "passed")
-        self.assertEqual(fields["target"], "linux")
-        self.assertEqual(fields["slot"], "2")
-        self.assertEqual(fields["completion"], "confirmed")
-        self.assertEqual(fields["cleanup"], "unconfirmed")
-        self.assertEqual(fields["unresolved_count"], "unavailable")
-        self.assertEqual(fields["evidence_at"], "150.5")
-        self.assertNotIn("mac", fields)
 
     def test_mac_wire_results_keep_the_legacy_boundary(self) -> None:
         offload = eligibility_support.offload

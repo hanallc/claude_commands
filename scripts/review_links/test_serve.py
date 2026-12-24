@@ -2486,6 +2486,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
               patch.object(serve, "builds_operator", return_value=False) as operator,
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideTreeEmpty()),
               patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.QUEUED),
               patch.object(actions, "options", wraps=actions.options) as options,
@@ -2609,6 +2611,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
               patch.object(serve, "builds_operator", return_value=True),
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(fcntl, "flock", wraps=fcntl.flock) as lock,
               patch.object(kill_action, "stop_outside_tree",
                            return_value=kill_action.OutsideProcessSurvived(run.row_pid)) as stop):
@@ -2906,11 +2910,22 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
             # The test starts the repeat itself, so a slow machine cannot start it before the first answer.
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=3600\n")
-            with patch.object(send_hold, "result_wait", return_value=0):
+            answers: list[send_hold.HeldResponse] = []
+            defer = send_hold.DirectSave.defer_reply
+
+            def record(save: send_hold.DirectSave, response: send_hold.HeldResponse) -> bool:
+                answers.append(response)
+                return defer(save, response)
+
+            with (patch.object(send_hold, "result_wait", return_value=0),
+                  patch.object(send_hold.DirectSave, "defer_reply", record)):
                 status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
             self.assertEqual(status, 202, body)
             hold = cast(dict[str, str], json.loads(body))["hold"]
             publish.assert_called_once()
+            # The first attempt fails with the live value. The server keeps this answer and repeats the save.
+            self.assertEqual([(answer.status, json.loads(answer.body)) for answer in answers],
+                             [(503, {"reason": "The setting stays live.", "live_value": "1.50"})])
             until = time.monotonic() + TEST_HANG_GUARD_SECS
             while not self.server.send_holds.send_now(hold):
                 self.assertLess(time.monotonic(), until, "The repeat timer did not start.")

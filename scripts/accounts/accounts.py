@@ -2092,8 +2092,10 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
         environment = environment.copy()
         codex_settings: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
         requested_account = environment.pop(LAUNCH_ACCOUNT_REQUEST, "")
+        kept_launch = member_launch.take_kept_launch(environment)
         identity = {**environment, "STAFF_ID": member.id} if isinstance(member, session_folder.Member) else environment
         configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
+        row: staff.StaffRow | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
         intent = member_launch.bound_unit_launch(environment)
         configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
             models_registry.FRESH_LAUNCH_CONFIGURATION)
@@ -2115,15 +2117,16 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             _ = environment.pop(member_launch.UNIT_LAUNCH_INTENT_ENV, None)
             row = _launch_member(tool, arguments, identity)
             record = staff.authority_snapshot()
-            validate_unit_launch_account(intent, record=record,
-                                         member=row if isinstance(row, staff.StaffRow) else None)
+            test_launch = validate_unit_launch_account(
+                intent, record=record, member=row if isinstance(row, staff.StaffRow) else None)
             if isinstance(row, member_launch.LaunchWithoutStaff):
                 owner = models_registry.prospective_unit_owner(intent.name, intent.parent_id, intent.intent_id, record)
                 configured = intent.launch()
             else:
                 owner = models_registry.resolve_profile_owner("unit", row.id, record)
                 configured = member_launch.configured_launch(row.id, worker_family=tool, intent=intent)
-            if (not isinstance(owner, (models_registry.EnrolledProfileOwner, models_registry.ProspectiveUnitOwner))
+            if test_launch and (
+                    not isinstance(owner, (models_registry.EnrolledProfileOwner, models_registry.ProspectiveUnitOwner))
                     or owner.enrollment_revision != intent.enrollment_revision):
                 raise AccountsError(f"{intent.name}: enrollment changed after the launch intent")
             if Path.cwd().resolve() != intent.checkout.resolve():
@@ -2139,6 +2142,8 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                         and environment.get(models_registry.OPERATION_ENVIRONMENT[0])):
                     configuration = models_registry.launch_snapshot(environment)
                     configured = member_launch.configured_launch(row.id, worker_family=tool, configuration=configuration)
+                elif kept_launch is not None and kept_launch.account.tool == tool and base_kind(row.kind) in ("unit", "showrunner"):
+                    configured = kept_launch
                 elif (session := member_launch.session_reference(tool, arguments)) and (
                         tool == "codex" or session == row.current_session
                         or claude_flags.parse_claude_flags(arguments).value(claude_flags.RESUME_FLAGS)):
@@ -2172,6 +2177,10 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             environment = {key: value for key, value in environment.items() if key not in ACCOUNT_LAUNCH_VARIABLES}
             environment.update(configured_env)
             _ = environment.pop("STAFF_ID", None)
+            # The Codex hooks find a producer, showrunner or unit by these variables. A worker keeps its environment.
+            if tool == "codex" and isinstance(row, staff.StaffRow) and base_kind(row.kind) != "worker":
+                environment["STAFF_ID"] = row.id
+                environment["HERDR_AGENT_PANE"] = "1"
             if isinstance(source, BackgroundClaudeWorker):
                 separator = kept.index("--") if "--" in kept else len(kept)
                 catalog = configuration.environment(environment) if isinstance(
@@ -2747,17 +2756,22 @@ def select_unit_codex_account(requested: str = "", *, test_role: bool = False) -
         _ = numbered_account_label(requested, "codex")
     label = profile_preview_account(read_authoritative_role_map(), "codex", "units", requested=requested,
                                     test_role=test_role)
-    selected = check_codex_target(label.label, accounts_home() / ".codex", repair=False)
-    problems = check(label.label)
+    return checked_codex_account(label.label)
+
+
+def checked_codex_account(label: str) -> SelectableCodexAccount:
+    """Check the local home and login of a Codex account."""
+    selected = check_codex_target(label, accounts_home() / ".codex", repair=False)
+    problems = check(label)
     if problems:
-        raise AccountsError(f"unit account {label.label}: {problems[0]}")
+        raise AccountsError(f"unit account {label}: {problems[0]}")
     return selected
 
 
 def validate_unit_launch_account(intent: member_launch.UnitLaunchIntent, *,
                                  record: staff.StaffSnapshot | None = None,
-                                 member: staff.StaffRow | None = None) -> None:
-    """Check that current authority and local login still permit this launch."""
+                                 member: staff.StaffRow | None = None) -> bool:
+    """Check that the account still permits this launch. Return whether a test member starts."""
     from scripts.production import development_roles, staff
 
     label = intent.account.label
@@ -2770,7 +2784,8 @@ def validate_unit_launch_account(intent: member_launch.UnitLaunchIntent, *,
             member = record.by_id(parent_id)
     test_role = member is not None and development_roles.is_test_kind(member.kind)
     if intent.account.tool == "codex":
-        selected_codex = select_unit_codex_account(label, test_role=True) if test_role else select_unit_codex_account(label)
+        # A live start keeps its saved account when the workers account changes.
+        selected_codex = select_unit_codex_account(label, test_role=True) if test_role else checked_codex_account(label)
         home, login = selected_codex.home, selected_codex.login
     else:
         selected = profile_preview_account(read_authoritative_role_map(), "claude", "units", requested=label,
@@ -2782,6 +2797,7 @@ def validate_unit_launch_account(intent: member_launch.UnitLaunchIntent, *,
         login = claude_login(home)
     if home.resolve() != intent.home.resolve() or not login or login.casefold() != intent.login.casefold():
         raise AccountsError(f"{intent.name}: the launch home or login for {label} changed")
+    return test_role
 
 
 def write_role_map(change: RoleMapChange | role_map.WorkersClaudeRouteChange | role_map.TestAccountRouteChange, *,
@@ -11196,12 +11212,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     live = {session["sessionId"]: session for session in running}
     producers = [member for member in staff.active(membership, "producer") if local_member(member)]
 
-    @cache
-    def legacy_producer_family() -> str:
-        settings = producer_settings()
-        return settings.kind if isinstance(settings, models_registry.LaunchSettings) else ""
-
-    producer_family = legacy_producer_family() if producers else ""
+    producer_profile = producer_settings() if producers else InvalidProducerSettings()
+    producer_family = producer_profile.kind if isinstance(producer_profile, models_registry.LaunchSettings) else ""
 
     @cache
     def read_codex_processes() -> dict[str | int, CodexRoleProcess]:
@@ -11270,7 +11282,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             role = "units"
         if owner is not None and owner.kind in ("showrunner", "worker"):
             role = "showrunners" if owner.kind == "showrunner" else "workers"
-        if owner is not None and owner.kind == "producer" and legacy_producer_family() == "claude":
+        if owner is not None and owner.kind == "producer":
             role = "producers"
         label = claude_config_label(directory) if directory is not None else "account unreadable"
         suffix = _moving_role_suffix(role, label, groups)
@@ -11296,7 +11308,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                     environment = (launch["environment"] if launch is not None
                                    and pane_launch.reference_id(launch) == identity else {})
-                if isinstance(code_mode.live_mode(named_staff, environment), staff.CodeMode):
+                # The staff mark and the role setting give the mode of the next start, not of this conversation.
+                if isinstance(code_mode.live_mode(None, environment), staff.CodeMode):
                     live_code_mode_sessions.add((directory, identity))
             if role == "workers":
                 claude_workers[identity] = directory
@@ -11369,6 +11382,9 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         group: ClaudeGroup = "units" if kind == "unit" else "producers" if kind == "producer" else "showrunners"
         codex_processes = read_codex_processes()
         process = codex_processes.get(identity)
+        program = models_registry.member_family(member)
+        if member.kind == "producer" and program == "assigned":
+            program = producer_family
         if process is not None:
             if test and not codex_process_verified(identity, process):
                 continue
@@ -11377,14 +11393,14 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 continue
         elif test or (isinstance(codex_processes, CodexRoleProcesses) and identity in codex_processes.unproved_launch_ids):
             continue
-        elif member.kind == "producer" and producer_family == "codex":
+        elif program == "codex":
             home = member.home.path if isinstance(member.home, staff.SessionHome) else agent_accounts.observe_workers_home()
             if isinstance(home, agent_accounts.NoWorkersHome):
-                session_lines.append(f"producer {member.name}: {home.reason}")
+                session_lines.append(f"{member.kind} {member.name}: {home.reason}")
                 continue
             directory = home
         else:
-            if member.kind == "producer" and producer_family != "claude":
+            if member.kind == "producer" and program != "claude":
                 continue
             selected = group_label(groups, group)
             if not isinstance(selected, str):

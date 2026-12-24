@@ -48,6 +48,9 @@ showrunner=claude:opus:medium
 worker=codex:gpt-6.1-sol:medium
 designer=codex:astra:medium
 design_reviewer=codex:astra:medium
+[code_mode]
+unit=false
+showrunner=false
 [codex.agents]
 gpt-6.1-sol=medium,high
 gpt-6.2-sol=medium,high

@@ -992,15 +992,14 @@ def command_recover_probe(args: CliArguments) -> int:
                         if saved.mirror_name != repository.name:
                             return 0
                         repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
-                        selected = replace(request, slot=claim.slot)
-                        with offload.remote_fixed_folder(controller, config, selected, repository):
+                        with offload.remote_fixed_folder(controller, config, request, repository):
                             try:
                                 if not offload.copy_tracked_scripts(controller, config):
                                     return 0
-                                copied = offload.copy_tree_with_key(controller, config, selected, repository)
+                                copied = offload.copy_tree_with_key(controller, config, request, repository)
                                 if isinstance(copied, offload.TreeCopyFailed):
                                     return 0
-                                _ = offload.probe_mac(controller, config, repository, target.name, claim.slot)
+                                _ = offload.probe_mac(controller, config, repository, target.name)
                             finally:
                                 controller.fixed_clearance = offload.FixedOffloadClearance.PERMITTED
                     finally:
@@ -1165,8 +1164,6 @@ def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,
     try:
         controller = offload.ProcessController()
         probe = offload.probe_mac(controller, config, repository, name)
-        if isinstance(probe, offload.UnresolvedSlotStartup):
-            return ExcludedTarget(target, "busy")
         if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
             return ExcludedTarget(target, "backoff")
         if isinstance(probe, offload.UnavailableProbe):
@@ -1345,14 +1342,14 @@ def _still_owns_cleanup_claim(path: Path, record: claim_state.RemoteJobClaim) ->
 def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: SubmittingSession) -> None:
     """Recover retained cleanup ownership without granting permission to execute."""
 
-    from scripts.copies import copies, remote_copy_records
+    from scripts.copies import copies
     from scripts.lib import conf, process_start as process_identity
     from scripts.mac_test import eligibility, mac_test, offload, offload_folder_record
 
     paths = mac_test.state_paths(target.name)
-    scope = mac_test.target_claim_scope(paths, args.repo_root)
-    if paths.platform == "linux" and not isinstance(scope, mac_test.RepositoryScope):
+    if paths.platform != "macos":
         return
+    scope = mac_test.target_claim_scope(paths, args.repo_root)
     start = process_identity.process_start(args.pid)
     if not isinstance(start, process_identity.Started):
         return
@@ -1376,22 +1373,11 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
         record = claim.record
         if "remote_host" not in record:
             continue
-        saved_folder: offload_folder_record.SavedOffloadFolder | offload.NoFixedOffloadFolder = offload.NO_FIXED_OFFLOAD_FOLDER
-        if paths.platform == "macos":
-            mirror_number = 1
-            saved = claim_state.saved_mac_repository(record)
-            lease = offload.mac_cleanup_lease(saved, record["remote_host"], target.name)
-            mirror = offload.mac_cleanup_scope(saved)
-            saved_folder = offload.fixed_folder_record(claim_state.claim_identity(record), target.name,
-                claim_state.claim_fence_scope_key(claim.path, record))
-        else:
-            cleanup_scope = claim.scope if isinstance(claim.scope, claim_state.RepositoryScope) else scope
-            if not isinstance(cleanup_scope, claim_state.RepositoryScope):
-                continue
-            _, mirror_number = claim_state.legacy_linux_claim_name(claim.path)
-            mirror = eligibility.KnownRepository(cleanup_scope.name, cleanup_scope.key)
-            lease = copies.remote_lease(remote_copy_records.RemoteMirror("", copies.SelectedRepository(mirror.name),
-                record["remote_host"], offload.remote_mirror(mirror, target.name, mirror_number), ""))
+        saved = claim_state.saved_mac_repository(record)
+        lease = offload.mac_cleanup_lease(saved, record["remote_host"], target.name)
+        mirror = offload.mac_cleanup_scope(saved)
+        saved_folder = offload.fixed_folder_record(claim_state.claim_identity(record), target.name,
+            claim_state.claim_fence_scope_key(claim.path, record))
         release = mac_test.CliArguments()
         release.pid = args.pid
         release.claim_id = record["claim_id"]
@@ -1418,7 +1404,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
                     if not isinstance(attempt, mac_test.ClaimFinished) or attempt.status != 13:
                         continue
                     return_claim = True
-                checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name, mirror_number,
+                checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name,
                     saved_folder=saved_folder, identity=claim_state.claim_identity(record))
                 if isinstance(checked, offload_folder_record.LeftoversEnded):
                     return_claim = mac_test.command_release(release, paths) != 0

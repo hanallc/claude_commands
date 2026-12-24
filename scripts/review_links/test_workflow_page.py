@@ -10,6 +10,7 @@ from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_copy import proof
 from scripts.list_copy.inside import PageServer
+from scripts.list_copy.wait import Failed
 from scripts.review_links import serve, settings_page, workflow_page
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, setUpModule as setUpModule
@@ -152,7 +153,7 @@ proof_wait_seconds=1
         server = PageServer()
         server.address = f"http://127.0.0.1:{self.port}"
         page = proof.Page(shared_firefox(), server)
-        with patch.object(proof, "REPORT", self.root), self.assertRaises(proof.Failed):
+        with patch.object(proof, "REPORT", self.root), self.assertRaises(Failed):
             page.workflow_picture("Wrong word", "unexpected")
         self.assertTrue((self.root / "failure.png").read_bytes().startswith(b"\x89PNG"))
         with page.tab(server.address + ADDRESS + "#code/normal/0", 1500):
