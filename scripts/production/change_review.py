@@ -3742,6 +3742,7 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
 
     found: list[Commit] = []
     deliveries = delivery_store.records_for_merge(merge)
+    messages = {commit.sha: commit.message for commit in commits}
     numbers: dict[str, int] = {}
     if item_changes.moved():
         deliveries = sorted(deliveries, key=lambda record: (record.source, record.item))
@@ -3757,7 +3758,7 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
         if saved.item in covered:
             continue
         hidden = saved.no_visible_change
-        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.summary())
+        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.summary(messages))
         check, see = delivery_store.entry_words(saved)
         # The entry is text only: no code path of the merge or the publisher makes a picture for it.
         line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", RECORD_CELL))
