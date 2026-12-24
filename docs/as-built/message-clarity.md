@@ -148,6 +148,7 @@ The message stays saved for delivery if the recipient returns.
 If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
 If no single member holds `MESSAGE_OWNER_NOTICES`, the holder of `UNROUTED_ALERTS` gets the notice.
 This rule applies to each notice that `send.py` gives to the holder of `MESSAGE_OWNER_NOTICES`.
+If a staff row names an unknown mailbox owner, `session_send.py` refuses the send and gives that holder one notice for each wrong value.
 If the late group belongs to that holder, the holder of `UNROUTED_ALERTS` gets the late notice.
 If no other single member holds `UNROUTED_ALERTS`, the worker checks again on the next retry.
 If a reader refuses a saved notice, the notice goes one time to the holder of the other duty.
