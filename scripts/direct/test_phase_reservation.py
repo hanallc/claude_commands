@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo
 
 
 from scripts.direct import phase_reservation, plan_history  # noqa: E402
-from scripts.agents import worker_lifecycle
+from scripts.agents import remote, worker_lifecycle
 from scripts.berth import work_name
 from scripts.copies.copies_test_support import copy_fixture_snapshot
 from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture, git_files, session_folder
@@ -4119,6 +4119,60 @@ class HeldForTicketTests(unittest.TestCase):
         self.assertEqual([json.loads(line) for line in keys.read_text().splitlines()], [["r2", phase_key], ["r1", source]])
         self.assertEqual(json.loads(mapping.read_text()), {"identities": identities})
         self.assertFalse(any(call[:2] == [str(self.repo), "check"] for call in self.berth_calls()))
+
+    def test_live_unit_edits_and_makes_a_checkpoint_after_its_session_moves(self) -> None:
+        """A live phase keeps its own reservation name, so a move of the session needs no binding."""
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        host = remote.local_machine()
+        parent = fixture_member("showrunner", name="berth-parent")
+        unit = fixture_member("unit", name="berth-director", parent=parent.id,
+                              worktree=staff.PresentWorktree(host, self.repo))
+        unit = staff.set_home(unit.id, staff.SessionHome(self.root / ".claude2"))
+        self.session.mkdir(exist_ok=True)
+        unit = staff.set_run(unit.id, staff.OpenRun(self.session))
+        _ = (self.session / plan_history.STATE_FILENAME).write_text(json.dumps({
+            "owner_staff_id": unit.id, "open_phases": [{"id": "34h", "instance_id": "fixture-34h", "status": "active"}]}))
+        directory = phase_reservation.phase_directory(self.session, "34h")
+        key = work_name.legacy_work_name(unit.current_session, "34h")
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(key)
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(self.checkpoint + "\n")
+        _ = (directory / phase_reservation.FILES_FILE).write_text("src/one.py\n")
+        ledger = self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({
+            "identities": {key: {"reservation_id": "r1", "coordination_run_id": "c1"}}}))
+        self.holders({"r1": self.repo})
+
+        started = datetime.now(timezone.utc)
+        destination = staff.native_id(fixture_runtime_id("berth-director-codex"))
+        source = staff.record_switch_source(unit, "claude", host, started_at=started)
+        self.assertIsNone(phase_reservation.capture_phase_handoff(source))
+        moved = staff.publish_switch_owner(staff.fence_switch_owner(source), destination,
+                                           staff.NativeOwnerStart("codex", host, started),
+                                           home=staff.SessionHome(self.root / ".codex2"))
+        moved = staff.end_live_switch(moved)
+        self.assertEqual((moved.id, moved.current_session), (unit.id, destination))
+
+        keys = self.root / "keys"
+        hook = Path(phase_reservation.__file__).resolve().parents[1] / "hooks" / "pre-tool-use-berth.py"
+        decide = cast(Callable[[str], int], runpy.run_path(str(hook))["decide"])
+        payload = json.dumps({"tool_name": "apply_patch", "tool_input": {"command": "*** Update File: src/one.py\n"},
+                              "cwd": str(self.repo), "session_id": destination})
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": destination, "HELD_BERTH_KEY_LOG": str(keys)}):
+            for name in ("CLAUDE_CODE_SESSION_ID", "UNIT_RUN_DIR", berth_bound.BOUND_PHASE_ENVIRONMENT,
+                         phase_reservation.SESSION_ENVIRONMENT):
+                _ = os.environ.pop(name, None)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(decide(payload), 0)
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(self.berth_calls()[-1][1:4], ["board", "--reservation", "r1"])
+            checkpoint = self.commit("phase 34h checkpoint")
+            code, _, errors = self.run_verb("committed", "--repo", str(self.repo), "--commit", checkpoint)
+            self.assertEqual((code, errors), (0, ""))
+            self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.PENDING)
+            code, _, errors = self.run_verb("release", "--repo", str(self.repo), "--reservation", "r1")
+            self.assertEqual((code, errors), (0, ""))
+        self.assertEqual([json.loads(line) for line in keys.read_text().splitlines()], [["r1", key]])
 
     def test_profile_switch_retries_a_saved_berth_binding_before_releasing_work(self) -> None:
         from scripts.accounts import accounts, moves

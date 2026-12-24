@@ -1126,6 +1126,19 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertEqual(start, ["--model", "opus", "--effort", "xhigh", "--resume",
                                  unit.current_session, "-n", "resume-window"])
 
+    def test_resume_keeps_a_claude_conversation_when_the_role_uses_codex(self) -> None:
+        unit = unit_membership("sdlc", "resume-family")
+        registry = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {"roles": {"unit": "codex:gpt-test:high"}})
+        saved = models_registry.LaunchSettings("claude", "opus", "xhigh", "")
+        self.destination()
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(member_launch, "saved_launch_settings", return_value=saved)):
+            self.assertEqual(self.call("resume", "resume-family", "--session-id", unit.current_session,
+                                       "--cwd", str(self.root)), (0, ""))
+        start, = self.agent_starts()
+        self.assertEqual(start, ["--model", "opus", "--effort", "xhigh", "--resume",
+                                 unit.current_session, "-n", "resume-family"])
+
     def test_resume_refuses_an_unreadable_registry_even_with_a_saved_unit_window(self) -> None:
         unit = unit_membership("sdlc", "resume-window")
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
