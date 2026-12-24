@@ -2854,7 +2854,7 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
     import shlex
     import subprocess
     from scripts.agents import worker_lifecycle
-    from scripts.lib import ssh_text
+    from scripts.lib import peer_reach, ssh_text
 
     if arguments[:2] == ["ensure", "worker"] or arguments[0] in ("update-current-session", "ensure-worker"):
         arguments = [*arguments, "--row-write"]
@@ -2862,13 +2862,12 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         arguments = [*arguments, "--worker-row"]
     timeout = _wait_seconds("remote_seconds")
     removes_retired_unit = arguments[0] == "remove-retired-unit"
-    command = ["ssh", "-o", "BatchMode=yes", machine,
-               "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py "
-               + shlex.join([*arguments, "--json"])]
+    work = "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py " + shlex.join([*arguments, "--json"])
     try:
-        done = subprocess.run(command, stdin=subprocess.DEVNULL if input_text is None else None,
-                              input=input_text, capture_output=True,
-                              text=True, timeout=timeout, check=False)
+        done = peer_reach.confirmed_process(
+            machine, ("ssh", "-o", "BatchMode=yes", machine), work,
+            lambda argv: subprocess.run(argv, stdin=subprocess.DEVNULL if input_text is None else None,
+                                        input=input_text, capture_output=True, text=True, timeout=timeout, check=False))
     except UnicodeError as error:
         if removes_retired_unit:
             raise RetiredUnitRemovalUnconfirmed() from error
@@ -3211,6 +3210,14 @@ def _copy_to_mac(*, detached: bool = True) -> None:
     """Send the latest default record under one lock, outside the writing process."""
     import subprocess
     from scripts.agents import remote
+    from scripts.lib import peer_reach
+
+    def send(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        sent = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              check=False)
+        if sent.returncode in (124, 137):
+            raise OSError(f"ssh timed out after {seconds:g} s")
+        return sent
 
     try:
         if "STAFF_FILE" in os.environ or remote.local_machine() != OWNER_MACHINE:
@@ -3239,14 +3246,12 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$
 mv -f "$temporary" "$directory/staff.json"
 '''
         seconds = remote.STANDARD_TIME_LIMIT["seconds"]
+        machine = remote.other_machine()
         # The holder keeps the lock if the copier exits before SSH.
-        result = subprocess.run([
+        result = peer_reach.confirmed_process(machine, (
             "flock", str(path.with_name("mac-copy.lock")), "sh", "-c",
-            'exec timeout -s KILL "$1" ssh -o BatchMode=yes "$2" "$3" < "$4"',
-            "sh", str(seconds), remote.other_machine(), command, str(path),
-        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
-        if result.returncode in (124, 137):
-            raise OSError(f"ssh timed out after {seconds:g} s")
+            'exec timeout -s KILL "$1" ssh -o BatchMode=yes "$3" "$4" < "$2"', "sh", str(seconds), str(path), machine,
+        ), command, send)
         if result.returncode:
             reason = " ".join(result.stderr.split()) or f"ssh exited {result.returncode}"
             raise OSError(reason)
