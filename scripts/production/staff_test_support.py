@@ -51,6 +51,8 @@ from scripts.production.development_roles import base_kind, staff_kind
 if TYPE_CHECKING:
     from scripts.message import send
 
+# A live worker moves only with an open task, so its tests are in test_worker_switch.py.
+LIVE_DIRECTOR_KINDS: tuple[staff.Kind, ...] = ("producer", "showrunner", "unit")
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 # A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
 # stderr that the test reads, so the folder is removed at exit instead (List 2840).

@@ -706,7 +706,7 @@ class BroadcastTests(unittest.TestCase):
         report = 'CODEX_ARRIVAL {"recipient":"codex:recipient","reason":"incomplete scan"}'
         done = subprocess.CompletedProcess(["send.py"], 0, "SENT: accepted\n", report)
         with patch.object(subprocess, "run", return_value=done):
-            attempt = broadcast._send_message("codex:recipient", "fixture", "Report")
+            attempt = broadcast._send_message("codex:recipient", "fixture", "Report")  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(attempt.outcome, "sent")
         self.assertIn("Arrival is not sure for codex:recipient", attempt.detail)
         self.assertIn("incomplete scan", attempt.detail)
