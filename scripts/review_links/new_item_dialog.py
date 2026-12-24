@@ -2682,22 +2682,10 @@ function bindDraft(dialog, fresh = false) {
   return preparation.ready;
  }
 
- async function lateScreenshot(preparation, page, token, capture_key) {
-  const snapshot = await preparation.ready;
-  const route = newItemEndpoint(page);
-  const signal = AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
-  const page_capture = {...snapshot.request, document_gzip: snapshot.document_gzip};
-  let image;
-  try {
-   if (snapshot.status === 'prepared') {
-    const response = await fetch(route, {method: 'POST', headers: {'Content-Type': 'application/json'},
-     body: JSON.stringify({token, page_capture, capture_key}), signal});
-    if (response.ok) image = await readPreview({page, token}, (await response.json()).capture_key, signal);
-   }
-  } catch (_) {
-   // A failed capture leaves the saved page data in the item.
-  }
-  return new File(image ? [image.blob] : [], 'Screenshot.png', {type: 'image/png'});
+ // The outbox keeps this copy of the page and gets its image after the words.
+ async function latePageCopy(preparation) {
+  const {status, request, document_gzip} = await preparation.ready;
+  return new Blob(status === 'prepared' ? [JSON.stringify({...request, document_gzip})] : []);
  }
 
  function snapshotUpload() {
@@ -3590,7 +3578,9 @@ function bindDraft(dialog, fresh = false) {
      }
      if (pending) {
       pageCapture.sent = true;
-      pictures.push(lateScreenshot(pageCapture, ownerPage, token, item.request_id + randomNonce()));
+      draft.pictures.at(-1).capture = {path: newItemEndpoint(ownerPage), page: ownerPage,
+                                       key: item.request_id + randomNonce()};
+      pictures.push(latePageCopy(pageCapture));
      }
     }
     if (separateFromNativeDraft && nativeListEdit) {
@@ -3615,7 +3605,7 @@ function bindDraft(dialog, fresh = false) {
       (captureSession?.requestKey === item.capture_key || submittedDraft?.includeScreenshot &&
        item.defer_capture === pageCapture.request) ? {defer_capture: snapshotUpload()} : {};
     submittedDraft.holdRequestId ??= heldFetch.newId();
-    saveOutbox.stage(submittedDraft.holdRequestId, submittedDraft.pictures, pictures);
+    saveOutbox.stage(submittedDraft.holdRequestId, submittedDraft.pictures, pictures, undefined, window);
     return post({...item, ...capture, token}, {hold: true, receiver: receiver || undefined,
                 holdRequestId: submittedDraft.holdRequestId, buttonName, allowUndo: !submittedDraft.undoEnded});
    };

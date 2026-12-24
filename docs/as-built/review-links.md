@@ -1292,6 +1292,11 @@ Expiry removes an unfiled capture if the discard request reaches the server befo
 A retry after closing uses the saved capture key and viewport.
 The dialog keeps **Send** available while it takes the screenshot.
 Send uses page data if the preview is still pending.
+If you press Send while the browser still compresses the copy of the page, the words go first.
+The words name the screenshot as a later picture. The outbox keeps the compressed copy in IndexedDB.
+It sends the copy to the server and reads the image. It repeats both steps after a lost connection, a 5xx reply or a change of page.
+A failed image gets one more try.
+If the page closes before the copy is complete, or the server refuses the copy, the outbox sends an empty picture.
 Send saves the capture intent with the native item and links the List draft to it.
 The capture key belongs to the browser draft, even when The List saves a different request ID.
 The private capture store retains the snapshot until Firefox finishes or the capture expires.
@@ -5620,6 +5625,7 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - A paste shows a local preview. An accepted picture enables Send even when the box has no words.
 - For a picture alone, the browser sends `Image:` as the words. The box hides this marker.
 - The browser sends each picture to `/console/save-picture` after the server confirms the words.
+- If the server cannot save a picture of a New item, the log of its List item names the picture and the reason.
 - The server checks the origin, type, size and image data.
 - ImageMagick sets a limit of 8192 pixels for width and height and 32 MP for area.
   It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
