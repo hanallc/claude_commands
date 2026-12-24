@@ -947,7 +947,7 @@ function updateItemDetail(item,update){
  if(at>=0 && !field.isConnected){
   const next=detail.querySelectorAll(selector)[at];
   (next ?? detailFocus()).focus({preventScroll:true});
-  if(typeof start==='number' && next?.setSelectionRange) next.setSelectionRange(start,end,direction);
+  if(typeof start==='number' && typeof next?.selectionStart==='number') next.setSelectionRange(start,end,direction);
  }
 }
 function drawDetailStatus(){
@@ -1363,12 +1363,13 @@ function showHiddenActionResults(items){
    content.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
   return !item || item.hidden || openItem!==item || !actionNoticeStatus(item,questionKey);
  };
- const messages=[];
+ // The last action can also have a hidden message. Show each reason once.
+ const messages=new Set();
  for(const {key,questionKey,hiddenMessage} of actionNotices.values())
-  if(hiddenMessage && hidden(key,questionKey)) messages.push(hiddenMessage);
+  if(hiddenMessage && hidden(key,questionKey)) messages.add(hiddenMessage);
  if(latestActionFailure && hidden(latestActionFailure.key,latestActionFailure.questionKey))
-  messages.push(latestActionFailure.message);
- showActionFailure(status,messages.join(' '));
+  messages.add(latestActionFailure.message);
+ showActionFailure(status,[...messages].join(' '));
 }
 /** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string}} result */
 function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey}){
@@ -1869,6 +1870,8 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
   const submission=++latestSubmission;
   latestActionFailure=null;
   actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
+  // A new action on an item ends each reason above the rows for that item.
+  for(const notice of actionNotices.values()) if(notice.key===item.dataset.key) delete notice.hiddenMessage;
   const status=actionNoticeStatus(item,questionKey);
   if(status) showActionFailure(status);
   if(redraw) apply(false,{animate:true});
@@ -1877,6 +1880,13 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
  },
  showActionResult,
  actionNotice(item,questionKey){return actionNotices.get(actionNoticeKey(item.dataset.key,questionKey))?.message ?? '';},
+ /** End this reason of a question. A different reason stays. */
+ clearQuestionNotice(item,questionKey,message){
+  if(this.actionNotice(item,questionKey)!==message) return;
+  actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
+  if(latestActionFailure?.questionKey===questionKey) latestActionFailure=null;
+  showHiddenActionResults();
+ },
  applyAction(){apply(false,{animate:true});},
  rowFading(key){return [...rowMotion.keys()].some(item=>item.dataset.key===key);},
  async rowSettled(item){while(rowMotion.has(item)) await rowMotion.get(item).finished;},

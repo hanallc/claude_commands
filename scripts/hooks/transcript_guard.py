@@ -9,10 +9,11 @@ List 5689: it refuses one by a showrunner too. Only producers keep memory.
 from __future__ import annotations
 
 import ast
+import builtins
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -80,6 +81,39 @@ READER_OPEN_KEYWORDS = frozenset({"mode", "encoding", "errors"})
 READER_OPEN_MODES = frozenset({"r", "rb"})
 # Names that reach a module or a built-in function without an import.
 HIDDEN_ACCESS = frozenset({"modules", "globals", "vars", "locals"})
+# With a word of RUN_CALL or WRITE_CODE in its text, Python code passes only with these attributes, from-imports and built-ins.
+READER_NAMES = frozenset("""
+    load loads dump dumps JSONDecodeError JSONDecoder raw_decode argv stdin stdout stderr exit maxsize version platform
+    read readline readlines close closed seek tell flush name
+    capitalize casefold center count decode encode endswith expandtabs find format format_map hex fromhex index isalnum
+    isalpha isascii isdecimal isdigit isidentifier islower isnumeric isprintable isspace istitle isupper join ljust lower
+    lstrip maketrans partition removeprefix removesuffix replace rfind rindex rjust rpartition rsplit rstrip split
+    splitlines startswith strip swapcase title translate upper zfill
+    append clear copy extend insert pop remove reverse sort fromkeys get items keys popitem setdefault update values
+    add difference difference_update discard intersection intersection_update isdisjoint issubset issuperset
+    symmetric_difference symmetric_difference_update union
+    compile escape findall finditer fullmatch match search sub subn group groups groupdict span start end expand pattern
+    string lastgroup lastindex error A ASCII I IGNORECASE M MULTILINE S DOTALL U UNICODE X VERBOSE
+    datetime date time timedelta timezone utc UTC now today utcnow fromisoformat fromtimestamp utcfromtimestamp strptime
+    strftime ctime isoformat timestamp astimezone combine total_seconds weekday isoweekday isocalendar year month day hour
+    minute second microsecond tzinfo utcoffset days seconds microseconds min max
+    Counter OrderedDict defaultdict deque ChainMap most_common elements subtract total move_to_end appendleft popleft
+    extendleft rotate maxlen
+    accumulate batched chain from_iterable combinations combinations_with_replacement compress cycle dropwhile
+    filterfalse groupby islice pairwise permutations product repeat starmap takewhile tee zip_longest
+    ceil floor sqrt isqrt log log2 log10 exp pow fsum prod gcd lcm comb perm factorial fabs fmod hypot dist trunc pi e
+    inf nan isnan isinf isfinite isclose args msg pos lineno colno
+""".split())
+READER_BUILTINS = frozenset("""
+    print open len sorted sum min max any all enumerate zip map filter range reversed next iter slice
+    str int float complex bool bytes list dict set tuple frozenset isinstance issubclass callable hasattr hash id
+    abs round divmod pow repr ascii format chr ord bin oct hex exit quit Ellipsis NotImplemented
+    BaseException Exception ArithmeticError AssertionError AttributeError EOFError FileNotFoundError IndexError IOError
+    KeyError KeyboardInterrupt LookupError NameError NotImplementedError OSError OverflowError PermissionError
+    RecursionError RuntimeError StopIteration SystemExit TypeError UnicodeDecodeError UnicodeEncodeError UnicodeError
+    ValueError ZeroDivisionError BrokenPipeError
+""".split())
+OTHER_BUILTINS = frozenset(dir(builtins)) - READER_BUILTINS
 
 
 # A memory folder: projects/<project>/memory. While MEMORY_CLOSED is set, a memory path counts as a conversation file.
@@ -515,14 +549,18 @@ def is_reader(raw_words: Sequence[str]) -> bool:
     # The shell can put other code in place of a variable or a command substitution.
     if dynamic_argument(words[position + 2 + len(options)]):
         return False
-    return RUN_CALL.search(code) is None and WRITE_CODE.search(code) is None and python_only_reads(code)
+    return python_only_reads(code)
 
 
 def python_only_reads(source: str) -> bool:
-    """Whether the code imports only READER_MODULES and opens files only to read. Code that does not parse does not."""
+    """Whether the code imports only READER_MODULES and opens files only to read.
+
+    When its text holds a word of RUN_CALL or WRITE_CODE, also as data, the code must use only known reading names.
+    Code that does not parse does not only read.
+    """
     try:
         nodes = list(ast.walk(ast.parse(source)))
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
     reads = {id(node.func) for node in nodes if isinstance(node, ast.Call) and opens_to_read(node)}
     for node in nodes:
@@ -538,6 +576,28 @@ def python_only_reads(source: str) -> bool:
                 else node.name if isinstance(node, ast.alias) else "")
         # Another name for open, or an open method, hides the mode.
         if name.startswith("__") or name in HIDDEN_ACCESS or (name == "open" and id(node) not in reads):
+            return False
+    if RUN_CALL.search(source) is None and WRITE_CODE.search(source) is None:
+        return True
+    return all(uses_reading_names(node) for node in nodes)
+
+
+def uses_reading_names(node: ast.AST) -> bool:
+    """Whether the node names no unknown attribute, from-import or built-in, no word of RUN_CALL, and no "__" name.
+
+    A class and a class pattern can reach an attribute by text, so they are refused.
+    """
+    if isinstance(node, ast.Constant):
+        return True
+    if (isinstance(node, (ast.ClassDef, ast.MatchClass))
+            or (isinstance(node, ast.Attribute) and node.attr not in READER_NAMES)
+            or (isinstance(node, ast.ImportFrom) and any(alias.name not in READER_NAMES for alias in node.names))
+            or (isinstance(node, ast.Name) and node.id in OTHER_BUILTINS)):
+        return False
+    fields = cast(Iterable[tuple[str, object]], ast.iter_fields(node))
+    for _, value in fields:
+        values = cast(list[object], value) if isinstance(value, list) else [value]
+        if any(isinstance(name, str) and (name.startswith("__") or RUN_CALL.search(name)) for name in values):
             return False
     return True
 
