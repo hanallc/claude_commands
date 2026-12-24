@@ -156,54 +156,33 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 **Acceptance gate:** `review_links/test_sequence_view.py` and the List page tests pass, the type check is clean and the affected gate passes. A browser picture from a sealed copy, with a long sequence, agrees with `a63419d2475f`. Each Sequence control that stays works in the box browser.
 
-### Phase 5 — The move of the proposals (step 14D)  · status: todo
+### Phase 5 — The move of the proposals (step 14D)  · status: done
 
-**Depends on:** none in this plan. Outside this plan: the general move tool (`origin/grumpy-p12`) for the start; `record_details` and the new record form of sleepy, and the release of step 14C, for the merge.
+#### As-built
 
-#### Work Order
+The proposal records are in their List items, and the live route of the family is `moved`. `family_move.py` has the row `Family.PROPOSALS` in `FAMILY_MOVES`. `proposal_move.py` reads, compares, joins and saves one proposal.
 
-**Goal:** the proposal records move into their List items with one tool run, and each writer uses the item when the route says "moved".
-
-**Spec:**
-1. `/home/natepiano/rust/hanadocs/showrunners/workqueue/proposal-move-contract.md` is the specification. Its tables of destinations, fields, history, old links and writers are the acceptance list.
-2. Add the row `Family.PROPOSALS` to `FAMILY_MOVES` in `family_move.py`. Use the general tool of grumpy. Do not make a second move tool.
-3. The stop makes the map, and the move uses only this map. A record that changes after the map stops the move before the first write. The route changes at the release only.
-4. Each writer in section 6 of the contract finds the item by the old key and writes to `record_details` or to the item. No writer changes a proposal file after the move.
-5. The creation of new records belongs to sleepy. Changes to `serve.py` and `review_actions.py` go to grumpy as text.
-6. The move changes no title, state, type, owner, producer, queue place, mark or updated time. It sends no message.
-7. The proof runs the full move on a fresh sealed copy, stops it at the first item write, at the last item write and at the route change, and restores each time.
+- The live move read 329 source files into 329 items, with 487 old links and 2 saved sends. The source files stay as a record.
+- The item holds the report text in `report` and `later_reports`. The keyed entry in `record_details` holds the ranking, approval, style and submission fields. The Review messages are in `filed_exchanges`.
+- The move adds a missing report and replaces an earlier text on an open item. A closed item keeps its earlier reports.
+- The move compares the approved map with the records under the List stop. A changed source file stops it before the first write. A changed title or item text does not.
+- Each writer uses the item on the route `moved`. A saved Review form, an old P number and an old link open the item.
+- An approved style decision with open work stays open.
+- The 328 proposal notes in hanadocs are closed, and each one has a link to its item. `home-base/proposals.base` does not exist.
 
 **Files:**
-- `scripts/production/family_move.py` — the row for the proposals
-- `scripts/production/proposal_move.py` — new: read, compare, join and save of one proposal
-- `scripts/production/proposal_issue.py` — the writers
-- `scripts/review_links/decision_items.py` — the writers of the List part
-- `scripts/review_links/decision_store.py` — the store of an answer
-- `scripts/style/style_proposals.py` — the style decisions
-- `scripts/production/new_records.py` — the form of the proposal details
-- `scripts/production/the_list.py` — `_record_decision` only
-- `scripts/production/family_move_proof.py` — the connection to the proof of the family
-- `scripts/production/proposal_move_proof.py` — new: the actions of this family on a sealed copy
-- `scripts/production/test_proposal_move.py` — new: tests, one for each writer with the route at "moved"
-- `commands/next.md` — the changed commands
-- `commands/issue.md` — the changed commands
-- `commands/unit/direct.md` — the changed commands
-- `commands/showrunner/proposal.md` — the changed commands
-- `commands/showrunner/nightly.md` — the changed commands
-- `docs/direct/final_gate_commit.md` — the changed commands
-- `docs/style_production.md` — the changed commands
-- `docs/as-built/style-showrunner.md` — the changed commands
-- `docs/as-built/the-list.md` — the move of the proposals
+- `scripts/production/family_move.py` — the map, the move, the check and the release of each family
+- `scripts/production/proposal_move.py` — the records of the proposals
+- `scripts/production/proposal_move_proof.py` — the actions of the family on a sealed copy
+- `scripts/production/proposal_issue.py`, `scripts/review_links/decision_items.py`, `scripts/review_links/decision_store.py`, `scripts/style/style_proposals.py` — the writers for both routes
+- `scripts/production/test_proposal_move.py` — the tests of each writer
+- `docs/as-built/the-list.md` — the routes and the commands
 
-**Workers:** 1 writer + 1 tester — the move and its writers share one record form.
-- `impl` — the tool files and the documents
-- `test` — `test_proposal_move.py` and the changed expectations of the present proposal tests
+**Binds later work:** a sealed copy of the live List has the route `moved`. A new proposal has only an L number and the key `proposal/<owner>/L<n>`.
 
-**State:** on the real List nothing before the live stop. Proofs use a sealed copy.
+**Gotchas:** `family_move.py check` compares a family only before its release. After the release, normal work changes the items. A restore after the release needs the stop backup in `~/.local/state/list-stop/`.
 
-**Constraints from prior phases:** none from this plan.
-
-**Acceptance gate:** the tests pass, the type check is clean, the affected gate passes, and the proof passes on a sealed copy. An independent review compares the contract with the code. The commit goes to simone before Dec 24, 06:00 +07. The live stop is planned for Dec 24, 14:00 +07.
+**Ruled out:** a second move tool; a change of the proposal files by the move.
 
 ### Phase 6 — The move of the efficiency lines (step 14E)  · status: todo
 
@@ -292,6 +271,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 - `validation_list.missing(table, step, rows)` names each row that main cannot run and its step. `validation.py` also records `NotBuilt` for the work read ("23") and the page step ("21") of each operation.
 - The actions are `Tool`, `Press`, `MoveUp`, `FileQuestion`, `AnswerQuestion`, `Refusal` and `NotBuilt`. A `Refusal` holds the exact error text.
 - The clock is fixed and moves one hour for each operation. Monotonic time stays real.
+- The live List has the route `moved` for questions, investigations, proposals and efficiency lines, so each copy has it too. On this route a new proposal or efficiency line gets only an L number, and its data is in the List item.
 - One operation has 420 seconds and a run has 7200 seconds. The present 140 operations need about 25 minutes. Measure the complete run.
 - Read these tools and do not repeat their code: `scripts/production/owner_work.py`, `work_read.py`, `plan_state.py`, `plan_approval.py`, `scripts/direct/plan_tool.py`, `plan_sequence.py`. Read `config/workflow.conf` for each fixed name.
 
@@ -318,6 +298,8 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
    - Show failures first. Then show each expected refusal with its operation and its exact reason.
    - Show the copied Review fault alerts separately, from `background`. A change of an unrelated record stays with its operation.
    - Show the number of completed operations when a run ends early.
+   - List each item that loses Blocked at the cutover (reason `LINK_MARK` of the cutover tool), with its number and its next step. Test the list. simone reads it before the cutover.
+   - Name the cause of the result of item L2592.
    - Test that a changed refusal changes the comparison, and that a `background` alert alone does not.
 5. The report states two separate numbers for the Go request: the sum of the stop limits of cutover steps 2 to 7, with each limit, and the measured restore time.
    - The restore time comes from a recovery rehearsal at revision R. A successful cutover does not measure it.
@@ -339,6 +321,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 **Constraints from prior phases:**
 - Phase 2 makes `compare`; the cutover compares its own run with the report folder of this phase.
+- The live List has the route `moved` for questions, investigations, proposals and efficiency lines, so each copy has it too. `family_move.py check` compares a family only before its release. Do not run it for a released family.
 - `background` holds only the copied Review fault alerts, and `compare` ignores it. `compare` checks the refusal and the failures of each operation.
 - `box.py` removes the copy at its end, and its Git checkout in the box is empty. Keep revision R separate from that checkout.
 - Read these tools and check their interfaces after their merges: `scripts/production/cutover.py`, `cutover_proof.py`, `owner_mapping.py`, `owner_transfer.py`, `workflow_scan_job.py` and `scripts/list_stop/list_stop.py`.
