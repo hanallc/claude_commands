@@ -1,6 +1,7 @@
 """Test the settings, lists and deploy Task on Machines."""
 
 from dataclasses import asdict, replace
+from collections.abc import Mapping
 from contextlib import nullcontext, redirect_stderr
 from decimal import Decimal
 from http.client import HTTPConnection
@@ -25,7 +26,7 @@ from uuid import uuid4
 from scripts.aws_target import instance_catalog, ledger, machines
 from scripts.lib import conf, waiting_rows
 from scripts.production import list_records, staff, the_list
-from scripts.review_links import console_tune, for_you, machines_page, new_item, save_receipts, send_hold, serve
+from scripts.review_links import console_tune, for_you, machines_page, new_item, page_frame, save_receipts, send_hold, serve
 
 MERGE = machines_page.ListName.MACHINES
 HANA_GPU = machines_page.ListName.TEST_MACHINES
@@ -270,6 +271,8 @@ const settle = () => new Promise(setImmediate);
             worker.join(5)
         self.assertFalse(worker.is_alive())
         self.assertEqual(response.status, 200, body)
+        # A save that the server tries again answers with a hold. Only this script waits for its result.
+        self.assertIn(page_frame.HELD_SEND_SCRIPT, body)
         self.assertLess(body.index('data-type="c7a.4xlarge"'), body.index('data-type="c7a.2xlarge"'))
         self.assertRegex(body, r'data-type="g6\.2xlarge"[^\n]*GPU</span></td><td>11</td>')
         self.assertIn('aria-checked="false" aria-label="g6.2xlarge"', body)
@@ -485,13 +488,15 @@ global.requestSettingSave = fields => {
         state.mkdir()
         for name in ('gate-deployment.json', instance_catalog.NAME):
             _ = (folder / name).rename(state / name)
+        review_file = config / 'review_links.conf'
+        _ = review_file.write_text(review_file.read_text().replace('save.retry_seconds=5', 'save.retry_seconds=1'))
         _ = (config / 'staff.conf').write_text(f'producer_folder_root={folder / "vault"}\n')
         list_config = Path(__file__).resolve().parents[2] / 'config' / 'the_list.conf'
         _ = shutil.copyfile(list_config, config / list_config.name)
         self.enterContext(mock.patch.dict('os.environ', {
             'CONF_DIR': str(config), 'BUILD_TARGETS_STATE_DIR': str(folder),
             'XDG_STATE_HOME': str(folder / 'state'), 'SHOWRUNNER_STATE_DIR': str(folder / 'list-store'),
-            'STAFF_FILE': str(folder / 'staff.json'),
+            'STAFF_FILE': str(folder / 'staff.json'), 'REVIEW_LINKS_ROOT': str(folder),
         }))
         for command in (('init', '-q'), ('add', 'config'),
                         ('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
@@ -528,16 +533,20 @@ global.requestSettingSave = fields => {
             'fixture', (new_item.Recipient(bob, 'bob'),))))
         _ = self.enterContext(mock.patch.object(new_item, 'post_item', side_effect=post_task))
 
+        def replay(path: str, headers: Mapping[str, str], body: bytes) -> send_hold.HoldReplayOutcome:
+            return send_hold.replay_to('127.0.0.1', server.server_port)(path, headers, body)
+
         class MachinesRouteServer(HTTPServer):
             root: Path = folder
             store_folder: Path = folder
             mode: serve.ServerMode = serve.ServerMode.LIVE
             bound_address: str = '127.0.0.1'
             new_item_token: str = 'fixture-token'
-            studio_cache: mock.Mock = mock.Mock(saving=nullcontext)
+            studio_cache: mock.Mock = mock.Mock(saving=nullcontext, record_save=nullcontext)
+            review_cache: mock.Mock = mock.Mock()
             largest_save_bytes: int = the_list.LIST_POST_MAX_BYTES
             send_holds: serve.StudioSendHolds = serve.StudioSendHolds(
-                folder / send_hold.HOLD_FOLDER, send_hold.replay_to('127.0.0.1', 1),
+                folder / send_hold.HOLD_FOLDER, replay,
                 tracked_paths=frozenset((console_tune.PAGE_PATH,)))
 
             def list_store_access(self, *, wait: bool = False) -> nullcontext[None]:
@@ -548,23 +557,21 @@ global.requestSettingSave = fields => {
                 return self.bound_address
 
         server = self.enterContext(MachinesRouteServer(('127.0.0.1', 0), serve.ReviewLinksHandler))
-        server.timeout = 30
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
 
         def request(method: str, path: str, body: str = '') -> tuple[int, str]:
-            worker = Thread(target=server.handle_request)
-            worker.start()
             connection = HTTPConnection('127.0.0.1', server.server_port, timeout=30)
             try:
                 connection.request(method, path, body, {
                     'Origin': f'http://127.0.0.1:{server.server_port}',
                     'Content-Type': 'application/x-www-form-urlencoded',
+                    **({send_hold.REQUEST_HEADER: send_hold.new_hold_id()} if method == 'POST' else {}),
                 })
                 response = connection.getresponse()
                 return response.status, response.read().decode()
             finally:
                 connection.close()
-                worker.join(30)
-                self.assertFalse(worker.is_alive())
 
         def post(key: str, value: str, **extra: str) -> tuple[int, str]:
             return request('POST', console_tune.PAGE_PATH, urlencode({
@@ -658,13 +665,21 @@ global.requestSettingSave = fields => {
                     with (redirect_stderr(StringIO()) as logged,
                           mock.patch.object(new_item, 'post_item', side_effect=OSError(diagnostic))):
                         result, body = post(f'{action}.machines', name)
-                    self.assertEqual(result, 503, body)
-                    self.assertNotIn(diagnostic, body)
+                        self.assertEqual(result, 202, body)
+                        self.assertNotIn(diagnostic, body)
+                        result, rendered = request('GET', '/machines')
+                        self.assertEqual(result, 200, rendered)
+                        self.assertIn('data-retry>File task</button>', rendered)
+                        failed = machines_page.save(f'{action}.machines', name, state)
+                    assert isinstance(failed, console_tune.SaveFailed)
+                    self.assertEqual(failed.reason,
+                                     f'{name} was added. Refresh Machines and select File task next to {name}.')
                     self.assertIn(diagnostic, logged.getvalue())
-                    self.assertIn(f'{name} was added. Refresh Machines and select File task next to {name}.', body)
-                    result, rendered = request('GET', '/machines')
-                    self.assertEqual(result, 200, rendered)
-                    self.assertIn('data-retry>File task</button>', rendered)
+                    # The server tries the save again and files the Task. The page waits for this result.
+                    retried = server.send_holds.result(cast(dict[str, str], json.loads(body))['hold'], wait=30)
+                    assert isinstance(retried, send_hold.HeldResponse)
+                    self.assertEqual(retried.status, 200, retried.body)
+                    self.assertEqual(len(the_list.records(bob)), 1)
                 else:
                     result, body = post(f'{action}.machines', name)
                     self.assertEqual(result, 200, body)

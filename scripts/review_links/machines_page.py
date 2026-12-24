@@ -725,7 +725,7 @@ def render(directory: Path, *, now: float | None = None,
             + '<h1 class="page-title">Machines</h1>'
             + f'<p class="page-status"><span>Configuration snapshot</span><span>{date}</span><span>{spot_status}</span></p>{notice}'
             + f'<div class="machine-grid">{content}</div>{SEARCH}'
-            + f'<script>{setting_controls.REQUEST_SCRIPT}{SCRIPT}</script>')
+            + f'<script>{page_frame.HELD_SEND_SCRIPT}{setting_controls.REQUEST_SCRIPT}{SCRIPT}</script>')
     document = change_page.document(body, 'Machines').replace(b'<main>', b'<main class="page-wide machines" data-page-facts>', 1)
     return page_frame.rendered(document, started, read_at)
 
