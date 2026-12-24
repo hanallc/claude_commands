@@ -135,6 +135,7 @@ if TYPE_CHECKING:
     from scripts.build_queue.queue_place import QueuePlace
     from scripts.lib.test_container import ContainerLaunch
     from scripts.production import change_review, promotion, showrunners, staff
+    from scripts.test_times.prepared_modules import ModuleStarter
 
 DEFAULT_MAX_RUNNING_JOBS = max(1, (os.cpu_count() or 2) // 2)
 # The largest measured module was 0.52 GiB; this includes the 1.2 growth margin.
@@ -1764,7 +1765,8 @@ def gate_child_environment(environment: Mapping[str, str], descriptors: tuple[in
 
 def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
                    environment: dict[str, str], log: Path, *,
-                   kind: GateJobKind = GateJobKind.TEST_MODULE, container: bool = False) -> RunningGateJob:
+                   kind: GateJobKind = GateJobKind.TEST_MODULE, container: bool = False,
+                   starter: ModuleStarter | None = None) -> RunningGateJob:
     module = test_module_name(repo, suite, path)
     with ExitStack() as launch:
         output = log.open("w+")
@@ -1787,10 +1789,13 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
                         recovery.container_scopes[prepared.unit] = str(log.parent)
                         recovery.save()
                 try:
-                    process = subprocess.Popen([str(python_shim(repo)), "-c", SUITE_BOOTSTRAP, *argv],
-                                               cwd=repo, env=job_environment,
-                                               stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, text=True,
-                                               start_new_session=True, pass_fds=descriptors)
+                    if starter is not None:
+                        process = starter.start(argv[2:], job_environment, output.fileno())
+                    else:
+                        process = subprocess.Popen([str(python_shim(repo)), "-c", SUITE_BOOTSTRAP, *argv],
+                                                   cwd=repo, env=job_environment,
+                                                   stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, text=True,
+                                                   start_new_session=True, pass_fds=descriptors)
                 except BaseException:
                     if prepared is not None and isinstance(recovery, GateRecovery):
                         del recovery.container_scopes[prepared.unit]
@@ -2928,6 +2933,18 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         compile_bytecode(repo)
         # A prefix hides the bytecode beside each source and the compiled standard library.
         _ = environment.pop("PYTHONPYCACHEPREFIX", None)
+        starter: ModuleStarter | None = None
+        is_control: Callable[[str], bool] = lambda _module: False
+        if not shared and sys.platform == "linux" and runner.with_name("prepared_modules.txt").is_file():
+            from scripts.test_times.prepared_modules import is_control, module_starter
+
+            starter_root = module_folders.enter_context(module_folder(recovery, build_folders.BuildFolderSpec(
+                kind="tool", parent=temporary, purpose="mprep", suffix_length=0)))
+            starter_environment, starter_descriptors = gate_child_environment(
+                test_module_environment(starter_root, {"CONF_DIR": str(repo / "config"), **environment}), ())
+            starter = module_folders.enter_context(module_starter(
+                [str(python_shim(repo)), "-c", SUITE_BOOTSTRAP, python, str(runner)], repo, starter_environment,
+                starter_descriptors, starter_root / "output.log"))
         types_python = typecheck_python() if type_dirs else ""
         types_suite, types_module = gate_record.TYPE_CHECK_JOB
         if isinstance(types_python, Path):
@@ -3169,7 +3186,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             elif container:
                                 job = start_gate_job(suite, path, argv, repo, job_environment, log, container=True)
                             else:
-                                job = start_gate_job(suite, path, argv, repo, job_environment, log)
+                                job = start_gate_job(suite, path, argv, repo, job_environment, log,
+                                                     starter=None if rerunning or is_control(f"{suite}/{path.name}") else starter)
                             job.folder_cleanup = folder_cleanup
                             job.cpu_slot = slot
                             running.append(job)

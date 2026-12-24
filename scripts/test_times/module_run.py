@@ -1721,6 +1721,11 @@ def run_with_descendant_cleanup(
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--serve"]:
+        from scripts.test_times import prepared_modules
+
+        prepared_modules.serve(int(sys.argv[2]))
+        globals()["_STARTED_AT"] = time.perf_counter()
     if len(sys.argv) < 3:
         print("usage: module_run.py <start_dir> <pattern> [<class>.<test> ...]", file=sys.stderr)
         sys.exit(2)
