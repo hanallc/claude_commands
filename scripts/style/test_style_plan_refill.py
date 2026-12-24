@@ -31,7 +31,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records, proposal_issue, staff
 from scripts.production.staff_test_support import fixture_member
 
-from scripts.style.moved_decision_test_support import move_decision, write_old_decision
+from scripts.style.moved_proposals_test_support import move_to_list, write_old_decision
 from scripts.style.style_plan_test_support import StylePlanFixture, require_installed_selector
 
 
@@ -82,7 +82,7 @@ class StylePlanTests(StylePlanFixture):
         with style_ledger.open_ledger(self.repo) as ledger:
             finding = ledger.hold(rule, self.sources[0], 1, "held defect", "restructure", "before", "after", blob, "outside")
             ledger.file_held(finding.finding_id, decision)
-        item = move_decision(decision, keeper, owner)
+        item, = move_to_list((decision,), owner, keeper)
         _ = proposal_issue.approve(decision, {"unit": "names"}, "user", owner, date(2026, 11, 17))
         with style_ledger.open_ledger(self.repo) as ledger:
             ledger.waive_held(finding.finding_id, style_ledger.WaiveByPerson("nate"))

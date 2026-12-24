@@ -61,6 +61,7 @@ from scripts.style.style_ledger import (PendingPublication, SplitDeadline as Spl
 from scripts.style import approved_renames
 from scripts.style import style_footprint
 from scripts.style import style_proposals
+from scripts.style.live_proposals import LiveProposals, ProposalFiles, live_proposals
 from scripts.production.issues import Issue, frontmatter
 from scripts.production import proposal_issue, record_store, session_staff, staff, unit_queue_map
 from scripts.production.production_doc import Refusal
@@ -4059,9 +4060,10 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
             repeated_refusal = next((refused_new_work[work] for work in added.values() if work in refused_new_work), None)
             try:
                 if times is None:
-                    result = _publish_rust_reply(refill, reply, observed, repeated_refusal=repeated_refusal)
+                    result = _publish_rust_reply(refill, reply, observed, state.proposals, repeated_refusal=repeated_refusal)
                 else:
-                    result = times.call("publication", _publish_rust_reply, refill, reply, observed, repeated_refusal=repeated_refusal)
+                    result = times.call("publication", _publish_rust_reply, refill, reply, observed, state.proposals,
+                                        repeated_refusal=repeated_refusal)
                 if state.wait_registered or not style_next_adapter.BoardNotRead().required_by(reply):
                     return result
                 # The wait must commit before the board read. A failed read leaves the wait in place.
@@ -4072,14 +4074,16 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
                 state = state_with_board()
 
 
-def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation, *,
-                        repeated_refusal: str | None = None) -> NextPhase:
+def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation,
+                        proposals: LiveProposals, *, repeated_refusal: str | None = None) -> NextPhase:
     ledger, row = refill.ledger, refill.row
     context = style_next_adapter.EffectContext(ledger, row.worktree)
     branch_point = refill.config.route.branch_point
     phase_files: dict[Path, bytes] = {}
     digests = (style_next_adapter.DecisionDigests(ledger.database)
                if isinstance(observed.ledger_revision, style_next_adapter.PresentLedgerRevision) else None)
+    # This List scan is slow, so do it before the write lock.
+    current_proposals = live_proposals()
     with ledger.selection_write():
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
         reported = reply.get("decisions_read")
@@ -4101,7 +4105,14 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
             or (bool(assigned) and len(assigned) >= refill.limit and assigned[0] == reply.get("ticket")
                 and all(effect["kind"] in ("clear_sync_wait", "write_pending_sync", "delete_pending_sync") for effect in effects))
         )
-        if not no_decisions_to_read:
+        if (proposals is ProposalFiles.LIVE) is proposal_issue.moved():
+            raise style_next_adapter.StaleSelection("stale selection: the live place of the proposals changed")
+        if no_decisions_to_read:
+            pass
+        elif proposals is not ProposalFiles.LIVE:
+            if current_proposals != proposals:
+                raise style_next_adapter.StaleSelection("stale selection: the List proposals changed")
+        else:
             families = refill.config.assignment(row.unit).families
             direct = (issue for ticket in ledger.queued_tickets(unit)
                       if ticket["family"] in families and ticket["kind"] == "proposal" and ticket["finding_ids"]
@@ -4140,10 +4151,12 @@ def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: sty
     scopes = family_pilot_scopes(doc, repo)
     times = style_next_adapter.next_stage_times.get()
     if isinstance(read_board, style_next_adapter.BoardNotRead):
-        # A boardless reply ends before selection reads the files that other units hold.
+        # A boardless reply ends before selection reads the files that other units hold or the proposals.
         holders: dict[str, frozenset[str]] = {}
         board = read_board
+        proposals: LiveProposals = {} if proposal_issue.moved() else ProposalFiles.LIVE
     else:
+        proposals = live_proposals()
         holders = (unit_file_holders(repo, doc, ledger, unit) if times is None
                    else times.call("dirty_paths", unit_file_holders, repo, doc, ledger, unit))
         board = read_board() if times is None else times.call("board", read_board)
@@ -4161,6 +4174,7 @@ def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: sty
         proposals_folder=style_config.proposals_folder(doc),
         production_id=str(owner.id) if owner is not None else "",
         mechanical_rules=frozenset(name for entry in mechanical_classes.classes() for name in entry.rules),
+        proposals=proposals,
     )
 
 
