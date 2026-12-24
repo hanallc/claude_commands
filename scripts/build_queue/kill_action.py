@@ -1956,7 +1956,7 @@ class KillActions:
     def _advance_merge_test(self, action: SavedKillAction, route: MergeTestRun) -> SavedKillAction:
         """Stop the slice of the whole merge run with the stop that a Merge first order uses.
 
-        The merge stays stopped until resume-group (bob, Dec 24). The hold comes before the stop, so no line pass
+        The merge stays stopped until resume-group. The hold comes before the stop, so no line pass
         can start the merge again between them.
         """
         from scripts.production import land_queue
