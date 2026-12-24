@@ -4092,7 +4092,12 @@ VIDEO_PROBE = """
    dispatchEvent(new MessageEvent('message', {source:window, origin:location.origin, data:'console-shown'}));
    await changed;
  };
- window.probe = {video, player, button, bar, once, refresh};
+ // The browser sets readyState before it sends the event that writes the length.
+ const loaded = async (target = video) => {
+   const length = target.parentElement.querySelector('time:last-child');
+   if (!target.error && (target.readyState < 2 || length.textContent === '0:00')) await once('loadeddata', target);
+ };
+ window.probe = {video, player, button, bar, once, refresh, loaded};
 """.replace("HANG_GUARD_MS", str(TEST_HANG_GUARD_SECS * 1000))
 
 
@@ -4234,11 +4239,11 @@ class ImagesServerTests(ImagesFixture):
 })()"""), [True, 0, 0.5], "A failed player keeps the selected time.")
         block()
         self.assertEqual(run("""(async () => {
- const {video, once, refresh} = probe;
+ const {video, refresh, loaded} = probe;
  await refresh();
  const fresh = probe.fresh = document.querySelector('video'), player = fresh.parentElement;
  if (fresh === video) return 'The failed player stays.';
- if (fresh.readyState < 2) await once('loadeddata', fresh);
+ await loaded(fresh);
  return [fresh.error, fresh.hidden, player.querySelector('p').hidden,
          player.querySelector('time:last-child').textContent, fresh.paused];
 })()"""), [None, False, True, "0:02", True])
@@ -4285,7 +4290,7 @@ class ImagesServerTests(ImagesFixture):
         run = partial(self.video_script, browser)
 
         self.assertEqual(run("(async () => {" + VIDEO_PROBE + """
- if (video.readyState < 2 && !video.error) await once('loadeddata');
+ await loaded();
  return [video.paused, video.currentTime, video.readyState >= 2, button.ariaLabel, bar.ariaLabel,
          player.querySelector('time:last-child').textContent, !!document.querySelector('a[data-image-zoom]')];
 })()"""), [True, 0, True, "Play", "Video time", "0:02", False])
