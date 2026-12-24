@@ -290,7 +290,7 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 2. Each owner first reads its queue entries and add-on entries, and marks each one "keep" or "drop" with a reason.
 3. nate checks one or two plans in the mapping before the write.
 4. A List stop starts only on the word of workqueue. simone asks nate with the cutover approval if nate must be here for each stop. Until the answer, plan neither with it nor without it.
-5. Item 1103 becomes the Plan item of this project.
+5. Item 1103 becomes the Plan item of this project. After the yes of nate in his check, mark each of the two plan entries again with `--approved "<exact words>" --approved-at <ISO time with zone>`. Give the other options of the entry again too. Without his words, add no approval.
 6. Move the work folder rule and the ended work cleanup together, if a folder changes.
 7. The two owners are sleepy (item 1103) and hana/cables. cables has each kind of old entry: queue, plan, phase, "-next" and add-on. hana agreed on 2026-12-24, with one condition: Phase 17 of cables is on main before its move. If it is not on main on 2026-12-26 at 14:00 +07, sleepy moves first and cables follows. No other owner moves before one owner did one full item from the List, start to Delivered. Source: simone, 2026-12-24.
 
@@ -330,6 +330,8 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 8. The keep or drop marks of these owners start after the cutover report of 2026-12-26 09:00 +07.
 9. The rule for nate and the stops is the same as in Phase 11.
 10. Source of points 1 and 4 to 9: simone, 2026-12-24. They need no new code.
+11. grumpy, happy, bashful, sneezy and dopey mark their plan entry with `--item 1103`. Their lines go into the document of item 1103, `docs/plans/workqueue-sleepy-list.md` in the worktree of sleepy. sleepy commits that document after each of these moves.
+12. A move without the words of nate into the document of item 1103 makes a revision that he did not approve. The answer of workqueue on plans that already run (asked 2026-12-24) decides which buttons he then sees.
 
 **Files:**
 - `docs/as-built/showrunner-automation.md` — the owners that work from the List
