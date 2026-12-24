@@ -465,6 +465,7 @@ class PairedTrialTests(CostFixture):
             _ = trial.checked_git(self.repo, *args)
         copy_test_runner(self.repo)
         for relative in ('scripts/aws_target/__init__.py', 'scripts/aws_target/gate_box.py',
+                         'scripts/aws_target/spot_notice.py',
                          'scripts/build_queue/admission_jobs.py', 'scripts/build_queue/snapshot_codec.py',
                          'scripts/buildlog/parse.py', 'scripts/lib/build_steps.py',
                          'scripts/lib/copy_record.py',

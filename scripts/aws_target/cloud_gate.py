@@ -38,7 +38,8 @@ from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_sou
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code
 from scripts.aws_target.s3_presign import AwsServiceFailure as AwsServiceFailure, aws_down as aws_down
 from scripts.aws_target.box_log import (BoxLog as BoxLog, BoxPage, ModuleProgress as ModuleProgress, log_box_use as log_box_use,
-    log_cloud_progress as log_cloud_progress, log_progress as log_progress, spot_notice_code as spot_notice_code)
+    log_cloud_progress as log_cloud_progress, log_progress as log_progress)
+from scripts.aws_target.spot_notice import spot_notice_code as spot_notice_code
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.config import (AwsOn, SpotPolicy, account_settings_path, cloud_gate_launch_switch,
     cloud_gate_off_reason, default_gate_types, gate_spot_policy, lane_spot_policy, read_settings, trial_spot_policy)
@@ -2474,8 +2475,7 @@ class GateWorker:
         return self.artifacts.etags(bucket, prefix)
 
     def _credentials(self) -> s3_presign.SigningKey:
-        service, operation, *arguments = s3_presign.EXPORT_CREDENTIALS
-        return s3_presign.signing_key(self.api.call(operation, *arguments, service=service))
+        return s3_presign.signing_key(self.api.call('export-credentials', '--format', 'process', service='configure'))
 
     @staticmethod
     def _uploads(folder: Path, request: dict[str, object]) -> list[tuple[str, Path]]:

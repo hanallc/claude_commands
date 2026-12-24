@@ -164,7 +164,7 @@ class BoxWait:
         self.calls: list[GateAwsCliCall] = list(record.calls)
         self.running_seen_at: int = record.running_seen_at
 
-    def call(self, api: AwsCli, service: str, operation: str, *arguments: str) -> dict[str, object]:
+    def call(self, operation: str, *arguments: str, api: AwsCli, service: str = 'ec2') -> dict[str, object]:
         started_at, started = self.clock(), time.monotonic()
         try:
             return api.call(operation, *arguments, service=service)
@@ -172,7 +172,7 @@ class BoxWait:
             self.calls.append(GateAwsCliCall(service, operation, started_at, started_at + time.monotonic() - started))
 
     def credentials(self) -> s3_presign.SigningKey:
-        return s3_presign.signing_key(self.call(self.api, *s3_presign.EXPORT_CREDENTIALS))
+        return s3_presign.signing_key(self.call('export-credentials', '--format', 'process', api=self.api, service='configure'))
 
     def controller_needed(self) -> bool:
         """Read the box once. Leave each fact that needs the controller unread, so the controller reads it again."""
@@ -183,7 +183,7 @@ class BoxWait:
             return True
         if now >= watch.next_instance_check:
             try:
-                reply = self.call(self.api.in_region(watch.region), 'ec2', 'describe-instances', '--instance-ids', watch.instance)
+                reply = self.call('describe-instances', '--instance-ids', watch.instance, api=self.api.in_region(watch.region))
                 state = box_state(reply, watch.instance)
                 if state not in ('pending', 'running'):
                     return True

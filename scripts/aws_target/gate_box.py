@@ -17,7 +17,7 @@ import math
 import re
 import subprocess
 
-from scripts.aws_target.box_log import SPOT_NOTICE_PREFIX as SPOT_NOTICE_PREFIX
+from scripts.aws_target.spot_notice import SPOT_NOTICE_PREFIX as SPOT_NOTICE_PREFIX
 from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import runtime_test_proof, sitecustomize as python_startup
 from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode

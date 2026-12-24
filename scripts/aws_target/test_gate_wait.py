@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from decimal import Decimal
+from functools import partial
 from io import StringIO
 import json
 import os
@@ -14,6 +15,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from typing import cast, override
 import unittest
@@ -21,10 +23,12 @@ from unittest import mock
 
 from scripts.aws_target import cloud_gate, gate_wait, gate_wait_test_support as fixture, ledger, s3_presign
 from scripts.aws_target.aws_cli import AwsCli
+from scripts.aws_target.box_log import BoxPage
 from scripts.aws_target.cloud_gate_test_support import (FakeGateAws, FixtureArtifacts, fixture_deployment, fixture_request,
     fixture_result)
 from scripts.aws_target.controller_lock import LEDGER_MIGRATION_PENDING
 from scripts.aws_target.ledger_test_support import CostFixture, numeric_settings, override_fixture_settings
+from scripts.build_queue import remote_use
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.lib.process_start import Started, process_start
@@ -257,6 +261,24 @@ class GateWaitTests(CostFixture):
 
 
 class WaitProgramTests(unittest.TestCase):
+    def test_the_wait_program_reads_the_credentials_and_the_box_state(self) -> None:
+        fake = FakeGateAws()
+        fake.state = 'terminated'
+        now = time.time()
+        watch = gate_wait.BoxWatch(instance='i-fixture', region='fixture-box-region', zone='a', bucket='fixture-bucket',
+                                   unreachable_wait_s=60, next_instance_check=0, last_answer=time.monotonic())
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            page = BoxPage(str(folder / 'reservation.cgroup'), 32, watch.region, watch.zone, remote_use.NoSpotRetry(), 0)
+            record = gate_wait.WaitRecord(1, '1', 'attempt', now + 600, 0, 'build-scaler', 'fixture-region', 1, watch, page,
+                                          (), 0, '')
+            with mock.patch.object(gate_wait, 'AwsCli', partial(AwsCli, execute=fake)):
+                box = gate_wait.BoxWait(folder, record)
+                self.assertEqual(box.credentials(), s3_presign.SigningKey('fixture-access', 'fixture-secret', 'fixture-token'))
+                self.assertTrue(box.controller_needed())
+        self.assertEqual([(call.service, call.operation) for call in box.calls],
+                         [('configure', 'export-credentials'), ('ec2', 'describe-instances')])
+
     def test_the_wait_program_loads_no_ledger_and_stays_small(self) -> None:
         program = ('import json, os, sys; import scripts.aws_target.gate_wait; loaded = sorted(sys.modules); '
                    + 'from scripts.lib import module_budget; memory = module_budget.process_memory(os.getpid()); '

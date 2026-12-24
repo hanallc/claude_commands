@@ -3,31 +3,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-import json
 from pathlib import Path
 import re
-from typing import cast, final
+from typing import final
 
+from scripts.aws_target.spot_notice import SPOT_NOTICE_PREFIX, spot_notice_code
 from scripts.build_queue import cloud_progress, progress_profile, remote_use
-
-# AWS gives a Spot box a notice two minutes before it ends the box. The log push writes the notice once,
-# so natedev starts the next box before AWS ends this one.
-SPOT_NOTICE_PREFIX = 'Spot notice: '
-
-
-def spot_notice_code(text: str) -> str:
-    """Return the Spot interruption code of the AWS notice in a box log, or an empty text when the log has none."""
-    for line in text.splitlines():
-        if not line.startswith(SPOT_NOTICE_PREFIX):
-            continue
-        try:
-            notice = cast(object, json.loads(line.removeprefix(SPOT_NOTICE_PREFIX)))
-        except ValueError:
-            continue
-        if isinstance(notice, dict):
-            action = cast(dict[str, object], notice).get('action')
-            return 'Server.SpotInstanceTermination' if action == 'terminate' else 'Server.SpotInstanceShutdown'
-    return ''
 
 
 @final

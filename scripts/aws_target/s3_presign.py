@@ -34,11 +34,8 @@ class SigningKey:
     token: str = ''
 
 
-EXPORT_CREDENTIALS = ('configure', 'export-credentials', '--format', 'process')
-
-
 def signing_key(row: dict[str, object]) -> SigningKey:
-    """Read the reply of EXPORT_CREDENTIALS."""
+    """Read the reply of export-credentials."""
     match row:
         case {'AccessKeyId': str(access), 'SecretAccessKey': str(secret)} if access and secret:
             token = row.get('SessionToken', '')
