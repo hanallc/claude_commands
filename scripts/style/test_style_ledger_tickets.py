@@ -263,7 +263,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         with self.assertRaises(style_reader.ReaderError) as error:
             with style_reader.TicketWriter.command_reader():
                 self.fail("the old program started")
-        self.assertEqual(str(error.exception), f"{binary.resolve()} does not support ticket protocol {style_reader.TICKET_PROTOCOL}")
+        refusal = f"{binary.resolve()} does not support ticket protocol {style_reader.TICKET_PROTOCOL}"
+        self.assertEqual(str(error.exception), refusal)
+        selection = mock.Mock(value=mock.Mock(return_value={}))
+        for command in ("next", "queue"):
+            with self.subTest(command=command), self.assertRaises(style_reader.ReaderError) as error:
+                _ = style_next_adapter.run_cargo_style(command, self.repo, self.root / "absent", "unit",
+                                                       cast(style_next_adapter.SelectionState, cast(object, selection)))
+            self.assertEqual(str(error.exception), refusal)
 
     def test_ticket_writer_different_builds(self) -> None:
         self._use_reader_protocol()

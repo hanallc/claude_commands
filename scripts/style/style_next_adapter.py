@@ -337,7 +337,7 @@ def run_cargo_style(command: str, repo: Path, ledger: Path, unit: str, state: Se
     with tempfile.TemporaryDirectory(prefix="style-selection-") as folder:
         path = Path(folder) / "state.json"
         _ = path.write_text(json.dumps(state.value(), sort_keys=True), encoding="utf-8")
-        arguments = [str(binary or reader_binary()), command, "--repo", str(repo), "--ledger", str(ledger),
+        arguments = [str(binary or reader_binary(use="ticket")), command, "--repo", str(repo), "--ledger", str(ledger),
                      "--unit", unit, "--state", str(path)]
         times = next_stage_times.get() if command == "next" else None
         if times is None:
