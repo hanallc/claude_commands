@@ -2242,7 +2242,7 @@ from scripts.mac_test import floor_claims
 read_reply = floor_claims.claim_reader_reply
 
 def local_reply(command, deadline):
-    assert command[-1] == "--serve", command
+    assert command[2:4] == ["--serve", "--host"], command
     return read_reply(command, deadline)
 
 with (patch.object(floor_claims, "claim_reader_reply", side_effect=local_reply),

@@ -1074,11 +1074,11 @@ Old `failed` records expire at their `unreachable_until` deadline.
 A missing or unreadable deadline leaves an old mark inactive.
 A successful probe removes the mark and retry backoff if both records predate the probe.
 
-While the Mac switch is off, admission on natedev runs the shared host probe every `unreachable_backoff_s` seconds.
+While the switch of a macOS target is off, admission on natedev runs the shared host probe of that Mac every `unreachable_backoff_s` seconds.
 Each completed probe sets the next probe time.
 The alert probe uses no claim and writes no queue backoff or failed-probe record.
-The admission state keeps the last off-switch result for the physical Mac.
-A change from no answer to answer sends alert 76 once.
+The admission state keeps the last off-switch result of each Mac.
+A change from no answer to answer sends alert 76 once for that Mac. The message names the switch.
 The guest has no separate return alert.
 An on switch clears this alert state.
 An unresolved startup or an interrupted target keeps the record unchanged.
@@ -1186,7 +1186,9 @@ An interrupted sweep releases the natedev floor lock and leaves the interruption
 It holds the lock of one target at a time and prints after the last lock closes.
 It exits without reading stdin.
 `--host` names the reading machine. A Mac gets the claims of its own target (`sync.hosts.<target>`), so a run on one Mac stops no cleanup on the other Mac.
-Each other reader gets the claims of every macOS target. The reply leaves out the mirror leases of the other Mac.
+Each other reader gets the claims of `mac` and of every target with `platform.<target>=macos`, also when `targets` does not name it.
+The host name `Mac` identifies no Mac, because macOS gives it to each Mac with no name of its own. Such a reader gets the claims of every Mac.
+The reply leaves out the mirror leases of the other Mac.
 `read_claims()` closes both reader processes before it returns a `ClaimSnapshot`.
 A lost SSH session cannot retain the state lock while the sweep runs.
 An unavailable or unreadable claim reply protects all output.

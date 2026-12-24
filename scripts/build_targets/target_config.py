@@ -164,6 +164,13 @@ def main_macos_name(names: Sequence[str]) -> str:
     return MAC_TARGET if MAC_TARGET in names or not names else names[0]
 
 
+def macos_names(registry: conf.ConfigRead) -> tuple[str, ...]:
+    """MAC_TARGET and each name with the macOS platform, also one that `targets` does not name."""
+    prefix = "platform."
+    return tuple(sorted({MAC_TARGET, *(key.removeprefix(prefix) for key in registry.keys()
+                                       if key.startswith(prefix) and registry.text(key) == "macos")}))
+
+
 def macos_target(registry: conf.ConfigRead) -> str:
     """The configured macOS target, which a step that needs macOS uses."""
     return main_macos_name([target.name for target in read_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)

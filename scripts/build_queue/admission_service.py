@@ -2017,6 +2017,15 @@ class MacOffProbe:
     result: Future[MacOffReading | None]
 
 
+@dataclass
+class MacOffWatch:
+    """The probe and the return alert of one Mac while its switch is off."""
+    reading: MacOffReading | NoMacOffReading = field(default_factory=NoMacOffReading)
+    probe: MacOffProbe | None = None
+    probe_discarded: bool = False
+    delivery: Future[bool] | None = None
+
+
 @dataclass(frozen=True)
 class NoMacDiskReading:
     """No probe has measured free space after the sweep."""
@@ -3475,10 +3484,7 @@ class AdmissionServer:
         # A failed install starts again only after a change: new main inputs, a Mac return or a service start (L5639).
         self.mac_berth_stopped_inputs: MacBerthInputs | None = None
         self.mac_berth_outage_at: float | None = None
-        self.mac_off_reading: MacOffReading | NoMacOffReading = NoMacOffReading()
-        self.mac_off_probe: MacOffProbe | None = None
-        self.mac_off_probe_discarded: bool = False
-        self.mac_return_delivery: Future[bool] | None = None
+        self.mac_off_watches: dict[str, MacOffWatch] = {}
         self.mac_disk_recoveries: dict[str, MacDiskRecovery] = {}
         self.mac_disk_shortages: dict[str, MacDiskShortage] = {}
         self.mac_disk_retry_at: dict[str, float] = {}
@@ -3695,7 +3701,7 @@ class AdmissionServer:
             for slot in tuple(self.verify_run_slots.values()):
                 self._release_unused_verify_slot(slot)
             self.mac_outages = state.mac_outages
-            self.mac_off_reading = state.mac_off_reading
+            self.mac_off_watches = {name: MacOffWatch(reading) for name, reading in state.mac_off_readings.items()}
             self.pending_guest_cleanup_actions.update(state.pending_guest_cleanup_actions)
             self.guest_reconcile_starts = {key: started for key, started in state.guest_reconcile_starts.items()
                 if (saved := self.assignments.get(key)) is not None and _holds_consumed_guest_slot(saved)}
@@ -3888,7 +3894,7 @@ class AdmissionServer:
             remote_verify_slots=self.remote_verify_slots,
             planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
             machine_permissions=self.machine_permissions, pinned_episodes=self.pinned_episodes, run_steps=self.run_steps,
-            placement_request_digests=self.placement_request_digests, mac_off_reading=self.mac_off_reading)
+            placement_request_digests=self.placement_request_digests, mac_off_readings=self.mac_off_readings)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
 
@@ -5672,7 +5678,7 @@ class AdmissionServer:
             return self.configuration
         config = self.configuration.config
         self.last_usable_configuration = config
-        mac_return = self._check_mac_off_probe() if self.watch_mac_return else None
+        mac_returns = self._check_mac_off_probes() if self.watch_mac_return else {}
         self.next_source_check = min(self.next_source_check,
                                      self.clock.monotonic() + config.source_check_seconds)
         policy = config.policy
@@ -5751,8 +5757,8 @@ class AdmissionServer:
                         room=decision.decision.room.room if loan is not None else None, loan=loan)
         self.last_result = self._waits_after_starts(result, inputs) if starts else result
         self.persist()
-        if mac_return is not None:
-            self.mac_return_delivery = self.alerts.submit(partial(self._send_mac_return_alert, mac_return))
+        for name, reading in mac_returns.items():
+            self.mac_off_watches[name].delivery = self.alerts.submit(partial(self._send_mac_return_alert, name, reading))
         self._retry_guest_cleanup_actions()
         full_order = self._full_queue_order(captured.ranked_waiters)
         visible_order = self._visible_queue_order(full_order)
@@ -7309,36 +7315,49 @@ class AdmissionServer:
                 return MAC_BERTH_INSTALL_PENDING
         return pending.reason
 
+    @property
+    def mac_off_readings(self) -> dict[str, MacOffReading]:
+        """The saved part of the watch of each Mac with its switch off."""
+        return {name: watch.reading for name, watch in self.mac_off_watches.items() if isinstance(watch.reading, MacOffReading)}
+
     def _observe_mac_switch(self) -> None:
         with suppress(conf.Unusable):
             registry = conf.read("build_targets")
-            if not target_config.target_enabled(registry, "mac"):
-                self._mark_mac_berth_return("off")
-            elif self.watch_mac_return:
-                self._clear_mac_off_reading()
+            for name in target_config.macos_names(registry):
+                if target_config.target_enabled(registry, name):
+                    if self.watch_mac_return:
+                        self._clear_mac_off_watch(name)
+                elif name == target_config.MAC_TARGET:
+                    self._mark_mac_berth_return("off")
 
-    def _clear_mac_off_reading(self) -> None:
-        self.mac_off_reading = NoMacOffReading()
-        self.mac_return_delivery = None
-        if (active := self.mac_off_probe) is not None:
-            if active.result.done():
-                self.mac_off_probe = None
-            else:
-                self.mac_off_probe_discarded = True
+    def _clear_mac_off_watch(self, name: str) -> None:
+        watch = self.mac_off_watches.pop(name, None)
+        if watch is not None and watch.probe is not None and not watch.probe.result.done():
+            # Keep the probe until its thread ends. Its result does not count.
+            self.mac_off_watches[name] = MacOffWatch(probe=watch.probe, probe_discarded=True)
 
-    def _check_mac_off_probe(self) -> MacOffReading | None:
+    def _check_mac_off_probes(self) -> dict[str, MacOffReading]:
+        """Return the alert that is due for each Mac that answers again while its switch is off."""
+        try:
+            names = target_config.macos_names(_provider_configuration().read("build_targets"))
+        except (OSError, ValueError):
+            return {}
+        returned = {name: self._check_mac_off_probe(name) for name in names}
+        return {name: reading for name, reading in returned.items() if reading is not None}
+
+    def _check_mac_off_probe(self, name: str) -> MacOffReading | None:
         """Collect the result and start the next due probe outside the loop."""
         from scripts.mac_test import eligibility, offload
 
         try:
             configuration = _provider_configuration()
             registry = configuration.read("build_targets")
-            if target_config.target_enabled(registry, "mac", missing=conf.UseConfiguredValue.CURRENT):
-                self._clear_mac_off_reading()
+            if target_config.target_enabled(registry, name, missing=conf.UseConfiguredValue.CURRENT):
+                self._clear_mac_off_watch(name)
                 return None
             if self.host != named_machines.local_machine():
                 return None
-            target = configuration.registered_target("mac")
+            target = configuration.registered_target(name)
             if not isinstance(target, target_config.SshTarget) or target.platform != "macos":
                 return None
             settings = eligibility.probe_settings(configuration.read(target.settings), registry)
@@ -7346,66 +7365,68 @@ class AdmissionServer:
             interval = settings.unreachable_backoff_s
         except (OSError, ValueError):
             return None
-        active = self.mac_off_probe
+        watch = self.mac_off_watches.setdefault(name, MacOffWatch())
+        active = watch.probe
         if active is not None:
             if not active.result.done():
                 return None
-            self.mac_off_probe = None
+            watch.probe = None
             answer = active.result.result()
-            if not self.mac_off_probe_discarded and answer is not None and answer.host == host:
-                previous = self.mac_off_reading
+            if not watch.probe_discarded and answer is not None and answer.host == host:
+                previous = watch.reading
                 returned = answer.answered and isinstance(previous, MacOffReading) and previous.host == host and not previous.answered
-                self.mac_off_reading = replace(answer, pending_alert=returned)
-        previous = self.mac_off_reading
+                watch.reading = replace(answer, pending_alert=returned)
+        previous = watch.reading
         if isinstance(previous, MacOffReading) and previous.host != host:
-            self.mac_off_reading = previous = NoMacOffReading()
-            self.mac_return_delivery = None
+            watch.reading = previous = NoMacOffReading()
+            watch.delivery = None
         if isinstance(previous, MacOffReading) and previous.pending_alert:
-            if self.mac_return_delivery is None:
+            if watch.delivery is None:
                 return previous
-            if not self.mac_return_delivery.done():
+            if not watch.delivery.done():
                 return None
-            self.mac_off_reading = previous = replace(previous, pending_alert=False)
-            self.mac_return_delivery = None
+            watch.reading = previous = replace(previous, pending_alert=False)
+            watch.delivery = None
         if isinstance(previous, MacOffReading) and self.clock.now() < previous.finished_at + interval:
             return None
         controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
         result: Future[MacOffReading | None] = Future()
-        thread = threading.Thread(target=self._read_mac_off_probe, args=(settings, host, controller, result),
-                                  name="mac-off-probe", daemon=True)
-        self.mac_off_probe_discarded = False
+        thread = threading.Thread(target=self._read_mac_off_probe, args=(settings, name, controller, result),
+                                  name=f"{name}-off-probe", daemon=True)
+        watch.probe_discarded = False
         try:
             thread.start()
         except RuntimeError as error:
-            print(f"memory admission: cannot start the Mac probe: {error}", file=sys.stderr)
+            print(f"memory admission: cannot start the probe of {name}: {error}", file=sys.stderr)
         else:
-            self.mac_off_probe = MacOffProbe(controller, thread, result)
+            watch.probe = MacOffProbe(controller, thread, result)
         return None
 
-    def _read_mac_off_probe(self, settings: eligibility.SshProbeSettings, host: str, controller: offload.ProcessController,
+    def _read_mac_off_probe(self, settings: eligibility.SshProbeSettings, name: str, controller: offload.ProcessController,
                             result: Future[MacOffReading | None]) -> None:
         from scripts.mac_test import offload
 
         try:
             with controller.own_captures():
-                probe = offload.probe_mac_host(controller, settings, "mac", (), record_result=False)
+                probe = offload.probe_mac_host(controller, settings, name, (), record_result=False)
         except command_capture.CaptureStopped:
             result.set_result(None)
         except Exception as error:
-            print(f"memory admission: cannot probe the Mac: {error}", file=sys.stderr)
+            print(f"memory admission: cannot probe {name}: {error}", file=sys.stderr)
             result.set_result(None)
         else:
-            result.set_result(MacOffReading(host, self.clock.now(), isinstance(probe, offload.MacHostProbeSnapshot)))
+            result.set_result(MacOffReading(settings.host, self.clock.now(), isinstance(probe, offload.MacHostProbeSnapshot)))
 
-    def _send_mac_return_alert(self, reading: MacOffReading) -> bool:
-        if not switch.allowed(MAC_RETURN_ALERT) or not target_config.live_machine_switched_off("mac"):
+    def _send_mac_return_alert(self, name: str, reading: MacOffReading) -> bool:
+        if not switch.allowed(MAC_RETURN_ALERT) or not target_config.live_machine_switched_off(name):
             return False
         recipient = duty_alert.recipient(staff.Duty.MACHINE_OUTAGE_ALERTS)
         if recipient.missing_duty is not None:
             return False
+        shown = "Mac" if name == target_config.MAC_TARGET else name
         return self.mac_return_alert_send.send(recipient.address,
-            MAC_RETURN_TITLE + "\nAsk nate if the Mac switch goes on.",
-            once_key=f"mac-answers-while-off:{reading.finished_at}")
+            MAC_RETURN_TITLE + f"\nAsk nate if the {shown} switch goes on.",
+            once_key=f"mac-answers-while-off:{name}:{reading.finished_at}")
 
     def _mark_mac_berth_return(self, reason: str) -> None:
         """Require a new install after an off switch or a transport failure."""
@@ -13097,9 +13118,10 @@ done
         if self.alerts.thread is not None:
             # A ledger or action write that runs at close ends before close returns.
             joins.append(self.alerts.thread)
-        if self.mac_off_probe is not None:
-            self.mac_off_probe.controller.close_captures()
-            joins.append(self.mac_off_probe.thread)
+        for watch in self.mac_off_watches.values():
+            if watch.probe is not None:
+                watch.probe.controller.close_captures()
+                joins.append(watch.probe.thread)
         if berth_install is not None:
             berth_install.controller.close_captures()
             joins.append(berth_install.thread)

@@ -103,6 +103,19 @@ class TwoMacClaimTests(unittest.TestCase):
             self.assertEqual(reply["repositories"], repositories)
             self.assertEqual([cast(dict[str, str], mirror)["host"] for mirror in reply["mirrors"]], hosts)
 
+    def test_a_shared_host_name_or_a_mac_outside_targets_hides_no_claim(self) -> None:
+        root = self.setUpTwoMacs()
+        config = root / "config/build_targets.conf"
+        configured = config.read_text().replace("sync.hosts.mac=", "sync.hosts.mac=Mac,")
+        both = floor_claims.ClaimSources(("", "second"))
+        for targets in ("second,mac,natedev", "second,natedev", "mac,natedev", "natedev"):
+            _ = config.write_text(configured.replace("targets=second,mac,natedev", f"targets={targets}"))
+            with self.subTest(targets=targets):
+                self.assertEqual(floor_claims.claim_sources("Mac"), both)
+                self.assertEqual(floor_claims.claim_sources("natedev"), both)
+                self.assertEqual(floor_claims.claim_sources("second-host").targets, ("second",))
+                self.assertEqual(floor_claims.claim_sources("first-host").targets, ("",))
+
 
 class LocalClaimReadTests(unittest.TestCase):
     def test_local_only_reads_this_machine_without_ssh(self) -> None:

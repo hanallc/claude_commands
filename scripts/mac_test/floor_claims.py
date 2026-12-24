@@ -432,17 +432,23 @@ class ClaimSources:
     other_hosts: frozenset[str] = frozenset()
 
 
+# macOS gives this name to each Mac with no name of its own, so it identifies no Mac.
+SHARED_MAC_HOST = "Mac"
+
+
 def claim_sources(host: str) -> ClaimSources:
-    """A Mac reads the claims of its own target. Each other reader takes the claims of every Mac (List 2782)."""
+    """A Mac reads the claims of its own target. Each other reader takes the claims of every Mac (List 2782).
+
+    A Mac that `targets` does not name can still hold a claim, so every target with the macOS platform counts.
+    """
     from scripts.build_targets import target_config
     from scripts.buildlog import record
 
     registry = target_config.read_registry()
     # An empty name reads the state folder of MAC_TARGET with no registry entry.
-    names = {"" if target.name == target_config.MAC_TARGET else target.name: record.target_hosts(target.name)
-             for target in target_config.read_targets(purpose=target_config.RegistryRead.PLACEMENT, configuration=registry)
-             if target.platform == "macos"} or {"": ()}
-    own = tuple(name for name, hosts in names.items() if host in hosts)
+    names = {"" if name == target_config.MAC_TARGET else name: record.target_hosts(name)
+             for name in target_config.macos_names(registry)}
+    own = tuple(name for name, hosts in names.items() if host in hosts and host != SHARED_MAC_HOST)
     if not own:
         return ClaimSources(tuple(names))
     return ClaimSources(own, frozenset(alias for name, hosts in names.items() if name not in own for alias in hosts))
@@ -450,6 +456,9 @@ def claim_sources(host: str) -> ClaimSources:
 
 def serve(host: str = "") -> int:
     """Use the claim writer's lock and decoder without deleting stale records."""
+    from scripts.build_targets.target_config import ssh_target_state_directory
+    from scripts.mac_test.claim_state import StatePaths
+
     mac_test = cast(ClaimReader, cast(object, import_module('scripts.mac_test.mac_test')))
 
     sources = claim_sources(host)
@@ -461,7 +470,8 @@ def serve(host: str = "") -> int:
     leases: dict[HeldMirror, None] = {}
     for target in sources.targets:
         # Hold one lock at a time, so two targets cannot block each other.
-        paths = mac_test.state_paths(target)
+        paths = (StatePaths(ssh_target_state_directory(target), target) if target
+                 else mac_test.state_paths(target))
         with mac_test.locked(paths.lock):
             if paths.claims.exists():
                 with os.scandir(paths.claims) as entries:
@@ -469,37 +479,37 @@ def serve(host: str = "") -> int:
             leases.update(dict.fromkeys(held_remote_mirrors()))
             claims = mac_test.read_claims(paths)
             fences = mac_test.read_lost_mac_fences(paths)
-        for index, claim in enumerate((*claims, *fences)):
-            record = claim.record
-            # A fence or a remote job can outlive its owner.
-            live = index >= len(claims) or "remote_host" in record
-            if not live:
-                try:
-                    os.kill(int(cast(int, record["pid"])), 0)
-                    live = True
-                except ProcessLookupError:
-                    pass
-                except OSError:
-                    live = True
-            if live:
-                name: object = getattr(claim.scope, "name", "*")
-                if not isinstance(name, str) or name == "*":
-                    names.add("*")
-                    continue
-                names.add(name)
-                entry: dict[str, str] = {}
-                path = record.get("worktree")
-                if isinstance(path, str) and "\0" not in path and Path(path).is_absolute():
-                    entry["path"] = path
-                session = record.get("holder_session") or record.get("submitting_session")
-                what = record.get("what")
-                if isinstance(session, str) and isinstance(what, str):
-                    clean_session = claim_display_field(session)
-                    if clean_session:
-                        holder = {"session": clean_session, "what": claim_display_field(what)}
-                        _ = holders.setdefault(name, holder)
-                        entry.update(holder)
-                worktrees.append(entry)
+            for index, claim in enumerate((*claims, *fences)):
+                record = claim.record
+                # A fence or a remote job can outlive its owner.
+                live = index >= len(claims) or "remote_host" in record
+                if not live:
+                    try:
+                        os.kill(int(cast(int, record["pid"])), 0)
+                        live = True
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        live = True
+                if live:
+                    name: object = getattr(claim.scope, "name", "*")
+                    if not isinstance(name, str) or name == "*":
+                        names.add("*")
+                        continue
+                    names.add(name)
+                    entry: dict[str, str] = {}
+                    path = record.get("worktree")
+                    if isinstance(path, str) and "\0" not in path and Path(path).is_absolute():
+                        entry["path"] = path
+                    session = record.get("holder_session") or record.get("submitting_session")
+                    what = record.get("what")
+                    if isinstance(session, str) and isinstance(what, str):
+                        clean_session = claim_display_field(session)
+                        if clean_session:
+                            holder = {"session": clean_session, "what": claim_display_field(what)}
+                            _ = holders.setdefault(name, holder)
+                            entry.update(holder)
+                    worktrees.append(entry)
     mirrors = [{"host": held.identity.host, "path": held.identity.path, "session": claim_display_field(held.session)}
                for held in leases if held.identity.host not in sources.other_hosts]
     reply: dict[str, object] = {"repositories": sorted(names), "mirrors": mirrors}

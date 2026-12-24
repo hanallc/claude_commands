@@ -42,7 +42,7 @@ if (( agent_call )); then
     # mac needs no configuration read. Another name must be a configured macOS target.
     is_mac_target() {
         [[ $1 != mac ]] || return 0
-        [[ -n $1 && $1 != *[^a-z0-9-]* ]] || return 1
+        [[ -n $1 && $1 != *[^a-z0-9_-]* ]] || return 1
         [[ $(conf_value build_targets "platform.$1" 2>/dev/null) == macos ]]
     }
     parse_answer() {

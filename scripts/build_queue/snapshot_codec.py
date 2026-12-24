@@ -145,7 +145,9 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         record = {key: value for key, value in record.items() if key != "caller_supplied"}
     if not writing and schema.__name__ == "ServiceState":
         # No run asks a producer for a machine; an older state's asks and refusals have no reader (L2602 part a).
-        record = {key: value for key, value in record.items() if key not in ("machine_asks", "machine_refusals")}
+        # An older state holds one off-switch reading for the M2 only. The next probe reads it again (List 2782).
+        record = {key: value for key, value in record.items()
+                  if key not in ("machine_asks", "machine_refusals", "mac_off_reading")}
     if not writing and schema.__name__ == "PlacementRequest":
         # The queue reads the configuration itself at each pass; an older record's mark has no reader (List 2760).
         record = {key: value for key, value in record.items() if key != "local_from_configuration"}
