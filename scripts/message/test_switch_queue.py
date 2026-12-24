@@ -165,6 +165,38 @@ class SwitchQueueTests(SendFixture):
         for address in ("Recipient", send.staff_queue_key(row.id)):
             self.assertIn("Report to " + address, self.relayed[0].text)
 
+    def review_words(self, address: str, key: str) -> send.Result:
+        return send.send(send.parse([
+            "--here", "--to", address, "--from", "Sender", "--review-delivery", "--key", key, "--recipient-key", MEMBER,
+            "--repeat-minutes", "52560000", "--urgent", "--text", "Words for " + address]))
+
+    def test_the_words_of_the_user_arrive_while_the_live_member_is_fenced(self) -> None:
+        self.session("recipient", "Recipient")
+        row = self.staff_rows["recipient"]
+        self.staff_rows["recipient"] = replace(row, ownership=staff.RecordedOwnership(1, "claude", send.machine(), True))
+        for address in ("session:recipient", send.staff_queue_key(row.id)):
+            with self.subTest(address=address):
+                self.assertEqual(self.review_words(address, "review:" + address).outcome, "sent")
+                self.assertIn("Words for " + address, self.relayed[-1].text)
+        self.assertEqual(len(self.relayed), 2)
+        self.assertEqual(self.rows(), [])
+
+    def test_the_words_of_the_user_reach_the_new_session_after_a_switch(self) -> None:
+        self.session("recipient", "Recipient")
+        row = self.staff_rows["recipient"]
+        self.staff_rows["recipient"] = replace(row, ownership=staff.RecordedOwnership(1, "claude", send.machine(), True))
+        (self.root / "sessions" / "recipient.json").unlink()
+        self.assertEqual(self.review_words(send.staff_queue_key(row.id), "review:switch").outcome, "queued")
+        self.assertEqual(self.relayed, [])
+        self.assertEqual(len(self.rows()), 1)
+        self.session("successor", "Successor")
+        _ = self.staff_rows.pop("successor")
+        self.staff_rows["recipient"] = replace(row, current_session=staff.StaffId("successor"))
+        self.assertEqual(send.deliver_kept(MEMBER), 0)
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(len(self.relayed), 1)
+        self.assertIn("Words for ", self.relayed[0].text)
+
 
 if __name__ == "__main__":
     _ = unittest.main()
