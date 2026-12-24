@@ -19,7 +19,7 @@ The sealed copy has one server. The live run also restarts the server on the Mac
 
 The stop continues until simone decides and the director runs row 7.
 
-## 0. Read the facts of the Mac
+## 0. Read the facts of the two Macs
 
 Do this 90 minutes before the start: on Dec 26 at 12:30 +07, for the start at 14:00 +07.
 The commands only read. They do not stop the List and change no data.
@@ -38,9 +38,20 @@ The second line of the facts is the Mac. Send these three values to workqueue:
 
 Expect no error. `checkout` and `loaded` must both be the commit that `git rev-parse HEAD` prints.
 
-Row 0 fails if the command gives an error, if the Mac does not answer, or if one of the two values is different.
+Then read the second Mac, `max`. The facts command does not read it. These commands only read:
+
+```sh
+ssh max 'git -C ~/.claude rev-parse HEAD; git -C ~/.claude status --porcelain --untracked-files=no; echo "rc=$?"'
+ssh max 'curl -s -m 10 http://100.101.47.74:8765/console/loaded-revision; echo "rc=$?"'
+```
+
+Expect `rc=0` two times and no changed file.
+The commit of the checkout and the `revision` value must both be the commit that `git rev-parse HEAD` prints on natedev.
+Send the two values to workqueue. `ssh` can exit 0 after a failed command, so read the `rc` lines.
+
+Row 0 fails if a command gives an error, if one of the two Macs does not answer, if `max` has a changed file, or if one of the values is different.
 Then the cutover does not start and no data changes. The director tells workqueue, and workqueue tells simone at once.
-After a repair of the Mac, repeat row 0 from its first command.
+After a repair of a Mac, repeat row 0 from its first command.
 
 Row 0 does not replace the facts command of row 1. Main can change between the two rows.
 Keep the Mac on until row 7 is complete. The run restarts the server on the Mac.
