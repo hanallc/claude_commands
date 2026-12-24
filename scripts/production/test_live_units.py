@@ -19,7 +19,10 @@ from scripts.lib.shell_test_support import shell_functions
 from scripts.production import fake_showrunner
 from scripts.production import fake_unit_host
 from scripts.production.fake_unit_host import HostedUnit, labeled as marked
-from scripts.production import staff
+from scripts.herdr import herdr
+from scripts.herdr.herdr_types import HerdrFailure
+from scripts.herdr.place import HerdrPlace
+from scripts.production import live_units, session_pane, session_staff, staff, unit_lookup, unit_phases
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, isolated_staff_file, unit_membership, showrunner_relationship, fixture_runtime_id
 
 SCRIPT = Path(__file__).with_name("live_units.py")
@@ -106,6 +109,34 @@ class RowDocumentLiveUnitsTests(StaffTestCase):
             listing = live_units.read_units(fixture.name, check=staff_sources.CodexProcessThreads().check)
             units = {item.unit: item for item in listing.units}
             self.assertEqual(units[unit.name].status, "unknown")
+
+    def codex_unit(self) -> tuple[str, unit_lookup.LabeledProductions]:
+        """A production with one live unit on Codex, without a bound run."""
+        fixture = self.row_production()
+        self.assertIsInstance(fixture.unit.ownership, staff.LegacyOwnership)
+        pane = unit_lookup.LabeledSession(fixture.unit.name, unit_lookup.ClaudeUnknown("no Claude registry record"),
+            HerdrPlace("agents", "w1:p1"), process=session_staff.ProvedCodexPaneProcess(41, "codex"),
+            identity=unit_lookup.LiveSession(fixture.unit.current_session))
+        return fixture.name, unit_lookup.LabeledProductions({fixture.name: {fixture.unit.name: pane}},
+                                                            {fixture.name: (fixture.unit.name,)})
+
+    def test_a_live_codex_unit_shows_the_state_of_its_agent(self) -> None:
+        production, every = self.codex_unit()
+        for state, status, activity in ((herdr.AgentStatus.WORKING, "busy", "busy"), (herdr.AgentStatus.IDLE, "idle", "idle"),
+                                        (herdr.AgentStatus.DONE, "idle", "idle"), (herdr.AgentStatus.BLOCKED, "idle", "idle"),
+                                        (herdr.AgentStatus.UNKNOWN, "idle", "unknown"),
+                                        (HerdrFailure("no answer"), "idle", "unknown")):
+            with (self.subTest(state=state),
+                  mock.patch.object(session_pane, "agent_status", side_effect=[state]) as read):
+                [unit] = live_units.units_in(production, every)
+                self.assertEqual((unit.status, unit_phases.director_status(unit)), (status, activity))
+                read.assert_called_once_with(HerdrPlace("agents", "w1:p1"))
+
+    def test_a_live_codex_unit_without_a_bound_run_has_its_staff_name(self) -> None:
+        production, every = self.codex_unit()
+        with mock.patch.object(session_pane, "agent_status", return_value=herdr.AgentStatus.IDLE):
+            [unit] = live_units.units_in(production, every)
+        self.assertEqual(unit.name, unit.unit)
 
     def test_unassigned_pane_proof_failure_is_visible_in_the_report(self) -> None:
         from scripts.herdr import pane_reader, herdr

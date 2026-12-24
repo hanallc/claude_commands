@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 import re
 from typing import Literal, NotRequired, TypedDict
 
@@ -126,9 +126,9 @@ def category_day(bill: ledger.ChargeRead) -> BilledCategoryDay:
 
 
 def history_amount(amount: Decimal) -> str:
-    """Round a saved bill for History. Round half a cent away from zero."""
-    cents = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    return format(cents or Decimal("0.00"), "f")
+    """Keep the exact bill amount with two or more decimals. The page rounds each sum one time."""
+    whole, _, fraction = format(amount, "f").partition(".")
+    return f"{whole}.{fraction.ljust(2, '0')}"
 
 
 class CostReport(aws_costs.AwsCosts):

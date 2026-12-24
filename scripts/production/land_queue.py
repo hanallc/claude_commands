@@ -1323,8 +1323,13 @@ def pending_urgents() -> list[LineItem]:
     return [claim["row"] for claim in _active_urgents().values()]
 
 
+def _waiting_urgents() -> list[UrgentClaim]:
+    """The active claims without a Kill. The line does not wait for a killed claim."""
+    return [claim for claim in _active_urgents().values() if not killed(_urgent_id(claim))]
+
+
 def pending_urgent(destination: str) -> LineItem | None:
-    return next((row for row in pending_urgents() if _target(row)[0] == destination), None)
+    return next((row for claim in _waiting_urgents() if _target(row := claim["row"])[0] == destination), None)
 
 
 def _urgent_owns(pending: Collection[LineItem], destination: str, branch: str, request: BatchCommit | None) -> bool:
@@ -1423,6 +1428,7 @@ def _reopen_claim(items: list[LineItem], label: str) -> None:
     """Return a claimed row that no worker runs, so that its owner can change it."""
     for claim in _active_urgents().values():
         if claim["row"]["label"] == label:
+            _check_killed(_urgent_id(claim))
             if _claim_runs(claim["row"]):
                 raise Refusal(f"{urgent_label(claim['row'])} runs now.")
             _put_back(items, claim, keep_order=True)
@@ -1586,6 +1592,7 @@ def run_urgent_claim(claim_id: str, arguments: list[str]) -> Generator[UrgentExe
             claim = _active_urgents().get(claim_id)
             if claim is None or _urgent_words(claim) != arguments:
                 raise Refusal("The urgent arguments do not match a live urgent claim. Repeat the claim command.")
+            _check_killed(claim_id)
         yield UrgentExecution(claim_id, claim["row"])
 
 
@@ -1643,24 +1650,48 @@ def _run_record(land: land_runs.LandRecord) -> Path:
     return Path(name)
 
 
-def _stop_run(stop: RunStop) -> None:
+def _group_pushes(group_id: str) -> bool:
+    from scripts.production import merge_group_record
+
+    return bool(group_id) and _publishing(merge_group_record.load(group_id))
+
+
+def _land_owns_record(land: land_runs.LandRecord, record: Path) -> bool:
+    """Whether the detached run record holds this live merge run."""
     from scripts.agents import detached_runs
     from scripts.lib import process_lineage
-    from scripts.production import merge_group_record
+
+    command = detached_runs.command_group(record)
+    lineage = process_lineage.read_caller_lineage(Path("/proc"), land["pid"], land["start"])
+    return (command is not None and isinstance(lineage, process_lineage.ConfirmedCallerLineage)
+            and process_lineage.ProcessIdentity(command.group, command.started) in lineage.processes)
+
+
+def land_pushes(land: land_runs.LandRecord) -> bool:
+    """Whether the push of a merge run started, or its record cannot show that."""
+    group_id = land.get("group_id", "")
+    try:
+        return not (group_id or land.get("claim_id")) or land.get("pushing", False) or _group_pushes(group_id)
+    except _UNREADABLE:
+        return True
+
+
+def land_can_stop(land: land_runs.LandRecord, record: Path) -> bool:
+    """Whether a Kill can stop this merge run through its detached run record."""
+    return _land_owns_record(land, record) and not land_pushes(land)
+
+
+def _stop_run(stop: RunStop) -> None:
+    from scripts.agents import detached_runs
 
     land = stop.land
 
     def pushes() -> bool:
-        return bool(stop.group_id) and _publishing(merge_group_record.load(stop.group_id))
+        return _group_pushes(stop.group_id)
 
     def matches() -> bool:
         # A claim saves the start of its push in the land record, so the record no longer matches then.
-        command = detached_runs.command_group(stop.record)
-        lineage = process_lineage.read_caller_lineage(Path("/proc"), land["pid"], land["start"])
-        return (command is not None and isinstance(lineage, process_lineage.ConfirmedCallerLineage)
-                and process_lineage.ProcessIdentity(command.group, command.started) in lineage.processes
-                and land in land_runs.running_land_records()
-                and not pushes())
+        return _land_owns_record(land, stop.record) and land in land_runs.running_land_records() and not pushes()
 
     if not matches():
         raise Refusal(f"Cannot verify the detached run of {stop.title}. Repeat the claim command.")
@@ -1717,7 +1748,7 @@ class FirstClaim(Enum):
 
 def _displace_first(items: list[LineItem], row: LineItem) -> RunStop | FirstClaim:
     """Make an open Merge first claim of the same place give way to this row. Print the reason when the row must wait."""
-    for claim in _active_urgents().values():
+    for claim in _waiting_urgents():
         first = claim["row"]
         if _claim_kind(first) != OrderKind.FIRST or not same_destination(row, *_target(first)[:2]):
             continue
@@ -1747,7 +1778,7 @@ def _take_urgent(kind: OrderKind, serves: Callable[[str], bool], retry_filing: R
     from scripts.production import merge_bisect, merge_group_record
 
     with _reconciled() as (items, groups), _check_holds(items, retry_filing) as held:
-        claims = [claim for claim in _active_urgents().values() if serves(_target(claim["row"])[0])]
+        claims = [claim for claim in _waiting_urgents() if serves(_target(claim["row"])[0])]
         if kind == OrderKind.FIRST and any(_claim_kind(claim["row"]) != kind for claim in claims):
             print("take-bypass comes first.", file=sys.stderr)
             return ""
@@ -1905,6 +1936,7 @@ def _release_finished_groups(items: list[LineItem], groups: dict[str, merge_grou
         # Keep the blockers in the line if the process ends after it archives the group.
         write_text_atomic(line_path(), json.dumps(items, indent=1) + "\n")
         groups[group_id] = group.close()
+    _release_ended_kills(groups)
     _reconcile(items, groups)
 
 
@@ -2001,8 +2033,8 @@ def send_merge_wake(member: staff.StaffId, text: str, *, key: str = "") -> bool:
     from scripts.message import session_send
 
     try:
-        command = [*session_send.session_send_argv(member, urgent=True, sender="land_queue"),
-                   "--key", key or f"merge-line-{member}"]
+        command = session_send.session_send_argv(member, "--key", key or f"merge-line-{member}",
+                                                 urgent=True, sender="land_queue")
         result = subprocess.run(command, input=text, capture_output=True, text=True, check=False,
                                 env=session_send.notice_environment())
     except OSError as error:
@@ -2069,7 +2101,7 @@ def same_destination(row: LineItem, production: str, branch: str) -> bool:
 def open_order(items: list[LineItem], production: str, branch: str) -> LineItem | None:
     """The next order of a place: a bypass before Merge first, and an open claim before a row of the same kind."""
     first = None
-    for row in (*pending_urgents(), *(row for row in items if ready_order(row))):
+    for row in (*(claim["row"] for claim in _waiting_urgents()), *(row for row in items if ready_order(row))):
         if row.get("order") and same_destination(row, production, branch):
             if _claim_kind(row) == OrderKind.BYPASS:
                 return row
@@ -2078,7 +2110,7 @@ def open_order(items: list[LineItem], production: str, branch: str) -> LineItem 
 
 
 def _announce_order(items: list[LineItem], serves: Callable[[str], bool]) -> None:
-    for row in (*pending_urgents(), *items):
+    for row in (*(claim["row"] for claim in _waiting_urgents()), *items):
         if row.get("order") and serves(_target(row)[0]) and _defer(items, _target(row)[:2], True):
             return
 
@@ -2093,6 +2125,8 @@ def interruption(group_id: str) -> str:
         return ""
     if _publishing(group):
         return ""
+    if killed(group_id):
+        return KILLED_WORDS
     with edited(skip_unchanged=True) as items:
         row = open_order(items, group.pinned.production, group.pinned.merge_branch)
         return urgent_label(row) if row else ""
@@ -2103,6 +2137,45 @@ def _defer(items: list[LineItem], place: tuple[str, str], announce: bool) -> boo
     if row and announce:
         print(f"take-{_claim_kind(row)}")
     return row is not None
+
+
+KILLED_WORDS = "Killed from the Builds page"
+
+
+def _killed_folder() -> Path:
+    return land_runs.state_dir() / "groups" / "killed"
+
+
+def killed(run_id: str) -> bool:
+    """Whether a Kill holds this group or urgent claim until resume-group (List 1010)."""
+    return bool(run_id) and (_killed_folder() / run_id).exists()
+
+
+def hold_killed(run_id: str) -> None:
+    """Keep a group or an urgent claim stopped after its Kill. The Kill saves this before it stops the run."""
+    _killed_folder().mkdir(parents=True, exist_ok=True)
+    write_text_atomic(_killed_folder() / run_id, "")
+
+
+def release_killed(run_id: str) -> None:
+    (_killed_folder() / run_id).unlink(missing_ok=True)
+
+
+def _check_killed(run_id: str) -> None:
+    if killed(run_id):
+        raise CheckpointRefusal(f"{KILLED_WORDS}. Request resume-group {run_id} before you run it again.")
+
+
+def _release_ended_kills(groups: Mapping[str, merge_group_record.GroupRecord]) -> None:
+    """Remove the Kill hold of each group or claim that ended without a resume."""
+    from scripts.production import merge_group_record
+
+    if not (folder := _killed_folder()).is_dir():
+        return
+    kept = {group_id for group_id, group in groups.items() if group.step is not merge_group_record.Step.DONE}
+    for path in folder.iterdir():
+        if path.name not in kept | _active_urgents().keys():
+            path.unlink(missing_ok=True)
 
 
 def clear_rerun(group_id: str) -> None:
@@ -2121,7 +2194,7 @@ def _rerun_group(groups: dict[str, merge_group_record.GroupRecord],
             continue
         if group.step is merge_group_record.Step.DONE:
             clear_rerun(group.group_id)
-        elif not _running(group, running) and serves(group.pinned.production):
+        elif not _running(group, running) and serves(group.pinned.production) and not killed(group.group_id):
             return group
     return None
 
@@ -2141,16 +2214,27 @@ def _resume_requested(group: merge_group_record.GroupRecord) -> bool:
         return False
 
 
-def resume_group(group_id: str) -> None:
-    """Ask the merge unit to continue a group at its search limit."""
+def resume_group(run_id: str) -> str:
+    """Let a killed group or urgent claim run again, or continue a group at its search limit.
+
+    Return the production of a killed run, whose merge unit must start it again.
+    """
     from scripts.production import merge_group_record
 
     with _reconciled():
-        group = merge_group_record.load(group_id)
-        if (group.step is merge_group_record.Step.DONE or group.hold is None
-                or group.hold.reason is not merge_group_record.HoldReason.SEARCH_LIMIT):
-            raise Refusal(f"Group {group_id} has no search limit hold.")
-        write_text_atomic(_resume_path(group), _resume_token(group))
+        was_killed = killed(run_id)
+        if was_killed and (claim := _active_urgents().get(run_id)) is not None:
+            release_killed(run_id)
+            return _target(claim["row"])[0]
+        group = merge_group_record.load(run_id)
+        search_limit = (group.step is not merge_group_record.Step.DONE and group.hold is not None
+                        and group.hold.reason is merge_group_record.HoldReason.SEARCH_LIMIT)
+        if not (was_killed or search_limit):
+            raise Refusal(f"Group {run_id} has no Kill and no search limit hold.")
+        if search_limit:
+            write_text_atomic(_resume_path(group), _resume_token(group))
+        release_killed(run_id)
+        return group.pinned.production if was_killed else ""
 
 
 def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord],
@@ -2169,7 +2253,7 @@ def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord],
             continue
         if destination is not None and (group.pinned.production, group.pinned.merge_branch) != destination:
             continue
-        if not serves(group.pinned.production):
+        if not serves(group.pinned.production) or killed(group.group_id):
             continue
         hold = group.hold
         if (hold is None or hold.reason is merge_group_record.HoldReason.FILING_FAILED
@@ -2231,6 +2315,7 @@ def reconcile_group(group_id: str) -> merge_group_record.GroupRecord:
     """Save the line claims before a direct batch resumes its group."""
     from scripts.production import merge_group_record
 
+    _check_killed(group_id)
     with _reconciled(skip_unchanged=True) as (items, _):
         group = merge_group_record.load(group_id)
         if order := open_order(items, group.pinned.production, group.pinned.merge_branch):
@@ -2352,6 +2437,8 @@ def run_claim(group_id: str, *, inherited_merge_fd: int | None = None, daily_lim
     """Run the saved group, including after the runner reloads its code."""
     from scripts.production import checkpoint_gate, merge_checkpoint, merge_group_record
 
+    # A refusal below can close a new group and return its rows to the line, so check the Kill first.
+    _check_killed(group_id)
     group = None
     requests: tuple[merge_checkpoint.MergeRequest, ...] = ()
     refused = False
@@ -2433,6 +2520,8 @@ def listing() -> str:
                 reason = f"claimed by group {group_id}"
                 if item.get("return_requested"):
                     reason += ", return requested"
+                if killed(group_id):
+                    reason = f"{KILLED_WORDS}, {reason}"
             elif not item.get("invocation"):
                 reason = "old row: no invocation, run migrate"
             elif isinstance(problem := _checked_claim_request(item), str):
@@ -2452,9 +2541,11 @@ def listing() -> str:
                 reason += f", {text}" if reason else text
             suffix = f" ({reason})" if reason else ""
             rows.append(f"{number}. {item['label']}: {', '.join(named) or 'no commit'}{suffix}")
-    for pending in pending_urgents():
-        if proof := pending.get("order"):
-            rows.append(f"Claim: {urgent_label(pending)} {_evidence(proof)}")
+    for claim_id, claim in _active_urgents().items():
+        proof, held_words = claim["row"].get("order"), f"({KILLED_WORDS}, claim {claim_id})" if killed(claim_id) else ""
+        if proof or held_words:
+            rows.append(" ".join(filter(None, ("Claim:", urgent_label(claim["row"]), _evidence(proof) if proof else "",
+                                               held_words))))
     return "\n".join(rows) or "the land line is empty"
 
 
@@ -2498,7 +2589,8 @@ def parser() -> argparse.ArgumentParser:
         _ = commands.add_parser(command, help="start or recover a claim and print its merge arguments")
     _ = commands.add_parser("recover-group", help="print the ID of a group to resume")
     _ = commands.add_parser("claim-group", aliases=["next"], help="claim approved rows and print the group ID")
-    for name, help_text in (("run-group", "run the saved group"), ("resume-group", "request a search limit resume")):
+    for name, help_text in (("run-group", "run the saved group"),
+                            ("resume-group", "let a group or an urgent claim run again after a Kill or a search limit")):
         subcommand = commands.add_parser(name, help=help_text)
         _ = subcommand.add_argument("group_id")
         if name == "run-group":
@@ -2565,7 +2657,7 @@ def main(argv: list[str] | None = None) -> int:
                 if claim is not None:
                     print(claim.group_id)
             case "resume-group":
-                resume_group(args.group_id)
+                wake_merge_units({resume_group(args.group_id)}, f"{args.group_id} can run again after its Kill")
             case "run-group":
                 if args.daily_limit_words.strip():
                     approve_daily_limit_use(args.group_id, args.daily_limit_words, args.approved_by or "")

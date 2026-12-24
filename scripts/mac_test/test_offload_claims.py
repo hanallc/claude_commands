@@ -426,7 +426,7 @@ select.select([], [], [], 2)
                         self.assertFalse(offload.copy_tree(controller, config, request, HANA))
                         self.assertIn("I/O timeout", controller.copy_failure_detail)
                     else:
-                        self.assertEqual(offload.fetch_folder(controller, config, request, HANA),
+                        self.assertEqual(offload.fetch_folder(controller, config, request),
                                          offload.FetchFailed("the folder copy from the Mac failed"))
                         self.assertEqual(list((self.state_directory / "fetched").iterdir()), [])
                     self.assertEqual(marker.read_text(), expected_program)

@@ -4,20 +4,24 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import replace
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import time
 import unittest
 from typing import override
 from unittest import mock
 
 from scripts.lib import build_folder_lock, build_folders, test_hang_guard
 from scripts.lib.build_copies_test_support import record_legacy_worktree
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -367,6 +371,145 @@ print(sys.argv[1:], sorted((name, value) for name, value in os.environ.items()
             self.env = plain.copy()
             done = self.invoke("build")
             self.assertEqual((done.returncode, done.stdout), (0, "plain ['--crate-name', 'a b']\n"), done.stderr)
+
+    def test_worktrees_give_sccache_the_same_generated_files_folder(self) -> None:
+        copies = self.runtime / "sccache-out-dirs"
+        log = self.root / "out_dirs"
+        crate = self.home / ".cargo/registry/src/index/demo-1.0.0"
+        source = crate / "src/lib.rs"
+        source.parent.mkdir(parents=True)
+        includes = 'include!(concat!(env!("OUT_DIR"), "/made.rs"));\n'
+        # The crate name selects what the compile does. A write into the copy fails.
+        self.write_program(self.tools / "sccache", """import os, signal, sys, time
+from pathlib import Path
+folder, name, seen = os.environ['OUT_DIR'], os.environ['CARGO_PKG_NAME'], Path(os.environ['OUT_DIR_LOG'])
+with seen.open('a') as log:
+    _ = log.write(folder + '\\n')
+if name == 'waits':
+    signal.pause()
+while name == 'pair' and len(seen.read_text().splitlines()) < 2:
+    time.sleep(0.01)
+if name == 'writes':
+    (Path(folder) / 'new').touch()
+made = Path(folder, 'made.rs')
+target = Path(sys.argv[sys.argv.index('--out-dir') + 1])
+_ = (target / 'demo-1a.d').write_text(f'{target}/demo-1a.d: {made}\\n{made.read_text()}# env-dep:OUT_DIR={folder}\\n')
+print('warning', file=sys.stderr)
+""")
+        notes = self.root / "notes"
+        self.write_program(self.tools / "logger", f"import sys\nopen({str(notes)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n")
+
+        def start(worktree: str, name: str = "demo", kind: str = "lib", manifest: Path = crate) -> ManagedProcess[str]:
+            target = self.root / worktree / "deps"
+            target.mkdir(parents=True, exist_ok=True)
+            return launch(
+                [str(SCRIPTS / "shared_keys/sccache"), "rustc", "--crate-name", "demo", str(source), "--crate-type", kind,
+                 "-C", "extra-filename=-1a", "--out-dir", str(target)],
+                env=self.env | {
+                    "PATH": f"{self.tools}{os.pathsep}{os.environ['PATH']}", "OUT_DIR": str(self.root / worktree / "build/demo/out"),
+                    "OUT_DIR_LOG": str(log), "CARGO_MANIFEST_DIR": str(manifest), "CARGO_PKG_NAME": name,
+                }, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+
+        def finish(worktree: str, compiler: ManagedProcess[str]) -> None:
+            with compiler:
+                _, error = compiler.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertEqual((compiler.returncode, error), (0, "warning\n"))
+            out_dir, target = self.root / worktree / "build/demo/out", self.root / worktree / "deps"
+            made = out_dir / "made.rs"
+            self.assertEqual((target / "demo-1a.d").read_text(),
+                             f"{target}/demo-1a.d: {made}\n{made.read_text()}# env-dep:OUT_DIR={out_dir}\n")
+
+        def compile_crate(worktree: str, name: str = "demo", kind: str = "lib", manifest: Path = crate) -> list[str]:
+            log.unlink(missing_ok=True)
+            finish(worktree, start(worktree, name, kind, manifest))
+            return log.read_text().splitlines()
+
+        for worktree, text in (("one", "a"), ("two", "a"), ("other", "b")):
+            out_dir = self.root / worktree / "build/demo/out"
+            out_dir.mkdir(parents=True)
+            _ = (out_dir / "made.rs").write_text(f"// {text}\n")
+        own = str(self.root / "one/build/demo/out")
+        _ = source.write_text(includes)
+        shared, = compile_crate("one")
+        self.assertEqual(Path(shared).parent, copies)
+        self.assertEqual(compile_crate("two"), [shared])
+        self.assertNotIn(shared, compile_crate("other"))
+        self.assertEqual(list(copies.iterdir()), [])
+        with self.subTest(name="two compiles at the same time"):
+            log.unlink()
+            pair = [(worktree, start(worktree, "pair")) for worktree in ("one", "two")]
+            for worktree, compiler in pair:
+                finish(worktree, compiler)
+            self.assertEqual(log.read_text().splitlines(), [shared, shared])
+            self.assertEqual(list(copies.iterdir()), [])
+        with self.subTest(name="Ctrl-C starts no second compile"):
+            log.unlink()
+            with start("one", "waits") as compiler:
+                while not (log.exists() and log.read_text().endswith("\n")):
+                    self.assertIsNone(compiler.poll())
+                    time.sleep(0.01)
+                compiler.send_group_signal(signal.SIGINT)
+                _ = compiler.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertEqual((compiler.returncode, log.read_text().splitlines()), (-signal.SIGINT, [shared]))
+            self.assertEqual(list(copies.iterdir()), [])
+        self.assertFalse(notes.exists())
+        with self.subTest(name="a copy stays while a compile holds it"):
+            for path in (Path(shared), copies / "new.stopped"):
+                path.mkdir()
+                _ = (path / "made.rs").write_text("// a\n")
+            holder = os.open(shared, os.O_RDONLY)
+            try:
+                fcntl.flock(holder, fcntl.LOCK_SH)
+                self.assertEqual(compile_crate("two"), [shared])
+                self.assertEqual(list(copies.iterdir()), [Path(shared)])
+            finally:
+                os.close(holder)
+            _ = compile_crate("other")
+            self.assertEqual(list(copies.iterdir()), [])
+        with self.subTest(name="a new copy at the path of a removed copy stays"):
+            left, new = copies / "left", copies / "left/new"
+            left.mkdir()
+            flock = shutil.which("flock")
+            assert flock is not None
+            # The path gets the new copy after the cleanup opened the old one and before it has the lock.
+            self.write_program(self.tools / "flock", f"""import os, sys
+if os.readlink('/proc/self/fd/' + sys.argv[2]) == {str(left)!r} and not os.path.exists({str(new)!r}):
+    os.rmdir({str(left)!r})
+    os.makedirs({str(new)!r})
+os.execv({flock!r}, sys.argv)
+""")
+            try:
+                _ = compile_crate("other")
+                self.assertTrue(new.is_dir())
+            finally:
+                (self.tools / "flock").unlink()
+            _ = compile_crate("other")
+            self.assertEqual(list(copies.iterdir()), [])
+        with self.subTest(name="a crate that writes into the folder"):
+            self.assertEqual(compile_crate("one", name="writes"), [shared, own])
+            self.assertEqual(notes.read_text(), "-t sccache-out-dirs -- demo: copy compile failed\n")
+        with self.subTest(name="a proc macro"):
+            self.assertEqual(compile_crate("one", kind="proc-macro"), [own])
+        with self.subTest(name="a crate of the workspace"):
+            self.assertEqual(compile_crate("one", manifest=self.cwd), [own])
+        with self.subTest(name="a library that keeps the path"):
+            _ = source.write_text(includes + 'pub const PLACE: &str = env!("OUT_DIR");\n')
+            self.assertEqual(compile_crate("one"), [own])
+        self.assertEqual(list(copies.iterdir()), [])
+
+    def test_a_build_links_with_no_run_path_into_the_worktree(self) -> None:
+        self.write_program(self.real_cargo, "import os\nprint(os.environ.get('NIX_LDFLAGS', 'absent').split())\n")
+        for given, expected in (
+            (None, ["absent"]), ("-L/a -rpath /nix/store/x/lib", ["-L/a", "-rpath", "/nix/store/x/lib"]),
+            ("-rpath /tree/one/outputs/out/lib  -L/a -rpath /tree/one/outputs/out/lib", ["-L/a"]),
+        ):
+            with self.subTest(given=given):
+                _ = self.env.pop("NIX_LDFLAGS", None)
+                if given is not None:
+                    self.env["NIX_LDFLAGS"] = given
+                done = self.invoke("build")
+                self.assertEqual((done.returncode, done.stdout), (0, f"{expected}\n"), done.stderr)
 
     def test_a_build_starts_sccache_service_when_it_is_loaded_and_not_active(self) -> None:
         self.write_program(self.tools / "systemctl", SYSTEMCTL_STUB)

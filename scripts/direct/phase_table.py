@@ -24,7 +24,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -34,6 +34,9 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import session_staff, staff, unit_config, unit_names
 from scripts.production.production_doc import Refusal
 from scripts.agents import remote
+
+if TYPE_CHECKING:
+    from scripts.message.session_records import SessionRecord
 
 # The finding_opened event schema uses these severities. Importing findings to
 # read its SEVERITIES also validates command-only convergence configuration.
@@ -1872,6 +1875,15 @@ def owned_notes(production: str, unit: str) -> list[Path]:
             if _owns_note(_note_ownership(candidate, record), production, unit, record)]
 
 
+def _may_be_running(showrunner: staff.StaffRow, live: list[SessionRecord]) -> bool:
+    """Read the program of the showrunner. A failed Codex read does not show that it stopped."""
+    from scripts.lib import models_registry
+    if models_registry.conversation_family(showrunner) != "codex":
+        return any(item["sessionId"] == showrunner.current_session for item in live)
+    from scripts.herdr import herdr
+    return not isinstance(herdr.read_conversation(showrunner.current_session, "codex"), herdr.StoppedConversation)
+
+
 def refresh(session_dir: Path) -> None:
     """Rewrite a production unit's generated phase note, when it has one."""
     resolver = session_staff.RowResolver(staff.snapshot())
@@ -1891,8 +1903,7 @@ def refresh(session_dir: Path) -> None:
     from scripts.message import sessions
     try:
         live = sessions.live_sessions()
-        showrunner = owner.name if owner is not None and any(
-            item["sessionId"] == owner.current_session for item in live) else ""
+        showrunner = owner.name if owner is not None and _may_be_running(owner, live) else ""
     except OSError as error:
         raise Refusal(f"cannot look up the showrunner of {production.name}: {error}") from error
     if showrunner:

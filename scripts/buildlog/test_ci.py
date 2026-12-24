@@ -92,6 +92,42 @@ class CiPollTests(unittest.TestCase):
     def stamp(self) -> dict[str, object]:
         return cast(dict[str, object], json.loads((self.root / "ci" / "polled.json").read_text()))
 
+    def test_a_kill_reads_the_running_jobs_and_cancels_one_run(self) -> None:
+        repo, run_id = "fixture/repo", 7
+        attempt = f"repos/{repo}/actions/runs/{run_id}/attempts/2"
+        self.gh_routes[attempt] = {"id": run_id, "status": "in_progress", "conclusion": None}
+        self.gh_routes[f"{attempt}/jobs"] = {"total_count": 3, "jobs": [
+            {"id": number, "status": status} for number, status in enumerate(("completed", "in_progress", "queued"))]}
+        self.assertEqual([job["id"] for job in ci.running_jobs(repo, run_id, 2)], [1])
+        self.assertEqual(ci.attempt_run(repo, run_id, 2)["status"], "in_progress")
+        self.assertEqual(self.gh_paths, [f"{attempt}/jobs", attempt])
+
+        calls: list[list[str]] = []
+        answers: list[subprocess.CompletedProcess[str] | Exception] = [subprocess.CompletedProcess([], 0, "", "")]
+
+        def github(args: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual((options["stdin"], options["timeout"]), (subprocess.DEVNULL, ci.GH_TIMEOUT_S))
+            self.assertEqual(cast(dict[str, str], options["env"])["GH_PROMPT_DISABLED"], "1")
+            calls.append(args)
+            answer = answers[0]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with mock.patch.object(subprocess, "run", new=github):
+            ci.cancel_run(repo, run_id)
+            self.assertEqual(calls, [["gh", "run", "cancel", "7", "--repo", repo]])
+            for failure in (subprocess.CompletedProcess([], 1, "", "HTTP 500"), subprocess.TimeoutExpired("gh", 1),
+                            OSError("no gh")):
+                answers[0] = failure
+                with self.subTest(failure=type(failure).__name__):
+                    with self.assertRaises(ci.GhError):
+                        ci.cancel_run(repo, run_id)
+                    with self.assertRaises(ci.GhError):
+                        _ = ci.attempt_run(repo, run_id, 2)
+                    with self.assertRaises(ci.GhError):
+                        _ = ci.running_jobs(repo, run_id, 2)
+
     def runner_loss_run(self, repo: str, run_id: int) -> dict[str, object]:
         path = f"repos/{repo}/actions/runs/{run_id}"
         stamp = store.utc_iso(time.time())

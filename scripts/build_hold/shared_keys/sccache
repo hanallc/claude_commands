@@ -1,11 +1,109 @@
-#!/bin/sh
-# Start sccache without the variables that name one build folder, one route or one session.
-# sccache puts each CARGO_ variable into its key, so with them two worktrees never share a compiled crate.
-# No crate reads them at compile time. Name each variable: a build script can set its own CARGO_ variable for rustc.
+#!/usr/bin/env bash
+# Start sccache so that worktrees share the compiled crates of the registry and of Git.
+# sccache puts each CARGO_ variable and the value of OUT_DIR into its key.
+# No crate reads the variables below at compile time. Name each one: a build script can set its own CARGO_ variable for rustc.
 # The file name is sccache because the cc crate uses only a wrapper with a name that it knows.
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR \
     CARGO_TERM_PROGRESS_WHEN CARGO_TERM_PROGRESS_WIDTH CARGO_FOLDER_CHECKED CARGO_OUTPUT_LOCK_FD \
     CARGO_BERTH_SESSION_ID CARGO_BERTH_RUN CARGO_BERTH_BYPASS
 # A test can start Cargo with a PATH that has no sccache. The compile then runs without the cache.
 command -v sccache >/dev/null || exec "$@"
+
+# A library compile that includes a generated file gets a copy of OUT_DIR. The hash of the content names the copy,
+# so the same generated files give the same key in each worktree. The copies are in memory, and no copy stays after its last compile.
+copies=${XDG_RUNTIME_DIR:-}/sccache-out-dirs
+
+# Return 0 when each use of OUT_DIR in the crate and in its generated files is an include.
+# Another use can keep the path in the library, and the copy does not stay.
+only_includes_out_dir() {
+    uses=$(grep -rhoF --include='*.rs' OUT_DIR "$1" "$OUT_DIR" | wc -l)
+    includes=$(grep -rhozP --include='*.rs' 'include(_str|_bytes)?!\s*[({[]\s*concat!\s*[({[]\s*env!\s*\(\s*"OUT_DIR"\s*\)' \
+        "$1" "$OUT_DIR" | tr -cd '\000' | wc -c)
+    [ "$uses" -gt 0 ] && [ "$uses" -eq "$includes" ]
+}
+
+content_name() (
+    cd -- "$1" && { find . -mindepth 1 -printf '%y %m %P\0' | LC_ALL=C sort -z &&
+        find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum -z --; } | sha256sum | cut -d ' ' -f 1
+)
+
+# Hold the folder in word 2 with a lock: -s to use it, -xn to remove it when no compile uses it. Bash selects a free descriptor, because Cargo can give the compiler open descriptors.
+# Return 1 when another compile removed the folder.
+hold() {
+    free_descriptor
+    { exec {held}<"$2"; } 2>/dev/null && flock "$1" "$held" && [ "$2" -ef "/proc/self/fd/$held" ]
+}
+
+free_descriptor() {
+    [ -z "$held" ] || exec {held}<&-
+    held=''
+}
+
+make_copy() {
+    # The lock keeps the unfinished copy from remove_free_copies of another compile.
+    new=$(mktemp -d "$copies/new.XXXXXX") && hold -s "$new" && cp -rp -- "$OUT_DIR" "$new/files" &&
+        [ "$(content_name "$new/files")" = "${copy##*/}" ] && find "$new/files" -mindepth 1 -exec chmod a-w {} + || return 1
+    # Another compile can make the same copy first. The move then fails, and that one is in use.
+    mv -T -- "$new/files" "$copy" 2>/dev/null
+    chmod a-w -- "$copy"
+}
+
+# Remove each copy that no compile holds, also one that a stopped compile left.
+remove_free_copies() {
+    for free in "$copies"/*; do
+        hold -xn "$free" && chmod -R u+w -- "$free" && rm -r -- "$free"
+    done
+    free_descriptor
+}
+
+# A signal ends this script as it ends sccache, so no second compile starts after Ctrl-C.
+stop() {
+    remove_free_copies
+    trap - "$1"
+    kill -s "$1" "$$"
+}
+
+# Leave one line for each compile that does not use its copy. Count: journalctl -t sccache-out-dirs
+note() {
+    logger -t sccache-out-dirs -- "$name: $1" 2>/dev/null
+    return 1
+}
+
+# Compile with the copy. Return 1 when the compile must run with the OUT_DIR of the build.
+compile_with_copy() {
+    name='' folder='' suffix='' source='' library='' before=''
+    for word in "$@"; do
+        case "$before $word" in
+            '--crate-name '*) name=$word ;;
+            '--out-dir '*) folder=$word ;;
+            '--crate-type lib' | '--crate-type rlib') library=1 ;;
+            '--crate-type '*) return 1 ;;
+            '-C extra-filename='*) suffix=${word#*=} ;;
+            *' '*.rs) source=$word ;;
+        esac
+        before=$word
+    done
+    [ "$name" ] && [ "$folder" ] && [ "$source" ] && [ "$library" ] || return 1
+    case $OUT_DIR$copies in *[!A-Za-z0-9._/+=@,-]*) return 1 ;; esac
+    only_includes_out_dir "${source%/*}" || return 1
+    [ -z "$(find "$OUT_DIR" -mindepth 1 ! -type f ! -type d -print -quit)" ] || return 1
+    copy=$(content_name "$OUT_DIR") && copy=$copies/$copy && mkdir -p -- "$copies" || return 1
+    for signal in HUP INT TERM; do trap "stop $signal" "$signal"; done
+    hold -s "$copy" || { make_copy && hold -s "$copy"; } || { make_copy && hold -s "$copy"; } || note 'copy not made' || return 1
+    # sccache can start its server, and the server must not keep the lock.
+    said=$(OUT_DIR=$copy sccache "$@" 2>&1 {held}<&-) &&
+        sed -i "s|$copy|$OUT_DIR|g" -- "$folder/$name$suffix.d" || note 'copy compile failed' || return 1
+    [ -z "$said" ] || printf '%s\n' "$said" >&2
+}
+
+case "${CARGO_MANIFEST_DIR:-}" in
+    "${CARGO_HOME:-$HOME/.cargo}"/registry/* | "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/*)
+        # A crate that writes into OUT_DIR fails with the copy, because the copy is read-only. It then compiles as before.
+        if [ "${XDG_RUNTIME_DIR:-}" ] && [ -d "${OUT_DIR:-}" ] && command -v flock >/dev/null; then
+            held='' copy=''
+            compile_with_copy "$@" && status=0 || status=1
+            [ -z "$copy" ] || remove_free_copies
+            [ "$status" = 1 ] || exit 0
+        fi ;;
+esac
 exec sccache "$@"

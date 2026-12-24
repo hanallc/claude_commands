@@ -54,7 +54,7 @@ from scripts.production.list_records import (
     AwaitingArrival, AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
     Eta, EtaDescription, EtaMoveRequest, EtaRange, EtaStatus, EvidenceCopyRemoved, FeedbackRecipient,
     FieldChange, GoClosedInTab, GoClosedNo, GoDone, GoGiven, GoNotDelivered, GoRefused, GoRequestDetails,
-    GoResult, GoRunning, GoState, GoStateChanged, ImageAnswerChange, IncompleteListScan, ItemChange,
+    GoResult, GoReturned, GoRunning, GoState, GoStateChanged, ImageAnswerChange, IncompleteListScan, ItemChange,
     ItemDelivered, ItemDependency, ItemFieldChanges, ItemMark, ItemOwner, ItemState as ItemState, ItemType,
     KeylessQuestionItem, LegacyEtaWord,
     LegacyFeedbackRecipient, LegacyFieldChange, LegacyWaitState, LinkedChangeDelivered, ListError, ListEvent,
@@ -264,7 +264,7 @@ GO_UNDO_WINDOW = timedelta(seconds=10)
 
 LIST_POST_MAX_BYTES = 100_000
 _IMAGE_ANSWER_NEXT_STEP = "act on nate's answer to picture "
-feedback_claims: set[tuple[Path, str]] = set()
+feedback_claims: dict[tuple[Path, str], threading.Event] = {}
 feedback_claims_lock = threading.Lock()
 
 
@@ -1146,6 +1146,8 @@ def _log_content(content: LogContent) -> dict[str, object]:
         return {"action": action, "ask": _stored_ask(content.ask)}
     if isinstance(content, GoStateChanged):
         return {"action": "Go state changed", "ask": _stored_ask(content.ask)}
+    if isinstance(content, GoReturned):
+        return {"action": "Go returned", "ask": _stored_ask(content.ask), "reason": content.reason}
     if isinstance(content, GoNotDelivered):
         action = "Answer not delivered" if content.ask.kind is AskKind.CHOICE else "Go not delivered"
         return {"action": action, "ask": _stored_ask(content.ask), "recipient": content.recipient}
@@ -1751,6 +1753,7 @@ class _SavedListProjection(TypedDict):
 
 
 _LIST_PROJECTION_VERSION = 11
+_TEAM_TURN = "nate_waits_for_team"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
@@ -1809,14 +1812,15 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             pending = False
             allowed = tuple(data["allowance_stamp"]) in (record_store.MISSING_STAMP, allowance_stamp)
             older = data["version"] != _LIST_PROJECTION_VERSION
-            if not allowed or older or tuple(data["stamp"]) != stamp:
+            turn_known = _TEAM_TURN in data["studio_fields"] or not _question_of_nate_waits(data["studio_fields"])
+            if not allowed or older or not turn_known or tuple(data["stamp"]) != stamp:
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
                     return UnindexedListRevision.MISSING, True
                 revision = hashlib.sha256(content).hexdigest()
                 # A saved unread mark must agree with the Studio unread time.
                 unread = data["fields"]["unread_since"]
-                if (allowed and revision == data["studio_facts"]["revision"]
+                if (allowed and turn_known and revision == data["studio_facts"]["revision"]
                         and (not unread or unread == data["studio_facts"]["unread_at"])
                         and (data["version"] != 6 or _compatible_version_six(content))
                         and (not older or (_no_work_facts(data["version"], data["fields"]["kind"], content)
@@ -1952,6 +1956,11 @@ def _cache_projection(path: Path, index_stamp: record_store.FileStamp,
         _trim_projections(limit)
 
 
+def _question_of_nate_waits(fields: Mapping[str, str]) -> bool:
+    """Tell if a published row has a question that a producer or a unit must answer."""
+    return "questions" in fields or fields.get("conversation_turn", "") not in ("", *list_exchange.ConversationTurn)
+
+
 def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListItem:
     fields = {**data["fields"], **data["studio_fields"]}
     fields.update(next_step_length=str(len(data["studio_next_step"])), latest_status_length="0",
@@ -1970,7 +1979,8 @@ def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListPr
                     list_exchange.ConversationTurn(turn) if turn in list_exchange.ConversationTurn else staff.StaffId(turn), ())
                     if direction and turn else None)
     return replace(item, state=ItemState(fields["state"]), conversation=conversation, display_only=True, unknown_fields=(),
-                   marks=read_marks(cast(object, json.loads(fields["marks"]))))
+                   marks=read_marks(cast(object, json.loads(fields["marks"]))),
+                   published_team_turn=cast(bool, json.loads(fields[_TEAM_TURN])) if _TEAM_TURN in fields else None)
 
 
 
@@ -2123,6 +2133,8 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
     if item.conversation is not None:
         fields["conversation_origin"] = item.conversation.origin
         fields["conversation_turn"] = item.conversation.turn
+    if (team_turn := nate_waits_for_team(item)) or _question_of_nate_waits(fields):
+        fields[_TEAM_TURN] = json.dumps(team_turn)
     return fields
 
 
@@ -2553,6 +2565,11 @@ def _handoff_index_lock() -> Path:
     return record_store.state_root() / ".list-handoffs.lock"
 
 
+def _handoff_rebuild_lock() -> Path:
+    """Name the lock of a rebuild. It is not the index lock, because a List save must not wait for a rebuild."""
+    return record_store.state_root() / ".list-handoffs-rebuild.lock"
+
+
 def _handoff_stamps_path() -> Path:
     return record_store.state_root() / ".list-handoffs.stamps"
 
@@ -2630,6 +2647,11 @@ def _handoff_key(keeper: staff.StaffId, identity: str) -> str:
     return f"{keeper}/{identity}"
 
 
+def handoff_index_files() -> tuple[Path, ...]:
+    """Name the index and each file that its writers make beside it."""
+    return handoff_index_path(), _handoff_index_lock(), _handoff_rebuild_lock(), _handoff_stamps_path()
+
+
 def _string_list(value: object) -> list[str] | None:
     if not isinstance(value, list):
         return None
@@ -2694,17 +2716,57 @@ def _write_handoff_index(index: HandoffIndex) -> None:
     write_bytes_atomic(path, text.encode())
 
 
+# A rebuild adds these names to the stamps file until it ends. The file then matches no folder state, so a rebuild that
+# stopped early leaves the index out of date for the next reader.
+_SCAN_STAMP = "scan "
+_SAVED_ROW = "saved "
+
+
+def _start_handoff_scan() -> None:
+    """Record the folder stamps before the scan, so a List save during the scan can add its own write."""
+    # A write during the scan that no List save records then shows as a changed stamp at the next read.
+    _write_handoff_stamps(_handoff_stamps_without_scan() | {_SCAN_STAMP + path: stamp for path, stamp in _list_folder_stamps().items()})
+
+
+def _handoff_stamps_without_scan() -> dict[str, str]:
+    return {name: stamp for name, stamp in (_read_handoff_stamps() or {}).items()
+            if not name.startswith((_SCAN_STAMP, _SAVED_ROW))}
+
+
+def _end_failed_handoff_scan() -> None:
+    """Keep the earlier stamps, which differ from the folders, so the next reader rebuilds the index again."""
+    _write_handoff_stamps(_handoff_stamps_without_scan())
+
+
+def _finish_handoff_scan(scanned: HandoffIndex) -> HandoffIndex:
+    """Write the scanned index and keep each row that a List save recorded during the scan."""
+    stamps, now = _read_handoff_stamps() or {}, _read_handoff_index()
+    rows = dict(scanned["rows"])
+    if now is not None:
+        for key in [name.removeprefix(_SAVED_ROW) for name in stamps if name.startswith(_SAVED_ROW)]:
+            _ = rows.pop(key, None)
+            if row := now["rows"].get(key):
+                rows[key] = row
+    index: HandoffIndex = {"version": HANDOFF_INDEX_VERSION, "rows": rows}
+    _write_handoff_index(index)
+    _write_handoff_stamps({name.removeprefix(_SCAN_STAMP): stamp for name, stamp in stamps.items()
+                           if name.startswith(_SCAN_STAMP)})
+    return index
+
+
 def _rebuilt_handoff_index(failures: list[tuple[Path, Exception]],
                            on_read_success: Callable[[Path], None] | None = None, *,
                            zone: ZoneInfo | None = None) -> HandoffIndex:
-    # Stamp before the scan: a write during the scan then shows as a changed stamp at the next read.
-    stamps = _list_folder_stamps()
+    """Read each List row, then write the index. No List save waits for the reads."""
+    with exclusive(_handoff_index_lock()):
+        _start_handoff_scan()
     index = _scanned_handoff_index(on_read_error=lambda path, error: failures.append((path, error)),
                                    on_read_success=on_read_success, zone=zone)
-    if not failures:
-        _write_handoff_index(index)
-        _write_handoff_stamps(stamps)
-    return index
+    with exclusive(_handoff_index_lock()):
+        if failures:
+            _end_failed_handoff_scan()
+            return index
+        return _finish_handoff_scan(index)
 
 
 _backup_handoffs: dict[Path, tuple[HandoffIndex, list[tuple[Path, Exception]], list[Path]]] = {}
@@ -2749,12 +2811,13 @@ def _current_handoff_index(on_read_error: HandoffReadErrorHandler,
                 return _scanned_handoff_index(
                     on_read_error=lambda path, error: on_read_error(path, error, SavedHandoffMatch.UNKNOWN),
                     on_read_success=on_read_success, zone=zone)
-        _ = locks.enter_context(exclusive(_handoff_index_lock()))
+        # One reader at a time does the rebuild.
+        _ = locks.enter_context(exclusive(_handoff_rebuild_lock()))
         saved = _read_handoff_index()
         if saved is not None and _read_handoff_stamps() == _list_folder_stamps():
             return saved
         index = _rebuilt_handoff_index(failures, None if on_read_success is None else successes.append, zone=zone)
-    # Send alerts after releasing the index lock.
+    # Send alerts after releasing the rebuild lock.
     if failures:
         _report_handoff_failures(failures, saved, on_read_error)
     if on_read_success is not None:
@@ -2789,8 +2852,20 @@ def _report_handoff_failures(failures: list[tuple[Path, Exception]], saved: Hand
 def _keep_handoff_stamp(path: Path, before: str) -> None:
     """Record the new folder stamp when the index held the stamp from before the write; the caller holds the index lock."""
     stamps = _read_handoff_stamps()
-    if stamps is not None and stamps.get(str(path), "") == before:
-        _write_handoff_stamps({**stamps, str(path): _folder_stamp(path)})
+    if stamps is None:
+        return
+    names = [str(path)]
+    if any(name.startswith(_SCAN_STAMP) for name in stamps):
+        names.append(_SCAN_STAMP + str(path))
+    if held := [name for name in names if stamps.get(name, "") == before]:
+        _write_handoff_stamps(stamps | dict.fromkeys(held, _folder_stamp(path)))
+
+
+def _keep_saved_row(key: str) -> None:
+    """Tell a rebuild in progress that the index has the newer row; the caller holds the index lock."""
+    stamps = _read_handoff_stamps()
+    if stamps is not None and any(name.startswith(_SCAN_STAMP) for name in stamps):
+        _write_handoff_stamps(stamps | {_SAVED_ROW + key: ""})
 
 
 @contextmanager
@@ -2823,16 +2898,18 @@ def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None
     path = folder(keeper)
     with exclusive(_handoff_index_lock()):
         index = _read_handoff_index()
-        if index is None or _read_handoff_stamps() is None:
-            _ = _rebuilt_handoff_index([])
+        if index is not None and _read_handoff_stamps() is not None:
+            rows = dict(index["rows"])
+            if row is None:
+                _ = rows.pop(key, None)
+            else:
+                rows[key] = row
+            _write_handoff_index({"version": HANDOFF_INDEX_VERSION, "rows": rows})
+            _keep_saved_row(key)
+            _keep_handoff_stamp(path, before)
             return
-        rows = dict(index["rows"])
-        if row is None:
-            _ = rows.pop(key, None)
-        else:
-            rows[key] = row
-        _write_handoff_index({"version": HANDOFF_INDEX_VERSION, "rows": rows})
-        _keep_handoff_stamp(path, before)
+    with exclusive(_handoff_rebuild_lock()):
+        _ = _rebuilt_handoff_index([])
 
 
 def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = None,
@@ -2863,6 +2940,24 @@ class ReviewHandoffIndex:
         rows = {_handoff_key(entry.keeper, entry.item.id): row for entry in records
                 if (row := _handoff_row(entry.keeper, entry.item)) is not None}
         index = cls(zone)
+        index._current = ({"version": HANDOFF_INDEX_VERSION, "rows": rows}, [], [])
+        return index
+
+    @classmethod
+    def for_page(cls, zone: ZoneInfo, opened: Iterable[ScannedListRow] = ()) -> ReviewHandoffIndex:
+        """Use the saved index for a page request, with the current keys of the opened items."""
+        index = cls(zone)
+        # A stopped List shows the rows of its backup, which has its own index.
+        if (record_store.list_view().backup is not record_store.LiveList.CURRENT
+                or (saved := _read_handoff_index()) is None):
+            return index
+        rows = dict(saved["rows"])
+        for entry in opened:
+            key = _handoff_key(entry.keeper, entry.item.id)
+            if (row := _handoff_row(entry.keeper, entry.item)) is None:
+                _ = rows.pop(key, None)
+            else:
+                rows[key] = row
         index._current = ({"version": HANDOFF_INDEX_VERSION, "rows": rows}, [], [])
         return index
 
@@ -3008,6 +3103,7 @@ def _producer_records(keeper: staff.StaffId, producer: staff.StaffId, *, include
 
 
 _LINK_CYCLE = "dependencies must not form a cycle"
+UNSTARTED_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.SCHEDULED})
 
 
 def _check_links(number: int, changes: ItemChanges, *, require_related: Callable[[int], None],
@@ -5973,7 +6069,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         ended = False
         if (direct or removed) and _new_model(keeper):
             numbers = {link.number for link in (*item.blocked_by, *changed.blocked_by)}
-            befores = _wait_befores(keeper, numbers)
+            befores = wait_befores(keeper, numbers)
             if isinstance(what, _FollowerStart):
                 ended = what.due(item, befores)
             else:
@@ -6884,22 +6980,6 @@ def confirm_scheduled(keeper: staff.StaffId, identity: str, caller: staff.StaffR
             raise ListError("the confirmation time has passed")
         _save(store, _with_run_delivery(item, replace(delivery, confirmation=RunResult.CONFIRMED), moment,
                                         model=list_settings.read_model(store.folder())))
-
-
-def _confirm_on_natedev(identity: str, run_key: str) -> int:
-    from scripts.lib import main_publish
-
-    caller = shlex.quote(staff.caller_identity())
-    args = shlex.join(["confirm", "--id", identity, "--run", run_key])
-    command = (f'CODEX_THREAD_ID= CLAUDE_CODE_SESSION_ID={caller} "$HOME/.claude/scripts/lib/py" '
-               f'"$HOME/.claude/scripts/production/the_list.py" {args}')
-    limit = main_publish.CommandTimeLimit(conf.read("live_settings").whole("natedev_forward_seconds"))
-    result = main_publish.ssh(command, ssh_program=os.environ.get("ZONE_SSH") or "ssh", host="natedev", time_limit=limit)
-    if isinstance(result, str):
-        raise ListError(f"natedev: {result}")
-    print(result.stdout, end="")
-    print(result.stderr, end="", file=sys.stderr)
-    return result.returncode
 
 
 def _scheduled_notice_key(identity: str, delivery: RunDelivery, notice: RunNotice) -> str:
@@ -7982,7 +8062,7 @@ def before_done(item: ListItem | ListSummary) -> bool:
 def _done_before(keeper: staff.StaffId, number: int) -> bool:
     """Tell if the item before is done. A missing item is not done."""
     if _new_model(keeper):
-        return followers.link_done(number, _wait_befores(keeper, {number}))
+        return followers.link_done(number, wait_befores(keeper, {number}))
     try:
         return before_done(list_records.load(keeper, f"L{number}"))
     except (OSError, ListError):
@@ -8092,7 +8172,7 @@ def _plan_members(directory: Path, plans: set[int]) -> dict[int, int]:
         return members
 
 
-def _wait_befores(keeper: staff.StaffId, numbers: set[int]) -> dict[int, ListItem]:
+def wait_befores(keeper: staff.StaffId, numbers: set[int]) -> dict[int, ListItem]:
     rows = {row.number: row for row in _readable_sequence_members(keeper, numbers)}
     plans = {number for number, row in rows.items() if item_type(row) is ItemType.PLAN}
     if not plans:
@@ -8167,7 +8247,7 @@ def _start_follower(keeper: staff.StaffId, number: int, trigger: int | datetime,
         change = _FollowerStart(trigger)
         if isinstance(trigger, datetime):
             numbers = {link.number for link in follower.blocked_by}
-            if not change.due(follower, _wait_befores(keeper, numbers)):
+            if not change.due(follower, wait_befores(keeper, numbers)):
                 return
         elif new:
             for notice in followers.pending_notices(follower):
@@ -8226,8 +8306,8 @@ def deliver_start_notice(keeper: staff.StaffId, identity: str, notice: PageFeedb
             if owner:
                 result = _send_assignment_notice(owner, saved.words, once_key=saved.request)
             else:
-                from scripts.review_links import notice_alerts
-                result = (AssignmentDelivery.ACCEPTED if notice_alerts.former_owner_received(saved.request, recipient)
+                from scripts.review_links import former_owner
+                result = (AssignmentDelivery.ACCEPTED if former_owner.former_owner_received(saved.request, recipient)
                           else AssignmentFailure("the owner has no staff row"))
         except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
             result = AssignmentFailure(" ".join(str(error).splitlines()))
@@ -8603,11 +8683,21 @@ def wait_for_words(words: str, next_step: str = "", marks: frozenset[ItemMark] =
     return {"next_step": f"{next_step}\n{words}" if next_step else words, "marks": marks | {ItemMark.BLOCKED}}
 
 
-def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str) -> ListItem:
-    """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing."""
+def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str,
+               hold: str = "", unstarted_only: bool = False) -> ListItem:
+    """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing.
+
+    The links replace `hold`: the next step, and the Blocked mark, that held the item before this write.
+    A different next step can name a different wait, so it stays with the mark.
+    The mark stays when the item also waits for a different condition.
+    With `unstarted_only`, an item that started does not change.
+    """
     def edit(item: ListItem) -> ListItem:
-        if before_done(item):
+        if before_done(item) or unstarted_only and item.state not in UNSTARTED_STATES:
             return item
+        if hold and item.next_step == hold:
+            other = len(item.blocked_by) > len(after_numbers(item))
+            item = replace(item, next_step="", marks=item.marks if other else item.marks - {ItemMark.BLOCKED})
         for number in befores:
             if number in after_numbers(item):
                 continue
@@ -11390,14 +11480,24 @@ def choose_mockup(keeper: staff.StaffId, identity: str, choice: list_design.Mock
 QUEUE_BUTTON_TYPES = list_workflows.QUEUE_BUTTON_TYPES
 
 
-def allows_work_buttons(keeper: staff.StaffId, item: ListItem) -> bool:
+def allows_work_buttons(keeper: staff.StaffId, item: ListItem | ListSummary) -> bool:
     return (item_type(item) in QUEUE_BUTTON_TYPES
             and list_settings.read_model(list_records.folder(keeper)) is list_settings.Model.NEW)
 
 
+def _work_button_error(item: ListItem) -> ActionChanged:
+    return ActionChanged(f"Work on now and Add to queue are unavailable for {item.id} with this type or model.")
+
+
 def _require_work_buttons(keeper: staff.StaffId, item: ListItem) -> None:
     if not allows_work_buttons(keeper, item):
-        raise ActionChanged(f"Work on now and Add to queue are unavailable for {item.id} with this type or model.")
+        raise _work_button_error(item)
+
+
+def _require_work_type(item: ListItem) -> None:
+    if item_type(item) not in QUEUE_BUTTON_TYPES:
+        _open(item)
+        raise _work_button_error(item)
 
 
 def start_words(keeper: staff.StaffId, item: ListItem) -> str:
@@ -11417,7 +11517,7 @@ def has_priority_start(item: ListItem, request: str) -> bool:
 
 
 def work_on_now(keeper: staff.StaffId, identity: str, request: str, *,
-                check: Callable[[ListItem], None] = lambda _: None) -> ListItem:
+                check: Callable[[ListItem], None] = _require_work_type) -> ListItem:
     page = PageRequest(request_id(request), "work-on-now", "Work on now")
     return start_item(keeper, identity, {}, source=PAGE_SOURCE, page=page, check=check)
 
@@ -11569,7 +11669,8 @@ def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, so
         check(item)
         _open(item)
         if isinstance(page, PageRequest):
-            _require_work_buttons(keeper, item)
+            if not _new_model(keeper):
+                raise _work_button_error(item)
             if item.state not in (ItemState.NEW, ItemState.QUEUED):
                 raise ActionChanged(f"Only a New or Queued item can start here. {identity} is {item.state}.")
             if isinstance(item.owner, UnassignedOwner):
@@ -12203,7 +12304,7 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
         if unread_reply_times(changed):
             return True
         return bool(answerable_asks(changed, staff.snapshot())) or any(
-            not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged)) for change in unread_changes(changed))
+            not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged, GoReturned)) for change in unread_changes(changed))
 
     def working(item: ListItem, changed: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
         if not _cleared_needs_me(item, changed):
@@ -12299,6 +12400,38 @@ def save_go_result(keeper: staff.StaffId, identity: str, ask_id: str, *, state: 
         return outcome(ask.status.closed, ask.status.go_id, result, moment)
 
     return _change_go(keeper, identity, ask_id, caller.name, expected=GoState.RUNNING, transition=finish)
+
+
+# The state of go-result for a Go whose action did not start. The request then waits for its start again.
+GO_NOT_STARTED = "not-started"
+
+
+def require_go_return(ask: Ask, reason: str, *, caller: staff.StaffRow) -> None:
+    """Refuse the return of a Go that is not running. An older Go has no running state, so its ledger record decides.
+
+    Only the target ran the check, so only the target knows that no part of the action ran.
+    """
+    validate_one_line(reason, "Go result")
+    if caller.id != ask.target:
+        target = staff.snapshot().by_id(ask.target)
+        raise ListError(f"only {target.name if target is not None else ask.target}, the target of this Go, can return it")
+    if ask.kind is not AskKind.GO or not isinstance(ask.status, (GoRunning, AskGiven)):
+        raise ListError(f"{ask.ask_id} is {ask.state}; only a running Go can wait for its start again")
+
+
+def return_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, reason: str, caller: staff.StaffRow) -> Ask:
+    """Give a Go back to its request after the ledger record is free again. The log keeps the reason."""
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        ask = _item_ask(item, ask_id)
+        require_go_return(ask, reason, caller=caller)
+        if ask.go_id != go_id or isinstance(ask.status, AskOpen):
+            raise ListError("the Go id does not match the current grant")
+        # An older Go keeps its state. Clear the update time so that the save always differs; the save sets it again.
+        return replace(_replace_ask(item, replace(ask, status=AskGiven(ask.status.closed, go_id))), updated=NoTimestamp.UNSET)
+
+    saved = _change(keeper, identity, edit, lambda item: GoReturned(_item_ask(item, ask_id), reason), caller.name,
+                    unread=lambda item: isinstance(item.unread_since, datetime))
+    return _item_ask(saved.item, ask_id)
 
 
 def _require_go_team(ask: Ask, caller: staff.StaffRow) -> None:
@@ -12517,6 +12650,67 @@ def locked_staff_question_followup_check(source_key: str) -> Generator[Callable[
         yield partial(_staff_question_followup_refusal, item, keeper)
 
 
+def _marked_for_nate(item: ListItem) -> bool:
+    """The mark of a question item stays while its unit answers nate, so the turn of the conversation decides."""
+    return ItemMark.NEEDS_ME in item.marks and (
+        item.conversation is None or item.question_kind is NoQuestionItem.ORDINARY)
+
+
+def mark_time(item: ListItem) -> Timestamp:
+    """Find the start of the current Needs me mark. Later edits to other marks keep that start."""
+    start: Timestamp = NoTimestamp.UNSET
+    marked = False
+    for event in item.log:
+        if isinstance(event.what, FieldChange) and "marks" in event.what.fields:
+            active = ItemMark.NEEDS_ME in event.what.fields["marks"]
+            if active and not marked:
+                start = event.time
+            marked = active
+    return start
+
+
+def _mark_request_time(item: ListItem) -> Timestamp:
+    """Find the latest start of the Needs me mark or of its sentence."""
+    times = [event.time for event in item.log
+             if isinstance(event.what, FieldChange) and event.what.fields.get("needs_me_sentence")]
+    start = mark_time(item)
+    return max((moment for moment in (start, *times) if isinstance(moment, datetime)), default=start)
+
+
+def nate_waits_for_team(item: ListItem) -> bool:
+    """Tell if nate's open question is newer than each ask, mark and question that waits for him.
+
+    Needs me, its Go rows and all its counts use this rule. A request after his question shows at once.
+    A request with no recorded time also shows.
+    """
+    if item.published_team_turn is not None:
+        return item.published_team_turn
+    asked = [moment for question in item.questions
+             if question.answer is None and (moment := _stored_moment(question.asked_at)) is not None]
+    if item.conversation is not None and item.conversation.turn is not list_exchange.ConversationTurn.CLOSED:
+        asked += [message.time for message in item.conversation.waiting() if isinstance(message.time, datetime)]
+    exchanges = displayed_exchanges(item)
+    asked += [exchange.asked_at for exchange in exchanges
+              if exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+              and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN and isinstance(exchange.asked_at, datetime)]
+    if not asked:
+        return False
+    requests: list[Timestamp | list_exchange.TimeNotRecorded] = [ask.opened for ask in open_asks(item)]
+    if _marked_for_nate(item):
+        requests.append(_mark_request_time(item))
+    if has_open_question_to_nate(item):
+        requests += [exchange.asked_at for exchange in exchanges
+                     if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+                     and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN]
+    newest = max(asked)
+    return all(isinstance(moment, datetime) and moment < newest for moment in requests)
+
+
+def question_needs_nate(item: ListItem) -> bool:
+    """Tell if an agent's question waits for nate and he waits for no answer to a later question."""
+    return has_open_question_to_nate(item) and not nate_waits_for_team(item)
+
+
 def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
     """Find the asks nate can answer on an open item with a staff target for each ask."""
     if item.state is ItemState.CLOSED:
@@ -12525,24 +12719,24 @@ def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, 
 
 
 def go_requests(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
-    """Find the open Go requests that nate can answer. Needs me shows them as rows that stop work now."""
+    """Find the open Go requests that wait for nate now. Needs me shows them as rows that stop work now."""
+    if nate_waits_for_team(item):
+        return ()
     return tuple(ask for ask in answerable_asks(item, members) if ask.kind is AskKind.GO)
 
 
 def needs_me_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
-    """Find the open asks that nate can answer and that are not Go requests. These make an item Needs me."""
+    """Find the open asks that wait for nate now and that are not Go requests. These make an item Needs me."""
+    if nate_waits_for_team(item):
+        return ()
     return tuple(ask for ask in answerable_asks(item, members) if ask.kind is not AskKind.GO)
 
 
 def needs_nate(item: ListItem, members: staff.StaffSnapshot, *, parked: bool, asked_after_park: bool) -> bool:
     """Use the published parking history and the current question turn for the Needs me filter."""
-    if item.state is ItemState.CLOSED or (parked and not asked_after_park):
+    if item.state is ItemState.CLOSED or (parked and not asked_after_park) or nate_waits_for_team(item):
         return False
-    if needs_me_asks(item, members):
-        return True
-    # The mark of a question item stays while its unit answers nate, so the turn of the conversation decides.
-    marked = ItemMark.NEEDS_ME in item.marks
-    if marked and (item.conversation is None or item.question_kind is NoQuestionItem.ORDINARY):
+    if needs_me_asks(item, members) or _marked_for_nate(item):
         return True
     if item.conversation is not None:
         return item.conversation.membership() is list_exchange.ConversationMembership.QUESTIONS
@@ -13077,8 +13271,20 @@ def open_questions_back(item: ListItem) -> tuple[QuestionRequestReceipt, ...]:
 
 
 def move_question_back(store: record_store.NumberedRecords, item: ListItem, question_id: str) -> staff.StaffId:
+    """Give the open question back to the item's owner."""
+    return _give_open_question(store, item, question_id,
+                               ListQuestionRouting(staff.snapshot()).question_back_receiver(store.owner, item).identity)
+
+
+def move_left_question(store: record_store.NumberedRecords, item: ListItem, question_id: str,
+                       members: staff.StaffSnapshot) -> staff.StaffId | None:
+    """Give the open question of a person who left the staff to the producer, or to the keeper without a producer."""
+    receiver = ListQuestionRouting(members).receiver(store.owner, item.producer).identity
+    return None if receiver not in members.rows_by_id else _give_open_question(store, item, question_id, receiver)
+
+
+def _give_open_question(store: record_store.NumberedRecords, item: ListItem, question_id: str, owner: staff.StaffId) -> staff.StaffId:
     """Update the open question and its send intent under the List lock."""
-    owner = ListQuestionRouting(staff.snapshot()).question_back_receiver(store.owner, item).identity
     questions = tuple(replace(q, recipient=owner) if q.question_id == question_id else q for q in item.questions)
     conversation = item.conversation
     if conversation is not None:
@@ -13299,14 +13505,22 @@ def notice_replaced(item: ListItem, notice: PageFeedback) -> bool:
 
 
 def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
-                     send: Callable[[ListItem, PageFeedback], PageFeedback], *, retry_words: bool = False) -> None:
-    """Claim one request in this process and release the List lock before sending."""
+                     send: Callable[[ListItem, PageFeedback], PageFeedback], *, retry_words: bool = False,
+                     wait: bool = False) -> None:
+    """Claim one request in this process and release the List lock before sending.
+
+    With `wait`, a second call returns after the running send saved its result.
+    """
     store = item_store(keeper)
     claim = store.path(identity), request
     with feedback_claims_lock:
-        if claim in feedback_claims:
-            return
-        feedback_claims.add(claim)
+        running = feedback_claims.get(claim)
+        if running is None:
+            feedback_claims[claim] = threading.Event()
+    if running is not None:
+        if wait:
+            _ = running.wait()
+        return
     try:
         with store.locked():
             item = list_records.load(keeper, identity)
@@ -13352,7 +13566,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             _save(store, replace(current, updated=moment, log=log))
     finally:
         with feedback_claims_lock:
-            feedback_claims.remove(claim)
+            feedback_claims.pop(claim).set()
 
 
 def feedback_notice_time(item: ListItem) -> Timestamp:
@@ -13896,16 +14110,24 @@ def _cli_review_texts(changes: ItemChanges, add_evidence: str) -> list[tuple[str
 
 @dataclass(frozen=True)
 class NewItemDraft:
-    """The refusal draft of one new item, and the file that lets the next call of its caller find it."""
+    """The refusal draft of one new item, and the file that lets the next call of its caller find it.
+
+    The title tells one item from another. A call with another title can be an edit of a refused item or a
+    different item. It uses the earlier refusal, but it takes only the marks that it shares (List 2237).
+    """
     key: review.QuestionKey
     record: Path
     marks: frozenset[str]
-    settings_mark: str
-    shares_text: bool = True
+    # The draft that holds the refusal: this draft, or an earlier one with another title.
+    refused_key: review.QuestionKey
+    refused_record: Path
 
     def keep(self) -> None:
         """Keep the draft after a refusal, so that the edited call uses its one refusal."""
         try:
+            if self.refused_record != self.record:
+                console_text.keep_refusal(console_text.draft_field_key(self.key, "title"))
+                self._take_shared_marks()
             kept = set(self.record.read_text(encoding="utf-8").split()) if self.record.is_file() else set[str]()
             self.record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
@@ -13913,44 +14135,47 @@ class NewItemDraft:
             print(f"Could not keep the List add draft. {error}", file=sys.stderr)
 
     def forget(self, review_keys: list[review.QuestionKey]) -> None:
-        """Clear the refusal after a save. Keep it for the texts of the draft when only the settings matched."""
-        if self.shares_text:
-            for key in review_keys:
-                console_text.clear_refusal(key)
+        """Clear the refusal of this item after its save. The refusal of an item with another title stays."""
+        if self.refused_record != self.record:
+            with suppress(OSError):
+                self._take_shared_marks()
+            return
+        for key in review_keys:
+            console_text.clear_refusal(key)
         with suppress(OSError):
-            if self.shares_text:
-                self.record.unlink(missing_ok=True)
-                return
-            texts = set(self.record.read_text(encoding="utf-8").split()) - {self.settings_mark}
-            write_text_atomic(self.record, "\n".join(sorted(texts)) + "\n", new_file_mode=0o600)
+            self.record.unlink(missing_ok=True)
+
+    def _take_shared_marks(self) -> None:
+        left = set(self.refused_record.read_text(encoding="utf-8").split()) - self.marks
+        write_text_atomic(self.refused_record, "\n".join(sorted(left)) + "\n", new_file_mode=0o600)
 
 
 def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange.Nate, changes: ItemChanges,
                     add_evidence: str) -> NewItemDraft:
     """Find the refused draft that this add edits, or start a new draft (List 2474).
 
-    A draft that shares a text comes before a draft that shares only the settings. A call that shares only
-    the settings can be a full edit or another item, so its save leaves the refusal to the texts of the draft.
+    The same title comes first, then the same status, then another shared text, then equal settings.
     """
     from scripts.notify import review
 
     settings = tuple(str(changes.get(name, "")) for name in ("owner", "unit", "item_type", "requested_by", "related_to"))
     settings_mark = review.question_part_digest(("settings", *settings))
-    texts = {review.question_part_digest(field) for field in _cli_review_texts(changes, add_evidence) if field[1].strip()}
-    marks = frozenset({settings_mark} | texts)
+    texts = {field[0]: review.question_part_digest(field) for field in _cli_review_texts(changes, add_evidence) if field[1].strip()}
+    marks = frozenset({settings_mark, *texts.values()})
     folder = review.state_path() / "console-refusals" / "new-items" / review.question_part_digest(("list-field", keeper, caller))
+
+    def key(record: Path) -> review.QuestionKey:
+        return console_text.draft_key("list-field", keeper, "new", caller, record.name)
+
     saved: list[tuple[Path, set[str]]] = []
-    for record in sorted(folder.glob("*")):
+    for path in sorted(folder.glob("*")):
         with suppress(OSError):
-            saved.append((record, set(record.read_text(encoding="utf-8").split())))
-    for wanted, shares_text in ((texts, True), ({settings_mark}, False)):
-        for record, kept in saved:
-            if wanted & kept:
-                key = console_text.draft_key("list-field", keeper, "new", caller, record.name)
-                return NewItemDraft(key, record, marks, settings_mark, shares_text)
-    identity = review.question_part_digest(sorted(marks))
-    return NewItemDraft(console_text.draft_key("list-field", keeper, "new", caller, identity), folder / identity, marks,
-                        settings_mark)
+            saved.append((path, set(path.read_text(encoding="utf-8").split())))
+    title, status = ({digest for name, digest in texts.items() if name == field} for field in ("title", "latest_status"))
+    record = next((path for path, kept in saved if title & kept), folder / review.question_part_digest(sorted(marks)))
+    refused = next((path for wanted in (title, status, set(texts.values()), {settings_mark})
+                    for path, kept in saved if wanted & kept), record)
+    return NewItemDraft(key(record), record, marks, key(refused), refused)
 
 
 def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
@@ -14445,7 +14670,8 @@ def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentPar
         _ = go.add_argument("id", help="the List item ID, such as L1")
         _ = go.add_argument("ask", help="the ask ID, such as A1")
         if name == "go-result":
-            _ = go.add_argument("--state", required=True, choices=list(GoResultState))
+            _ = go.add_argument("--state", required=True, choices=[*GoResultState, GO_NOT_STARTED],
+                                help="not-started: no part of the action ran, so the Go stays valid")
             _ = go.add_argument("--result", required=True, help="the result or refusal on one line")
     _ = commands.add_parser("move-review-bugs", help="move open Review bugs to the List")
     _ = commands.add_parser("move-review-waits", help="move Waiting and Validating Review records to the List")
@@ -14804,7 +15030,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
         raise ListError(OWNER_REFUSAL)
     draft = _new_item_draft(keeper, caller_id, changes, add_evidence or "")
     try:
-        review_keys = _review_cli_fields(draft.key, changes, add_evidence or "", new_item=True)
+        review_keys = _review_cli_fields(draft.refused_key, changes, add_evidence or "", new_item=True)
     except ListError:
         draft.keep()
         raise
@@ -14853,6 +15079,12 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
+    if argv[:1] == ["fire-scheduled"]:
+        return _local_main(argv)
+    return staff.record_command(__file__, argv, _local_main)
+
+
+def _local_main(argv: list[str]) -> int:
     parser = _parser(os.path.basename(sys.argv[0]), argv)
     args = parser.parse_args(argv)
     if cast(str, args.command) == "fire-scheduled":
@@ -14886,8 +15118,6 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
         add_evidence = cast(str | None, getattr(args, "add_evidence", None))
         if name != "update":
             _check_cli_source_and_evidence(source, add_evidence)
-        if name == "confirm" and sys.platform == "darwin":
-            return _confirm_on_natedev(cast(str, args.id), cast(str, args.run))
         if name == "fire-scheduled":
             fire_scheduled(timedelta(seconds=cast(float, args.interval_seconds)))
             return 0
@@ -14956,6 +15186,13 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             if isinstance(result, question_answers.AnswerRefused):
                 raise ListError(result.reason)
             print(f"answered {item.id}")
+            return 0
+        if name == "go-result" and cast(str, args.state) == GO_NOT_STARTED:
+            # The server owns the ledger, so this works from each machine and from a session that cannot write there.
+            identity, ask_id = _cli_item_id(cast(str, args.id)), cast(str, args.ask)
+            give_back = cast(Callable[[str, str, str, staff.StaffId], str],
+                             import_module("scripts.review_links.go_check").give_back)
+            print(f"{identity} {ask_id} {give_back(identity, ask_id, cast(str, args.result), caller.id)}")
             return 0
         list_keeper = record_store.list_keeper_row(conf.read_or_repository("console"), record, ListError)
         list_producer = keeper = list_keeper.id

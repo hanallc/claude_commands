@@ -487,11 +487,9 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
 
         def fetch_with_short_probe_deadline(
             controller: offload.ProcessController, config: eligibility.OffloadConfig,
-            request: offload.OffloadRequest, repository: eligibility.KnownRepository,
-            *, fence_setup: str = "",
+            request: offload.OffloadRequest, *, fence_setup: str = "",
         ) -> offload.FetchResult:
-            return fetch_folder(controller, replace(config, probe_timeout_s=0.5), request, repository,
-                                fence_setup=fence_setup)
+            return fetch_folder(controller, replace(config, probe_timeout_s=0.5), request, fence_setup=fence_setup)
 
         self.configure_fetch(hold_fetch_probe=True)
         with mock.patch.object(offload, "fetch_folder", fetch_with_short_probe_deadline):
