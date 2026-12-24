@@ -1526,7 +1526,11 @@ A batch can contain one checkpoint.
 A merge uses the phase item first, then the commit trailers and subjects.
 An item-named phase refuses a delivered commit whose own trailer names another item, also when that commit is a merge.
 The trailers of carried ancestors do not count for that check.
-A merge of a group row uses the saved items of the row.
+A merge of a group row uses the saved items of the row, and keeps only the items that the own work of the row names.
+A joined commit that main has, or that has its own row in the line, gives its items to its own delivery.
+The `--list-item` of the row always stays, and so does each saved item that the merge message names, for example in a `--trailer`.
+The `--item` of a row that has no `--list-item` does not have this protection.
+All saved items stay only when the row has no `--list-item`, and neither its own work nor its merge message names a saved item.
 A group start resolves only a member that has no saved items, against the real base.
 A member whose items are not clear stays pending. Its merge refuses it, and the group returns that row alone.
 The other rows continue.
@@ -1538,11 +1542,15 @@ A machine or tool failure holds the group.
 It writes one `Change-Review-Item:` trailer for each item, also for an item-named phase.
 The gate jobs of a row use its request item, else the first item that the queue row saved.
 The delivery writer records these items and does not resolve again.
+The record of an item holds all commits of the merge.
+Its No visible change reason comes from the commits that its row names.
+A row that a record writes names the commits of that item, else the commits that name no item, else all commits.
 A commit of another item that comes in through a row gets its change from the merge run scan, in the same run.
 A `checkpoint(...)` commit replaces only the review lines of ancestors on its own items.
 A carried ancestor that names another item, in a trailer or an item cell, keeps its line, and the line goes on the entry of that item.
 A checkpoint line with the same change title replaces the ancestor line.
 The scan checks each (commit, item) pair of a merge. Trailers, item cells and saved row items name the items.
+A merge commit counts only when it joined work of this merge. A merge commit of main gives no entry.
 A pair with no ready entry gets a text entry in the same run. A line that waits for a step does not count.
 The text entry uses the line of the commit, or "No visible change: <why>", or the delivery record words.
 The scan reads the merges of its own run first, then the older merges.
@@ -1551,8 +1559,10 @@ It reports the number of older merges that it left for the next merge run.
 After the merges of its own run, the scan commits the lists and saves its record, then tells the merge run so.
 A deadline after that point is a warning, not a failure: the merge run finishes, and the next merge run reads the older merges.
 A review list that was not written, a failed fetch of main or an item link that was not saved fails the publication. The merge run does not finish.
-Before the push, the group stops when a saved item has no delivery record.
-A row that main got through another delivery completes only after each of its saved items has a delivery record and an entry.
+Before the push, the group stops when an item of the merge has no delivery record.
+The merge message names the items of the merge. If it names none, the own work of the row does.
+A row that main got through another delivery completes only after each item of its own work has a delivery record and an entry.
+A row that main got through a direct push keeps all its saved items.
 The completion writes the missing records and entries.
 A started group refuses a resend that changes the List item or the merge message of a row.
 The check compares each resent row that the group holds, in any order and in a part of the group.

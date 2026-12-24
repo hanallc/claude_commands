@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from functools import lru_cache
 from dataclasses import dataclass
@@ -18,6 +18,7 @@ from typing import NotRequired, TypedDict, cast
 
 from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.production.item_refs import item_commits
 
 FOLDER = "merge_records"
 NO_VISIBLE_CHANGE = "No visible change"
@@ -86,9 +87,13 @@ class DeliveryRecord:
         subjects = "; ".join(subject for _, subject in self.commits) or "no commits"
         return f"{subjects} (merge {self.merge[:10]})"
 
-    def summary(self) -> str:
-        """The Change cell of a row that the merge adds: plain words and the change summaries, no hash."""
-        subjects = "; ".join(subject for _, subject in self.commits) or "no commits"
+    def summary(self, messages: Mapping[str, str]) -> str:
+        """The Change cell of a row that the merge adds: plain words and the change summaries, no hash.
+
+        messages holds the commit messages by hash. item_commits selects the commits that the cell names.
+        """
+        own = item_commits(self.item, [(sha, subject, messages.get(sha, "")) for sha, subject in self.commits])
+        subjects = "; ".join(subject for _, subject, _ in own) or "no commits"
         return f"{ENTRY_CHANGE}: {subjects}"
 
 

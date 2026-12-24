@@ -381,13 +381,14 @@ def git_step_timeout() -> float:
     return float(conf.read("change_review").whole("git_step_timeout_seconds"))
 
 
-def git_step(*arguments: str) -> subprocess.CompletedProcess[str]:
+def git_step(*arguments: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     """List 2607: one git step of the change add. A step past git_step_timeout_seconds raises ChangeReviewError.
 
     Each caller then stops with its own refusal, such as the merge Stop, and never with a traceback.
     """
     try:
-        return subprocess.run(["git", *arguments], capture_output=True, text=True, check=False, timeout=git_step_timeout())
+        return subprocess.run(["git", *arguments], capture_output=True, text=True, check=False, timeout=git_step_timeout(),
+                              input=input_text)
     except subprocess.TimeoutExpired as error:
         raise ChangeReviewError(f"git {' '.join(arguments)}: no answer after {git_step_timeout():g} s") from error
 
@@ -727,9 +728,12 @@ class RequiredPair:
 
 
 def _inner_merges(repo: Path, commits: Sequence[Commit]) -> list[Commit]:
-    """The merge commits that a merge brought in. Their trailers name items too (astra P1-4)."""
+    """The merge commits that joined work of this merge. Their trailers name items too (astra P1-4).
+
+    A merge commit that joined only work of the destination, such as main, is no work of the merge.
+    """
     ancestry: Mapping[str, tuple[str, ...]] = commits[0].ancestry if commits else {}
-    shas = [sha for sha, parents in ancestry.items() if len(parents) > 1]
+    shas = [sha for sha, parents in ancestry.items() if any(parent in ancestry for parent in parents[1:])]
     if not shas:
         return []
     found: list[Commit] = []
@@ -744,7 +748,8 @@ def required_pairs(repo: Path, merge: str, commits: Sequence[Commit],
                    saved_items: Collection[str]) -> tuple[list[RequiredPair], dict[str, Commit]]:
     """Every (commit, item) pair of a merge, from Git and the saved row items, before any review line filter.
 
-    The items of a commit are its trailers and the item cells of its own review lines; merge commits count.
+    The items of a commit are its trailers and the item cells of its own review lines.
+    A merge commit counts when it joined work of this merge.
     A descendant checkpoint replaces only the items that the checkpoint names itself (astra P1-3).
     Return the pairs and each source commit by hash.
     """
@@ -3760,6 +3765,7 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
 
     found: list[Commit] = []
     deliveries = delivery_store.records_for_merge(merge)
+    messages = {commit.sha: commit.message for commit in commits}
     numbers: dict[str, int] = {}
     if item_changes.moved():
         deliveries = sorted(deliveries, key=lambda record: (record.source, record.item))
@@ -3775,7 +3781,7 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
         if saved.item in covered:
             continue
         hidden = saved.no_visible_change
-        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.summary())
+        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.summary(messages))
         check, see = delivery_store.entry_words(saved)
         # The entry is text only: no code path of the merge or the publisher makes a picture for it.
         line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", RECORD_CELL))
