@@ -907,6 +907,37 @@ global.requestSettingSave = fields => {
             with self.subTest(open_task=opened), mock.patch.object(machines_page, '_open_task', return_value=opened):
                 self.assertEqual(receipt('add.machines', 'c7a.2xlarge', ''), expected)
 
+    def test_a_choice_after_a_restart_applies_after_the_old_choice(self) -> None:
+        folder = self.fixture()
+        review_file = folder / 'review_links.conf'
+        _ = review_file.write_text(review_file.read_text().replace('save.retry_seconds=5', 'save.retry_seconds=1'))
+        reply = send_hold.HeldResponse(200, 'application/json', b'{}')
+        for old, new in (('add.machines', 'remove.machines'), ('off.machines', 'on.machines')):
+            with self.subTest(old=old, new=new):
+                sent: list[bytes] = []
+
+                def replay(_path: str, _headers: Mapping[str, str], body: bytes, sent: list[bytes] = sent) -> send_hold.HeldResponse:
+                    sent.append(body)
+                    return reply
+
+                bodies = [urlencode({'page': machines_page.PAGE, 'key': key, 'value': 'c7a.4xlarge'}).encode() for key in (old, new)]
+                first, second = send_hold.new_hold_id(), send_hold.new_hold_id()
+                store = folder / old / send_hold.HOLD_FOLDER
+                before = serve.StudioSendHolds(store, replay)
+                with before.direct(console_tune.PAGE_PATH, {}, bodies[0], first) as running:
+                    # The handler gives no result, as when the server stops during the save.
+                    self.assertIsInstance(running, send_hold.DirectSave)
+                self.assertTrue(before.stop_if_idle())
+                with mock.patch.object(save_receipts, 'check', side_effect=[OSError('The settings are busy.'), send_hold.NotDone()]):
+                    after = serve.StudioSendHolds(store, replay)
+                    self.addCleanup(after.stop_if_idle)
+                    after.recover()
+                    after.wait_for_recovery()
+                    with after.direct(console_tune.PAGE_PATH, {}, bodies[1], second) as later:
+                        self.assertIsInstance(later, dict)
+                    self.assertEqual(after.result(second, wait=5), reply)
+                self.assertEqual(sent, bodies)
+
     def test_local_columns_and_switches_follow_renamed_targets(self) -> None:
         folder = self.fixture()
         names = {'natedev': 'linux-worker', 'mac': 'native-worker', 'mac-linux': 'guest-worker'}

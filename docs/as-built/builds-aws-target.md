@@ -2647,5 +2647,4 @@ Open `/machines` to edit the live build settings. The console uses the settings 
   If the Task closes before deployment, select **File task** to request another Task.
 - The page shows each edit immediately. It saves changes in order.
   If a save fails, the page restores the saved value and shows the reason beside the item.
-- Known limit: the server can retry an old add, remove, on or off after a restart and a failed first retry.
-  That retry can undo a newer opposite action on the same machine.
+  The server also keeps this order after a restart: a newer change waits for the retry of an older one.
