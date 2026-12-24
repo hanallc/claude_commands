@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from contextlib import ExitStack
+from dataclasses import replace
 from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,7 +63,9 @@ class PaneMoveRecoveryTests(unittest.TestCase):
         result = pane_moves.move_worker(row, staff.snapshot(), "codex2", "Hand move.", fixture.run_dir)
         self.assertEqual(result, accounts.SessionMoveRefused(row.id, f"{row.name}: the move to codex2 is still open."
             + " The account move could not finish it: the request of the switch is not saved"))
-        self.assertEqual(stop_resume.open_move_refusal(row, request), f"{row.name}: the move to codex2 is still open.")
+        for held, state in ((row, ""), (replace(row, paused=staff.Paused("now", "user", "Fixture pause.")), ", and the worker is paused"),
+                            (replace(row, exited=staff.Exited("now", "user", "Fixture exit.")), ", and the worker exited")):
+            self.assertEqual(stop_resume.open_move_refusal(held, request), f"{row.name}: the move to codex2 is still open{state}.")
         self.assertEqual(moves.read_member_move_claims(row.id), before)
         self.assertEqual(fixture.world.launches, [])
 

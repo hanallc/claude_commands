@@ -1764,14 +1764,14 @@ def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
     """Name the open move and the command that finishes it. No command finishes a worker switch without its saved request."""
     worker = base_kind(row.kind) == "worker"
     is_open = f"{row.name}: the move to {request.account} is still open"
-    if worker and isinstance(row.exited, staff.Exited):
-        return f"{is_open}, and the worker exited."
-    if worker and isinstance(row.paused, staff.Paused):
-        return f"{is_open}, and the worker is paused."
+    held_worker = worker and staff.is_paused_or_exited(row)
+    if held_worker:
+        is_open += ", and the worker exited" if isinstance(row.exited, staff.Exited) else ", and the worker is paused"
+    switch = request.driver is moves.ProfileFamilyMove.SWITCH
     command = ["move", row.name, request.account]
-    can_finish = not worker or request.driver is not moves.ProfileFamilyMove.SWITCH
-    if request.driver is moves.ProfileFamilyMove.SWITCH:
-        if not worker:
+    can_finish = not worker or not (held_worker or switch)
+    if switch:
+        if not worker or held_worker:
             command = ["resume", row.name]
         for saved in moves.profile_submissions():
             member = _move_member(saved, row.id)
@@ -1780,7 +1780,7 @@ def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
                 continue
             can_finish = True
             # A paused move has a result. Only a resume of the member continues it.
-            if saved.result or isinstance(row.paused, staff.Paused):
+            if saved.result or held_worker or isinstance(row.paused, staff.Paused):
                 continue
             scope, target = saved.request_target()
             if not isinstance(member, NoOpenProfileMove) and member["account"] != request.account:

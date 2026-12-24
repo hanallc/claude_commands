@@ -617,16 +617,24 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertEqual(result, accounts.MoveRefused("writer runs Claude. Use agents set-model to change its program."))
         self.assertEqual(self.fixture.world.requests, [])
 
-    def test_a_move_starts_no_program_for_an_exited_worker_with_a_stopped_switch(self) -> None:
+    def check_a_move_names_the_resume_that_finishes_the_switch(self, hold: staff.Paused | staff.Exited, state: str) -> None:
+        """Refuse an account move of a held worker, then run the command that the refusal names."""
         source = self.worker("claude")
         with self.connected(source):
             self.stop_switch(source, "codex", "_reserve_profile_destination")
-            _ = staff.set_hold(source.id, staff.Exited("now", "user", "Fixture exit."))
+            _ = staff.set_hold(source.id, hold)
             result = self.fixture.move("codex2")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("is still open, and the worker exited. The account move could not finish it: the worker exited", result.stderr)
-        self.assertNotIn("To finish it", result.stderr)
-        self.assertEqual(self.fixture.world.requests, [])
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f"{source.name}: the move to codex1 is still open, and the worker {state}. To finish it, run "
+                          + f"`agents resume {source.name}`. The account move could not finish it: the worker {state}", result.stderr)
+            self.assertEqual(self.fixture.world.requests, [])
+            self.check_resume_changes_the_program(source, "codex")
+
+    def test_a_move_of_a_paused_worker_names_the_resume_that_finishes_its_switch(self) -> None:
+        self.check_a_move_names_the_resume_that_finishes_the_switch(staff.Paused("now", "user", "Fixture pause."), "is paused")
+
+    def test_a_move_of_an_exited_worker_names_the_resume_that_finishes_its_switch(self) -> None:
+        self.check_a_move_names_the_resume_that_finishes_the_switch(staff.Exited("now", "user", "Fixture exit."), "exited")
 
     def test_an_account_move_clears_a_switch_that_did_not_change_the_worker(self) -> None:
         source = self.worker("codex")
@@ -672,10 +680,9 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             paused = self.fixture.move("codex2")
         self.assertIn("<strong>Not moved.</strong> The worker is paused.", self.moves_window())
         for result, command, reason in ((running, "set-model worker", "the profile move request is in progress"),
-                                        (paused, "", "the worker is paused")):
+                                        (paused, f"resume {source.name}`", "the worker is paused")):
             self.assertEqual(result.returncode, 1)
-            self.assertIn(f"To finish it, run `agents {command}" if command else "is still open, and the worker is paused.", result.stderr)
-            self.assertNotIn("agents resume", result.stderr)
+            self.assertIn(f"To finish it, run `agents {command}", result.stderr)
             self.assertIn(f"The account move could not finish it: {reason}", result.stderr)
         self.assertEqual((moves.read_member_move_claims(source.id), len(self.fixture.world.requests)), (claims, launches))
 
