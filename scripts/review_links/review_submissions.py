@@ -450,6 +450,23 @@ PASTED_IMAGE_NAME = re.compile(r"[0-9a-f]{20}\.(?:png|jpeg|gif|webp)")
 def save_pasted_image(media_type: str, base64_data: str) -> Path:
     """Check one image pasted into a words box and save it under the start of its digest. Return the saved file."""
     upload, = _decode_images((PastedImage(media_type, base64_data),), new_item_dialog.read_new_item_limits())
+    return _store_checked_image(upload)
+
+
+def save_picture_bytes(media_type: str, data: bytes) -> Path:
+    """Use the same file and format checks as an inline paste."""
+    extension = IMAGE_FORMATS.get(media_type)
+    if extension is None:
+        raise SubmissionError("Paste PNG, JPEG, GIF or WebP images.")
+    limit = new_item_dialog.read_new_item_limits().image_bytes
+    if len(data) > limit:
+        raise SubmissionError(f"The picture exceeds {limit} bytes.")
+    if not data:
+        raise SubmissionError("The browser could not read the picture.")
+    return _store_checked_image(_ImageUpload(ImageReference("000000000001", f"image.{extension}"), extension, data))
+
+
+def _store_checked_image(upload: _ImageUpload) -> Path:
     _validate_image(upload)
     return _store_pasted_image(upload.data, upload.extension)
 
@@ -1616,9 +1633,25 @@ class PendingInitialDelivery:
     evidence_origin: str
 
 
-def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lambda: False) -> Iterator[PendingInitialDelivery]:
+def initial_marker(address: SubmissionAddress) -> Path:
+    return first_message_marker(address.request_id)
+
+
+def first_message_marker(request_id: str) -> Path:
+    return _request_folder(request_id) / "first-message.json"
+
+
+def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lambda: False,
+                               paths: Iterable[Path] | None = None,
+                               failed: Callable[[Path, Exception], None] | None = None) -> Iterator[PendingInitialDelivery]:
     """Read the first messages that have no durable claim yet."""
-    for path in _attachment_root(root).glob("*/first-message.json"):
+    if paths is None:
+        try:
+            folders = tuple(_attachment_root(root).iterdir())
+        except FileNotFoundError:
+            return
+        paths = (folder / "first-message.json" for folder in folders if folder.is_dir())
+    for path in paths:
         if stopping():
             return
         try:
@@ -1633,7 +1666,10 @@ def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lam
         except FileNotFoundError:
             continue
         except (OSError, ValueError, KeyError, TypeError) as error:
-            print(f"Review first message {path}: {error}", file=sys.stderr)
+            if failed is None:
+                print(f"Review first message {path}: {error}", file=sys.stderr)
+            else:
+                failed(path, error)
 
 
 def clear_initial_delivery(address: SubmissionAddress) -> None:
@@ -2527,7 +2563,7 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
         if not new_item_dialog.is_list_submission_page(request.page) or request.request_id != send.request_id or filing.refusal is not None:
             return ListDraftReplay()
         evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
-        words = new_item_dialog.request_words(request, limits.words_chars)
+        words = new_item_dialog.request_words(request)
         screenshot = filing.screenshot
         committed = _committed_list_preview(folder)
         requested = send.preview
@@ -2544,7 +2580,7 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
         saved_digest = item.destination.payload_hash
         if item.destination.request_id.startswith(send.request_id + "-"):
             command_send = isinstance(request.notice, new_item_dialog.SubmissionNotice) and request.notice.from_command
-            candidates = ((words, new_item_dialog.request_words(request, limits.words_chars, nate_requested=False))
+            candidates = ((words, new_item_dialog.request_words(request, nate_requested=False))
                           if command_send and request.mockup_first else (words,))
 
             def matches_saved(payload: NewItemRequest) -> bool:
@@ -2794,11 +2830,11 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
         elif command.words is new_item_dialog.FilingWords.FILER:
             raise SubmissionConflict("The command filer has no current owner proof.")
         nate_requested = command.words is new_item_dialog.FilingWords.NATE
-    words = new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested)
+    words = new_item_dialog.request_words(request, nate_requested=nate_requested)
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
     uploads = _decode_images(request.images, limits)
     if list_draft:
-        legacy_words = words if nate_requested else new_item_dialog.request_words(request, limits.words_chars)
+        legacy_words = words if nate_requested else new_item_dialog.request_words(request)
         previous = _recover_pre_upgrade_native_draft(_request_folder(request_id), address, legacy_words, uploads, members,
                                                     request=request, capture_target=capture_target)
         if previous is not None:
@@ -3144,6 +3180,57 @@ def renew_legacy_reply(located: LocatedSubmission) -> SavedSubmission:
             if not isinstance(current, LocatedSubmission) or current.destination.id != target.id:
                 raise reply_tokens.UnavailableReplyToken("Cannot read the renewed reply proof.")
         return replace(saved, path=target.path, owner=target.owner, record=current.record, details=current.details)
+
+
+def attach_picture(scoped: ScopedSubmissionKey, number: int, source: Path) -> None:
+    """Add one numbered upload. Keep the filing digest and all earlier inline receipts."""
+    reference = ImageReference(f"{number:012x}", "image" + source.suffix)
+    with scoped_submission(scoped) as located:
+        target = located.destination
+        lock = (update_registration.wrap_question_locks(target.owner) if target.kind == SubmissionKind.QUESTION
+                else proposal_issue.issue_lock(target.path) if target.kind == SubmissionKind.PROPOSAL
+                else nullcontext())
+        with lock:
+            current = _read_native_submission(target.address, target.path, target.owner)
+            if not isinstance(current, LocatedSubmission) or current.destination.id != target.id:
+                raise SavedSubmissionMissing("The item changed.")
+            origin = current.details
+            folder = image_folder(origin)
+            path = folder / reference.id / reference.file
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            if any(item.id == reference.id for item in origin.images):
+                if reference in origin.images and dict(origin.image_digests).get(reference.id) == digest:
+                    return
+                raise SubmissionError("The item already has another picture at this number.")
+            limits = new_item_dialog.read_new_item_limits()
+            used = sum((folder / item.id / item.file).stat().st_size for item in origin.images)
+            if len(origin.images) >= limits.images or used + source.stat().st_size > limits.total_image_bytes:
+                raise SubmissionError("The pictures exceed the attachment limits.")
+            if not path.is_file():
+                # The filing lock excludes another try for this picture.
+                prefix = image_store.DRAFT_PREFIX + reference.id
+                for draft in folder.glob(prefix + "*"):
+                    if draft.name == prefix or draft.name.startswith(prefix + "-"):
+                        shutil.rmtree(draft)
+                _ = image_store.register_file(source, folder, owner=target.owner, subject="Review request " + origin.request_id,
+                                              identity=reference.id, private=True)
+                atomic_file.sync_folder(folder)
+                atomic_file.sync_folder(folder.parent)
+            elif hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise SubmissionError("The stored picture has different data.")
+            details = replace(origin, images=tuple(sorted((*origin.images, reference), key=lambda item: item.id)),
+                              image_digests=tuple(sorted((*origin.image_digests, (reference.id, digest)))))
+            record = current.record
+            if isinstance(record, update_registration.QuestionRecord):
+                record.item["review_submission"] = new_item_dialog.stored_submission(details)
+                update_registration.write_question_record(record)
+            elif isinstance(record, Issue):
+                text = proposal_issue.read_issue(target.path)
+                fields = {"review_submission": json.dumps(new_item_dialog.stored_submission(details))}
+                text, _ = proposal_issue.set_fields(text, fields, target.path)
+                proposal_issue.write_issue(target.path, text)
+            else:
+                _write_investigation_submission(current, details)
 
 
 def _with_screenshot(details: ReviewSubmission, owner: staff.StaffId,

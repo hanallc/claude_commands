@@ -320,8 +320,10 @@ ALL_FOLDERS = AllFolders()
 
 def program_history_folder(profile: ProgramProfile) -> Path | AllFolders:
     """A GPU trial build reads only the builds of GPU trials, never the Cargo builds of a repository."""
-    trial = aws_config.gpu_trial_root()
-    return trial if Path(profile.worktree).is_relative_to(trial) else ALL_FOLDERS
+    for trials in (aws_config.gpu_trial_build_folder(), aws_config.gpu_trial_root()):
+        if Path(profile.worktree).is_relative_to(trials):
+            return trials
+    return ALL_FOLDERS
 
 
 def read_measures(path: Path) -> dict[str, float]:

@@ -31,12 +31,14 @@ def ledger_writer(directory: Path) -> Generator[None]:
         return
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / _WRITERS_LOCK
+    # A program that inherits the lock is a writer that the migration waits for.
+    inherited = file_lock.inherits(path)
     with file_lock.open_lock_file(path) as lock, file_lock.recorded(lock.fileno(), path):
         try:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             raise LedgerWriterFenced('The AWS ledger migration is in progress') from None
-        if (folder / LEDGER_MIGRATION_PENDING).exists():
+        if not inherited and (folder / LEDGER_MIGRATION_PENDING).exists():
             raise LedgerWriterFenced('The AWS ledger migration has fenced writers')
         token = _writer_folders.set(active | {folder})
         try:
