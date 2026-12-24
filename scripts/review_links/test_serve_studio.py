@@ -1625,7 +1625,7 @@ const listRequestSeconds=()=>1;
 """ + list_page.TAG_SCRIPT + """
 const key='keeper/L1', edit={action:'add-tag',words:'red'};
 tagRequests.set(key,{request:'request',token:'token'});
-tagSaves.set(key,{edits:[edit]});
+tagSaves.set(key,{edits:[edit],latest:edit});
 window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status:202});
 (async()=>{
  await saveListTag(key,edit,{},false);
@@ -1643,6 +1643,54 @@ window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status
 </script>"""
         self.assertEqual(firefox_probe_results(probe.replace("REASON", json.dumps(serve.LIST_STOP_WAIT)).encode()),
                          [[serve.LIST_STOP_WAIT, True, 1, False]])
+
+    def test_an_older_tag_edit_that_fails_late_changes_nothing_after_a_newer_edit_is_saved(self) -> None:
+        probe = """<template id="list-value-picker"></template><script>
+const submit=fetch.bind(window);
+const heldFetch=(url,options)=>window.fetch(url,options);
+const row=document.createElement('div');
+let drawing=false;
+const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>{drawing=true;draw();drawing=false;},apply:()=>{}};
+window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
+</script><script>
+const content=document, rowIn=()=>drawing ? row : null, recordDetails=()=>null, listRequestSignal=()=>undefined;
+const listRequestSeconds=()=>1, startListSave=()=>{saving++;}, refreshAfterListSave=()=>{};
+let saving=0;
+""" + list_page.TAG_SCRIPT + """
+const key='keeper/L1', replies={red:Promise.withResolvers(),blue:Promise.withResolvers(),read:Promise.withResolvers()};
+const reading=Promise.withResolvers();
+tagRequests.set(key,{request:'request',token:'token'});
+window.fetch=(url,options)=>{
+ if(options.method==='POST') return replies[options.body.get('words')].promise;
+ reading.resolve();
+ return replies.read.promise;
+};
+(async()=>{
+ const older=queueTagSave(key,'add-tag','red'), newer=queueTagSave(key,'add-tag','blue');
+ replies.red.resolve(Response.json({reason:'The red tag is refused.'},{status:409}));
+ await reading.promise;
+ replies.blue.resolve(Response.json({tags:['blue']}));
+ const saved=await newer;
+ replies.read.resolve(Response.json({tags:[]}));
+ await older;
+ const late=[tagErrors.get(key) ?? '',row.dataset.tags];
+ replies.red=Promise.withResolvers();
+ replies.red.resolve(Response.json({reason:'The red tag is refused.'},{status:409}));
+ replies.read=Promise.withResolvers();
+ replies.read.resolve(Response.json({tags:['blue']}));
+ await queueTagSave(key,'add-tag','red');
+ const refused=tagErrors.get(key) ?? '';
+ for(const tag of ['red','blue']) replies[tag]=Promise.withResolvers();
+ const slow=queueTagSave(key,'add-tag','red'), quick=queueTagSave(key,'add-tag','blue');
+ replies.blue.resolve(Response.json({tags:['blue']}));
+ await quick;
+ replies.red.resolve(Response.json({tags:['blue','red']}));
+ await slow;
+ await submit('/results',{method:'POST',body:JSON.stringify([saved,...late,refused,row.dataset.tags,saving,tagSaves.size])});
+})().catch(error=>submit('/results',{method:'POST',body:JSON.stringify([String(error)])}));
+</script>"""
+        self.assertEqual(firefox_probe_results(probe.encode()),
+                         [[True, "", '["blue"]', "The red tag is refused.", '["blue","red"]', 0, 0]])
 
     def test_a_list_stop_accepts_a_new_token_for_the_same_draft_once(self) -> None:
         for legacy in (False, True):

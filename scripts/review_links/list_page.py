@@ -8586,6 +8586,7 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  const queue=tagSaves.get(key) ?? {edits:[]};
  tagSaves.set(key,queue);
  queue.edits.push(edit);
+ queue.latest=edit;
  tagErrors.delete(key);
  startListSave();
  syncTagEditors(key);
@@ -8624,7 +8625,7 @@ async function saveListTag(key,edit,draft,undo){
    slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}),true);
   if(result.applied===false) return false;
   if(result.held){
-   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
+   if(tagSaves.get(key).latest===edit) tagErrors.set(key,result.held);
    return true;
   }
   saved=true;
@@ -8644,13 +8645,14 @@ async function saveListTag(key,edit,draft,undo){
   }
  }
  if(!saved){
-  if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,message);
+  if(tagSaves.get(key).latest===edit) tagErrors.set(key,message);
   if(query && tagDrafts.get(key)===draft && !result?.tags.includes(normalizeListTag(words)))
    tagDrafts.set(key,{text:query});
  }
  const tags=result?.tags;
  if(saved && action==='add-tag' && !undo && tagDrafts.get(key)===draft) tagDrafts.delete(key);
- if(tags) tableView.preserveRecordRowTop(()=>{
+ const queue=tagSaves.get(key);
+ if(tags && (saved || queue.edits.includes(queue.latest))) tableView.preserveRecordRowTop(()=>{
   for(const row of tagRows(key)) updateListTags(row,tags);
   tableView.apply();
  });
