@@ -72,7 +72,7 @@ def tell_showrunner(staff_id: str, summary: str, text: str) -> bool:
         except OSError as error:
             outcome = f"FAILED: {error}"
         else:
-            if send_result.delivered_or_kept(result.returncode, result.stdout):
+            if send_result.handed_over(result.returncode, result.stdout):
                 return True
             outcome = failure_detail(result)
     print(f"bevy_upgrade: the showrunner was not told: {outcome}", file=sys.stderr)
