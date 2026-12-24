@@ -1661,7 +1661,9 @@ const recordDetails=item=>frame.contentWindow.recordDetails(item);
 const recordIsOpen=item=>frame.contentWindow.recordIsOpen(item);
 async function waitForDetail(){
  const end=performance.now()+5000;
- while(!recordIsOpen(row()) || !recordDetails(row())?.querySelector('[data-feedback-form]')){
+ // The current detail replaces an old one.
+ while(!recordIsOpen(row()) || !recordDetails(row())?.querySelector('[data-feedback-form]') ||
+  recordDetails(row()).querySelector('[data-old-detail]')){
   if(performance.now()>end) throw new Error('The item did not load its feedback form.');
   await new Promise(resolve=>setTimeout(resolve,25));
  }
