@@ -3990,14 +3990,20 @@ addEventListener('load',async()=>{
                 with self.subTest(change='Starts save', place=place):
                     open_place(origin)
                     self.studio_review_check(WORDS_IN_ADD_BOX + f"""
- field.focus();field.setSelectionRange(1,1);
+ field.focus();field.select();type(used,'note');field.setSelectionRange(1,1);
+ window.selected=()=>card().querySelector('[data-link-add-number][aria-selected="true"]')?.dataset.linkAddNumber;
+ window.second=card().querySelectorAll('[data-link-add-number]')[1].dataset.linkAddNumber;
+ field.dispatchEvent(new KeyboardEvent('keydown',{{key:'ArrowDown',bubbles:true}}));
+ check(selected()===second,'ArrowDown selects the second match.');
  const choice=card().querySelector('[data-start-delay-choice]');
  choice.value='{delay}';choice.dispatchEvent(new Event('change',{{bubbles:true}}));
 """)
-                    self.studio_wait(f"card().querySelector('[data-start-delay=\"{delay}\"]') && " + WORDS_MOVED)
+                    self.studio_wait(f"card().querySelector('[data-start-delay=\"{delay}\"]') && "
+                                     + WORDS_MOVED.replace('#2', 'note'))
                     self.studio_review_check(r"""
+ check(used().getAttribute('aria-expanded')==='true' && selected()===second,'The open list keeps the second match: '+selected());
  type(used,'1');
- check(used().value==='#12','The next letter goes in at the cursor: '+used().value);
+ check(used().value==='n1ote','The next letter goes in at the cursor: '+used().value);
 """)
             with self.subTest(change='other item'):
                 self.open_table_row(origin)

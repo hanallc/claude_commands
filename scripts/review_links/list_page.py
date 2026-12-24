@@ -10504,7 +10504,10 @@ function keepSequenceState(item,view,typing={}){
  if(typing.field!==words) return;
  input.focus({preventScroll:true});
  input.setSelectionRange(...typing.cursor);
- showLinkMatches(input);
+ // The new list keeps the match that nate selected.
+ const matches=box=>box.querySelector('[data-link-add-matches]');
+ matches(section).replaceChildren(...matches(add).childNodes);
+ showLinkMatches(input,true);
 }
 
 const linkedChangeLoads=new WeakMap();
