@@ -2715,9 +2715,17 @@ _SAVED_ROW = "saved "
 def _start_handoff_scan() -> None:
     """Record the folder stamps before the scan, so a List save during the scan can add its own write."""
     # A write during the scan that no List save records then shows as a changed stamp at the next read.
-    stamps = {name: stamp for name, stamp in (_read_handoff_stamps() or {}).items()
-              if not name.startswith((_SCAN_STAMP, _SAVED_ROW))}
-    _write_handoff_stamps(stamps | {_SCAN_STAMP + path: stamp for path, stamp in _list_folder_stamps().items()})
+    _write_handoff_stamps(_handoff_stamps_without_scan() | {_SCAN_STAMP + path: stamp for path, stamp in _list_folder_stamps().items()})
+
+
+def _handoff_stamps_without_scan() -> dict[str, str]:
+    return {name: stamp for name, stamp in (_read_handoff_stamps() or {}).items()
+            if not name.startswith((_SCAN_STAMP, _SAVED_ROW))}
+
+
+def _end_failed_handoff_scan() -> None:
+    """Keep the earlier stamps, which differ from the folders, so the next reader rebuilds the index again."""
+    _write_handoff_stamps(_handoff_stamps_without_scan())
 
 
 def _finish_handoff_scan(scanned: HandoffIndex) -> HandoffIndex:
@@ -2744,9 +2752,10 @@ def _rebuilt_handoff_index(failures: list[tuple[Path, Exception]],
         _start_handoff_scan()
     index = _scanned_handoff_index(on_read_error=lambda path, error: failures.append((path, error)),
                                    on_read_success=on_read_success, zone=zone)
-    if failures:
-        return index
     with exclusive(_handoff_index_lock()):
+        if failures:
+            _end_failed_handoff_scan()
+            return index
         return _finish_handoff_scan(index)
 
 

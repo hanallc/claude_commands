@@ -34,7 +34,7 @@ KEPT_ANSWERS = 32
 
 
 @dataclass
-class LinkedReviewReads[Answer = LinkedReviewAnswer]:
+class LinkedReviewReads[Answer]:
     """Run one read at a time for each query and give it to every request that it covers."""
     build: Callable[[str], Answer]
     # The time of the last save in the browser. A read that began before it can miss that save.

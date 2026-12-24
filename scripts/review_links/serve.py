@@ -8096,8 +8096,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
             normalize_query=list_page.studio_cache_query,
             defer_comparison=self.review_cache.defer_studio_comparison,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
-        self.linked_review_reads: linked_review_reads.LinkedReviewReads = linked_review_reads.LinkedReviewReads(
-            self.linked_review_build, saved_at=lambda: self.studio_cache.readers.saved_at)
+        self.linked_review_reads: linked_review_reads.LinkedReviewReads[linked_review_reads.LinkedReviewAnswer] = (
+            linked_review_reads.LinkedReviewReads(self.linked_review_build,
+                                                  saved_at=lambda: self.studio_cache.readers.saved_at))
         self.item_details: linked_review_reads.LinkedReviewReads[item_details.ItemDetail | item_details.MissingItem] = (
             linked_review_reads.LinkedReviewReads(self.item_detail_build,
                                                   saved_at=lambda: self.studio_cache.readers.saved_at))

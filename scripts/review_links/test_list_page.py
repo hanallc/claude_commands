@@ -3472,8 +3472,8 @@ addEventListener('load',async()=>{
  const words=()=>recordDetails(row(1)).querySelector('textarea[name="words"]');
  async function checkOldDetail(before,after){
   if(!recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
-  await readyDetail(row(1));
-  check(old() && recordDetails(row(1)).textContent.includes(before),'The last detail shows before the read ends.');
+  await until(old);
+  check(recordDetails(row(1)).textContent.includes(before),'The last detail shows before the read ends.');
   words().value='My draft.';words().dispatchEvent(new Event('input',{bubbles:true}));
   release();
   await until(()=>!old());

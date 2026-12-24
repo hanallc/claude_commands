@@ -1718,7 +1718,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   return readyDetail(item);
  }
  async function readyDetail(item){
-  await until(()=>recordDetails(item)?.querySelector('.list-panel'));
+  // The current detail replaces an old one.
+  await until(()=>recordDetails(item)?.querySelector('.list-panel') && !recordDetails(item).querySelector('[data-old-detail]'));
   return recordDetails(item);
  }
  async function open(link){

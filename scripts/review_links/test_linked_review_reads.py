@@ -23,8 +23,8 @@ class HeldReads:
         self.count: int = 0
         self.saved_at: float = -math.inf
         self.errors: dict[int, Exception] = {}
-        self.reads: linked_review_reads.LinkedReviewReads = linked_review_reads.LinkedReviewReads(
-            self.build, saved_at=lambda: self.saved_at)
+        self.reads: linked_review_reads.LinkedReviewReads[linked_review_reads.LinkedReviewAnswer] = (
+            linked_review_reads.LinkedReviewReads(self.build, saved_at=lambda: self.saved_at))
 
     def build(self, query: str) -> linked_review_reads.LinkedReviewAnswer:
         self.count += 1
