@@ -184,45 +184,29 @@ The proposal records are in their List items, and the live route of the family i
 
 **Ruled out:** a second move tool; a change of the proposal files by the move.
 
-### Phase 6 — The move of the efficiency lines (step 14E)  · status: todo
+### Phase 6 — The move of the efficiency lines (step 14E)  · status: done
 
-**Depends on:** Phase 5. Outside this plan: the release of step 14D for the merge.
+#### As-built
 
-#### Work Order
+The efficiency lines are in their List items, and the live route of the family is `moved`. `efficiency_move.py` reads, compares, joins and saves one line of the ledger, and `family_move.py` has the row `Family.EFFICIENCY`.
 
-**Goal:** the ledger lines of the nightly review move into their List items, and the nightly review works with List items when the route says "moved".
-
-**Spec:**
-1. `/home/natepiano/rust/hanadocs/showrunners/workqueue/efficiency-move-contract.md` is the specification. Its tables are the acceptance list.
-2. Add the row `Family.EFFICIENCY` to `FAMILY_MOVES`. Use the parts of Phase 5 that fit both families.
-3. The move makes exactly one new item, for line 35. Lines 6, 7 and 34 stay stored, and their old links show the stored line read only.
-4. Each writer in section 6 of the contract uses the item. `candidates.py next` keeps the order of gain. `candidates.py outcome` accepts `L<n>` and the old `E<n>`.
-5. The creation of new records belongs to sleepy. The read-only view of a stored line is in `serve.py`: grumpy gets that change as text.
-6. The proof is the proof of Phase 5 with this family.
+- The live move read 169 ledger lines: 165 items that existed, 1 new item (L6223, line 35) and 3 stored lines (6, 7 and 34). The old link of a stored line shows the line for reading only.
+- The item keeps its state and its closing words. `record_details` holds the full line, and `filed_exchanges` holds the Review history.
+- `candidates.py` reads the queue from the items and keeps the order of gain and the pin. `candidates.py outcome` accepts `L<n>` and the old `E<n>`.
+- A deferred outcome keeps the item open with its reason. Each other outcome closes the item.
+- A repeat of a night report makes no second item. The ledger and its review file stay unchanged.
 
 **Files:**
-- `scripts/production/family_move.py` — the row for the efficiency lines
-- `scripts/production/efficiency_move.py` — new: read, compare, join and save of one line
-- `scripts/nightly_review/candidates.py` — the writers of the nightly review
-- `scripts/review_links/efficiency_reviews.py` — the review records
-- `scripts/review_links/decision_items.py` — the writers of the List part
-- `scripts/review_links/decision_store.py` — the store of an answer
-- `scripts/review_links/review_page.py` — the two readers of a linked card that expect a ledger position
-- `scripts/production/family_move_proof.py` — the connection to the proof of the family
-- `scripts/production/efficiency_move_proof.py` — new: the actions of this family on a sealed copy
-- `scripts/production/test_efficiency_move.py` — new: tests, one for each writer with the route at "moved"
-- `commands/showrunner/nightly.md` — the changed commands
-- `docs/as-built/the-list.md` — the move of the efficiency lines
+- `scripts/production/efficiency_move.py` — the records of the efficiency lines
+- `scripts/production/efficiency_move_proof.py` — the actions of the family on a sealed copy
+- `scripts/nightly_review/candidates.py` — the queue, the outcomes and the new candidates
+- `scripts/review_links/efficiency_reviews.py`, `scripts/review_links/review_page.py` — the review records and the linked cards
+- `scripts/production/test_efficiency_move.py` — the tests of each writer
+- `commands/showrunner/nightly.md`, `docs/as-built/the-list.md` — the commands and the move
 
-**Workers:** 1 writer + 1 tester — as in Phase 5.
-- `impl` — the tool files and the documents
-- `test` — `test_efficiency_move.py` and the changed expectations of the present nightly review tests
+**Binds later work:** a sealed copy of the live List has the route `moved`. A new candidate has only an L number and the tag `efficiency`.
 
-**State:** on the real List nothing before the live stop. Proofs use a sealed copy.
-
-**Constraints from prior phases:** Phase 5 sets the form of a family row and of its proof.
-
-**Acceptance gate:** the tests pass, the type check is clean, the affected gate passes, and the proof passes on a sealed copy. An independent review compares the contract with the code. The commit goes to simone before Dec 24, 11:00 +07. The live stop is planned for Dec 24, 19:00 +07.
+**Gotchas:** the List stop reserves the number of the new item, and a restore before the release returns it.
 
 ### Phase 7 — The operations of the new model (step 30a, second part)  · status: todo
 
