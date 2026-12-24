@@ -2985,9 +2985,10 @@ background:radial-gradient(circle,var(--accent) 0 3.2px,transparent 3.8px)}
 .move-all{width:calc(5.2 * .86rem);text-align:right}.move-fable{width:calc(4.2 * .86rem);text-align:right}
 .move-choice .move-all{margin-left:auto}.move-choice .move-fable{margin-left:0}
 .move-reason{margin:0 0 4px 23px;color:var(--ink-2)}
+.move-task{margin:0 0 12px}
 /* The dialog grows to fit a choice line; the text paragraphs wrap and add no width. */
 .move-choice,.move-head{white-space:nowrap}
-.move-current,.move-hint,.move-error,.move-reason{contain:inline-size}
+.move-current,.move-hint,.move-error,.move-reason,.move-task{contain:inline-size}
 .move-percent{display:grid;grid-template-columns:auto 1fr;column-gap:9px;row-gap:6px}
 .move-percent-body{display:contents}.move-measures{grid-column:2}
 .move-measures{display:flex;gap:16px}
@@ -3146,6 +3147,7 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 <fieldset class="move-group" data-move-accounts><legend class="sr-only">Move to</legend>
 <div class="move-head" aria-hidden="true"><span>Move to</span><span class="move-all">all models</span><span class="move-fable">Fable</span></div>
 <div data-move-choices></div><p class="move-reason" data-move-capacity-note hidden></p></fieldset>
+<p class="move-task" role="status" data-move-task-note hidden></p>
 <fieldset class="move-group" data-move-when><legend>When</legend>
 <label class="move-choice"><input type="radio" name="when" value="now">now</label>
 <label class="move-choice"><input type="radio" name="when" value="reset" data-move-reset>
@@ -4461,6 +4463,10 @@ function showMoveCapacityNote(message=''){
  const note=moveForm.querySelector('[data-move-capacity-note]');
  note.textContent=message;note.hidden=!message;
 }
+function showMoveTaskNote(message=''){
+ const note=moveForm.querySelector('[data-move-task-note]');
+ note.textContent=message;note.hidden=!message;
+}
 function showPilotReset(){
  const label=pilotSelection().target.account ?? '';
  const target=moveTargets.find(([name])=>name===label);
@@ -4499,7 +4505,8 @@ function refreshPilotMove(){
  moveTargets=pilotMoveTargets().filter(([label])=>!live || pilotAccountFamily(label)===targetFamily);
  moveForm.querySelector('[data-move-unavailable]').hidden=true;
  moveForm.querySelector('[data-move-instructions]').hidden=false;
- moveWhen.hidden=Boolean(scope.profile_key);
+ // The preview tells if a live worker has a task. Before that, the window promises no time.
+ moveWhen.hidden=Boolean(scope.profile_key) || Boolean(member?.live) && member.group==='workers' && pilotEntry.nextTask!==false;
  moveWhen.disabled=false;
  const showTiming=!member?.live && !scope.profile_key && entry!=='remove' && Boolean(profile);
  if(!showTiming) moveWhenChoice('now').checked=true;
@@ -4562,12 +4569,17 @@ function describePilotMove(preview){
  const subject=pilotEntry.member ? name : rows.length+' '+name;
  const account=target.account;
  const profile=profileDisplay(destination?.desired_profile ?? '').join(' · ');
+ const nextTask=Boolean(destination?.next_task);
+ if(pilotEntry.member?.live && pilotEntry.member.group==='workers'){
+  pilotEntry.nextTask=nextTask;moveWhen.hidden=nextTask;
+  showMoveTaskNote(nextTask ? name+' has no task now. It changes at its next task.' : '');
+ }
  const noChange=unchangedRoleAccount(preview);
  const when=profileWhen();
  const measure=when?.measure==='fable' ? 'Fable' : 'all models';
  const timing=when?.reset ? ' when '+account+' resets' :
   when?.source ? ' when '+when.source+' has '+when.percent+'% left of '+measure :
-  target.profile && !pilotEntry.scope.profile_key ? ' now' : '';
+  !nextTask && target.profile && !pilotEntry.scope.profile_key ? ' now' : '';
  let invalid='';
  if(when?.reset==='') invalid='The account has no known reset time.';
  if(when?.source && (!movePercent.validity.valid || !/^(claude|codex)[1-9][0-9]*$/.test(when.source)))
@@ -4579,7 +4591,7 @@ function describePilotMove(preview){
   (rows.length ? ' and restarts '+sessionCount(rows.length) : '')+' on '+account+timing+'.'+
   (pilotEntry.role.group==='workers' && preview.actual_account!==undefined && account!==preview.actual_account ?
    ' The account changes for all four worker rows.' : '');
- else if(account && !target.profile) moveHint.textContent='Save moves '+subject+' to '+account+' now.';
+ else if(account && !target.profile) moveHint.textContent='Save moves '+subject+' to '+account+(nextTask ? '.' : ' now.');
  else{
   const action=target.remove_override ? 'Save removes the override for '+name+' and uses ' :
    rows.length ? 'Save moves '+subject+' to ' : 'Save sets '+name+' to ';
@@ -4976,7 +4988,7 @@ function openMoveDialog(button){
  moveDialog.removeAttribute('data-profile-mode');
  moveDialog.removeAttribute('data-profile-fable');
  movePreview.hidden=true;
- showMoveCapacityNote();
+ showMoveCapacityNote();showMoveTaskNote();
  pilotFields.hidden=true;pilotFields.disabled=true;
  if(entry || accountRole){
   configurePilotMove(button,accountRole);

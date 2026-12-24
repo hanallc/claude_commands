@@ -7045,7 +7045,7 @@ const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 let submitReply, failSubmit='', runs=[];
 const queuedProfiles=[];
-let loseSchedule=false, updateRoleDefault=false, previewFields={};
+let loseSchedule=false, updateRoleDefault=false, previewFields={}, nextTask=false;
 let releaseMoveData, failMoveData=false;
 let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
@@ -7057,7 +7057,7 @@ function getRows({scope,target}){
    desired_profile:target.profile || (target.remove_override ?
     roles.find(role=>role.role===member.role).profile : member.profile),
    actual_account:member.account,desired_account:target.account || member.account,
-   eligible:true,reason:'',revision:'fixture-revision',
+   eligible:true,reason:'',revision:'fixture-revision',...(nextTask ? {next_task:true} : {}),
   }));
  // The server gives one role row when no session moves with the role.
  return rows.length || !scope.role ? rows : [{member_id:'role:'+scope.role,name:scope.role,actual_profile:'',
@@ -7346,6 +7346,57 @@ window.fetch=async(path,options)=>{
                     for profile, account in (("codex:sol:high", "codex1"), ("claude:opus:high", claude))]
         self.assertTrue(all(result.startswith("{") for result in results), results)
         self.assertEqual([cast(ProgramMove, json.loads(result)) for result in results], expected)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_a_live_worker_without_a_task_gets_no_promise_of_now(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+ const shown=node=>node.getClientRects().length>0;
+ const note=()=>field('[data-move-task-note]'), hint=()=>field('[data-move-hint]').textContent;
+ const line='gomez/impl has no task now. It changes at its next task.';
+ const open=async(id,entry='change')=>{
+  document.querySelector('[data-profile-member='+id+'] [data-move-profile-entry='+entry+']').click();await flush();
+ };
+ const pick=async words=>{
+  const model=field('[data-pilot-model]');
+  model.value=words;model.dispatchEvent(new Event('input',{bubbles:true}));
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await flush();
+ };
+ const promises=()=>shown(field('[data-move-when]')) || / now\./.test(hint());
+ try{
+  members.find(member=>member.id==='worker-1').override=true;
+  releaseMoveData();await flush();
+  const target=document.querySelector('[data-role-toggle=impl]');
+  if(target.getAttribute('aria-expanded')!=='true') target.click();
+  nextTask=true;
+  await open('worker-1');
+  check(!promises(),'Promise no time before the preview.');
+  await pick('opus');
+  check(shown(note()) && note().textContent===line,'Say when the worker changes, not '+note().textContent);
+  check(note().getBoundingClientRect().top>=field('[data-move-accounts]').getBoundingClientRect().bottom,
+   'Show the line below the choices.');
+  check(!promises() && hint()==='Save moves gomez/impl to Claude · opus · high · claude3.','Do not promise now: '+hint());
+  field('[name=target][value=claude2]').click();await flush();
+  check(shown(note()) && !promises(),'Keep the line when the account changes.');
+  field('[data-move-cancel]').click();
+  await open('worker-1','remove');
+  check(note().textContent===line && !promises(),'Show the line for Remove.');
+  field('[data-move-cancel]').click();
+  nextTask=false;
+  await open('producer-1');await pick('sol');
+  check(!shown(note()) && promises(),'A producer changes now.');
+  field('[data-move-cancel]').click();
+  await open('worker-1');await pick('opus');
+  check(!shown(note()) && promises(),'A worker with a task changes now.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_live_role_move_sends_the_profile_and_the_account(self) -> None:

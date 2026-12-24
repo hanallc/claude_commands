@@ -21,6 +21,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
+from scripts.agents import worker_switch
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_footer
 from scripts.production import list_records, list_settings, record_store, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
@@ -207,7 +208,7 @@ def _same_profile(left: moves.PreviewProfile, right: moves.PreviewProfile) -> bo
 def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", admitted: bool = False,
                         request_id: str = "", target: moves.ProfileMoveTarget | None = None,
                         preview: moves.ModelPreview | None = None,
-                        scope: moves.ProfileMoveScope | None = None) -> dict[str, object]:
+                        scope: moves.ProfileMoveScope | None = None, next_task: bool = False) -> dict[str, object]:
     """Give the form the requested values and the native evidence separately."""
     result_rows: list[dict[str, object]] = []
     preview_id = moves.profile_preview_digest(report["preview_id"])
@@ -235,6 +236,8 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
             eligible=item["eligible"], reason=item["reason"], source=report["source"], revision=expected_revision)
         if profile_key:
             row.update(profile_key=profile_key, next_job=True)
+        if next_task:
+            row["next_task"] = True
         if admitted:
             status = item["status"]
             observed = item.get("observed_profile")
@@ -331,12 +334,21 @@ def _save_next_job(request: AccountsMoveSubmission, report: moves.ModelPreview, 
         return report
 
 
+def _changes_at_next_task(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
+    """A worker whose runs cannot be read gives no promise about its next task."""
+    try:
+        return worker_switch.saves_setting_only(row, record)
+    except (OSError, ValueError, staff.StaffRefused):
+        return False
+
+
 def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
     """Validate one Accounts action and use the shared move controller."""
     if not request.scope.member and not request.target.model and not moves.is_profile_pilot_registry(
             models_registry.preview_snapshot().path):
         raise ValueError("Use the configured pilot registry to move test members of a role.")
     saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
+    next_task = False
     if saved is not None and saved.result:
         report = _move_report(saved)
         _verify_move_family(request, report)
@@ -350,6 +362,7 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
                 row = record.by_id(staff.StaffId(request.scope.member))
                 if row is None or not moves.is_profile_member(row, request.scope.role):
                     raise ValueError("Select a current member by its ID.")
+                next_task = not isinstance(request, AccountsMoveSubmission) and _changes_at_next_task(row, record)
         if isinstance(request, AccountsMoveSubmission) and not request.profile_key:
             result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target,
                                          digest=True, family=request.family, pilot=True)
@@ -367,7 +380,8 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
     saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
     return accounts_move_reply(report, profile_key=request.profile_key, admitted=isinstance(request, AccountsMoveSubmission),
                                request_id=request.request_id, target=request.target,
-                               preview=_read_move_report(saved.preview) if saved is not None else None, scope=request.scope)
+                               preview=_read_move_report(saved.preview) if saved is not None else None, scope=request.scope,
+                               next_task=next_task)
 
 
 def pending_accounts_move(request: AccountsMoveRequest, reason: str) -> dict[str, object] | None:

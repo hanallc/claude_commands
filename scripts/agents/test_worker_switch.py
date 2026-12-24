@@ -27,6 +27,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import switch_queue
 from scripts.production import staff, worker, worker_admission
+from scripts.review_links import console
 from scripts.review_links.accounts_move_test_support import program_move, save_program_move
 
 
@@ -245,6 +246,18 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertEqual((self.fixture.world.stops, self.fixture.world.requests, self.prompts), ([], [], []))
         self.assertEqual(self.current(source).current_session, source.current_session)
         self.assertIn(f"worker.{source.id}=codex:gpt-test:high", self.registry.read_text())
+
+    def test_the_accounts_preview_tells_when_a_worker_has_no_task(self) -> None:
+        ready = accounts.PickReason("codex1", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        capacity = accounts.ProfileAccountCapacity("codex1", (ready,))
+        row = self.worker("claude", open_task=False)
+        for status, next_task in (("completed", True), ("active", None)):
+            self.fixture.dispatch(row, status=status)
+            with self.subTest(status), patch.object(accounts, "profile_account_capacity", return_value=capacity):
+                move = program_move("workers", row.id, "codex:gpt-test:high", "codex1")
+                reply = console.accounts_move(console.accounts_move_request({**move, "action": "preview", "request_id": status}))
+                [member] = cast(list[dict[str, object]], reply["members"])
+                self.assertEqual(member.get("next_task"), next_task)
 
     def test_a_worker_with_a_closed_pane_opens_beside_its_director(self) -> None:
         source = self.worker("claude")
