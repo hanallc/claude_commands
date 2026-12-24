@@ -40,7 +40,7 @@ from scripts.lib.socket_test_support import short_socket_directory
 from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed, real_exit_codes
 from scripts.message import review_hold, send, send_later
 from scripts.message import failed_lookup
-from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
+from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT, HandoffWait
 from scripts.message.roster import roster as read_roster
 from scripts.message import repeat_guard
 from scripts.lib import conf, operation_deadline, process_start, models_registry, peer_reach
@@ -4927,7 +4927,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
             message = send.Message(entry["to"], entry["from"], entry["summary"], entry["text"], receipt, once_per_key=True)
             held = review_hold.ReviewMessage(message.sender, send.now().timestamp(), message.text, key=receipt, once_per_key=True)
             hold.keep((review_hold.PauseHeldMessage.incoming(held),), held.sent)
-            send.record_acceptance(message, send.now(), wait=send.HandoffWait.RESUME, resume_key=hold.continuation_key)
+            send.record_acceptance(message, send.now(), wait=HandoffWait.RESUME, resume_key=hold.continuation_key)
             return send.PauseHandoff("kept", f"held in {hold.path}")
 
         with mock.patch.object(send, "send_kept", side_effect=pause):
