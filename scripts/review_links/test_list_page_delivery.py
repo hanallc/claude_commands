@@ -615,7 +615,7 @@ class ListPageDeliveryTests(ListPageFixture):
             list_page.deliver(delivery)
         parking = list_records.ParkUntilDelivered.DELIVERED
         _ = the_list.park(MORTY.id, item.id, parking, source="morty")
-        with patch.object(review_items, "read", return_value=[review]):
+        with patch.object(review_page, "read_requested_list_reviews", return_value=[review]):
             before = self.render_card_fixture(root, include_counts=False, status=status).decode()
             pending = list_page.saved_action_state(MORTY.id, item.id, status=status).get("waiting_details_html", "")
             self.assertIn("Parked until delivered", pending)

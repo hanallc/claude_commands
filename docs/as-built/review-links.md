@@ -187,7 +187,8 @@ If the recipient's production document is missing, Send names its path and the p
 If the page has no default recipient, the button opens the dialog with no recipient selected.
 Select a recipient to enable Send.
 Select any other chip to change the recipient.
-Proposal limits the row to recipients with a native proposal folder.
+On the `source` route, a Proposal needs a native proposal folder and gets a P number.
+On the `moved` route, a Proposal needs a List route and gets only an L number.
 The proposal writer checks the title and body before it creates the record.
 `/issue` passes a private draft to `proposal_issue.py number --draft-file`.
 Numbering checks the title and body before it takes the locks.
@@ -1192,8 +1193,10 @@ For a Question, this check includes all Git history even when the checkout has a
 The List dialog opens the source shown in the detail.
 The dialog preserves a source selector from a generated or pasted link.
 For a pasted Review key, the dialog uses the same publication as List detail.
-Report answers use the Investigation selected for the List item.
-Report attachments carry the selector for that Investigation.
+Before the move, report answers and attachments use the Investigation that the resolver selects.
+After the move, Studio reads the reports, original questions, answers and attachment references from the item.
+The item log includes the original owner, replies and verdicts for each investigation or bug.
+The item supplies the study or code actions, status and attention mark.
 Linked Change cards pass all matching rows to the resolver.
 The dialog and attachments use the resolver to read that source, including edits before publication.
 An edit to that source keeps actions and refresh on the current card.
@@ -1898,9 +1901,23 @@ A live Codex worker can move to the workers account or keep its current account 
 The window shows each choice only if that account has capacity for the selected model.
 The page shows **Move** if any Codex model has at least one choice.
 **Remove** stays available for a worker with its own profile.
-The row shows **Pending** while the request runs or the result stays unknown.
-The row shows **Failed** if the server refuses the move or reports a failed member.
-A failed save keeps the choices in the dialog.
+With **Now**, **Save** closes the window at once, and the row shows **Moving** with no buttons.
+The server answers `202` and does the move on its own thread (`profile_move_runs.py`).
+`?view=move-data` gives the last move of each row in `moves`, so a reload shows the same state.
+A second press for a row starts no second move.
+During a move the page refreshes every `accounts_move_refresh_seconds`.
+At the end the row shows the new profile and its **Override** mark.
+If the move fails, the row shows **Not moved:** and the reason.
+For **Remove**, the words are **Removing** and **Not removed:**. Click the reason to open the window with the saved choices.
+The text goes away when a different move changes the row.
+A move of all test workers shows these words beside the **Next** button of the workers.
+The row shows **Pending** while the controller has no final result.
+If the page got no answer, the next read of the moves shows if the server has the request.
+The server sends a fault to the `save-faults` duty only for an error that is not a refusal. A good move closes the fault.
+The page service does not restart for new code while a move runs. A stop of the service ends the move.
+The row then shows **Pending** if the controller has the request, or the old values.
+For a scheduled move, the row shows **Pending** until the server answers.
+If the save fails, the window opens again with the choices and the reason.
 Select **Remove** to restore the role default.
 A later group move replaces the account pin.
 A role default change keeps each member’s own profile.
@@ -2684,6 +2701,12 @@ Under All, the rows load when the reader comes near the end of the open rows.
 So a load under another chip or at the top of All draws only the open rows.
 Until they load, the chip counts and the total count them from their filter values in `data-closed-rows`.
 A refresh keeps the Closed rows it read while `data-closed-version` stays the same; else it reads them again.
+A Closed row with linked reviews shows “Checking linked reviews…” until the page reads their status (`?closed-reviews=1`, List 6137).
+That read starts after the rows load and is separate from the counts, so the open rows never wait for it.
+The server makes the status from the row projections and keeps the Review records that it read for the next request.
+While a Closed row shows, each page refresh and each review saved on the page reads the status one time.
+A closed item in the dialog gets its status from the same read. The page reads no status while no Closed row shows.
+A new copy of a row keeps the earlier status until the next answer. So does a row after a failed read.
 The State cell shows the parking end time or delivery condition under the saved state.
 The row shows **New answer** under the state when it is in Answered (List 1088).
 The total does not count unread items.
@@ -2804,8 +2827,9 @@ The State cell shows “N changes for you” when every review that needs nate i
 It shows “N reviews for you” for other review types or mixed types.
 Without a review for nate, unfinished reviews show “N reviews waiting on others”.
 A count of 1 takes the singular, for example “1 change for you”.
-When every linked review is Done, it shows “Reviews done — decide: close, keep or park”.
-A missing review key counts as Done.
+When every linked review is Done, it shows “Reviews done — decide: close, keep or park”. A closed item shows only “Reviews done”.
+A Proposal whose file was removed counts as Done. Any other missing review shows “Linked review status unavailable”.
+A linked Proposal keeps its status after its author leaves the staff and after it closes (List 6137).
 An item without links shows no review line.
 The expanded List row repeats the line above its actions and shows each review's shown ID.
 Only types in `review_page.TYPES` link to Review cards.
@@ -2891,6 +2915,12 @@ Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
+After the move, `/next investigation` keeps the unread answers from visible Review cards until nate reads them on the List.
+It uses the original owner and number, even for a Closed item.
+The Review page does not show these cards again.
+For a moved investigation or bug, search also matches the source owner and the old number.
+Use `morty/I82` or `morty I82` to select one owner when several owners have an I82.
+The type and owner filters and their counts use only the current item type and owner.
 The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts. A bare path with plain spaces, such as a macOS `Application Support` screenshot path, ends at its file name (List 908).
 A single part such as `/new_item` stays searchable.
 Numbers can include `L` or `#`.
@@ -3681,6 +3711,7 @@ The List shows unavailable status when it cannot read a linked record.
 A failed Review read leaves the counts available.
 A refresh keeps the current counts until the next counts request succeeds.
 A failed or timed-out counts request keeps waiting rows on “Checking linked reviews…”, and the next refresh asks again.
+A later answer replaces the status of a row that no longer waits.
 For each of these requests, the server runs one read at a time. The read continues after its request ends.
 A read can last longer than a browser request (List 6042). After half of `page_request_timeout_seconds`, the server answers `202` with `X-Studio-Refresh`.
 The browser returns this header and gets the same read. It stops when the page is hidden.
@@ -4669,7 +4700,8 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   Move the time bar to select a time. Press the video to enlarge it. Press it again or press Escape to close the large view.
   A refresh keeps the video, its size and its playback state for the same card and file.
   A failed request pauses the video and keeps its place. **Play** loads the video again.
-  The error text shows only for a file that the browser cannot play.
+  If the first load fails or the file is missing, the next refresh loads the video again.
+  The error text shows for a missing file or a file that the browser cannot play. A refresh does not load a file again that the browser cannot play.
 - Use one nonempty line for the title and one for each point.
 - Use `--two-halves` for a single file with two halves other than before and after.
 - A sequence shows a workflow as two or more images in order. Give one `--name` for each `--image`, in the same order.
@@ -6147,6 +6179,15 @@ The admission service restores the anchor it saved for that move.
 The console and the admission socket reject fields outside the request type.
 The admission service commits the move on its loop and replays the reply for a repeated request ID.
 The console returns HTTP 409 with the current order when it detects a conflict.
+
+## Old investigation forms after release
+
+The record key and the submission key select the same item in the approved map.
+An old form in Undo keeps its request ID. The server checks the original attempt before it sends item feedback.
+The item stores the words as `moved-form` feedback.
+A pending notice gives `Partly`. A sent notice gives `Done`.
+The first message uses the submission request ID. A late picture uses `screenshot/<request>`.
+If a stored investigation has no item, the server files a task with the words.
 
 ## Receipts for held saves
 

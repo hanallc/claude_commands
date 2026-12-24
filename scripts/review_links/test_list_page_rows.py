@@ -751,6 +751,83 @@ class ListPageTests(ListPageFixture):
                     add_item=False, markup=markup, closed_rows=closed_rows)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_closed_rows_show_the_status_of_their_reviews(self) -> None:
+        _ = self.add("Open item", number=1)
+        item = self.add("A closed item", number=2)
+        _ = the_list.link(MORTY.id, item.id, ("sdlc/C1",), source="morty")
+        _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="nate")
+        item = list_records.load(MORTY.id, item.id)
+        closed_rows = list_page.render_closed_rows(self.root / "reviews").decode()
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+
+        version = list_page.review_version(item)
+
+        def answer(label: str, version: str) -> str:
+            update = (f'<template data-list-review-key="{MORTY.id}/{item.id}"'
+                      + f' data-list-review-version="{version}">'
+                      + f'<span data-list-review-summary>{label}</span></template>')
+            return json.dumps(page_frame.complete_detail(update.encode()).decode()).replace("</", "<\\/")
+
+        self.browser_action_sequence(r'''
+ const closedRow=()=>document.querySelector('[data-list-item][data-number="2"]');
+ const summary=()=>closedRow()?.querySelector('[data-list-review-summary]')?.textContent;
+ const until=async done=>{for(let tries=0;tries<500 && !done();tries++) await new Promise(resolve=>setTimeout(resolve,20));};
+ const settle=async()=>{for(let tries=0;tries<10;tries++) await new Promise(resolve=>setTimeout(resolve,20));};
+ const refresh=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ document.querySelector('[data-closed-rows-end]').scrollIntoView();
+ await until(()=>closedReviewReads);
+ await settle();
+ check(summary()==='Checking linked reviews…','A failed read keeps the row on Checking: '+summary());
+ closedReviewsMarkup=FIRST_ANSWER;refreshMarkup=PAGE;
+ refresh();
+ await until(()=>summary()==='1 review for you');
+ check(summary()==='1 review for you','The next refresh shows the status: '+summary());
+ await settle();
+ let reads=closedReviewReads;
+ const shown=closedRow();
+ refreshMarkup=refreshMarkup.replace(/data-closed-version="[^"]+"/,'data-closed-version="new"');
+ closedReviewsMarkup=undefined;
+ refresh();
+ await until(()=>closedReviewReads>reads && shown!==closedRow());
+ await settle();
+ check(shown!==closedRow() && summary()==='1 review for you',
+  'A new copy of the row keeps the status until the next answer: '+summary());
+ closedReviewsMarkup=SECOND_ANSWER;
+ refresh();
+ await until(()=>summary()==='Reviews done');
+ check(summary()==='Reviews done','A page without a change shows the changed status: '+summary());
+ await settle();
+ show('working');
+ reads=closedReviewReads;
+ refresh();
+ await settle();
+ check(closedRow().hidden && closedReviewReads===reads,'No Closed row shows, so a refresh reads no status: '+(closedReviewReads-reads));
+ closedReviewsMarkup=FIRST_ANSWER;
+ const link=document.createElement('a');
+ link.dataset.listLinkedCard='';link.href='#item='+encodeURIComponent(closedRow().dataset.key);link.textContent='Item #2';
+ recordDetails(document.querySelector('[data-list-item][data-number="1"]')).append(link);
+ link.click();
+ const opened=()=>document.querySelector('dialog [data-list-item] [data-list-review-summary]')?.textContent;
+ await until(()=>opened()==='1 review for you');
+ check(opened()==='1 review for you','The open item shows the status: '+opened());
+ closedReviewsMarkup=SECOND_ANSWER;
+ refresh();
+ await until(()=>opened()==='Reviews done');
+ check(opened()==='Reviews done','The open item shows the changed status: '+opened());
+ const copy=closedRow().cloneNode(true);
+ for(const name of ['closedReviewVersion','listCardVersion','detailRevision']) copy.dataset[name]='new';
+ recordDetails(copy).innerHTML='<div data-list-item-content>A new log entry.</div>';
+ refreshMarkup=refreshMarkup.replace('</table>',()=>copy.outerHTML+'</table>');
+ closedReviewsMarkup=CHANGED_ITEM_ANSWER;
+ refresh();
+ await until(()=>opened()==='1 review for you');
+ check(opened()==='1 review for you','An open item that changed shows its new status: '+opened());
+'''.replace("CHANGED_ITEM_ANSWER", answer("1 review for you", "new")).replace(
+            "FIRST_ANSWER", answer("1 review for you", version)).replace("SECOND_ANSWER", answer("Reviews done", version)).replace(
+            "PAGE", json.dumps(markup).replace("</", "<\\/")), add_item=False, markup=markup, closed_rows=closed_rows)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_refusal_restores_unread_after_a_lost_remove(self) -> None:
         self.browser_action_sequence("""
  const original=JSON.parse(row.dataset.sortValues)[7];

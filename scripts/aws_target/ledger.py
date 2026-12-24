@@ -3889,7 +3889,7 @@ class _SpendingHistory:
     epoch: str
     account_revision: str
     account: LedgerEvidence | None = None
-    selection: tuple[int, frozenset[int], int, frozenset[str]] | None = None
+    selection: tuple[int, frozenset[int], int, tuple[tuple[int, int], ...], frozenset[str]] | None = None
     ended: tuple[_GateStartBooking, ...] = ()
 
 
@@ -4262,11 +4262,12 @@ class _GateBookingHistory:
         while start + 86400 <= day_start and datetime.fromtimestamp(start, UTC).date().isoformat() in bills:
             start += 86400
         amounts = {(row.period_start, row.period_end): row.actual_usd for row in bills.values()}
-        start = min(start, min((row.period_start for row in reconciliations
-                               if _allowance_floor_exceeds_bill(row, amounts)), default=start))
+        # A floor above its bill needs the boxes of its own period only, not each box since that period.
+        floor_periods = tuple(sorted({(row.period_start, row.period_end) for row in reconciliations
+                                      if row.period_start < start and _allowance_floor_exceeds_bill(row, amounts)}))
 
         open_numbers = frozenset(row.number for row in record.bookings)
-        selection = record.last_booking_number, open_numbers, start, frozenset(trials)
+        selection = record.last_booking_number, open_numbers, start, floor_periods, frozenset(trials)
         if saved is not None and saved.selection == selection:
             return saved.ended
         with self._reader() as db:
@@ -4275,6 +4276,9 @@ class _GateBookingHistory:
             self._require_coverage(db, record, open_numbers)
             selected = self._spending_bookings(db, record, open_numbers, 'outcome = ? AND usage_end >= ?',
                                                ('terminated', start))
+            for left, right in floor_periods:
+                selected.update(self._spending_bookings(db, record, open_numbers,
+                    'outcome = ? AND usage_end >= ? AND usage_start < ?', ('terminated', left, right)))
             for trial in trials:
                 selected.update(self._spending_bookings(db, record, open_numbers,
                     "json_extract(reservation, '$.trial.trial_id') = ?", (trial,)))
