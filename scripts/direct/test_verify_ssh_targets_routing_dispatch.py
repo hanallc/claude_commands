@@ -128,6 +128,11 @@ if __name__ == "__main__":
                 expression = arguments.index("-E")
                 self.assertEqual(arguments[expression + 1], expected_filter)
                 self.assertIn("--no-tests=warn", arguments)
+                if invocation[0] == "test":
+                    # List 6154: the record names the machine that ran the tests.
+                    newest = max(self.saved_results(), key=lambda path: path.stat().st_mtime_ns).read_text()
+                    self.assertIn("passed on hana-gpu", newest)
+                    self.assertIn("host=hana-gpu\n", newest)
 
     def test_pinned_gpu_prints_the_placement_exclusion_once(self) -> None:
         self.configure_hana_gpu()

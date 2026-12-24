@@ -1178,10 +1178,12 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A later `package_root.py` run inside an import selects the checkout only and starts no folder.
   `gate.py --affected` uses the gate parent for its outer run.
   A direct test in a modeled checkout keeps each `r*` run folder in `test-runs` in its build output.
+  The checkout is the one that holds the test script, also in another repository. Without such a script, the working folder selects it.
   Worktree and main checkouts use their `target` link to the build output.
   On natedev, a modeled `~/.claude` uses `/build/claude/main/test-runs`.
+  When a cleanup removed the output of a main checkout, the run makes the folder again.
   Numbered copies use their own `target` folder.
-  A checkout without a model output uses `$TMPDIR/test-runs`.
+  A checkout without a model output uses `$TMPDIR/test-runs`. The run stops when that folder is in a session, unit or shared test root.
   A nested legacy run uses the parent of the current run folder.
   A gate job without `MERGE_GATE_MODULE_DIR` keeps the timed runner folders in its `TMPDIR`.
   A direct timed runner selects the output from the checkout that contains `start_dir`.
@@ -1197,6 +1199,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   SIGTERM and SIGKILL leave recorded residue until the next sweep observes a free lock.
   No signal handler runs cleanup.
 - Each test module gets a fresh `BUILDLOG_DIR` inside its temp root, so its log rows cannot reach the real build log.
+- Each test module reads the settings of the tested checkout: the gate sets `CONF_DIR` to its `config` folder. A `CONF_DIR` from the caller stays in force.
 - Each test module starts with tripwires for `cargo`, `rustc`, `rustdoc`, `rustup` and `cargo-nextest` first on PATH: any call, including lookup commands, exits 99 and fails the module with the tool and arguments; a module can put its own stubs first. Each module also gets a private `BUILDLOG_LIVE_MEMORY_TRIPWIRE` record path: a recorded read of `/proc/meminfo` or `/proc/pressure/memory` fails the module with `a test read live memory`, the path and the arguments, even if its tests pass. Neither kind of tripwire failure runs again, including after a signal during a natedev hold. An incomplete or invalid memory record also fails the module and prints `a test read live memory (unreadable record):` with the raw line. The types job gets no live memory tripwire.
 - Exit 5 with `Ran 0 tests` and `NO TESTS RAN` counts as a pass: Python 3.13's exit for a helper module with no tests.
 - The daily run starts the basedpyright jobs (`types`).

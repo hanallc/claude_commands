@@ -53,7 +53,7 @@ from scripts.production.development_roles import base_kind
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, boot_identity, claude_flags, conf, file_lock, machines, models_registry, operation_deadline, process_start, registry_rows, session_folder, session_footer  # noqa: E402
+from scripts.lib import atomic_file, boot_identity, claude_flags, conf, file_lock, machines, models_registry, operation_deadline, peer_reach, process_start, registry_rows, session_folder, session_footer  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -1668,13 +1668,14 @@ def _update_codex(options: list[str], *, account_config: conf.ConfigRead | ReadC
     machine = remote.other_machine()
     command = 'CODEX_HOME="$HOME/.codex" "$HOME/.local/bin/codex" update >&2 && "$HOME/.local/bin/codex" --version'
     try:
-        updated = subprocess.run(["ssh", "-o", "BatchMode=yes", machine, command],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=account_config.whole("codex_update_timeout_seconds"), check=False)
+        updated = peer_reach.confirmed_process(machine, ("ssh", "-o", "BatchMode=yes", machine), command, lambda argv: subprocess.run(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=account_config.whole("codex_update_timeout_seconds"), check=False))
     except (subprocess.TimeoutExpired, OSError):
         print(f"{machine}: unreachable; run codex update there")
         return 1
-    if updated.returncode == 255:
-        print(f"{machine}: unreachable; run codex update there")
+    if updated.returncode == peer_reach.SSH_NOT_CONNECTED:
+        reason = "the update result is not known" if peer_reach.NO_EXIT_CODE in updated.stderr else "unreachable"
+        print(f"{machine}: {reason}; run codex update there")
         return 1
     if updated.returncode:
         print(f"{machine}: update failed (exit {updated.returncode})")
@@ -1874,9 +1875,10 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
     previous_end = agent_accounts.login_end_from_iso(saved.get("login_ends_at"))
     timeout_seconds = account_config.whole("login_probe_timeout_seconds")
     try:
-        probe = subprocess.run([str(SCRIPTS / "lib" / "py"), str(SCRIPTS / "accounts" / "accounts.py"),
-            "exec", "--probe", label, "-p", "hello"], cwd=account_config.text("login_probe_directory"), stdin=subprocess.DEVNULL,
-            timeout=timeout_seconds, capture_output=True)
+        with session_folder.helper_launch(os.environ) as environment:
+            probe = subprocess.run([str(SCRIPTS / "lib" / "py"), str(SCRIPTS / "accounts" / "accounts.py"),
+                "exec", "--probe", label, "-p", "hello"], cwd=account_config.text("login_probe_directory"), env=environment,
+                stdin=subprocess.DEVNULL, timeout=timeout_seconds, capture_output=True)
     except subprocess.TimeoutExpired:
         return LoginRenewalFailed(f"timed out after {timeout_seconds:g} s")
     except OSError:
@@ -2189,6 +2191,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                 codex_settings = configured
         with ExitStack() as scope:
             if (tool == "claude" and not isinstance(source, BackgroundClaudeWorker)
+                    and session_folder.HELPER_ENV not in environment
                     and session_folder.claude_starts_session(arguments)):
                 launch = session_folder.claude_launch(arguments)
                 environment = scope.enter_context(session_folder.prepare_launch(
@@ -2437,10 +2440,10 @@ def _run_queued_profile_move(entry: next_moves.ProfileNextMove) -> subprocess.Co
 def run_profile_on_registry_host(host: str, *arguments: str) -> subprocess.CompletedProcess[str]:
     seconds = conf.read("accounts").whole("role_map_timeout_seconds")
     command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
-    return subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={seconds}", "-o", f"ServerAliveInterval={seconds}",
-         "-o", "ServerAliveCountMax=1", host, command],
-        stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False)
+    ssh = ("ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={seconds}", "-o", f"ServerAliveInterval={seconds}",
+           "-o", "ServerAliveCountMax=1", host)
+    return peer_reach.confirmed_process(host, ssh, command, lambda argv: subprocess.run(
+        argv, stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False))
 
 
 def _run_profile_with_registry(entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
@@ -10381,7 +10384,7 @@ def _observed_document_job(membership: staff.StaffSnapshot, identity: str) -> Do
     except (OSError, ValueError, KeyError, TypeError):
         return None
     if job.id == job_id and isinstance(job.outcome, astra_work.JobStillRunning):
-        return DocumentJobSession(active.binding.role, active.owner.row.name)
+        return DocumentJobSession(active.binding.role, membership.name_with_runner(active.owner.row))
     return None
 
 
@@ -11196,7 +11199,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 document_workers[identity] = job
         counts.setdefault((directory, role), {})[identity] = session_state.classify(
             member, session_state.LiveActivity(status), detached=detached)
-        record_name(directory, identity, member.name)
+        record_name(directory, identity, membership.name_with_runner(member))
         record_worker_model(directory, identity, family, pid=pid)
 
     def record_start(directory: Path, start: datetime | NoRunningSessionStart) -> None:
@@ -11298,7 +11301,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                     session_state.LiveActivity(session.get("status", "")), detached=detached)
             counts.setdefault((directory, role), {})[identity] = state
             named_staff = owner or member_row
-            record_name(directory, identity, (named_staff.name if named_staff else "") or session["name"])
+            record_name(directory, identity, (membership.name_with_runner(named_staff) if named_staff else "") or session["name"])
             if include_models:
                 try:
                     environment = pane_reader.process_environment(session["pid"])

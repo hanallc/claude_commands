@@ -59,9 +59,10 @@ from scripts.agents.stop_results import ClaudeStartState, StopResult, shutdown_s
 
 from scripts.agents.stop_results import SourceReleased, SourceReleaseUnknown
 from scripts.agents.launch_names import LaunchNames
-from scripts.production import showrunners, staff, staff_sources, stall_watch, worker_admission
+from scripts.production import showrunners, staff, staff_sources, stall_watch, unrouted_alert, worker_admission
 from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import (
+    duty_holder_fixture,
     fixture_list_producer,
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id, fixture_session,
     isolated_staff_file, write_staff_launch_accounts,
@@ -9104,6 +9105,63 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(len(keys), 2)
         self.assertEqual(len(set(keys)), 2)
 
+    def test_only_a_test_session_tells_the_producer_and_sends_no_phone_push(self) -> None:
+        identity = self.entry["session_id"]
+        holder = duty_holder_fixture(staff.Duty.ACCOUNT_FAULTS)
+        empty = accounts.ExhaustedAccount("claude3", datetime.now(timezone.utc) + timedelta(days=2))
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="first",
+                                                        session="alpha", reference="alpha")
+        cases: tuple[tuple[staff.Kind, accounts.ExhaustedAccount | accounts.AccountHasQuota], ...] = (
+            ("test_producer", empty), ("test_unit", accounts.AccountHasQuota()), ("producer", empty))
+        for kind, quota in cases:
+            row = staff.StaffRow(staff.StaffId("fixture-row"), kind, "alpha", staff.STAFF_ROOT,
+                                 current_session=staff.StaffId(identity))
+            with (self.subTest(kind=kind),
+                  patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / f"shutdown-{kind}")}),
+                  patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((row, holder))),
+                  patch.object(accounts, "exhausted_account", return_value=quota),
+                  patch.object(stop_resume, "_send_move_push", return_value=True) as push,
+                  patch.object(unrouted_alert, "send_message") as message):
+                for generation in ("first", "second"):
+                    self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": generation}))
+                if kind == "producer":
+                    push.assert_called_once()
+                    message.assert_not_called()
+                    continue
+                push.assert_not_called()
+                message.assert_called_once()
+                address, sender, text = cast(tuple[str, str, str], message.call_args.args)
+                self.assertEqual((address, sender), (f"staff:{holder.id}", "accounts"))
+                self.assertIn("alpha did not start on claude3.", text)
+                self.assertEqual(empty.until in text, quota is empty)
+
+    def test_a_refused_test_notice_stays_open_and_sends_no_phone_push(self) -> None:
+        identity = self.entry["session_id"]
+        row = staff.StaffRow(staff.StaffId("fixture-row"), "test_unit", "alpha", staff.STAFF_ROOT,
+                             current_session=staff.StaffId(identity))
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="first",
+                                                        session="alpha", reference="alpha")
+        snapshot = staff.StaffSnapshot((row, duty_holder_fixture(staff.Duty.ACCOUNT_FAULTS)))
+        with (patch.object(staff, "snapshot", return_value=snapshot),
+              patch.object(stop_resume, "_send_move_push") as push,
+              patch.object(unrouted_alert, "send_message", side_effect=(RuntimeError("refused"), None)) as message,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertFalse(stop_resume.send_restart_failure(identity, notice))
+            self.assertTrue(stop_resume.send_restart_failure(identity, notice))
+        self.assertIn("accounts: could not send the test session notice: refused", errors.getvalue())
+        self.assertEqual(message.call_count, 2)
+        push.assert_not_called()
+
+    def test_a_removed_test_session_keeps_its_route_by_name(self) -> None:
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="first",
+                                                        session="i1716-gone", reference="i1716-gone")
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((duty_holder_fixture(staff.Duty.ACCOUNT_FAULTS),))),
+              patch.object(stop_resume, "_send_move_push") as push,
+              patch.object(unrouted_alert, "send_message") as message):
+            self.assertTrue(stop_resume.send_restart_failure("removed-session", notice))
+        message.assert_called_once()
+        push.assert_not_called()
+
     def test_failed_restart_can_send_again_after_a_confirmed_stay(self) -> None:
         from scripts.accounts import unit_watchdog
 
@@ -11697,7 +11755,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertIn("stop_resume.py retry", shown)
         self.assertIn("stop_resume.py result", shown)
         self.assertIn("10 sessions did not finish their move for showrunners.", shown)
-        self.assertTrue(shown.endswith("Sent by: shutdown · Template: alert.decision"))
+        self.assertTrue(shown.endswith("Sent by: accounts · Template: alert.decision"))
         self.assertLessEqual(len(shown), MESSAGE_MAX)
         self.assertEqual(len(moves.pending_move_requests()), len(rows))
         for row in rows:
@@ -11715,6 +11773,33 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(results, [stop_resume.ResumePending(session, "claude4", "fixture start failed")])
         self.assertEqual([request.member.reference for request in moves.pending_move_requests()], [session])
         send.assert_called_once()
+
+    def test_a_pending_move_of_a_test_session_tells_the_producer_and_not_the_phone(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.ACCOUNT_FAULTS)
+        kinds: tuple[tuple[staff.Kind, str], ...] = (("showrunner", "real"), ("test_showrunner", "i1716-trial"))
+        rows = tuple(staff.StaffRow(staff.StaffId(name), kind, name, staff.StaffRoot(), current_session=staff.StaffId(name))
+                     for kind, name in kinds)
+        record = staff.StaffSnapshot((*rows, holder))
+
+        def fail(identity: str, **_options: object) -> stop_resume.ResumeFailed:
+            return stop_resume.ResumeFailed(identity, "fixture start failed")
+
+        with (patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(staff, "snapshot", return_value=record),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "_stop", side_effect=stop_resume.NotRunning),
+              patch.object(stop_resume, "resume", side_effect=fail),
+              patch.object(stop_resume, "_send_move_push", return_value=True) as push,
+              patch.object(unrouted_alert, "send_message") as message):
+            _ = stop_resume.move_sessions([row.name for row in rows], "claude4", why="move")
+        alert = cast(RenderedPush, push.call_args.args[0])
+        push.assert_called_once()
+        self.assertIn(": real.", alert.message)
+        self.assertNotIn("i1716-trial", alert.message)
+        message.assert_called_once()
+        address, sender, text = cast(tuple[str, str, str], message.call_args.args)
+        self.assertEqual((address, sender), (f"staff:{holder.id}", "accounts"))
+        self.assertIn("did not finish their move to claude4: i1716-trial.", text)
 
     def test_a_move_by_hand_takes_a_busy_row_when_its_operation_ends(self) -> None:
         busy = staff.StaffId("busy")
@@ -12633,6 +12718,9 @@ class MoveNowTests(unittest.TestCase):
     def test_answer_to_another_message_counts_while_resume_waits(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.QUEUED, proof="other message")
 
+    def test_answer_before_the_resume_message_counts_and_the_message_follows(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.QUEUED, proof="early answer")
+
     def test_two_second_answer_starts_the_stay_check_immediately(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.SENT, proof="quick answer")
 
@@ -12777,6 +12865,13 @@ class MoveNowTests(unittest.TestCase):
         attempts: list[herdr.OpeningPrompt] = []
         command_seconds = 21 if proof == "late command" else 0
         registers_at = {"late live": 24, "late unknown": 24, "late command": 26}.get(proof)
+        moved = Event()
+        progress_write = moves.write_move_progress
+
+        def publish(record: moves.TrackedMove) -> None:
+            progress_write(record)
+            if record.progress.moved_count:
+                moved.set()
 
         def herdr_run(*args: str, deadline: float = math.inf) -> str:
             del deadline
@@ -12833,9 +12928,14 @@ class MoveNowTests(unittest.TestCase):
             elif delay is None and proof not in ("no turn", "exit"):
                 rows += record("assistant", 2, message={"model": "opus"})
             _ = path.write_text(rows)
+            if proof == "early answer":
+                self.assertTrue(moved.wait(TEST_HANG_GUARD_SECS))
+                early, = saved_move_progress().members
+                self.assertIs(early.resume_message, moves.MoveResumeMessage.PENDING)
+                self.assertIn("send.py", early.resume_command)
             if registers_at is not None:
                 self.assertTrue(saved_move_progress().active)
-                self.assertEqual(clock.elapsed, registers_at)
+                self.assertEqual(ticks[-1], registers_at)  # The delivery thread has its own clock.
                 return herdr.PromptSubmitted(_since)
             return herdr.PromptNotSubmitted("no receipt", state="unknown")
 
@@ -12843,6 +12943,7 @@ class MoveNowTests(unittest.TestCase):
             sources = self._scheduled_sources(stack, (identity,), [])
             _ = stack.enter_context(patch.object(stop_resume, "running_on_account", return_value=sources[identity]))
             _ = stack.enter_context(patch.object(stop_resume, "resume", new=resume))
+            _ = stack.enter_context(patch.object(moves, "write_move_progress", new=publish))
             _ = stack.enter_context(patch.object(stop_resume, "_pane_command", return_value=["claude"]))
             _ = stack.enter_context(patch.object(pane_reader, "herdr_binary", return_value="fixture"))
             _ = stack.enter_context(patch.object(herdr.Herdr, "run_in_pane", new=run))
@@ -13047,7 +13148,7 @@ class MoveNowTests(unittest.TestCase):
         else:
             watch.assert_called_once()
             self.assertEqual(watch.call_args.args[0], destination)
-        if proof not in ("wrong", "gone", "unreadable"):
+        if proof not in ("wrong", "gone", "unreadable", "early answer"):
             self.assertEqual(checks[0], 0)
             self.assertTrue(all(b - a >= 1 for a, b in zip(checks, checks[1:])))
             if timeout:
@@ -13077,7 +13178,7 @@ class MoveNowTests(unittest.TestCase):
                 self.assertEqual(alert.values["title"], "Some sessions still need to move")
 
             check_alert(push.call_args.args)
-        elif proof in ("target", "other message", "compaction") or delay is not None:
+        elif proof in ("target", "other message", "early answer", "compaction") or delay is not None:
             self.assertEqual(result, self.up(destination))
             self.assertEqual(progress.moved_count, 1)
             assert isinstance(member.state, moves.MemberMoved)

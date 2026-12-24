@@ -203,6 +203,7 @@ class UsageStoreTests(unittest.TestCase):
         usage_store.save([Report(
             "Claude", email="Main@Example.invalid", quotas=[Quota("Weekly", 98.0, RESETS)],
             five_hour=Quota("5-hour", 36.0, READ + timedelta(hours=2)),
+            weekly_fable=Quota("Weekly (Fable)", 13.0, RESETS),
         )], READ, {"claude 2": "main@example.invalid", "claude3": "spare@example.invalid",
                    "main@example.invalid": "main@example.invalid"})
 
@@ -211,6 +212,7 @@ class UsageStoreTests(unittest.TestCase):
             "five_hour": {"left": 64.0, "resets_at": int((READ + timedelta(hours=2)).timestamp()),
                           "at": int(READ.timestamp())},
             "weekly": {"left": 2.0, "resets_at": int(RESETS.timestamp()), "at": int(READ.timestamp())},
+            "weekly_fable": {"left": 87.0, "resets_at": int(RESETS.timestamp()), "at": int(READ.timestamp())},
         }})
         self.assertNotIn("@", text)
         self.assertEqual(usage_store.label_file(), self.home / ".local/state/agent-notes/by-label.json")

@@ -1132,7 +1132,7 @@ git push origin ":refs/tags/v${VERSION}"
 
 # Delete release branch
 git branch -D release-${VERSION}
-~/.claude/scripts/lib/py ~/.claude/scripts/lib/origin_deletion.py \
+~/.claude/scripts/lib/py ~/.claude/scripts/worktree/delete_origin_branch.py \
   "$PWD" origin "refs/heads/release-${VERSION}" "$EXPECTED_COMMIT"
 
 # Return to main

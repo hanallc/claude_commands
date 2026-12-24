@@ -16,11 +16,12 @@ import tempfile
 import time
 import urllib.request
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
+from scripts.lib import cancellation
 from scripts.list_copy import base
 from scripts.list_copy.manifest import CopySettings, Store, with_productions
 
@@ -196,8 +197,10 @@ def make_checkouts(copy: SealedCopy, settings: CopySettings) -> None:
 def fresh_copy(settings: CopySettings, *, code: Path = CODE, parent: Path | None = None,
                with_library: bool = True, new_base: bool = False) -> Generator[SealedCopy]:
     """Make a copy from the manifest and remove it at the end of the block."""
-    with (base.acquire(settings.base, copy_store, new_base=new_base) as shared,
-          tempfile.TemporaryDirectory(prefix="list-copy-", dir=parent) as name):
+    run = ExitStack()
+    try:
+        shared = run.enter_context(base.acquire(settings.base, copy_store, new_base=new_base))
+        name = run.enter_context(tempfile.TemporaryDirectory(prefix="list-copy-", dir=parent))
         copy = SealedCopy(Path(name), code)
         for folder in (copy.path(INSTALLED), copy.work / REPORT.name, copy.folder / "tmp"):
             folder.mkdir(parents=True)
@@ -227,3 +230,7 @@ def fresh_copy(settings: CopySettings, *, code: Path = CODE, parent: Path | None
             fetch_library(settings, copy.work / LIBRARY.name)
         make_checkouts(copy, settings)
         yield copy
+    finally:
+        # A stop that comes during the removal takes effect after it.
+        with cancellation.deferred_stops():
+            run.close()

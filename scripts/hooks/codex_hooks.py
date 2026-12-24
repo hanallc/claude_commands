@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple, NewType, NoReturn, TypedDict, cast
 
 from scripts.lib.agent_program import resolve_program
-from scripts.lib.berth_bound import SHELL_HOOK_SECONDS
+from scripts.lib.berth_bound import BERTH_HOOK_SECONDS
 
 RETIRED_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/post-tool-use-mul-add.py"'
 
@@ -112,8 +112,8 @@ class CodexHook:
 
 SHARED_HOOKS: tuple[CodexHook, ...] = (
     CodexHook("fn-length", PythonHookScript("post-tool-use-fn-length.py")),
-    # cargo-berth's own deadline is ten seconds; the hook allows for a slow start under load.
-    CodexHook("berth", PythonHookScript("pre-tool-use-berth.py"), "PreToolUse", 30),
+    # Codex allows an edit when its hook does not end in time, so the hook refuses the edit before this limit.
+    CodexHook("berth", PythonHookScript("pre-tool-use-berth.py"), "PreToolUse", BERTH_HOOK_SECONDS),
     # Codex sends a shell command as tool `Bash`, as Claude Code does.
     CodexHook("scratch-guard", PythonHookScript("../copies/copy_guard.py"), "PreToolUse", matcher="Bash"),
     CodexHook("build-hold-guard", ShellHookFront("pre-tool-use-build-hold-guard.sh"), "PreToolUse", 10, "Bash"),
@@ -132,7 +132,7 @@ SHARED_HOOKS: tuple[CodexHook, ...] = (
               "PostCompact", matcher="*"),
     CodexHook("turn-end", PythonHookScript("../herdr/turn_end.py"), "Stop", matcher="*"),
     # List 2818: check the files that a worker's shell command changed; cargo-berth's deadline is ten seconds.
-    CodexHook("berth-shell", PythonHookScript("post-tool-use-berth.py"), "PostToolUse", SHELL_HOOK_SECONDS, "Bash"),
+    CodexHook("berth-shell", PythonHookScript("post-tool-use-berth.py"), "PostToolUse", BERTH_HOOK_SECONDS, "Bash"),
     CodexHook("self-edit-watch", PythonHookScript("post-tool-use-self-edit-watch.py"), timeout=60),
 )
 
