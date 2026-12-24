@@ -86,7 +86,7 @@ morty set these conditions in the check of phase 2 (December 24). Phase 3 comple
 | **Exit** | `agents/shutdown.py:1017-1057` stops the session. The row keeps its duty, and `duty_holder` (1647) still returns it. | Refuse nothing (iris, December 24). The command prints one line: urgent mail for the family waits until the unit runs again or the duty moves. The case “Lost session” applies. |
 | **Restart of one member** | `agents/restart.py:3072` can keep or change the session ID. | New generation when the process changes. Old endpoint files lose their value. Make the proof after the start. |
 | **Restart of all, reboot** | `agents/restart.py:3097`, `agents/reboot.py:317` | Start the two Couriers first. Make the proof before other sessions start. Mail that arrives earlier stays in the mailbox. |
-| **Retirement** | `hand_over_retirement_duties` (7123) asks for one recipient and gives it every duty. The authority refuses the loss of a duty (3390-3399). | The recipient must pass `can_take_duty`. The command must also offer only units of the correct family. A holder with another duty needs two recipients, so `--duty-to` accepts `DUTY=STAFF` too. |
+| **Retirement** | `hand_over_retirement_duties` checks each recipient before the first move. `--duty-to` accepts `STAFF` for all duties and `DUTY=STAFF` for one duty. The authority refuses the loss of a duty. | Done in phase 3. |
 | **Lost session** | No check. The next send finds no endpoint. | The send reports the failure or keeps the mail. It never selects another member by name. The registered repair unit makes the proof and sends one notice. |
 
 A duty move uses this order:
@@ -123,16 +123,16 @@ A Courier stays a unit in the roster (`message/roster.py:1654-1662`) and in a br
 | Phase | Content | Needs first | Changes a live route |
 | --- | --- | --- | --- |
 | 1 | The two duties, the family map, `can_take_duty`, `move_duty`, `delivery_generation`, and tests with a private staff record | Nothing. iris and cliff answered. | No |
-| 2 | The family lock at the authority and in the model commands | Phase 1 | No |
-| 3 | The four conditions in “The family lock”. Move, exit, restart, reboot and retirement. The index run after each write of the staff record. | Phases 1 and 2 on both machines, and `staff-index build` (hermes phase 3) | No |
-| 4 | `agents delivery check` and the notice. A repeated failure of the index build gives one notice to a duty holder, and a program that reaches the time limit is not started again for each staff write. | Phase 3, and `listen` with `endpoint.json` (hermes phase 5) | No |
+| 2 | The family lock at the authority and in the model commands. On main since December 24. | Phase 1 | No |
+| 3 | The four conditions in “The family lock”. The exit line and the retirement with one recipient for each duty. The index run after each write of the staff record. | Phases 1 and 2 on both machines, and `staff-index build` (hermes phase 3) | No |
+| 4 | `agents delivery check` and the notice. The account move, the new generation at a restart, and the start order at a restart or reboot: each one needs the proof of a live listener. A repeated failure of the index build gives one notice to a duty holder, and a program that reaches the time limit is not started again for each staff write. | Phase 3, and `listen` with `endpoint.json` (hermes phase 5) | No |
 | 5 | The exit test with two test units: rename, new parent, pause, restart, account move and retirement | Phase 4 | No |
 | 6 | nate approves the duties. `hermes` gets `claude-delivery`. The route stays off. | Phase 5 and problem 4 | No |
 | 7 | `mercury` moves to Codex and gets `codex-delivery`. The route stays off. | Problems 2 and 3 | No |
 
 A row gets the `mailbox` field only when both programs of the refusal are new: `session_send.py --refuse` has a member ID and a text since phase 3.
 
-Install phase 3 on both machines before a row gets a delivery duty. An older staff writer ignores the new family in the fence, and then only the check before the change protects the holder. The refusal “changes its program now” must stay: a change that continues after its fence has no other check. If iris removes it, put the check after the fence back.
+Install phase 3 on both machines before a row gets a delivery duty. An older staff writer ignores the new family in the fence, and then only the check before the change protects the holder. The refusal “changes its program now” stays (iris, December 24): it is part of the family lock, because a change that continues after its fence has no other check.
 
 Install phase 1 on both machines before a row gets a delivery duty. An old copy keeps the duty name, but it refuses the retirement of the holder (`_require_known_retirement_duties`, 7117).
 
