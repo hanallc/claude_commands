@@ -567,6 +567,34 @@ curl() {
         self.assertEqual(uploads, ['box_end cpu_ticks=user=1 nice=2 system=3 idle=4 iowait=5 irq=6 softirq=7 steal=8\n'
                                    + 'box_end swap_total_kib=0\nbox_start ami_hash=fixture\n'])
 
+    def test_the_browser_read_fills_the_cache_and_ends_when_files_are_absent(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        command, folder = root / 'bin/chromium', root / 'unwrapped/libexec/chromium'
+        command.parent.mkdir()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, PATH=str(command.parent))))
+
+        def log() -> str:
+            (root / 'boot.log').unlink(missing_ok=True)
+            reader = gate_box.start_browser_read(root)
+            reader.join(TEST_HANG_GUARD_SECS)
+            self.assertFalse(reader.is_alive())
+            return (root / 'boot.log').read_text() if (root / 'boot.log').exists() else ''
+
+        with self.subTest('the command is absent'):
+            self.assertEqual(log(), '')
+        for name, text in (('the command names no program file', b'#!/bin/sh\n'), ('the command is a program', b'\x7fELF\xff'),
+                           ('the files are absent', f'#!/bin/sh\nexec "{folder}/chromium"  "$@"\n'.encode())):
+            with self.subTest(name):
+                _ = command.write_bytes(text)
+                command.chmod(0o700)
+                self.assertEqual(log(), '')
+        folder.mkdir(parents=True)
+        for name, size in (('chromium', 20), ('resources.pak', 9), ('icudtl.dat', 1), ('large-unused.pak', 30)):
+            with (folder / name).open('wb') as output:
+                _ = output.truncate(size * 1024 ** 2)
+        with self.subTest('all files are present'):
+            self.assertRegex(log(), r'^\S+Z browser files read: 30 MiB in \d+\.\d s\n$')
+
     def test_production_boot_has_absolute_expiry_and_no_type_package(self) -> None:
         links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size',
                  'guest': 'https://fixture.invalid/requests/attempt.guest.py', 'request': 'https://fixture.invalid/requests/attempt.json',
@@ -1258,6 +1286,8 @@ esac
                 if failure == 'overlap version start':
                     _ = (tools / 'cargo').write_text('#!/no-such-fixture-interpreter\n')
                 (tools / 'python3').symlink_to(sys.executable)
+                # A read of this pipe never ends. The guest must not wait for the background browser read.
+                os.mkfifo(tools / 'chromium', 0o700)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
                          'attempt': 'attempt', 'commit': 'a' * 40, 'tree': 'c' * 40, 'mode': mode.value,
                          'origin': 'https://example.invalid/repo.git', 'guest': 'https://fixture.invalid/requests/attempt.guest.py',
