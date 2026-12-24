@@ -2589,7 +2589,8 @@ def parser() -> argparse.ArgumentParser:
         _ = commands.add_parser(command, help="start or recover a claim and print its merge arguments")
     _ = commands.add_parser("recover-group", help="print the ID of a group to resume")
     _ = commands.add_parser("claim-group", aliases=["next"], help="claim approved rows and print the group ID")
-    for name, help_text in (("run-group", "run the saved group"), ("resume-group", "let a group or an urgent claim run again after a Kill or a search limit")):
+    for name, help_text in (("run-group", "run the saved group"),
+                            ("resume-group", "let a group or an urgent claim run again after a Kill or a search limit")):
         subcommand = commands.add_parser(name, help=help_text)
         _ = subcommand.add_argument("group_id")
         if name == "run-group":

@@ -147,7 +147,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         group = self.merge_group_fixture(queued=True)
         row = land_queue.LineItem(label="alpha 2", batch="", commits=["d" * 40], added="now",
                                   destination=group.pinned.production, branch=group.pinned.merge_branch)
-        with mock.patch.object(land_queue, "pending_urgents", return_value=[row]):
+        with mock.patch.object(land_queue, "_waiting_urgents", return_value=[land_queue.UrgentClaim(row=row, merged=False)]):
             def reason() -> object:
                 return self.merge_group_json(self.feed_json(captured_reading())["waiters"])["now"]
 
@@ -158,7 +158,8 @@ class MemoryFeedTests(MemoryFeedFixture):
                 row["destination"] = "other"
                 missing = land_queue.LineItem(label="gone", batch="", commits=[], added="now",
                                              destination="missing", branch=group.pinned.merge_branch, order=row["order"])
-                with (mock.patch.object(land_queue, "pending_urgents", return_value=[missing, row]),
+                with (mock.patch.object(land_queue, "_waiting_urgents", return_value=[
+                          land_queue.UrgentClaim(row=waiting, merged=False) for waiting in (missing, row)]),
                       mock.patch.object(staff, "snapshot"),
                       mock.patch.object(land_queue, "merge_unit_of", side_effect=[OSError("missing document"), "unit", "unit"])):
                     self.assertEqual(reason(), f"waits for {title} of alpha 2")
@@ -1869,7 +1870,7 @@ document.getElementById("result").textContent =
                   mock.patch.object(kill_action, "gate_target", side_effect=kill_gate_target),
                   mock.patch.object(kill_action, "verify_owner_target", side_effect=verify_owner)):
                 page = memory_feed.reading(merge_archive=self.merge_archive)
-                self.assertEqual({("mac" if row.get("kind") == "mac-build" else "hold" if row.get("between_steps")
+                self.assertEqual({("mac" if row.get("machine") == "mac" else "hold" if row.get("between_steps")
                                    else "aws" if row.get("scaler_run") else "local"): row.get("kill_ref")
                                   for row in page["walk"]}, expected)
                 self.assertTrue(page["waiters"])

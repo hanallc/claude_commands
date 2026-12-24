@@ -1782,7 +1782,8 @@ class KillActions:
         # The sources share one read of each input; one failed source leaves the other rows their Kill.
         reads = LiveReads()
         sources: tuple[Callable[[LiveReads], Mapping[str, AnyKillTarget]], ...] = (
-            live_targets, live_gate_targets, live_merge_targets, live_ci_targets, *(() if self._outside_targets is None else (self._outside_targets,)))
+            live_targets, live_gate_targets, live_merge_targets, live_ci_targets,
+            *(() if self._outside_targets is None else (self._outside_targets,)))
         for source in sources:
             try:
                 targets.update(source(reads))
@@ -1942,7 +1943,8 @@ class KillActions:
             if isinstance(stage, ProcessStopAccepted) and time.time() < stage.deadline:
                 return action
             print(f"review-links build kill {run.reference}: {error}", file=sys.stderr)
-            reason = "GitHub did not answer." if isinstance(error, (ci.GhError, json.JSONDecodeError, KeyError, TypeError)) else str(error)
+            unread = isinstance(error, (ci.GhError, json.JSONDecodeError, KeyError, TypeError))
+            reason = "GitHub did not answer." if unread else str(error)
             return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED, "reason": reason,
                                          "delivery": DeliveryState.OFF})
         # The same time in which the end of a cancelled AWS run must be proved.
