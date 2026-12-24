@@ -6463,6 +6463,9 @@ class ChangePageTests(unittest.TestCase):
   const state=row.querySelector('[data-save-state]');
   const closed=()=>!state.hidden && state.textContent==='This box is closed until the save is confirmed. Keep this page open.';
   if(!closed()) failures.push('The closed box gives no reason.');
+  const opacity=button=>Number(getComputedStyle(button).opacity);
+  if([...form.querySelectorAll('button[name=outcome]')].some(button=>opacity(button)>=1)) failures.push('A button that is off looks active.');
+  if(next.disabled || opacity(next)!==1) failures.push('Skip for now looks off.');
   reply(Response.json({reason:'The server refused it.'},{status:409}));
   await saving;
   if(state.hidden || state.textContent!=='The server refused it.') failures.push('The refusal did not replace the reason.');

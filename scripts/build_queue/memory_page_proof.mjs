@@ -2478,6 +2478,8 @@ try {
                 for (let press = 0; press < 3; press += 1) await escape();
                 assert.deepEqual(await dialog(), [true, 'Use the next slot.', true, true, true], name);
                 assert.equal(await closedReason(), 'This box is closed until the save is confirmed. Keep this page open.', name);
+                assert.ok(await evaluate(`[...document.querySelectorAll('.kill-buttons button')]
+                  .every(button => Number(getComputedStyle(button).opacity) < 1)`), 'The buttons look off.');
                 const waitSpace = await bottomSpace();
                 await setHeight(1200);
                 assert.ok(Math.abs(openSpace - 12) < 1, `The dialog opens at the bottom limit: ${openSpace}`);

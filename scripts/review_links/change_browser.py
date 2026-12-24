@@ -788,7 +788,7 @@ section+section{border:0;margin:0;padding:0}
 .answer-help{margin:4px 0 8px;font-size:14px;opacity:.8}
 [data-type="questions"] textarea{width:100%;box-sizing:border-box;font:inherit}
 .question-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.question-actions button{margin:0}
-.question-actions button:disabled{opacity:.45;cursor:default}
+:is(.question-actions,.answer-actions) button:disabled{opacity:.45;cursor:default}
 .navigation{padding:12px 0;background:Canvas}.navigation:empty{display:none}button{min-height:44px}
 </style>"""
 

@@ -2295,6 +2295,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  send().click();
  check(posts.length === 4, 'The next press sends its answer.');
  check(shown(id) && form(id).elements.feedback.readOnly, 'The card stays closed in view.');
+ check([...form(id).querySelectorAll('button')].every(button => Number(getComputedStyle(button).opacity) < 1), 'The buttons look off.');
  check(!status().hidden && status().textContent === 'This box is closed until the save is confirmed. Keep this page open.',
        'The closed box says why.');
  posts[3](new Response(JSON.stringify({reason:'Fixture failure'}), {status:400}));
