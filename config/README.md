@@ -831,7 +831,6 @@ The configured platform selects the mirror layout.
 ## build_targets.conf
 
 `repositories` lists the repositories we build or test ourselves. Separate the repository names with spaces.
-The Build limits table shows one row for each repository in this list.
 
 `enabled.<target>` controls new work on one target.
 `lanes.<target>.<repository>` sets the concurrent run limit.

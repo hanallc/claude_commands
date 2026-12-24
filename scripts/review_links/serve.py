@@ -5689,9 +5689,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if len(tokens) != 1 or (not token_checked and not self.valid_request_token(tokens[0])):
             raise PermissionError("The Go token expired. Confirm again.")
         expected = {"page", "key", "value"}
-        machines = fields.get("page") == [machines_page.PAGE]
-        lane = (fields.get("page") == [console_tune.BUILDS_PAGE]
-                or (machines and any(key.startswith(("lanes.", "switch.")) for key in fields.get("key", ()))))
+        lane = (fields.get("page") == [machines_page.PAGE]
+                and any(key.startswith(("lanes.", "switch.")) for key in fields.get("key", ())))
         if lane:
             expected.add("shown_value")
         if set(fields) != expected or any(len(values) != 1 for values in fields.values()):
@@ -7235,15 +7234,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
         if route.path == console_tune.PAGE_PATH:
-            try:
-                if self.tune_form(body)["page"] != console_tune.BUILDS_PAGE:
-                    raise ValueError("Use Undo on the Builds page.")
-            except PermissionError as error:
-                self.hold_admission_refusal(route.path, 403, str(error))
-                return
-            except ValueError as error:
-                self.hold_admission_refusal(route.path, 400, str(error))
-                return
+            self.hold_admission_refusal(route.path, 400, "This setting has no Undo.")
+            return
         if self.is_preview_request(route.path, body):
             self.apply_capture(body)
             return

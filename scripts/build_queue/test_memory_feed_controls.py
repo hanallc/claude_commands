@@ -32,10 +32,6 @@ class BuildsPageProofTests(BuildsPageProofFixture):
         _, verdict = self.run_page_proof(gate=True, mode="--step-count-shot")
         self.assertEqual(verdict.get("stage"), "step 2 of 4")
 
-    def test_builds_saves_one_lane_limit_and_disables_cells_without_settings(self) -> None:
-        _, verdict = self.run_page_proof(gate=True, mode="--lane-limits")
-        self.assertEqual(verdict.get("proof"), "Build limits")
-
     def test_builds_updates_keep_the_new_item_draft(self) -> None:
         self.check_focus("New item focus")
 

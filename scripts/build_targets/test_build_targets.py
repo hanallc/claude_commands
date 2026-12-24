@@ -900,17 +900,15 @@ class StatusTests(IsolatedBuildTargetTest):
         self.assertEqual((code, output.getvalue(), errors.getvalue()), (0, FIXTURE_STATUS, ""))
 
     def test_legacy_failed_probe_expires_and_the_mac_switch_takes_precedence(self) -> None:
-        from scripts.build_queue import limits_view
-
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
         mark = self.mac_state / "failed_probe"
         _ = mark.write_text("failed\n")
         now = NOW.timestamp()
-        for enabled, until, state, status in (
-                ("on", now + 1, "Unreachable", "unreachable — failed probe"),
-                ("off", now + 1, "off", "off"),
-                ("off", now, "off", "off"),
-                ("on", now, "On", "free")):
+        for enabled, until, status in (
+                ("on", now + 1, "unreachable — failed probe"),
+                ("off", now + 1, "off"),
+                ("off", now, "off"),
+                ("on", now, "free")):
             with self.subTest(enabled=enabled, until=until), mock.patch.object(time, "time", return_value=now):
                 _ = self.write_config(
                     "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
@@ -921,7 +919,6 @@ class StatusTests(IsolatedBuildTargetTest):
                 if enabled == "off":
                     with mock.patch.object(offload, "probe_reachability", side_effect=AssertionError("Mac is off")):
                         self.assertEqual(self.capture_status(probe=True), expected)
-                self.assertEqual(limits_view.mac_state(targets.target_snapshots(), timezone.utc), state)
                 with redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(mac_test.command_target_status(mac_test.state_paths("mac")), 0)
                 self.assertEqual(output.getvalue(), status.replace(" — ", ": ") + "\n")

@@ -159,20 +159,18 @@ border-color:var(--filter-selected-bg);--button-hover-tint:rgb(255 255 255 / 10%
 '''
 
 REQUEST_SCRIPT = r'''
-async function requestSettingSave(fields,undoText=''){
+async function requestSettingSave(fields){
  const path='/console/tune';
  const tokenResponse=await fetch(path,{cache:'no-store'});
  const {token,reason}=await tokenResponse.json();
  if(!tokenResponse.ok || typeof token!=='string' || !token) throw new Error(reason || 'The Go token is not available.');
  const request={method:'POST',body:new URLSearchParams({...fields,token})};
  const response=await (window.heldFetch
-  ? window.heldFetch(path,{...request,undoText,allowUndo:Boolean(undoText)},null)
+  ? window.heldFetch(path,{...request,allowUndo:false},null)
   : fetch(path,request));
  return {response,result:await response.json()};
 }
 '''
-
-REQUEST_ASSET = f"<script>{REQUEST_SCRIPT}</script>"
 
 SCRIPT = latest_save.SCRIPT + REQUEST_SCRIPT + r'''
 const pageSettingControls=(()=>{

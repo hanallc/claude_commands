@@ -3592,6 +3592,18 @@ fi
         else:
             send.assert_not_called()
 
+    def test_a_claim_is_kept_only_after_its_owner_process_ends(self) -> None:
+        started = process_identity.process_start(os.getpid())
+        assert isinstance(started, process_identity.Started)
+        working: claim_state.RemoteJobClaim = {"claim_id": "working", "episode": "episode", "attempt": "attempt",
+            "submitting_session": "build", "pid": os.getpid(), "proc_start": started.start, "what": "test",
+            "worktree": "relative", "since": "2026-11-22T12:00:00+00:00", "remote_host": "fixture-host"}
+        kept: claim_state.RemoteJobClaim = {**working, "claim_id": "kept", "proc_start": started.start + "0"}
+        cleanup: claim_state.RemoteJobClaim = {**working, "claim_id": "cleanup", "cleanup_pending": True}
+        self.assertTrue(mac_test.run_is_kept(kept))
+        self.assertFalse(mac_test.run_is_kept(working))
+        self.assertTrue(mac_test.run_holds_work(cleanup))
+
     def test_retired_lost_claim_keeps_its_fence_until_the_mac_answers(self) -> None:
         from scripts.mac_test import eligibility, offload, offload_folder_record
 

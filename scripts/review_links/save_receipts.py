@@ -726,11 +726,11 @@ def _setting(fields: dict[str, str]) -> Receipt:
     if page == machines_page.PAGE and not key.startswith(("lanes.", "switch.")):
         applied = machines_page.save_applied(key, value, machines_page.state_directory())
         return Done({"state": "saved", "live_value": None}) if applied else NotDone()
-    if page in console_tune.LanePage:
+    if page == machines_page.PAGE:
         registry = conf.read(limits_view.LANE_SETTINGS_DOCUMENT)
-        if page == machines_page.PAGE and key.startswith("switch."):
+        if key.startswith("switch."):
             key = f"enabled.{machines_page.switch_targets(registry)[key.removeprefix('switch.')]}"
-        live = console_tune.build_setting_value(registry, key, console_tune.LanePage(page))
+        live = console_tune.build_setting_value(registry, key)
         expected = console_tune.build_value_reader(key)(value)
     else:
         setting = console_tune.SETTINGS.get((page, key))

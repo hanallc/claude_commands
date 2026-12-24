@@ -838,7 +838,6 @@ global.requestSettingSave = fields => {
                         outcome = machines_page.switch_save(key[7:], value, shown)
                         self.assertIsInstance(outcome.result, console_tune.Saved)
                         self.assertEqual(limit.call_args.args[:3], (expected[1], value, shown))
-                        self.assertEqual(limit.call_args.kwargs['page'], console_tune.LanePage.MACHINES)
                         continue
                     result = machines_page.save(key, value, folder)
                     self.assertIsInstance(result, console_tune.Saved)
@@ -921,8 +920,7 @@ global.requestSettingSave = fields => {
                 + '# whole: 0..\nlanes.linux-worker.with-override=2\n'
                 + '# whole: 0..\nlanes.linux-worker.with-override.native-worker=3\n')
         registry = conf.read('build_targets')
-        self.assertEqual(console_tune.editable_lanes(registry, console_tune.LanePage.BUILDS)
-                         ['lanes.linux-worker.hana.gpu_tests'], '0')
+        self.assertEqual(console_tune.editable_lanes(registry)['lanes.linux-worker.hana.gpu_tests'], '0')
         body = machines_page.render(folder).decode()
         self.assertIn('data-lane="lanes.linux-worker.hana" data-shown="6"', body)
         self.assertIn('data-lane="lanes.linux-worker.new-work" data-shown="6"', body)

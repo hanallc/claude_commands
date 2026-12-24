@@ -1210,7 +1210,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         accounts = directory / "accounts.conf"
         targets = directory / "build_targets.conf"
         _ = accounts.write_text("github_unlock_days=2\n")
-        _ = targets.write_text("# one of: on, off\nenabled.mac-linux=on\nlanes.mac-linux.hana=1\n")
+        _ = targets.write_text("# whole: 0..\nlanes.mac-linux.hana=1\n")
 
         def publish(document: str, key: str, value: str, **_options: str) -> console_tune.Saved:
             _ = conf.path(document).write_text(f"{key}={value}\n")
@@ -1221,13 +1221,13 @@ class ServerReceiptTests(ReviewLinksServerFixture):
               patch.object(console_tune, "publish_build_limit", publish_fixture_limit),
               patch.object(console_tune, "publish_setting", publish)):
             for page, key, value, source in (("settings", "github_unlock_days", "7", accounts),
-                                             ("builds", "enabled.mac-linux", "off", targets)):
+                                             ("machines", "lanes.mac-linux.hana", "2", targets)):
                 with self.subTest(page=page):
                     fields = dict(page=page, key=key, value=value, token=self.server.new_item_token)
-                    if page == "builds":
-                        fields["shown_value"] = "on"
+                    if page == "machines":
+                        fields["shown_value"] = "1"
                     result = repeat(self, self.server, console_tune.PAGE_PATH, urlencode(fields), source.read_bytes,
-                                    refusal=409 if page == "builds" else 200)
+                                    refusal=409 if page == "machines" else 200)
                     self.assertEqual(result, Done({"state": "saved", "live_value": value}))
 
     def test_delete_picture_from_item(self) -> None:

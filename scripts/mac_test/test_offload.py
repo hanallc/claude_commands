@@ -2954,6 +2954,12 @@ class BackoffReadTests(unittest.TestCase):
                     self.assertEqual(eligibility.mac_step_eligibility(config, root, "hana", "nextest",
                                                                   backoff=backoff, mac_repository=mirror), expected)
 
+    def test_a_mac_that_is_off_refuses_a_step_with_a_lane(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+            _ = (Path(directory) / "build_targets.conf").write_text("enabled.mac=off\nlanes.mac.hana=1\n")
+            self.assertEqual(eligibility.mac_step_eligibility(conf.read("build_targets"), Path(directory), "hana", "nextest"),
+                             eligibility.IneligibleMacStep("off"))
+
     def test_a_backoff_written_just_after_a_probe_starts_survives_its_good_answer(self) -> None:
         """A record written after the probe start is newer than the start, so the good answer keeps it."""
         with tempfile.TemporaryDirectory() as directory:

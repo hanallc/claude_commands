@@ -304,7 +304,7 @@ TEST_CONFIG_DEFAULTS = {
         "# range: 0.01..10\n"
         "cap.cargo-aws.cargo-liner=0.157\n"
         "needs.cargo-aws.cargo-liner=cpu\n"
-        "# what: The repositories we build or test ourselves. The Build limits table shows one row for each.\n"
+        "# what: The repositories we build or test ourselves.\n"
         "repositories=claude_commands hana bevy bevy_brp cargo-liner nateroids obsidian_knife studio\n"
         "pinned_targets=hana-gpu\n"
         "kind.hana-gpu=ssh\n"

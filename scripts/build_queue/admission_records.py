@@ -1417,7 +1417,7 @@ USAGE_COUNT_FORMAT = "{used} of {limit}"
 
 
 def aws_gate_state_text(state: AwsGateRefusal) -> str:
-    """Use the Build limits labels for the AWS gate state."""
+    """Tell why the AWS gate refuses new boxes."""
     if isinstance(state, AwsGateOff):
         return f"{AWS_LABEL}: {OFF_LABEL}"
     if isinstance(state, AwsGateLimitReached):
