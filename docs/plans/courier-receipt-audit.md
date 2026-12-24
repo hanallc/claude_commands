@@ -18,7 +18,13 @@ Do not make each caller wait for a receipt. Use two rules:
 1. **Saved.** The caller only had to hand over a notice. It can close its duty when the mailbox holds the message. It must not say “told” or “delivered”. The delivery service gives a notice if the message later fails.
 2. **Receipt.** The next action of the caller depends on the recipient. It keeps its duty open until `confirmed`, and it asks with `cargo-courier status <SEND_ID>`.
 
-With these rules, 38 places need the larger change and 76 need the small one. The strict reading, “only `confirmed` closes a duty”, would put 114 places in the larger group. Rule 1 is safe only when the failure notice exists (mercury phase 9). **iris confirms rule 1.**
+With these rules, 38 places need the larger change and 76 need the small one. The strict reading, “only `confirmed` closes a duty”, would put 114 places in the larger group. Rule 1 is safe only when the failure notice exists (mercury phase 9). iris confirmed rule 1 on December 24, with these conditions:
+
+- The place does not say “told” or “delivered”.
+- No place sends again after `PENDING`.
+- Rule 1 goes live only after the failure notice exists.
+
+A sender with no session, such as a timer or a service, gets no sender notice. For those senders the owner alert of the crate must report the failure. The holder of `courier.alert.duty` gets it.
 
 ## What each result means for a caller
 

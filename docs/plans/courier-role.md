@@ -12,16 +12,16 @@ Keep `hermes` and `mercury` as units. Add two duties, and let each duty lock the
 - An old copy of the staff tools keeps a duty name that it does not know. It stops on a kind or a unit type that it does not know (`agents/staff_record.py:167-170`).
 - No reader can show a Courier as a freestanding session, because its row stays a unit.
 
-This differs from the design in one point. The design keeps a family lock as its own fact on the staff record. Here the duty is the lock, so the two can never disagree. The lock starts and ends with the duty. **iris confirms this point before phase 1.**
+This differs from the design in one point. The design keeps a family lock as its own fact on the staff record. Here the duty is the lock, so the two can never disagree. The lock starts and ends with the duty. iris confirmed this point on December 24: the duty is the lock, and there is no second lock field.
 
 ## Problems to solve first
 
 | # | Problem | Evidence | Proposal | Who decides |
 | --- | --- | --- | --- | --- |
-| 1 | The crate reads `owner_generation` as the ownership generation. No live row has it. | All 426 live rows had none at 17:13 +07 on December 24. A live row holds it only during a profile switch (`production/staff.py:747`), and `end_live_switch` (4793) removes it. | Add a separate row field, `delivery_generation`, for the holder of a delivery duty. The crate reads that field for a Courier. For a recipient, the crate compares the staff ID and the current session, and an absent `owner_generation` is not an error. | cliff and hermes, before hermes phase 3 ends |
+| 1 | The crate reads `owner_generation` as the ownership generation. No live row has it. | All 426 live rows had none at 17:13 +07 on December 24. A live row holds it only during a profile switch (`production/staff.py:747`), and `end_live_switch` (4793) removes it. | Add a separate row field, `delivery_generation`, for the holder of a delivery duty. The crate reads that field for a Courier. For a recipient, the crate compares the staff ID and the current session, and an absent `owner_generation` is not an error. | Decided. cliff accepted the field on December 24: a top-level integer of 1 or more, with no default, on each holder. The crate does not read `owner_generation`. |
 | 2 | `mercury` runs on Claude now. The design refuses a holder of the wrong family, so `codex-delivery` cannot go active. | Its account home is a Claude home. | Keep the Codex route off until nate moves `mercury` to Codex. | nate: only nate moves a unit between families |
 | 3 | The tools refuse a unit on Codex. | `_refuse_codex_production`, `agents/set_model.py:603-606`: “units and showrunners start only on Claude until the pilot ends”. | Permit it for the holder of `codex-delivery` only, after nate ends the pilot or approves this exception. | nate |
-| 4 | `cliff` is a production that ends. Its units retire with it, but the Couriers are permanent. | The parent of both units is `cliff`. | Move both units to a permanent showrunner before activation. `linus` is the proposal, because `postmaster` works there. | iris and linus |
+| 4 | `cliff` is a production that ends. Its units retire with it, but the Couriers are permanent. | The parent of both units is `cliff`. | Move both units to a permanent showrunner before activation. `linus` is the proposal, because `postmaster` works there. | nate. iris asks him with the first assignment. Phase 6 must work with each parent. |
 
 ## The two duties
 
@@ -70,7 +70,7 @@ An account pin is not a lock. It ends when the group moves.
 | **New parent** | `production/staff_move.py:48` changes only the parent. | No code change. One test. |
 | **Pause of one unit** | `agents pause` sets the pause and stops the workers of the unit. The session stays. | The pause stops the unit work. It does not stop the delivery duty, because urgent mail must arrive during a pause. The listener keeps running and starts no model turn. |
 | **Pause of a production** | `agents/shutdown.py:904` handles each row. | The same rule. |
-| **Exit** | `agents/shutdown.py:1017-1057` stops the session. The row keeps its duty, and `duty_holder` (1647) still returns it. | Refuse the exit of a holder. Name the two ways out: move the duty first, or turn the route off. |
+| **Exit** | `agents/shutdown.py:1017-1057` stops the session. The row keeps its duty, and `duty_holder` (1647) still returns it. | Refuse the exit of a holder while its route is on. Name the two ways out: move the duty first, or turn the route off. |
 | **Restart of one member** | `agents/restart.py:3072` can keep or change the session ID. | New generation when the process changes. Old endpoint files lose their value. Make the proof after the start. |
 | **Restart of all, reboot** | `agents/restart.py:3097`, `agents/reboot.py:317` | Start the two Couriers first. Make the proof before other sessions start. Mail that arrives earlier stays in the mailbox. |
 | **Retirement** | `hand_over_retirement_duties` (7123) asks for one recipient and gives it every duty. The authority refuses the loss of a duty (3390-3399). | The recipient must pass `can_take_duty`. The command must also offer only units of the correct family. A holder with another duty needs two recipients, so `--duty-to` accepts `DUTY=STAFF` too. |
@@ -86,7 +86,7 @@ A duty move uses this order:
 
 If step 3 or 4 fails, the route stays off and the mail stays in the mailbox.
 
-The refusals in this section and in “The family lock” are new. nate approves them before phase 2.
+The refusals in this section and in “The family lock” are new. nate approves them before phase 2. The table for him is `courier-refusals.md`.
 
 ## Activation check
 
@@ -109,7 +109,7 @@ A Courier stays a unit in the roster (`message/roster.py:1654-1662`) and in a br
 
 | Phase | Content | Needs first | Changes a live route |
 | --- | --- | --- | --- |
-| 1 | The two duties, the family map, `can_take_duty`, `move_duty`, `delivery_generation`, and tests with a private staff record | The answer of iris about the lock, and of cliff about problem 1 | No |
+| 1 | The two duties, the family map, `can_take_duty`, `move_duty`, `delivery_generation`, and tests with a private staff record | Nothing. iris and cliff answered. | No |
 | 2 | The family lock at the authority and in the model commands | Phase 1 | No |
 | 3 | Move, exit, restart, reboot and retirement | Phases 1 and 2 on both machines | No |
 | 4 | `agents delivery check` and the notice | Phase 3, and `listen` with `endpoint.json` (hermes phase 5) | No |

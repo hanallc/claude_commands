@@ -27,7 +27,7 @@ For a transferred recipient, `send.py` keeps its own option rules and then gives
 - No caller can write to the old mailbox by mistake. The design needs this fence for old writers in any case (step 7, item 8).
 - Callers move to the direct command later, one group at a time, for speed.
 
-Cost: such a send starts Python and then Rust. The design excludes that path for the remote receiver and for releases, because it exceeds the limit. For ordinary senders it must be an exception that ends when the callers move. **iris decides this.** Without the exception, every row in the table “Before the first transfer” must move first, with its key rules.
+Cost: such a send starts Python and then Rust. The design excludes that path for the remote receiver and for releases, because it exceeds the limit. For ordinary senders it must be an exception that ends when the callers move. iris approved it on December 24 as a temporary exception, with these conditions: `send.py` writes no mail of its own for that recipient; the remote receiver and the releases never use this path; the cost of one such send is measured and written here. The exception ends when groups 1, 2 and 3 use the direct command.
 
 ## Before the first transfer
 
@@ -72,17 +72,19 @@ Keep `session:<id>` where the exact conversation matters: `direct/claude_worker.
 ## Order of the moves
 
 1. `session_send.py`: one function selects the program for a recipient. The Rust route is off, so nothing changes.
-2. Group 1. Move the callers that also have a “Saved” or “Report” class in part 1. Then move the others.
-3. The broadcast.
-4. Group 2. The caller keeps a repeat record with its own key and the `SEND_ID`. One shared function does this for all of them. Replace `--recipient-kind` with `staff:<id>`.
-5. Group 3, after the review delivery has a design.
+2. Change the places that send to `session:<current session>` for a staff member to `staff:<id>`. This ends before the first staff transfer.
+3. Group 1. Move the callers that also have a “Saved” or “Report” class in part 1. Then move the others.
+4. The broadcast.
+5. Group 2. The caller keeps a repeat record with its own key and the `SEND_ID`. One shared function does this for all of them. Replace `--recipient-kind` with `staff:<id>`.
+6. Group 3, after the first staff recipient works. Until then, review delivery, run results and repeat keys keep their present owners and code.
 
-## Decisions for iris
+## Answers of iris, December 24
 
-1. Does `send.py` pass mail for a transferred recipient to Rust until all callers move?
-2. Who owns review delivery, run results and repeat keys after the transfer? The design keeps lifecycle and worker routes with their present owners.
-3. Which command replaces `pending` and `received`? Session starts and written instructions use both, and Rust has neither.
-4. Which address replaces `uds:` for a session without a staff row? The rule text gives `uds:` as a reply address (`commands/agent_send.md:58`, `commands/forest_and_trees_alert.md:72`).
+1. `send.py` passes mail for a transferred recipient to Rust as a temporary exception (see “Recommendation”).
+2. Review delivery, run results and repeat keys stay with their present owners for the first release.
+3. `pending` gets no new command. The session start of a transferred recipient runs `cargo-courier wake --mailbox`, and the mail arrives as input.
+4. A session without a staff row uses its native ID and machine as its address. The rule texts change from `uds:` to “reply to the address in the `Reply to:` line”.
+5. `received` is open. iris decides with the number of calls.
 
 ## Group 1. Move first: 29 places
 
