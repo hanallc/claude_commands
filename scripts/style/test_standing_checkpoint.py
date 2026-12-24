@@ -33,7 +33,7 @@ from scripts.style import style_footprint
 from scripts.style.ledger_test_support import write_style_units
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.style.style_plan_test_support import (configure_selector_fixture, private_class_catalog,
-                                                  require_installed_selector, run_style_command, unit_staff_id)
+                                                  run_style_command, unit_staff_id)
 from scripts.style import style_rules
 from scripts.production import unit_config
 from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
@@ -216,7 +216,6 @@ class StandingCheckpointTests(unittest.TestCase):
         ])
 
     def refill(self) -> subprocess.CompletedProcess[str]:
-        require_installed_selector()
         return self.cli("style_plan.py", "next-phase", "--unit", "names", "--plan", str(self.plan), "--repo", str(self.unit))
 
     def open_ticket(self) -> style_ledger.TicketRecord:

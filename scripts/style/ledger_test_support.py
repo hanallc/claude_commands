@@ -325,12 +325,6 @@ def seeded_ledger_init(seed: Path) -> Callable[..., None]:
     return init
 
 
-def has_ticket_extension() -> bool:
-    binary = os.environ.get("STYLE_READER_BINARY")
-    suffix = ".dylib" if sys.platform == "darwin" else ".so"
-    return bool(binary and Path(binary).resolve().with_name("libcargo_style_ticket" + suffix).is_file())
-
-
 TICKET_OPERATIONS = frozenset({
     "decide-build-inputs", "decide-finding-anchor", "decide-checkpoint", "decide-coverage",
     "decide-finding-list", "decide-finding-marks", "decide-handoff", "decide-history",
@@ -587,8 +581,6 @@ class WriterComparisonCase(unittest.TestCase):
 
         With other_writer, the command runs once more, and another session writes after each read without the write lock.
         """
-        if not has_ticket_extension():
-            self.skipTest("requires the ticket extension beside the reader")
         write = style_reader.TicketWriter.write
         recorded_at = datetime.now(timezone.utc).isoformat()
 

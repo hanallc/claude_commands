@@ -7,10 +7,8 @@ import io
 import json
 import os
 import runpy
-import shutil
 import sqlite3
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -549,22 +547,6 @@ class FollowEffectTests(LedgerTestCase):
             style_next_adapter.apply_effects(context, [legacy])
         writer.assert_called_once_with(tuple(style_reader.json_list(effect["finding_ids"])), effect["tip"],
                                        style_proposals.approved_decision)
-
-
-INSTALLED_CARGO_STYLE = shutil.which("cargo-style")
-
-
-def _selects_next(binary: str) -> bool:
-    """Whether the installed binary has `next`; the usage line names it, and an older binary names no such command."""
-    result = subprocess.run([binary, "next"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-    return "cargo style next --repo" in result.stderr
-
-
-def _installed_protocol(binary: str) -> int:
-    """The protocol of the installed binary; test configuration shifts the configured one."""
-    line = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                          check=True).stdout
-    return int(line.split()[-1])
 
 
 def without_approval(source: str) -> str:
@@ -1342,20 +1324,13 @@ class InstalledBinaryTests(StylePlanFixture):
         self.assertEqual(self.run_next(), (0, "phase written: 1\n", "unclassified: 1 rules — pull nate_style\n"))
 
     def test_the_installed_selector_assigns_a_ticket_and_writes_its_phase(self) -> None:
-        if INSTALLED_CARGO_STYLE is None or not _selects_next(INSTALLED_CARGO_STYLE):
-            self.skipTest("the installed cargo-style has no next command")
         rule = self.rule("read")
         self.proposals_field(self.root / "proposals")
         self.sync()
         self.finish_judging()
         database = style_ledger.ledger_location(self.repo).database
         revision_id, initial_revision = self.ledger_revision_row(database)
-        self.addCleanup(style_reader.reset_reader_cache)
-        style_reader.reset_reader_cache()
-        with (mock.patch.dict(os.environ, {"STYLE_READER_BINARY": INSTALLED_CARGO_STYLE}),
-              mock.patch.object(style_config, "reader_protocol", return_value=_installed_protocol(INSTALLED_CARGO_STYLE))):
-            code, output, errors = self.run_next()
-        self.assertEqual((code, output, errors), (0, "phase written: 1\n", ""))
+        self.assertEqual(self.run_next(), (0, "phase written: 1\n", ""))
         with self.ledger() as ledger:
             ticket = ledger.ticket_get("1")
             self.assertEqual(ticket["state"], "assigned")

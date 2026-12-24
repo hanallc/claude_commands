@@ -24,7 +24,7 @@ from scripts.style import style_ledger
 from scripts.style import style_reader
 from scripts.style.style_config import StyleUnitAssignment
 
-from scripts.style.style_plan_test_support import StylePlanFixture, require_installed_selector, unit_staff_id
+from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
 from scripts.production import staff
 
 
@@ -194,7 +194,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(self.sync_wait_rows(), [])
 
     def test_a_killed_ticket_add_lets_the_next_refill_reuse_the_ticket_id(self) -> None:
-        require_installed_selector()
         rule = self.rule("read")
         self.sync()
         plan = self.plan.read_bytes()

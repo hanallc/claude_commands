@@ -14,7 +14,7 @@ from scripts.style import style_ledger as ledger
 from scripts.style.test_ledger_revision import MIGRATIONS
 from scripts.style import style_reader_test_support as observed
 from scripts.style.style_reader_test_support import listed_sites
-from scripts.style.ledger_test_support import (LedgerTestCase, MOVED_FILE, PARENT, PARENT_FILE, has_ticket_extension,
+from scripts.style.ledger_test_support import (LedgerTestCase, MOVED_FILE, PARENT, PARENT_FILE,
                                                ticket_owner_id)
 
 
@@ -429,8 +429,6 @@ class FindingComparisons(LedgerTestCase):
             "decide-search-follow",))
 
     def test_site_after_an_owner_change(self) -> None:
-        if not has_ticket_extension():
-            self.skipTest("requires the ticket extension beside the reader")
         seed, _, finding = self.site_fixture()
         body = "    let old = 791;\n"
         for source, answer in (

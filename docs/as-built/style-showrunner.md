@@ -1107,7 +1107,7 @@ All follow writes run in one `BEGIN IMMEDIATE` transaction. The write refuses wh
 - Style units own no files. They take what the board, live units' branches and dirty worktrees leave free. Product work always wins.
 - A fix applies without asking only when `style_footprint.py` calls it mechanical. Every other change is held and shown only when asked.
 - Any code that matches tiers handles `"unclassified"`. An unclassified rule has no cells or tickets and never counts as current or done.
-- `candidate_generators` returns every site. Any limit belongs to its callers.
+- The Rust operation `candidates` returns every site. Any limit belongs to its callers.
 - `style_config` maps each family to its configured unit and resolves the route from the production document.
   Ticket ownership uses the fixed staff id.
   Commands resolve names within their production before calling the ledger.

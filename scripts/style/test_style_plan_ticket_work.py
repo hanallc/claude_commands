@@ -12,7 +12,7 @@ from unittest import mock
 
 from scripts.direct import phase_reservation
 from scripts.style import _rule_request, style_ledger, style_plan
-from scripts.style.style_plan_test_support import StylePlanFixture, require_installed_selector
+from scripts.style.style_plan_test_support import StylePlanFixture
 
 
 @contextmanager
@@ -26,7 +26,6 @@ def _simulated_planner() -> Generator[mock.Mock]:
 @final
 class TicketWorkTests(StylePlanFixture):
     def test_proposal_widen_gate_verify_and_checkpoint_match(self) -> None:
-        require_installed_selector()
         results: list[object] = []
         for _ in ("first", "repeat"):
             case = TicketWorkTests()
@@ -60,7 +59,6 @@ class TicketWorkTests(StylePlanFixture):
         self.assertEqual(results[0], results[1])
 
     def test_verification_plans_select_the_same_packages_and_workspace(self) -> None:
-        require_installed_selector()
         ticket = self.verification_ticket()
         _ = (self.unit / self.sources[2]).write_text("pub fn another_crate() {}\n")
         for packages in (("alpha", "beta"), ("",)):
@@ -84,7 +82,6 @@ class TicketWorkTests(StylePlanFixture):
             runner.assert_not_called()
 
     def test_coverage_gate_reports_missing_cells_then_checks_the_same_footprint(self) -> None:
-        require_installed_selector()
         ticket = self.verification_ticket()
         with self.ledger() as ledger:
             rule, = ledger.ticket_get(ticket)["rules"]
@@ -100,7 +97,6 @@ class TicketWorkTests(StylePlanFixture):
                                      (1, f"unjudged: {rule} {path}\n"))
 
     def test_proposal_gate_accepts_proved_references_and_refuses_other_edits(self) -> None:
-        require_installed_selector()
         path = self.sources[1]
         self.write(path, "fn read() { Outcome::OldName; }\n")
         _ = self.commit()
@@ -114,7 +110,6 @@ class TicketWorkTests(StylePlanFixture):
                     self.assertEqual(self.reference_gate(ticket), expected)
 
     def test_recovery_resumes_from_parent_or_checkpoint_and_refuses_another_head(self) -> None:
-        require_installed_selector()
         publication = style_ledger.PendingPublication("1", "refs/heads/main", "base", "saved",
                                                       (self.sources[0],), str(self.root), "17")
         with self.ledger() as ledger:
@@ -156,7 +151,6 @@ class TicketWorkTests(StylePlanFixture):
             git.assert_called_once_with(self.repo, "rev-parse", "HEAD")
 
     def test_widen_updates_only_the_latest_matching_dispatch_and_restores_missing_paths(self) -> None:
-        require_installed_selector()
         ticket = self.approved_reference_ticket()
         with self.ledger() as ledger:
             ledger.ticket_assign(ticket, "main")
@@ -211,7 +205,6 @@ class TicketWorkTests(StylePlanFixture):
             self.assertIn("rename proofs do not match", output)
 
     def test_gate_records_a_blocked_local_rename_from_the_snapshot(self) -> None:
-        require_installed_selector()
         source = "fn label(count: usize) {\n    map(|g| g + 1);\n}\n"
         ticket, ids = self.approved_binding_ticket(source, ((2, "g", "count"),), save_base=True)
         self.write(self.sources[0], source.replace("|g| g", "|count| count"))

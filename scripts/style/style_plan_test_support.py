@@ -85,17 +85,6 @@ def configure_selector_fixture(environment: dict[str, str]) -> None:
     _ = write_config_fixture(Path(environment["CONF_DIR"]) / "style_reader.conf", "protocol=1\n")
 
 
-def require_installed_selector() -> None:
-    """Skip this integration test if the selector is absent."""
-    if shutil.which(os.environ.get("STYLE_READER_BINARY") or "cargo-style") is None:
-        raise unittest.SkipTest("requires the installed cargo-style selector")
-
-
-def installed_selector() -> Path:
-    require_installed_selector()
-    return style_reader.reader_binary()
-
-
 def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *,
                       capture_output: bool = False, text: bool = False,
                       check: bool = False, cwd: Path | str | None = None, env: dict[str, str] | None = None,
@@ -110,8 +99,6 @@ def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *
         module = next((item for item in (style_plan, style_ledger, style_footprint, proposal_issue)
                        if Path(command[1]) == Path(item.__file__ or "")), None)
     if module is style_plan and process_boundary_for_case(case):
-        if arguments and arguments[0] in ("next-phase", "queue"):
-            require_installed_selector()
         command = style_cli_command(Path(command[1]), *arguments)
         module = None
     executable = Path(command[0])
@@ -261,7 +248,6 @@ class StylePlanFixture(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
 
     def configure_fixture(self) -> None:
-        _ = self.enterContext(mock.patch.object(style_next_adapter, "reader_binary", new=installed_selector))
         _ = self.enterContext(unqueued_style_children())
         _ = self.enterContext(mock.patch.object(mechanical_classes, "classes", return_value=self.fixture_classes))
         self.root = self.fixture_root
