@@ -12627,7 +12627,8 @@ class ServiceTests(unittest.TestCase):
                 send.assert_called_once()
 
                 clear_ready.set()
-                fixture.server.persist()
+                fixture.clock.advance(5)
+                fixture.server.run_once()
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 fixture.server.persist()
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
@@ -12698,6 +12699,29 @@ class ServiceTests(unittest.TestCase):
                 _ = only_admitted(fixture.connect(fixture.request(need=GIB)).replies())
                 refuse(other)
                 self.assertEqual(sum(f"Folder: {other}.\n" in message for message in sent), 1)
+
+    def test_failed_source_alert_waits_for_the_next_source_check(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = fixture.request(need=GIB)
+            request = replace(request, cwd=str(fixture.root),
+                identity=replace(request.identity, name="", session_id="", folder=str(fixture.root)))
+
+            def finish_sends() -> None:
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+
+            with mock.patch.object(admission_alerts, "send_admission_alert", side_effect=[False, True]) as send:
+                self.assertIsInstance(fixture.connect(request).replies()[0], wire.Refused)
+                finish_sends()
+                for _ in range(3):
+                    fixture.server.persist()
+                    finish_sends()
+                self.assertEqual(send.call_count, 1)
+                configuration = fixture.server.last_usable_configuration
+                assert isinstance(configuration, records.MemoryConfig)
+                fixture.clock.advance(configuration.source_check_seconds)
+                fixture.server.run_once()
+                finish_sends()
+                self.assertEqual(send.call_count, 2)
 
     def test_pending_source_clear_does_not_replay_as_a_client_reply(self) -> None:
         with AdmissionFixture() as fixture:
