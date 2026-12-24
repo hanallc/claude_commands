@@ -80,13 +80,13 @@ morty set these conditions in the check of phase 2 (December 24). Phase 3 comple
 
 | Action | Today | Change |
 | --- | --- | --- |
-| **Account move** | `accounts/moves.py` and `agents/stop_resume.py` stop the session and resume it on the new account. | 1. Stop new claims: publish the new generation before the stop. 2. Move. 3. Start the listener with the new generation. 4. Make the proof. A failure keeps the route off and tells the holder of `message-owner-notices`. Never move both Couriers at the same time. |
+| **Account move** | `accounts/moves.py` and `agents/stop_resume.py` stop the session and resume it on the new account. | 1. Stop new claims: publish the new generation before the stop. 2. Move. 3. The plugin starts the listener of the session. 4. Make the proof. A failure keeps the route off and tells the holder of `message-owner-notices`. Never move both Couriers at the same time. |
 | **Rename** | `staff.rename` (6479) keeps the ID, the duties and the old name. | No code change. One test proves that the duty, the generation and the mailbox stay. Callers use the duty or the staff ID, never the name. |
 | **New parent** | `production/staff_move.py:48` changes only the parent. | No code change. One test. |
 | **Pause of one unit** | `agents pause` sets the pause and stops the workers of the unit. The session stays. | The pause stops the unit work. It does not stop the delivery duty, because urgent mail must arrive during a pause. The listener keeps running and starts no model turn. |
 | **Pause of a production** | `agents/shutdown.py:904` handles each row. | The same rule. |
 | **Exit** | `agents/shutdown.py:1017-1057` stops the session. The row keeps its duty, and `duty_holder` (1647) still returns it. | Refuse nothing (iris, December 24). The command prints one line: urgent mail for the family waits until the unit runs again or the duty moves. The case “Lost session” applies. |
-| **Restart of one member** | `agents/restart.py:3072` can keep or change the session ID. | The generation stays when the session ID stays (cliff, December 24). The new `listen` removes the old files of that generation and writes a new endpoint. The old `listen` can live for a short time after its Claude ends. The new one then ends with “another process listens for this generation”, and the plugin starts it again after a short wait. Make the proof after the start. |
+| **Restart of one member** | `agents/restart.py:3072` can keep or change the session ID. | The endpoint belongs to the session, and `listen` does not read the staff record (cliff, December 25). The generation stays when the session ID stays. The old `listen` can live for a short time after its Claude ends and holds the folder of the session. The new one then ends with an error, and the plugin starts it again after a short wait. After a new session ID, the plugin ends the old `listen` first. Make the proof after the start. |
 | **Restart of all, reboot** | `agents/restart.py:3097`, `agents/reboot.py:317` | Start the two Couriers first. Make the proof before other sessions start. Mail that arrives earlier stays in the mailbox. |
 | **Retirement** | `hand_over_retirement_duties` checks each recipient before the first move. `--duty-to` accepts `STAFF` for all duties and `DUTY=STAFF` for one duty. The authority refuses the loss of a duty. | Done in phase 3. |
 | **Lost session** | No check. The next send finds no endpoint. | The send reports the failure or keeps the mail. It never selects another member by name. The registered repair unit makes the proof and sends one notice. |
@@ -96,7 +96,7 @@ A duty move uses this order:
 1. Stop new claims for the old holder. Publish the higher generation with no active holder.
 2. Resolve each uncertain attempt against its original conversation. The crate does this with `review` and `status`.
 3. Publish the new holder.
-4. Start its listener and make the proof.
+4. Make the proof. The listener serves the session, so a move to a session with a listener starts nothing.
 5. Turn the route on again.
 
 If step 3 or 4 fails, the route stays off and the mail stays in the mailbox.
@@ -111,7 +111,7 @@ The refusals in this section and in “The family lock” are new. iris decided 
 - the wrong family, or a family that the tools cannot prove
 - an exited holder, or a removed worktree
 - a session or a process that is not live
-- for Claude: no endpoint, an endpoint with another generation, session or process, or no live `listen` for the generation. For Codex the check ends at the live process.
+- for Claude: each exit code other than 0 of `cargo-courier listen --check --session <id>`. The command uses the same proof as the sender: the endpoint of the session, the live Claude process with its start time, and the held folder. Code 3 gives the reason in one line. It does not check the duty; the check takes the session from the staff row. hermes builds the command in phase 7. Until then Claude is “not ready”. For Codex the check ends at the live process.
 - a staff record on the Mac that differs from the record on natedev, or a Mac that does not answer
 
 `duty_alert.recipient` (`production/duty_alert.py:39`) falls back to a default owner when a duty has no holder. The delivery duties must not use that fallback.
@@ -127,7 +127,7 @@ A Courier stays a unit in the roster (`message/roster.py:1654-1662`) and in a br
 | 1 | The two duties, the family map, `can_take_duty`, `move_duty`, `delivery_generation`, and tests with a private staff record | Nothing. iris and cliff answered. | No |
 | 2 | The family lock at the authority and in the model commands. On main since December 24. | Phase 1 | No |
 | 3 | The four conditions in “The family lock”. The exit line and the retirement with one recipient for each duty. The index run after each write of the staff record. On main since December 24. | Phases 1 and 2 on both machines, and `staff-index build` (hermes phase 3) | No |
-| 4 | Written, not on main yet: `agents delivery check`, one notice at the second failed index build in sequence, a pause of 60 s after a build reaches its time limit, and the Courier plugin in `mods/postmaster/hooks/courier.ts`. No module registers the plugin, so it is off. Open: the account move, the proof after a restart, and the start order at a restart or reboot. Each one needs a live listener. | Phase 3, and `listen` that reads the generation from the staff record (hermes phase 7) | No |
+| 4 | Written, not on main yet: `agents delivery check`, one notice at the second failed index build in sequence, a pause of 60 s after a build reaches its time limit, and the Courier plugin in `mods/postmaster/hooks/courier.ts`. No module registers the plugin, so it is off. Open: the account move, the proof after a restart, and the start order at a restart or reboot. Each one needs a live listener. | Phase 3, and from hermes phase 7: `listen` with one endpoint for each session, and `listen --check` | No |
 | 5 | The exit test with two test units: rename, new parent, pause, restart, account move and retirement | Phase 4 | No |
 | 6 | nate approves the duties. `hermes` gets `claude-delivery`. The route stays off. | Phase 5 and problem 4 | No |
 | 7 | `mercury` moves to Codex and gets `codex-delivery`. The route stays off. | Problems 2 and 3 | No |
