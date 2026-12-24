@@ -179,13 +179,11 @@ def _report_unknown_mailbox(member: str, reason: str) -> None:
 
 
 def _refuse(member: str, reason: str) -> None:
-    """Refuse the send, and report the wrong staff row."""
+    """Refuse the send, and report the wrong staff row. No fault in the notice changes the exit code of a refusal."""
     print(f"REFUSED: {reason}", flush=True)
-    from scripts.production import staff
-
     try:
         _report_unknown_mailbox(member, reason)
-    except (OSError, ValueError, staff.StaffRefused) as error:
+    except Exception as error:
         print(f"session_send: no notice about {member}: {error}", file=sys.stderr)
     raise SystemExit(2)
 

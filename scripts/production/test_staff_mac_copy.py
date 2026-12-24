@@ -227,6 +227,16 @@ class MacCopyTests(StaffTestCase):
         whole = receive('{"rows": [{"kind": "showrunner"}]}\n')
         self.assertEqual(whole.stdout, printed(0), whole.stderr)
         self.assertEqual(record.read_text(), '{"rows": [{"kind": "showrunner"}]}\n')
+        courier = home / ".cargo/bin/cargo-courier"
+        courier.parent.mkdir(parents=True)
+        for code, errors in ((0, ""), (2, "the Mac has the new record, but no new cargo-courier index\n")):
+            with self.subTest(code=code):
+                _ = courier.write_text(f'#!/bin/sh\necho "$@" > "$HOME/arguments"\nexit {code}\n')
+                courier.chmod(0o700)
+                indexed = receive(f'{{"rows": [], "code": {code}}}\n')
+                self.assertEqual((indexed.stdout, indexed.stderr), (printed(1 if code else 0), errors))
+                self.assertEqual((home / "arguments").read_text(), f"staff-index build --staff {record}\n")
+                self.assertEqual(record.read_text(), f'{{"rows": [], "code": {code}}}\n')
 
 
 class MacCopyOrderTests(StaffTestCase):

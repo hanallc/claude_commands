@@ -3279,6 +3279,39 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     _copy_to_mac()
 
 
+# cargo-courier writes this file beside the staff record. A build of the live record takes less than 0.01 s.
+COURIER_INDEX = "staff.index.json"
+COURIER_INDEX_SECONDS = 5
+
+
+def _courier_program() -> str:
+    return conf.read("send").value("courier.program", str, default="cargo-courier")
+
+
+def _build_courier_index(path: Path) -> None:
+    """Give cargo-courier the index of the new record. A failure leaves the staff write complete.
+
+    The old index names the old record, so cargo-courier refuses it as stale.
+    """
+    import shutil
+    import subprocess
+
+    try:
+        program = _courier_program()
+        found = shutil.which(program)
+        if found is None:
+            if path.with_name(COURIER_INDEX).exists():
+                raise OSError(f"{program} is not in the PATH of this process")
+            return
+        built = subprocess.run([found, "staff-index", "build", "--staff", str(path)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+                               timeout=COURIER_INDEX_SECONDS, check=False)
+        if built.returncode:
+            raise OSError(built.stderr or f"exit {built.returncode}")
+    except (OSError, conf.Unusable, subprocess.SubprocessError) as error:
+        print(f"staff: no new cargo-courier index: {' '.join(str(error).split())}", file=sys.stderr)
+
+
 def _copy_to_mac(*, detached: bool = True) -> None:
     """Send the latest default record under one lock, outside the writing process."""
     import subprocess
@@ -3317,6 +3350,13 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$
     exit 1
 }
 mv -f "$temporary" "$directory/staff.json"
+PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
+''' + f"program={shlex.quote(_courier_program())}\n" + '''if command -v "$program" >/dev/null; then
+    "$program" staff-index build --staff "$directory/staff.json" >/dev/null || {
+        echo "the Mac has the new record, but no new cargo-courier index" >&2
+        exit 1
+    }
+fi
 '''
         seconds = remote.STANDARD_TIME_LIMIT["seconds"]
         machine = remote.other_machine()
@@ -3328,7 +3368,7 @@ mv -f "$temporary" "$directory/staff.json"
         if result.returncode:
             reason = " ".join(result.stderr.split()) or f"ssh exited {result.returncode}"
             raise OSError(reason)
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, conf.Unusable, subprocess.SubprocessError) as error:
         print(f"staff: Mac copy failed: {' '.join(str(error).split())}", file=sys.stderr)
 
 
@@ -3570,6 +3610,8 @@ def _staff_transaction(
                 _store(proposed, pending, replace(updated, retirement_cleanup=cleanup, priority_request_proofs=proofs,
                                                   publication_receipts=receipts),
                        before_replace=before_replace)
+            # In the lock, so that an older index never replaces a newer one.
+            _build_courier_index(path)
         # Only a committed replacement of an existing session needs recovery.
         for member in proposed:
             prior = original.rows_by_id.get(member.id)
