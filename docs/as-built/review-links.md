@@ -5776,16 +5776,17 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     It runs once at each quiet moment after a request or a page build.
     At a quiet moment, no request and no build is in progress, and the last one ended 2 seconds ago or earlier.
     With no quiet moment, it runs 5 seconds after the new work started, and then every 5 seconds.
-    Known limit: after a build of a large page, it takes 0.1 to 0.2 seconds. The first one after a start took 0.19 seconds.
+    Known limit: after a build of a large page, it takes 0.1 to 0.33 seconds. The first one after a start took 0.19 seconds.
   - Full cleanup with no page open: it reads each object, also the old ones, so it removes loops of old objects.
     It runs at a quiet moment when no request came for 60 seconds and the memory grew to 1.1 times its size after the last full cleanup.
-  - Full cleanup at the memory limit: it runs when the memory grew to 2 times that size, also while a page is open.
+  - Full cleanup at the memory limit: it runs when the memory grew to 3 times that size, also while a page is open.
+    The temporary objects of a page build count too. At a limit of 2 times, they started a read of 0.9 to 1.1 seconds that removed almost nothing.
     This cleanup can start during a request. A request that comes during any cleanup waits until it ends.
     A full cleanup of the live server takes 0.5 seconds or more, and longer with more memory in use.
   Before the first full cleanup, the size at the first cleanup 60 seconds or more after the start counts.
   A cleanup at a quiet moment lowers this size when the memory is smaller, for example after a full cleanup during a page build.
   A request that never ends stops each cleanup at a quiet moment. The cleanups every 5 seconds and the one at the memory limit continue.
-  Each full cleanup writes one journal line with its kind, its seconds, the number of removed objects and the memory blocks that stay.
+  Each full cleanup writes one journal line with its kind, its seconds, the number of removed objects, the memory blocks at its start, the last known size and the memory blocks that stay.
   A cleanup of the new objects writes a line only when it takes 0.1 s or more. One line each hour gives their number, their time together and the longest one. A restart for changed code writes that line first.
   In a loop over the rows of a page, do not read random bytes from the system for each row. Take a form value from `form_nonce.take()`.
   Each such read gives the interpreter lock back for a short time, and each waiting thread then starts its wait again.
