@@ -150,6 +150,15 @@ class CodeModeTests(unittest.TestCase):
         _ = self.transcript.write_text('{"type":"repl-mode","replMode":true}\n{"type":"repl-mode","repl', encoding="utf-8")
         self.assertIsInstance(code_mode.transcript_mode(self.transcript), staff.CodeMode)
 
+    def test_a_damaged_line_keeps_the_entries_around_it(self) -> None:
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                before = json.dumps({"type": "repl-mode", "replMode": not enabled})
+                after = json.dumps({"type": "repl-mode", "replMode": enabled})
+                _ = self.transcript.write_text(f'{before}\n{{"type":"assistant"{before}\n{after}\n', encoding="utf-8")
+                self.assertIsInstance(code_mode.transcript_mode(self.transcript),
+                                      staff.CodeMode if enabled else staff.NoCodeMode)
+
     def test_staff_code_mode_wins_over_the_saved_key_and_transcript(self) -> None:
         self.write_transcript({"type": "repl-mode", "replMode": False})
         row = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "fixture", staff.STAFF_ROOT,
