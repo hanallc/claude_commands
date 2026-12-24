@@ -29,7 +29,7 @@ from scripts.lib.conf import UseConfiguredValue
 from scripts.message import roster, session_records, sessions
 from scripts.production import unit_move, staff
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, use_test_tree
-from scripts.agents import shutdown, remote, pane_record
+from scripts.agents import shutdown, remote, pane_record, unit_retirement
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents.shutdown_cli_test_support import (
     DIRECTOR, RUN_COMMAND, RetireUnitFixture, SEAT, git, session, setUpModule as setUpModule,
@@ -201,7 +201,7 @@ class RetireUnitTests(RetireUnitFixture):
                         code, report = case.retire()
                     self.assertEqual(code, 0, report)
                     self.assertIn("Journal cleanup is incomplete", report)
-                    self.assertTrue(shutdown.retirement_journal(row).is_file())
+                    self.assertTrue(unit_retirement.retirement_journal(row).is_file())
                 else:
                     worktrees.write_record(replace(record, layout=layout))
                 if scenario == "unit file":
@@ -225,7 +225,7 @@ class RetireUnitTests(RetireUnitFixture):
                         code, report = case.retire()
                     self.assertEqual(code, 0, report)
                     self.assertIn(f"Cleanup journal retained. Run agents retire {row.id} again.", report, report)
-                    self.assertTrue(shutdown.retirement_journal(row).is_file())
+                    self.assertTrue(unit_retirement.retirement_journal(row).is_file())
                     self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
                     self.assertFalse(worktrees.record_file(case.worktree).exists())
                     if scenario == "replaced":
@@ -251,7 +251,7 @@ class RetireUnitTests(RetireUnitFixture):
                 else:
                     self.assertEqual(list(folder.parent.iterdir()), [], report)
                 if scenario == "unit retry":
-                    self.assertFalse(shutdown.retirement_journal(row).exists())
+                    self.assertFalse(unit_retirement.retirement_journal(row).exists())
                     self.assertTrue(output.is_dir())
                 elif scenario == "file":
                     self.assertEqual((output / "draft").read_text(), "work")
@@ -295,13 +295,13 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual(git(self.checkout, "rev-parse", "alpha-branch"), tip)
         self.assertIn("Cleanup journal retained.", output)
         self.assertIn(f"agents retire {row.id}", output)
-        self.assertTrue(shutdown.retirement_journal(row).exists())
+        self.assertTrue(unit_retirement.retirement_journal(row).exists())
         names = build_folders.publication_names((self.worktree,))
         self.assertEqual(shutdown.unit_workspace_use(self.worktree, names), "an open retirement holds this folder")
         code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIsNone(staff.by_id(row.id))
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertFalse(self.worktree.exists())
         self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
 
@@ -317,7 +317,7 @@ class RetireUnitTests(RetireUnitFixture):
                    "The hold ends automatically when that retire finishes.")
         release = shutdown.retirement_release_reservations
 
-        def try_to_assign(unit: shutdown.RetiringUnit, *, settings: conf.ConfigRead) -> None:
+        def try_to_assign(unit: unit_retirement.RetiringUnit, *, settings: conf.ConfigRead) -> None:
             self.assertEqual(remote.local_machine(), "mac")
             self.assertIsNone(staff.authority_snapshot().by_id(row.id))
             with mock.patch.object(remote, "local_machine", return_value="natedev"):
@@ -362,7 +362,7 @@ class RetireUnitTests(RetireUnitFixture):
                         case.park_without_worktree()
                     row = staff.by_id(case.unit_staff_id)
                     assert row is not None
-                    journal = shutdown.retirement_journal(row)
+                    journal = unit_retirement.retirement_journal(row)
                     if scenario in self.RETIRED_JOURNAL_CASES:
                         case.check_retired_record_journal(row, journal, scenario)
                         continue
@@ -613,7 +613,7 @@ class RetireUnitTests(RetireUnitFixture):
                     self.assertEqual(git(case.checkout, "rev-parse", branch), new if where == "local" else old)
                     self.assertEqual(git(origin, "rev-parse", branch), old if where == "local" else new)
                     self.assertEqual(case.worktree.is_dir(), not removed)
-                    self.assertTrue(shutdown.retirement_journal(row).exists())
+                    self.assertTrue(unit_retirement.retirement_journal(row).exists())
                 finally:
                     case.doCleanups()
 
@@ -641,7 +641,7 @@ class RetireUnitTests(RetireUnitFixture):
         ])
         self.assertIsNone(staff.by_id(row.id))
         self.assertTrue(self.worktree.is_dir())
-        self.assertTrue(shutdown.retirement_journal(row).exists())
+        self.assertTrue(unit_retirement.retirement_journal(row).exists())
         self.assertTrue(git(self.checkout, "branch", "--list", "alpha-branch"))
         self.assertTrue(git(self.root / "origin.git", "branch", "--list", "alpha-branch"))
 
@@ -670,13 +670,13 @@ class RetireUnitTests(RetireUnitFixture):
                         check_tips = shutdown.require_retirement_branch_tips
                         origin_tip = shutdown.retirement_origin_tip
 
-                        def check_branch(unit: shutdown.RetiringUnit, tips: merged_branch.BranchTips, *,
+                        def check_branch(unit: unit_retirement.RetiringUnit, tips: merged_branch.BranchTips, *,
                                          settings: conf.ConfigRead, origin_protected: bool = False) -> None:
                             if failure.endswith("before the final tip check") and not case.worktree.exists():
                                 change_push_destination()
                             check_tips(unit, tips, settings=settings, origin_protected=origin_protected)
 
-                        def read_tip(unit: shutdown.RetiringUnit, branch_ref: str, *,
+                        def read_tip(unit: unit_retirement.RetiringUnit, branch_ref: str, *,
                                      settings: conf.ConfigRead) -> merged_branch.PresentTip | merged_branch.AbsentTip:
                             tip = origin_tip(unit, branch_ref, settings=settings)
                             if failure.endswith("during the final tip read") and branch_ref == ref and not case.worktree.exists():
@@ -698,7 +698,7 @@ class RetireUnitTests(RetireUnitFixture):
                         if failure != "origin mismatch":
                             case.assertFalse(case.worktree.exists())
                             case.assertNotIn("w1:p1", case.pane_world.locations)
-                            case.assertFalse(shutdown.retirement_journal(row).exists())
+                            case.assertFalse(unit_retirement.retirement_journal(row).exists())
                         continue
                     if failure == "named origin receive pack":
                         origin = case.root / "origin.git"
@@ -750,7 +750,7 @@ class RetireUnitTests(RetireUnitFixture):
                     self.assertEqual(git(case.checkout, "branch", "--list", "alpha-branch"), "")
                     self.assertEqual(git(case.root / "origin.git", "rev-parse", ref),
                                      old if failure == "unrelated push error" else new)
-                    self.assertTrue(shutdown.retirement_journal(row).exists())
+                    self.assertTrue(unit_retirement.retirement_journal(row).exists())
                 finally:
                     case.doCleanups()
 
@@ -759,7 +759,7 @@ class RetireUnitTests(RetireUnitFixture):
         assert row is not None
         sample = shutdown.retirement_branch_tips
 
-        def no_local(unit: shutdown.RetiringUnit, branch: str, *, settings: conf.ConfigRead) -> merged_branch.BranchTips:
+        def no_local(unit: unit_retirement.RetiringUnit, branch: str, *, settings: conf.ConfigRead) -> merged_branch.BranchTips:
             checked = sample(unit, branch, settings=settings)
             return replace(checked, local=merged_branch.AbsentTip()) if branch == unit.branch else checked
 
@@ -880,7 +880,7 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertNotIn('"cleanup_complete": true', journal.read_text())
         self.assertTrue(self.worktree.is_dir())
         self.assertIsNone(staff.by_id(row.id))
-        self.assertTrue(shutdown.retirement_journal(row).exists())
+        self.assertTrue(unit_retirement.retirement_journal(row).exists())
         remove.assert_not_called()
         write_text_atomic(journal, original)
         code, output = self.retire()
@@ -914,7 +914,7 @@ class RetireUnitTests(RetireUnitFixture):
             + f"Run agents retire {row.id} again.",
         ])
         self.assertTrue(journal.exists())
-        self.assertTrue(shutdown.retirement_journal(row).exists())
+        self.assertTrue(unit_retirement.retirement_journal(row).exists())
         _ = git(self.worktree, "switch", "-qc", "replacement")
         code, output = self.retire()
         self.assertEqual(code, 1, output)
@@ -924,7 +924,7 @@ class RetireUnitTests(RetireUnitFixture):
         ])
         self.assertEqual(git(self.worktree, "branch", "--show-current"), "replacement")
         self.assertTrue(journal.exists())
-        self.assertTrue(shutdown.retirement_journal(row).exists())
+        self.assertTrue(unit_retirement.retirement_journal(row).exists())
 
     def test_retirement_reports_missing_cleanup_facts_at_both_journal_reads(self) -> None:
         for when in ("before the first read", "before the second read"):
@@ -955,7 +955,7 @@ class RetireUnitTests(RetireUnitFixture):
                     ])
                     case.assertTrue(case.worktree.exists())
                     case.assertFalse(journal.exists())
-                    case.assertTrue(shutdown.retirement_journal(row).exists())
+                    case.assertTrue(unit_retirement.retirement_journal(row).exists())
                     case.assertIn(row.id, staff.authority_snapshot().retirement_cleanup)
                 finally:
                     case.doCleanups()
@@ -1011,11 +1011,11 @@ class RetireUnitTests(RetireUnitFixture):
                 return subprocess.CompletedProcess(argv, 1, "", "fixture removal failed")
             return self.fake_run(argv, cwd=cwd, settings=settings)
 
-        with mock.patch.object(shutdown, "retirement_run", side_effect=fail_remove):
+        with mock.patch.object(unit_retirement, "retirement_run", side_effect=fail_remove):
             code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIn("fixture removal failed", output)
-        self.assertTrue(shutdown.retirement_journal(row).exists())
+        self.assertTrue(unit_retirement.retirement_journal(row).exists())
         _ = git(self.worktree, "switch", "-qc", "replacement")
         code, output = self.retire()
         self.assertEqual(code, 1, output)
@@ -1041,7 +1041,7 @@ class RetireUnitTests(RetireUnitFixture):
                 try:
                     row = staff.by_id(case.unit_staff_id)
                     assert row is not None
-                    journal = shutdown.retirement_journal(row)
+                    journal = unit_retirement.retirement_journal(row)
                     unlink = Path.unlink
 
                     def fail_unlink(path: Path, missing_ok: bool = False) -> None:
@@ -1120,7 +1120,7 @@ class RetireUnitTests(RetireUnitFixture):
             return subprocess.CompletedProcess(argv, code, stdout, stderr)
 
         with (mock.patch.object(shutdown, "retirement_reservations", return_value=(held,)),
-              mock.patch.object(shutdown, "retirement_run", side_effect=run)):
+              mock.patch.object(unit_retirement, "retirement_run", side_effect=run)):
             yield folders
 
     def released_output(self) -> str:
@@ -1213,7 +1213,7 @@ class RetireUnitTests(RetireUnitFixture):
                     _ = reads.enter_context(mock.patch.object(pane_record, "process_parent", return_value=123))
                     _ = reads.enter_context(mock.patch.object(pane_reader, "darwin_process_environment", return_value={"CLAUDE_CODE_SESSION_ID": DIRECTOR}))
                     _ = reads.enter_context(mock.patch.object(shutdown, "retirement_proc_start", return_value="TEST-start"))
-                    _ = reads.enter_context(mock.patch.object(shutdown, "retirement_run", return_value=subprocess.CompletedProcess(
+                    _ = reads.enter_context(mock.patch.object(unit_retirement, "retirement_run", return_value=subprocess.CompletedProcess(
                         ["ps"], ps_status, f"{child.pid}\n", "TEST-incomplete process list" if ps_status else "")))
                     _ = reads.enter_context(mock.patch.object(unit_move, "processes_inside", return_value=[child.pid]))
                     _ = reads.enter_context(mock.patch.object(process_start, "process_start", return_value=process_start.Started("TEST-start")))
@@ -1423,7 +1423,7 @@ class RetireUnitTests(RetireUnitFixture):
                         _ = reads.enter_context(mock.patch.object(pane_record, "process_parent", return_value=123))
                         _ = reads.enter_context(mock.patch.object(pane_reader, "darwin_process_environment", return_value={"CLAUDE_CODE_SESSION_ID": session_id}))
                         _ = reads.enter_context(mock.patch.object(shutdown, "retirement_proc_start", return_value="TEST-start"))
-                        _ = reads.enter_context(mock.patch.object(shutdown, "retirement_run", return_value=subprocess.CompletedProcess(
+                        _ = reads.enter_context(mock.patch.object(unit_retirement, "retirement_run", return_value=subprocess.CompletedProcess(
                             ["ps"], 0, "TEST-shell\n", "")))
                     with mock.patch.object(process_group, "send_process_group") as send:
                         left = shutdown.retirement_stop_orphan(unit, child.pid, DIRECTOR, settings=settings)
@@ -1472,7 +1472,7 @@ class RetireUnitTests(RetireUnitFixture):
                         case.assertIsNone(staff.authority_snapshot().by_id(case.unit_staff_id))
                         return close(identity, terminal=terminal)
                     remove = shutdown.retirement_remove
-                    def remove_worktree(unit: shutdown.RetiringUnit, checked: shutdown.RetirementCheck, *,
+                    def remove_worktree(unit: unit_retirement.RetiringUnit, checked: shutdown.RetirementCheck, *,
                                          close_tabs: Callable[[], str], settings: conf.ConfigRead) -> list[str]:
                         return ["TEST-removal failed"] if removal_fails else remove(unit, checked, close_tabs=close_tabs, settings=settings)
                     with (mock.patch.object(unit_move, "processes_inside", side_effect=inside),
@@ -1502,7 +1502,7 @@ class RetireUnitTests(RetireUnitFixture):
                         else:
                             case.assertIn(f"unowned process {shell}", output)
                             case.assertEqual(staff.by_id(row.id), row)
-                            case.assertFalse(shutdown.retirement_journal(row).exists())
+                            case.assertFalse(unit_retirement.retirement_journal(row).exists())
                             case.assertFalse((case.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json").exists())
                         case.assertTrue(case.worktree.is_dir())
                         if removal_fails:
@@ -1527,7 +1527,7 @@ class RetireUnitTests(RetireUnitFixture):
                     if machine == remote.local_machine():
                         row = staff.by_id(case.unit_staff_id)
                         assert row is not None
-                        journal = shutdown.retirement_journal(row)
+                        journal = unit_retirement.retirement_journal(row)
                     else:
                         row = case.move_to_other_machine()
                         journal = case.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
@@ -1545,7 +1545,7 @@ class RetireUnitTests(RetireUnitFixture):
                         case.pane_world.locations["w1:p1"]["label"] = other.name
                         pane_record.write("alpha", observed)
 
-                    def replace_after_cleanup(unit: shutdown.RetiringUnit, checked: shutdown.RetirementCheck, *,
+                    def replace_after_cleanup(unit: unit_retirement.RetiringUnit, checked: shutdown.RetirementCheck, *,
                                          close_tabs: Callable[[], str], settings: conf.ConfigRead) -> list[str]:
                         result = remove(unit, checked, close_tabs=close_tabs, settings=settings)
                         case.assertEqual(result, [])
@@ -1838,7 +1838,7 @@ fi
                                 _ = git(case.checkout, "update-ref", ref, moved, tip)
                         return case.fake_run(argv, cwd=cwd, settings=settings)
 
-                    with mock.patch.object(shutdown, "retirement_run", side_effect=move_during_read):
+                    with mock.patch.object(unit_retirement, "retirement_run", side_effect=move_during_read):
                         status, output = case.retire()
                     self.assertEqual(status, 0, output)
                     self.assertIn("Checkout cleanup is incomplete:", output)
@@ -1878,7 +1878,7 @@ fi
                             removed = True
                         return result
 
-                    with mock.patch.object(shutdown, "retirement_run", side_effect=remove_after_advertisement):
+                    with mock.patch.object(unit_retirement, "retirement_run", side_effect=remove_after_advertisement):
                         status, output = case.retire()
                     self.assertEqual(status, 1, output)
                     self.assertIn(f"couldn't find remote ref {branch}", output)
