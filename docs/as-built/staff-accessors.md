@@ -40,6 +40,11 @@ The JSON row of a holder has the integer `delivery_generation`. The staff writer
 The first holder gets 1. The number grows by 1 when the duty moves, or when the session, family, account home, machine or exit state of the holder changes.
 Other changes keep the number. A row without a delivery duty has no `delivery_generation`.
 
+`StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). No program writes it yet.
+An absent field means `send.py`. The value `cargo-courier` means that cargo-courier owns the mail for `staff:<id>` of that row.
+Another value gives `UnknownMailboxOwner`, and `session_send.send_argv` then refuses each send that cargo-courier could take, and names the row.
+The lock check in `send.py` comes before the first row gets the field. It covers the sends with an option that only `send.py` accepts.
+
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
 Alerts with a console fallback go to the staff row in `console.conf` under `owner.default` when the duty has no holder.
 The fallback message names the missing duty and gives the `agents duty move` command.
@@ -476,6 +481,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/message/roster.py` | read | initial_snapshot, runtime_id, supplied_snapshot |
 | `scripts/message/send.py` | write | Resolves recipients and checks receipts. Reserves, starts, and settles test deliveries through the staff authority. |
 | `scripts/message/send_test_support.py` | write | The fixture supplies staff snapshots, publishes a test owner, and checks delivery receipts in a private staff file. |
+| `scripts/message/session_send.py` | read | local_recipient, MailboxOwner, UnknownMailboxOwner and UnresolvedStaffName select the sender program for a staff recipient. |
 | `scripts/message/sessions.py` | read | current_session_target |
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
