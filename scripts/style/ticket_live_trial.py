@@ -35,6 +35,9 @@ BINARY = "cargo-style"
 LIBRARY = "libcargo_style_ticket.so"
 DATABASE = Path("state/cargo-liner/ledger.sqlite")
 REPOS = ("cargo-liner", "nate_style", "hanadocs")
+# Publication checks refuse a mount below a managed root. This path is below no managed root.
+INSIDE = Path("/tmp/trial")
+PUBLICATION = Path(".local/state/build-publication")
 
 
 @dataclass(frozen=True)
@@ -209,18 +212,19 @@ def box(folder: Path, *, source: bool = False, objects: bool = False) -> list[st
     args = ["bwrap", "--die-with-parent", "--unshare-all", "--unshare-net", "--ro-bind", "/", "/"]
     for path in ("/home", "/session", "/build", "/tmp", "/var", "/run/user", "/run/dbus"):
         args.extend(["--tmpfs", path])
-    args.extend(["--dev", "/dev", "--proc", "/proc", "--bind", str(folder), str(folder),
-                 "--ro-bind", str(folder / "home"), str(home), "--chdir", str(folder),
+    args.extend(["--dev", "/dev", "--proc", "/proc", "--bind", str(folder), str(INSIDE),
+                 "--ro-bind", str(folder / "home"), str(home),
+                 "--bind", str(folder / "publication"), str(home / PUBLICATION), "--chdir", str(INSIDE),
                  "--ro-bind", str(Path(__file__).resolve()), "/tmp/trial.py", "--clearenv"])
     if source:
         args.extend(["--ro-bind", str(home / ".local/state/style/cargo-liner"), "/tmp/source"])
     if objects:
         for repo in REPOS:
-            args.extend(["--ro-bind", str(home / "rust" / repo / ".git/objects"), str(folder / f"{repo}.git/objects")])
-    env = dict(HOME=str(home), TMPDIR=str(folder), LANG="C.UTF-8", PYTHONDONTWRITEBYTECODE="1",
-               PATH=f"{folder}/bin:/etc/profiles/per-user/{home.name}/bin:/run/current-system/sw/bin",
-               STYLE_READER_BINARY=str(folder / "bin" / BINARY), STYLE_LEDGER_STATE_DIR=str(folder / "state"),
-               STAFF_FILE=str(folder / "staff.json"), XDG_CACHE_HOME=str(folder / "cache"),
+            args.extend(["--ro-bind", str(home / "rust" / repo / ".git/objects"), str(INSIDE / f"{repo}.git/objects")])
+    env = dict(HOME=str(home), TMPDIR=str(INSIDE), LANG="C.UTF-8", PYTHONDONTWRITEBYTECODE="1",
+               PATH=f"{INSIDE}/bin:/etc/profiles/per-user/{home.name}/bin:/run/current-system/sw/bin",
+               STYLE_READER_BINARY=str(INSIDE / "bin" / BINARY), STYLE_LEDGER_STATE_DIR=str(INSIDE / "state"),
+               STAFF_FILE=str(INSIDE / "staff.json"), XDG_CACHE_HOME=str(INSIDE / "cache"),
                CLAUDE_PYTHON=shutil.which("python3") or "python3")
     for key, value in env.items():
         args.extend(["--setenv", key, value])
@@ -244,9 +248,8 @@ def prepare(folder: Path, pair: Pair, live: bool) -> None:
     from scripts.production.gate import export_tree
 
     home = folder / "home"
-    for name in ("home/.local/state", "home/.claude", "bin", "publication", "state/cargo-liner", "board"):
+    for name in (f"home/{PUBLICATION}", "home/.claude", "bin", "publication", "state/cargo-liner", "board"):
         (folder / name).mkdir(parents=True)
-    (home / ".local/state/build-publication").symlink_to(folder / "publication")
     checkout = home / ".claude" if live else folder / "checkout"
     checkout.mkdir(exist_ok=True)
     export_tree(ROOT, pair.python, checkout)
@@ -558,7 +561,9 @@ def live_pass(writer: str, following: str) -> None:
         staff = staff.replace(str(Path.home() / directory) + "/", str(Path.cwd() / directory) + "/")
     _ = Path("staff.json").write_text(staff)
     os.environ.update(GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
-                      GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+                      GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_EMAIL="fixture@example.invalid",
+                      # One time for all passes gives a source snapshot the same commit ID in each pass.
+                      GIT_AUTHOR_DATE=Path("stamp").read_text(), GIT_COMMITTER_DATE=Path("stamp").read_text())
     setup_claims()
     with patch.object(style_ledger, "_now", return_value=Path("stamp").read_text()):
         records = release(writer, following) + selection(UNIT, TREE, PLAN, "crates/cargo-port/src/main.rs")
@@ -592,8 +597,8 @@ def digest(path: Path) -> str:
 
 def passes(repo: Path | None) -> None:
     # The test fixture changes HOME, but the sandbox mounts publication under the account home.
-    published = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/build-publication"
-    assert published.resolve() == Path.cwd() / "publication"
+    published = Path(pwd.getpwuid(os.getuid()).pw_dir) / PUBLICATION
+    assert published.resolve() == published and published.samefile("publication")
     _ = Path("stamp").write_text(time.strftime("%Y-%m-%dT%H:%M:%S.000000+00:00", time.gmtime()))
     original = baseline()
     initial_hash = digest(DATABASE) if repo else ""
@@ -635,8 +640,11 @@ def passes(repo: Path | None) -> None:
             assert digest(DATABASE) == initial_hash
         if index > 1:
             compare(first, current)
-        for name in ("rust", "worktrees", "run", "cache", "publication"):
+        for name in ("rust", "worktrees", "run", "cache"):
             shutil.rmtree(name)
+        # The publication folder is a mount source. Remove only its contents.
+        for state in Path("publication").iterdir():
+            shutil.rmtree(state)
         read, written = sandbox_bytes()
         print("Baseline" if index == 1 else "Equal", "seconds", time.monotonic() - started,
               "read", read - before[0], "written", written - before[1], flush=True)
@@ -779,7 +787,9 @@ def execute(pair: Pair, live: bool, result: Path) -> int:
         return 0
     finally:
         read, written = traffic(meter.path, devices)
-        summary = f"{status}. Read {read} bytes. Wrote {written} bytes. Seconds {time.monotonic()-start:.3f}"
+        peak = int((scope / "memory.peak").read_text())
+        summary = (f"{status}. Read {read} bytes. Wrote {written} bytes. "
+                   f"Peak memory {peak} bytes. Seconds {time.monotonic()-start:.3f}")
         print(summary, flush=True)
         if live:
             write_text_atomic(result, f"{pair}\n{summary}\n")
