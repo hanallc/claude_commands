@@ -111,9 +111,14 @@ class Duty(StrEnum):
     KEPT_BRANCHES = "kept-branches"
     # The showrunner whose name fills the agent values of push text examples (List 3021).
     SAMPLE_ALERT_MESSAGE_AGENT = "sample-alert-message-agent"
+    # The unit that delivers urgent messages to each family (List 6211).
+    CLAUDE_DELIVERY = "claude-delivery"
+    CODEX_DELIVERY = "codex-delivery"
 
 
 SHOWRUNNER_DUTIES = frozenset((Duty.SAMPLE_ALERT_MESSAGE_AGENT,))
+# The holder of a delivery duty runs on the family that it delivers to.
+DELIVERY_FAMILY: Mapping[Duty, NativeFamily] = {Duty.CLAUDE_DELIVERY: "claude", Duty.CODEX_DELIVERY: "codex"}
 
 
 @dataclass(frozen=True)
@@ -789,6 +794,20 @@ def _read_ownership(fields: Mapping[str, object]) -> RecordedOwnership | LegacyO
 
 
 @dataclass(frozen=True)
+class NoDeliveryGeneration:
+    """The member holds no delivery duty."""
+
+
+def _read_delivery_generation(fields: Mapping[str, object], name: str) -> int | NoDeliveryGeneration:
+    if "delivery_generation" not in fields:
+        return NoDeliveryGeneration()
+    generation = fields["delivery_generation"]
+    if type(generation) is not int or generation < 1:
+        raise StaffUnreadable(f"{name}: delivery_generation must be an integer of 1 or more")
+    return generation
+
+
+@dataclass(frozen=True)
 class OwnerReceipt:
     staff_id: StaffId
     native_session: StaffId
@@ -996,6 +1015,8 @@ class StaffRow:
     code_mode: CodeMode | NoCodeMode = field(default_factory=NoCodeMode, kw_only=True)
     duties: tuple[Duty, ...] = field(default=(), kw_only=True)
     unknown_duties: tuple[str, ...] = field(default=(), kw_only=True)
+    # Only _publish_delivery_generations gives this number to a row.
+    delivery_generation: int | NoDeliveryGeneration = field(default_factory=NoDeliveryGeneration, kw_only=True)
     former_names: tuple[str, ...] = field(default=(), kw_only=True)
     ownership: RecordedOwnership | LegacyOwnership = field(default_factory=LegacyOwnership, kw_only=True)
     owner_receipts: tuple[OwnerReceipt, ...] = field(default=(), kw_only=True)
@@ -1086,6 +1107,8 @@ class StaffRow:
             value["code_mode"] = True
         if self.duties or self.unknown_duties:
             value["duties"] = [*(duty.value for duty in self.duties), *self.unknown_duties]
+        if isinstance(self.delivery_generation, int):
+            value["delivery_generation"] = self.delivery_generation
         if self.former_names:
             value["former_names"] = list(self.former_names)
         if isinstance(self.ownership, RecordedOwnership):
@@ -1122,7 +1145,7 @@ class StaffRow:
         parsed_home = SessionHome(Path(home)) if isinstance(home, str) and Path(home).is_absolute() else HomeUnknown()
         known_fields = {"id", "kind", "name", "parent", "current_session", "worktree", "doc", "paused", "exited", "run", "unit_type"}
         known_fields.update(("top_item", "top_item_revision", "priority_generation", "resume_pending", "former_names"))
-        known_fields.add("duties")
+        known_fields.update(("duties", "delivery_generation"))
         raw_duties = fields.get("duties", [])
         if not isinstance(raw_duties, list):
             raise StaffUnreadable(f"{name}: duties must be a list")
@@ -1216,6 +1239,7 @@ class StaffRow:
                    if "resume_pending" in fields else NoPendingResume(),
                    clone_of=clone_of, showrunner_log=showrunner_log, code_mode=code_mode,
                    duties=tuple(duties), unknown_duties=tuple(unknown_duties),
+                   delivery_generation=_read_delivery_generation(fields, name),
                    ownership=ownership, owner_receipts=receipts, job_binding=binding, delivery_receipts=deliveries,
                    delivery_settlements=settlements, pending_deliveries=pending_deliveries,
                    former_names=tuple(checked.get("former_names", ())), unknown_fields=_unknown_fields(fields, known_fields))
@@ -3433,6 +3457,37 @@ def _recover_previous_session(row: StaffRow, membership: StaffSnapshot) -> None:
         _request_unread(row.id, row.current_session, owner.host)
 
 
+def _delivery_owner(row: StaffRow) -> tuple[object, ...]:
+    """The facts that an earlier delivery process of this holder used."""
+    return (row.current_session, _profile_registry().member_family(row), row.home, member_machine(row),
+            isinstance(row.exited, Exited))
+
+
+def _require_kept_delivery_family(previous: StaffRow, row: StaffRow) -> None:
+    """Refuse each staff write that moves a holder to another family. An earlier fault does not stop other writes."""
+    family = _profile_registry().member_family(row)
+    if previous.id == row.id and _profile_registry().member_family(previous) != family:
+        for lock in delivery_locks(row, leaving_for=family):
+            raise StaffRefused(lock.refusal)
+
+
+def _publish_delivery_generations(original: Sequence[StaffRow], proposed: list[StaffRow]) -> None:
+    """Give a delivery holder a new number when its owner facts change. A duty never gets the same number again."""
+    for index, row in enumerate(proposed):
+        generation: int | NoDeliveryGeneration = NoDeliveryGeneration()
+        duty = next((value for value in row.duties if value in DELIVERY_FAMILY), None)
+        if duty is not None:
+            previous = next((member for member in original if duty in member.duties), row)
+            _require_kept_delivery_family(previous, row)
+            generation = previous.delivery_generation
+            if not isinstance(generation, int):
+                generation = 1
+            elif previous.id != row.id or _delivery_owner(previous) != _delivery_owner(row):
+                generation += 1
+        if row.delivery_generation != generation:
+            proposed[index] = replace(row, delivery_generation=generation)
+
+
 def _staff_transaction(
         edit: Callable[[list[StaffRow], set[StaffId], dict[StaffId, RetirementCleanupReceipt],
                         dict[PriorityRequestKey, PriorityRequestOutcome]], _Result],
@@ -3465,6 +3520,10 @@ def _staff_transaction(
                 if prior_publication != receipt:
                     raise StaffRefused(f"{publication.operation}: staff publication was {prior_publication.outcome}")
             result = edit(proposed, pending, cleanup, proofs)
+            returned = proposed.index(result) if isinstance(result, StaffRow) and result in proposed else None
+            _publish_delivery_generations(original.all_rows, proposed)
+            if returned is not None:
+                result = cast(_Result, cast(object, proposed[returned]))
             for row in original.all_rows:
                 if not (row.duties or row.unknown_duties):
                     continue
@@ -5570,6 +5629,7 @@ class _ProfileRegistry(Protocol):
 
     def registry_path(self) -> Path: ...
     def registry_text(self, registry: Path | None = None) -> str: ...
+    def member_family(self, row: StaffRow) -> Literal["claude", "codex", "assigned"]: ...
     def member_profile_keys(self, record: StaffSnapshot, row: StaffRow) -> tuple[str, ...]: ...
     def showrunner_profile_read_keys(self, staff_id: str, named_key: str) -> tuple[str, ...]: ...
     def matches_profile_ownership(self, path: Path, transitions: Sequence[ProfileRowTransition], *, after: bool) -> bool: ...
@@ -7177,10 +7237,71 @@ class DutyMove(NamedTuple):
     destination: str
 
 
+def _duty_kinds(duty: Duty) -> tuple[Kind, ...]:
+    if duty in SHOWRUNNER_DUTIES:
+        return ("showrunner",)
+    return ("unit",) if duty in DELIVERY_FAMILY else ("unit", "showrunner", "producer")
+
+
+class DeliveryLock(NamedTuple):
+    """A delivery duty keeps its holder on one family, because mail of that family waits for the holder."""
+
+    name: str
+    duty: Duty
+
+    @property
+    def family(self) -> str:
+        return DELIVERY_FAMILY[self.duty].capitalize()
+
+    @property
+    def move_command(self) -> str:
+        return f"agents duty move {self.duty} --to STAFF"
+
+    @property
+    def refusal(self) -> str:
+        return (f"{self.name} delivers mail for {self.family}. Choose a {self.family} model, "
+                f"or move the duty first: {self.move_command}.")
+
+    @property
+    def left_out(self) -> str:
+        return (f"{self.name} stays on {self.family}, because it delivers mail for {self.family}. "
+                f"To change it, move the duty first: {self.move_command}.")
+
+    @property
+    def exited(self) -> str:
+        return (f"Urgent mail for {self.family} waits until {self.name} runs again or the duty moves: "
+                f"{self.move_command}.")
+
+
+def delivery_locks(row: StaffRow, *, leaving_for: str = "") -> tuple[DeliveryLock, ...]:
+    """The locks of a delivery holder. With a new family, only the locks that forbid it."""
+    return tuple(DeliveryLock(row.name, duty) for duty in row.duties
+                 if duty in DELIVERY_FAMILY and leaving_for not in ("assigned", DELIVERY_FAMILY[duty]))
+
+
+def _require_delivery_holder(row: StaffRow, duty: Duty) -> None:
+    """Refuse a holder that is not proved to run on the family of the duty."""
+    family = DELIVERY_FAMILY.get(duty)
+    if family is None:
+        return
+    actual = _profile_registry().member_family(row)
+    if actual != family:
+        reason = f"The family of {row.name} is unknown" if actual == "assigned" else f"{row.name} runs on {actual.capitalize()}"
+        raise StaffRefused(f"{reason}. {duty} needs a unit on {family.capitalize()}.")
+
+
 def can_take_duty(row: StaffRow, duties: Iterable[Duty] = ()) -> bool:
-    """Tell if the row can hold each duty. Only a showrunner holds a showrunner duty."""
-    kinds = ("showrunner",) if SHOWRUNNER_DUTIES.intersection(duties) else ("unit", "showrunner", "producer")
-    return row.kind in kinds and _current_staff_row(row) and not isinstance(row.exited, Exited)
+    """Tell if the row can hold each duty. A duty can limit the kind and the family of its holder."""
+    if row.kind not in ("unit", "showrunner", "producer") or not _current_staff_row(row) or isinstance(row.exited, Exited):
+        return False
+    try:
+        for duty in duties:
+            if row.kind not in _duty_kinds(duty):
+                return False
+            _require_delivery_holder(row, duty)
+    except StaffRefused:
+        return False
+    return True
 
 
 def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) -> DutyMove:
@@ -7202,9 +7323,12 @@ def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) ->
         record = StaffSnapshot(tuple(rows))
         old = duty_holder(record, duty)
         new = record.resolve_member_reference(to)
-        if not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new, (duty,)):
-            kinds = "showrunner" if duty in SHOWRUNNER_DUTIES else "unit, showrunner, or producer"
-            raise StaffRefused(f"{to}: choose an active {kinds} by staff ID or unique name")
+        kinds = _duty_kinds(duty)
+        if (not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new)
+                or new.kind not in kinds):
+            allowed = kinds[0] if len(kinds) == 1 else "unit, showrunner, or producer"
+            raise StaffRefused(f"{to}: choose an active {allowed} by staff ID or unique name")
+        _require_delivery_holder(new, duty)
         if expected_holder is not None:
             if not isinstance(old, StaffRow) or old.id != expected_holder:
                 raise StaffRefused(f"{duty}: the holder changed. Run the retirement again.")
@@ -7217,6 +7341,11 @@ def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) ->
         return DutyMove(old.name if isinstance(old, StaffRow) else "none", new.name)
 
     return _record_transaction(edit, report_unchanged=False)
+
+
+def without_duties(row: StaffRow) -> StaffRow:
+    """The row as the staff record has it after its duties move to other staff."""
+    return replace(row, duties=(), delivery_generation=NoDeliveryGeneration())
 
 
 def _require_known_retirement_duties(row: StaffRow) -> None:

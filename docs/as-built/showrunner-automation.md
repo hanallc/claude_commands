@@ -128,6 +128,8 @@ The command skips completed steps.
    The `## Source` section contains the local date, time, time zone, and the user's words.
 3. Record the brief or the switch to a plan with `production(<showrunner name>): add unit <unit> (<mode>)`.
    The switch to a plan uses an empty commit.
+   The unit must be stopped. The new session takes its staff row, and the brief conversation stays saved.
+   `add-unit-replaced-briefs/<unit>.session` in the Git directory names that conversation until the new session starts, for a retry.
    On a separate merge branch, the next merge pushes the local commit.
    On `main`, the command builds the commit on `origin/main` with only the requested paths.
    It pushes under the main push lock before it advances the live checkout.
@@ -1102,7 +1104,12 @@ The `.list-handoffs.json` index in the showrunner state folder names each List r
 Each List save updates the index under `.list-handoffs.lock` and writes it only when its content changes.
 Review handoffs read the index and load only the rows that hold a wanted key, so the status line does not watch every List row.
 The `.list-handoffs.stamps` file holds the stamp of each List folder at the last index update.
-A changed stamp means a write the index did not record (old code, a crash), and the next read rebuilds the index from all List rows.
+A changed stamp means a write that the index did not record (old code, a crash).
+The next status line read or Review build then rebuilds the index from all List rows under `.list-handoffs-rebuild.lock`.
+A List save does not wait for the scan of a rebuild. The rebuild keeps each row that a List save records during the scan.
+A page request reads the saved index without a check of the stamps, and it reads the opened List item from its own file.
+It starts no rebuild and waits for no index lock. An open item gets the new handoffs at the refresh after the next Review build.
+If a rebuild fails, the server log gives the reason, and the next Review build tries again.
 A reader does not create a missing index: it scans all List rows, and the next List save writes the index.
 The sequence is per machine, and the List's machine is the one source.
 The List for Go pushes is on natedev.
@@ -2100,6 +2107,8 @@ Copied pane marks do not select rows.
   The [configuration lifetime](agent-registry.md#configuration-lifetimes) keeps settings consistent across helper processes.
   Tests use private `MODELS_CONFIG_FILE`, `CODEX_CONFIG_FILE`, `CODEX_MODELS_CACHE_FILE`, and `CODEX_CATALOG_SYNC_STATE_FILE` paths.
 
+- A new start of a stopped Claude or Codex unit that keeps its conversation refuses before it changes a record or opens a session.
+  The refusal reads "UNIT is stopped and keeps its conversation. Run agents resume UNIT."
 - A re-run of `add_unit.py` must name its original mode; the mode comes from the commit subject, then the configured plan, then the stub.
 
 - `merge_checkpoint.py` accepts a Merge tests command only with status zero.

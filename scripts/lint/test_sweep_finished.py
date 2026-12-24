@@ -2237,6 +2237,34 @@ part_kind = target_leftovers.part_kind
 with patch.object(target_leftovers, "locked_leftover", side_effect=changed):
     raise SystemExit(sweep.main(["--unused-folders"]))
 """
+# A build changes each kind 1 and kind 2 part after the check, while the sweep holds no Cargo lock. The old mtimes stay.
+CHANGED_PART_PROOF = """
+import fcntl
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import target_leftovers
+from scripts.lint import sweep
+
+check = target_leftovers.locked_leftover
+
+def changed(path, cutoff, found=None):
+    part = check(path, cutoff, found)
+    assert not isinstance(part, str), part
+    with open(target_leftovers.part_profile(path) / ".cargo-lock") as cargo:
+        fcntl.flock(cargo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        output = path / "output"
+        times = output.stat()
+        output.write_text(output.read_text())
+        os.utime(output, ns=(times.st_atime_ns, times.st_mtime_ns))
+    return part
+
+with patch.object(target_leftovers, "locked_leftover", side_effect=changed):
+    raise SystemExit(sweep.main(["--unused-folders"]))
+"""
 # A wrong record says that an output with three parts to remove has none. Then the daily form of the sweep runs.
 WRONG_RECORD_PROOF = """
 from pathlib import Path
@@ -2289,7 +2317,7 @@ from scripts.mac_test import floor_claims
 read_reply = floor_claims.claim_reader_reply
 
 def local_reply(command, deadline):
-    assert command[-1] == "--serve", command
+    assert command[2:4] == ["--serve", "--host"], command
     return read_reply(command, deadline)
 
 with (patch.object(floor_claims, "claim_reader_reply", side_effect=local_reply),
@@ -2345,7 +2373,7 @@ def cargo_profile(profile: Path) -> dict[str, Path]:
 class LeftoverPartProofTests(unittest.TestCase):
     """L2828 e: the sweep removes kind 1 and kind 2 parts of an output in use, and nothing else."""
 
-    def run_sweep(self, mode: str) -> tuple[RemovalSandbox, dict[str, Path], dict[str, Path], str]:
+    def run_sweep(self, mode: str, program: str = LEFTOVER_PROOF) -> tuple[RemovalSandbox, dict[str, Path], dict[str, Path], str]:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-leftover-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
@@ -2363,7 +2391,7 @@ class LeftoverPartProofTests(unittest.TestCase):
         # A build in another process namespace holds this lock, so the process scan in the sandbox cannot see it.
         with open(held["deps"].parent / ".cargo-lock") as cargo:
             fcntl.flock(cargo, fcntl.LOCK_EX)
-            result = sandbox.python("-c", LEFTOVER_PROOF, str(LINUX_CHECKOUT))
+            result = sandbox.python("-c", program, str(LINUX_CHECKOUT))
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         listed = {PRIVATE / "live/debug/deps", PRIVATE / "live/debug/.fingerprint",
@@ -2398,6 +2426,14 @@ class LeftoverPartProofTests(unittest.TestCase):
             self.assertFalse(live[key].exists(), key)
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"leftover part"'), 3, records)
+        self.assertIn(", longest Cargo lock hold ", printed)
+
+    def test_a_part_that_changes_after_the_check_and_before_the_lock_stays(self) -> None:
+        """List 2901: the rule reads with no Cargo lock held, so a change until the lock keeps the part for the next run."""
+        _, live, _, printed = self.run_sweep("remove", CHANGED_PART_PROOF)
+        self.assertIn("; kept 3: a build changed the part, a sibling or a Cargo record after the check", printed)
+        for key in ("deps", "fingerprint", "older"):
+            self.assertEqual((live[key] / "output").read_text(), CANARY, key)
 
 
 BUILD_OUTPUT_PROOF = """

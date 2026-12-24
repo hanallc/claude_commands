@@ -1054,6 +1054,8 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
         else:
             _ = _message(row, review_hold.PAUSE_NOTICE)
         print(f"{row.name}: {'exited' if isinstance(held.exited, staff.Exited) else 'paused'}")
+        for lock in staff.delivery_locks(held) if isinstance(held.exited, staff.Exited) else ():
+            print(lock.exited)
     return code
 
 
@@ -4576,7 +4578,7 @@ def retire_showrunner_here(row: staff.StaffRow, *, duty_to: str | None = None) -
                 raise staff.StaffRefused(f"{row.name}: the showrunner changed before retirement")
             staff.require_showrunner_retirable(row, authority.rows)
             if staff.hand_over_retirement_duties(authority, row, duty_to):
-                row = replace(row, duties=())
+                row = staff.without_duties(row)
                 authority = staff.authority_snapshot()
             workers = authority.children(row.id, "worker")
             record = authority
@@ -4740,7 +4742,7 @@ def retire_showrunner(row: staff.StaffRow, *, duty_to: str | None = None) -> int
         require_showrunner_retirement_route(machine)
         with staff.slot_operation(row.id, row.name):
             if staff.hand_over_retirement_duties(record, row, duty_to):
-                row = replace(row, duties=())
+                row = staff.without_duties(row)
             save_showrunner_retirement(ForwardedShowrunnerRetirement(row))
             code = request_remote_showrunner_retirement(row.id, machine, ["_retire-showrunner"],
                                                         stdin=json.dumps(row.to_json()))
@@ -4974,7 +4976,7 @@ def retire_named_unit(name: str, *, duty_to: str | None = None) -> int:
                 return 0
             try:
                 if staff.hand_over_retirement_duties(record, row, duty_to):
-                    row = replace(row, duties=())
+                    row = staff.without_duties(row)
                     record = staff.authority_snapshot()
                 unit = retirement_find_unit(unit_production_name(row, record), str(row.id), record=record)
                 return retirement_retire(unit, settings=settings, record=record)
