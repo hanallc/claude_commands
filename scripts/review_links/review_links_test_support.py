@@ -423,6 +423,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "test_served_accounts_form_retries_pending_removal_after_reload",
             "test_accounts_http_shows_the_test_pin_cleanup_failure",
             "test_accounts_http_saves_and_cancels_a_queued_profile",
+            "test_accounts_http_queues_a_role_move_outside_the_pilot_registry",
             "test_accounts_http_preserves_pilot_data_when_the_queue_host_lacks_profile_read",
         )
         if worker_move or profile_form or self._testMethodName in (
@@ -430,7 +431,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "test_accounts_http_profile_actions_use_current_registry_after_reload",
             "test_accounts_http_recovers_the_published_family_switch_on_a_second_listener",
             "test_accounts_http_recovers_the_published_profile_on_a_second_listener",
-            "test_accounts_role_defaults_require_the_configured_pilot_registry",
+            "test_accounts_role_defaults_are_editable_on_both_registries",
             "test_accounts_capacity_preselects_the_picker_fallback",
             "test_accounts_retries_a_published_switch_before_fencing",
         ):

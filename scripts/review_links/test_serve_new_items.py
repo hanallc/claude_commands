@@ -1560,6 +1560,7 @@ addEventListener('DOMContentLoaded', async () => {
             ended.set()
             _ = fixture.doCleanups()
             self.assertEqual(reply.result(TEST_HANG_GUARD_SECS)[0], 202)
+        # The server also reads the state of the save before it writes the answer.
         self.assertEqual(set(waits), {0})
 
     def check_new_item_capture(self, *, width: int = 1440, zoom: bool = False, fallback: str | None = None) -> None:

@@ -440,6 +440,13 @@ The resumed session must do its other interrupted work again.
 A later group account selection applies to the next stop attempt.
 The batch writes its output to its move log.
 The supervisor needs a restart request; an exited child alone does not cause a restart.
+While Claude runs, the supervisor is the Bash of `scripts/lib/relaunch_wait.sh` with the pid of `relaunch.py run`.
+Python replaces itself with that Bash, which starts Claude as its direct child and waits.
+Its memory stays below `wait_memory_limit_kb` in `config/waits.conf`.
+When Claude ends with a restart request or a hold, Bash replaces itself with `relaunch.py run`, which reads it.
+Without them, Bash ends with the exit code of Claude.
+A failed start of Claude follows the same rule: a restart request or a hold still applies, because the next start can succeed.
+Claude gets the environment and the signal state of a start without this Bash.
 A saved launch keeps its conversation marks but cannot replace an explicit destination account.
 A failed unit stay observation names the unit by its full staff name.
 The batch marks progress ended in its final write.
@@ -1496,6 +1503,7 @@ A change in the recipient does not cancel a matching turn.
 Herdr requires one registered foreground agent and a recorded recipient for the same process.
 The registered agent must lead the foreground group or be a Claude child of the group leader.
 Herdr accepts the child only when its direct parent runs the package's resolved `scripts/lib/relaunch.py` with the `run` argument.
+The parent is Python, or the Bash of `scripts/lib/relaunch_wait.sh` with that same command after it (`scripts/lib/relaunch_command.py`).
 Herdr reads the live child and parent identities before and after it reads the parent command.
 Herdr reads the parent command again and refuses input if either identity or the command changes.
 Herdr limits the slash-command record lock to the remaining launch time.

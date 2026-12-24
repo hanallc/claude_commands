@@ -267,7 +267,8 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
     return dict(state="pending" if pending else "saved" if admitted else "preview", members=result_rows,
                 preview_id=preview_id, request_id=request_id or report["request_id"],
                 operation_id=report.get("operation_id", ""), source=report["source"],
-                revision=report["revision"], reason=report["reason"])
+                revision=report["revision"], reason=report["reason"],
+                actual_account=report.get("actual_account", ""), next_task=report.get("next_task", []))
 
 
 def _read_move_report(text: str) -> moves.ModelPreview:
@@ -508,9 +509,10 @@ def accounts_move_data() -> dict[str, object]:
                                 account=account, profile=profile.triple.value() if profile else "",
                                 role=role, role_label=member_role, source=profile.key if profile else "", override=override, revision=revision,
                                 family=family))
-        editable = pilot_registry and bool(value)
+        editable = bool(value) and (pilot_registry or bool(group))
         needs_capacity |= bool(group) and editable
-        role_defaults.append(dict(role=role, group=group, name=title, profile=value, editable=editable))
+        role_defaults.append(dict(role=role, group=group, name=title, profile=value, editable=editable,
+                                  live=not pilot_registry))
     needs_capacity |= bool(members)
     model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
                   if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
