@@ -15,7 +15,7 @@ from typing import Literal, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 
 from scripts.accounts.test_role_map import set_fixture_test_route
-from scripts.agents import member_account, pane_record, remote, restart, shutdown, shutdown_record, stop_resume
+from scripts.agents import code_mode, member_account, pane_record, remote, restart, shutdown, shutdown_record, stop_resume
 from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.lib import build_folders, conf, copy_record, models_registry, scratch, session_folder
 from scripts.lib.test_models_registry import write_registry
@@ -102,11 +102,12 @@ class CloneCommandTests(StaffTestCase):
     def source(self, kind: Literal["claude", "codex"], home: Path, args: list[str], *,
                footer: str = "", clone_home: Path | None = None, implicit_account: bool = False,
                clone_uses_explicit_account: bool = False, identity: str = SOURCE,
-               fork_identity: str = FORK, fork_options: tuple[str, ...] = (), started: str = "source-start") -> None:
+               fork_identity: str = FORK, fork_options: tuple[str, ...] = (), started: str = "source-start",
+               environment: dict[str, str] | None = None) -> None:
         key = "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME"
         account = {"HOME": str(home.parent)} if implicit_account else {key: str(home)}
         clone_account = {key: str(clone_home or home)} if clone_home or clone_uses_explicit_account else account
-        origin = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), started, {**account, "STAFF_ID": SOURCE})
+        origin = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), started, {**account, "STAFF_ID": SOURCE, **(environment or {})})
         fork = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(fork_identity), "fork-start", clone_account)
 
         def foreground_launch(pane: str, _kind: str) -> herdr.ForegroundLaunch:
@@ -554,6 +555,14 @@ class CloneCommandTests(StaffTestCase):
         selected = member_account.resume_account("claude", new)
         self.assertEqual(getattr(selected, "dir", None), home)
         cast(Mock, self.publication).assert_called_once()
+
+    def test_a_claude_clone_keeps_the_code_mode_of_its_source(self) -> None:
+        home = self.clone_scratch / ".claude4"
+        self.source("claude", home, ["claude"], footer="Opus 4.8 high", environment={code_mode.CODE_MODE_ENV: "1"})
+        with patch.object(code_mode, "ensure_launch") as prepared:
+            self.assertEqual(shutdown.main(["clone", "alpha", "alpha-copy"]), 0)
+        prepared.assert_called_once()
+        self.assertEqual(self.launched_environment().env[code_mode.CODE_MODE_ENV], "1")
 
     def test_codex_clone_forks_the_native_id_with_current_settings_and_a_separate_row(self) -> None:
         home = self.clone_scratch / ".codex4"
