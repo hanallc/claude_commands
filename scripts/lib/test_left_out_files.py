@@ -10,6 +10,7 @@ import tempfile
 from typing import override
 import unittest
 
+from scripts.build_queue.admission_code import ADMISSION_CODE_PATHS
 from scripts.lib.helper_tree_test_support import LeftOutFiles, SOURCE, TRAP_ROOT, VERIFY_HELPERS, copy_helpers, helper_files, with_imports
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -73,6 +74,11 @@ class LeftOutFilesTests(unittest.TestCase):
 
     def test_a_read_of_the_text_fails(self) -> None:
         self.assert_names(self.result(lambda: (self.installed / SHELL).read_text()), SHELL)
+
+    def test_the_doc_list_names_each_file_of_the_admission_code_version(self) -> None:
+        # The queue client reads each of these files by path, so an import alone does not keep them in the copy.
+        listed = DOC_LIST.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([], sorted({f"scripts/{name}" for name in ADMISSION_CODE_PATHS}.difference(listed)), f"Add to {DOC_LIST}.")
 
     def test_the_doc_list_names_each_program_that_a_shell_program_opens_by_path(self) -> None:
         # Without its line, such a program is in the copy only while another program imports it.
