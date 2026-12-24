@@ -34,6 +34,7 @@ from scripts.lint.memory_test_support import copy_config_file_fixture, write_con
 from scripts.accounts import accounts, moves, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
 from scripts.accounts import test_refusal_watch as fixtures
 from scripts.production import fake_unit_host, showrunners, staff
+from scripts.mac_test.mac_ssh_test_support import real_exit_codes
 from scripts.message import sessions as reader_sessions
 from scripts.agents.remote import local_machine
 from scripts.production.staff_test_support import (
@@ -59,7 +60,7 @@ from scripts.lib import conf, limit_stops, process_supervisor, script_prompts
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.notify.push_texts import user_send_argv
 from scripts.maintenance.settings import settings
-from scripts.whoami import agent_accounts
+from scripts.whoami import account as whoami_account, agent_accounts
 NOW = fixtures.NOW
 
 
@@ -187,6 +188,65 @@ class QualifiedRecoveryTests(StaffTestCase):
                                                        to=None)
                     else:
                         resume.assert_not_called()
+
+    def test_live_unit_recovers_on_the_program_and_account_of_its_row(self) -> None:
+        parent = fixture_member("showrunner", name="fixture-live-parent")
+        absent = session_staff.LabeledProductions({}, members={parent.name: ("claude-unit", "codex-unit")})
+        cases: tuple[tuple[staff.NativeFamily, str, str | None], ...] = (
+            ("claude", "claude2", "claude2"), ("codex", "codex1", None))
+        for family, account, target in cases:
+            row = fixture_member("unit", name=f"{family}-unit", parent=parent.id,
+                                 worktree=staff.PresentWorktree("natedev", self.root / family))
+            if family == "codex":
+                record = staff.snapshot()
+                row = replace(row, ownership=staff.RecordedOwnership(1, family, "natedev"))
+                write_text_atomic(self.staff_file, replace(
+                    record, rows=tuple(row if member.id == row.id else member for member in record.rows)).encode())
+            with (self.subTest(family=family),
+                  patch.object(unit_watchdog, "local_machine", return_value="natedev"),
+                  patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(accounts, "role_account",
+                               return_value=accounts.NamedAccount("claude2", self.root / ".claude2")),
+                  patch.object(pane_record, "launch_for_session", return_value={"ended": False}),
+                  patch.object(unit_watchdog, "_fresh_units", return_value=absent),
+                  patch.object(accounts, "exhausted_account", return_value=accounts.AccountHasQuota()) as quota,
+                  patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()) as codex_liveness,
+                  patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()) as claude_liveness,
+                  patch.object(stop_resume, "resume", return_value=stop_results.ClaudeUp(
+                      row.current_session, "w1:p1", account)) as resume):
+                source = sources()[parent.name, row.name]
+                assert isinstance(source, unit_watchdog.RecoverySource)
+                self.assertEqual((source.family, source.label, source.generation), (family, account, 0))
+                self.assertEqual(restart(source.label, row.id, row.id), "")
+                self.assertEqual(quota.call_args.args[0], account)
+                resume.assert_called_once_with(row.current_session, why=unit_watchdog.RECOVERY_REASON, to=target)
+                self.assertEqual((codex_liveness.called, claude_liveness.called), (family == "codex", family == "claude"))
+                if family == "codex":
+                    codex_liveness.return_value = herdr.LiveConversation("codex", (123,))
+                    self.assertEqual(restart(source.label, row.id, row.id), "")
+                    resume.assert_called_once()
+                    self.check_live_codex_account(parent.name, source, account)
+
+    def check_live_codex_account(self, production: str, source: unit_watchdog.RecoverySource, account: str) -> None:
+        """A recovered Codex unit reports the account of its process."""
+        unit = source.session["unit"]
+        pane = session_staff.LabeledSession(
+            unit, session_staff.ClaudeNotRunning(), herdr.HerdrPlace("agents", "w1:p1"),
+            process=session_staff.ProvedCodexPaneProcess(123, "codex"),
+            identity=session_staff.LiveSession(source.session["session_id"]))
+        home = self.root / f".{account}"
+        with (patch.object(unit_watchdog, "_fresh_units", return_value=session_staff.LabeledProductions(
+                  {production: {unit: pane}}, members={production: (unit,)})) as live,
+              patch.object(whoami_account, "process_codex_home",
+                           return_value=whoami_account.ProcessCodexHome(home)),
+              patch.object(accounts, "codex_home_label", return_value=account) as label):
+            observations = unit_watchdog._recovery_observations  # pyright: ignore[reportPrivateUsage]
+            token = observations.set(live)
+            try:
+                self.assertEqual(unit_watchdog._live_account(production, unit, source), account)  # pyright: ignore[reportPrivateUsage]
+                label.assert_called_once_with(home)
+            finally:
+                observations.reset(token)
 
     def test_watchdog_restarts_after_an_unusable_claim_expires(self) -> None:
         groups = checked_groups_file(role_map.groups_file())
@@ -525,10 +585,10 @@ class QualifiedRecoveryTests(StaffTestCase):
         first_delivery = f"{prefix}-notice-1"
         options = send.parse(["--announcement", "--from", parent.name, "--to", f"staff:{director.id}",
                               "--delivery-id", first_delivery, "--text", "Fixture notice"])
-        with (patch.object(send, "STATE", self.root / "message"),
+        with (real_exit_codes(), patch.object(send, "STATE", self.root / "message"),
               patch.object(send, "machine", return_value="natedev"),
               patch.object(roster, "roster", return_value=visible(first.current_session, "natedev")),
-              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED),
+              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.ATTACHED),
               patch.object(codex_daemon, "queue", side_effect=queue),
               patch.object(herdr, "Herdr", return_value=world),
               patch.object(pane_reader, "native_process", side_effect=world.native_process),
@@ -670,7 +730,7 @@ class QualifiedRecoveryTests(StaffTestCase):
         with (patch.object(send, "STATE", self.root / "message"),
               patch.object(send, "machine", return_value="natedev"),
               patch.object(roster, "roster", return_value=visible(first.current_session)) as observed,
-              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED),
+              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.ATTACHED),
               patch.object(codex_daemon, "queue", side_effect=queue)):
             with patch.object(staff, "mark_delivery_proof", side_effect=lose_proof):
                 result = send.send(options)
@@ -968,7 +1028,7 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertEqual(unit_watchdog._read_state(), {})  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(len(self.commands), 3)
 
-    def test_live_outages_keep_the_failure_ids_for_both_accounts(self) -> None:
+    def test_live_outages_keep_the_failure_ids_of_both_sessions(self) -> None:
         active_ids: dict[str, str] = {}
         for name, account_label in (("alpha", "claude3"), ("beta", "claude4")):
             _ = self.add_unit(name)
@@ -983,8 +1043,8 @@ class UnitWatchdogTests(unittest.TestCase):
         _ = self.pass_at(2)
         _ = self.pass_at(3)
         self.assertEqual(unit_watchdog._read_state(), {})  # pyright: ignore[reportPrivateUsage]
-        for name, account_label in (("alpha", "claude3"), ("beta", "claude4")):
-            failure = shutdown_failures.active(name, account_label)
+        for name in ("alpha", "beta"):
+            failure = shutdown_failures.active(name)
             self.assertIsInstance(failure, shutdown_failures.ActiveRestartFailure)
             assert isinstance(failure, shutdown_failures.ActiveRestartFailure)
             self.assertEqual(failure.id, active_ids[name])
@@ -1010,7 +1070,7 @@ class UnitWatchdogTests(unittest.TestCase):
               patch.object(send, "run", return_value=(0, "pushover: sent\n", "")) as channel,
               patch.object(send, "now", return_value=NOW) as send_clock):
             self.assertTrue(stop_resume.send_restart_failure("alpha", notice))
-            first = shutdown_failures.active("alpha", "claude4")
+            first = shutdown_failures.active("alpha")
             self.assertIsInstance(first, shutdown_failures.ActiveRestartFailure)
             assert isinstance(first, shutdown_failures.ActiveRestartFailure)
             _ = self.pass_at(0)
@@ -1028,7 +1088,7 @@ class UnitWatchdogTests(unittest.TestCase):
             self.assertEqual(unit_watchdog._read_state(), {})  # pyright: ignore[reportPrivateUsage]
             send_clock.return_value = NOW + timedelta(minutes=window + 60)
             self.assertTrue(stop_resume.send_restart_failure("alpha", {**notice, "generation": "manual"}))
-            self.assertEqual(shutdown_failures.active("alpha", "claude4"), first)
+            self.assertEqual(shutdown_failures.active("alpha"), first)
         self.assertEqual(outcomes, ["sent"])
         channel.assert_called_once()
 
@@ -1324,6 +1384,19 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude4", "--only", "alpha"]])
         self.assertEqual({item["sessionId"] for item in self.fixture.live}, {"alpha"})
         self.assertEqual(unit_watchdog._read_state(), {})  # pyright: ignore[reportPrivateUsage]
+
+    def test_crashed_unit_waits_while_its_account_has_no_quota(self) -> None:
+        _ = self.add_unit("alpha")
+        self.die("alpha")
+        empty = accounts.ExhaustedAccount("claude4", NOW + timedelta(days=1))
+        with patch.object(accounts, "exhausted_account", return_value=empty) as read:
+            for minute in (0, 2, 4):
+                _ = self.pass_at(minute)
+            self.assertEqual(self.commands, [])
+            self.assertEqual(read.call_args.args[0], "claude4")
+        for minute in (6, 8, 10):
+            _ = self.pass_at(minute)
+        self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude4", "--only", "alpha"]])
 
     def test_newest_ended_launch_keeps_a_unit_down_and_removes_its_outage(self) -> None:
         _ = self.add_unit("alpha")
@@ -1691,7 +1764,7 @@ class UnitWatchdogTests(unittest.TestCase):
         state, result = self.finished_recovery()
         checks: list[str] = []
 
-        def confirm(_doc: Path, _unit: str) -> str:
+        def confirm(_production: str, _unit: str, _source: unit_watchdog.RecoverySource) -> str:
             checks.append("checked")
             self.assertEqual(result.read_text(), '"fixture evidence"')
             self.assertEqual(unit_watchdog._read_state(), state)  # pyright: ignore[reportPrivateUsage]
@@ -1709,7 +1782,7 @@ class UnitWatchdogTests(unittest.TestCase):
         state, result = self.finished_recovery()
         checks: list[str] = []
 
-        def confirm(_doc: Path, _unit: str) -> str:
+        def confirm(_production: str, _unit: str, _source: unit_watchdog.RecoverySource) -> str:
             checks.append("checked")
             self.assertEqual(result.read_text(), '"fixture evidence"')
             return ""
@@ -1933,10 +2006,10 @@ class UnitWatchdogTests(unittest.TestCase):
             self.assertEqual(text.message, "Action: In the natedev session, run: /agents resume alpha --to claude3")
             _ = self.pass_at(4, exited=unit_watchdog.ExitRecovery("alpha", {**notice, "generation": "later"}))
             push.assert_called_once()
-            first = shutdown_failures.active("alpha", "claude3")
+            first = shutdown_failures.active("alpha")
             self.assertIsInstance(first, shutdown_failures.ActiveRestartFailure)
             assert isinstance(first, shutdown_failures.ActiveRestartFailure)
-            shutdown_failures.close("alpha", "claude3", first.id)
+            shutdown_failures.close("alpha", first.id)
             _ = self.pass_at(5, exited=unit_watchdog.ExitRecovery("alpha", {**notice, "generation": "new-failure"}))
             self.assertEqual(push.call_count, 2)
             _text, new_key = cast(tuple[RenderedPush, str], push.call_args.args)
@@ -1949,14 +2022,15 @@ class UnitWatchdogTests(unittest.TestCase):
         self.refused.add("claude4")
         first = shutdown_failures.prepare(identity, unit_watchdog.RestartFailureNotice(
             account="claude3", generation="first", session=identity, reference=identity))
-        second = shutdown_failures.prepare(identity, unit_watchdog.RestartFailureNotice(
-            account="claude4", generation="second", session=identity, reference=identity))
-        first_id, second_id = first.get("failure_id", ""), second.get("failure_id", "")
         with (patch.object(stop_resume, "_send_move_push", return_value=True) as push,
               patch.object(unit_watchdog, "_code_revision", return_value="fixture")):
             _ = self.pass_at(0, exited=unit_watchdog.ExitRecovery(identity, first))
             _ = self.pass_at(1)
             push.assert_called_once()
+            shutdown_failures.close(identity, first.get("failure_id", ""))
+            second = shutdown_failures.prepare(identity, unit_watchdog.RestartFailureNotice(
+                account="claude4", generation="second", session=identity, reference=identity))
+            first_id, second_id = first.get("failure_id", ""), second.get("failure_id", "")
             _ = self.pass_at(2, exited=unit_watchdog.ExitRecovery(identity, second))
             self.assertEqual(push.call_count, 2)
             state = unit_watchdog._read_state()  # pyright: ignore[reportPrivateUsage]
@@ -1980,7 +2054,7 @@ class UnitWatchdogTests(unittest.TestCase):
                   patch.object(stop_resume, "_detach") as detach):
                 stop_resume.observe_restart_stay(identity, identity, "claude")
             detach.assert_not_called()
-            self.assertEqual(shutdown_failures.active(identity, "claude4"), shutdown_failures.NoActiveRestartFailure())
+            self.assertEqual(shutdown_failures.active(identity), shutdown_failures.NoActiveRestartFailure())
             self.die(identity)
             _ = self.pass_at(3, exited=unit_watchdog.ExitRecovery(identity, second))
 
@@ -2023,7 +2097,7 @@ class UnitWatchdogTests(unittest.TestCase):
         notice = shutdown_failures.prepare(identity, unit_watchdog.RestartFailureNotice(
             account=label, generation="closed", session=identity, reference=identity))
         assert "failure_id" in notice
-        shutdown_failures.close(identity, label, notice["failure_id"])
+        shutdown_failures.close(identity, notice["failure_id"])
         exited = unit_watchdog.ExitRecovery(identity, notice)
 
         with patch.object(stop_resume, "_send_move_push", return_value=True) as push:
@@ -2036,7 +2110,7 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertTrue(any("fixture refused; retry from" in line for line in lines))
         push.assert_not_called()
 
-    def test_failed_recovery_attempts_both_pending_notices_and_keeps_failed_delivery(self) -> None:
+    def test_failed_recovery_keeps_one_pending_notice_until_its_delivery(self) -> None:
         identity = "alpha"
         _ = self.add_unit(identity)
         self.die(identity)
@@ -2048,27 +2122,25 @@ class UnitWatchdogTests(unittest.TestCase):
             account="claude3", generation="first", session=identity, reference=identity, delivered=False))
         second = shutdown_failures.prepare(identity, unit_watchdog.RestartFailureNotice(
             account="claude4", generation="second", session=identity, reference=identity))
-        first_id, second_id = first.get("failure_id", ""), second.get("failure_id", "")
+        failure_id = first.get("failure_id", "")
+        self.assertEqual(second.get("failure_id"), failure_id)
         saved = unit_watchdog._read_state()[identity]  # pyright: ignore[reportPrivateUsage]
         path = self.home / ".local/state/accounts/unit_watchdog.json"
         write_text_atomic(path, json.dumps({identity: {**saved, "restart_notice": first}}))
-        with patch.object(stop_resume, "_send_move_push", side_effect=[False, True, True]) as push:
+        with patch.object(stop_resume, "_send_move_push", side_effect=[False, True]) as push:
             _ = self.pass_at(2, exited=unit_watchdog.ExitRecovery(identity, second))
             push.assert_not_called()
             self.finish_jobs = True
             _ = self.pass_at(3)
-            keys = [cast(tuple[RenderedPush, str], attempt.args)[1] for attempt in push.call_args_list]
-            self.assertEqual(keys, [f"resume-ended:{first_id}", f"resume-ended:{second_id}"])
+            push.assert_called_once()
             outage = unit_watchdog._read_state()[identity]  # pyright: ignore[reportPrivateUsage]
             assert "restart_notices" in outage
-            self.assertFalse(outage["restart_notices"][first_id].get("delivered"))
-            self.assertTrue(outage["restart_notices"][second_id].get("delivered"))
-            _ = self.pass_at(4)
-            self.assertEqual(push.call_count, 3)
-            _, key = cast(tuple[RenderedPush, str], push.call_args.args)
-            self.assertEqual(key, f"resume-ended:{first_id}")
-            _ = self.pass_at(5)
-            self.assertEqual(push.call_count, 3)
+            self.assertFalse(outage["restart_notices"][failure_id].get("delivered"))
+            for minute in (4, 5):
+                _ = self.pass_at(minute)
+                self.assertEqual(push.call_count, 2)
+            keys = [cast(tuple[RenderedPush, str], attempt.args)[1] for attempt in push.call_args_list]
+            self.assertEqual(keys, [f"resume-ended:{failure_id}"] * 2)
 
     def test_new_exit_sends_despite_a_delivered_legacy_notice_and_keeps_its_recovery_job(self) -> None:
         _ = self.add_unit("alpha")

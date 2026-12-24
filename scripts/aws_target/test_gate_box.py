@@ -586,6 +586,54 @@ curl() {
         self.assertEqual(uploads, ['box_end cpu_ticks=user=1 nice=2 system=3 idle=4 iowait=5 irq=6 softirq=7 steal=8\n'
                                    + 'box_end swap_total_kib=0\nbox_start ami_hash=fixture\n'])
 
+    def test_the_browser_read_fills_the_cache_and_ends_when_files_are_absent(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        command, folder = root / 'bin/chromium', root / 'unwrapped/libexec/chromium'
+        command.parent.mkdir()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, PATH=str(command.parent))))
+
+        def log() -> str:
+            (root / 'boot.log').unlink(missing_ok=True)
+            reader = gate_box.start_browser_read(root)
+            reader.join(TEST_HANG_GUARD_SECS)
+            self.assertFalse(reader.is_alive())
+            return (root / 'boot.log').read_text() if (root / 'boot.log').exists() else ''
+
+        with self.subTest('the command is absent'):
+            self.assertEqual(log(), '')
+        for name, text in (('the command names no program file', b'#!/bin/sh\n'), ('the command is a program', b'\x7fELF\xff'),
+                           ('the files are absent', f'#!/bin/sh\nexec "{folder}/chromium"  "$@"\n'.encode())):
+            with self.subTest(name):
+                _ = command.write_bytes(text)
+                command.chmod(0o700)
+                self.assertEqual(log(), '')
+        folder.mkdir(parents=True)
+        for name, size in (('chromium', 20), ('resources.pak', 9), ('icudtl.dat', 1), ('large-unused.pak', 30)):
+            with (folder / name).open('wb') as output:
+                _ = output.truncate(size * 1024 ** 2)
+        with self.subTest('all files are present'):
+            self.assertRegex(log(), r'^\S+Z browser files read: 30 MiB in \d+\.\d s\n$')
+        with self.subTest('the guest ends during a read that never ends'):
+            code = '''import sys, threading
+from pathlib import Path
+from unittest import mock
+from scripts.aws_target import gate_box
+
+def never_ends(path, mode='r', *args, **words):
+    if mode == 'rb':
+        reading.set()
+        threading.Event().wait()
+    return ordinary_open(path, mode, *args, **words)
+
+ordinary_open, reading = Path.open, threading.Event()
+with mock.patch.object(Path, 'open', never_ends):
+    gate_box.start_browser_read(Path(sys.argv[1]))
+    assert reading.wait({guard})
+'''.replace('{guard}', str(TEST_HANG_GUARD_SECS))
+            reply = subprocess.run([sys.executable, '-c', code, str(root)], cwd=ROOT, capture_output=True, text=True,
+                                   timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
+
     def test_production_boot_has_absolute_expiry_and_no_type_package(self) -> None:
         links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size',
                  'guest': 'https://fixture.invalid/requests/attempt.guest.py', 'request': 'https://fixture.invalid/requests/attempt.json',
@@ -847,12 +895,18 @@ curl() {
         self.assertIn('shell "$@"', script)
         self.assertIn("message='GateToolsUnavailable'", script)
 
-    def test_production_boot_stages_and_errors_with_local_stubs(self) -> None:
-        self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable',
-                                    'source ready', 'tests start', 'result upload', 'overlap', 'overlap bwrap unavailable',
-                                    'overlap version start', 'overlap copy exited', 'overlap signal',
-                                    'overlap timing 503', 'saved guest', 'old summary',
-                                    'image tools', 'image bwrap unavailable', 'image overlap'))
+    def test_production_boot_early_errors_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable'))
+
+    def test_production_boot_later_stages_and_saved_files_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('source ready', 'tests start', 'result upload', 'saved guest', 'old summary'))
+
+    def test_production_boot_overlap_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('overlap', 'overlap bwrap unavailable', 'overlap version start',
+                                    'overlap copy exited', 'overlap signal', 'overlap timing 503'))
+
+    def test_production_boot_prepared_image_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('image tools', 'image bwrap unavailable', 'image overlap'))
 
     def test_guest_compresses_filtered_results_and_log_errors(self) -> None:
         self.production_boot_stubs(('', 'final log upload'), compressed=True)
@@ -1195,6 +1249,9 @@ elif name == 'runuser':
                     return (f'if [ "$*" != {shlex.quote(" ".join(words))} ] || [ "$#" != {len(words)} ]; then\n'
                             + '    printf "unexpected arguments: %s\\n" "$*" >&2\n    exit 1\nfi\n')
                 clone_rendezvous = f'''case "$FAIL_STAGE" in
+    '')
+        # The guest does not wait for the browser read, so the clone waits for its log line.
+        until grep -q ' browser files read: ' "$FIXTURE/box/boot.log"; do sleep 0.01; done ;;
     overlap*)
         printf '%s\\n' "$$" > "$FIXTURE/clone-started"
         if [ "$FAIL_STAGE" = 'overlap copy exited' ]; then kill -KILL "$PPID"; exit 1; fi
@@ -1278,6 +1335,16 @@ esac
                 if failure == 'overlap version start':
                     _ = (tools / 'cargo').write_text('#!/no-such-fixture-interpreter\n')
                 (tools / 'python3').symlink_to(sys.executable)
+                if failure:
+                    # A read of this pipe never ends. The guest must not wait for the background browser read.
+                    os.mkfifo(tools / 'chromium', 0o700)
+                else:
+                    browser = root / 'unwrapped/libexec/chromium'
+                    browser.mkdir(parents=True)
+                    for name in ('chromium', 'resources.pak', 'icudtl.dat'):
+                        _ = (browser / name).write_text('fixture')
+                    _ = (tools / 'chromium').write_text(f'#!/bin/sh\nexec "{browser}/chromium" "$@"\n')
+                    (tools / 'chromium').chmod(0o700)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
                          'attempt': 'attempt', 'commit': 'a' * 40, 'tree': 'c' * 40, 'mode': mode.value,
                          'origin': 'https://example.invalid/repo.git', 'guest': 'https://fixture.invalid/requests/attempt.guest.py',
@@ -1392,6 +1459,7 @@ esac
                 results = [ledger.mapping(cast(object, json.loads(ledger.text(row, 'body'))))
                            for row in uploads if ledger.text(row, 'destination').endswith(('/result.json', '/boot-error.json'))]
                 trace = (root / 'trace').read_text().splitlines()
+                self.assertEqual(' browser files read: 0 MiB in ' in log, failure == '')
                 if failure == '' and not candidate_change:
                     self.assertIn('box_start cpu_ticks=', ledger.text(uploads[0], 'body'))
                     final_log = next(ledger.text(row, 'body') for row in reversed(uploads)

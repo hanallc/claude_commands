@@ -4,7 +4,6 @@ from __future__ import annotations
 import io
 import json
 import re
-import secrets
 import threading
 from collections import Counter
 from collections.abc import Buffer
@@ -23,7 +22,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records
 from scripts.production import list_destination, list_exchange, list_settings, queue_order, repeat_rule, staff, the_list, workflow
 from scripts.review_links import (
-    change_page, console, list_page, org_chart, pause_actions, review_actions, staff_names, serve, studio_cache,
+    change_page, console, form_nonce, list_page, org_chart, pause_actions, review_actions, staff_names, serve, studio_cache,
 )
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, OTHER, OWNER, ListPageFixture
@@ -389,7 +388,7 @@ class OrgChartTests(ListPageFixture):
         with store.locked():
             the_list.save_item(store, replace(plan, item_type=list_records.ItemType.PLAN))
             the_list.save_item(store, replace(member, part_of=plan.number))
-        with patch.object(secrets, "token_hex", return_value="a" * 32):
+        with patch.object(form_nonce, "take", return_value="a" * 32):
             old = org_chart.fragment(root, ALPHA.id)
         self.assertEqual(self.rows(ALPHA), [(plan.id, "Working", None), (queued.id, "Queued", 1)])
         list_settings.write_model(folder, list_settings.Model.NEW)
@@ -403,7 +402,7 @@ class OrgChartTests(ListPageFixture):
             the_list.save_item(store, replace(member, part_of=plan.number, state=list_records.ItemState.WORKING))
         self.assertEqual(self.rows(ALPHA), [(plan.id, "Working", None), (queued.id, "Queued", 1)])
         list_settings.write_model(folder, list_settings.Model.OLD)
-        with patch.object(secrets, "token_hex", return_value="a" * 32):
+        with patch.object(form_nonce, "take", return_value="a" * 32):
             self.assertEqual(org_chart.fragment(root, ALPHA.id), old)
         list_settings.write_model(folder, list_settings.Model.NEW)
         facts = the_list.DeliveryFacts("Read the report", "Studio", "See https://example.org/report")
@@ -416,7 +415,7 @@ class OrgChartTests(ListPageFixture):
     def test_scheduled_part_and_count(self) -> None:
         def check_unchanged_html() -> None:
             parts = (list_records.ItemState.WORKING, list_records.ItemState.QUEUED, list_records.ItemState.NEW)
-            with patch.object(secrets, "token_hex", return_value="a" * 32):
+            with patch.object(form_nonce, "take", return_value="a" * 32):
                 with patch("scripts.review_links.org_chart._PARTS", parts):
                     before = org_chart.fragment(self.root / "reviews", ALPHA.id)
                 after = org_chart.fragment(self.root / "reviews", ALPHA.id)
@@ -615,7 +614,7 @@ class OrgChartTests(ListPageFixture):
                         self.assertNotIn(b"data-script-version", html)
                 _ = damaged_path.write_text(saved_damaged)
                 _ = empty_log_path.write_text(saved_log)
-                server.publish_list_projections()
+                _ = server.publish_list_projections()
                 with patch.object(Path, "open", counted_open):
                     html = request(serve.LEGACY_DELIVERED_PATH, legacy_refresh=True)
                     self.assertIn(b"data-script-version", html)
@@ -640,7 +639,7 @@ class OrgChartTests(ListPageFixture):
                     previous = seen.read_bytes()
                     _ = request("/console/news", body="open=studio")
                     self.assertEqual(seen.read_bytes(), previous)
-                server.publish_list_projections()
+                _ = server.publish_list_projections()
                 with patch.object(Path, "open", counted_open):
                     html = request(serve.LEGACY_DELIVERED_PATH, legacy_refresh=True)
                     self.assertIn(b"data-script-version", html)

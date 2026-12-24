@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from collections.abc import Callable, Generator
 from pathlib import Path
-from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -36,6 +36,68 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 
 if TYPE_CHECKING:
     from scripts.style import declarations
+
+
+def run_import_check(repo: Path, *action: str) -> subprocess.CompletedProcess[str]:
+    """Run one fixture command in a fresh process and report each late repository import."""
+    # The test modules already import dependencies such as the list writer.
+    script = r"""
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts.style import style_config, style_ledger
+
+# The fixture shifts numeric settings. The installed reader uses protocol 1.
+patch.object(style_config, "reader_protocol", return_value=1).start()
+before = set()
+def observe(action):
+    def start(*args, **kwargs):
+        if not before:
+            before.update(sys.modules)
+        return action(*args, **kwargs)
+    return start
+
+def issue_command(*args):
+    command = list(args)
+    if args[0] == "create":
+        command.extend(["--template", str(Path.home() / "issue.yaml")])
+    with patch.object(issue, "calling_showrunner", return_value="parent"):
+        if issue.main(command):
+            raise AssertionError(command)
+
+if sys.argv[1] in ("next-phase", "gate"):
+    from scripts.style import style_plan as plan
+    from scripts.lib import berth_board
+    catalog = Path.home().parent / "class-catalog/rust"
+    classes = plan.mechanical_classes
+    entries = classes.load(classes.CLASSES, frozenset(path.stem for path in catalog.glob("*.md")))
+    action = "next_phase" if sys.argv[1] == "next-phase" else "gate"
+    with (patch.object(classes, "classes", return_value=entries),
+          patch.object(berth_board, "read_board", return_value=berth_board.Board(())),
+          patch.object(plan.style_proposals, "renumber"),
+          patch.object(plan, action, observe(getattr(plan, action)))):
+        result = plan.main(sys.argv[1:])
+else:
+    with patch.object(style_ledger, "open_ledger", observe(style_ledger.open_ledger)):
+        if sys.argv[1] == "held":
+            result = style_ledger.main()
+        else:
+            from scripts.style import style_proposals as proposals
+            issue = proposals.proposal_issue
+            with (patch.object(proposals, "proposal_command", issue_command), patch.object(proposals, "renumber"),
+                  patch.object(issue, "_file_list_report", wraps=issue._file_list_report) as report):
+                result = proposals.main(sys.argv[1:])
+                if sys.argv[1] == "file" and not issue.moved():
+                    report.assert_called_once()
+if not before:
+    raise AssertionError("The command did not reach the observed action")
+added = sorted(name for name in set(sys.modules) - before if name.startswith("scripts."))
+if added:
+    raise AssertionError("Late imports\n" + "\n".join(added))
+sys.exit(result)
+"""
+    return subprocess.run([sys.executable, "-c", script, *action, "--repo", str(repo)],
+                          cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=False)
 
 
 def merged_not_built(result: style_ledger.TicketMergeResult) -> tuple[style_ledger.FindingNotBuilt, ...]:
@@ -390,6 +452,34 @@ def _ticket_trace(statements: list[str], observe: Callable[[str], None]) -> Gene
                     continue
 
 
+@contextmanager
+def _writes_after_each_read(database: Path) -> Generator[None]:
+    """Let another session write after each read of the Rust writer. A write lock of the writer keeps it out."""
+    writes = 0
+
+    def after[**P, T](read: Callable[P, T]) -> Callable[P, T]:
+        def run(*args: P.args, **options: P.kwargs) -> T:
+            nonlocal writes
+            result = read(*args, **options)
+            with closing(sqlite3.connect(database, timeout=0)) as peer:
+                try:
+                    with peer:
+                        _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
+                    writes += 1
+                except sqlite3.OperationalError as error:
+                    if str(error) != "database is locked":
+                        raise
+            return result
+        return run
+
+    decide = cast(Callable[..., object], getattr(style_ledger, "_decision"))
+    with (mock.patch.object(style_ledger, "_decision", after(decide)),
+          mock.patch.object(_rule_request, "read", after(_rule_request.read))):
+        yield
+    if not writes:
+        raise AssertionError("The other session did not write")
+
+
 @dataclass(frozen=True)
 class _Refusal:
     message: str
@@ -399,6 +489,7 @@ class WriterComparisonCase(unittest.TestCase):
     root: Path = Path()
     repo: Path = Path()
     ticket_sql: list[str] | None = None
+    other_writer: bool = False
 
     refusal_errors: ClassVar[tuple[type[Exception], ...]] = (style_ledger.LedgerError,)
 
@@ -412,14 +503,18 @@ class WriterComparisonCase(unittest.TestCase):
             self.ticket_sql.append(sql)
 
     def ledger_contents(self, ledger: style_ledger.Ledger) -> tuple[str, ...]:
+        """Each saved row. The revision counts the writes of another session too, so it is absent beside one."""
         with closing(sqlite3.connect(ledger.database)) as connection:
-            return tuple(connection.iterdump())
+            return tuple(line for line in connection.iterdump()
+                         if not (self.other_writer and line.startswith('INSERT INTO "ledger_revision"')))
 
     def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
                                exercise: Callable[[style_ledger.Ledger], object], *, coverage: bool = False,
-                               proves: tuple[str, ...] = (), read_only: bool = False,
+                               proves: tuple[str, ...] = (), read_only: bool = False, other_writer: bool = False,
                                resume: tuple[tuple[str, ...], Callable[[style_ledger.Ledger], object]] | None = None) -> None:
         """Compare each result and each saved row. Keep the exact write order separate from the named proofs.
+
+        With other_writer, the Rust writer runs once more, and another session writes after each read without the write lock.
 
         Run test_ticket_writer_* and test_style_ledger_*_comparisons.py with unittest. The inventory checks live action names.
         """
@@ -436,7 +531,8 @@ class WriterComparisonCase(unittest.TestCase):
                   mock.patch.object(style_ledger, "_now", return_value=recorded_at),
                   mock.patch.object(style_reader.TicketWriter, "write", autospec=True, side_effect=write) as writer,
                   _ticket_trace(statements, self.observe_ticket_sql),
-                  closing(style_ledger.Ledger(self.repo, database)) as ledger):
+                  closing(style_ledger.Ledger(self.repo, database)) as ledger,
+                  _writes_after_each_read(database) if self.other_writer else nullcontext()):
                 before = ledger.revision()
                 statements.clear()
                 try:
@@ -453,7 +549,8 @@ class WriterComparisonCase(unittest.TestCase):
                     self.assertFalse(called, f"Python called ticket actions {sorted(called)}")
                 if read_only:
                     self.assertIsNotNone(result, "A read-only comparison needs a result")
-                    self.assertEqual(ledger.revision(), before)
+                    if not self.other_writer:
+                        self.assertEqual(ledger.revision(), before)
                 else:
                     self.assertNotEqual(ledger.revision(), before)
                 self.assertEqual(tuple(cast(str, call.args[1]) for call in writer.call_args_list),
@@ -465,16 +562,23 @@ class WriterComparisonCase(unittest.TestCase):
 
         sources = (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST)
         outcomes: list[list[tuple[object, list[str]]]] = []
+
+        def compare(first: style_config.ReaderSource, second: style_config.ReaderSource | None, name: str) -> None:
+            database = self.root / f"{name}.sqlite"
+            with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
+                original.backup(copy)
+            outcome = [run(first, database, actions, exercise, proves)]
+            if resume and second:
+                outcome.append(run(second, database, *resume, ()))
+            outcomes.append(outcome)
+            self.assertEqual(outcomes[0], outcome, name)
+
         for second in sources if resume else (None,):
             for first in sources:
-                database = self.root / (f"{first.value}-{second.value}.sqlite" if second else f"{first.value}.sqlite")
-                with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
-                    original.backup(copy)
-                outcome = [run(first, database, actions, exercise, proves)]
-                if resume and second:
-                    outcome.append(run(second, database, *resume, ()))
-                outcomes.append(outcome)
-                self.assertEqual(outcomes[0], outcome, (first, second))
+                compare(first, second, f"{first.value}-{second.value}" if second else first.value)
+        if other_writer:
+            with mock.patch.object(self, "other_writer", True):
+                compare(style_config.ReaderSource.RUST, style_config.ReaderSource.RUST if resume else None, "rust-beside-writer")
 
 
 class LedgerTestCase(WriterComparisonCase):

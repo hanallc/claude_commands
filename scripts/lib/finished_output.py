@@ -524,8 +524,10 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
 ) -> dict[str, BuildHoldTarget]:
     """Protect session workspaces and recently written build trees without reading build output."""
     from scripts.build_hold import build_hold
-    from scripts.lib import scratch
+    from scripts.herdr import herdr
+    from scripts.lib import models_registry, scratch
     from scripts.message import sessions
+    from scripts.production import staff
 
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
@@ -533,6 +535,7 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
     if isinstance(state, build_hold.NoHolders):
         return {}
     records = sessions.live_sessions()
+    membership = staff.initial_snapshot()
     own_deletes = read_target_deletes(target_deletes_path(), time.time())
     protected: dict[str, BuildHoldTarget] = {}
     lookback = lint_settings.number("sweep_holder_lookback_seconds")
@@ -540,11 +543,20 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
     tree_depth = lint_settings.whole("sweep_max_tree_depth")
     for holder in state.holders:
         folders: list[Path] = []
-        for record in records:
-            if record["sessionId"] != holder.key:
-                continue
+        member = membership.by_id(staff.StaffId(holder.key))
+        session = member.current_session if member is not None else holder.key
+        pids = [record["pid"] for record in records if record["sessionId"] == session]
+        if member is not None and models_registry.conversation_family(member) == "codex":
+            observed = herdr.read_conversation(session, "codex")
+            if isinstance(observed, herdr.UnknownConversation):
+                # The working folder is not known, so each target can be in it.
+                print(f"lint sweep: {holder.name} holds {machines.this_machine()} builds; {observed.reason}")
+                return protected | {root: BuildHoldTarget(holder.name) for root in targets if root not in protected}
+            if isinstance(observed, herdr.LiveConversation):
+                pids.extend(observed.pids)
+        for pid in pids:
             try:
-                folder = Path(os.readlink(Path(proc) / str(record["pid"]) / "cwd")).resolve(strict=True)
+                folder = Path(os.readlink(Path(proc) / str(pid) / "cwd")).resolve(strict=True)
             except OSError:
                 continue
             if folder.is_dir():
@@ -866,16 +878,19 @@ def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                        *,
                        check_use: Callable[[Path, removal_guard.RemovalGuard], str]) -> int | removal_guard.Kept:
     """Return the assessed size or the reason the folder stays."""
-    with guard.check(path) as checked, form_folder_locks(path) as lease:
-        checked.recheck()
-        kept = lease if isinstance(lease, str) else check_use(path, guard)
-        if kept:
-            return removal_guard.Kept(kept)
-        size = _folder_file_bytes(str(path))
-        stamp = removal_guard.fingerprint(path, checked)
-        if isinstance(plan, removal_guard.RemovalList):
-            _ = plan.add_checked(checked, size, reason, stamp)
-        return size
+    with guard.check(path) as checked:
+        # The folder locks and the size each walk the whole folder, so look for Git work first (List 2901).
+        removal_guard.refuse_near_git(checked)
+        with form_folder_locks(path) as lease:
+            checked.recheck()
+            kept = lease if isinstance(lease, str) else check_use(path, guard)
+            if kept:
+                return removal_guard.Kept(kept)
+            size = _folder_file_bytes(str(path))
+            stamp = removal_guard.fingerprint(path, checked)
+            if isinstance(plan, removal_guard.RemovalList):
+                _ = plan.add_checked(checked, size, reason, stamp)
+            return size
 
 
 def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,

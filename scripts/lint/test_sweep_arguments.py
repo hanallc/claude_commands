@@ -19,7 +19,7 @@ from unittest import mock
 from scripts.lib import build_folders, finished_output, removal_approval, removal_guard, target_leftovers
 from scripts.lint import session_sweep, sweep
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import retired_units
+from scripts.production import gate, retired_units
 
 
 class SweepArgumentTests(unittest.TestCase):
@@ -47,6 +47,22 @@ class SweepArgumentTests(unittest.TestCase):
             prove.assert_not_called()
             approve.assert_not_called()
         self.assertFalse((self.home / removal_guard.LIST_DIRECTORY).exists())
+
+    def test_a_cleanup_run_pins_its_code_before_it_starts_and_no_other_command_does(self) -> None:
+        for argv, order in ((["--unused-folders"], ["pin", "main"]),
+                            (["--unused-folders", "--all-machines"], ["pin", "main"]),
+                            (["hand-check", "/build/unit"], ["main"])):
+            calls: list[str] = []
+
+            def main(_argv: list[str]) -> int:
+                calls.append("main")
+                return 7
+
+            with (self.subTest(argv=argv),
+                  mock.patch.object(gate, "pin_checkout_code", side_effect=lambda: calls.append("pin")),
+                  mock.patch.object(sweep, "main", main)):
+                self.assertEqual(sweep.run_command(argv), 7)
+            self.assertEqual(calls, order)
 
     def test_invalid_arguments_stop_before_a_pass_or_list(self) -> None:
         for argv, diagnostic in (
@@ -91,9 +107,9 @@ class SweepArgumentTests(unittest.TestCase):
         build = self.home / "build"
 
         def list_parts(_outputs: Sequence[Path], plan: removal_guard.RemovalList | removal_guard.ListMode,
-                       _cutoff: float, *, removing: bool) -> tuple[int, int]:
+                       _cutoff: float, *, removing: bool, judged: object) -> tuple[int, int]:
             assert isinstance(plan, removal_guard.RemovalList)
-            assert not removing
+            assert not removing and judged is not None
             for name in ("full-a", "full-b"):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, build / name, build, 2,
                                     target_leftovers.Kind.OLD_UNIT.value)
@@ -166,10 +182,11 @@ class SweepArgumentTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "requires Linux removal kinds")
     def test_build_output_without_a_proof_record_cannot_be_approved(self) -> None:
         _ = self.publish_full_report()
-        self.assertEqual(sweep.proof_state(removal_approval.RemovalKind.BUILD_OUTPUT), ("none", False))
+        self.assertEqual(sweep.proof_state(removal_approval.RemovalKind.BUILD_OUTPUT),
+                         (str(sweep.BUILD_OUTPUT_RULE.path()), False))
         with mock.patch.object(removal_approval, "write_record") as write:
             status, printed, errors = self.approve_kind("build-output")
         self.assertEqual(status, 1)
-        self.assertIn("proof record: none (missing)", printed)
+        self.assertIn("build-output-removal-proof.json (missing)", printed)
         self.assertIn("has no valid proof record", errors)
         write.assert_not_called()

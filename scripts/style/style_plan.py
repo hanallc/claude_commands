@@ -61,8 +61,9 @@ from scripts.style.style_ledger import (PendingPublication, SplitDeadline as Spl
 from scripts.style import approved_renames
 from scripts.style import style_footprint
 from scripts.style import style_proposals
+from scripts.style.live_proposals import LiveProposals, ProposalFiles, live_proposals
 from scripts.production.issues import Issue, frontmatter
-from scripts.production import record_store, session_staff, staff, unit_queue_map
+from scripts.production import proposal_issue, record_store, session_staff, staff, unit_queue_map
 from scripts.production.production_doc import Refusal
 from scripts.production.proposal_issue import ApprovedDecision, DecisionStores, decision_answer, require_generated_body, staff_reference
 from scripts.style.unit_files import UnitWorktree, changed_files, git, report_unit_problems_once, unit_file_holders, unit_worktrees
@@ -1354,16 +1355,17 @@ def approved_ticket(
     """
     if not origin.finding_ids:
         raise style_ledger.LedgerError("proposal ticket " + made_before_decisions(ticket_id))
-    by_id = {finding.finding_id: finding for issue in origin.issues for finding in ledger.proposal_findings(issue)}
+    issues = tuple(style_proposals.ledger_path(path) for path in origin.issues)
+    by_id = {finding.finding_id: finding for issue in issues for finding in ledger.proposal_findings(issue)}
     if any(identity not in by_id for identity in origin.finding_ids):
         raise style_ledger.LedgerError("proposal ticket findings changed")
     findings = tuple(by_id[identity] for identity in origin.finding_ids)
-    if any(not isinstance(finding.state, style_ledger.Filed) or finding.state.proposal not in origin.issues
+    if any(not isinstance(finding.state, style_ledger.Filed) or finding.state.proposal not in issues
            or finding.build_ticket != style_ledger.BuildTicket(ticket_id) for finding in findings):
         raise style_ledger.LedgerError("proposal approval or filed findings changed")
     crate = ledger.ticket_crate(ticket_id)
-    for issue in origin.issues:
-        decision = Issue(issue, frontmatter(issue))
+    for issue in issues:
+        decision = proposal_issue.read_proposal(issue)
         selected_rules = frozenset(style_ledger.base_rule(finding.rule) for finding in findings
                                    if isinstance(finding.state, style_ledger.Filed) and finding.state.proposal == issue)
         if not decision_approves(decision, selected_rules, crate):
@@ -1831,7 +1833,7 @@ def _approved_anchors(ledger: style_ledger.Ledger, ticket_id: str) -> Generator[
         if issue not in decisions:
             if not issue.is_file():
                 continue
-            decisions[issue] = Issue(issue, frontmatter(issue))
+            decisions[issue] = proposal_issue.read_proposal(issue)
         if not decision_approves(decisions[issue], frozenset({style_ledger.base_rule(finding.rule)}),
                                  ledger.ticket_crate(ticket_id)):
             continue
@@ -2084,7 +2086,6 @@ class _RenameProofs:
 
 def _rust_renames(repo: Path, ledger: style_ledger.Ledger, ticket: str, approved: ApprovedTicket,
                   base: str, snapshot: str) -> _RenameProofs:
-    revision = ledger.selection_revision()
     ids = [finding.finding_id for finding in approved.findings if finding.kind == "rename"]
     if not ids:
         return _RenameProofs({}, {})
@@ -2092,9 +2093,6 @@ def _rust_renames(repo: Path, ledger: style_ledger.Ledger, ticket: str, approved
                          policy=str(Path(approved_renames.__file__).with_name("rename_policy.toml")),
                          snapshot=snapshot, ids=ids, moves={move.old: move.new for move in approved.moves},
                          comparison={"kind": "gate", "ticket": ticket, "base": base or git(repo, "rev-parse", "HEAD").strip()})
-    observed = "absent" if revision is None else {"revision": revision}
-    if reply.get("revision") != observed or ledger.selection_revision() != revision:
-        raise style_ledger.CheckCouldNotRun("the ledger changed during the gate rename proof")
     applied: dict[str, AppliedCheck] = {}
     blocked: dict[str, OuterBindingBlocked | OuterBindingUnproved] = {}
     try:
@@ -2652,6 +2650,7 @@ class RefillContext:
         self.held: dict[tuple[str, str], list[style_ledger.HeldFinding]] = {}
         self.judgments: dict[tuple[str, str], str] = {}
         self.filtered: HeldSiteCells | UnreadHeldSiteCells = UnreadHeldSiteCells()
+        self.proposal_sources: dict[tuple[Path, bool], Path] = {}
         self.proposal_statuses: dict[Path, ProposalStatus] = {}
         self.rule_changes: dict[tuple[str, str], bool] = {}
         self.rule_texts: dict[tuple[str, str], bool] = {}
@@ -2682,17 +2681,32 @@ class RefillContext:
 
     def proposal_is_open(self, path: Path) -> bool:
         """Parse a proposal again only after its file identity changes."""
+        route = (path, proposal_issue.moved())
+        source = self.proposal_sources.get(route, path)
         try:
-            status = path.stat()
+            while True:
+                status = source.stat()
+                identity = ProposalFileIdentity(status.st_mtime_ns, status.st_size)
+                previous = self.proposal_statuses.get(source)
+                if route in self.proposal_sources and previous is not None and previous.identity == identity:
+                    return previous.is_open
+
+                sources: list[Path] = []
+                decision = proposal_issue.read_proposal(path, sources=sources)
+                if sources[0] != source:
+                    # The first read of an old path identifies the List file to check.
+                    source = sources[0]
+                    continue
+                status = source.stat()
+                if identity == ProposalFileIdentity(status.st_mtime_ns, status.st_size):
+                    break
         except OSError:
-            _ = self.proposal_statuses.pop(path, None)
-            return frontmatter(path).get("status") == ["open"]
-        identity = ProposalFileIdentity(status.st_mtime_ns, status.st_size)
-        previous = self.proposal_statuses.get(path)
-        if previous is None or previous.identity != identity:
-            previous = ProposalStatus(identity, frontmatter(path).get("status") == ["open"])
-            self.proposal_statuses[path] = previous
-        return previous.is_open
+            _ = self.proposal_statuses.pop(source, None)
+            return False
+        current = ProposalStatus(identity, decision.fields.get("status") == ["open"])
+        self.proposal_sources[route] = source
+        self.proposal_statuses[source] = current
+        return current.is_open
 
     def rule_changed(self, finding: style_ledger.HeldFinding, definitions: Mapping[str, rules.Rule]) -> bool:
         """Compare each held rule pin once per observation."""
@@ -3772,7 +3786,7 @@ class EditedFiles:
 
 def _unbuilt_findings(ledger: style_ledger.Ledger, issue: Path) -> tuple[style_ledger.HeldFinding, ...]:
     """The decision's filed findings that no build ticket holds."""
-    return tuple(finding for finding in ledger.proposal_findings(issue)
+    return tuple(finding for finding in ledger.proposal_findings(style_proposals.ledger_path(issue))
                  if isinstance(finding.state, style_ledger.Filed) and isinstance(finding.build_ticket, style_ledger.NoBuildTicket))
 
 
@@ -4046,9 +4060,10 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
             repeated_refusal = next((refused_new_work[work] for work in added.values() if work in refused_new_work), None)
             try:
                 if times is None:
-                    result = _publish_rust_reply(refill, reply, observed, repeated_refusal=repeated_refusal)
+                    result = _publish_rust_reply(refill, reply, observed, state.proposals, repeated_refusal=repeated_refusal)
                 else:
-                    result = times.call("publication", _publish_rust_reply, refill, reply, observed, repeated_refusal=repeated_refusal)
+                    result = times.call("publication", _publish_rust_reply, refill, reply, observed, state.proposals,
+                                        repeated_refusal=repeated_refusal)
                 if state.wait_registered or not style_next_adapter.BoardNotRead().required_by(reply):
                     return result
                 # The wait must commit before the board read. A failed read leaves the wait in place.
@@ -4059,14 +4074,16 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
                 state = state_with_board()
 
 
-def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation, *,
-                        repeated_refusal: str | None = None) -> NextPhase:
+def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation,
+                        proposals: LiveProposals, *, repeated_refusal: str | None = None) -> NextPhase:
     ledger, row = refill.ledger, refill.row
     context = style_next_adapter.EffectContext(ledger, row.worktree)
     branch_point = refill.config.route.branch_point
     phase_files: dict[Path, bytes] = {}
     digests = (style_next_adapter.DecisionDigests(ledger.database)
                if isinstance(observed.ledger_revision, style_next_adapter.PresentLedgerRevision) else None)
+    # This List scan is slow, so do it before the write lock.
+    current_proposals = live_proposals()
     with ledger.selection_write():
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
         reported = reply.get("decisions_read")
@@ -4088,7 +4105,14 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
             or (bool(assigned) and len(assigned) >= refill.limit and assigned[0] == reply.get("ticket")
                 and all(effect["kind"] in ("clear_sync_wait", "write_pending_sync", "delete_pending_sync") for effect in effects))
         )
-        if not no_decisions_to_read:
+        if (proposals is ProposalFiles.LIVE) is proposal_issue.moved():
+            raise style_next_adapter.StaleSelection("stale selection: the live place of the proposals changed")
+        if no_decisions_to_read:
+            pass
+        elif proposals is not ProposalFiles.LIVE:
+            if current_proposals != proposals:
+                raise style_next_adapter.StaleSelection("stale selection: the List proposals changed")
+        else:
             families = refill.config.assignment(row.unit).families
             direct = (issue for ticket in ledger.queued_tickets(unit)
                       if ticket["family"] in families and ticket["kind"] == "proposal" and ticket["finding_ids"]
@@ -4127,10 +4151,12 @@ def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: sty
     scopes = family_pilot_scopes(doc, repo)
     times = style_next_adapter.next_stage_times.get()
     if isinstance(read_board, style_next_adapter.BoardNotRead):
-        # A boardless reply ends before selection reads the files that other units hold.
+        # A boardless reply ends before selection reads the files that other units hold or the proposals.
         holders: dict[str, frozenset[str]] = {}
         board = read_board
+        proposals: LiveProposals = {} if proposal_issue.moved() else ProposalFiles.LIVE
     else:
+        proposals = live_proposals()
         holders = (unit_file_holders(repo, doc, ledger, unit) if times is None
                    else times.call("dirty_paths", unit_file_holders, repo, doc, ledger, unit))
         board = read_board() if times is None else times.call("board", read_board)
@@ -4148,6 +4174,7 @@ def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: sty
         proposals_folder=style_config.proposals_folder(doc),
         production_id=str(owner.id) if owner is not None else "",
         mechanical_rules=frozenset(name for entry in mechanical_classes.classes() for name in entry.rules),
+        proposals=proposals,
     )
 
 
@@ -4485,7 +4512,7 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
             if not path.is_file():
                 decisions[path] = False
             else:
-                issue = Issue(path, frontmatter(path))
+                issue = proposal_issue.read_proposal(path)
                 decisions[path] = isinstance(decision_answer(issue), ApprovedDecision)
         if rust:
             filed.append({"id": finding.finding_id, "rule": finding.rule, "resolved": str(path),
@@ -4854,6 +4881,15 @@ def main(argv: list[str]) -> int:
     _ = ticket_widen.add_argument("--by", required=True)
     _ = ticket_widen.add_argument("--session-dir", default="")
     args = cast(PlanArguments, parser.parse_args(argv))
+    if args.command in ("next-phase", "gate", "split"):
+        style_ledger.load_action_modules("style.coverage_report", "direct.phase_reservation", "berth.work_name", "lib.scratch")
+        style_ledger.load_decision_modules()
+    if args.command == "next-phase":
+        style_ledger.load_action_modules("prioritize.renumber", "whoami.quota_state")
+    elif args.command == "gate":
+        style_ledger.load_action_modules("style.bulk_rename", "mac_test.claim_state")
+    elif args.command == "split":
+        style_ledger.load_action_modules("style.worker_group")
     if args.command in ("split", "next-phase"):
         _remove_stopped_splits(args.repo)
     if args.command == "split":

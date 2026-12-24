@@ -13,12 +13,14 @@ from scripts.alerts import active, registry, switch
 from scripts.disks import disks_page
 from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
+from scripts.message.address import STAFF_PREFIX
 from scripts.production import duty_alert, producer_map, staff
 from scripts.review_links import change_page, console_theme, console_tune, latest_save, page_frame, page_version, setting_controls
 
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/alerts.html"
 # These alerts keep the on/off setting that nate set before the page: (file, key). Every other switch is in alerts.conf.
 OWN_SETTINGS = {18: ("gate", "nightly_result_push")}
+STAFF_ADDRESS = re.compile(re.escape(STAFF_PREFIX) + r"([\w-]+)")
 DETAIL_CLASSES = {"What happened": ' class="happened"', "Notice": ' class="quote"'}
 
 
@@ -250,7 +252,16 @@ def _since(moment: float) -> str:
     return f"{shown_time(when)} {zone_label(when)}"
 
 
-def detail(row: Row) -> str:
+def _shown_text(text: str, record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
+    """Show each staff address as the present name, and each time mark in the zone of the user."""
+    def name(address: re.Match[str]) -> str:
+        return staff.NAME_UNAVAILABLE if isinstance(record, ReceiverUnavailable) else record.page_name(address[1])
+
+    text = STAFF_ADDRESS.sub(name, text)
+    return active.TIME_MARK.sub(lambda mark: _since(float(mark[1])), text)
+
+
+def detail(row: Row, record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
     alert = row.alert
     found = row.opened
     if found is None:
@@ -259,7 +270,7 @@ def detail(row: Row) -> str:
              ("Notice", found.notice), ("Sent to", found.sent_to), ("Clears when", found.clears))
     cells: list[str] = []
     for name, value in items:
-        text = html.escape(value or "—")
+        text = html.escape(_shown_text(value, record) or "—")
         if name == "Action" and alert.number == registry.DISKS_REPORT_ALERT:
             try:
                 url = disks_page.repair_url()
@@ -307,7 +318,7 @@ def row_html(row: Row, configs: registry.Configs, record: staff.StaffSnapshot | 
             f'<td class="name">{opener}</td><td>{html.escape(starts)}</td>'
             f'<td class="value">{_value(row)}</td><td>{receiver}</td>'
             f'<td>{html.escape(row.repeats)}</td><td>{html.escape(clears)}</td>'
-             f'<td class="program">{program}</td><td class="toggle">{_switch(row)}</td></tr>') + detail(row))
+             f'<td class="program">{program}</td><td class="toggle">{_switch(row)}</td></tr>') + detail(row, record))
 
 
 def slug(title: str) -> str:
@@ -490,7 +501,7 @@ col.c-rep{width:9%}col.c-clear{width:11%}col.c-prog{width:18%}col.c-on{width:7%}
                             "--receiver-tip-bg:#e4eaf4;--receiver-tip-ink:#10151e",
                             "--receiver-tip-bg:#fff;--receiver-tip-ink:#000") + setting_controls.SWITCH_STYLE + '</style>'
 
-SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
+SCRIPT = (page_frame.HELD_SEND_SCRIPT + page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
           + latest_save.SCRIPT) + r'''(() => {
 const ICONS=''' + "{none:" + repr(UPDOWN) + ",ascending:" + repr(ARROW_UP) + ",descending:" + repr(ARROW_DOWN) + "}" + r''';
 const FOLD={expand:''' + repr(EXPAND_ALL + "Expand all") + ",collapse:" + repr(COLLAPSE_ALL + "Collapse all") + r'''};
@@ -586,7 +597,10 @@ async function saveAlert(values){
  saving++;generation++;active=false;pageRefresh.abandon();
  let saved=false;
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),body:new URLSearchParams(values)});
+  const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
+   slot:values.duty ? 'receiver/'+values.duty : 'alert/'+values.alert,replace:true,
+   itemName:values.duty || 'Alert '+values.alert,buttonName:values.switch || values.recipient,
+   body:new URLSearchParams(values)});
   const reply=await pageSaveReply(response);
   saved=true;noteSaveSuccess('Alerts');
   return reply;
@@ -668,7 +682,10 @@ function bind(){
   const turn=pageLatestSave({
    saved:button.getAttribute('aria-checked')==='true',
    show:on=>button.setAttribute('aria-checked',String(on)),
-   send:async on=>{await saveAlert({alert:button.dataset.alertSwitch,switch:on ? 'on' : 'off'});return on;},
+   send:async on=>{
+    const result=await saveAlert({alert:button.dataset.alertSwitch,switch:on ? 'on' : 'off'});
+    return result.replaced ? result : on;
+   },
    failed:failure=>showSaveFailure(status,'Alerts',failure),
   });
   button.addEventListener('click',()=>{
@@ -703,8 +720,10 @@ function bind(){
     saved:receiverCells(duty),
     // A function is the saved state from before the first save; an object is a receiver.
     show:value=>typeof value==='function' ? value() : updateReceivers(duty,value.recipient,value.name),
-    send:async value=>({recipient:value.recipient,
-     name:(await saveAlert({alert:value.alert,duty,recipient:value.recipient})).receiver}),
+    send:async value=>{
+     const result=await saveAlert({alert:value.alert,duty,recipient:value.recipient});
+     return result.replaced ? result : {recipient:value.recipient,name:result.receiver ?? value.name};
+    },
     failed:error=>showSaveFailure(entry.failure,'Alerts',error),
    });
    receivers.set(duty,entry);

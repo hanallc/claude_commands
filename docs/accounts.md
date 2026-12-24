@@ -82,14 +82,15 @@ Without a saved list, the terminal shows `Upcoming moves: unavailable; natedev u
 Run account operations in a terminal with `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py`.
 
 Open Accounts with `?view=move-form` to use the profile pilot.
-Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to enable role default changes.
+Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to change the defaults of test members only.
+With the installed registry, **Move** on a role row changes the live role and restarts each live session that uses the role default.
 Select **Next** in the Accounts table or **Move** on the matching Role profiles line.
 For a group of test members, both controls open the same form after the pilot data loads.
 When the roster has no group members, **Next** opens the account form.
 The Role profiles **Move** control still opens the shared form with an empty member list.
 If the pilot data is unavailable, **Next** shows the read error and opens the account controls.
 If a group has a live member, **Next** opens the account form immediately.
-A request from the Role profiles line for that group applies only to test members.
+On the pilot registry, a request from the Role profiles line applies only to test members.
 Select **Move** on a test member line to move that member.
 Search **Model** for a Claude or Codex model and select the effort.
 The form dims accounts that cannot run the selected model.
@@ -639,7 +640,8 @@ The command refuses when it has no usable saved map.
 New units and showrunners retain account and model information in their herdr pane launch records.
 Group launch resolution accepts `--account` or `--config-dir` only when it agrees with the selected account.
 Promoting a unit uses the configured showrunners account.
-The watchdog resumes the conversation on its pane launch account.
+The watchdog resumes a Claude unit on the units group account.
+It resumes a Codex unit on its pinned account, or on the workers account when it has no pin.
 A record-driven unit recovery can use its source account when the selected destination cannot launch.
 The recovery records the fallback reason.
 
@@ -1029,12 +1031,12 @@ Stop and resume failures print one reason.
 Account preparation anomalies print one line and do not block the move.
 
 The watchdog reads current unit names, parents, sessions, and folders from staff.
-It checks process liveness before recovery.
+It checks the liveness of the unit's program, Claude or Codex, before recovery.
 Recovery starts after one observation pass.
 Unknown liveness prevents a second session copy.
 The watchdog saves the pending job before it starts a detached recovery service.
 The child reads the current staff session before it calls `stop_resume.resume`.
-It uses the pane launch record for the account.
+The child keeps the program of the unit, Claude or Codex, and uses the configured account for that program.
 A later pass reads the result and reports a failed resume.
 The watchdog keeps the result until a fresh observation confirms the session state.
 Live sessions receive nothing.

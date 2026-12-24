@@ -32,10 +32,12 @@ from typing import Literal, NotRequired, TypedDict, overload
 from scripts.alerts import aws_reads
 from scripts.aws_target import (
     admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger, machines, measurement,
-    quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
+    plan_identity, quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
 )
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, execute_command
-from scripts.aws_target.aws_target import PLACEMENT_SCORE_ACTION, QUOTA_HISTORY_ACTION, ReadFailure, read_failure
+from scripts.aws_target.aws_target import (
+    PLACEMENT_SCORE_ACTION, QUOTA_HISTORY_ACTION, ReadFailure, ReadFailureCause, read_failure,
+)
 from scripts.aws_target.launch_evidence import (
     LAUNCH_REQUEST_RESULTS, LaunchesRefused, LaunchesWorking, NoLaunchEvidence, launch_evidence,
 )
@@ -730,6 +732,8 @@ NO_QUOTA_HISTORY = 'The snapshot has no quota request history for this region.'
 
 def quota_history_failure(reading: quota_requests.QuotaRequestReading) -> ReadFailure | None:
     if isinstance(reading, quota_requests.QuotaRequestReadFailed | quota_requests.QuotaRequestsNotMeasured):
+        if reading.reason in plan_identity.PLAN_KEY_NOT_OPENED:
+            return ReadFailure(ReadFailureCause.KEY_NOT_OPENED)
         if reading.reason != NO_QUOTA_HISTORY:
             return read_failure(AwsUnavailable(reading.reason), QUOTA_HISTORY_ACTION)
     return None
@@ -755,7 +759,9 @@ def quota_request_columns(reading: quota_requests.QuotaRequestReading,
         if failure is not None:
             detail = f'Quota request history read failed: {failure.detail()}.'
             unavailable.update(detail=detail, note=detail)
-        if isinstance(reading, quota_requests.QuotaRequestsNotMeasured):
+        if failure is not None and failure.cause is ReadFailureCause.KEY_NOT_OPENED:
+            unavailable['detail'] = unavailable['note'] = f'{failure.cause}.'
+        elif isinstance(reading, quota_requests.QuotaRequestsNotMeasured):
             unavailable['note'] = quota_request_note(reading.reason)
     return unavailable
 
@@ -1254,7 +1260,9 @@ def image_storage(directory: Path, now: int, regions: tuple[str, ...], configura
     cached = {} if force else _cached_image_reads(path, signature, now)
     missing = [scope for scope in scopes if scope.region not in cached]
     if missing:
-        with ThreadPoolExecutor(max_workers=8) as workers:
+        # Each worker runs one AWS program of about 100 MB, and the hourly job itself uses about 200 MB at this point.
+        # Two workers keep the job under 500 MB (List 3008).
+        with ThreadPoolExecutor(max_workers=2) as workers:
             for read in workers.map(partial(_read_image_region, api, tag=tag, now=now), missing):
                 cached[read['region']] = read
                 if observed_reads is not None:

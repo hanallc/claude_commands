@@ -484,10 +484,12 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
                                f"accounts {arguments[0] if arguments else 'command'} on {machine}")
         raise
     if returncode:
-        message = next((line.strip() for line in reversed(errors.splitlines()) if line.strip()),
-                       "remote role map command failed")
+        lines = [line.strip() for line in errors.splitlines() if line.strip()]
+        message = lines[-1] if lines else "remote role map command failed"
         if returncode == 255:
-            raise OSError(message)
+            # The missing exit code is the first line. Show it before the last line of the command.
+            reasons = [peer_reach.NO_EXIT_CODE, message] if peer_reach.NO_EXIT_CODE in lines else [message]
+            raise OSError(" ".join(dict.fromkeys(reasons)))
         raise RemoteCommandRefused(message)
     return output
 

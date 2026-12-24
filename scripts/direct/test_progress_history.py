@@ -13,6 +13,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.lib import atomic_file, conf_reads, git_files, models_registry
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib import unit_runs
+from scripts.agents import detached_runs
 from scripts.usage.agents_log import Assignment
 
 import argparse
@@ -50,7 +51,7 @@ from scripts.direct.findings_test_support import STANDARD_CONFIG, invoke_finding
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.history.rounds import load_phases
 from scripts.history import history as stage_history
-from scripts.herdr import worker_panes
+from scripts.herdr import herdr, worker_panes
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
@@ -2309,6 +2310,31 @@ print('two homes isolated; recorder lock retained; caller restored')
         session, _, _ = self.forwarded_supplier_wait(name, supplier=supplier.name)
         body = f"Go.\nSender native id: codex:{supplier.current_session}\nSent: 02:14 +07"
         self.assert_supplier_finished(name, session, self.relay_prompt(body))
+
+    def test_a_wait_on_a_codex_showrunner_or_member_names_the_supplier(self) -> None:
+        name = "codex-showrunner-wait"
+        session = self.covered_wait_phase(name, unit_owned=True)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
+                                                  "UNIT_NOW_EPOCH": "1020", "UNIT_SYNC_WRITES": "0"}))
+        showrunner = fixture_member("showrunner", name="reservation")
+        _ = staff.set_home(showrunner.id, staff.SessionHome(self.root / ".codex2"))
+        aliases = ("showrunner:reservation", showrunner.id, f"session:{showrunner.current_session}")
+        named = progress_history.NamedSupplier(f"codex:{showrunner.current_session}")
+        with (patch("scripts.message.sessions.live_sessions", return_value=[]),
+              patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (200,))) as read):
+            self.assertTrue(progress_history.record_turn_wait(
+                session, "director", "Report sent.\n\n— blocked: waiting on the showrunner for the checkpoint"))
+            for alias in aliases:
+                for observed, expected in (
+                    (herdr.LiveConversation("codex", (200,)), named),
+                    (herdr.UnknownConversation("not proved"), named),
+                    (herdr.StoppedConversation(), progress_history.NoNamedSupplier("supplier's Codex thread does not run")),
+                ):
+                    with self.subTest(alias=alias, observed=observed):
+                        read.return_value = observed
+                        self.assertEqual(progress_history._supplier_address(alias), expected)  # pyright: ignore[reportPrivateUsage]
+        marker = cast(dict[str, object], json.loads((session / "turn_wait.json").read_text()))
+        self.assertEqual(marker["wait_kind"], "WaitingForSupplier")
 
     def test_claude_notice_preserves_postmaster_proof(self) -> None:
         name = "claude-postmaster"
@@ -11091,6 +11117,19 @@ class StaffProgressHistoryTests(StaffTestCase):
                 recover(argparse.Namespace(root=""))
             ended.assert_called_once_with(run, progress_history.RetryRunEnd.RECOVER)
             self.assertEqual(authority.call_count, int(isinstance(retained, staff.StaffAbsent)))
+
+    def test_run_end_recovery_checks_lost_runs_in_open_and_staff_run_folders(self) -> None:
+        run = self.root / "run"
+        opened = replace(fixture_member("showrunner", name="recover"), run=staff.OpenRun(run))
+        idle = fixture_member("showrunner", name="no-open-run")
+        recover = cast(Callable[[argparse.Namespace], None], getattr(progress_history, "_recover_run_ends"))
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((opened, idle))),
+              patch.object(progress_history, "end_run", return_value=progress_history.RunEndSettled.OPEN) as ended,
+              patch.object(detached_runs, "recover_lost_runs") as lost):
+            recover(argparse.Namespace(root=""))
+        ended.assert_called_once_with(run, progress_history.RetryRunEnd.RECOVER)
+        self.assertEqual([cast(Path, call.args[0]) for call in lost.call_args_list],
+                         [run, unit_runs.staff_run_folder(opened.id), unit_runs.staff_run_folder(idle.id)])
 
     def test_selected_events_follow_staff_for_multiple_worktrees_without_parsing_other_events(self) -> None:
         owner = fixture_member("showrunner", name="records")

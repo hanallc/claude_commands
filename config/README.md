@@ -195,12 +195,17 @@ The page checks the report every `page.poll_seconds` seconds.
 ## list_copy.conf
 
 `scripts/list_copy/list_copy.py` reads this file. `docs/as-built/list-copy.md` describes the sealed copy.
-Each `store.<name>` row copies one file or folder of the List to the same path in the box.
+Each `store.<name>` row selects a file or folder at the same path in the box.
+`shared_copy.stores` lists folder stores that share a read-only base. Each run writes to its own layer.
+`shared_copy.folder` names the private base folder on the system disk. Keep it outside the build root.
+`shared_copy.max_age_minutes` limits the age of a base when a run selects it.
+The run records, Git data and pictures can be older than the List by up to this limit.
+Use `--new-base` only for the last sealed proof before a live stop.
 A store with no row is missing in the box. Add the row in the change that adds the store.
 `leave_out.<name>` lists the patterns that the copy of a store leaves out.
-Each `checkout.<name>` row makes an empty Git checkout, then its worktrees as `<branch>:<path>`.
+Each `checkout.<name>` row names a main Git checkout. Local production documents select its worktrees.
 `library_address` is the one address that the box browser answers, from a file.
-The `proof_` rows name the staff that the proof uses and the places that the box must not reach.
+The `proof_` rows set time limits and name the places that the box must not reach.
 
 ## list_stop.conf
 
@@ -258,6 +263,9 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
+Each unit and showrunner on Claude runs in Code Mode. Set `unit` or `showrunner` to `false` in `[code_mode]` to turn it off for new sessions of the role.
+Each start and restart in Code Mode also turns Remote Control on.
+An ordinary session of the role changes to Code Mode at its next restart or account move. A session in Code Mode stays in it.
 Use the same key in `[compact_windows]` for a Claude window or in `[service_tiers]` for a Codex tier.
 Use `unit.east/duplicate` for a namesake unit. Encode the parent and unit name separately.
 A named row inherits the role default when the named row is absent.
@@ -699,7 +707,7 @@ Reports read local evidence without an AWS call or a coordination file.
 `gate_type_window_days=14` sets the matrix and trend window; the trend ends with totals and median times for all shown days.
 Each active peer report shows its last successful exchange and latest failure.
 The report gives `buildlog sync` and `buildlog sync resume` actions when needed.
-Target status separates confirmed results from slots retained for cleanup.
+Target status separates confirmed results from claims retained for cleanup.
 
 Positive numeric settings use the readable lower bound `# range: 0.001..`.
 Zero-permitted settings retain `# range: 0..`. Whole-number settings retain their existing limits.
@@ -785,7 +793,7 @@ Confirmed delivery prevents further attempts.
 `controller.json` retains instance evidence, action intent, capacity retry time, and the drain deadline.
 `instance_type=m7a.4xlarge` selects the Spot price history.
 `aws_timeout_s=30` bounds each AWS command. `snapshot_max_age_s=60` bounds queue evidence.
-The controller reads only the saved admission snapshot and excludes rows that left for a local execution slot.
+The controller reads only the saved admission snapshot and excludes rows that left for a local start.
 `permission_ttl_s=90` bounds remote spending permission.
 The controller transfers admission evidence through Tailscale SSH, separately from buildlog synchronization.
 `remote_state_directory` stores the admission envelope, boot binding, idle evidence, and interruption record on the target.
@@ -797,7 +805,6 @@ The remote agent records interruption before it signals active process groups.
 The runner reports `aws_interrupted=<generation>` after interruption. The sender retains this evidence and the original queue time.
 `idle_stop_minutes` controls the remote idle stop. `drain_max_minutes` bounds a controlled drain without resetting its deadline.
 Confirmed stopping, stopped, or terminated evidence releases only unchanged claims captured for that target and generation.
-A retained `.linux-run.json` marker includes boot identity. Recovery preserves new processes that reuse an earlier PID.
 
 Commands read the SSH, retry, storage, hold and claim settings from this file.
 Block and claim settings use the same units as `mac_test.conf`.

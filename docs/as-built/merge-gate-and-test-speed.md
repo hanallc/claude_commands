@@ -176,7 +176,7 @@ When the queue permits a retry, it keeps the original queue request and can assi
 `copies.py gate-step` uses one placement.
 `copies.py run` and `copies.py gate-step` preserve status 79 or 80 if cleanup fails.
 They report the cleanup error on standard error.
-Checkpoint and bump treat these statuses as blocked.
+Checkpoint and after-merge gates treat these statuses as blocked.
 The daily check records no red result for a placement refusal.
 The daily check uses the same queue retry as `copies.py run`.
 The wrapper tells the production owner if the queue ends the run without a result.
@@ -200,7 +200,7 @@ The command uses `{tree}` for its checkout or repository argument.
 A base check uses the prepared base commit.
 A copy setup failure blocks the checkpoint and reports the test log path.
 The checkpoint skips the rerun and the base check after a copy setup failure.
-Bump gates use `copies.py gate-step` when they have placement targets.
+After-merge gates use `copies.py gate-step` when they have placement targets.
 The checkpoint lets `gate-step` use the default placement rule.
 If the guest cannot return a result after a test started, the gate reports status 80 and gives the reason.
 Each failure with a stream status names that status and the last 1200 characters of the stream standard error (`stream_report`).
@@ -811,6 +811,10 @@ A static Python graph selects a test module under five rules:
 5. The test or its test-support module uses `module_budget.loaded_modules`, and a script that it directly imports names a changed Python module by its dotted name.
    A changed package file counts when the script names a module of the package.
 
+A change to a file in `TEST_RUNNER_FILES` (`scripts/lib/python_startup/sitecustomize.py`) selects each test module.
+The test runner or the Python startup loads these files in the test processes.
+`affected_report.py` shows this reason as `test runner file`.
+
 The third rule follows imports only through `*_test_support.py` modules.
 A whole path token matches any changed file, including a repository-root file.
 A base name token also matches when the source shares the file's folder or contains that folder's name as a token.
@@ -988,7 +992,7 @@ It retries a failed push with the same result ID until the sender accepts it or 
 A pending notice to an assigned unit never triggers a push.
 The check skips other branches, manual type checks and old full runs.
 Only the merge programs start test gates that count for `main-red`.
-These include merge groups, bumps, reruns and probes of pinned main.
+These include merge groups, after-merge gates, reruns and probes of pinned main.
 The nightly run checks types only.
 A unit or worker run cannot open or close a result or save a candidate.
 A finished test gate counts on a clean commit in the first-parent history of `origin/main`.
@@ -1151,6 +1155,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   For a matching direct test scope, one systemd query checks for a finite runtime limit and SIGKILL.
   A process with an existing limit keeps its current folder and reads no test limit configuration.
   A Linux process with a user systemd manager moves into a `claude-direct-test-*` scope under its nearest slice, with the runtime limit and SIGKILL.
+  The scope name carries the session id of the agent that started the test. After the test, the observer stops the scope, reads its result and clears a failed scope.
   The test and its browser share the memory limit in `config/test_times.conf` (`direct_test.memory_limit_mib`, default 2048 MiB).
   The scope uses a lower `memory.max` if any cgroup between the process and that slice sets one.
   It also takes the lowest `memory.high` and `memory.swap.max` from those cgroups.
@@ -1177,10 +1182,12 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A later `package_root.py` run inside an import selects the checkout only and starts no folder.
   `gate.py --affected` uses the gate parent for its outer run.
   A direct test in a modeled checkout keeps each `r*` run folder in `test-runs` in its build output.
+  The checkout is the one that holds the test script, also in another repository. Without such a script, the working folder selects it.
   Worktree and main checkouts use their `target` link to the build output.
   On natedev, a modeled `~/.claude` uses `/build/claude/main/test-runs`.
+  When a cleanup removed the output of a main checkout, the run makes the folder again.
   Numbered copies use their own `target` folder.
-  A checkout without a model output uses `$TMPDIR/test-runs`.
+  A checkout without a model output uses `$TMPDIR/test-runs`. The run stops when that folder is in a session, unit or shared test root.
   A nested legacy run uses the parent of the current run folder.
   A gate job without `MERGE_GATE_MODULE_DIR` keeps the timed runner folders in its `TMPDIR`.
   A direct timed runner selects the output from the checkout that contains `start_dir`.
@@ -1196,6 +1203,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   SIGTERM and SIGKILL leave recorded residue until the next sweep observes a free lock.
   No signal handler runs cleanup.
 - Each test module gets a fresh `BUILDLOG_DIR` inside its temp root, so its log rows cannot reach the real build log.
+- Each test module reads the settings of the tested checkout: the gate sets `CONF_DIR` to its `config` folder. A `CONF_DIR` from the caller stays in force.
 - Each test module starts with tripwires for `cargo`, `rustc`, `rustdoc`, `rustup` and `cargo-nextest` first on PATH: any call, including lookup commands, exits 99 and fails the module with the tool and arguments; a module can put its own stubs first. Each module also gets a private `BUILDLOG_LIVE_MEMORY_TRIPWIRE` record path: a recorded read of `/proc/meminfo` or `/proc/pressure/memory` fails the module with `a test read live memory`, the path and the arguments, even if its tests pass. Neither kind of tripwire failure runs again, including after a signal during a natedev hold. An incomplete or invalid memory record also fails the module and prints `a test read live memory (unreadable record):` with the raw line. The types job gets no live memory tripwire.
 - Exit 5 with `Ran 0 tests` and `NO TESTS RAN` counts as a pass: Python 3.13's exit for a helper module with no tests.
 - The daily run starts the basedpyright jobs (`types`).
@@ -1386,24 +1394,55 @@ Migration gives each resulting request a new ID.
 The showrunner supplies the target and any missing invocation.
 `next` is an alias for `claim-group`. It prints the group ID, or prints nothing when no rows qualify.
 A group ID holds the claim second and the first row's commit. When that ID exists, the group takes the next free second.
-`take-bump` saves the approved single checkpoint claim before it removes the row.
-Run `take-bump` again to recover the arguments if dispatch stops.
-The queue stores pending claims by ID in `bump-claim.json`. It also reads the older single claim.
+Use `land_queue.py merge-first <label> --words "<words>" --tab "<tab>" --at "<time>"` for Merge first.
+Use `land_queue.py bypass <label> --words "<words>" --tab "<tab>" --at "<time>"` for Bypass.
+Each order replaces the previous order on that row.
+With `add --replace`, a Merge first order stays with the new commit of the row.
+A bypass is for one exact commit. It stays only when the commit is the same.
+When the new commit differs, the bypass ends, and the command says that nate must say it again.
+`add --replace`, `withdraw` and a new order also work on a claim that does not run. They refuse a claim that runs.
+The row records nate's exact words, the tab, the time and the session.
+Merge first respects the holds and tests before the push.
+Each queued test step of a Merge first change goes to place 1 of the build line.
+The queue saves nate's words from the order with that move.
+Bypass ignores the holds and starts the full tests after the push.
+A change of documents only runs no merge tests, also with an order.
+The merge unit runs the command in the order notice, even during a group run.
+`take-bypass` takes a fix for main before a bypass.
+`take-merge-first` takes a Merge first row only when neither has priority.
+The command stops the verified detached run of the same merge unit before it gives the single checkpoint arguments.
+A bypass also stops the verified run of a Merge first change for the same destination branch.
+The Merge first change then goes back to the line with its order. Its owners get one notice, and it runs after the bypass.
+A Merge first run checks for a ready bypass immediately before its push. It then saves the start of the push in its run record.
+A run that pushes does not stop. The bypass waits, and the command prints the reason.
+A fix for main without an order stops no run. It waits for the end of the Merge first run, and the command prints the reason.
+A push delays the order. The group returns the selected member and retains the other members.
+The next `recover-group` continues the group on the current main after success or failure.
+The queue saves each claim by ID before it removes the row.
+Repeat the same claim command to recover the arguments after an interruption.
 Each merge unit recovers only claims for productions it serves or productions without a merge unit.
 A pending claim for another unit does not block a new claim.
-Bump recovery checks running commits only for the same destination.
-One worker holds the production's bump execution lock from input validation through completion.
-Workers also share `bump-execution.lock` during claims and execution.
+Claim recovery checks running commits only for the same destination.
+One worker holds the production's urgent execution lock from input validation through completion.
+Workers also share a compatibility lock during claims and execution.
 An older worker holds this lock exclusively, which prevents duplicate execution.
 A refusal releases that worker's claim and returns the same request ID without approval.
 A held stop for the row's own input, such as an item mismatch at the merge, is a refusal while the commit is not on origin.
-A machine fault, or a stop after the push, keeps the claim for a retry.
-A failed run whose merge is on its destination branch completes the claim, so `take-bump` takes the next bump.
+When the change itself is the cause of a stop before the push, the queue returns the row without the order.
+Such causes are its own red tests, its own input, and a conflict or a validation failure that names one of its files.
+The unit, its showrunner and the producer of the item then each get one notice with the reason.
+Each other stop before the push keeps the claim and its order for a retry.
+Examples are a machine fault, a stop signal, no place for the tests, and a test that is red on main without the change.
+A fault of the production document, such as a `Promote` folder that does not exist, also keeps the claim.
+A claimed row that goes back to the line takes the place before the next row that was behind it.
+A ready order or open order claim stops groups of the same merge unit and destination branch.
+The group checks the line under its lock before publication. A held Merge first order lets the group continue.
+A failed run whose merge is on its destination branch completes the claim, so the unit can take the next order.
 The next promotion carries that merge to main.
-The queue refuses approval or migration for a checkpoint with a live bump claim.
-A group skips checkpoints with live bump claims, explicit bumps, and fixes for open `merge blocking` items.
-Only `take-bump` takes these fixes.
-A merge unit uses `claim-group` and `take-bump` only for productions it serves or productions without a merge unit.
+The queue refuses approval or migration for a checkpoint with a live urgent claim.
+A group skips checkpoints with live urgent claims, ordered rows, and fixes for open `merge blocking` items.
+Only `take-bypass` takes these fixes.
+A merge unit uses `claim-group`, `take-merge-first` and `take-bypass` only for productions it serves or productions without a merge unit.
 The same rule applies to recovery. Other callers can claim any production.
 An absent staff record permits all productions. A failed staff read stops the claim and reports the error once.
 If a production lookup fails, the merge unit skips that production and reports the error once per command.
@@ -1452,16 +1491,36 @@ The queue saves final failure receipts before it closes a held group.
 The group keeps its record if the line lacks the original request for a pending or held checkpoint.
 The queue removes merged and returned requests by the member's saved request ID.
 The queue keeps rows when the old group record lacks their request IDs.
+A change that a group returns for a red test or a conflict keeps its place one time (List 408).
+The kept place is a row with no commit. It holds back no other row.
+When a new row has the label of a kept place that it cannot take, that kept place ends.
+The place ends `replace_after_fail.time_limit_minutes` after the return, as a kept place of the build line does. `list` shows this time.
+The next `add` of the same unit and List item takes the place with no option. The label can be different.
+After that time, or after `replace_after_fail.max_times` returns in sequence, the next row goes to the end of the line.
+Only nate's words move a row. An agent has no option to put a row in front.
+`land_queue.py move <label> --place <n> --words "<words>" --tab "<tab>" --at "<time>"` puts a free row at that place of `list`.
+Without `--place` the row goes to place 1. A place past the end puts it last. A kept place has no number.
+The row saves the words, the tab, the time, the session and both place numbers. `list` shows all but the session.
+A move does not change the holds, and it does not stop a group. A new commit in the place keeps the move.
+Three rows take a place with no words: a fix for an open `merge blocking` item goes to the front, a free row with a new commit keeps its place, and the next change takes its kept place.
+`withdraw` ends a kept place. A return that `return-member` asked for keeps no place.
+A fix for an open blocking item still goes to the front. Its kept place ends.
 Withdraw, replacement, migration, and cleanup save the disposition of each row before they change the line.
 Builds reads a preview of the group claims and queue.
 `resume-group` schedules the same group for rows that reach a search limit.
+A Kill of a merge test on the Builds page saves a hold in `groups/killed/` of the gate state folder (List 1010).
+Each run and recovery of that group or urgent claim refuses or skips it, and `list` shows **Killed from the Builds page**.
+The hold keeps the rows of the group. It holds back no other row.
+A killed urgent claim refuses `withdraw` and a replacement until `resume-group`.
+`resume-group <id>` ends the hold and wakes the merge unit. A line pass removes the hold of a group or claim that ended.
+The units of the group get no stop notice for a Kill.
 The units board reads the line to show `<Nth> in line` for a waiting checkpoint.
 
 ### Queued checkpoint batches
 
 `merge_checkpoint.py --production <name> --batch <file>` lands a group of checkpoints.
 Each nonempty line contains the arguments for one checkpoint.
-Batch lines refuse `--bump`, `--from-child` and `--checkpoint`.
+Batch lines refuse `--tests-after-merge`, `--from-child` and `--checkpoint`.
 A batch can contain one checkpoint.
 
 A merge uses the phase item first, then the commit trailers and subjects.
@@ -1589,7 +1648,7 @@ The runner reuses the saved gate result unless the base or gate policy changed.
 It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
-After successful promotion, the queue sends one urgent notice to each owner showrunner for a group part or a claimed bump.
+After successful promotion, the queue sends one urgent notice to each owner showrunner for a group part or an urgent merge.
 The notice says `On main at <tip>.` and lists each unit, phase, row label, and merge hash.
 Without a configured promotion, the notice says `Published to <branch> at <tip>.`
 A failed or held promotion sends no notice.
@@ -1674,12 +1733,12 @@ The merge group rules require a Bug for every intermittent failure, even when th
 Keep the test in the gate.
 A failure that does not reproduce by itself leaves other merges eligible.
 A test that fails on main holds every pending row in the group.
-Release a held row only after every blocking item closes, or after a green bump gate of the red fix for that item.
+Release a held row only after every blocking item closes, or after a green after-merge gate of the red fix for that item.
 A fix for an open blocking item goes ahead of ordinary rows, after fixes already in the line.
-`take-bump` takes such a red fix first, ahead of bump rows, as a bump. The row needs no `--bump` and no stop order (nate, Dec 11).
-`land_queue.py list` shows it as `red fix: next for take-bump`.
-`take-bump` saves the List item of a red fix under its destination and commit in `red-fix-gates.json`.
-The bump gate records the merge destination separately from the staff parent.
+`take-bypass` takes a red fix before orders. It stops no group and runs tests after the push.
+`land_queue.py list` shows it as `red fix: next for take-bypass`.
+`take-bypass` saves the List item of a red fix under its destination and commit in `red-fix-gates.json`.
+The after-merge gate records the merge destination separately from the staff parent.
 A green gate uses the destination and commit to remove the matching item from the holds of every row.
 For older gate records without a destination, the gate uses the staff parent's name.
 The gate also reads older entries that use only the commit as the key.
@@ -1764,7 +1823,7 @@ The `ci_points` fake `gh` uses the `GH_STUB` shell and jq fixture in `test_ci_po
 
 **`scripts/production/test_add_showrunner.py`** keeps its launch, account, trust and registry cases in one module, sharing `add_showrunner_test_support.py`. Each class builds an account/tool seed once and restores private files and symlinks at the same paths before each case. Synchronous commands run the real parser and handlers through `invoke_cli`; the fixture's herdr/systemd, registry and message scripts run in process with their recorded arguments and file effects intact. Git and the fake herdr agent-start command remain subprocesses. One complete launch case and the unset poll-default check retain their Python subprocess boundaries. Registry retries use a controlled clock, recording the requested interval; dummy session processes block on a pipe until cleanup, instead of expiring after 60 seconds.
 
-Doc verification runs in `test_verify_doc.py` (workspace flags and judged trees), `test_verify_doc_checkout.py` (checkout and target reuse), `test_verify_doc_recovery.py` (missing or damaged indexes), `test_verify_doc_records.py` (edit detection and durable records), and `test_verify_doc_mac.py` (held-Mac routing). `verify_doc_test_support.py` builds one Git/tool seed per class and restores private copies at the same paths; standalone dev-feature consumers keep their own temporary fixture. The real Python shim uses a seeded interpreter cache, and trivial rustc/refusal tools use shell stubs. The real Bash verification and Cargo-recording processes remain because these cases prove their environment, exit status and file effects across process boundaries. There are no fixture sleeps or admission-budget waits; explicit mtimes prove checkout reuse, and the named 600-second hang guard in `scripts/lib/test_hang_guard.py` only guards hangs. All original test bodies and assertions are retained.
+Doc verification runs in `test_verify_doc.py` (workspace flags and judged trees), `test_verify_doc_checkout.py` (checkout and target reuse), `test_verify_doc_recovery.py` (missing or damaged indexes), `test_verify_doc_records.py` (edit detection and durable records), and `test_verify_doc_mac.py` (held-Mac routing). `verify_doc_test_support.py` builds one Git/tool seed per class and restores private copies at the same paths; standalone dev-feature consumers keep their own temporary fixture. The seed copies only the programs in `verify_doc_helper_files.txt` and the files that they import. A test that reads or runs another helper file fails with the name of the file. The real Python shim uses a seeded interpreter cache, and trivial rustc/refusal tools use shell stubs. The real Bash verification and Cargo-recording processes remain because these cases prove their environment, exit status and file effects across process boundaries. There are no fixture sleeps or admission-budget waits; explicit mtimes prove checkout reuse, and the named 600-second hang guard in `scripts/lib/test_hang_guard.py` only guards hangs. All original test bodies and assertions are retained.
 
 Final gate records run in `test_verify_final_pass.py` and its compiler, script, unstaged, staged, untracked, failure, edit, commit, and record subject modules. `verify_final_pass_test_support.py` builds one real Git fixture per class and restores each case at the same path, with the real Python shim's interpreter cache seeded. The tests retain Bash verification, Git, Cargo stand-ins, and read-only queries across their process boundaries. They cover clean proofs, changed compilers/scripts, dirty trees, tool failures, concurrent edits, and record pruning; all original assertions remain. Fixture memory admits immediately, there are no fixed sleeps, and command completion uses a named 600-second hang guard in `scripts/lib/test_hang_guard.py`.
 

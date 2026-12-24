@@ -74,8 +74,7 @@ from scripts.notify import silence
 from scripts.notify import decision_priority
 from scripts.notify.phone_footer import MESSAGE_MAX, phone_footer, sender_name
 from scripts.notify.push_catalog import (NATE_ADHOC_TEXT_ID, NEEDS_GO_ASK, NEEDS_GO_TEXT,
-                                         PAID_CREDIT_ACTION_PREFIX, RESTART_FAILED_TEXT_ID,
-                                         remaining_credit_accounts)
+                                         PAID_CREDIT_ACTION_PREFIX, remaining_credit_accounts)
 from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionAllowed, ActionRefused,
                          ActionRequired, ActionUnstated, UserAction, notification_body, notification_header,
                          notification_message, parse_user_action, phone_message, read_notification, refused_at,
@@ -762,24 +761,6 @@ def _deliver_here(push: silence.KeptPush, identity: push_reference.PushIdentity,
                          header=push.get("header")).exit_code
 
 
-def _update_kept_restart_failure(action: UserAction, body: str) -> push_texts.RenderedPush | None:
-    """Read the session and account from the saved legacy text."""
-    prefix = "In the Claude session named natedev on the natedev computer, run /agents restart "
-    if not isinstance(action, ActionRequired) or not action.text.startswith(prefix) or not action.text.endswith("."):
-        return None
-    account = action.text[len(prefix):-1]
-    prefix = "After your restart request, "
-    if not body.startswith(prefix):
-        return None
-    session, found, _ = body[len(prefix):].partition(f" on Claude account {account} did not restart on ")
-    if not found or re.match(r"(?:one|[0-9]+) sessions?\b", session, re.IGNORECASE):
-        return None
-    try:
-        return push_texts.render(RESTART_FAILED_TEXT_ID, session=session, account=account, identity="")
-    except ValueError:
-        return None
-
-
 def refresh_paid_credit_action(push: silence.KeptPush, account: str, action: UserAction) -> UserAction:
     """Use the live account list for a paid-credit push released from silence."""
     if not isinstance(action, ActionRequired) or not action.text.startswith(PAID_CREDIT_ACTION_PREFIX):
@@ -812,15 +793,6 @@ def post_kept(push: silence.KeptPush, keys_file: Path = KEYS_FILE, post: Post = 
     if not reason and text_id and not any(entry.id == text_id for entry in push_texts.catalog()):
         reason = f"retired template {text_id}"
     elif not reason:
-        if text_id == RESTART_FAILED_TEXT_ID and (
-                title == "Claude coding work remains stopped"
-                or (isinstance(action, ActionRequired) and "/agents restart " in action.text)):
-            rendered = _update_kept_restart_failure(action, body)
-            if rendered is None:
-                reason = "restart failure lacks saved resume values"
-            else:
-                title = rendered.posted_title
-                action, body, session = rendered.action, rendered.posted_body, rendered.session
         if text_id in token_expiry.ALERT_IDS and not push_texts.approval_date(text_id):
             reason = TOKEN_APPROVAL_REQUIRED
         if reference["kind"] == "question":

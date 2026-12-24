@@ -32,6 +32,8 @@ def export_line(path: Path) -> str:
 def main() -> int:
     from scripts.lib import build_folders, session_folder
 
+    if session_folder.HELPER_ENV in os.environ:
+        return 0
     try:
         raw = cast(object, json.loads(sys.stdin.read()))
     except (ValueError, UnicodeDecodeError):

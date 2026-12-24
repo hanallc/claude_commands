@@ -151,7 +151,7 @@ def cloud_reading(reading: admission_records.QueueRead) -> wire.CloudQueueRead:
 
 def cloud_wait_record(row: wire.CloudRow) -> admission_records.RankedWaiter:
     return admission_records.RankedWaiter(pid=row.owner.pid, start_time=row.owner.start_time,
-        since=row.since, need=0, order=admission_records.NormalOrder())
+        since=row.since, need=0)
 
 
 def empty_mac_reading(fixture: QueueFixture) -> None:
@@ -266,6 +266,16 @@ class MacQueueViewTests(unittest.TestCase):
         placed = self.mac_source_build(("/usr/local/bin/mac_queue_run",), placement="episode/attempt")
         self.assertEqual((placed.gate_placement, placed.source_name), ("episode/attempt", ""))
 
+    def test_only_a_command_that_compiles_is_a_build(self) -> None:
+        for command, expected in (("/bin/cargo build -p hana", True), ("cargo +nightly --config a.toml clippy", True),
+                                  ("cargo-nextest nextest run", True), ("cargo rustc -p hana", True),
+                                  ("/bin/rustc source.rs", True), ("cargo test it's", True),
+                                  ("cargo fmt", False), ("/bin/cargo fmt --all -- --check", False),
+                                  ("cargo metadata", False), ("cargo", False), ("rustc --version", False),
+                                  ("zsh", False)):
+            with self.subTest(command=command):
+                self.assertEqual(queue_view.compiles(command), expected)
+
     def test_gate_records_classify_process_trees_and_reject_reused_pids(self) -> None:
         with QueueFixture(captured=False) as fixture:
             records = fixture.root / ".local/state/mac-gate/records"
@@ -299,7 +309,7 @@ class MacQueueViewTests(unittest.TestCase):
             result = subprocess.run(["sh", "-c", script], text=True, capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             data = cast(dict[str, list[dict[str, object]]], json.loads(result.stdout.removesuffix("rc=0\n")))
-            self.assertEqual([row["pid"] for row in data["unplaced_runs"]], [50, 90, 100])
+            self.assertEqual([row["pid"] for row in data["unplaced_runs"]], [50, 70, 90, 100])
             self.assertEqual({row["pid"]: row["gate_label"] for row in data["builds"]},
                 {11: "placement episode/attempt", 21: "user", 40: "hana-ci", 70: "unplaced"})
             _ = (fixture.root / "mac_test.conf").write_text("host=fixture-mac\n# range: 5e-324..\nconnect_timeout_s=2\n")
@@ -308,7 +318,9 @@ class MacQueueViewTests(unittest.TestCase):
                   mock.patch.object(queue_view, "mac_reading_path", return_value=path)):
                 queue_view.refresh_mac_builds()
                 reading = queue_view.read_mac_builds()
-            self.assertEqual([run.pid for run in reading.unplaced_runs], [50, 90, 100])
+            # rustc --version compiles nothing. A program under launchd started pid 21 with no placement.
+            self.assertEqual([run.pid for run in reading.unplaced_runs], [70, 21, 90, 100])
+            self.assertEqual(reading.unplaced_runs[0].command, "cargo build")
             self.assertEqual([build.pid for build in reading.builds], [40, 70, 11, 21])
 
     @unittest.skipIf(os.geteuid() == 0, "Root can read a folder with mode 000.")
@@ -390,14 +402,17 @@ class MacQueueViewTests(unittest.TestCase):
                     ("future label", queue_view.MacGateLabel.UNAVAILABLE)):
                 with self.subTest(origin=origin, wire=wire):
                     build = queue_view.MacBuild(100, "/Users/nate/hana", NOW, origin=origin,
-                                                ci_runner="hana-mac-1", ci_job="test-hana")
+                                                ci_runner="hana-mac-1", ci_job="test-hana",
+                                                github_run=admission_records.GitHubRun("hanallc/hana", 4242, 2))
                     row = queue_view.mac_build_record(build)
                     self.assertEqual(queue_view.mac_build_from_record(row), build)
                     del row["origin"]
                     self.assertIs(queue_view.mac_build_from_record(row).origin, queue_view.MacBuildOrigin.UNKNOWN)
-                    del row["ci_runner"], row["ci_job"]
+                    del row["ci_runner"], row["ci_job"], row["github_run"]
                     self.assertEqual(queue_view.mac_build_from_record(row).ci_runner, "")
                     self.assertEqual(queue_view.mac_build_from_record(row).ci_job, "")
+                    self.assertEqual(queue_view.mac_build_from_record(row).github_run,
+                                     admission_records.GITHUB_RUN_NOT_RECORDED)
                     row["gate_label"] = wire
                     restored = queue_view.mac_build_from_record(row)
                     self.assertIs(restored.gate_label, expected)
@@ -425,6 +440,8 @@ class MacQueueViewTests(unittest.TestCase):
                      "resident_bytes": 0, "started_at": NOW},
                 80: {"parent": 1, "command": "", "executable": "/runner", "resident_bytes": 0, "started_at": NOW},
             }
+            data = struct.pack("i", 1) + (b"/bin/cargo\0\0cargo\0RUNNER_NAME=hana-mac-1\0GITHUB_JOB=test-hana\0"
+                + b"GITHUB_REPOSITORY=hanallc/hana\0GITHUB_RUN_ID=4242\0GITHUB_RUN_ATTEMPT=2\0\0")
             for command, parent, expected in (
                 ("/actions/Runner.Worker spawn", 1, "ci"),
                 ('"/actions runner/Runner.Listener" run', 1, "ci"),
@@ -440,7 +457,7 @@ class MacQueueViewTests(unittest.TestCase):
                         "read_captures = lambda processes: {}\n" +
                         f"output = lambda arguments: 'p100\\nn{folder}\\n'\n" +
                         "repository_name = lambda folder: 'hana'\n" +
-                        "process_environment = lambda pid: {'RUNNER_NAME': 'hana-mac-1', 'GITHUB_JOB': 'test-hana'}\n" +
+                        f"process_environment = lambda pid: cargo_environment({data!r})\n" +
                         "print(json.dumps(read_builds()))")
                     result = subprocess.run(["sh", "-c", script], text=True, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -450,6 +467,9 @@ class MacQueueViewTests(unittest.TestCase):
                     self.assertEqual(rows[0]["origin"], expected)
                     self.assertEqual(rows[0]["ci_runner"], "hana-mac-1" if expected == "ci" else "")
                     self.assertEqual(rows[0]["ci_job"], "test-hana" if expected == "ci" else "")
+                    self.assertEqual(queue_view.mac_build_from_record({**rows[0], "counter": {}}).github_run,
+                                     admission_records.GitHubRun("hanallc/hana", 4242, 2) if expected == "ci"
+                                     else admission_records.GITHUB_RUN_NOT_RECORDED)
 
     def test_mac_reader_preserves_the_submitting_session_and_verify_call(self) -> None:
         with QueueFixture(captured=False) as fixture:
@@ -932,7 +952,7 @@ class QueueViewTests(QueueViewFixtureTests):
         return replace(queue_model(self.fixture), reading=reply.reading)
 
 
-    def test_unit_override_survives_restart_and_matches_priority(self) -> None:
+    def test_unit_override_survives_restart_and_matches_the_move(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
             fixture.hold_starts()
@@ -947,11 +967,9 @@ class QueueViewTests(QueueViewFixtureTests):
             _ = fixture.server.handle_request(later)
             labels = {first.identity.session_id: UnitLabels("first", "builds", "other-unit"),
                       later.identity.session_id: UnitLabels("gate", "builds", "wrong-unit")}
-            with mock.patch.object(gate, "priority_labels", return_value=labels):
-                refused, = fixture.completed_queue_change(wire.PrioritySetRequest("wrong-bump", "wrong-unit", "urgent", "user"))
-                self.assertIsInstance(refused, wire.Refused)
-                replies = fixture.completed_queue_change(wire.PrioritySetRequest("bump-unit", "queue-unit", "urgent", "user"))
-                self.assertEqual(replies, [wire.Ok()])
+            with mock.patch.object(gate, "session_units", return_value=labels):
+                moves = fixture.approve_move(later.owner.pid, unit="queue-unit")
+                self.assertEqual([move.unit for move in moves.moves.values()], ["queue-unit"])
                 model = self.service_model(fixture)
                 self.assertEqual([step.pid for step in model.reading.view.waiting], [later.owner.pid, first.owner.pid])
                 self.assertEqual(model.reading.view.waiting[0].unit, "queue-unit")

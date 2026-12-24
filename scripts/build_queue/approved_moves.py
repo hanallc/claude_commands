@@ -98,6 +98,7 @@ class ActionNotApplied:
     unit: str
     actor: str
     reason: str
+    step_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -133,7 +134,6 @@ class SavedGrant:
 @dataclass(frozen=True)
 class MoveProgress:
     offset: int = 0
-    # A later record of the same actor that applies clears these.
     refusals: tuple[ActionNotApplied, ...] = ()
     # The queue key of the waiting run, or the id of the kept place.
     moves: dict[str, AppliedMove] = field(default_factory=dict)
@@ -198,9 +198,31 @@ def action_status(directory: Path, progress: MoveProgress | None = None
     return (*progress.refusals, *(action for _, action in pending_actions(directory, progress.offset)))
 
 
+class RevokeRefused(ValueError):
+    """The named grant does not exist or already has a revocation."""
+
+
+def _check_revoke(directory: Path, stream: BinaryIO, grant: str) -> None:
+    """Check the saved grant and the pending records under the append lock."""
+    progress = _saved_state(directory)
+    saved = progress.grants.get(grant)
+    known = saved is not None
+    if saved is not None and not isinstance(saved.revoked_at, NotRevoked):
+        raise RevokeRefused("the grant was revoked")
+    for _, entry in _entries(stream, progress.offset):
+        if isinstance(entry.action, GrantMoves) and entry.id == grant:
+            known = True
+        elif known and isinstance(entry.action, RevokeGrant) and entry.action.grant == grant:
+            raise RevokeRefused("the grant was revoked")
+    if not known:
+        raise RevokeRefused(f"no grant {grant}")
+
+
 def save_action(directory: Path, action: PersonAction) -> None:
     path = directory / JOURNAL_NAME
     override_guard.require_shared_state_write(Path(__file__), "build_queue/approved_moves.py", path)
     with store.locked_append(path) as stream:
+        if isinstance(action.action, RevokeGrant):
+            _check_revoke(directory, stream, action.action.grant)
         store.append_locked(stream, codec.snapshot_value(action))
     sync_folder(directory)

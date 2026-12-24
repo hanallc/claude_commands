@@ -1575,13 +1575,15 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
 TRANSCRIPT_TAIL_CHUNK = 1 << 16
 
 
-def reverse_transcript_lines(stream: BinaryIO, *, require_complete_tail: bool = False, raw: bool = False) -> Generator[tuple[int, bytes]]:
+def reverse_transcript_lines(stream: BinaryIO, *, require_complete_tail: bool = False, raw: bool = False,
+                             checkpoint: Callable[[], None] = lambda: None) -> Generator[tuple[int, bytes]]:
     """Read complete lines from the end. Raw mode includes line endings and any unfinished line."""
     position = stream.seek(0, os.SEEK_END)
     end = position
     fragments: list[bytes] = []
     tail = True
     while position:
+        checkpoint()
         size = min(TRANSCRIPT_TAIL_CHUNK, position)
         position -= size
         _ = stream.seek(position)
@@ -2386,11 +2388,76 @@ def profile_worker_berth_environment(row: staff.StaffRow, record: staff.StaffSna
     key = phase_reservation.phase_session_for_owner(owner, run, phase) if phase else ""
     if not key:
         return {}
-    environment = {"UNIT_RUN_DIR": str(run), phase_reservation.SESSION_ENVIRONMENT: key}
-    if (is_test_kind(row.kind)
-            and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(run)):
+    return {"UNIT_RUN_DIR": str(run), **_berth_variables(owner, row.kind, run, key)}
+
+
+def _berth_variables(owner: staff.StaffRow, kind: staff.Kind, run: Path, key: str) -> dict[str, str]:
+    """Name the phase reservation that the worker uses."""
+    if not key:
+        return {}
+    environment = {phase_reservation.SESSION_ENVIRONMENT: key}
+    if is_test_kind(kind) and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(run):
         environment[BOUND_PHASE_ENVIRONMENT] = "1"
     return environment
+
+
+@dataclass(frozen=True)
+class WorkerVariables:
+    """The variables that tell a worker session its role, its run and its phase."""
+
+    values: dict[str, str]
+    removed: frozenset[str]
+    agent_name: str = ""
+
+
+def _worker_variables(name: str, run: Path | None, berth: dict[str, str]) -> WorkerVariables:
+    """Name the role and the run, and drop the owner's own identity."""
+    values = {"UNIT_TEAM_ROLE": name, **berth}
+    removed = frozenset({"STAFF_ID"})
+    if phase_reservation.SESSION_ENVIRONMENT not in berth:
+        removed |= {phase_reservation.SESSION_ENVIRONMENT}
+    if run is not None:
+        values["UNIT_RUN_DIR"] = str(run)
+    return WorkerVariables(values, removed)
+
+
+def switch_variables(row: staff.StaffRow, record: staff.StaffSnapshot, run: Path) -> WorkerVariables:
+    """Give the new session of a worker the variables of its old session."""
+    owner = record.parent_of(row)
+    variables = _worker_variables(row.name, run, profile_worker_berth_environment(row, record, run))
+    saved = pane_launch.newest_publication(pane_launch.record_directory(), (row.id, row.current_session))
+    temporary = saved.entry["environment"].get("TMPDIR") if saved is not None else os.environ.get("TMPDIR")
+    if temporary:
+        variables.values["TMPDIR"] = temporary
+    return replace(variables, agent_name=agent_name(owner, row.name) if owner is not None else "")
+
+
+def owner_policy(owner: staff.StaffRow | None, policy: LaunchPolicy) -> LaunchPolicy:
+    """A worker of an enrolled showrunner has read tools only."""
+    if owner is not None and isinstance(enrolled_worker_owner(owner), EnrolledPaths):
+        return replace(policy, tools=ToolAccess.SHOWRUNNER_REVIEW)
+    return policy
+
+
+class NoSwitchSplit(Enum):
+    OWNER_CLOSED = "the owner has no pane to split"
+
+
+def open_switch_split(row: staff.StaffRow, client: herdr.Herdr, directory: Path, environment: dict[str, str],
+                      label: str) -> herdr.ExistingPane | NoSwitchSplit:
+    """Open an empty shell beside the owner for a worker that has no pane."""
+    record = staff.snapshot()
+    owner = record.parent_of(row)
+    if owner is None:
+        return NoSwitchSplit.OWNER_CLOSED
+    destination = _destination(owner, row.name, _evidence(owner.id, record, client), client)
+    if isinstance(destination, herdr.ExistingPane):
+        return destination
+    if not isinstance(destination, herdr.SplitPane):
+        return NoSwitchSplit.OWNER_CLOSED
+    pane = herdr.open_split(client, replace(destination, label=label), directory, environment)
+    client.label_pane(pane, label)
+    return herdr.ExistingPane(pane, client.command_terminal(pane))
 
 
 def wake_worker_results(hold: WorkerLockHold, identity: StaffId) -> None:
@@ -2813,17 +2880,11 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         environment = policy.configuration.environment(environment)
     launch_home = (staff.SessionHome(Path(environment["CODEX_HOME"]))
                    if policy.settings.kind == "codex" else staff.HomeUnknown())
-    environment["UNIT_TEAM_ROLE"] = name.value
-    unset_environment = frozenset({"STAFF_ID"})
-    if berth_session:
-        environment[phase_reservation.SESSION_ENVIRONMENT] = berth_session
-        if (is_test_kind(kind)
-                and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(allowed.run)):
-            environment[BOUND_PHASE_ENVIRONMENT] = "1"
-    else:
-        unset_environment |= {phase_reservation.SESSION_ENVIRONMENT}
-    if explicit or base_kind(owner.kind) == "unit" or isinstance(paths, EnrolledPaths):
-        environment["UNIT_RUN_DIR"] = str(allowed.run)
+    names_run = explicit or base_kind(owner.kind) == "unit" or isinstance(paths, EnrolledPaths)
+    variables = _worker_variables(name.value, allowed.run if names_run else None,
+                                  _berth_variables(owner, kind, allowed.run, berth_session))
+    environment.update(variables.values)
+    unset_environment = variables.removed
     if temporary := os.environ.get("TMPDIR"):
         environment["TMPDIR"] = temporary
     prepared = herdr.prepare_session_environment(str(row.current_session) if row is not None and not switching else "", str(directory), environment,

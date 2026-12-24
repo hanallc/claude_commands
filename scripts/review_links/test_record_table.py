@@ -20,6 +20,7 @@ const lostReplies=new Map();
 let finishPost;
 window.setInterval=()=>0;
 window.fetch=(path,options={})=>{
+ if(String(path).endsWith('/confirm')) return Promise.resolve(Response.json({}));
  if(path===REVIEW_SAVE_FAILURE) return Promise.resolve(Response.json({outcome:'pending'}));
  if(options.method!=='POST'){
   if(new URL(path,location.href).searchParams.has('item-state')){
@@ -28,20 +29,20 @@ window.fetch=(path,options={})=>{
   return new Promise(()=>{});
  }
  const request=new Headers(options.headers).get('X-Undo-Request');
- if(!options.keepalive && lostReplies.has(request)){
+ if(lostReplies.has(request)){
   const reason=lostReplies.get(request);
   lostReplies.delete(request);
-  return Promise.reject(new Error(reason));
+  return Promise.resolve(Response.json({reason},{status:400}));
  }
  return new Promise((resolve,reject)=>{
   finishPost=(reason,refused)=>{
    if(refused) resolve(Response.json({reason},{status:400}));
    else if(reason){
-    if(options.keepalive) lostReplies.set(request,reason);
+    lostReplies.set(request,reason);
     reject(new Error(reason));
-   }else resolve({headers:new Headers(),ok:true,json:async()=>({
+   }else resolve(Response.json({
     answer:'works',request:'a'.repeat(32),token:'b'.repeat(64),item_state:'Closed',words_saved:false
-   })});
+   }));
   };
  });
 };
@@ -99,16 +100,11 @@ window.fetch=(path,options={})=>{
    }else if(action==='works') open(anchor);
    await save.finish(reason,refused);
   };
-  const failureText=(reason,refused=false)=>{
-   if(action==='remove') return 'Save not confirmed: '+reason;
-   return 'Not saved: '+(refused ? reason : 'The save outcome is not known yet.');
-  };
-  const inlineFailureText=reason=>action==='works' ? failureText(reason) : reason;
-  const failure=(row,reason,refused=false)=>{
+  const failure=(row,reason)=>{
    // A lost Remove restores the row. Collapse it to check the table notice.
    if(action==='remove' && recordIsOpen(row)) row.querySelector('.list-toggle').click();
    const label=action==='works' ? row.dataset.key : 'Item '+row.dataset.number;
-   check(!status.hidden && status.textContent===label+': '+failureText(reason,refused),
+   check(!status.hidden && status.textContent===label+': '+reason,
     'the table shows only '+reason);
   };
   for(const row of [first,second,third]){
@@ -116,7 +112,7 @@ window.fetch=(path,options={})=>{
    check(clear(),'a successful save leaves no notice');
   }
   const refused=action==='works';
-  await save(older,'Fixture first failure',refused);failure(older,'Fixture first failure',refused);
+  await save(older,'Fixture first failure',refused);failure(older,'Fixture first failure');
   await save(newer,'Fixture latest failure');failure(newer,'Fixture latest failure');
   await save(next);
   check(clear(),'a later success leaves no notice');
@@ -127,10 +123,10 @@ window.fetch=(path,options={})=>{
    await olderSave.finish('Fixture older overlapping failure');
    if(newerReason){
     failure(newer,newerReason);
-    check(newerSave.form.querySelector('[data-send-status]').textContent.includes(inlineFailureText(newerReason)),
+    check(newerSave.form.querySelector('[data-send-status]').textContent.includes(newerReason),
      'the newer failure stays on its row');
    }else check(clear(),'an older failure adds no notice after a newer success');
-   check(olderSave.form.querySelector('[data-send-status]').textContent.includes(inlineFailureText('Fixture older overlapping failure')),
+   check(olderSave.form.querySelector('[data-send-status]').textContent.includes('Fixture older overlapping failure'),
     'the older failure stays on its row');
   }
   await save(reload,'Fixture failure before reload');
@@ -221,7 +217,6 @@ const element=()=>({hidden:false,textContent:'',dataset:{},value:'',
 let notice=null;
 const empty=element();empty.after=value=>{notice=value;};
 const search=element();
-const actionNotices={...element(),children:[]};
 const makeChips=values=>values.map(filterValue=>{
  const count=element();
  return {...element(),dataset:{filterValue},
@@ -251,14 +246,14 @@ const content={
  dataset:{},addEventListener(){},
  querySelector:selector=>({'[data-filter-row="owner"]':owner,'[data-filter-row="show"]':show,
   '[data-filter-row="type"]':type,'#list-search':search,
-  '[data-empty]':empty,'table':table,'[data-missing-keys]':notice,'[data-for-you-notices]':actionNotices})[selector],
+  '[data-empty]':empty,'table':table,'[data-missing-keys]':notice})[selector],
  querySelectorAll:selector=>selector==='[data-list-item]' ? rows : [],
 };
 const document={createElement:element,getElementById:()=>null};
 const location={search:queryString,hash:fragment,pathname:'/console/review.html'};
 const history={replaceState(_state,_title,url){this.url=url;}};
 const window={},parent=window,pendingSaves=new Map(),saved=new Map();
-const loadBodies=()=>{},rememberItem=()=>{};
+const loadBodies=()=>{},rememberItem=()=>{},reviewDraftWords=()=>'';
 ''' + record_table.SCRIPT + console.REVIEW_PLACE_SCRIPT + review_page.RECORD_LINK_SCRIPT + r'''
 const createTable=createRecordTable;
 {

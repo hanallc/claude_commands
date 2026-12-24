@@ -69,7 +69,8 @@ class RoleFamilyPilotTests(unittest.TestCase):
                     (("blocks", 2), ("message_chars", 4000), ("tool_chars", 500), ("window_bytes", 4096))),
             encoding="utf-8")
         _ = (config / "direct.conf").write_text(
-            "# range: 0..1\nworker_split_ratio=0.5\n# range: 1..60\npane_agent_start_seconds=1\n", encoding="utf-8")
+            "# range: 0..1\nworker_split_ratio=0.5\n# range: 1..60\npane_agent_start_seconds=1\n"
+            + "# range: 0.01..600\nworker_publish_lock_seconds=15\n", encoding="utf-8")
         self.staff_file = self.root / "staff.json"
         self.registry = config / "models.conf"
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1", producers="claude1"),
@@ -172,7 +173,7 @@ status.accounts.age_limit_seconds=45
     def accounts_page(self, *members: tuple[staff.StaffRow, str, accounts.ObservedSessionModel],
                       move_form: bool = False) -> str:
         counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
-        models: dict[tuple[Path, str], accounts.ObservedSessionModel] = {}
+        models: dict[tuple[Path, str], accounts.CountedSessionModel] = {}
         names: dict[tuple[Path, str], str] = {}
         for member, role, model in members:
             assert isinstance(member.home, staff.SessionHome)
@@ -588,7 +589,8 @@ status.accounts.age_limit_seconds=45
             _ = staff.import_assignment_delivery(self.unit.id, f"document-job:{job_id}",
                                                 staff.DeliveryReceiptEvidence(datetime.now(timezone.utc)))
             launch = foreground[-1]
-            (stop_command,) = self.job_hooks(hook_settings(launch), "Stop")
+            # The first Stop handler records the completion. A Codex home also has the role hook of a director.
+            stop_command, *_ = self.job_hooks(hook_settings(launch), "Stop")
             _ = self.run_job_hook(stop_command, {
                 "hook_event_name": "Stop", "session_id": native, "cwd": str(checkout),
                 "transcript_path": str(transcript(native)),

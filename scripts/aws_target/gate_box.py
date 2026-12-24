@@ -16,8 +16,11 @@ from hashlib import file_digest, sha256
 import math
 import re
 import subprocess
+import threading
+import time
 
 from scripts.aws_target import style_tools
+from scripts.aws_target.spot_notice import SPOT_NOTICE_PREFIX as SPOT_NOTICE_PREFIX
 from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import runtime_test_proof, sitecustomize as python_startup
 from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode
@@ -1117,6 +1120,56 @@ def wait_for_metadata(root: Path) -> None:
         fcntl.flock(metadata, fcntl.LOCK_SH)
 
 
+def start_browser_read(root: Path) -> threading.Thread:
+    """Read the files of the first Chromium start in the background.
+
+    A new disk loads each block from its snapshot at the first read.
+    Each thread is a daemon, so the guest can end during the read. An executor joins its threads at the exit.
+    """
+    from contextlib import suppress
+    import shutil
+    import signal
+
+    part_bytes = 8 * 1024 ** 2
+    sizes: list[int] = []
+
+    def read_parts(parts: list[tuple[Path, int]]) -> None:
+        with suppress(OSError):
+            for path, start in parts:
+                with path.open('rb', buffering=0) as source:
+                    _ = source.seek(start)
+                    sizes.append(len(source.read(part_bytes)))
+
+    def read_files() -> None:
+        started = time.monotonic()
+        try:
+            # The chromium command is a script that names the program file.
+            program = re.search(r'/[^" ]*/libexec/chromium/chromium', Path(shutil.which('chromium') or '').read_text())
+            if program is None:
+                return
+            files = [Path(program[0]).with_name(name) for name in ('chromium', 'resources.pak', 'icudtl.dat')]
+            parts = [(path, start) for path in files for start in range(0, path.stat().st_size, part_bytes)]
+            readers = [threading.Thread(target=read_parts, args=(parts[first::4],), daemon=True) for first in range(4)]
+            for reader in readers:
+                reader.start()
+            for reader in readers:
+                reader.join()
+            with (root / 'boot.log').open('a') as log:
+                _ = log.write(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                              + f' browser files read: {sum(sizes) // 1024 ** 2} MiB in {time.monotonic() - started:.1f} s\n')
+        except (OSError, ValueError):
+            pass
+
+    # The main thread receives each signal. The readers get this mask from their parent thread.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+    try:
+        reader = threading.Thread(target=read_files, daemon=True)
+        reader.start()
+    finally:
+        _ = signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    return reader
+
+
 # The live bootstrap verifies the tree before it calls the candidate entry point.
 GUEST = (_SOURCE_COPY_SUPERVISOR + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback, zlib
 root = pathlib.Path(os.environ.pop('GATE_BOX_DIR', '/var/lib/gate-trial'))
@@ -1145,6 +1198,7 @@ for metadata_path in ('/etc/ec2-metadata/instance-identity-document', '/run/clou
 ''' + GUEST_TRANSFERS + CURRENT_FILES_GUEST_SOURCE + '\n' + _SOURCE_COPY_GUEST
          + f'from pathlib import Path\nBOX_USAGE_LOG = {BOX_USAGE_LOG!r}\n'
          + inspect.getsource(log_box_end) + '\n' + inspect.getsource(wait_for_metadata) + '\n'
+         + 'import re, threading\n' + inspect.getsource(start_browser_read) + '\n'
          + r'''links['boot'] = 'warm' if (root / 'prepared').exists() else 'cold'
 result = {**timestamps, 'verdict': 'ready', 'tests': 0, 'skips': 0, 'failed_modules': [], 'memory_peak_bytes': None}
 if links.get('production') and links['step'] == 'size' and gate_request.get('task') != 'paired':
@@ -1181,6 +1235,8 @@ try:
             for name, version in zip(names, tools.map(tool_version, names)):
                 result['tools'][name] = version
         stage('tools checked')
+        if links.get('production') and gate_request.get('task') != 'cargo':
+            start_browser_read(root)
         result['tools']['python_sqlite'] = sqlite3.sqlite_version
     if links['step'] == 'start':
         result['tools_ready_at'] = time.time()
@@ -1376,11 +1432,6 @@ END {
     median = (mhz[int((n+1)/2)] + mhz[int(n/2)+1]) / 2
     printf "min=%.3f median=%.3f", mhz[1], median
 }'''
-
-
-# AWS gives a Spot box a notice two minutes before it ends the box. The log push writes the notice once,
-# so natedev starts the next box before AWS ends this one.
-SPOT_NOTICE_PREFIX = 'Spot notice: '
 
 
 def spot_notice_read() -> str:

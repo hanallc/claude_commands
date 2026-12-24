@@ -29,6 +29,7 @@ cargo_word_in() {
 
 subcommand=
 subcommand_index=0
+toolchain_word=0
 skip_value=0
 for arg in "$@"; do
     (( subcommand_index += 1 ))
@@ -37,7 +38,7 @@ for arg in "$@"; do
         continue
     fi
     case "$arg" in
-        +*) ;;
+        +*) toolchain_word=1 ;;
         -*) if cargo_word_in "$arg" "${value_options[@]}"; then skip_value=1; fi ;;
         *) subcommand=$arg; break ;;
     esac
@@ -57,6 +58,12 @@ if [[ "$subcommand" == clean ]]; then
         (( clean_status == 3 )) || exit "$clean_status"
     fi
     exec "$real_cargo" "$@"
+fi
+
+# A rustfmt.toml can hold settings that only the nightly rustfmt reads. The stable rustfmt gives a warning,
+# ignores them and writes a format that the lint check refuses (List 6103). The lint check uses nightly too.
+if [[ "$subcommand" == fmt && ! ${RUSTUP_TOOLCHAIN+x} ]] && (( ! toolchain_word )); then
+    exec "$real_cargo" +nightly "$@"
 fi
 
 cargo_word_in "$subcommand" "${build_subcommands[@]}" || exec "$real_cargo" "$@"
@@ -365,6 +372,39 @@ wrapper_path=$(readlink -f -- "${BASH_SOURCE[0]}") || {
     exit 1
 }
 wrapper_dir=${wrapper_path%/*}
+
+# Give the compiler to shared_keys/sccache when the Cargo config names sccache. The nearest config that sets
+# rustc-wrapper decides, as in Cargo. A wrapper that the caller chose stays.
+share_sccache_keys() {
+    [[ ! ${RUSTC_WRAPPER+x} && ! ${CARGO_BUILD_RUSTC_WRAPPER+x} && "$*" != *rustc-wrapper* ]] || return 0
+    local folder cargo_config text cargo_configs=() shared="$wrapper_dir/shared_keys/sccache"
+    folder=$(pwd -P)
+    while [[ -n "$folder" ]]; do
+        cargo_configs+=("$folder/.cargo/config" "$folder/.cargo/config.toml")
+        folder=${folder%/*}
+    done
+    cargo_configs+=("${CARGO_HOME:-$HOME/.cargo}/config" "${CARGO_HOME:-$HOME/.cargo}/config.toml")
+    for cargo_config in "${cargo_configs[@]}"; do
+        [[ -f "$cargo_config" && -r "$cargo_config" ]] || continue
+        IFS= read -r -d '' text < "$cargo_config"
+        [[ $'\n'"$text" =~ [$'\n'{,.][[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*([^[:space:]]*) ]] || continue
+        [[ "${BASH_REMATCH[1]}" != '"sccache"' || ! -x "$shared" ]] || export RUSTC_WRAPPER=$shared
+        return 0
+    done
+}
+share_sccache_keys "$@"
+
+# Nix gives each linked file a run path into the worktree of the shell. A proc macro is a linked file, and its content
+# is a part of the sccache key of each crate that uses it. The folder never exists, so the run path has no use.
+remove_worktree_run_path() {
+    local flags=${NIX_LDFLAGS-} run_path='-rpath [^[:space:]]*/outputs/out/lib([[:space:]]|$)'
+    while [[ "$flags" =~ $run_path ]]; do
+        flags=${flags/"${BASH_REMATCH[0]}"/ }
+        export NIX_LDFLAGS=$flags
+    done
+}
+remove_worktree_run_path
+
 if (( in_build_scope )); then
     # A fast-path miss must not start Python or send this step to the queue.
     if [[ "$subcommand" != install ]]; then

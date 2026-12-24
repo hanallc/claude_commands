@@ -21,11 +21,11 @@ from pathlib import Path
 from threading import Event, current_thread
 from typing import override
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_destination
-from scripts.production import list_records, list_settings
+from scripts.production import list_records, list_settings, new_records
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text, settled_as_given
 from scripts.lib import atomic_file
@@ -45,7 +45,7 @@ from scripts.review_links import list_question_delivery, prove_list_conversation
 from scripts.review_links import (
     answer_sources, change_browser, change_page, image_store, images, list_draft, list_page, new_item_dialog,
     question_path, question_record, reply_proofs,
-    reply_tokens, review_actions, review_items, review_later, review_page, review_submissions, staff_names,
+    page_frame, reply_tokens, review_actions, review_items, review_later, review_page, review_submissions, staff_names,
 )
 from scripts.review_links.review_events import ReviewLog, decode, encode, rows
 
@@ -429,7 +429,7 @@ class AnswerSourceTests(unittest.TestCase):
                  ((prompt, followup), the_list.QuestionFiling.HISTORY, list_records.ItemState.CLOSED))
         for exchanges, filing, state in cases:
             with self.subTest(answer=type(exchanges[1].answer).__name__, filing=filing):
-                self.assertIs(the_list.question_filing_state(exchanges, filing), state)
+                self.assertIs(the_list.question_filing_state(exchanges, filing, model=list_settings.Model.OLD), state)
 
     def cut_native_question(self, name: str, *, waiting: bool = False, answered: bool = False
                             ) -> update_registration.QuestionRecord:
@@ -1653,6 +1653,34 @@ class AnswerSourceTests(unittest.TestCase):
                     self.assertGreater(second.destination.number, fresh.number)
                     _ = write_config_fixture(config, f"page.list.owner={KEEPER.id}\n")
 
+    def test_the_source_scan_reads_only_its_own_rows(self) -> None:
+        key = self.native("own-source", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        linked = the_list.add(KEEPER.id, "Linked row", owner=OWNER.id, source="nate", changes={})
+        for title in ("Other row", "Last row"):
+            _ = the_list.add(KEEPER.id, title, owner=OWNER.id, source="nate", changes={})
+
+        def found(source: str, **options: list_destination.ListDestination) -> list[int]:
+            return sorted(row.item.number for row in the_list.scan_exchange_destinations(source, **options))
+
+        self.assertEqual(found(key), [1])
+        self.assertEqual(found(key, linked=list_destination.ListDestination(KEEPER.id, linked.number)), [1, linked.number])
+        # A row can hold this key in another encoding, so the scan reads each row.
+        self.assertEqual(the_list.exchange_naming("question/owner/a name.md"), ())
+        self.assertEqual(found("question/owner/a name.md"), [1, 2, 3, 4])
+
+    def test_the_source_scan_finds_a_key_in_an_encoded_link(self) -> None:
+        key = self.native("encoded-source", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        link = "https://console.example/console/review.html#jump=" + quote(key, safe="")
+        named = the_list.add(KEEPER.id, "Row with an encoded link", owner=OWNER.id, source="nate", changes={"evidence": link})
+        _ = the_list.add(KEEPER.id, "Other row", owner=OWNER.id, source="nate", changes={})
+        saved = list_records.item_store(KEEPER.id).path(f"L{named.number}").read_text()
+        self.assertNotIn(key, saved)
+        naming = the_list.exchange_naming(key)
+        self.assertEqual(naming, (key.rpartition("/")[2],))
+        self.assertEqual(sorted(row.item.number for row in list_records.scan_list_records(naming=naming)), [1, named.number])
+
     def test_corrected_list_batch_uses_the_sequence_recovered_by_another_call(self) -> None:
         key = self.native("interrupted-batch", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
         with patch.object(record_store.NumberedRecords, "finish_reserved_number",
@@ -1764,6 +1792,19 @@ class AnswerSourceTests(unittest.TestCase):
                     receipt = review_actions.submission_list_receipt(saved, MEMBERS)
                 self.assertEqual(loads.call_count, 1)
                 self.assertEqual("list_url" in receipt, linked)
+
+        record = self.registered_staff_question()
+        question = replace(saved, id="Q1", kind=new_item_dialog.SubmissionKind.QUESTION,
+                           path=record.path, original_path=record.path, record=record)
+        question_key = review_items.submission_review_key(question)
+        reservation = review_submissions.list_filing_reservation(question)
+        reservation.parent.mkdir(parents=True, exist_ok=True)
+        _ = reservation.write_text(destination.encode())
+        change = list_records.ListReport(list_records.ReportKind.CHANGE, "sdlc/C1", "Keep the width.")
+        the_list.save_item(store, replace(item, reviews=(question_key,), report=change))
+        receipt = review_actions.submission_list_receipt(question, MEMBERS)
+        self.assertEqual(receipt["list_url"], page_frame.STUDIO_PAGE_PATH +
+                         page_frame.list_item_fragment(KEEPER.id, item.number))
 
     def test_moved_report_matches_the_kind_of_the_selected_report(self) -> None:
         key = self.native("moved", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
@@ -2304,6 +2345,38 @@ class AnswerSourceTests(unittest.TestCase):
         return review_items.ReviewItem("fixture/C1", "C1", review_items.ReviewType.CHANGE, ASKER.id, ASKER.id,
             "Check the result", review_items.ReviewState.OPEN, review_items.ReviewTimes(START, SECOND_REPLY),
             log, ("works", "not works"), source, answer_time=SECOND_REPLY)
+
+    def test_change_handoff_requires_the_keyed_fault_or_validation_attempt(self) -> None:
+        item = the_list.add(KEEPER.id, "Check the switch", owner=OWNER.id, source="nate", changes={})
+        marker = ReviewLog(START, "nate", f"moved to List item {item.number}")
+        card = self.change_with_log((marker,), delivery_state.OpenQuestion("q", "Which switch?", delivery_state.NoDelivery()))
+        assert isinstance(card.source, review_items.ChangeSource)
+        source = card.source
+        list_settings.write_routes(list_records.folder(KEEPER.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        publication = list_records.ListReport(list_records.ReportKind.CHANGE, card.key, "A blue switch.")
+        validation = list_records.ListReport(list_records.ReportKind.VALIDATION, card.key, "Check the switch.")
+        for key, verdict, attempt, linked in (
+                (card.key, "", "", False), (card.key, "works", "", False),
+                ("fixture/C2", "not works", "", False), (card.key, "not works", "", True),
+                (card.key, "", "earlier", False), (card.key, "", "current", True)):
+            with self.subTest(key=key, verdict=verdict, attempt=attempt):
+                details: new_records.ChangeDetails = {
+                    "listing": source.path.name, "merge": "", "live": "", "check": "Try the switch.", "image": "",
+                    "production": "", "producer": "", "from_record": True, "request": "", "urgency": ""}
+                current = card
+                if verdict:
+                    details["verdict"] = {"words": verdict, "date": "2026-12-20"}
+                if attempt:
+                    details["validation"] = {"attempt": attempt}
+                    slots = replace(source.slots, validation=delivery_state.ValidationRequested("current", ""))
+                    current = replace(card, source=replace(source, slots=slots))
+                saved = replace(item, report=replace(publication, evidence_key=key, submission_scope=card.key),
+                                later_reports=(validation,) if attempt else (), record_details={key: details})
+                the_list.save_item(list_records.item_store(KEEPER.id), saved)
+                row = the_list.read_review_handoff(KEEPER.id, saved.id, user_zone())
+                rows = answer_sources.ReviewHandoffRows(reports=(row,))
+                result = answer_sources.apply_review_handoff(current, card.key, rows, user_zone(), MEMBERS, None)
+                self.assertEqual(review_items.on_list(result), linked)
 
     def test_reply_uses_its_exchange_id_and_saved_author_after_owner_changes(self) -> None:
         first_id = "first"
@@ -3687,7 +3760,7 @@ class AnswerSourceTests(unittest.TestCase):
         inventory = answer_sources.read_exchanges(self.review, members=MEMBERS)
         exchanges = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in inventory.exchanges)
         self.assertTrue(exchanges)
-        projected = the_list.project_question_migration(closed, exchanges,
+        projected = the_list.project_question_migration(closed, exchanges, model=list_settings.Model.OLD,
             submission_question=inventory.exchanges[0].question_origin)
         self.assertIs(projected.state, list_records.ItemState.ANSWERED)
         self.assertEqual(list_records.load(KEEPER.id, identity), closed)

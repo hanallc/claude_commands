@@ -501,6 +501,12 @@ class CoordinatorIsCaller:
 COORDINATOR_IS_CALLER = CoordinatorIsCaller()
 
 
+def module_cleanup_deadline() -> float:
+    """Give a stopped module the time to terminate its box."""
+    limits = cloud_gate.settings()
+    return time.monotonic() + limits.number('termination_timeout_s') + 2 * limits.number('api_timeout_s')
+
+
 def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
                      caller: Owner | CoordinatorIsCaller = COORDINATOR_IS_CALLER) -> int:
     """Launch all modules after every slot and cost reservation succeeds."""
@@ -548,8 +554,7 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
                 except (OSError, ValueError, EOFError):
                     pass
         if not waiting:
-            deadline = (time.monotonic() + cloud_gate.settings().number('termination_timeout_s')
-                        + 2 * cloud_gate.settings().number('api_timeout_s'))
+            deadline = module_cleanup_deadline()
             for process, _connection in pending:
                 process.join(timeout=max(0, deadline - time.monotonic()))
         for process, _connection in pending:
@@ -635,8 +640,13 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
                 if process.is_alive():
                     process.terminate()
                 connection.close()
+            deadline = module_cleanup_deadline()
             for process, _connection in children:
-                process.join()
+                process.join(timeout=max(0, deadline - time.monotonic()))
+                if process.is_alive():
+                    # cleanup_trial ends the box that this module did not end.
+                    process.kill()
+                    process.join()
             failed = not cleanup_trial(folder, worker) or failed
     summaries: list[dict[str, object]] = []
     cursor = folder / 'emitted.json'

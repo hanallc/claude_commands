@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff
-from scripts.review_links import send_hold, setting_controls
+from scripts.review_links import save_outbox, send_hold, setting_controls
 from scripts.review_links.console_paths import console_place_url
 
 ICONS = Path(__file__).with_name("lucide")
@@ -582,21 +582,12 @@ ACTION_STATUS_SCRIPT = r'''function showActionFailure(status,message=''){
 '''
 
 
-# List 587 (nate): a save that fails on a console page shows one Not saved line and sends the fault by itself.
+# Commands outside the outbox still report faults.
 PAGE_SAVE_REPORT_PATH = "/console/page-save-report"
-# A refusal (4xx) is the answer to the request, so it shows its reason and sends no fault.
-# A fault (no answer, 5xx or an unreadable reply) also goes to the save-faults duty. A report that cannot reach
-# the server waits in this browser and goes at the next page load. A later good save clears the fault.
 PAGE_SAVE_SCRIPT = ("const pageSaveReportPath=" + json.dumps(PAGE_SAVE_REPORT_PATH) + r''';
-const pageSaveReports='console-page-save-reports';
-// A page can wrap fetch for its own requests, so the fault report keeps the browser's own fetch.
+const failedPages=new Set();
 const pageSaveFetch=window.fetch.bind(window);
 class PageSaveRefusal extends Error{}
-function pendingPageSaves(){
- try{const saved=JSON.parse(localStorage.getItem(pageSaveReports) || '{}');return saved && typeof saved==='object' ? saved : {};}
- catch{return {};}
-}
-function keepPageSaves(saved){try{localStorage.setItem(pageSaveReports,JSON.stringify(saved));}catch{}}
 async function pageSaveReply(response){
  let reply;
  try{reply=await response.json();}catch{throw new Error('The server reply is unreadable.');}
@@ -604,44 +595,61 @@ async function pageSaveReply(response){
  const reason=typeof reply?.reason==='string' && reply.reason ? reply.reason : 'HTTP '+response.status;
  throw response.status<500 ? new PageSaveRefusal(reason) : new Error(reason);
 }
-async function reportPageSave(page,report){
- keepPageSaves({...pendingPageSaves(),[page]:report});
+async function reportPageSave(page,report,command=false){
+ if(!command && report.outcome==='failed') failedPages.add(page);
  const response=await pageSaveFetch(pageSaveReportPath,{method:'POST',signal:AbortSignal.timeout(10000),
   body:new URLSearchParams({page,outcome:report.outcome,reason:report.reason,attempt:report.attempt})});
  const reply=await response.json();
  if(!response.ok) throw new Error(reply?.reason || 'HTTP '+response.status);
- const current=pendingPageSaves();
- if(current[page]?.attempt===report.attempt){
-  if(report.outcome==='saved') delete current[page]; else current[page]={...report,sent:true};
-  keepPageSaves(current);
- }
+ if(!command && report.outcome==='saved') failedPages.delete(page);
  return typeof reply?.save_fault==='string' ? reply.save_fault : '';
 }
+// Only account commands outside the outbox need a persistent fault report.
+const accountFaultKey='console-account-command-fault';
+function accountFault(){
+ try{return JSON.parse(localStorage.getItem(accountFaultKey));}catch{return null;}
+}
+let commandFault=accountFault();
+async function reportCommand(page,report){
+ commandFault=report;
+ try{localStorage.setItem(accountFaultKey,JSON.stringify(report));}catch{}
+ const notice=await reportPageSave(page,report,true);
+ if(commandFault===report && accountFault()?.attempt===report.attempt){
+  try{
+   if(report.outcome==='saved') localStorage.removeItem(accountFaultKey);
+   else localStorage.setItem(accountFaultKey,JSON.stringify({...report,sent:true}));
+  }catch{}
+ }
+ if(commandFault===report && report.outcome==='saved') commandFault=null;
+ return notice;
+}
+function noteAccountSuccess(page){
+ if(commandFault || accountFault()) void reportCommand(page,{outcome:'saved',reason:'',attempt:newPageSaveAttempt()}).catch(()=>{});
+}
+function showAccountFailure(status,page,error,line){
+ return showSaveFailure(status,page,error,line,reportCommand);
+}
+if(commandFault && !commandFault.sent) void reportCommand('Accounts',commandFault).catch(()=>{});
 function newPageSaveAttempt(){
  return Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
 }
 function pageSaveLine(error){
- const reason=error?.message || String(error);
- if(error instanceof PageSaveRefusal) return 'Not saved: '+reason;
- return (typeof saveTimeoutWords==='function' ? saveTimeoutWords(error) : '') || 'Not saved: '+reason;
+ return error?.message || String(error);
 }
 // The promise gives the full line, with the fault report notice, for a page that shows the line again later.
-async function showSaveFailure(status,page,error,line=pageSaveLine(error)){
+async function showSaveFailure(status,page,error,line=pageSaveLine(error),report=reportPageSave){
  showActionFailure(status,line);
  if(error instanceof PageSaveRefusal) return line;
  let shown;
  try{
-  const notice=await reportPageSave(page,{outcome:'failed',reason:line,attempt:newPageSaveAttempt(),sent:false});
+  const notice=await report(page,{outcome:'failed',reason:line,attempt:newPageSaveAttempt()});
   shown=notice ? line+' '+notice : line;
- }catch{shown=line+' The fault report waits for the server.';}
+ }catch{shown=line;}
  if(status.textContent===line) showActionFailure(status,shown);
  return shown;
 }
 function noteSaveSuccess(page){
- if(pendingPageSaves()[page]) void reportPageSave(page,{outcome:'saved',reason:'',attempt:newPageSaveAttempt(),sent:false}).catch(()=>{});
-}
-for(const [page,report] of Object.entries(pendingPageSaves())){
- if(report && !report.sent) void reportPageSave(page,report).catch(()=>{});
+ if(failedPages.has(page)) void reportPageSave(page,{outcome:'saved',reason:'',attempt:newPageSaveAttempt()}).catch(()=>{});
 }
 ''')
 
@@ -660,11 +668,8 @@ CONSOLE_READY_SCRIPT = """(() => {
 })();"""
 
 
-# A save that ends by its timeout can still finish on the server, so its words do not say that it failed.
-# The card frame has no refresh script, so it passes its own seconds.
-SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(error,seconds=pageRequestSeconds()){
- return error?.name==='TimeoutError' ? 'No answer in '+seconds+' s. The save can still finish.' : '';
-}
+# Callers outside the outbox still use the timeout helper.
+SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(){return '';}
 '''
 # The HTML parser discards an incomplete marker start tag.
 STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
@@ -674,6 +679,14 @@ _DETAIL_SUFFIX = _DETAIL_BODY_START + _DETAIL_END
 DETAIL_END_SCRIPT = ('\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END)
                      + ';\nconst studioDetailSuffix=' + json.dumps(_DETAIL_SUFFIX.decode()) + r''';
 function hasDetailEnd(text){return text.endsWith(studioDetailEnd);}
+async function readReviewPage(url,options,newSignal){
+ for(;;){
+  const response=await fetch(url,options);
+  if(response.status!==503 || (await response.clone().json().catch(()=>null))?.code!=='starting') return response;
+  await new Promise(resolve=>setTimeout(resolve,2000));
+  options={...options,signal:newSignal()};
+ }
+}
 async function readCompleteDetail(response,unavailable){
  const text=await response.text();
  if(!hasDetailEnd(text)) throw new Error(unavailable);
@@ -917,7 +930,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const first=initial || (line?.dataset.readAt ? pageRefreshFacts() : null);
  if(first){const navigation=performance.getEntriesByType('navigation')[0];
   void present(first,navigation?.requestStart || started,request,true);}
- return {restart,refresh,changed,abandon,setBusy,setStatusLimits};
+ return {restart,refresh,changed,abandon,setBusy,setStatusLimits,pageHidden};
 }
 '''
 
@@ -1756,10 +1769,27 @@ function createSendUndoStack(host){
 return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoStack(document);
 })();'''
 
-HELD_SEND_SCRIPT = (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
+UNREADABLE_SAVE = "The server response is unreadable."
+
+# A page reads its sent words with this script after a reload. The page must also hold HELD_SEND_SCRIPT.
+SENT_WORDS_SCRIPT = r'''// Only the outbox owns submitted words. A second reload keeps their original IDs.
+function followSentWords(sent,settle){
+ for(const entry of [...sent]) void (async()=>{
+  const response=await saveOutbox.resumeHold(entry[1].requestId);
+  const result=await response.json().catch(()=>null);
+  const undone=response.headers.get('X-Send-Hold-Outcome')==='undone' || result?.hold_state==='UNDONE';
+  const saved=!undone && response.ok && Boolean(result) && (result.words_saved ?? result.applied!==false);
+  // A page read can confirm the words first.
+  if(!sent.includes(entry)) return;
+  sent.splice(sent.indexOf(entry),1);
+  settle(entry,saved ? null : undone ? new SendUndone().message : result?.reason || 'UNREADABLE_SAVE',result);
+ })();
+}
+'''.replace("'UNDONE'", json.dumps(send_hold.HoldState.UNDONE.value)).replace("'UNREADABLE_SAVE'", json.dumps(UNREADABLE_SAVE))
+
+HELD_SEND_SCRIPT = save_outbox.SCRIPT + (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
                     f'SEND_REQUEST_HEADER={json.dumps(send_hold.REQUEST_HEADER)},'
                     f'RELEASE_GRACE_SECONDS={send_hold.RELEASE_GRACE_SECONDS},'
-                    f'REPLAY_TIMEOUT_SECONDS={send_hold.REPLAY_TIMEOUT_SECONDS},'
                     f'SEND_UNDO_STACK_SCRIPT={json.dumps(SEND_UNDO_STACK_SCRIPT)};\n') + r'''class SendUndone extends Error{
  constructor(){super('Undone. Edit and send again.');this.name='SendUndone';}
 }
@@ -1775,15 +1805,13 @@ const pause=(ms,view=window,signal)=>new Promise((resolve,reject)=>{
 const undoRequestSignal=()=>AbortSignal.timeout(30000);
 const releaseGraceEndsAt=()=>performance.now()+RELEASE_GRACE_SECONDS*1000;
 const COUNTDOWN_CLOCK_SLACK_MS=100;
-const RETRY_LIMIT_MS=120_000,KEEPALIVE_LIMIT=64*1024;
+const KEEPALIVE_LIMIT=64*1024;
 const heldRequests=new Map();
 const newHoldId=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
 function trackHeldRequest(key,id,releaseOnPageHide){
  const view=sendUndoHost().defaultView || window;
- const started=Date.now(),elapsed=performance.now();
- const expired=()=>Date.now()-started>=RETRY_LIMIT_MS || performance.now()-elapsed>=RETRY_LIMIT_MS;
- const request={id,hold:id,expired,closed:false,closeToast:null,finish};
+ const request={id,hold:id,closed:false,closeToast:null,finish};
  function finish(){
   view.removeEventListener('pagehide',close);
   if(view!==window) removeEventListener('pagehide',close);
@@ -1853,15 +1881,15 @@ async function showImmediateReceipt(response,filedReceipt,isCurrent){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,onUndo,undoLabel}={}){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,onUndo,undoLabel,undo}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
- const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
+ const sent=receiver===null ? (saved ? 'Saved.' : 'Sending.') : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
  text.textContent=reason || (receiver || receiver===null ? sent : 'Sending.');
  if(reason) text.setAttribute('role','alert');
  button.type='button';button.textContent='Undo';
  if(undoLabel) button.setAttribute('aria-label',undoLabel);
- const canUndo=!saved || Boolean(hold);
+ const canUndo=!saved || Boolean(hold || undo);
  if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
  const countdown=fadeSendToast(toast,timing.duration);
@@ -1918,7 +1946,8 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    done=true;
    removeUndo();toast.hidden=true;
    onExpiry?.();
-   resolve(reportResult);
+   // A pending result ends no send. The outbox reads it again.
+   resolve((response,pending)=>pending ? undefined : reportResult(response));
   },()=>{});
   if(!canUndo) return;
   const shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),view);
@@ -1926,6 +1955,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    if(done || !button.parentNode) return;
    countdown.cancel();shrink.cancel();
    button.remove();bar.remove();
+   if(undo){finish(true);undo();return;}
    const rollback=onUndo?.();
    const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
@@ -1969,127 +1999,91 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
-// repeatable: a late repeat is safe, because the body names its own action. It has no Undo and no retry limit.
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,repeatable=false,allowUndo=!repeatable,onPending,onRequestId,
-                          undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
+                          slot,replace,keepRefusal,onStored,itemName,buttonName,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
- const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
  if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
- const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
+ if(init.body instanceof URLSearchParams && !headers.has('Content-Type'))
+  headers.set('Content-Type','application/x-www-form-urlencoded;charset=UTF-8');
+ const path=new URL(url,location.href).href;
+ const key=holdId ?? holdRequestId ?? (slot ? newHoldId() : JSON.stringify([path,headers.get('Content-Type'),body]));
  const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId(),releaseOnPageHide);
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=init.keepalive!==false && body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
- const post=async keepalive=>{
-  if(!repeatable && request.expired()) throw new Error('The retry time ended. The send may have left.');
-  postSignal?.throwIfAborted();
-  return fetch(url,{...init,headers,keepalive,signal:postSignal});
- };
- const first=await post(keepalive).catch(error=>{
-  if(!keepalive) throw error;
-  return post(false);
- });
- const holdStatus=first.headers.get('X-Send-Hold');
- if(holdStatus!=='held'){
-  undoSeconds=0;
-  if(first.status<500 || holdStatus==='refused') request.finish();
-  if(filedReceipt) await showImmediateReceipt(first,filedReceipt,()=>!request.closed);
-  return first;
- }
- const {hold,seconds}=await first.json();
- undoSeconds=seconds;
- const resumable=Boolean(holdId);
- if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
- request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;
- let undoExpired=false;
- request.hold=hold;
- let undo=false;
- if(joinHold && (request.closed || seconds<=0)) onHold?.(hold);
- if(!request.closed && seconds>0){
-  // undoText names the action in the toast in place of the send words.
+ const control=document.activeElement;
+ const row=control?.closest('[data-item],[data-list-item]');
+ const item=itemName ?? row?.dataset.key ?? row?.dataset.item ?? document.title;
+ const button=buttonName ?? undoLabel ?? (control?.closest('button')?.textContent.trim() ||
+  headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || '');
+ const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button || document.title,
+  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),keepRefusal);
+ const closing=new AbortController();
+ const stop=()=>closing.abort();
+ addEventListener('pagehide',stop,{once:true});
+ let undo=false,heldSeconds=0;
+ async function held({hold,seconds}){
+  heldSeconds=seconds;
+  const resumable=Boolean(holdId);
+  if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
+  request.hold=hold;
+  if(request.closed || seconds<=0){
+   if(joinHold) onHold?.(hold);
+   return false;
+  }
+  // The server returns the time left when it accepts the save.
+  request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;
+  let expired=false;
   const reason=typeof undoText==='function' ? undoText(seconds) : undoText;
   const shown=showSendUndo(request,seconds,receiver,{reason,undoLabel,onUndo,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
-   undoExpired=true;
-   // The countdown runs on the animation clock, which can end a frame before the wall clock.
-   // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
+   expired=true;
    request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt()+COUNTDOWN_CLOCK_SLACK_MS);
   }});
   onHold?.(hold);
   if(joinHold){
-   const result=readHeldResult(hold,request,false,true,{requestTimeoutSeconds});
-   try{
-    return await Promise.race([result,shown.then(undone=>{
-     if(undone===true) throw new SendUndone();
-     return result;
-    })]);
-   }finally{request.closeToast?.();request.finish();}
+   void shown.catch(()=>{});
+   return false;
   }
   undo=await shown;
- }
- if(undo===true){request.finish();throw new SendUndone();}
- const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired,onPending});
- if(filedReceipt && !undo) await showImmediateReceipt(result,filedReceipt,()=>!request.closed);
- return result;
-}
-async function readHeldResult(hold,request,undo,resumable,
-                              {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,onPending}={}){
- let nextRead=resumable ? undoRequestSignal : undefined,signal=nextRead?.();
- if(requestTimeoutSeconds!==undefined){
-  // A pending result does not give the remaining Undo time.
-  const releaseDueAt=request?.releaseDueAt ?? (releaseGraceEndsAt()+configuredUndoSeconds*1000);
-  const remainingReleaseMs=request?.closed ? 0 : Math.max(0,Math.ceil(releaseDueAt-performance.now()));
-  // Read at once if Undo was uncertain or the hold had no Undo time.
-  // A timer can end up to a clock step early, so the wait repeats until the clock passes the release time.
-  if(undoExpired) for(let left=remainingReleaseMs;left>0;left=Math.ceil(releaseDueAt-performance.now())) await pause(left);
-  const releaseMs=undoExpired ? 0 : remainingReleaseMs;
-  signal=AbortSignal.timeout(requestTimeoutSeconds*1000+releaseMs);
-  // Each pending answer gives the next read a new time limit.
-  nextRead=()=>AbortSignal.timeout(requestTimeoutSeconds*1000);
+  if(expired && requestTimeoutSeconds!==undefined && !request.closed){
+   for(let left=request.releaseDueAt-performance.now();left>0;left=request.releaseDueAt-performance.now())
+    await pause(Math.ceil(left));
+  }
+  return undo===true;
  }
  try{
-  for(let failures=0;;){
-   signal?.throwIfAborted();
-   try{
-    const headers=onPending ? {[SEND_REQUEST_HEADER]:hold} : undefined;
-    const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal,headers});
-    if(response.headers.get('X-Send-Hold')==='pending'){
-     if(onPending && onPending(await response.json())){
-      onPending=undefined;
-      nextRead=()=>AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000);
-      signal=nextRead();
-      if(typeof undo==='function') await undo(response,true);
-     }else if(nextRead) signal=nextRead();
-     continue;
-    }
-    if(response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone'){
-     request?.closeToast?.();
-     request?.finish();
-     throw new SendUndone();
-    }
-    if(resumable || response.status!==404 || !request?.expired()) request?.finish();
-    if(typeof undo==='function') await undo(response);
-    return response;
-   }catch(error){
-    if(error instanceof SendUndone || ++failures>=30) throw error;
-    await pause(1000,window,signal);
-   }
-  }
- }catch(error){
-  if(!(error instanceof SendUndone) && typeof undo==='function') await undo();
-  throw error;
+  onStored?.(entry.stored);
+  const signal=init.signal ? AbortSignal.any([closing.signal,init.signal]) : closing.signal;
+  const response=await saveOutbox.send(entry,{...init,signal,keepalive},held,onPending && (async pending=>{
+   if(!await onPending(await pending.json())) return false;
+   if(typeof undo==='function') await undo(pending,true);
+   return true;
+  }),window);
+  if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
+  if(allowUndo) undoSeconds=heldSeconds;
+  if(typeof undo==='function') await undo(response);
+  if(filedReceipt && !undo) await showImmediateReceipt(response,filedReceipt,()=>!request.closed);
+  return response;
+ }finally{
+  removeEventListener('pagehide',stop);
+  if(joinHold) request.closeToast?.();
+  request.finish();
  }
 }
+heldFetch.setting=(url,init)=>heldFetch(url,{holdRequestId:newHoldId(),...init,allowUndo:false,releaseOnPageHide:false});
 heldFetch.newId=newHoldId;
 heldFetch.showReceipt=showImmediateReceipt;
-heldFetch.resume=(id,limits)=>{
- const request=heldRequests.get(id);
- return readHeldResult(request?.hold ?? id,request,false,true,limits);
+heldFetch.resume=async(id,{requestTimeoutSeconds,onPending}={})=>{
+ const response=await saveOutbox.resumeHold(id,requestTimeoutSeconds,
+  onPending && (async pending=>onPending(await pending.json())));
+ if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
+ return response;
 };
-heldFetch.showSaved=({hold,seconds,reason,undoLabel,onUndo})=>{
+heldFetch.showSaved=({hold,seconds,reason,undoLabel,onUndo,undo})=>{
  const request={hold,closed:false};
- const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel,onUndo});
+ const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel,onUndo,undo});
  return {done,close(){request.closed=true;request.closeToast();}};
 };
 function sendReceiver(control){
@@ -2166,7 +2160,7 @@ function holdCard(card,changed,{hideDuringUndo=true,undoPressed}={}){
      setHeld(true);
     };
    }
-   return heldFetch(url,{...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id);
+   return heldFetch(url,{itemName:card.dataset.key,...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id);
   },
   hide:()=>setHeld(true),
   restore:()=>setHeld(false),

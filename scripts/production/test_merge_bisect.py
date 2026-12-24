@@ -887,7 +887,7 @@ class MergeBisectTests(unittest.TestCase):
         self._no_extra_attempts(fixture)
 
     def test_main_move_sends_back_a_row_that_does_not_merge_alone_before_any_gate(self) -> None:
-        # List 2467 (group 7, Dec 11): a main check has no rows, so it finds no conflict. Each bump moved main and the
+        # List 2467 (group 7, Dec 11): a main check has no rows, so it finds no conflict. Each urgent moved main and the
         # group ran only main checks, so a row that no longer merged never went back. The move sends it back at once.
         fixture = _GateTable(("A", "B", "C"), bad={"A": "X"}, contains={"C": frozenset({"B"})})
         plan = fixture.start()
@@ -937,6 +937,46 @@ class MergeBisectTests(unittest.TestCase):
         self._outcomes(plan, A=bisect.Outcome.PENDING, B=bisect.Outcome.PENDING)
         self.assertEqual({(entry.main, entry.tree) for entry in plan.ledger if not entry.rows},
                          {(_MAIN, "tree:M:"), ("N", "tree:N:")})
+
+    def test_a_scope_change_on_the_same_base_uses_a_larger_green_gate_or_runs_again(self) -> None:
+        rows, narrow = ("A", "B"), frozenset({"p/src/lib.rs"})
+        other = _SCOPE | {"p/src/new.rs"}
+        for held in (False, True):
+            with self.subTest(held=held):
+                fixture = _GateTable(rows, contains={"B": frozenset({"A"})})
+                first = fixture.start()
+
+                def move(plan: bisect.Plan, scope: frozenset[str]) -> bisect.Plan:
+                    data = plan.to_json()
+                    if held:
+                        # The record that an older planner saved when it found no gate for the new scope.
+                        data.update(scope=sorted(scope), stage="main", publish=None, hold="held",
+                                    parts=[["A"], ["B"]], implied=["B"])
+                    moved = bisect.main_moved(bisect.Plan.from_json(_json_round_trip(data)), _MAIN, scope)
+                    return bisect.Plan.from_json(_json_round_trip(moved.to_json()))
+
+                _ = self._publication(move(first, narrow), "M+A,B", rows)
+                self.assertEqual(fixture.tries[_MAIN, rows], 1)
+                plan = move(first, other)
+                plan = fixture.observe(plan, self._run(plan, bisect.Purpose.BISECT, _MAIN, rows))
+                _ = self._publication(plan, "M+A,B", rows)
+                self.assertEqual(fixture.tries[_MAIN, rows], 2)
+                self._outcomes(fixture.finish(plan), A=bisect.Outcome.MERGED, B=bisect.Outcome.MERGED)
+
+                # A run with no verdict holds once, then the group runs again.
+                fixture.table = {(_MAIN, rows): (_STOP,)}
+                plan = move(first, other)
+                plan = fixture.observe(plan, self._run(plan, bisect.Purpose.BISECT, _MAIN, rows))
+                self.assertIs(plan.stop, bisect.Hold.HELD)
+                fixture.table = {}
+                self._outcomes(fixture.finish(bisect.main_moved(plan, _MAIN, other)),
+                               A=bisect.Outcome.MERGED, B=bisect.Outcome.MERGED)
+
+        # A red gate of a larger scope is no evidence: the rows run again.
+        fixture = _GateTable(rows, contains={"B": frozenset({"A"})}, table={(_MAIN, rows): (_red("X"), _GREEN)})
+        plan = fixture.finish(bisect.main_moved(fixture.start(), _MAIN, narrow))
+        self.assertEqual(fixture.tries[_MAIN, rows], 2)
+        self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.MERGED)
 
     def test_confirmation_never_compares_against_main_from_an_older_base(self) -> None:
         fixture = _GateTable(("A",), table={

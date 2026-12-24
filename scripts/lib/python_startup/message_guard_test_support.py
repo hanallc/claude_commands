@@ -27,13 +27,14 @@ def _paths_type() -> type[MessagePaths]:
 
     module = ModuleType("_guard_paths")
     SourceFileLoader(module.__name__, os.path.join(os.path.dirname(__file__), "message_paths.py")).exec_module(module)
-    return module.MessagePaths
+    return module.MessagePaths  # pyright: ignore[reportAny]  # the loader gives an untyped module
 
 
 _MAC = os.uname().sysname == "Darwin"
 _WRITE = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC | os.O_CREAT
 _DIRECTORY_ARGUMENT = {"os.mkdir": 2, "os.remove": 1, "os.rmdir": 1, "os.chmod": 2,
                        "os.chown": 3, "os.utime": 3, "os.truncate": -1}
+_WRITE_EVENTS = frozenset((*_DIRECTORY_ARGUMENT, "os.setxattr", "os.removexattr", "os.rename", "os.link", "os.symlink"))
 _live: tuple[str, ...] = ()
 _failures: list[str] = []
 _REPORT = "DEVTOOLS_TEST_MESSAGE_REPORT"
@@ -111,7 +112,7 @@ def share_report() -> None:
                 with suppress(OSError):
                     os.unlink(path)
 
-        atexit.register(remove_report)
+        _ = atexit.register(remove_report)
     if _identity == (0, 0):
         _identity = _file_identity(_report)
     os.environ[_REPORT] = _report
@@ -164,7 +165,38 @@ def _descriptor_path(descriptor: int) -> str:
     return f"/proc/self/fd/{descriptor}"
 
 
-def _resolved(path: str) -> str:
+def write_path_answers(guard: object, arguments: tuple[object, ...]) -> dict[str, str]:
+    """Share the resolved paths of one write between two guards.
+
+    Python gives each audit hook of one write the same argument tuple. The first guard starts the answers.
+    The second guard takes them, and they end there. The live config guard copies this source into its startup hook.
+    """
+    held_answers: dict[str, tuple[tuple[object, ...], object, dict[str, str]]] = sys.__dict__
+    held = held_answers.pop("_devtools_write_path_answers", None)
+    if held is not None and held[0] is arguments and held[1] is not guard:
+        return held[2]
+    answers: dict[str, str] = {}
+    # The held tuple stays alive, so no later write can have its identity.
+    held_answers["_devtools_write_path_answers"] = (arguments, guard, answers)
+    return answers
+
+
+def end_write_path_answers() -> None:
+    """End the answers of a refused write, which no second guard sees."""
+    held_answers: dict[str, object] = sys.__dict__
+    _ = held_answers.pop("_devtools_write_path_answers", None)
+
+
+def _resolved(path: str, answers: dict[str, str]) -> str:
+    if (resolved := answers.get(path)) is None:
+        resolved = _kernel_path(path)
+        # The current folder is not in a relative path, so each guard resolves that path itself.
+        if path.startswith("/"):
+            answers[path] = resolved
+    return resolved
+
+
+def _kernel_path(path: str) -> str:
     # The kernel resolves existing paths without the test's replacement file functions.
     if _path_flag:
         try:
@@ -193,7 +225,7 @@ def _in_live_run(path: str) -> bool:
     return bool(run_parts) and parts[run_parts:run_parts + 1] != ["tmp"]
 
 
-def _check(value: object, directory: object = -1, *, entry: bool = False) -> None:
+def _check(value: object, directory: object, answers: dict[str, str], *, entry: bool = False) -> None:
     if isinstance(value, int):
         try:
             path = _descriptor_path(value)
@@ -208,12 +240,12 @@ def _check(value: object, directory: object = -1, *, entry: bool = False) -> Non
         return
     if entry:
         parent, name = os.path.split(path.rstrip(os.sep) or os.sep)
-        resolved = os.path.normpath(os.path.join(_resolved(parent or "."), name))
+        resolved = os.path.normpath(os.path.join(_resolved(parent or ".", answers), name))
     else:
-        resolved = _resolved(path)
+        resolved = _resolved(path, answers)
     if not (resolved + "/").startswith(_live) and not _in_live_run(resolved):
         return
-    frame = sys._getframe(2)
+    frame = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # documented CPython API
     while frame.f_back and frame.f_globals.get("__name__", "") in (__name__, "pathlib", "pathlib._local", "pathlib._abc", "io"):
         frame = frame.f_back
     detail = f"Unsafe message write {path} ({resolved}), caller {frame.f_code.co_filename}:{frame.f_lineno}"
@@ -221,52 +253,62 @@ def _check(value: object, directory: object = -1, *, entry: bool = False) -> Non
     raise AssertionError(detail)
 
 
-def _check_link(value: object, directory: object = -1) -> None:
+def _check_link(value: object, directory: object, answers: dict[str, str]) -> None:
     mode = _link_mode.get()
     if mode is not PathSemantics.FollowTarget:
-        _check(value, directory, entry=True)
+        _check(value, directory, answers, entry=True)
     if mode is not PathSemantics.EntryOnly:
-        _check(value, directory)
+        _check(value, directory, answers)
 
 
 def _audit(event: str, args: tuple[object, ...]) -> None:
     if event == "open":
         flags = args[2]
         if isinstance(flags, int) and flags & _WRITE:
-            _check(args[0], _open_directory.get())
-    elif event in _DIRECTORY_ARGUMENT:
-        index = _DIRECTORY_ARGUMENT[event]
-        directory = args[index] if index >= 0 else -1
-        if event in ("os.utime", "os.chown", "os.chmod"):
-            _check_link(args[0], directory)
-        else:
-            _check(args[0], directory, entry=event != "os.truncate")
-    elif event in ("os.setxattr", "os.removexattr"):
-        _check_link(args[0])
-    elif event in ("os.rename", "os.link"):
-        if event == "os.rename":
-            _check(args[0], args[2], entry=True)
-        else:
-            _check_link(args[0], args[2])
-        _check(args[1], args[3], entry=True)
-    elif event == "os.symlink":
-        _check(args[1], args[2], entry=True)
+            _check_write(event, args)
+    elif event in _WRITE_EVENTS:
+        _check_write(event, args)
     elif event == "socket.bind":
         address = args[1]
         if isinstance(address, (str, bytes)) and address and not os.fsdecode(address).startswith("\0"):
-            _check(address, entry=True)
+            _check(address, -1, {}, entry=True)
     elif event == "sqlite3.connect":
         database = args[0]
         if isinstance(database, (str, bytes, os.PathLike)):
-            from typing import cast
-
-            path = os.fsdecode(cast(str | bytes | os.PathLike[str] | os.PathLike[bytes], database))
+            path = os.fsdecode(database)
             if path.startswith("file:"):
                 from urllib.parse import unquote, urlsplit
 
-                _check(unquote(urlsplit(path).path))
+                _check(unquote(urlsplit(path).path), -1, {})
             if path and path != ":memory:":
-                _check(path)
+                _check(path, -1, {})
+
+
+def _check_write(event: str, args: tuple[object, ...]) -> None:
+    answers = write_path_answers(_audit, args)
+    try:
+        if event == "open":
+            _check(args[0], _open_directory.get(), answers)
+        elif event in _DIRECTORY_ARGUMENT:
+            index = _DIRECTORY_ARGUMENT[event]
+            directory = args[index] if index >= 0 else -1
+            if event in ("os.utime", "os.chown", "os.chmod"):
+                _check_link(args[0], directory, answers)
+            else:
+                _check(args[0], directory, answers, entry=event != "os.truncate")
+        elif event in ("os.setxattr", "os.removexattr"):
+            _check_link(args[0], -1, answers)
+        elif event in ("os.rename", "os.link"):
+            if event == "os.rename":
+                _check(args[0], args[2], answers, entry=True)
+            else:
+                _check_link(args[0], args[2], answers)
+            _check(args[1], args[3], answers, entry=True)
+        elif event == "os.symlink":
+            _check(args[1], args[2], answers, entry=True)
+    except BaseException:
+        end_write_path_answers()
+        raise
 
 
 def check_failures() -> None:
@@ -299,7 +341,7 @@ def _guard_creates() -> None:
 
     def mkfifo(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], mode: int = 0o666,
                *, dir_fd: int | None = None) -> None:
-        _check(os.fspath(path), dir_fd, entry=True)
+        _check(os.fspath(path), dir_fd, {}, entry=True)
         fifo(path, mode, dir_fd=dir_fd)
 
     os.mkfifo = mkfifo
@@ -310,7 +352,7 @@ def _guard_creates() -> None:
 
         def mknod(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], mode: int = 0o600, device: int = 0,
                   *, dir_fd: int | None = None) -> None:
-            _check(os.fspath(path), dir_fd, entry=True)
+            _check(os.fspath(path), dir_fd, {}, entry=True)
             node(path, mode, device, dir_fd=dir_fd)
 
         os.mknod = mknod
@@ -417,7 +459,8 @@ def _run_target(mode: str, target: str, options: list[str]) -> None:
 
         if not sys.flags.safe_path:
             sys.path[0] = os.getcwd()
-        runpy._run_module_as_main(target)
+        run_module_as_main: Callable[[str], object] = vars(runpy)["_run_module_as_main"]  # pyright: ignore[reportAny]
+        _ = run_module_as_main(target)
         return
     if mode == "file":
         filename = os.path.abspath(target)
@@ -665,6 +708,6 @@ def _activate(roots: tuple[str, ...]) -> None:
         os.supports_dir_fd.add(_open_at)
     if __name__ in sys.modules:
         sys.modules["_devtools_active_guard"] = sys.modules[__name__]
-    vars(sys)["_devtools_guard_entry"] = _adopt
-    vars(sys)["_devtools_guard_target"] = _run_target
+    sys.__dict__["_devtools_guard_entry"] = _adopt
+    sys.__dict__["_devtools_guard_target"] = _run_target
     _startup = Startup.TestReady

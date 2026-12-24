@@ -518,7 +518,7 @@ TEST_CONFIG_DEFAULTS = {
         "worker_settle_seconds=30\n"
         "worker_compact_seconds=30\n"
         "pane_agent_start_seconds=30\n"
-        "worker_publish_lock_seconds=15\n"
+        "# range: 0.01..600\nworker_publish_lock_seconds=15\n"
         "verify_result_env_names=NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR CI TZ LANG LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME LC_ADDRESS LC_IDENTIFICATION LC_MEASUREMENT LC_NAME LC_PAPER LC_TELEPHONE\n"
         "verify_result_env_prefixes=HANA_ WGPU_ BEVY_ INSTA_ TRACE_\n"
         "verify_test_fixed_env=TERM=xterm-256color COLORTERM=truecolor TERM_PROGRAM=verify COLUMNS=80 LINES=24\n"
@@ -533,7 +533,7 @@ TEST_CONFIG_DEFAULTS = {
         "name./=System drive\n"
         "measure.memory_max=2G\n"
         "cleanup.dead.natedev=/build/p-9om5yz3a, /build/p-_5sb323i, /build/p-f0k3fxl8, /build/p-hlvomrad, /build/p-n_s_43bh, /build/p-nbppoc1y, /build/p-z1w_2_l_, ~/worktrees/gates, /tmp/claude/p34-merge-13b549f57c, ~/port-gate-tree*, ~/.cache/trunk_catalyst/target, ~/.cache/trunk_p175/target, ~/.local/state/tile-deploy31/target, ~/.local/state/tile-deploy-main/target, ~/.local/state/tile-p49/target, ~/.local/state/tile-p43/discovery-red-src/target, ~/rust/.saved-target-*, ~/worktrees/**/.saved-target-*\n"
-        "cleanup.dead.mac=~/tmp/cargo-liner-phase-verify/target, ~/worktrees/claude-prioritize-index-refresh, ~/build/cargo/claude_commands-slot1\n"
+        "cleanup.dead.mac=~/tmp/cargo-liner-phase-verify/target, ~/worktrees/claude-prioritize-index-refresh\n"
         "cleanup.list_only.natedev=/build/sccache\n"
         "cleanup.list_only_reason.natedev=shared tool cache\n"
     ),
@@ -686,7 +686,10 @@ TEST_CONFIG_DEFAULTS = {
         "[claude.context]\n"
         "default=200k\n"
         "mythos=5:1m\n\n"
-        "[producer_creations]\n"
+        "[producer_creations]\n\n"
+        "[code_mode]\n"
+        "unit=false\n"
+        "showrunner=false\n"
     ),
     "nightly_review.conf": (
         "state_folder=nightly-review\n"
@@ -861,7 +864,7 @@ TEST_CONFIG_DEFAULTS = {
         "account.claude6=#beffdb\n"
     ),
     "style_reader.conf": (
-        "cargo_style_commit=7d411d6c0b22b0b2d9f6719b4a31ca8b55c8e591\n"
+        "cargo_style_commit=affdcd5a30ae4c105c9efeaad4d8a42d0c78a43e\n"
         "reader=rust\n"
         "selection=python\n"
         "membership=python\n"

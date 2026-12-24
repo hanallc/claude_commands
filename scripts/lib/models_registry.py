@@ -1107,6 +1107,11 @@ def member_family(row: staff.StaffRow) -> ProfileFamily:
     return "assigned"
 
 
+def conversation_family(row: staff.StaffRow) -> Literal["claude", "codex"]:
+    """Read the program of the current conversation. A start on Codex always records its owner or its account home."""
+    return "codex" if member_family(row) == "codex" else "claude"
+
+
 def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguration | RegistryEditBase, *,
                           requested_family: ProfileFamily = "assigned",
                           cache: ProfileSettingsCache | None = None) -> ResolvedProfile:
@@ -1119,7 +1124,7 @@ def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguratio
 
 def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
                     snapshot: LaunchModelConfiguration | RegistryEditBase, *,
-                    kind: staff.Kind | None = None,
+                    kind: staff.Kind | None = None, profile_operation: str = "",
                     requested_family: Literal["claude", "codex", "assigned"] = "assigned") -> ResolvedProfile:
     """Resolve the selected role row against one snapshot."""
     role, task = _role_task(role, task)
@@ -1133,7 +1138,8 @@ def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
         member = record.by_id(staff.StaffId(staff_id))
         if member is not None and member.kind == kind:
             keys = (*showrunner_profile_read_keys(member.id, member_profile_keys(record, member)[0]), keys[-1])
-    _require_available_profile(keys, staff_id, test_member=is_test_kind(kind) if kind is not None else None)
+    _require_available_profile(keys, staff_id, test_member=is_test_kind(kind) if kind is not None else None,
+                               operation=profile_operation)
     return _resolve_profile_keys(keys, snapshot, requested_family=requested_family)
 
 
@@ -1380,11 +1386,12 @@ def _profile_after_edit(edit: ConditionalProfileRows, keys: tuple[str, ...],
 
 
 def prepare_unit_rekey(owner: ProspectiveUnitOwner,
-                       snapshot: LaunchModelConfiguration | RegistryEditBase) -> ConditionalUnitRekey:
+                       snapshot: LaunchModelConfiguration | RegistryEditBase, *,
+                       requested_family: ProfileFamily = "assigned") -> ConditionalUnitRekey:
     """Preserve an existing unit's bare profile before a namesake enrolls."""
     keys = _owner_profile_keys("unit", "", owner)
     edit = _unit_rekey_rows(owner, snapshot, keys)
-    return ConditionalUnitRekey(owner, edit, _profile_after_edit(edit, keys))
+    return ConditionalUnitRekey(owner, edit, _profile_after_edit(edit, keys, requested_family))
 
 
 def apply_unit_rekey(edit: ConditionalUnitRekey,
@@ -1585,12 +1592,18 @@ def apply_group_profile_edit(edit: ConditionalGroupProfileEdit) -> SavedRegistry
 
 
 def prepare_cast_profile(snapshot: LaunchModelConfiguration, row: registry_rows.RowChange) -> ConditionalProfileRows:
-    """Validate the observed producer profile against the launch catalog."""
+    """Validate the observed cast profile against the launch catalog."""
     address = registry_rows.parse_role_address(row.key)
     key = address.encoded()
-    scope = ProfileEditScope((key,), (ROLE_READ_TASKS["producer.model"],), ())
+    if address.role not in ("unit", "producer") or not address.components:
+        raise ValueError("A cast requires a named unit or producer.")
+    default = f"{address.role}.model"
+    scope = ProfileEditScope((key,), (ROLE_READ_TASKS[default],), ())
     edit = ConditionalProfileRows(RegistryEditBase(*snapshot), scope, (row,))
-    _ = producer_launch_settings(name=address.components[0], configuration=proposed_profile_configuration(edit))
+    if address.role == "unit":
+        _ = _profile_after_edit(edit, (key, default))
+    else:
+        _ = producer_launch_settings(name=address.components[0], configuration=proposed_profile_configuration(edit))
     return edit
 
 
@@ -3108,7 +3121,7 @@ def main() -> int:
             base = RegistryEditBase(*_snapshot(os.environ, OPERATION_ENVIRONMENT[0], arguments.registry,
                                                synchronize=True))
             profile = parse_role_profile(arguments.value)
-            if isinstance(owner, EnrolledProfileOwner) and not is_test_kind(owner.kind):
+            if isinstance(owner, EnrolledProfileOwner) and owner.kind == "worker":
                 from scripts.production import staff
 
                 member = staff.initial_snapshot().by_id(staff.StaffId(owner.staff_id))

@@ -8,7 +8,8 @@ names. PreCompact records the start of manual and automatic compaction.
 UserPromptSubmit clears compaction and adds director hold or producer goal context.
 PostCompact also clears the session's compaction marker.
 Stop sends worker completion to the shared handler.
-Private homes receive the role hooks. Design homes also receive the role tool check.
+The role hooks give a unit or a showrunner its role help. In a live home they do nothing for other sessions.
+In a private home they act for each session.
 Listing and trust use the event, matcher, command and timeout together,
 so two events can share one script without sharing a trust identity.
 """
@@ -39,7 +40,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple, NewType, NoReturn, TypedDict, cast
 
 from scripts.lib.agent_program import resolve_program
-from scripts.lib.berth_bound import SHELL_HOOK_SECONDS
+from scripts.lib.berth_bound import BERTH_HOOK_SECONDS
 
 RETIRED_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/post-tool-use-mul-add.py"'
 
@@ -109,10 +110,10 @@ class CodexHook:
         return self.event[:1].lower() + self.event[1:]
 
 
-HOOKS: tuple[CodexHook, ...] = (
+SHARED_HOOKS: tuple[CodexHook, ...] = (
     CodexHook("fn-length", PythonHookScript("post-tool-use-fn-length.py")),
-    # cargo-berth's own deadline is ten seconds; the hook allows for a slow start under load.
-    CodexHook("berth", PythonHookScript("pre-tool-use-berth.py"), "PreToolUse", 30),
+    # Codex allows an edit when its hook does not end in time, so the hook refuses the edit before this limit.
+    CodexHook("berth", PythonHookScript("pre-tool-use-berth.py"), "PreToolUse", BERTH_HOOK_SECONDS),
     # Codex sends a shell command as tool `Bash`, as Claude Code does.
     CodexHook("scratch-guard", PythonHookScript("../copies/copy_guard.py"), "PreToolUse", matcher="Bash"),
     CodexHook("build-hold-guard", ShellHookFront("pre-tool-use-build-hold-guard.sh"), "PreToolUse", 10, "Bash"),
@@ -131,22 +132,37 @@ HOOKS: tuple[CodexHook, ...] = (
               "PostCompact", matcher="*"),
     CodexHook("turn-end", PythonHookScript("../herdr/turn_end.py"), "Stop", matcher="*"),
     # List 2818: check the files that a worker's shell command changed; cargo-berth's deadline is ten seconds.
-    CodexHook("berth-shell", PythonHookScript("post-tool-use-berth.py"), "PostToolUse", SHELL_HOOK_SECONDS, "Bash"),
+    CodexHook("berth-shell", PythonHookScript("post-tool-use-berth.py"), "PostToolUse", BERTH_HOOK_SECONDS, "Bash"),
     CodexHook("self-edit-watch", PythonHookScript("post-tool-use-self-edit-watch.py"), timeout=60),
 )
 
-PRIVATE_ROLE_HOOKS: tuple[CodexHook, ...] = (
-    CodexHook("shell-checks", PythonHookScript("hook_dispatch.py", ("codex_pre_tool_use",)),
-              "PreToolUse", 3060, "Bash"),
-    CodexHook("role-start", PythonHookScript("hook_dispatch.py", ("codex_role_start",)), "SessionStart", 50, "*"),
-    CodexHook("role-prompt", PythonHookScript("hook_dispatch.py", ("codex_role_prompt",)),
-              "UserPromptSubmit", 30, "*"),
-    CodexHook("role-stop", PythonHookScript("hook_dispatch.py", ("codex_stop",)), "Stop", 30, "*"),
-    CodexHook("role-end", PythonHookScript("hook_dispatch.py", ("codex_session_end",)), "SessionEnd", 3, "*"),
-)
+
+def _role_hooks(*, directors_only: bool) -> tuple[CodexHook, ...]:
+    """Build the role hooks for a live home or, for each session, for a private home."""
+    # Each start of ours sets HERDR_AGENT_PANE, and a worker start also sets UNIT_TEAM_ROLE. No other session starts Python.
+    # `exec` keeps the client as the parent.
+    front, arguments = (('[ "${HERDR_AGENT_PANE:-}" != 1 ] || [ -n "${UNIT_TEAM_ROLE:-}" ] || exec ', ("directors",))
+                        if directors_only else ("", ()))
+
+    def command(event: str) -> str:
+        return front + PythonHookScript("hook_dispatch.py", (event, *arguments)).command()
+
+    return (
+        CodexHook("shell-checks", command("codex_pre_tool_use"), "PreToolUse", 3060, "Bash"),
+        CodexHook("role-start", command("codex_role_start"), "SessionStart", 50, "*"),
+        CodexHook("role-prompt", command("codex_role_prompt"), "UserPromptSubmit", 30, "*"),
+        CodexHook("role-stop", command("codex_stop"), "Stop", 30, "*"),
+        CodexHook("role-end", command("codex_session_end"), "SessionEnd", 3, "*"),
+    )
+
+
+LIVE_ROLE_HOOKS = _role_hooks(directors_only=True)
+HOOKS = SHARED_HOOKS + LIVE_ROLE_HOOKS
 CODEX_ROLE_TOOL = CodexHook("role-tool", PythonHookScript("codex_hooks.py", ("role-tool", "codex")),
                             "PreToolUse", matcher="*")
-CONTINUING_HOOKS = HOOKS + PRIVATE_ROLE_HOOKS
+CONTINUING_HOOKS = SHARED_HOOKS + _role_hooks(directors_only=False)
+# A private install removes these hooks, so no role hook runs two times in a private home.
+PRIVATE_REPLACED_HOOKS = (CODEX_ROLE_TOOL, *LIVE_ROLE_HOOKS)
 
 CLAUDE_ROLE_TOOL = PythonHookScript("codex_hooks.py", ("role-tool", "claude"))
 PRIVATE_CLAUDE_HOOKS = (
@@ -290,11 +306,11 @@ def _remove_retired_handlers(hooks: dict[str, object], path: str, *, report: boo
     needs_manual_removal = False
     for event, group_index, fields, handlers in _hook_groups(hooks):
         event_key = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
-        role_checks = (_managed_handlers(fields, CODEX_ROLE_TOOL)
-                       if continuing and event == CODEX_ROLE_TOOL.event else [])
+        replaced = [handler for hook in PRIVATE_REPLACED_HOOKS if continuing and event == hook.event
+                    for handler in _managed_handlers(fields, hook)]
         kept: list[object] = []
         for index, handler in enumerate(handlers):
-            if _is_retired_handler(event, handler) or handler in role_checks:
+            if _is_retired_handler(event, handler) or handler in replaced:
                 changed = True
                 moves[f"{event_key}:{group_index}:{index}"] = RemovedRegistryEntry.REMOVED
                 continue

@@ -29,8 +29,8 @@ class VerifySshRoutingTests(VerifySshRoutingFixture):
         self.configure("natedev,mac")
         self.enable_mac()
         self.write_executable(self.runner, support.SSH_RUNNER.replace(
-            '    elif mode == "runtime-version-mismatch":',
-            '    elif mode == "nextest-setup-failed":\n'
+            '    if mode == "runtime-version-mismatch":',
+            '    if mode == "nextest-setup-failed":\n'
             + '        wire = verdict_lines(offload.MAC_NEXTTEST_SETUP_FAILURE) + "mac_cleanup=0\\n"\n'
             + '        status = 101\n'
             + '    elif mode == "runtime-version-mismatch":'))

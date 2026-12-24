@@ -304,7 +304,8 @@ class DenyRuleReachTests(TestCase):
         routes = {
             "Console Go": (
                 (SERVE, "go_post", "list_page.deliver_go"),
-                ("review_links/list_page.py", "_deliver_go", "change_page.send_once"),
+                ("review_links/list_page.py", "_deliver_go", "send_to_recipients"),
+                ("review_links/list_page.py", "send_to_recipients", "change_page.send_once"),
                 *console_sender,
             ),
             "Review answer": (
@@ -405,7 +406,7 @@ class DenyRuleReachTests(TestCase):
         self.assertTrue(calls(function(ledger, "append"), "writing"))
         writer = function(function(ledger, "writing"), "write")
         self.assertTrue(calls(writer, "os.write"))
-        hook = python_source("hooks/user-prompt-submit-conversation-pause.py")
+        hook = python_source("hooks/prompt_steps.py")
         self.assertTrue(calls(hook, "prompt_ledger.append"))
         recorder = python_source(PROMPT_RECORD)
         for name in ("record_queued", "_import"):

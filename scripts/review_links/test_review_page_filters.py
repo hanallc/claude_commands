@@ -54,23 +54,6 @@ from scripts.review_links.review_links_test_support import (
 
 
 class ReviewPageTests(ReviewPageFixture):
-    def test_for_you_actions_share_a_retained_producer_owner_chip(self) -> None:
-        owner = staff.StaffRow(staff.StaffId(str(uuid4())), 'producer', 'builds', staff.STAFF_ROOT,
-                               current_session=staff.StaffId(str(uuid4())),
-                               retirement=staff.RetiredProducer('fixture'))
-        store = ActionStore()
-        for reference in (owner.id, owner.name):
-            _ = store.add(title='Check the path', command='pwd', machine='natedev', cwd='/fixture',
-                          requested_by=reference, reason='Confirm the folder.', waits='The release check',
-                          concerns='Review', dedupe_key='check-path')
-        with (staff.supplied_snapshot(staff.StaffSnapshot((owner,))),
-              patch_snapshot_records([])):
-            snapshot = review_page.build_snapshot(self.root)
-        self.assertEqual([(entry['owner'], entry['ownerName']) for entry in snapshot.entries
-                          if entry['type'] == 'for-you'],
-                         [(owner.id, owner.name)] * 2)
-        self.assertEqual(snapshot.page.count(b'data-owner-name="builds"'), 1)
-
     def test_for_you_cards_keep_the_requester_when_no_chain_resolves(self) -> None:
         first = replace(self.fixture.unit, name='Shared <name>')
         second = replace(first, id=staff.StaffId(str(uuid4())), current_session=str(uuid4()))
@@ -90,23 +73,17 @@ class ReviewPageTests(ReviewPageFixture):
             ('', '', 'Not recorded'),
         )
         rows = tuple(for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
-            'natedev', '/fixture', name, 'Confirm the folder.', '', '', 'open', 'manual', '',
+            'natedev', '/fixture', name, 'Confirm the folder.', '', '', 'open', 'manual',
             requester_reference=reference) for reference, name, _ in cases)
         with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
               patch.object(review_items, 'read', return_value=[])):
             snapshot = review_page.build_snapshot(self.root)
         for row, (_, _, expected) in zip(rows, cases, strict=True):
-            for page, card in (('Review', snapshot.body(row.key).decode()),
-                               ('For you', for_you_page.card(row, names=snapshot.names))):
-                with self.subTest(requester=row.requester_reference, page=page):
-                    if page == 'For you':
-                        self.assertIn(f'<dt>Asked by</dt><dd><span class="stop-owner">{expected}</span>', card)
-                        self.assertNotIn("Producer ", card)
-                        self.assertIn(f'<p class="stop-chain">{expected} · no List item</p>', card)
-                        continue
-                    self.assertEqual(card.count('<dt>Requester</dt>'), 1)
-                    self.assertIn(f'<dt>Requester</dt><dd>{expected}</dd>', card)
-                    self.assertNotIn('<dt>Unit</dt>', card)
+            with self.subTest(requester=row.requester_reference):
+                card = for_you_page.card(row, names=snapshot.names)
+                self.assertIn(f'<dt>Asked by</dt><dd><span class="stop-owner">{expected}</span>', card)
+                self.assertNotIn("Producer ", card)
+                self.assertIn(f'<p class="stop-chain">{expected} · no List item</p>', card)
 
     def test_for_you_cards_show_the_units_chain_for_each_worker_role(self) -> None:
         lead = fixture_member('showrunner', name='Release lead')
@@ -120,35 +97,16 @@ class ReviewPageTests(ReviewPageFixture):
         _ = write_config_fixture(self.fixture.temporary / 'config' / 'producer_map.conf',
                                  f'{unit.id}={producer.id}\n')
         rows = tuple(for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
-            'natedev', '/fixture', worker.name, 'Confirm the folder.', '', '', 'open', 'manual', '',
+            'natedev', '/fixture', worker.name, 'Confirm the folder.', '', '', 'open', 'manual',
             requester_reference=worker.current_session) for worker in workers)
         with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
               patch.object(review_items, 'read', return_value=[])):
             snapshot = review_page.build_snapshot(self.root)
         for role, row in zip(roles, rows, strict=True):
-            for page, card in (('Review', snapshot.body(row.key).decode()),
-                               ('For you', for_you_page.card(row, names=snapshot.names))):
-                with self.subTest(role=role, page=page):
-                    if page == 'For you':
-                        self.assertIn(f'Unit {unit.name} · Showrunner {lead.name} · Producer {producer.name} · no List item</p>',
+            with self.subTest(role=role):
+                card = for_you_page.card(row, names=snapshot.names)
+                self.assertIn(f'Unit {unit.name} · Showrunner {lead.name} · Producer {producer.name} · no List item</p>',
                                       re.sub('<(?!/p>)[^>]+>', '', card))
-                        continue
-                    fields = re.finditer(r'<dt>(Unit|Showrunner|Producer|Worker|Requester)</dt><dd>(.*?)</dd>', card)
-                    self.assertEqual([(field[1], re.sub('<[^>]+>', '', field[2])) for field in fields],
-                                     [('Unit', unit.name), ('Showrunner', lead.name), ('Producer', producer.name)])
-
-    def test_for_you_owner_leaves_service_keys_and_combined_rebuild_labels_unresolved(self) -> None:
-        cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', PRICE_READ_REQUESTER), ('rebuild', 'alice, bob'))
-        for kind, label in cases:
-            with self.subTest(kind=kind):
-                member = replace(self.fixture.unit, name=label)
-                requester = label if kind == 'action' else ''
-                row = for_you.ForYouRow(f'{kind}/{uuid4()}', kind, 'Check the path', 'pwd',
-                    'natedev', '/fixture', label, 'Confirm the folder.', 'The release check',
-                    '2026-11-17T15:00:00+00:00', 'open', 'manual', '', requester_reference=requester)
-                item = for_you.review_item(row, staff.StaffSnapshot((member,)))
-                self.assertEqual((item.owner, item.source_unit), (label, label))
-
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_owner_chip_moves_the_selected_legacy_key_after_refresh(self) -> None:
         question_key = self.question()
@@ -206,11 +164,9 @@ class ReviewPageTests(ReviewPageFixture):
         same_name = replace(owner, id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())))
         service_name = replace(same_name, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
                                current_session=staff.StaffId(str(uuid4())))
-        # An open copy of the old action keeps its stored name; a withdrawn one never shows (nate, Nov 28).
-        action_item = for_you.review_item(
-            replace(for_you.action_row(store.get(action.key), owner.name), status='open'), members)
+        second_question = replace(question, key=question.key + '-second', id=question.id + '-second')
         other_id = self.fixture.unit.id
-        keys = (question.key, action.key)
+        keys = (question.key, second_question.key)
         for selected, first, second, expected, case in (
             (owner.name, owner.id, owner.id, owner.id, 'one match'),
             (owner.name, owner.id, same_name.id, '', 'two matches'),
@@ -222,37 +178,11 @@ class ReviewPageTests(ReviewPageFixture):
                   staff.supplied_snapshot(staff.StaffSnapshot((*members.all_rows, same_name, service_name))),
                   patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((), (), members=staff.snapshot()))):
                 page, initial = self.browser_snapshot([
-                    replace(action_item, owner=staff.StaffId(selected), source_unit=staff.StaffId(selected))])
+                    replace(second_question, owner=staff.StaffId(selected), source_unit=staff.StaffId(selected))])
                 _, fresh = self.browser_snapshot([
                     replace(question, owner=first, source_unit=first),
-                    replace(action_item, owner=second, source_unit=second)])
+                    replace(second_question, owner=second, source_unit=second)])
                 self.check_owner_refresh(page, initial, fresh, selected, expected, keys)
-
-    def test_for_you_shows_completion_labels_and_keeps_done_for_automatic_actions(self) -> None:
-        store = ActionStore()
-        opened = store.add(title='Allow AWS price reads', command='deploy.py up --approve-resources',
-                           machine='natedev', cwd='/fixture', requested_by=self.fixture.unit.id,
-                           reason='AWS refused the price read.', waits='Test runs on AWS', concerns='aws',
-                           dedupe_key='aws-price-read', completion='automatic')
-        automatic = for_you.action_row(opened, self.fixture.unit.name)
-        manual = replace(automatic, key=f'action/{uuid4()}', completion='manual')
-        rebuild = replace(automatic, key='rebuild/natedev', kind='rebuild')
-        done_button = b'<button data-send-receiver="" name="outcome" value="done"'
-        with patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((automatic, manual, rebuild), (), members=staff.snapshot())):
-            snapshot = review_page.build_snapshot(self.root)
-            markup = snapshot.body(automatic.key)
-            self.assertIn(b'<dt>Completion</dt><dd>Automatic</dd>', markup)
-            self.assertIn(done_button, markup)
-            self.assertIn(b'<dt>Completion</dt><dd>Manual</dd>', snapshot.body(manual.key))
-            self.assertIn(done_button, snapshot.body(manual.key))
-            self.assertIn(b'<dt>Completion</dt><dd>Automatic after rebuild</dd>', snapshot.body(rebuild.key))
-            self.assertNotIn(done_button, snapshot.body(rebuild.key))
-            delivery, result = review_page.submit(self.root, self.card_body(snapshot, automatic.key, 'done'),
-                                                  self.status, snapshot=snapshot)
-        self.assertIsInstance(delivery, change_page.NoMessageDelivery)
-        self.assertEqual(result, 'Done')
-        saved = store.get(automatic.key)
-        self.assertEqual((saved.status, saved.completion, saved.evidence), ('done', 'automatic', 'Marked Done in Review.'))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_needs_me_count_and_review_actions_keep_the_review_draft(self) -> None:
@@ -260,7 +190,7 @@ class ReviewPageTests(ReviewPageFixture):
         _ = self.question()
         opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore GitHub access', 'cd /tmp\ngithub-warmup',
                                    'natedev', '/tmp', 'builder-unit', 'The login needs your browser.',
-                                   'The release check', '2026-11-17T15:00:00+00:00', 'open', 'manual', '')
+                                   'The release check', '2026-11-17T15:00:00+00:00', 'open', 'manual')
         completed = replace(opened, key=f'action/{uuid4()}', title='Completed action', status='done')
         withdrawn = replace(opened, key=f'action/{uuid4()}', title='Withdrawn action', status='withdrawn')
         rebuild = replace(opened, key='rebuild/natedev', kind='rebuild', title='Rebuild natedev', completion='automatic')
@@ -269,13 +199,11 @@ class ReviewPageTests(ReviewPageFixture):
         with patch.object(for_you, 'read', return_value=actions):
             payload = console.for_you_payload(delivery_status=self.status)
             snapshot = review_page.build_snapshot(self.root)
-            for closed in (completed, withdrawn):
+            for closed in (opened, completed, withdrawn, rebuild):
                 self.assertNotIn(closed.key, snapshot.records)
                 self.assertNotIn(closed.key.encode(), snapshot.index_response())
             review = browser_pages(snapshot, ('open',))['open']
         review = review.replace('<head>', r"""<head><script>
-window.copied='';
-Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text;}}});
 window.fetch=async(_url,options)=>options?.method==='POST'
  ? Response.json({answer:'Done',words_saved:false,state:'Done'})
  : new Response(null,{status:304});
@@ -309,10 +237,6 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
  const frame=document.querySelector('[data-console-page=review]');
  const review=()=>frame.contentDocument;
  const row=key=>review().querySelector('[data-list-item][data-key="'+key+'"]');
- const chip=value=>review().querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
- const count=value=>Number(chip(value).querySelector('b').textContent);
- const rows=()=>[...review().querySelectorAll('[data-list-item][data-type="for-you"]:not([hidden])')];
- const expanded=key=>row(key)?.querySelector('.list-toggle').getAttribute('aria-expanded')==='true';
  const detail=key=>frame.contentWindow.recordDetails(row(key));
  const draft=()=>detail('page-owner/C1')?.querySelector('textarea');
  const words='Keep these unsent words.';
@@ -360,44 +284,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   nav('review').click();
   check(review()===original && draft()?.value===words,'The console keeps the Review document and draft.');
   const chips=[...review().querySelectorAll('[data-filter-row="type"] [data-filter-value]')];
-  check(chips[0].dataset.filterValue==='all' && chips[1].dataset.filterValue==='for-you','For you follows All.');
-  check(chips[1].querySelector('b').textContent==='2','Review counts two open actions.');
-  chips[1].click();
-  row(KEY).querySelector('.list-toggle').click();
-  await until(()=>expanded(KEY) && detail(KEY)?.querySelector('[data-copy-code]'),'the selected action body');
-  detail(KEY).querySelector('[data-copy-code]').click();
-  check(frame.contentWindow.copied===COMMAND && detail(KEY).querySelector('[value=done]')?.disabled===false,
-        'Copy keeps the action open.');
-  check(count('open')===2 && rows().length===2 && count('Done')===0 && chip('Done').hidden && !chip('Withdrawn'),
-        'For you counts only open actions and offers no choice for closed actions.');
-  chip('all').click();
-  check(count('all')===2 && rows().length===2 && !row(COMPLETED) && !row(WITHDRAWN),
-        'All excludes Done and Withdrawn actions.');
-  const allTypes=review().querySelector('[data-filter-row="type"] [data-filter-value="all"]');
-  allTypes.click();
-  check(rows().length===2 && !row(COMPLETED) && !row(WITHDRAWN) && count('Done')===0,
-        'All types exclude Done and Withdrawn actions.');
-  chip('Done').click();
-  check(rows().length===0 && count('Done')===0,'The Done view has no actions.');
-  chips[1].click();
-  row(KEY).querySelector('.list-toggle').click();
-  await until(()=>detail(KEY)?.querySelector('[value=done]'),'the action after changing filters');
-  detail(KEY).querySelector('[value=done]').click();
-  const notice=()=>review().querySelector('[data-hidden-action-status]').textContent;
-  await until(()=>!row(KEY) && count('Done')===0,'the saved Done');
-  check(!notice(),'Done shows no second message beside the fading Undo message.');
-  check(!row(KEY) && count('open')===1 && rows().length===1,'Open loses the completed action and its count.');
-  chip('all').click();
-  check(count('all')===1 && rows().length===1 && !row(KEY) && !row(COMPLETED) && !row(WITHDRAWN),
-        'All excludes every completed action and its count after a save.');
-  row(REBUILD).querySelector('.list-toggle').click();
-  const details=()=>detail(REBUILD)?.querySelector('a[target="_top"]');
-  await until(details,'the rebuild details link');
-  details().click();
-  check(new URL(location.href).searchParams.get('page')==='rebuilds' && frame.hidden && review()===original,
-        'Rebuild details selects Rebuilds and keeps the Review frame.');
-  document.querySelector('[data-page=review]').click();
-  check(expanded(REBUILD),'Review keeps the selected rebuild card.');
+  check(chips[0].dataset.filterValue==='all' && !chips.some(chip=>chip.dataset.filterValue==='for-you'),
+        'Review has no action filter.');
   for(const [alias,type] of [['questions','question'],['changes','change']]){
    nav('studio').click();
    aliasLink(alias).click();
@@ -414,10 +302,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        for name, value in (('KEY', opened.key), ('COMMAND', opened.command), ('COMPLETED', completed.key),
-                            ('WITHDRAWN', withdrawn.key), ('REBUILD', rebuild.key),
-                            ('REVIEW_PATH', review_page.PAGE_PATH)):
-            probe = probe.replace(name, json.dumps(value))
+        probe = probe.replace('REVIEW_PATH', json.dumps(review_page.PAGE_PATH))
         shell_html = shell.replace('</body>', '<script>'+NEXT_FRAME_SCRIPT+'</script>'+
                                    probe+'<img hidden src="/complete"></body>', 1).encode()
         review_head, review_body = review.split('</head>', 1)
@@ -1173,7 +1058,7 @@ window.clearInterval=()=>{};
 window.refreshRequests=[];
 const showPages=PAGES;
 window.fetch=async(url,options)=>{
- if(options?.method==='POST') return {headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:true})};
+ if(options?.method==='POST') return Response.json({answer:'saved',words_saved:true});
  window.refreshRequests.push(url);
  const show=new URL(url,location.href).searchParams.get('show') || 'open';
  return {ok:true,text:async()=>showPages[show]};
@@ -1456,6 +1341,7 @@ window.fetch=async(url,options)=>{
    filterControl.ownerId(selectedOwner())===questionOwner && selectedOwner().textContent==='page-owner 0';
   const question=document.querySelector('[data-type="question"]');question.querySelector('.list-toggle').click();await readyReviewCard(question);
   const form=recordDetails(question).querySelector('[data-review-form]');form.elements.feedback.value='Use this layout.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   const saved=nextSaveRefresh();form.querySelector('[value="answer"]').click();await saved;
   check(hasEmptyOwnerSelection() && !question.isConnected && count('all').textContent==='0',
     'A save removes the completed question from the Owner and Show counts.');
@@ -1488,7 +1374,7 @@ const nativeFetch=fetch,nativeTimeout=setTimeout;
 window.setInterval=()=>0;window.clearInterval=()=>{};
 const showPages=PAGES;
 window.fetch=async(url,options)=>{
- if(options?.method==='POST'){window.didSave=true;return {headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:true})};}
+ if(options?.method==='POST'){window.didSave=true;return Response.json({answer:'saved',words_saved:true});}
  const show=new URL(url,location.href).searchParams.get('show') || 'open';
  const page=new DOMParser().parseFromString(showPages[show],'text/html');
  if(window.didSave){const payload=page.querySelector('[data-review-index]'),entries=JSON.parse(payload.textContent);
@@ -1578,6 +1464,7 @@ window.fetch=async(url,options)=>{
   const row=document.querySelector('[data-list-item][data-type="question"]');
   row.querySelector('.list-toggle').click();await readyReviewCard(row);
   const form=recordDetails(row).querySelector('form');form.elements.feedback.value='Use the first layout.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   const saved=nextSaveRefresh();
   form.requestSubmit(form.querySelector('[value="answer"]'));await saved;
   check(counts('[data-filter-row="show"] [data-filter-value]')==='0|0|0','A save removes the completed entry from all Show counts.');
@@ -1641,7 +1528,8 @@ window.fetch=async(url,options)=>{
  let releaseRefresh;
  const refreshResponse=new Promise(resolve=>{releaseRefresh=resolve;});
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && options.body.get('row')===answered && options.body.get('outcome')==='question')
+  const fields=options?.method==='POST' && new URLSearchParams(options.body);
+  if(fields && fields.get('row')===answered && fields.get('outcome')==='question')
    return Promise.resolve(Response.json(SAVED_RESPONSE));
   const params=new URL(url,location.href).searchParams;
   if(params.has('version') && !params.has('body')) return refreshResponse;
@@ -1666,6 +1554,7 @@ window.fetch=async(url,options)=>{
    observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
   });
   form.elements.feedback.value='Can the compact layout show all controls?';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="question"]'));
   if(!form.dataset.sending) throw new Error('The Question follow-up did not start.');
   await saved;
@@ -1810,7 +1699,7 @@ window.fetch=async(url,options)=>{
         _ = self.file_response(self.ready_submission_recipient().id)
         opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore access', '', 'natedev',
                                   '/tmp', 'builder-unit', '', '', '2026-11-17T15:00:00+00:00',
-                                  'open', 'manual', '')
+                                  'open', 'manual')
         completed = replace(opened, key=f'action/{uuid4()}', title='Completed action', status='done')
         other = fixture_member('showrunner', name='other-owner')
         records = [replace(item, owner=other.id)
@@ -1827,8 +1716,8 @@ window.fetch=async(url,options)=>{
  const chip=(group,value)=>review.querySelector('[data-filter-row="'+group+'"] [data-filter-value="'+
   CSS.escape(group==='owner' ? staffChipValue(value) : value)+'"]');
  const question=QUESTION,owner=question.split('/')[1];
- const place=(type='question',show='all')=>{
-  history.replaceState({recordTable:{opened:[]}},'','#'+new URLSearchParams({show,type,owner}));
+ const place=(type='question',show='all',selectedOwner=owner)=>{
+  history.replaceState({recordTable:{opened:[]}},'','#'+new URLSearchParams({show,type,owner:selectedOwner}));
   dispatchEvent(new HashChangeEvent('hashchange'));
  };
  const clickAndCheck=button=>{
@@ -1838,7 +1727,8 @@ window.fetch=async(url,options)=>{
  };
  const fetchPage=window.fetch;
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && options.body.get('row')===question && options.body.get('outcome')==='answer')
+  const fields=options?.method==='POST' && new URLSearchParams(options.body);
+  if(fields && fields.get('row')===question && fields.get('outcome')==='answer')
    return Promise.resolve(Response.json({answer:'Use wide cards.',words_saved:true,state:'Done'}));
   const params=new URL(url,location.href).searchParams;
   if(params.has('version') && !params.has('body'))
@@ -1853,14 +1743,10 @@ window.fetch=async(url,options)=>{
   const buttons=[...review.querySelectorAll('[data-filter-row] [data-filter-value]')].filter(button=>!button.hidden);
   for(const button of buttons){place();clickAndCheck(button);}
   place('investigations');clickAndCheck(chip('type','investigations'));
-  place();
-  clickAndCheck(chip('type','for-you'));
-  check(review.dataset.show==='open' && rows().length===1 && rows()[0].dataset.state==='Open',
-   'For you opens the single Open action from All.');
-  clickAndCheck(chip('show','all'));
-  check(rows().length===1,'For you in All leaves out the Done action (nate, Nov 28).');
-  clickAndCheck(chip('type','for-you'));
-  check(review.dataset.show==='all','The selected For you chip keeps All.');
+  place('','all','');
+  for(const group of ['type','owner'])
+   check(review.querySelector('#filter-'+group+'-all').getAttribute('aria-pressed')==='true',group+' selects All.');
+  check(!chip('type','for-you') && !rows().some(row=>row.dataset.type==='for-you'),'Review excludes actions.');
   place('response','Validating');
   clickAndCheck(chip('type','response'));
   check(review.dataset.show==='open' && rows().length===1 && rows()[0].dataset.type==='response',

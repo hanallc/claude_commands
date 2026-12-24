@@ -56,7 +56,6 @@ class LivePageCaptureLimits:
 
 @dataclass(frozen=True)
 class NewItemLimits:
-    words_chars: int
     images: int
     image_bytes: int
     total_image_bytes: int
@@ -87,9 +86,9 @@ def _body_budget(total_image_bytes: int, page_data_bytes: int, bug_state_bytes: 
     return _base64_chars(total_image_bytes) + 256 * 1024 + page_data_bytes + bug_state_bytes
 
 
-def read_new_item_limits() -> NewItemLimits:
+def read_new_item_limits(settings: conf.ConfigRead | None = None) -> NewItemLimits:
     """Read the intake values and the bounds for reading requests."""
-    settings = conf.read("review_links")
+    settings = settings or conf.read("review_links")
 
     def limit(key: str) -> int:
         return min(settings.value(key, conf.positive_whole), settings.whole_upper_bound(key))
@@ -113,7 +112,7 @@ def _new_item_limits(read: Callable[[str], int], upper_bound: Callable[[str], in
     body_read_bytes = _body_budget(upper_bound(total_image_key), upper_bound("new_item.max_page_data_bytes"),
                                    upper_bound(bug_state_key))
     return NewItemLimits(
-        read("new_item.max_words_chars"), read("new_item.max_images"), read("new_item.max_image_bytes"),
+        read("new_item.max_images"), read("new_item.max_image_bytes"),
         total_image_bytes, page_data, read("new_item.max_page_url_chars"), read("page_capture.max_active"),
         LivePageCaptureLimits(read(capture_bytes_key), read("new_item.max_capture_document_bytes"),
                               read("new_item.max_capture_width"), read("new_item.max_capture_height")),
@@ -657,8 +656,8 @@ class QuestionId(str):
         return cls(value) if isinstance(value, str) and re.fullmatch(cls.pattern, value) else None
 
 
-NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: QuestionId.prefix, SubmissionKind.PROPOSAL: "P",
-                    SubmissionKind.INVESTIGATION: "I", SubmissionKind.BUG: "I"}
+NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: QuestionId.prefix, SubmissionKind.PROPOSAL: "[PL]",
+                    SubmissionKind.INVESTIGATION: "[IL]", SubmissionKind.BUG: "[IL]"}
 
 
 def submission_key(kind: SubmissionKind, owner: staff.StaffId, identity: str, request_id: str) -> str:
@@ -1037,7 +1036,7 @@ def read_request(value: object, *, has_capture: bool = False, limits: NewItemLim
     return NewItemRequest(
         read_request_id(data.get("request_id")), kind,
         staff.StaffId(_text(data.get("recipient_id"), "Recipient ID", 128)),
-        _text(data.get("words"), "Your words", limits.words_chars),
+        read_words(data.get("words"), "Your words"),
         evidence, images, page, page_state, page_recipient, notice, assignment, mockup_first)
 
 
@@ -1196,12 +1195,16 @@ def read_request_id(value: object) -> str:
     return identity
 
 
-def read_words(value: object, label: str, maximum: int | None = None, *,
+def read_words(value: object, label: str, *,
                kind: SubmissionKind | ListKind | None = None) -> str:
     """Check the user's words before adding the Enhancement or Feature prefix."""
-    if maximum is None:
-        maximum = conf.read("review_links").whole_upper_bound("new_item.max_words_chars")
-    words = _text(value, label, maximum)
+    if not isinstance(value, str) or not value.strip():
+        raise SubmissionError(f"{label} must be text.")
+    try:
+        _ = value.encode("utf-8")
+    except UnicodeError as error:
+        raise SubmissionError(f"{label} must use valid Unicode.") from error
+    words = value
     reported = report_list_kind(kind)
     return f"{reported.capitalize()}: {words.lstrip()}" if reported is not None else words
 
@@ -1218,9 +1221,9 @@ MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item o
 NO_MOCKUP = "No mockup."
 
 
-def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool = True) -> str:
+def request_words(request: NewItemRequest, *, nate_requested: bool = True) -> str:
     """Check the words, then add the type prefix and the mockup choice of a Bug, Enhancement or Feature."""
-    words = read_words(request.words, "Your words", maximum, kind=request.kind)
+    words = read_words(request.words, "Your words", kind=request.kind)
     if request.kind != SubmissionKind.BUG and report_list_kind(request.kind) is None:
         return words
     if not request.mockup_first:
@@ -1229,9 +1232,8 @@ def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool
 
 
 def optional_feedback(words: str) -> str:
-    """Apply the Tell limit and trim the outside of the words."""
-    words = words.strip()
-    return _text(words, "Your words", 10000) if words else ""
+    """Trim the outside of the words."""
+    return words.strip()
 
 
 NATE_AUTHOR = "Nate"
@@ -1432,7 +1434,7 @@ def render_dialog(endpoint: str, *, studio_endpoint: str = "",
     </div>
     <p>You get a picture on the Mockups page before any build.</p>
    </fieldset>
-   <textarea name="words" rows="4" maxlength="{settings.words_chars}" aria-label="Your words"
+   <textarea name="words" rows="4" aria-label="Your words"
     placeholder="Type your words. You can paste an image." required></textarea>
    {schedule_controls.FIELDS}
    <section class="page-state-box sent-details" data-sent-details aria-labelledby="sent-details-title">
@@ -2076,7 +2078,7 @@ function bindDraft(dialog, fresh = false) {
  let captureSession, pageContext, savedItem;
  let awaitingEarlierSend = false, awaitingNativeRecovery = false, submittedDraft;
  let separateFromNativeDraft = false, nativeListEdit, separateListEdit;
- let draftDatabase, submittedStorageKey, imageKey;
+ let submittedStorageKey, imageKey;
  // A Send without a clear answer goes again by itself until the server confirms it or the user cancels it.
  const resend = {active: false, waits: 0, timer: 0, canceled: false};
  let pageCapture = {status: 'unavailable'};
@@ -2158,6 +2160,13 @@ function bindDraft(dialog, fresh = false) {
     !separateFromNativeDraft && (awaitingNativeRecovery || canResume);
  }
 
+ // New item keeps its files outside the shared paste box.
+ function submissionWords() {
+  if (words.value.trim() || isScheduled()) return words.value;
+  return images.some(({file}) => limits.types.includes(file.type) && file.size && file.size <= limits.imageBytes)
+   ? 'Image:' : words.value;
+ }
+
  function updateSend() {
   const recipient = recipientChips.querySelector('input:checked');
   const scheduled = isScheduled();
@@ -2182,7 +2191,7 @@ function bindDraft(dialog, fresh = false) {
   }
   send.disabled = invalidSchedule || !!savedItem || sending || !token || submittedDraft?.mode === 'screenshot-expired' ||
     (scheduled && awaitingEarlierSend && !recovering) ||
-    (!pendingPayload() && (!recipient || !words.value.trim() || words.value.length > words.maxLength));
+    (!pendingPayload() && (!recipient || !submissionWords().trim()));
   renewButton.disabled = sending || !token || !canCapturePage();
   omitButton.disabled = sending || !token;
   producerHint.hidden = !assignees || !token || !!recipient || !!pendingPayload();
@@ -2272,15 +2281,6 @@ function bindDraft(dialog, fresh = false) {
   const files = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
   if (!files.length) return;
   event.preventDefault();
-  const total = [...images.map(image => image.file), ...files].reduce((sum, file) => sum + file.size, 0);
-  if (files.some(file => !limits.types.includes(file.type))) {
-   showActionFailure(error, 'Paste PNG, JPEG, GIF or WebP images.'); return;
-  }
-  if (images.length + files.length > limits.images || total > limits.totalImageBytes ||
-      files.some(file => !file.size || file.size > limits.imageBytes)) {
-   setError(`Paste up to ${limits.images} images, at most ${limits.imageBytes} bytes each and ${limits.totalImageBytes} bytes total.`);
-   return;
-  }
   addImagePreviews(files);
   saveImages();
   editDraft();
@@ -2295,6 +2295,8 @@ function bindDraft(dialog, fresh = false) {
    const remove = node('button', '×', 'paste-image-remove');
    remove.type = 'button';
    remove.setAttribute('aria-label', 'Remove pasted image');
+   // The picture of a waiting New item can arrive after the page locked its fields.
+   remove.disabled = sending || Boolean(submittedDraft);
    const image = {file, row, url};
    remove.addEventListener('click', () => removeImage(image));
    row.append(photo, remove);
@@ -2341,6 +2343,7 @@ function bindDraft(dialog, fresh = false) {
    // The server keeps a held result for a limited time and then answers 404. The save is not known then.
    failure.definiteRefusal = response.status >= 400 && response.status < 500 && response.status !== 404 &&
      data?.code !== 'draft_pending';
+   failure.retried = saveOutbox.wasRetried(response);
    failure.staleToken = response.status === 403 && data?.code === 'stale_token';
    failure.screenshotExpired = response.status === 409 && data?.code === 'screenshot_expired';
    if (response.status === 409 && data?.code === 'already_filed' &&
@@ -2443,13 +2446,16 @@ function bindDraft(dialog, fresh = false) {
   return message;
  }
 
- async function post(payload, {keepalive = false, hold = false, receiver, signal, holdRequestId, allowUndo} = {}) {
+ async function post(payload, {keepalive = false, hold = false, receiver, signal, holdRequestId, allowUndo, buttonName} = {}) {
   const options = {method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify(payload), keepalive, signal};
   const route = newItemEndpoint();
-  const response = await (hold ? heldFetch(route, {...options, holdRequestId, allowUndo, filedReceipt: listFilingReceipt,
-                                           requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver)
-                               : fetch(route, options));
+  // A preview has no words. Its refusal selects the page data fallback.
+  if (payload.page_capture || payload.discard_capture) return responseData(await fetch(route, options), 'The screenshot is unavailable.');
+  const response = await heldFetch(route, {...options, holdRequestId, allowUndo: hold && allowUndo !== false,
+   onStored: stored => { if (stored && !resend.active && dialog.open) hideDialog(); },
+   itemName: payload.words?.split(/\r?\n/, 1)[0] || document.title, buttonName,
+   filedReceipt: hold ? listFilingReceipt : undefined, requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver);
   return responseData(response, 'Could not send this item.');
  }
 
@@ -2654,21 +2660,32 @@ function bindDraft(dialog, fresh = false) {
     const compressed = await new Response(stream).blob();
     if (compressed.size > limits.captureBytes) continue;
     const {base64_data} = await pastedData(compressed, signal);
-    if (!signal.aborted) pageCapture = {status: 'prepared', request, document_gzip: base64_data};
-    return;
+    return {status: 'prepared', request, document_gzip: base64_data};
    }
   } catch (_) {
-   // Use the page data if the browser cannot prepare a screenshot.
-  } finally {
-   if (!signal.aborted && pageCapture.status === 'preparing') pageCapture = {status: 'unavailable'};
+   // The browser can still send the page data.
   }
+  return {status: 'unavailable'};
  }
 
  function prepareCapture(signal) {
-  const preparation = {status: 'preparing'};
+  const controller = new AbortController();
+  const preparation = {status: 'preparing', sent: false};
+  signal.addEventListener('abort', () => {
+   if (!preparation.sent) controller.abort();
+  }, {once: true});
   pageCapture = preparation;
-  preparation.ready = preparePageSnapshot(signal);
+  preparation.ready = preparePageSnapshot(controller.signal).then(snapshot => {
+   if (pageCapture === preparation && !preparation.sent) pageCapture = snapshot;
+   return snapshot;
+  });
   return preparation.ready;
+ }
+
+ // The outbox keeps this copy of the page and gets its image after the words.
+ async function latePageCopy(preparation) {
+  const {status, request, document_gzip} = await preparation.ready;
+  return new Blob(status === 'prepared' ? [JSON.stringify({...request, document_gzip})] : []);
  }
 
  function snapshotUpload() {
@@ -2800,35 +2817,37 @@ function bindDraft(dialog, fresh = false) {
 
  function loadCapturePreview(session, captureKey) {
   const signal = session.controller.signal;
-  void captureKey.then(async key => {
-   if (!key) return null;
-   const path = newItemEndpoint(session.page) + '?' + new URLSearchParams({capture_key: key});
-   const getPreview = () => fetch(path, {cache: 'no-store',
-    headers: {'X-Review-Token': session.token}, signal});
-   let refreshToken = true;
-   while (!signal.aborted) {
-    const response = await getPreview().catch(() => null);
-    if (signal.aborted) return null;
-    if ((!response || response.status === 403) && refreshToken) {
-     const fresh = await loadOptions(signal, session.page);
-     if (!fresh.token) return null;
-     session.token = fresh.token;
-     if (captureSession === session) setOptions(fresh);
-     refreshToken = false;
-    } else if (response?.status === 202) {
-     await new Promise(resolve => setTimeout(resolve, 250));
-    } else {
-     return response?.ok ? {key, blob: await response.blob()} : null;
-    }
-   }
-   return null;
-  }).catch(() => null).then(image => {
+  void captureKey.then(key => readPreview(session, key, signal)).catch(() => null).then(image => {
    if (captureSession !== session) return;
    session.preview = image
     ? {status: 'ready', key: image.key, size: image.blob.size, url: URL.createObjectURL(image.blob)}
     : {status: 'unavailable'};
    showSentDetails();
   });
+ }
+
+ async function readPreview(session, key, signal) {
+  if (!key) return null;
+  const path = newItemEndpoint(session.page) + '?' + new URLSearchParams({capture_key: key});
+  const getPreview = () => fetch(path, {cache: 'no-store',
+   headers: {'X-Review-Token': session.token}, signal});
+  let refreshToken = true;
+  while (!signal.aborted) {
+   const response = await getPreview().catch(() => null);
+   if (signal.aborted) return null;
+   if ((!response || response.status === 403) && refreshToken) {
+    const fresh = await loadOptions(signal, session.page);
+    if (!fresh.token) return null;
+    session.token = fresh.token;
+    if (captureSession === session) setOptions(fresh);
+    refreshToken = false;
+   } else if (response?.status === 202) {
+    await new Promise(resolve => setTimeout(resolve, 250));
+   } else {
+    return response?.ok ? {key, blob: await response.blob()} : null;
+   }
+  }
+  return null;
  }
 
  function randomNonce() {
@@ -2882,23 +2901,24 @@ function bindDraft(dialog, fresh = false) {
   } catch (_) {}
  }
 
- function draftTransaction(mode, action) {
-  draftDatabase ||= new Promise((resolve, reject) => {
-   const request = indexedDB.open('console.new-item', 1);
-   request.onupgradeneeded = () => request.result.createObjectStore('submitted');
-   request.onsuccess = () => resolve(request.result);
-   request.onerror = () => reject(request.error);
-  });
-  return draftDatabase.then(database => new Promise((resolve, reject) => {
-   const transaction = database.transaction('submitted', mode);
-   const request = action(transaction.objectStore('submitted'));
-   transaction.oncomplete = () => resolve(request.result);
-   transaction.onabort = () => reject(transaction.error);
-  }));
- }
+ const draftTransaction = saveOutbox.draftTransaction;
 
  async function storeSubmittedDraft(draft) {
   const id = draft.payload.request_id;
+  submittedDraft = draft;
+  try {
+   await persistSubmittedDraft(draft, id);
+  } catch (_) {
+   // The live draft and the outbox still work without browser storage.
+  }
+  if (submittedDraft === draft) {
+   // The outbox now owns the edit files, including the copy for a failed write.
+   if (draft.pictures?.some(row => row.editKey === imageKey)) imageKey = undefined;
+   clearEdit();
+  }
+ }
+
+ async function persistSubmittedDraft(draft, id) {
   const key = submittedStorageKey || (sessionStorage.getItem(submittedKey) ? submittedPrefix + id : submittedKey);
   const earlier = sessionStorage.getItem(key);
   let pointer;
@@ -2907,6 +2927,10 @@ function bindDraft(dialog, fresh = false) {
   } catch (failure) {
    if (failure?.name !== 'QuotaExceededError') throw failure;
    await draftTransaction('readwrite', store => store.put(draft, id));
+   if (submittedDraft !== draft) {
+    void draftTransaction('readwrite', store => store.delete(id)).catch(() => {});
+    return;
+   }
    pointer = id;
    sessionStorage.setItem(key, pointer);
   }
@@ -2914,16 +2938,18 @@ function bindDraft(dialog, fresh = false) {
    void draftTransaction('readwrite', store => store.delete(earlier)).catch(() => {});
   }
   submittedStorageKey = key;
-  submittedDraft = draft;
-  clearEdit();
  }
 
  async function restoreSubmittedDraft(signal, unansweredOnly = false) {
   if (submittedDraft) return submittedDraft;
-  const keys = draftId ? [submittedPrefix + draftId, submittedKey] :
-   [...Object.keys(sessionStorage).filter(key => key.startsWith(submittedPrefix)), submittedKey];
+  let keys;
+  try {
+   keys = draftId ? [submittedPrefix + draftId, submittedKey] :
+    [...Object.keys(sessionStorage).filter(key => key.startsWith(submittedPrefix)), submittedKey];
+  } catch (_) { return; }
   for (const key of keys) {
-   const stored = sessionStorage.getItem(key);
+   let stored;
+   try { stored = sessionStorage.getItem(key); } catch (_) { return; }
    if (!stored) continue;
    const saved = browserDraftId.test(stored)
     ? await draftTransaction('readonly', store => store.get(stored)) : JSON.parse(stored);
@@ -2937,6 +2963,17 @@ function bindDraft(dialog, fresh = false) {
     delete saved.payload.evidence;
     delete saved.payload.images;
    }
+   if (saved.pictures?.length) {
+    void Promise.all(saved.pictures.map(row =>
+     saveOutbox.pictureFile(row).catch(() => undefined)))
+     .then(files => {
+      if (submittedDraft?.payload.request_id === id && files.every(Boolean)) replaceImages(files);
+     });
+   }
+   if (saved.nativeListEdit?.imageKey) {
+    const files = await draftTransaction('readonly', store => store.get(saved.nativeListEdit.imageKey)).catch(() => []);
+    saved.nativeListEdit.files = files || [];
+   }
    submittedDraft = {...saved, mode: saved.mode || 'retry'};
    submittedStorageKey = key;
    break;
@@ -2946,9 +2983,14 @@ function bindDraft(dialog, fresh = false) {
 
  function clearSubmittedDraft() {
   if (!submittedDraft) return;
+  const nativeKey = submittedDraft.nativeListEdit?.imageKey;
+  if (nativeKey && nativeListEdit?.imageKey !== nativeKey) void draftTransaction('readwrite', store => store.delete(nativeKey)).catch(() => {});
   const key = submittedStorageKey;
-  const stored = sessionStorage.getItem(key);
-  sessionStorage.removeItem(key);
+  let stored;
+  try {
+   stored = sessionStorage.getItem(key);
+   sessionStorage.removeItem(key);
+  } catch (_) {}
   submittedDraft = undefined;
   submittedStorageKey = undefined;
   if (stored && browserDraftId.test(stored)) {
@@ -2976,6 +3018,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function discardRecovery(id) {
+  saveOutbox.discardPictures(submittedDraft?.pictures);
   const page = submittedDraft?.payload.page;
   if (id) {
    try {
@@ -2997,11 +3040,11 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function saveImages() {
-  if (awaitingEarlierSend || separateFromNativeDraft) return;
+  if ((awaitingEarlierSend && !awaitingNativeRecovery) || separateFromNativeDraft) return;
   imageKey ||= 'images.' + randomNonce();
   const key = imageKey, files = images.map(image => image.file);
   void draftTransaction('readwrite', store => files.length ? store.put(files, key) : store.delete(key))
-   .catch(() => setError('Could not save pasted images for reload.'));
+   .catch(() => {});
   if (!files.length) imageKey = undefined;
  }
 
@@ -3070,7 +3113,8 @@ function bindDraft(dialog, fresh = false) {
    if (separateFromNativeDraft) {
     awaitingNativeRecovery = false;
     if (!nativeListEdit && draft.nativeListEdit) {
-     nativeListEdit = {...draft.nativeListEdit, files: decodePastedFiles(draft.nativeListEdit.files)};
+     nativeListEdit = draft.nativeListEdit.imageKey ? draft.nativeListEdit :
+      {...draft.nativeListEdit, files: decodePastedFiles(draft.nativeListEdit.files)};
     }
    }
   }
@@ -3079,7 +3123,7 @@ function bindDraft(dialog, fresh = false) {
   form.elements.mockup.value = original.mockup_first === false ? 'none' : 'first';
   selectedRecipient = original.recipient_id;
   selectedAssignee = original.assignee_id || null;
-  words.value = original.words;
+  words.value = draft.pictureOnly ? '' : original.words;
   if (original.kind === 'scheduled') {
    scheduleEditor().restore(original.start ? {...original, repeatState: draft.repeatState} :
     {unfinished: {day: '', time: ''}});
@@ -3091,7 +3135,7 @@ function bindDraft(dialog, fresh = false) {
    place: original.defer_capture?.place || (url ? url.pathname + url.search + url.hash : ''),
    viewport: original.defer_capture || original.page_state?.viewport || viewport()
   };
-  if (images.length !== (original.images?.length || 0)) {
+  if (!draft.pictures?.length && images.length !== (original.images?.length || 0)) {
    replaceImages(decodePastedFiles(original.images || []));
   }
   if (!keepDraft || draft.mode === 'screenshot-expired') setError('');
@@ -3105,7 +3149,8 @@ function bindDraft(dialog, fresh = false) {
   if (!canEditSeparateListDraft()) return;
   discardCapture();
   if (awaitingNativeRecovery) {
-   nativeListEdit = editSnapshot();
+   nativeListEdit = {...editSnapshot(), imageKey};
+   imageKey = undefined;
    separateFromNativeDraft = true;
    awaitingEarlierSend = awaitingNativeRecovery = false;
   }
@@ -3198,6 +3243,7 @@ function bindDraft(dialog, fresh = false) {
    // Close only hides the window. Cancel ends the resends and removes the draft.
    if (!cancel || !resend.timer) {
     resend.canceled = cancel;
+    if (cancel && submittedDraft) saveOutbox.cancelRetry(submittedDraft.holdRequestId);
     return hideDialog();
    }
    endResend();
@@ -3357,6 +3403,8 @@ function bindDraft(dialog, fresh = false) {
    form.elements.kind.value = kind;
    if (nativeListEdit && awaitingNativeRecovery && nativeListEdit.id === draftId) {
     showEdit(nativeListEdit);
+    imageKey = nativeListEdit.imageKey;
+    if (!imageKey && nativeListEdit.files.length) saveImages();
     nativeListEdit = undefined;
    }
   }
@@ -3369,6 +3417,8 @@ function bindDraft(dialog, fresh = false) {
  }
 
  async function openDraftForm({focus, newDraft = false, resetScroll = false, initialKind = 'bug'}) {
+  // Open the store while the dialog loads. A paste can then start its write before navigation.
+  void saveOutbox.openDraftStore().catch(() => {});
   token = '';
   sendNotice.hidden = true;
   sendNotice.textContent = '';
@@ -3430,7 +3480,7 @@ function bindDraft(dialog, fresh = false) {
    setOptions(data, newDraft && !restored);
    if (focus === send && document.activeElement === initialFocus) send.focus({preventScroll: true});
    if (pageCapture.status === 'preparing') await pageCapture.ready;
-   if (signal.aborted) return;
+   if (signal.aborted || pageCapture.sent) return;
    startCapture();
    showSentDetails();
    if (restored?.mode === 'retry' && token) {
@@ -3448,21 +3498,17 @@ function bindDraft(dialog, fresh = false) {
  bindConsoleDialog(dialog, close);
  cancelButton.addEventListener('click', () => close({cancel: true}));
  done.addEventListener('click', () => close({acknowledged: true}));
- async function submissionPayload() {
+ function submissionPayload() {
   const pending = pendingPayload();
   if (pending) return pending;
   const type = form.elements.kind.value, recipient = recipientChips.querySelector('input:checked');
   if (!recipient) throw new Error('Select a recipient.');
   const kind = type;
-  const payload = {request_id: ensureDraftId(), kind, recipient_id: recipient.value, words: words.value,
+  const payload = {request_id: ensureDraftId(), kind, recipient_id: recipient.value, words: submissionWords(),
                    ...(ownerPage && {page: ownerPage, page_recipient: assignees ? 'producer' : 'selected'}),
                    ...(assignees && {assignee_id: selectedAssignee}),
                    ...(isReportKind(type) && {mockup_first: form.elements.mockup.value !== 'none'})};
   if (kind === 'scheduled') return {...payload, ...scheduleEditor().payload()};
-  if (includesPageCapture() && hasCaptureSpace() && pageCapture.status === 'preparing') {
-   await pageCapture.ready;
-   startCapture();
-  }
   const previewState = capturePreview();
   const include = includesPageCapture() && hasCaptureSpace(previewState.status === 'ready' ? previewState : undefined);
   let key = '';
@@ -3474,9 +3520,8 @@ function bindDraft(dialog, fresh = false) {
   const data = evidence.kind !== 'none' ? evidence
    : pageContext && (bug || deferredCaptureKey || fallbackData) ? pageContext.data : {kind: 'none'};
   const state = bug && pageContext?.state;
-  const files = await Promise.all(images.map(image => pastedData(image.file)));
   if (deferredCaptureKey && captureSession?.requestKey === deferredCaptureKey) captureSession.sent = true;
-  const item = {...payload, evidence: data, images: files,
+  const item = {...payload, evidence: data, images: [],
                 ...(deferredCaptureKey && {capture_key: deferredCaptureKey, defer_capture: pageCapture.request}),
                 ...(key && {capture_key: key}), ...(state && {page_state: state})};
   return item;
@@ -3496,28 +3541,57 @@ function bindDraft(dialog, fresh = false) {
 
  async function submitDraft() {
   const resending = resend.active;
+  const buttonName = resending ? 'Retry' : send.textContent.trim();
   const onList = isListPage();
   const hadEarlierSend = awaitingEarlierSend;
   let saved, savedLabel, usedPreview = false, posted = false, unanswered = false;
   setError('');
   setSending(true);
-  if (!resending) hideDialog();
   try {
+   const recoveryId = resending && submittedDraft?.holdRequestId;
+   if (recoveryId && saveOutbox.has(recoveryId)) {
+    const response = await heldFetch.resume(recoveryId);
+    const result = await responseData(response, 'Could not send this item.');
+    if (result.detail_unavailable) { finishDraft(); return; }
+    savedLabel = filingLabel(result, submittedDraft.payload.words);
+    saved = result;
+    return;
+   }
    if (resending && !token) {
     await renewOptions();
     if (!token) throw Object.assign(new Error(sendNotice.textContent), {sendDisabled: true});
    }
-   const item = await submissionPayload();
+   const item = submissionPayload();
+   const pictures = images.map(image => image.file);
    if (submittedDraft?.payload !== item) {
     const recipientName = recipientChips.querySelector('input:checked')?.nextElementSibling.textContent;
-    const draft = {payload: item, mode: 'live', recipientName, pageContext, selectedKind: form.elements.kind.value,
+    const draft = {payload: item, mode: 'live', recipientName, pageContext, pictureOnly: !words.value.trim(),
+                   selectedKind: form.elements.kind.value,
                    includeScreenshot: includePage.checked, holdRequestId: heldFetch.newId()};
     if (item.start) draft.repeatState = scheduleEditor().draft().repeatState;
-    if (separateFromNativeDraft && nativeListEdit) {
-     const files = await Promise.all(nativeListEdit.files.map(file => pastedData(file)));
-     draft.nativeListEdit = {...nativeListEdit, files};
+    if (item.kind !== 'scheduled') {
+     const pending = includesPageCapture() && hasCaptureSpace() && pageCapture.status === 'preparing';
+     const files = pending ? [...pictures, {name: 'Screenshot.png', type: 'image/png'}] : pictures;
+     if (files.length) draft.pictures = saveOutbox.describe(files, limits.imageBytes);
+     if (imageKey) for (const row of draft.pictures ?? []) {
+      if (row.number <= pictures.length) row.editKey = imageKey;
+     }
+     if (pending) {
+      pageCapture.sent = true;
+      draft.pictures.at(-1).capture = {path: newItemEndpoint(ownerPage), page: ownerPage,
+                                       key: item.request_id + randomNonce()};
+      pictures.push(latePageCopy(pageCapture));
+     }
     }
-    await storeSubmittedDraft(draft);
+    if (separateFromNativeDraft && nativeListEdit) {
+     const key = nativeListEdit.imageKey || 'images.' + randomNonce();
+     if (!nativeListEdit.imageKey) {
+      const files = nativeListEdit.files;
+      void draftTransaction('readwrite', store => store.put(files, key)).catch(() => {});
+     }
+     draft.nativeListEdit = {...nativeListEdit, files: [], imageKey: key};
+    }
+    void storeSubmittedDraft(draft);
    }
    awaitingEarlierSend = true;
    liveSends.add(item.request_id);
@@ -3530,8 +3604,10 @@ function bindDraft(dialog, fresh = false) {
     const capture = pageCapture.status === 'prepared' && item.defer_capture &&
       (captureSession?.requestKey === item.capture_key || submittedDraft?.includeScreenshot &&
        item.defer_capture === pageCapture.request) ? {defer_capture: snapshotUpload()} : {};
+    submittedDraft.holdRequestId ??= heldFetch.newId();
+    saveOutbox.stage(submittedDraft.holdRequestId, submittedDraft.pictures, pictures, undefined, window);
     return post({...item, ...capture, token}, {hold: true, receiver: receiver || undefined,
-                holdRequestId: submittedDraft?.holdRequestId, allowUndo: !submittedDraft?.undoEnded});
+                holdRequestId: submittedDraft.holdRequestId, buttonName, allowUndo: !submittedDraft.undoEnded});
    };
    let result;
    try {
@@ -3540,9 +3616,11 @@ function bindDraft(dialog, fresh = false) {
     if (!failure?.staleToken) throw failure;
     await renewOptions();
     if (!pendingPayload() && selectedRecipient !== item.recipient_id) throw failure;
-    if (submittedDraft) await storeSubmittedDraft({...submittedDraft, holdRequestId: heldFetch.newId()});
+    // The old hold has a final refusal. Keep the filing ID and its pictures.
+    void storeSubmittedDraft({...submittedDraft, holdRequestId: heldFetch.newId()});
     result = await sendItem();
    }
+   if (result.detail_unavailable) { finishDraft(); return; }
    const expectedId = item.kind === 'scheduled' ? /^L[1-9][0-9]*$/ : /^[LQPI][1-9][0-9]*$/;
    if (typeof result.id !== 'string' || !expectedId.test(result.id)) {
     throw new Error('The server did not return a saved item ID.');
@@ -3550,7 +3628,8 @@ function bindDraft(dialog, fresh = false) {
    savedLabel = filingLabel(result, item.words);
    saved = result;
   } catch (failure) {
-   if (resending && failure?.filed) {
+   if (resend.canceled) return;
+   if ((resending || failure?.retried) && failure?.filed) {
     saved = failure.filed;
     savedLabel = failure.filedLabel;
     return;
@@ -3580,7 +3659,7 @@ function bindDraft(dialog, fresh = false) {
     setError('');
     return;
    }
-   const chooseCapture = failure?.screenshotExpired && isRecovering();
+   const chooseCapture = failure?.screenshotExpired && (isRecovering() || failure.retried);
    if (chooseCapture) {
     submittedDraft.mode = 'screenshot-expired';
     try { await storeSubmittedDraft(submittedDraft); } catch (_) {}
@@ -3638,8 +3717,11 @@ function bindDraft(dialog, fresh = false) {
     if (draftId) liveSends.delete(draftId);
     endResend();
     setSending(false);
-    if (saved) finishSend(saved, savedLabel, usedPreview, onList);
-    else if (canceled) close({sent: true});
+    if (saved) {
+     if (dialog.open) hideDialog();
+     finishSend(saved, savedLabel, usedPreview, onList);
+    }
+    else if (canceled) { discardRecovery(draftId); close({sent: true}); }
     else send.focus();
    }
   }
@@ -3706,7 +3788,9 @@ function bindDraft(dialog, fresh = false) {
   return {trigger, page: trigger?.closest('[data-page-owner]').dataset.pageOwner ?? ''};
  }
  async function resumeSubmittedDrafts() {
-  if (!Object.keys(sessionStorage).some(key => key === submittedKey || key.startsWith(submittedPrefix))) return;
+  try {
+   if (!Object.keys(sessionStorage).some(key => key === submittedKey || key.startsWith(submittedPrefix))) return;
+  } catch (_) { return; }
   for (;;) {
    const draft = drafts.find(draft => !draft.sending && !draft.source && !draft.id) || newDraft();
    if (!await draft.resumeSubmittedDraft()) return;

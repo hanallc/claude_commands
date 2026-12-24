@@ -42,6 +42,7 @@ from zoneinfo import ZoneInfo
 from scripts.agents.remote import local_machine
 from scripts.alerts import switch
 from scripts.build_queue import admission_records
+from scripts.herdr import herdr
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
@@ -53,6 +54,7 @@ from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
 from scripts.lib.process_supervisor import launch
+from scripts.lib.removal_bwrap_test_support import proved_build_output
 from scripts.lib.sizes import MIB, gib
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.mac_test import claim_state, floor_claims, mac_test
@@ -192,6 +194,7 @@ def setUpModule() -> None:
     }))
     # These tests check the removal checks after nate's approval; test_removal_approval checks the approval.
     _ = unittest.enterModuleContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
+    _ = unittest.enterModuleContext(proved_build_output())
 
 
 @contextmanager
@@ -302,7 +305,7 @@ class SweepCase(unittest.TestCase):
             "BUILD_HOLD_DIR": str(state / "hold"),
             copy_record.ROOT_ENV: str(state / "scratch"),
         })))
-        # A run inside a build slot carries that slot's Cargo cache; a test gate must lease its own.
+        # A run inside a build folder carries the Cargo cache of that folder; a test gate must lease its own.
         _ = os.environ.pop("CARGO_BUILD_BUILD_DIR", None)
         _ = self.enterContext(mock.patch.object(staff, "snapshot",
             return_value=staff.StaffSnapshot((FLOOR_HOLDER, OUTAGE_HOLDER))))
@@ -2951,6 +2954,43 @@ class FloorTests(SweepCase):
         self.assertTrue(own.exists())
         self.assertTrue(copy.exists())
 
+    def test_checkout_held_by_a_codex_session_protects_both_output_roots(self) -> None:
+        base = self.base()
+        mapping, _, _ = self.paired_output(base)
+        self.write_build_hold(base, time.time())
+        proc = base / "proc"
+        (proc / "4242").mkdir(parents=True)
+        (proc / "4242" / "cwd").symlink_to(mapping.workspace_root, target_is_directory=True)
+        roots = [str(mapping.target_directory), str(mapping.build_directory)]
+        holder = staff.StaffRow(staff.StaffId("holder-session"), "unit", "build-speed", staff.STAFF_ROOT,
+                                current_session=staff.StaffId("thread-now"), home=staff.SessionHome(base / ".codex2"))
+        for observed in (herdr.LiveConversation("codex", (4242,)), herdr.UnknownConversation("not proved")):
+            with (self.subTest(observed=observed),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))),
+                  mock.patch.object(herdr, "read_conversation", return_value=observed) as read,
+                  redirect_stdout(io.StringIO())):
+                self.assertEqual(set(sweep.build_hold_targets(roots, {}, proc=str(proc))), set(roots))
+                read.assert_called_once_with("thread-now", "codex")
+
+    def test_a_claude_holder_is_found_by_its_current_session_without_a_codex_read(self) -> None:
+        base = self.base()
+        mapping, _, _ = self.paired_output(base)
+        self.write_build_hold(base, time.time() + 86400)
+        proc = base / "proc"
+        (proc / "4242").mkdir(parents=True)
+        (proc / "4242" / "cwd").symlink_to(mapping.workspace_root, target_is_directory=True)
+        holder = staff.StaffRow(staff.StaffId("holder-session"), "unit", "build-speed", staff.STAFF_ROOT,
+                                current_session=staff.StaffId("session-now"), home=staff.SessionHome(base / ".claude2"))
+        roots = [str(mapping.target_directory), str(mapping.build_directory)]
+        live = [{"pid": 4242, "sessionId": "session-now"}]
+        for records, expected in ((live, set(roots)), ([], set[str]())):
+            with (self.subTest(records=records),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))),
+                  mock.patch.object(sessions, "live_sessions", return_value=records),
+                  mock.patch.object(herdr, "read_conversation") as read, redirect_stdout(io.StringIO())):
+                self.assertEqual(set(sweep.build_hold_targets(roots, {}, proc=str(proc))), expected)
+                read.assert_not_called()
+
     def test_pair_recovery_waits_for_a_process_and_keeps_the_artifact(self) -> None:
         process_uses = sweep.process_uses
         base = self.base()
@@ -4327,6 +4367,7 @@ class FloorTests(SweepCase):
         create_step_index(build_index.index_path())
         _ = enter(mock.patch.object(sweep, "output_device", return_value=base.stat().st_dev))
         _ = enter(mock.patch.object(sessions, "live_sessions", return_value=[]))
+        _ = enter(mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()))
         _ = enter(mock.patch.object(sweep, "process_uses", return_value={}))
         _ = write_config_fixture(conf.path("lint"),
                                  FLOOR_TEST_SETTINGS + f"sweep_ci_targets={base / 'ci-1'} {base / 'ci-2'}\n"

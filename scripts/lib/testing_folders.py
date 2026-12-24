@@ -3,15 +3,16 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Generator
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 import contextvars
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import TracebackType
 from typing import NewType
 
-from scripts.lib import build_folders
+from scripts.lib import build_folders, git_files
 from scripts.lib.session_folder import FORMER_ROOT_ENV as SESSION_FORMER_ROOT_ENV
 from scripts.lib.session_folder import ROOT_ENV as SESSION_ROOT_ENV
 from scripts.lib.showrunner_state import STATE_ROOT_ENV
@@ -102,13 +103,32 @@ def run_environment() -> dict[str, str]:
     return kept
 
 
+def checkout_of_test() -> Path:
+    """Return the checkout that holds the test script, or else the one that holds the working folder.
+
+    A test of another repository can run with this module. A test outside a Git checkout uses this module's checkout.
+    """
+    selected = Path(__file__).resolve().parents[2]
+    script = Path(sys.argv[0]) if sys.argv else Path()
+    # A test program such as pytest is a script outside each checkout.
+    for place in (script.resolve().parent if script.is_file() else Path(), Path()):
+        with suppress(OSError, git_files.GitFilesError):
+            folder = place.resolve()
+            checkout = git_files.locate(folder).toplevel
+            # A fixture can be in the build output of a checkout, or be a tree without Git inside one.
+            fixture = (folder.is_relative_to(checkout / "target")
+                       or folder.is_relative_to(selected) and selected.is_relative_to(checkout))
+            return selected if fixture else checkout
+    return selected
+
+
 @contextmanager
 def test_run_folder(
     parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PARENT_FROM_CHECKOUT,
 ) -> Generator[Path]:
     """Give a test command a private folder under its selected parent."""
     if isinstance(parent, SelectParentFromCheckout):
-        parent = prepare_test_runs_parent(Path(__file__).resolve().parents[2])
+        parent = prepare_test_runs_parent(checkout_of_test())
     with _test_run_folder(parent) as folder:
         yield folder
 

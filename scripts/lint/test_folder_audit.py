@@ -28,7 +28,7 @@ import unittest.mock
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
 from scripts.production.cli_fixture import ImmutableGitSeed
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint import tmp_sweep, folder_audit, sweep
 from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, scratch, session_folder
 from scripts.lib import removal_guard
@@ -96,7 +96,7 @@ class FolderAuditTests(unittest.TestCase):
             + f"roots.build={configuration / 'build'}\nroots.build.natedev={configuration / 'build'}\n"
             + f"roots.workspace={configuration / 'worktrees'}\n")
         _ = cast(object, self.enterContext(unittest.mock.patch.dict(os.environ, environment)))
-        self.root = Path(self.enterContext(short_socket_directory())).resolve()
+        self.root = Path(self.enterContext(shared_socket_directory())).resolve()
         self.home = self.root / "home"
         self.rust = self.home / "rust"
         self.temp = self.root / "tmp"
@@ -1245,8 +1245,11 @@ class FolderAuditTests(unittest.TestCase):
         source.mkdir()
         git(source, "init", "-q")
         git(source, "commit", "-q", "--allow-empty", "-m", "c")
-        git(source, "remote", "add", "origin", str(source))
-        git(source, "update-ref", "refs/remotes/origin/main", "HEAD")
+        # The commit needs a store outside the container. A remote inside it goes with the container.
+        saved = folder(self.root / "saved.git")
+        git(saved, "init", "-q", "--bare")
+        git(source, "remote", "add", "origin", str(saved))
+        git(source, "push", "-q", "origin", "HEAD:refs/heads/main")
         git(source, "worktree", "add", "-q", "--detach", str(container / "child"), "HEAD")
         self.assertEqual(folder_audit.worktree_sources(container), [source / ".git"])
         proc = folder(self.root / "proc")

@@ -1,7 +1,7 @@
 """Test the accounts board columns, lines, and tones for the Hana console Accounts page."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import astuple, replace
 from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -412,7 +412,8 @@ class StatusBoardTests(unittest.TestCase):
                     self.assertEqual(set(read_live.counts[active_home, "producers"]), {active_producer.current_session})
                     live_model = read_live.models[active_home, active_producer.current_session]
                     main_model = legacy.models[active_home, active_producer.current_session]
-                    self.assertEqual((live_model.model, live_model.effort), (main_model.model, main_model.effort))
+                    self.assertIsInstance(live_model, accounts.ObservedSessionModel)
+                    self.assertEqual(astuple(live_model), astuple(main_model))
                     self.assertEqual(read(groups, include_models=True).counts, observed.counts)
                     designer_process = next((pid for pid, identity in codex_threads.items()
                                              if identity == closed_worker.current_session), None)
@@ -495,7 +496,9 @@ class StatusBoardTests(unittest.TestCase):
         members = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), kind, "fixture-" + kind, staff.STAFF_ROOT,
                                        current_session=staff.StaffId(str(uuid4()))) for kind, _, _, _ in cases)
         stopped = replace(members[0], name="stopped", id=staff.StaffId(str(uuid4())),
-                          current_session=staff.StaffId(str(uuid4())), home=staff.SessionHome(root / ".codex1"))
+                          current_session=staff.StaffId(str(uuid4())))
+        left = replace(stopped, name="left", id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())),
+                       exited=staff.Exited("2000-01-01T00:00:00+00:00", "operator", "fixture"))
         denied = replace(members[1], name="denied", id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())))
         processes = accounts.CodexRoleProcesses()
         for pid, (member, (_, _, activity, _)) in enumerate(zip(members, cases, strict=True), 101):
@@ -512,8 +515,10 @@ class StatusBoardTests(unittest.TestCase):
         profiles: tuple[tuple[Literal["claude", "codex"], bool], ...] = (
             ("claude", False), ("codex", False), ("claude", True))
         for family, unreadable in profiles:
+            closed = claude if family == "claude" else root / ".codex1"
+            closed_members = tuple(replace(member, home=staff.SessionHome(closed)) for member in (stopped, left))
             with (self.subTest(family=family, unreadable=unreadable), scratch_account_home(root, {}),
-                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((*members, stopped, denied))),
+                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((*members, *closed_members, denied))),
                   patch.object(sessions, "read_registry", return_value=session_records.RegistryRead(
                       (), (root / "denied",) if unreadable else ())),
                   patch.object(sessions, "running_sessions", return_value=[]),
@@ -531,14 +536,24 @@ class StatusBoardTests(unittest.TestCase):
                 expected = {(codex, role): {member.current_session: state}
                             for member, (_, role, _, state) in zip(members, cases, strict=True)}
                 if not unreadable:
-                    expected[claude if family == "claude" else root / ".codex1", "producers"] = {
-                        stopped.current_session: "exited"}
+                    expected[closed, "producers"] = {
+                        stopped.current_session: "exited", left.current_session: "exited"}
                 self.assertEqual(saved.counts, expected)
                 status = "unknown" if unreadable else "exited"
                 self.assertEqual(observed.session_lines, () if family == "codex" else
-                                 (f"session {stopped.current_session} (stopped): claude1; {status}",))
-                self.assertEqual(saved.models, {(codex, member.current_session):
-                    accounts.ObservedSessionModel("gpt-6.2-sol", "high") for member in members})
+                                 tuple(f"session {member.current_session} ({member.name}): claude1; {status}"
+                                       for member in (stopped, left)))
+                models: dict[tuple[Path, str], accounts.CountedSessionModel] = {
+                    (codex, member.current_session): accounts.ObservedSessionModel("gpt-6.2-sol", "high") for member in members}
+                if not unreadable:
+                    models[closed, left.current_session] = accounts.SavedSessionExit()
+                    closed_rows, _ = project((replace(row(family + "1", ("producers",), (), None, None, None),
+                                                      folder=str(closed), tool=family),), saved)
+                    closed_board = accounts.models_board(accounts.StatusReading(closed_rows, (), (), ZONE, NOW), {})
+                    self.assertEqual([(line["model_name"], text(line["cells"]["producers"]), line["session_names"]["producers"])
+                                      for line in closed_board.rows],
+                                     [("exited", "1", ("left",)), ("unknown", "1", ("stopped",)), ("total", "2", ("left", "stopped"))])
+                self.assertEqual(saved.models, models)
                 initial = replace(row("codex2", ("spare",), (), None, None, None), folder=str(codex), tool="codex")
                 rows, _ = project((initial,), saved)
                 reading = accounts.StatusReading(rows, (), (), ZONE, NOW, claude_registry_unreadable=unreadable)
@@ -631,6 +646,18 @@ class StatusBoardTests(unittest.TestCase):
                           ["total", "", "0", "0", "2", "0", "2"]])
         self.assertEqual(text(table.rows[-1]["cells"]["total"]),
                          text(accounts.status_board(reading)["rows"][-1]["cells"]["total"]))
+
+    def test_model_sorts_keep_the_rows_without_a_model_last(self) -> None:
+        opus, codex = accounts.ObservedSessionModel("claude-opus-5-5", "high"), accounts.ObservedSessionModel("gpt-6.2-sol", "low")
+        entry = replace(row("claude1", ("units",), (counts(2, 1, 0, 1),), 60, None, None),
+                        models_by_role={"units": Counter({codex: 1, accounts.SavedSessionExit(): 1, opus: 1})})
+        table = accounts.models_board(accounts.StatusReading((entry,), (), (), ZONE, NOW), {})
+        self.assertEqual([line["model_name"] for line in table.rows],
+                         [opus.model, codex.model, "exited", "unknown", "total"])
+        for key, models in (("model", [0, 1]), ("model-reverse", [1, 0]), ("effort", [1, 0]), ("effort-reverse", [0, 1])):
+            order = [placement["index"] for placement in table.orders[key]]
+            self.assertEqual(order[:2], models, key)
+            self.assertEqual(set(order[2:]), {2, 3}, key)
 
     def test_local_job_counts_models_and_names(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

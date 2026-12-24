@@ -18,7 +18,6 @@ from scripts.lint.memory_test_support import (
 )
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -75,7 +74,7 @@ from scripts.message.roster import UnitLabels
 from scripts.lint.build_shape import build_shape
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_service as service
 from scripts.build_queue import admission_wire as status_wire
-from scripts.build_queue import admission_code, queue_snapshot, queue_view, head_facts, memory_trace, person_actions, placement
+from scripts.build_queue import admission_code, approved_moves, queue_snapshot, queue_view, memory_trace, placement
 from scripts.build_queue import admission_records as records, progress_profile as progress, step_estimator
 from zoneinfo import ZoneInfo
 from scripts.build_queue.queue_fixture import write_memory_config, write_process, write_scope
@@ -392,40 +391,6 @@ class PlacementStatusTests(unittest.TestCase):
             kept, = reply.reading.held_places
             self.assertEqual(kept.position, 2)
             self.assertEqual(queue_snapshot.read_view_snapshot(fixture.state_dir).reading.held_places, (kept,))
-
-    def test_a_newer_priority_waiter_precedes_a_kept_place(self) -> None:
-        from scripts.build_queue.test_place_take import unit_request, wait_in_line
-
-        with AdmissionFixture(private=True) as fixture:
-            now = fixture.clock.now()
-            earlier = unit_request(fixture, fixture.run_owner(), unit="earlier", since=now - 30)
-            newer = unit_request(fixture, fixture.run_owner(), unit="newer", since=now - 10)
-            wait_in_line(fixture, earlier)
-            wait_in_line(fixture, newer)
-            fixture.server.held_places = (records.HeldPlace("queue", "fixture", "lint", now - 20,
-                now, now + 100, "4242-99", ("natedev",), 1, "failed"),)
-            fixture.server.priority = records.QueuePriority(({
-                "unit": "newer", "why": "fixture", "set_at": now, "set_by": "director"},))
-            _ = fixture.run_pass()
-            reading = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
-            self.assertEqual([step.unit for step in reading.view.waiting], ["newer", "earlier"])
-            kept, = reading.held_places
-            self.assertEqual(kept.position, 3)
-            line = reading.view.move_line
-            assert isinstance(line, records.QueueMoveLine)
-            self.assertEqual(line.kept_runs, (kept.failed_run,))
-            self.assertEqual([member.kept_before for member in line.members], [0, 0])
-
-            fixture.server.priority = records.QueuePriority(({
-                "unit": "queue", "why": "fixture", "set_at": now, "set_by": "director"},))
-            _ = fixture.run_pass()
-            reading = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
-            self.assertEqual([step.unit for step in reading.view.waiting], ["earlier", "newer"])
-            kept, = reading.held_places
-            self.assertEqual(kept.position, 1)
-            line = reading.view.move_line
-            assert isinstance(line, records.QueueMoveLine)
-            self.assertEqual([member.kept_before for member in line.members], [1, 1])
 
     def assert_unchanged_placement_poll(self, fixture: AdmissionFixture, request: wire.PlacementRequest | str,
                                         initial: wire.PlacementWait) -> None:
@@ -4217,26 +4182,26 @@ class LocalHoldPlacementTests(unittest.TestCase):
         for failure in (OSError("ssh missing"), subprocess.TimeoutExpired("ssh", 1),
                         subprocess.CompletedProcess(["ssh"], 255, "", "unreachable")):
             with self.subTest(failure=failure), AdmissionFixture() as fixture:
-                settings = fixture.root / "linux.conf"
+                settings = fixture.root / "mac_test.conf"
                 _ = write_config_fixture(settings, "probe_timeout_s=1\nunreachable_backoff_s=30\n", template="mac_test")
-                target = target_config.SshTarget("linux", "linux", settings)
+                target = target_config.SshTarget("mac", "macos", settings)
                 request = placement_request(fixture)
-                destination = replace(request.constraints.candidates[0].destination,
-                                      provider="ssh", target="linux", host="private-linux")
-                request = replace(request, constraints=replace(request.constraints, candidates=(
-                    placement.PlacementCandidate(destination, settings=placement.ExplicitProviderSettings(settings)),)))
-                paths = claim_state.StatePaths(fixture.root / "claims", platform="linux")
+                repo_key = "https://fixture.invalid/team/hana"
+                candidate, = request.constraints.candidates
+                destination = replace(candidate.destination, scope=claim_state.RepositoryScope("hana", repo_key))
+                request = replace(request, constraints=replace(request.constraints,
+                    candidates=(replace(candidate, destination=destination),)))
+                paths = claim_state.StatePaths(fixture.root / "claims")
+                paths.claims.mkdir(parents=True)
+                saved_mirror = claim_state.CleanupOnlyMacRepository(repo_key, "hana", "hana.json", "hana")
                 record: claim_state.RemoteJobClaim = {"claim_id": "retained", "episode": "old", "attempt": "old-attempt",
                     "submitting_session": "", "pid": request.owner.pid, "proc_start": request.owner.start_time,
-                    "remote_host": destination.host, "what": "busy claim", "worktree": str(fixture.root), "since": "private"}
-                held = claim_state.HeldClaim(destination.scope, paths.run, record)
+                    "remote_host": destination.host, "what": "busy claim", "worktree": str(fixture.root), "since": "2026-11-17T11:00:00+00:00",
+                    "repo_name": "hana", "repo_key": repo_key, "mac_repository": saved_mirror.record()}
+                mac_test.write_json(paths.claims / saved_mirror.claim_file, record)
                 with mock.patch.object(target_config, "read_targets", return_value=(target,)), \
                      mock.patch.object(build_targets, "ssh_target_eligibility", return_value=target_config.ExcludedTarget(target, "busy")), \
                      mock.patch.object(claim_state, "state_paths", return_value=paths), \
-                     mock.patch.object(claim_state, "read_claims", return_value=(held,)), \
-                     mock.patch.object(claim_state, "target_claim_scope", return_value=destination.scope), \
-                     mock.patch.object(mac_test, "run_is_live", return_value=False), \
-                     mock.patch.object(eligibility, "repository_identity", return_value=eligibility.KnownRepository("hana")), \
                      mock.patch.object(subprocess, "run") as probe:
                     if isinstance(failure, BaseException):
                         probe.side_effect = failure
@@ -4253,7 +4218,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                     self.assertEqual(second.claims[0].reference.claim_id, "retained")
                     self.assertIsInstance(second.executions[0][1], execution_identity.ExecutionEvidenceUnavailable)
                     self.assertEqual(probe.call_count, 1)
-                    self.assertIsInstance(eligibility.read_backoff(time.time(), "linux"), eligibility.ActiveBackoff)
+                    self.assertIsInstance(eligibility.read_backoff(time.time(), target.name), eligibility.ActiveBackoff)
 
     def test_execution_observer_reads_the_saved_mac_mirror_after_a_checkout_moves(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request
@@ -7453,9 +7418,9 @@ class ReplyPublicationTests(unittest.TestCase):
 
             def assert_full_state() -> None:
                 expected = admission_state.ServiceState(server.reservations, server.places, server.ledger,
-                    server.spacing, server.priority, server.build_history_generation,
+                    server.spacing, server.build_history_generation,
                     server.run_places, server.caller_versions,
-                    (*server.lifecycle_outbox, *(job.entry for job in server.source_alert_jobs)))
+                    (*server.lifecycle_outbox, *(job.entry for job in server.source_alert_jobs)), moves=server.moves)
                 self.assertEqual((fixture.state_dir / "state.json").read_text(), wire.encode_record(expected))
 
             assert_full_state()
@@ -7475,7 +7440,11 @@ class ReplyPublicationTests(unittest.TestCase):
             next_grant = only_admitted(server.handle_request(next_request))
             _ = server.handle_request(wire.ReleaseRequest("cached-release", next_grant.reservation, 0))
             assert_full_state()
-            _ = server.handle_request(wire.PriorityClearRequest("cached-priority", "fixture", why="clear words"))
+            approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("cached-grant",
+                approved_moves.GrantMoves("agent", ("unit",), 0.0, approved_moves.NoGrantEnd(), 1),
+                "", "user", "", fixture.clock.now(), "fixture words"))
+            _ = server.run_pass()
+            self.assertIn("cached-grant", server.moves.grants)
             assert_full_state()
 
     def test_unchanged_persist_does_not_encode_durable_records_again(self) -> None:
@@ -7539,10 +7508,10 @@ class ReplyPublicationTests(unittest.TestCase):
 class RunnerAuthorizationTests(unittest.TestCase):
     def test_imported_mutations_validate_shared_state_and_each_reservation_path(self) -> None:
         operations = ("construction", "restart", "registration", "persist", "admission", "cancellation", "release", "token return",
-                      "priority", "finalization boundary", "finalization save", "finalization publish",
-                      "finalization clear", "export")
+                      "move", "finalization boundary", "finalization save", "finalization publish",
+                      "finalization clear")
         for operation in operations:
-            entry = operation in ("construction", "restart", "registration", "export", "finalization boundary",
+            entry = operation in ("construction", "restart", "registration", "finalization boundary",
                                   "finalization save", "finalization publish", "finalization clear")
             for access in (("private", "shared", "mixed reservation", "mixed sidecar") if entry else ("private",)):
                 with self.subTest(operation=operation, access=access), AdmissionFixture() as fixture:
@@ -7587,10 +7556,13 @@ class RunnerAuthorizationTests(unittest.TestCase):
                         fixture.hold_starts()
                         peer = fixture.connect(next_request)
                         self.assertIsInstance(peer.replies()[0], wire.Wait)
-                    if operation in ("construction", "restart", "export"):
+                    if operation in ("construction", "restart"):
                         fixture.server.close()
-                    if operation == "export":
-                        fixture.proc.kill(request.owner)
+                    if operation == "move":
+                        # The move record is saved before the pass; the pass applies it and persists the state.
+                        approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("guard-grant",
+                            approved_moves.GrantMoves("agent", ("unit",), 0.0, approved_moves.NoGrantEnd(), 1),
+                            "", "user", "", fixture.clock.now(), "fixture words"))
 
                     def mutate() -> None:
                         if operation == "construction":
@@ -7633,9 +7605,9 @@ class RunnerAuthorizationTests(unittest.TestCase):
                                       if operation == "release" else wire.TokenWaitRequest("guard-token", grant.reservation))
                             self.assertEqual(fixture.server.handle_request(ending), [wire.Ok()])
                             self.assertNotIn(request.episode, admission_state.read_state(fixture.state_dir).reservations)
-                        elif operation == "priority":
-                            self.assertEqual(fixture.completed_queue_change(
-                                wire.PriorityClearRequest("guard-priority", "fixture", why="clear words")), [wire.Ok()])
+                        elif operation == "move":
+                            _ = fixture.server.run_pass()
+                            self.assertIn("guard-grant", fixture.server.moves.grants)
                         elif operation == "finalization boundary":
                             boundary = service.StateIntents(fixture.server.reservations, advance_generation,
                                 request.episode, fixture.server.persist, fixture.fault, fixture.server.places,
@@ -7650,16 +7622,12 @@ class RunnerAuthorizationTests(unittest.TestCase):
                         elif operation == "finalization publish":
                             intents.published(service.reservation_row(record))
                             self.assertEqual(admission_state.read_state(fixture.state_dir).build_history_generation, 1)
-                        elif operation == "finalization clear":
+                        else:
                             intents.clear(service.reservation_row(record))
                             # clear changes memory only; the caller's next save writes the removal.
                             self.assertIn(request.episode, admission_state.read_state(fixture.state_dir).reservations)
                             fixture.server.persist()
                             self.assertNotIn(request.episode, admission_state.read_state(fixture.state_dir).reservations)
-                        else:
-                            with mock.patch.object(service, "SystemProc", return_value=fixture.proc):
-                                service.export_priority(fixture.state_dir)
-                            self.assertFalse((fixture.state_dir / "state.json").exists())
 
                     def saved_files() -> dict[Path, bytes]:
                         return {path.relative_to(fixture.root): path.read_bytes()
@@ -7742,7 +7710,8 @@ class RunnerAuthorizationTests(unittest.TestCase):
             saved = fixture.state_dir / "state.json"
             before = saved.read_bytes()
             versions = dict(fixture.server.caller_versions)
-            forbidden = wire.PrioritySetRequest("runner-priority", "unit", "why", "runner",
+            # A queue move needs the service account, so a runner account is refused.
+            forbidden = wire.QueueMoveRequest("runner-move", "row", "revision", wire.QueueHeadDrop(),
                 code_version="runner-version")
             with fixture.peer_account(os.getuid() + 10000):
                 reply, = fixture.connect(forbidden).replies()
@@ -7861,25 +7830,25 @@ class RunnerAuthorizationTests(unittest.TestCase):
     def test_a_ci_step_waits_during_a_natedev_hold_and_starts_after_the_release(self) -> None:
         # CI run 43737288332 refused four steps 60 s into the fps hold on 2026-11-15.
         held = records.HomeHeld("fps", "Phase 3 timing")
-        for priority_source in ("existing", "request"):
-            with self.subTest(priority_source=priority_source), mock.patch.object(store, "host_name", return_value="natedev"), AdmissionFixture() as fixture, fixture.loop_turn():
+        for moved in (False, True):
+            with self.subTest(moved=moved), mock.patch.object(store, "host_name", return_value="natedev"), AdmissionFixture() as fixture, fixture.loop_turn():
                 directory = fixture.root / "holders"
                 directory.mkdir()
                 _ = (directory / "fps").write_text(json.dumps({"holder": "fps", "since": "2026-11-15T12:00:00+00:00",
                     "for": "Phase 3 timing", "release_eta": "unknown", "keep": []}))
                 request = fixture.service_request()
-                priority = records.QueuePriority(({"kind": "UnitPriorityEntry", "unit": request.runner, "why": "fixture",
-                    "set_at": fixture.clock.now(), "set_by": "fixture", "asker": records.UnstaffedSession("fixture")},))
-                if priority_source == "existing":
-                    fixture.server.priority = priority
                 waiting, = fixture.server.handle_request(request)
                 assert isinstance(waiting, wire.Wait)
                 self.assertEqual(waiting.reason, held)
                 self.assertEqual(waiting.text, "natedev is held by fps for Phase 3 timing; waiting for release")
-                if priority_source == "request":
-                    with mock.patch.object(gate, "priority_labels", return_value={}):
-                        self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                            "bump-ci-runner", request.runner, "fixture", "fixture")), [wire.Ok()])
+                if moved:
+                    # An approved move puts the CI step at place 1; the hold still keeps it waiting (List 408).
+                    key = fixture.server.waiters[request.episode].row.get("move_id", "")
+                    approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("move-ci-runner",
+                        approved_moves.MoveRun(key, 1, approved_moves.WordsApproval(), 1), request.runner, "user", "",
+                        fixture.clock.now(), "fixture"))
+                    _ = fixture.run_pass()
+                    self.assertEqual(list(fixture.server.moves.moves), [key])
                 view, = fixture.server.handle_request(wire.ViewRequest())
                 assert isinstance(view, wire.ViewReply)
                 step, = view.reading.view.waiting
@@ -7887,8 +7856,6 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 snapshot = queue_snapshot.read_queue_snapshot(fixture.state_dir)
                 assert isinstance(snapshot, queue_snapshot.QueueSnapshot)
                 self.assertEqual([row["pid"] for _, row in snapshot.inputs.ordered], [request.owner.pid])
-                self.assertEqual(snapshot.inputs.priority, priority)
-                self.assertEqual(list(snapshot.inputs.waiter_orders.values()), [records.PriorityUnit(request.runner)])
                 (directory / "fps").unlink()
                 fixture.allow_next_start()
                 fixture.release(only_admitted(fixture.server.handle_request(request)))
@@ -8137,16 +8104,6 @@ class RunnerAuthorizationTests(unittest.TestCase):
             self.assertEqual(measured.counter, progress.NoCounter(progress.TOKEN_WAIT_REASON, progress.TokenWait(4)))
             fixture.release(grant)
 
-    def test_runner_cannot_change_priority(self) -> None:
-        with AdmissionFixture() as fixture, fixture.peer_account(os.getuid() + 10000):
-            for request in (wire.PrioritySetRequest("set", "unit", "why", "director"),
-                            wire.PriorityClearRequest("clear", "director", why="clear words")):
-                with self.subTest(request=type(request).__name__):
-                    replies = fixture.completed_queue_change(request)
-                    self.assertEqual(len(replies), 1)
-                    self.assertIsInstance(replies[0], wire.Refused)
-                    self.assertIsInstance(fixture.server.priority, records.NoQueuePriority)
-
     def test_runner_cannot_use_another_accounts_owner_run_or_replay(self) -> None:
         with AdmissionFixture() as fixture:
             uid = os.getuid() + 10000
@@ -8352,48 +8309,8 @@ class AdmissionCallerPersistenceTests(unittest.TestCase):
                 self.assertEqual(admission_state.read_state(fixture.state_dir).caller_versions, expected)
 
 
-class PendingPriorityTests(unittest.TestCase):
-    def test_priority_reload_keeps_later_changes_queued_without_replying(self) -> None:
-        with AdmissionFixture() as fixture:
-            server = fixture.server
-            first = wire.PrioritySetRequest("set-before-reload", "chosen", "urgent", "director")
-            later = wire.PriorityClearRequest("clear-after-reload", "director", why="clear words")
-            connection_socket, peer = socket.socketpair()
-            with connection_socket, peer:
-                connection = service.Connection(connection_socket)
-                server.epoll.register(connection_socket.fileno(), select.EPOLLIN)
-                roster: Future[service.PriorityRosterRead] = Future()
-                roster.set_result(service.PriorityRosterRead({"worker": UnitLabels("worker", unit="chosen")},
-                                                             records.actor_asker("director", records.NO_STAFF_LOOKUP)))
-                reader = threading.Thread(target=lambda: None)
-                reader.start()
-                server.pending_priority = service.PendingPriorityRoster(
-                    service.OrderedQueueChange(first, [connection]), "urgent", roster, reader)
-                queued = service.OrderedQueueChange(later, [connection])
-                server.queue_changes.append(queued)
-
-                source = fixture.root / "loaded.py"
-                _ = source.write_text("old")
-                stamp = source.stat()
-                server.sources = {source: (stamp.st_ino, stamp.st_mtime_ns)}
-                source.unlink()
-                config = fixture.root / "build_admission.conf"
-                write_memory_config(config, estimate_refresh_seconds="invalid")
-                server.run_once()
-
-                self.assertTrue(server.stopped)
-                self.assertEqual(connection.sending, b"")
-                self.assertEqual(list(server.queue_changes), [queued])
-                saved = admission_state.read_state(fixture.state_dir)
-                self.assertEqual(saved.ledger[first.request_id].reply, wire.Ok())
-                self.assertNotIn(later.request_id, saved.ledger)
-                self.assertIsInstance(saved.priority, records.QueuePriority)
-            write_memory_config(config)
-            fixture.restart()
-            self.assertEqual(fixture.server.handle_request(first), [wire.Ok()])
-            self.assertEqual(fixture.server.handle_request(later), [wire.Ok()])
-
-    def test_priority_labels_use_recorded_units_without_reading_transcripts(self) -> None:
+class SessionUnitTests(unittest.TestCase):
+    def test_session_units_use_recorded_units_without_reading_transcripts(self) -> None:
         from scripts.message import roster, unit_labels
         from scripts.production import staff
 
@@ -8408,14 +8325,26 @@ class PendingPriorityTests(unittest.TestCase):
                     "worker-session": UnitLabels("builder", "production", "chosen", unit_labels.OwnerRole.UNIT, unit_labels.Runner.WORKER)}
         with mock.patch.object(staff, "snapshot", return_value=snapshot), \
                 mock.patch.object(roster, "unit_labels_for", side_effect=AssertionError("transcript lookup")):
-            self.assertEqual(gate.priority_labels(["producer-session", "director-session", "worker-session"]), expected)
+            self.assertEqual(gate.session_units(["producer-session", "director-session", "worker-session"]), expected)
+            from scripts.production import gate as gate_runner
+
+            policy = replace(admission_policy_fixture(), repository_runs=records.RepositoryRunLimits(exempt_unit="chosen"))
+            for session, exempt in (("worker-session", True), ("producer-session", False)):
+                caller = wire.Identity(session, "", "gate", "")
+                with (self.subTest(session=session), mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": "fixture"}),
+                      mock.patch.object(gate_runner, "step_identity", return_value=caller),
+                      mock.patch.object(records, "read_memory_config", return_value=mock.Mock(policy=policy)),
+                      mock.patch.object(gate_runner, "run_suites") as suites):
+                    _ = gate_runner.run_named_modules(Path("/fixture"), ["lib/test_x.py"], gate_runner.SuiteMode.GATE)
+                    self.assertEqual(isinstance(suites.call_args.kwargs["machine"], gate_runner.HoldExemptNamedModuleMachine),
+                                     exempt)
         for unreadable in (False, True):
             with self.subTest(unreadable=unreadable), \
                     mock.patch.object(staff, "snapshot", side_effect=OSError("unreadable") if unreadable else None,
                                       return_value=snapshot), \
                     mock.patch.object(roster, "unit_labels_for", return_value={**expected,
                                       "unrecorded": UnitLabels("old", unit="other")}) as fallback:
-                actual = gate.priority_labels(["director-session", "worker-session", "unrecorded"])
+                actual = gate.session_units(["director-session", "worker-session", "unrecorded"])
                 self.assertEqual(actual, {**expected, "unrecorded": UnitLabels("old", unit="other")})
                 fallback.assert_called_once_with(
                     ["director-session", "worker-session", "unrecorded"] if unreadable else ["unrecorded"], os.environ)
@@ -8423,239 +8352,17 @@ class PendingPriorityTests(unittest.TestCase):
     def test_explicit_waiter_units_keep_order_without_a_roster_lookup(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
+            fixture.hold_starts()
             requests = [replace(fixture.request(), identity=wire.Identity("old", "older", "check", "", "other")),
                         replace(fixture.request(), identity=wire.Identity("new", "newer", "check", "", "chosen"))]
             for request in requests:
                 _ = fixture.server.handle_request(request)
-            fixture.server.priority = records.QueuePriority(({
-                "unit": "chosen", "why": "urgent", "set_at": fixture.clock.now(), "set_by": "director"},))
-            rows = [(fixture.state_dir / records.waiter_owner(waiting.row), waiting.row)
-                    for waiting in fixture.server.waiters.values()]
-            expected = gate.apply_queue_priority(rows, gate.QueueOrderContext(
-                fixture.server.priority, {"old": UnitLabels("older", unit="other"),
-                                          "new": UnitLabels("newer", unit="chosen")}))
-            with mock.patch.object(gate, "priority_labels", side_effect=AssertionError("roster lookup")):
+            expected = [(fixture.state_dir / records.waiter_owner(row), records.stored_waiter(row))
+                        for request in requests for row in [fixture.server.waiters[request.episode].row]]
+            with mock.patch.object(gate, "session_units", side_effect=AssertionError("roster lookup")):
                 _ = fixture.server.run_pass()
             assert isinstance(fixture.server.last_inputs, records.QueueInputs)
-            self.assertEqual(fixture.server.last_inputs.ordered,
-                             [(path, records.stored_waiter(row)) for path, row in expected[0]])
-
-    def test_runner_retry_cannot_attach_to_a_pending_priority_request(self) -> None:
-        with AdmissionFixture() as fixture, self.delayed_roster() as (entered, finish), fixture.serving():
-            try:
-                request = wire.PrioritySetRequest("pending-owner", "chosen", "urgent", "director")
-                first = self.connect(fixture, request)
-                self.assertTrue(entered.wait(timeout=3))
-                with fixture.peer_account(os.getuid() + 10000):
-                    reply, = fixture.completed_queue_change(request)
-                self.assertIsInstance(reply, wire.Refused)
-                with fixture.loop_turn():
-                    pending = fixture.server.pending_priority
-                    self.assertIsInstance(pending, service.PendingPriorityRoster)
-                    if isinstance(pending, service.PendingPriorityRoster):
-                        self.assertEqual(len(pending.change.connections), 1)
-                finish.set()
-                self.assertEqual(self.reply(first), wire.Ok())
-                self.assertEqual(fixture.completed_queue_change(request), [wire.Ok()])
-            finally:
-                finish.set()
-
-    def connect(self, fixture: AdmissionFixture, request: wire.Request) -> socket.socket:
-        peer = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
-        peer.connect(str(fixture.socket_path))
-        peer.sendall(wire.encode_request(request).encode())
-        return peer
-
-    def reply(self, peer: socket.socket) -> wire.Reply:
-        stream = self.enterContext(peer.makefile("rb"))
-        return wire.parse_reply(stream.readline())
-
-    @contextmanager
-    def delayed_roster(self, session_id: str = "worker") -> Generator[tuple[threading.Event, threading.Event]]:
-        entered, finish = threading.Event(), threading.Event()
-
-        def read_roster(sessions: list[str] | gate.RosterUnits) -> dict[str, UnitLabels]:
-            if isinstance(sessions, gate.RosterUnits):
-                entered.set()
-                _ = finish.wait()
-            return {session_id: UnitLabels("worker", unit="chosen")}
-
-        with mock.patch.object(gate, "priority_labels", side_effect=read_roster):
-            try:
-                yield entered, finish
-            finally:
-                finish.set()
-
-    def test_query_and_release_reply_while_a_priority_roster_read_is_pending(self) -> None:
-        with AdmissionFixture() as fixture:
-            request = fixture.request()
-            grant = only_admitted(fixture.server.handle_request(request))
-            with self.delayed_roster() as (entered, finish), fixture.serving():
-                try:
-                    priority = self.connect(fixture, wire.PrioritySetRequest("set", "chosen", "urgent", "director"))
-                    self.assertTrue(entered.wait())
-                    viewed = self.reply(self.connect(fixture, wire.ViewRequest()))
-                    self.assertIsInstance(viewed, wire.ViewReply)
-                    self.assertEqual(self.reply(self.connect(fixture,
-                        wire.ReleaseRequest("release", grant.reservation, 0))), wire.Ok())
-                    with fixture.loop_turn():
-                        self.assertNotIn(request.episode, fixture.server.reservations)
-                        self.assertIsInstance(fixture.server.priority, records.NoQueuePriority)
-                    self.assertEqual(select.select([priority], [], [], 0)[0], [])
-                    finish.set()
-                    self.assertEqual(self.reply(priority), wire.Ok())
-                    viewed = self.reply(self.connect(fixture, wire.ViewRequest()))
-                    assert isinstance(viewed, wire.ViewReply)
-                    applied = viewed.reading.explanation.priority
-                    assert not isinstance(applied, records.NoQueuePriority)
-                    self.assertEqual((applied.entries[-1]["unit"], applied.entries[-1]["why"], applied.entries[-1]["set_by"]),
-                                     ("chosen", "urgent", "director"))
-                finally:
-                    finish.set()
-
-    def test_clear_waits_for_a_pending_set_and_leaves_no_priority(self) -> None:
-        with AdmissionFixture() as fixture, self.delayed_roster() as (entered, finish), fixture.serving():
-            try:
-                priority = self.connect(fixture, wire.PrioritySetRequest("set", "chosen", "urgent", "director"))
-                self.assertTrue(entered.wait())
-                cleared = self.connect(fixture, wire.PriorityClearRequest("clear", "director", why="clear words"))
-                self.assertIsInstance(self.reply(self.connect(fixture, wire.ViewRequest())), wire.ViewReply)
-                self.assertEqual(select.select([cleared], [], [], 0)[0], [])
-                finish.set()
-                self.assertEqual(self.reply(priority), wire.Ok())
-                self.assertEqual(self.reply(cleared), wire.Ok())
-                viewed = self.reply(self.connect(fixture, wire.ViewRequest()))
-                assert isinstance(viewed, wire.ViewReply)
-                self.assertIsInstance(viewed.reading.explanation.priority, records.NoQueuePriority)
-                with fixture.loop_turn():
-                    self.assertIsInstance(admission_state.read_state(fixture.state_dir).priority, records.NoQueuePriority)
-            finally:
-                finish.set()
-
-    def test_pending_priority_retry_gets_one_reply_and_records_one_transition(self) -> None:
-        with AdmissionFixture() as fixture, self.delayed_roster() as (entered, finish), \
-             mock.patch.object(buildlog_record, "queue_priority", wraps=buildlog_record.queue_priority) as logged, \
-             fixture.serving():
-            try:
-                request = wire.PrioritySetRequest("same-key", "chosen", "urgent", "director")
-                first = self.connect(fixture, request)
-                self.assertTrue(entered.wait())
-                retry = self.connect(fixture, request)
-                self.assertIsInstance(self.reply(self.connect(fixture, wire.ViewRequest())), wire.ViewReply)
-                self.assertEqual(select.select([first, retry], [], [], 0)[0], [])
-                finish.set()
-                for peer in (first, retry):
-                    self.assertEqual(self.reply(peer), wire.Ok())
-                    self.assertEqual(peer.recv(1), b"")
-                self.assertEqual(self.reply(self.connect(fixture, request)), wire.Ok())
-                self.assertEqual(logged.call_count, 1)
-                self.assertEqual(logged.call_args.kwargs["transition_id"], request.request_id)
-            finally:
-                finish.set()
-
-
-    def test_restart_during_a_roster_read_keeps_priority_and_allows_the_same_key_retry(self) -> None:
-        with AdmissionFixture() as fixture:
-            labels = {"worker": UnitLabels("worker", unit="original")}
-            with mock.patch.object(gate, "priority_labels", return_value=labels):
-                self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                    "initial", "original", "keep", "director")), [wire.Ok()])
-            with self.delayed_roster() as (entered, finish), fixture.serving():
-                try:
-                    request = wire.PrioritySetRequest("retry-after-restart", "chosen", "urgent", "director")
-                    pending = self.connect(fixture, request)
-                    self.assertTrue(entered.wait())
-                    with fixture.loop_turn():
-                        saved = admission_state.read_state(fixture.state_dir)
-                        assert not isinstance(saved.priority, records.NoQueuePriority)
-                        self.assertEqual(saved.priority.entries[0]["unit"], "original")
-                        self.assertNotIn(request.request_id, saved.ledger)
-                        roster = fixture.server.pending_priority
-                        assert isinstance(roster, service.PendingPriorityRoster)
-                        join = roster.thread.join
-
-                        def finish_read() -> None:
-                            finish.set()
-                            join()
-
-                        with mock.patch.object(roster.thread, "join", side_effect=finish_read) as joined:
-                            fixture.restart()
-                        joined.assert_called_once_with()
-                        restored = fixture.server.priority
-                        assert not isinstance(restored, records.NoQueuePriority)
-                        self.assertEqual(restored.entries[0]["unit"], "original")
-                    self.assertEqual(pending.recv(1), b"")
-                    finish.set()
-                    self.assertEqual(self.reply(self.connect(fixture, request)), wire.Ok())
-                    viewed = self.reply(self.connect(fixture, wire.ViewRequest()))
-                    assert isinstance(viewed, wire.ViewReply)
-                    applied = viewed.reading.explanation.priority
-                    assert not isinstance(applied, records.NoQueuePriority)
-                    self.assertEqual(applied.entries[-1]["unit"], "chosen")
-                finally:
-                    finish.set()
-
-    def test_roster_error_refuses_without_replay_and_allows_a_same_key_retry(self) -> None:
-        with AdmissionFixture() as fixture:
-            request = wire.PrioritySetRequest("roster-retry", "chosen", "urgent", "director")
-
-            def unreadable_roster(sessions: list[str] | gate.RosterUnits) -> dict[str, UnitLabels]:
-                if isinstance(sessions, gate.RosterUnits):
-                    raise ValueError("roster unreadable")
-                return {}
-
-            with mock.patch.object(gate, "priority_labels", side_effect=unreadable_roster):
-                self.assertEqual(fixture.completed_queue_change(request), [wire.Refused("roster unreadable")])
-            self.assertIsInstance(fixture.completed_queue_change(wire.ViewRequest())[0], wire.ViewReply)
-            self.assertNotIn(request.request_id, admission_state.read_state(fixture.state_dir).ledger)
-            with mock.patch.object(gate, "priority_labels", return_value={
-                    "worker": UnitLabels("worker", unit="chosen")}):
-                self.assertEqual(fixture.completed_queue_change(request), [wire.Ok()])
-            priority = fixture.server.priority
-            assert not isinstance(priority, records.NoQueuePriority)
-            self.assertEqual(priority.entries[-1]["unit"], "chosen")
-
-    def test_apply_errors_refuse_pending_and_queued_changes_and_allow_later_requests(self) -> None:
-        with AdmissionFixture() as fixture, self.delayed_roster() as (entered, finish), fixture.serving():
-            try:
-                request = wire.PrioritySetRequest("apply-set", "chosen", "urgent", "director")
-                clear = wire.PriorityClearRequest("apply-clear", "director", why="clear words")
-                priority = self.connect(fixture, request)
-                self.assertTrue(entered.wait())
-                cleared = self.connect(fixture, clear)
-                following = self.connect(fixture, wire.PriorityClearRequest("following", "director", "missing", why="clear words"))
-                self.assertIsInstance(self.reply(self.connect(fixture, wire.ViewRequest())), wire.ViewReply)
-                self.assertEqual(select.select([priority, cleared, following], [], [], 0)[0], [])
-                with mock.patch.object(store, "read_last_whole_row_end", side_effect=ValueError("history unreadable")):
-                    finish.set()
-                    self.assertEqual(self.reply(priority), wire.Refused("history unreadable"))
-                    self.assertEqual(self.reply(cleared), wire.Refused("history unreadable"))
-                    self.assertEqual(self.reply(following), wire.Refused("unknown unit missing; the queue priority did not change"))
-                self.assertIsInstance(self.reply(self.connect(fixture, wire.ViewRequest())), wire.ViewReply)
-                with fixture.loop_turn():
-                    saved = admission_state.read_state(fixture.state_dir)
-                    self.assertNotIn(request.request_id, saved.ledger)
-                    self.assertNotIn(clear.request_id, saved.ledger)
-                self.assertEqual(self.reply(self.connect(fixture, request)), wire.Ok())
-                self.assertEqual(self.reply(self.connect(fixture, clear)), wire.Ok())
-                viewed = self.reply(self.connect(fixture, wire.ViewRequest()))
-                assert isinstance(viewed, wire.ViewReply)
-                self.assertIsInstance(viewed.reading.explanation.priority, records.NoQueuePriority)
-            finally:
-                finish.set()
-
-    def test_saved_empty_clear_advances_the_offset_without_reading_history(self) -> None:
-        with AdmissionFixture(private=True) as fixture:
-            bump = person_actions.Bump("clear-all", person_actions.ClearBump(), "", "director",
-                                       fixture.clock.now(), "clear priorities")
-            person_actions.save_bump(fixture.state_dir, bump)
-            (offset, _), = person_actions.pending_bumps(fixture.state_dir, 0)
-            with mock.patch.object(store, "read_last_whole_row_end", side_effect=OSError("history unreadable")) as read:
-                _ = fixture.run_pass()
-                read.assert_not_called()
-            saved = admission_state.read_state(fixture.state_dir)
-            self.assertEqual(saved.bumps, person_actions.BumpProgress(offset=offset))
-            self.assertIsInstance(saved.priority, records.NoQueuePriority)
+            self.assertEqual(fixture.server.last_inputs.ordered, expected)
 
 
 class OutageClaimTests(unittest.TestCase):
@@ -10101,37 +9808,7 @@ class CloudAdmissionTests(unittest.TestCase):
         return [row.owner for row in reading.cloud if isinstance(row.wait, wire.CloudSlotWait)
                 and isinstance(row.wait.state, status_wire.WaitingForCloudSlot)]
 
-    def test_cloud_grants_a_later_ranked_unit_before_an_earlier_unranked_unit(self) -> None:
-        with AdmissionFixture() as fixture:
-            fixture.configure_cloud_lanes(1)
-            blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
-            older = replace(self.cloud_request(fixture), since=fixture.clock.now() - 30)
-            ranked = self.cloud_request(fixture)
-            labels = {ranked.identity.session_id: UnitLabels("ranked", unit="urgent")}
-            with mock.patch.object(gate, "priority_labels", return_value=labels):
-                for request in (older, ranked):
-                    _ = fixture.server.handle_request(request)
-                self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                    "cloud-priority", "urgent", "user work", "director")), [wire.Ok()])
-                self.assertEqual(self.ordered_cloud_waits(fixture), [ranked.owner, older.owner])
-                fixture.release(blocker)
-                _ = fixture.run_pass()
-                self.assertIn(ranked.episode, fixture.server.reservations)
-                self.assertIn(older.episode, fixture.server.waiters)
-
-    def test_cloud_keeps_time_order_for_two_waits_of_the_same_rank(self) -> None:
-        with AdmissionFixture() as fixture:
-            fixture.configure_cloud_lanes(1)
-            _ = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
-            newer = self.cloud_request(fixture)
-            older = replace(self.cloud_request(fixture), since=fixture.clock.now() - 30)
-            for request in (newer, older):
-                _ = fixture.server.handle_request(replace(request, identity=replace(request.identity, unit="urgent")))
-            self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                "cloud-priority", "urgent", "user work", "director")), [wire.Ok()])
-            self.assertEqual(self.ordered_cloud_waits(fixture), [older.owner, newer.owner])
-
-    def test_cloud_keeps_time_order_without_saved_priority(self) -> None:
+    def test_cloud_keeps_time_order(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.configure_cloud_lanes(1)
             blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
@@ -10144,7 +9821,7 @@ class CloudAdmissionTests(unittest.TestCase):
             _ = fixture.run_pass()
             self.assertIn(older.episode, fixture.server.reservations)
 
-    def test_cloud_and_natedev_rank_the_same_units_in_the_same_order(self) -> None:
+    def test_cloud_and_natedev_order_the_same_runs_in_the_same_order(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.configure_cloud_lanes(1)
             _ = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
@@ -10158,27 +9835,9 @@ class CloudAdmissionTests(unittest.TestCase):
                 for request in (local, cloud):
                     _ = fixture.server.handle_request(replace(request, identity=replace(request.identity, unit=unit)))
                 cloud_units[cloud.owner] = unit
-            for unit in ("first", "second"):
-                self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                    f"rank-{unit}", unit, "user work", "director")), [wire.Ok()])
             local_order = [step.unit for step in self.reading(fixture).view.waiting]
-            self.assertEqual(local_order, ["first", "second", "unranked"])
+            self.assertEqual(local_order, ["unranked", "second", "first"])
             self.assertEqual([cloud_units[owner] for owner in self.ordered_cloud_waits(fixture)], local_order)
-
-    def test_disconnected_cloud_group_keeps_its_unit_rank_after_restart(self) -> None:
-        with AdmissionFixture() as fixture:
-            fixture.configure_cloud_lanes(2)
-            group = self.cloud_group(fixture, "trial", 2)
-            first = self.cloud_request(fixture, group=group)
-            first = replace(first, identity=replace(first.identity, unit="urgent"))
-            self.assertIsInstance(fixture.connect(first).replies()[0], wire.Wait)
-            self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                "cloud-priority", "urgent", "user work", "director")), [wire.Ok()])
-            fixture.restart()
-            older = replace(self.cloud_request(fixture), since=group.started_at - 30)
-            self.assertIsInstance(fixture.server.handle_request(older)[0], wire.Wait)
-            self.assertEqual(self.ordered_cloud_waits(fixture), [older.owner])
-            self.assertFalse(fixture.server.reservations)
 
     def test_cloud_group_keeps_its_roster_unit_after_restart(self) -> None:
         for label_at_registration in (True, False):
@@ -10188,22 +9847,21 @@ class CloudAdmissionTests(unittest.TestCase):
                 first = self.cloud_request(fixture, group=group)
                 roster = {first.identity.session_id: UnitLabels("first", unit="urgent")}
                 labels = roster.copy() if label_at_registration else {}
-                with mock.patch.object(gate, "priority_labels", return_value=labels):
+                with mock.patch.object(gate, "session_units", return_value=labels):
                     self.assertIsInstance(fixture.connect(first).replies()[0], wire.Wait)
                     labels.update(roster)
-                    self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                        "cloud-priority", "urgent", "user work", "director")), [wire.Ok()])
+                    self.assertIsInstance(fixture.server.handle_request(first)[0], wire.Wait)
                     labels.clear()
                     fixture.restart()
-                    older = replace(self.cloud_request(fixture), since=group.started_at - 30)
-                    self.assertIsInstance(fixture.server.handle_request(older)[0], wire.Wait)
+                    younger = replace(self.cloud_request(fixture), since=group.started_at + 1)
+                    self.assertIsInstance(fixture.server.handle_request(younger)[0], wire.Wait)
                     pending = admission_state.read_state(fixture.state_dir).pending_cloud_groups[group.key]
                     self.assertEqual(pending.unit, "urgent")
                     self.assertIsInstance(fixture.server.handle_request(first)[0], wire.Wait)
                     second = self.cloud_request(fixture, group=group)
                     _ = only_admitted(fixture.server.handle_request(second))
                     self.assertEqual(set(fixture.server.reservations), {first.episode, second.episode})
-                    self.assertEqual(self.ordered_cloud_waits(fixture), [older.owner])
+                    self.assertEqual(self.ordered_cloud_waits(fixture), [younger.owner])
 
     def test_placement_report_keeps_cloud_waits_in_the_last_pass_order(self) -> None:
         from scripts.build_queue.placement_test_support import (
@@ -10221,30 +9879,25 @@ class CloudAdmissionTests(unittest.TestCase):
             _ = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
             older = replace(self.cloud_request(fixture), since=fixture.clock.now() - 30)
             newer = self.cloud_request(fixture)
-            labels = {newer.identity.session_id: UnitLabels("ranked", unit="urgent")}
-            with mock.patch.object(gate, "priority_labels", return_value=labels):
-                for request in (older, newer):
-                    _ = fixture.server.handle_request(request)
-                self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                    "cloud-priority", "urgent", "user work", "director")), [wire.Ok()])
-                order = [newer.owner, older.owner]
-                for position, request in enumerate((newer, older), 1):
-                    wait = fixture.server.waiters[request.episode].last_reply
-                    assert isinstance(wait, wire.Wait)
-                    self.assertEqual(wait.position, position)
-                before = self.reading(fixture)
-                self.assertEqual(self.ordered_cloud_waits(fixture), order)
-                labels.clear()
-                labels[older.identity.session_id] = UnitLabels("ranked", unit="urgent")
-                passed = fixture.server.last_result
-                evidence = execution_identity.ObservedExecution(execution_identity.ProcessExecution(
-                    assignment.destination.host, "host-generation-a", 700001, "start"))
-                _ = fixture.server.handle_request(wire.ExecutionReport("remote-started", assignment, claim, evidence))
-                self.assertIs(fixture.server.last_result, passed)
-                self.assertIsNot(self.reading(fixture), before)
-                self.assertEqual(self.ordered_cloud_waits(fixture), order)
-                _ = fixture.run_pass()
-                self.assertEqual(self.ordered_cloud_waits(fixture), [older.owner, newer.owner])
+            for request in (newer, older):
+                _ = fixture.server.handle_request(request)
+            order = [older.owner, newer.owner]
+            for position, request in enumerate((older, newer), 1):
+                wait = fixture.server.waiters[request.episode].last_reply
+                assert isinstance(wait, wire.Wait)
+                self.assertEqual(wait.position, position)
+            before = self.reading(fixture)
+            self.assertEqual(self.ordered_cloud_waits(fixture), order)
+            fixture.server.waiters[newer.episode].row["order_since"] = older.since - 1
+            passed = fixture.server.last_result
+            evidence = execution_identity.ObservedExecution(execution_identity.ProcessExecution(
+                assignment.destination.host, "host-generation-a", 700001, "start"))
+            _ = fixture.server.handle_request(wire.ExecutionReport("remote-started", assignment, claim, evidence))
+            self.assertIs(fixture.server.last_result, passed)
+            self.assertIsNot(self.reading(fixture), before)
+            self.assertEqual(self.ordered_cloud_waits(fixture), order)
+            _ = fixture.run_pass()
+            self.assertEqual(self.ordered_cloud_waits(fixture), [newer.owner, older.owner])
 
     def test_cloud_group_precedes_an_earlier_submission_at_the_same_time(self) -> None:
         with AdmissionFixture() as fixture:
@@ -10713,8 +10366,8 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertIn(successor.episode, fixture.server.waiters)
             self.assertFalse(fixture.server.slots)
 
-    def test_an_earlier_waiter_uses_the_hold_while_the_successor_waits_for_mac(self) -> None:
-        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+    def test_an_earlier_waiter_uses_the_hold_while_the_successor_waits(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
 
         with PlacementFixture() as fixture:
             run = fixture.run_owner()
@@ -10727,6 +10380,10 @@ class RoomAndSlotTests(unittest.TestCase):
             fixture.free(11 * GIB)
             successor = replace(placement_request(fixture), run=run, plan=records.StepPlan(2, 2))
             _ = publish_candidate(fixture, successor, placement.TemporaryExclusion("busy"))
+            # The successor can use natedev, but it is too large for the room now.
+            successor = replace(successor, profile=fixture.request(need=20 * GIB).profile,
+                constraints=replace(successor.constraints,
+                    candidates=(*successor.constraints.candidates, local_candidate(fixture))))
             self.assertIsInstance(fixture.connect(successor).replies()[0], wire.PlacementWait)
             self.assertIn(grant.reservation, fixture.server.planned_slots)
 
@@ -10735,8 +10392,8 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertFalse(fixture.server.planned_slots)
             self.assertNotIn(successor.episode, fixture.server.reservations)
 
-    def test_a_queue_move_releases_the_hold_while_the_successor_waits_for_mac(self) -> None:
-        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+    def test_a_queue_move_releases_the_hold_while_the_successor_waits(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.build_queue.test_queue_order import move_line
 
         with PlacementFixture() as fixture:
@@ -10750,6 +10407,10 @@ class RoomAndSlotTests(unittest.TestCase):
             fixture.free(11 * GIB)
             successor = replace(placement_request(fixture), run=run, plan=records.StepPlan(2, 2))
             _ = publish_candidate(fixture, successor, placement.TemporaryExclusion("busy"))
+            # The successor can use natedev, but it is too large for the room now.
+            successor = replace(successor, profile=fixture.request(need=20 * GIB).profile,
+                constraints=replace(successor.constraints,
+                    candidates=(*successor.constraints.candidates, local_candidate(fixture))))
             self.assertIsInstance(fixture.connect(successor).replies()[0], wire.PlacementWait)
 
             local = fixture.request(need=8 * GIB, since=successor.since + 1)
@@ -12215,8 +11876,11 @@ class QueueLifecycleTests(unittest.TestCase):
             self.assertIsInstance(peer.replies()[0], wire.Wait)
             fixture.clock.advance(10)
             cancelled_at = fixture.clock.now()
+            refused = fixture.approve_move(request.owner.pid, approval=approved_moves.GrantApproval("missing"))
+            self.assertEqual(len(refused.refusals), 1)
             peer.close()
             fixture.server.run_once(0)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).moves.refusals, ())
             fixture.clock.advance(100)
             fixture.end_owner(request.owner)
             fixture.restart()
@@ -12456,14 +12120,12 @@ class ServiceTests(unittest.TestCase):
             younger = fixture.request(since=fixture.clock.now() + 1)
             younger = replace(younger, identity=replace(younger.identity, unit="a"))
             _ = fixture.server.handle_request(younger)
-            self.assertEqual(fixture.completed_queue_change(
-                wire.PrioritySetRequest("gate-priority", "a", "user work", "director")), [wire.Ok()])
             reply, = fixture.server.handle_request(wire.ViewRequest())
             assert isinstance(reply, wire.ViewReply)
             self.assertEqual([(step.pid, step.unit) for step in reply.reading.view.waiting],
-                             [(request.owner.pid, "a"), (younger.owner.pid, "a"), (older.owner.pid, "")])
+                             [(older.owner.pid, ""), (request.owner.pid, "a"), (younger.owner.pid, "a")])
 
-    def test_unit_priority_leaves_a_same_name_showrunner_in_normal_order(self) -> None:
+    def test_a_showrunner_and_unit_with_the_same_name_keep_their_identities(self) -> None:
         production = staff.StaffRow(staff.StaffId("production-id"), "showrunner", "research", staff.StaffRoot(),
                                     current_session=staff.StaffId("production-session"))
         unit = staff.StaffRow(staff.StaffId("unit-id"), "unit", "research", staff.ReportsTo(production.id),
@@ -12481,13 +12143,11 @@ class ServiceTests(unittest.TestCase):
                     request = replace(request, identity=client.step_identity("nextest", request.cwd))
                 owners.append(request.owner.pid)
                 _ = fixture.server.handle_request(request)
-            self.assertEqual(fixture.completed_queue_change(
-                wire.PrioritySetRequest("priority", unit.name, "user work", "director")), [wire.Ok()])
             reply, = fixture.server.handle_request(wire.ViewRequest())
             assert isinstance(reply, wire.ViewReply)
-            self.assertEqual([step.pid for step in reply.reading.view.waiting], owners[::-1])
+            self.assertEqual([step.pid for step in reply.reading.view.waiting], owners)
             self.assertEqual([(step.session_name, step.unit) for step in reply.reading.view.waiting],
-                             [("research", "research"), ("research", "")])
+                             [("research", ""), ("research", "research")])
 
     def test_an_unknown_request_caller_recovers_when_staff_data_is_available(self) -> None:
         member = staff.StaffRow(staff.StaffId("director"), "unit", "known director", staff.StaffRoot(),
@@ -12813,7 +12473,6 @@ class ServiceTests(unittest.TestCase):
                 message = sent.get_nowait()
             self.assertIn("Command: sh.\n", message)
             self.assertEqual(admission_alerts.source_command_text(("python3", "/fixture/build.py")), "python3")
-            self.assertEqual(admission_alerts.source_command_text("sh -s /fixture/synthetic-private.sh"), "sh")
             self.assertIn(f"Process: {request.owner.pid} curl. Parent: {parent.pid} bash.\n", message)
             for text in ("fixture-command-key", "fixture-header-key", "fixture-process-key", "fixture-parent-key",
                          "--api-key", "X-Api-Key", "/fixture/synthetic-private.sh"):
@@ -13454,66 +13113,35 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(fixture.readings.counts["pressure"] - counts["pressure"], 1)
             self.assertEqual(fixture.readings.counts["compilers"] - counts["compilers"], 1)
 
-    def test_snapshot_keeps_priority_metadata_outside_waiter_rows(self) -> None:
-        with AdmissionFixture() as fixture:
-            fixture.free(0)
-            fixture.hold_starts()
-            first, second = fixture.request(), fixture.request()
-            labels = {first.identity.session_id: UnitLabels("first", unit="other"),
-                      second.identity.session_id: UnitLabels("second", unit="urgent")}
-            with mock.patch.object(gate, "priority_labels", return_value=labels):
-                _ = fixture.server.handle_request(first)
-                _ = fixture.server.handle_request(second)
-                _ = fixture.completed_queue_change(wire.PrioritySetRequest("ranked-snapshot", "urgent", "urgent", "director"))
-            snapshot = queue_snapshot.read_queue_snapshot(fixture.state_dir)
-            assert isinstance(snapshot, queue_snapshot.QueueSnapshot)
-            rows = [row for _, row in snapshot.inputs.ordered]
-            self.assertEqual(rows, [fixture.server.waiters[request.episode].row for request in (second, first)])
-            for row in rows:
-                self.assertNotIn("order", row)
-                self.assertNotIn("priority_rank", row)
-            self.assertEqual([records.waiter_priority(row) for _, row in gate.ranked_queue_waiters(snapshot.inputs)],
-                             [records.PriorityUnit("urgent"), records.NormalOrder()])
-            assert isinstance(fixture.server.last_policy, records.AdmissionPolicy)
-            reading = gate.queue_read_from(snapshot.inputs, snapshot.policy)
-            self.assertEqual([row["pid"] for _, row in reading.ordered], [second.owner.pid, first.owner.pid])
-
-    def test_snapshot_keeps_the_pass_order_when_staff_labels_change_after_admission(self) -> None:
+    def test_snapshot_keeps_the_pass_order_when_a_waiter_leaves_after_admission(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
             fixture.hold_starts()
             starter, older, chosen, removed = (fixture.request(since=fixture.clock.now() - age)
                                                 for age in (90, 60, 30, 10))
-            labels = {starter.identity.session_id: UnitLabels("starter", unit="urgent"),
-                      older.identity.session_id: UnitLabels("older", unit="other"),
-                      chosen.identity.session_id: UnitLabels("chosen", unit="urgent")}
             admit = cast(Callable[..., None], getattr(fixture.server, "_admit"))
 
-            def admit_and_change_labels(waiters: list[service.WaitingAdmission], config: records.MemoryConfig,
-                                        share_percent: int, *,
-                                        cargo_folder: placement.CargoFolder | placement.NoCargoFolder,
-                                        verify_slots: Mapping[str, admission_state.VerifyRunSlot], slots_used: int,
-                                        room: int | None = None, loan: int | None = None) -> None:
+            def admit_and_remove(waiters: list[service.WaitingAdmission], config: records.MemoryConfig,
+                                 share_percent: int, *,
+                                 cargo_folder: placement.CargoFolder | placement.NoCargoFolder,
+                                 verify_slots: Mapping[str, admission_state.VerifyRunSlot],
+                                 slots_used: int,
+                                 room: int | None = None, loan: int | None = None) -> None:
                 admit(waiters, config, share_percent, cargo_folder=cargo_folder, verify_slots=verify_slots,
                       slots_used=slots_used, room=room, loan=loan)
-                labels[older.identity.session_id] = UnitLabels("older", unit="urgent")
-                labels[chosen.identity.session_id] = UnitLabels("chosen", unit="other")
                 del fixture.server.waiters[removed.episode]
 
-            with mock.patch.object(gate, "priority_labels", return_value=labels):
-                for request in (starter, older, chosen, removed):
-                    _ = fixture.server.handle_request(request)
-                _ = fixture.completed_queue_change(wire.PrioritySetRequest("ranked-snapshot", "urgent", "urgent", "director"))
-                fixture.free(60 * GIB)
-                write_pressure_reading(fixture.root / "pressure")
-                with mock.patch.object(fixture.server, "_admit", side_effect=admit_and_change_labels):
-                    _ = fixture.run_pass()
+            for request in (starter, older, chosen, removed):
+                _ = fixture.server.handle_request(request)
+            _ = fixture.approve_move(chosen.owner.pid, to_place=2)
+            fixture.free(60 * GIB)
+            write_pressure_reading(fixture.root / "pressure")
+            with mock.patch.object(fixture.server, "_admit", side_effect=admit_and_remove):
+                _ = fixture.run_pass()
             self.assertEqual(set(fixture.server.reservations), {starter.episode})
             snapshot = queue_snapshot.read_queue_snapshot(fixture.state_dir)
             assert isinstance(snapshot, queue_snapshot.QueueSnapshot)
             self.assertEqual([row["pid"] for _, row in snapshot.inputs.ordered], [chosen.owner.pid, older.owner.pid])
-            self.assertEqual([records.waiter_priority(row) for _, row in gate.ranked_queue_waiters(snapshot.inputs)],
-                             [records.PriorityUnit("urgent"), records.NormalOrder()])
 
     def test_snapshot_replacement_failure_keeps_the_last_complete_snapshot(self) -> None:
         with AdmissionFixture() as fixture:
@@ -13759,16 +13387,6 @@ class ServiceTests(unittest.TestCase):
 
     def test_mutation_refusals_replay_durably_after_state_changes(self) -> None:
         with AdmissionFixture() as fixture:
-            empty = wire.PriorityClearRequest("refused-unit", "director", "missing", why="clear words")
-            refused = fixture.server.handle_request(empty)
-            fixture.restart()
-            fixture.free(0)
-            fixture.hold_starts()
-            _ = fixture.server.handle_request(fixture.request())
-            self.assertEqual(fixture.server.handle_request(empty), refused)
-            fixture.free(60 * GIB)
-            _ = fixture.server.run_pass()
-            fixture.allow_next_start()
             request = fixture.request()
             grant = only_admitted(fixture.server.handle_request(request))
             width = wire.WidthRequest("refused-width", grant.reservation, 0)
@@ -14629,13 +14247,12 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual([row["pid"] for _, row in inputs.ordered], [request.owner.pid for request in requests])
             self.assertEqual(fixture.server.places, places)
             for _, row in gate.ranked_queue_waiters(inputs):
-                self.assertEqual(records.waiter_priority(row), records.NormalOrder())
                 self.assertNotIn("head_since", row)
                 self.assertNotIn("head_state", row)
             for forbidden in ('"head_since"', '"head_state"', '"bump_until"', '"bump_ends_at"'):
                 self.assertNotIn(forbidden, fixture.state_text())
 
-    def test_snapshot_ranking_uses_priority_then_run_place_then_step_arrival_then_pid(self) -> None:
+    def test_snapshot_ranking_uses_run_place_then_step_arrival_then_pid(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
             fixture.hold_starts()
@@ -14652,11 +14269,6 @@ class ServiceTests(unittest.TestCase):
             rows = {row["pid"]: row for _, row in inputs.ordered}
             self.assertEqual([rows[request.owner.pid]["since"] for request in (first, tied, younger)],
                              [joined, joined, joined + 1])
-            priority = gate.rank_waiter(rows[younger.owner.pid], records.PriorityUnit("urgent"))
-            ranked = sorted([rows[tied.owner.pid], priority, rows[first.owner.pid]], key=gate.waiter_order)
-            self.assertEqual([row["pid"] for row in ranked],
-                             [younger.owner.pid, first.owner.pid, tied.owner.pid])
-            self.assertEqual(priority["since"], younger.since)
             for request in (first, tied, younger):
                 self.assertEqual(rows[request.owner.pid].get("order_since"), request.since)
             moved = records.stored_waiter({**rows[first.owner.pid], "order_since": younger.since + 1})
@@ -14678,8 +14290,7 @@ class ServiceTests(unittest.TestCase):
             waiting = fixture.server.waiters[second.episode]
             self.assertEqual(waiting.row["since"], first.since)
             place = tuple(fixture.server.places.values())[0]
-            self.assertEqual((place.since, place.priority_since),
-                             (places[0].since, places[0].priority_since))
+            self.assertEqual(place.since, places[0].since)
             fixture.free(60 * GIB)
             fixture.allow_next_start()
             fixture.clock.advance(0.001)
@@ -15310,7 +14921,7 @@ class CutoverServiceTests(unittest.TestCase):
             self.assertFalse(Path(grant.max_path).exists())
 
 
-    def test_priority_and_frozen_release_keep_the_resolved_head(self) -> None:
+    def test_an_approved_move_and_frozen_release_keep_the_resolved_head(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
             fixture.hold_starts()
@@ -15318,25 +14929,27 @@ class CutoverServiceTests(unittest.TestCase):
             chosen = fixture.request(need=12 * GIB, since=fixture.clock.now() - 60)
             for request in (older, chosen):
                 _ = fixture.server.handle_request(request)
-            with mock.patch.object(gate, "priority_labels", return_value={
-                    older.identity.session_id: UnitLabels("old", unit="other"),
-                    chosen.identity.session_id: UnitLabels("chosen", unit="chosen")}):
-                self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                    "choose", "chosen", "urgent", "director")), [wire.Ok()])
-                explanation = fixture.server.handle_request(wire.ExplainRequest())[0]
-                assert isinstance(explanation, wire.ExplainReply)
-                self.assertEqual(explanation.explanation.ordered[0]["pid"], chosen.owner.pid)
-                head = explanation.explanation.head
-                assert isinstance(head, records.HeadExplanation)
-                self.assertEqual(head.waiter.pid, chosen.owner.pid)
-                frozen = explanation.explanation
-                with mock.patch.object(gate, "priority_labels", side_effect=AssertionError("frozen roster")), \
-                     mock.patch.object(Path, "read_text", side_effect=AssertionError("frozen files")):
-                    self.assertIsInstance(gate.smallest_head_release(frozen), gate.HeadStillHeld)
-                    self.assertIsInstance(gate.head_after_steps_end(frozen, ()), gate.HeadStillHeld)
-                fixture.free(60 * GIB)
-                _ = fixture.server.run_pass()
-                self.assertIn(chosen.episode, fixture.server.reservations)
+            moves = fixture.approve_move(chosen.owner.pid)
+            self.assertEqual(len(moves.moves), 1)
+            refused = fixture.approve_move(chosen.owner.pid, approval=approved_moves.GrantApproval("missing"))
+            self.assertEqual(len(refused.refusals), 1)
+            explanation = fixture.server.handle_request(wire.ExplainRequest())[0]
+            assert isinstance(explanation, wire.ExplainReply)
+            self.assertEqual(explanation.explanation.ordered[0]["pid"], chosen.owner.pid)
+            head = explanation.explanation.head
+            assert isinstance(head, records.HeadExplanation)
+            self.assertEqual(head.waiter.pid, chosen.owner.pid)
+            frozen = explanation.explanation
+            with mock.patch.object(gate, "session_units", side_effect=AssertionError("frozen roster")), \
+                 mock.patch.object(Path, "read_text", side_effect=AssertionError("frozen files")):
+                self.assertIsInstance(gate.smallest_head_release(frozen), gate.HeadStillHeld)
+                self.assertIsInstance(gate.head_after_steps_end(frozen, ()), gate.HeadStillHeld)
+            fixture.free(60 * GIB)
+            fixture.allow_next_start()
+            write_pressure_reading(fixture.root / "pressure")
+            _ = fixture.server.run_pass()
+            self.assertIn(chosen.episode, fixture.server.reservations)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).moves.refusals, ())
 
     def test_policy_edits_reclassify_pressure_in_both_directions(self) -> None:
         with AdmissionFixture() as fixture:
@@ -15388,133 +15001,17 @@ class CutoverServiceTests(unittest.TestCase):
             self.assertFalse(fixture.server.reservations)
 
 
-    def test_priority_list_appends_repeats_and_clears_units_without_changing_group_order(self) -> None:
+    def test_legacy_priority_requests_are_refused_and_change_no_state(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.free(0)
-            fixture.hold_starts()
-            requests = [fixture.request(since=fixture.clock.now() - age) for age in (900, 600, 400, 200, 100)]
-            units = ("other", "cables", "demo", "demo", "cables")
-            labels = {request.identity.session_id: UnitLabels("worker", unit=unit)
-                      for request, unit in zip(requests, units)}
-            for request in requests:
-                _ = fixture.server.handle_request(request)
-            with mock.patch.object(gate, "priority_labels", return_value=labels), mock.patch.object(
-                    buildlog_record, "queue_priority", wraps=buildlog_record.queue_priority) as logged:
-                for unit in ("demo", "cables"):
-                    self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                        "bump-" + unit, unit, "why-" + unit, "actor-" + unit)), [wire.Ok()])
-                saved = fixture.server.priority
-                assert isinstance(saved, records.QueuePriority)
-                self.assertEqual([entry["unit"] for entry in saved.entries], ["demo", "cables"])
-                self.assertEqual([entry["why"] for entry in saved.entries], ["why-demo", "why-cables"])
-                self.assertEqual([entry["set_by"] for entry in saved.entries], ["actor-demo", "actor-cables"])
-                self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                    "repeat-demo", "demo", "replacement reason", "another actor")), [wire.Ok()])
-                self.assertEqual(fixture.server.priority, saved)
-                self.assertEqual(logged.call_count, 2)
-                fixture.restart()
-                for request in requests:
-                    _ = fixture.server.handle_request(request)
-                view, = fixture.server.handle_request(wire.ViewRequest())
-                assert isinstance(view, wire.ViewReply)
-                self.assertEqual([step.pid for step in view.reading.view.waiting],
-                    [requests[index].owner.pid for index in (2, 3, 1, 4, 0)])
-                text = 'queue priority: demo (actor-demo: "why-demo"), cables (actor-cables: "why-cables")'
-                self.assertIn(text, head_facts.priority_text(view.reading.explanation.priority))
-                self.assertEqual(fixture.server.handle_request(wire.PriorityClearRequest(
-                    "remove-demo", "director", "demo", why="clear words")), [wire.Ok()])
-                priority = fixture.server.priority
-                assert isinstance(priority, records.QueuePriority)
-                self.assertEqual(priority.entries, saved.entries[1:])
-                view, = fixture.server.handle_request(wire.ViewRequest())
-                assert isinstance(view, wire.ViewReply)
-                self.assertEqual([step.pid for step in view.reading.view.waiting],
-                    [requests[index].owner.pid for index in (1, 4, 0, 2, 3)])
-                self.assertEqual(fixture.server.handle_request(wire.PriorityClearRequest(
-                    "unknown-clear", "director", "missing", why="clear words")), [wire.Refused(
-                        "unknown unit missing; the queue priority did not change")])
-                self.assertEqual(fixture.server.priority, priority)
-                self.assertEqual(logged.call_count, 3)
-                self.assertEqual(fixture.server.handle_request(wire.PriorityClearRequest(
-                    "clear-all", "director", why="clear words")), [wire.Ok()])
-                self.assertIsInstance(fixture.server.priority, records.NoQueuePriority)
-                self.assertEqual(logged.call_count, 4)
-                self.assertEqual([call.args[:2] for call in logged.call_args_list],
-                    [("set", "demo"), ("set", "cables"), ("clear", "demo"), ("clear", "cables")])
-
-    def test_old_priority_file_and_service_state_read_as_one_entry(self) -> None:
-        with AdmissionFixture() as fixture:
-            old = {"unit": "demo", "why": "user work", "set_at": fixture.clock.now(),
-                   "set_by": "director", "transition": {"kind": "SettledPriority"}}
-            path = gate.queue_priority_path(fixture.state_dir)
-            _ = path.write_text(json.dumps(old))
-            before = path.read_bytes()
-            priority = gate.load_queue_priority(fixture.state_dir)
-            assert isinstance(priority, records.QueuePriority)
-            self.assertEqual(priority.entries, ({"unit": "demo", "why": "user work",
-                "set_at": fixture.clock.now(), "set_by": "director"},))
-            self.assertEqual(records.entry_asker(priority.entries[0]), records.AskerNotRecorded())
-            self.assertEqual(head_facts.priority_text(priority), "queue priority: demo (user work)")
-            self.assertEqual(path.read_bytes(), before)
-            path = fixture.state_dir / "state.json"
-            state = cast(dict[str, object], json.loads(path.read_text()))
-            state["priority"] = old
-            _ = path.write_text(json.dumps(state))
-            before = path.read_bytes()
-            restored = admission_state.read_state(fixture.state_dir)
-            self.assertEqual(restored.priority, priority)
-            self.assertEqual(path.read_bytes(), before)
-            fixture.restart()
-            self.assertEqual(fixture.server.priority, priority)
-            viewed, = fixture.server.handle_request(wire.ViewRequest())
-            assert isinstance(viewed, wire.ViewReply)
-            self.assertEqual(viewed.reading.explanation.priority, priority)
-            encoded = wire.encode_reply(viewed)
-            self.assertEqual(wire.parse_reply(encoded), viewed)
-
-    def test_priority_requires_a_roster_unit_and_replays_refusals(self) -> None:
-        for running in (False, True):
-            with self.subTest(running=running), AdmissionFixture() as fixture:
-                request = fixture.request()
-                fixture.free(60 * GIB if running else 0)
-                _ = fixture.server.handle_request(request)
-                absent = wire.PrioritySetRequest("absent", "missing", "urgent", "director")
-                refusal = wire.Refused("unknown unit missing; the queue priority did not change")
-                with mock.patch.object(gate, "priority_labels", return_value={
-                        "unrelated": UnitLabels("other", unit="roster-unit"),
-                        request.identity.session_id: UnitLabels("worker", unit="present")}):
-                    self.assertEqual(fixture.completed_queue_change(absent), [refusal])
-                    self.assertIsInstance(fixture.server.priority, records.NoQueuePriority)
-                    self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                        "present", "present", "urgent", "director")), [wire.Ok()])
-                    self.assertEqual(fixture.completed_queue_change(absent), [refusal])
-                    priority = fixture.server.priority
-                    assert not isinstance(priority, records.NoQueuePriority)
-                    self.assertEqual(priority.entries[0]["unit"], "present")
-
-    def test_retired_priority_requests_leave_priority_unchanged(self) -> None:
-        with AdmissionFixture() as fixture:
-            with mock.patch.object(gate, "priority_labels", return_value={
-                    "session": UnitLabels("worker", unit="present")}):
-                self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                    "initial", "present", "urgent", "director")), [wire.Ok()])
-            priority = fixture.server.priority
-            self.assertIsInstance(priority, records.QueuePriority)
-            self.assertEqual(admission_state.read_state(fixture.state_dir).priority, priority)
-            request = wire.PrioritySetRequest("retired", "present", "other words", "director")
-            envelope = cast(dict[str, object], json.loads(wire.encode_request(request)))
-            data = cast(dict[str, object], envelope["data"])
-            data["target"] = {"kind": "OneRun", "run": codec.snapshot_value(wire.RunIdentity(41, "900")),
-                              "step": "nextest"}
-            for name in ("priority_set", "priority_run_set"):
+            before = fixture.state_text()
+            envelope = cast(dict[str, object], json.loads(wire.encode_request(wire.ViewRequest())))
+            envelope["data"] = {"request_id": "legacy", "unit": "present", "why": "urgent", "actor": "director"}
+            for name in ("priority_set", "priority_run_set", "priority_clear"):
                 with self.subTest(name=name):
                     envelope["type"] = name
                     peer = fixture.connect(json.dumps(envelope) + "\n")
-                    self.assertEqual(peer.replies(), [wire.Refused("priority applies to a unit")])
-                    reply, = fixture.connect(wire.ViewRequest()).replies()
-                    assert isinstance(reply, wire.ViewReply)
-                    self.assertEqual(reply.reading.explanation.priority, priority)
-                    self.assertEqual(admission_state.read_state(fixture.state_dir).priority, priority)
+                    self.assertEqual(peer.replies(), [wire.Refused("invalid admission envelope")])
+                    self.assertEqual(fixture.state_text(), before)
 
     def test_waiter_keeps_source_basis_scope_and_typed_width_in_state_and_views(self) -> None:
         for source, runs in (("measured", 7), ("buildlog", 12), ("pooled", 31), ("fallback", 0)):
@@ -15552,40 +15049,6 @@ class CutoverServiceTests(unittest.TestCase):
             assert isinstance(stored_request, wire.AdmitRequest)
             self.assertIsInstance(stored_request.test_width, records.NoTestWidth)
 
-
-    def test_priority_clear_and_replacement_replay_each_transition_once_after_a_crash(self) -> None:
-        for action in ("clear", "replace"):
-            with self.subTest(action=action), AdmissionFixture() as fixture:
-                fixture.free(0)
-                fixture.hold_starts()
-                request = fixture.request()
-                _ = fixture.server.handle_request(request)
-                _ = self.enterContext(mock.patch.object(gate, "priority_labels", return_value={
-                    request.identity.session_id: UnitLabels("worker", unit="old")}))
-                self.assertEqual(fixture.completed_queue_change(
-                    wire.PrioritySetRequest("initial", "old", "initial", "director")), [wire.Ok()])
-                mutation = (wire.PriorityClearRequest("change", "director", why="clear words") if action == "clear" else
-                            wire.PrioritySetRequest("change", "new", "replacement", "director"))
-                if action == "replace":
-                    _ = self.enterContext(mock.patch.object(gate, "priority_labels", return_value={
-                        request.identity.session_id: UnitLabels("worker", unit="new")}))
-                with mock.patch.object(buildlog_record, "queue_priority", wraps=buildlog_record.queue_priority) as logged:
-                    fixture.fault.stage = "after_state_write"
-                    with self.assertRaises(InjectedCrash):
-                        _ = fixture.completed_queue_change(mutation)
-                    logged.assert_not_called()
-                    fixture.restart()
-                    self.assertEqual(fixture.completed_queue_change(mutation), [wire.Ok()])
-                    fixture.restart()
-                    self.assertEqual(fixture.completed_queue_change(mutation), [wire.Ok()])
-                logged.assert_called_once()
-                self.assertEqual(logged.call_args.kwargs["transition_id"], mutation.request_id)
-                if action == "clear":
-                    self.assertIsInstance(fixture.server.priority, records.NoQueuePriority)
-                else:
-                    priority = fixture.server.priority
-                    assert not isinstance(priority, records.NoQueuePriority)
-                    self.assertEqual([entry["unit"] for entry in priority.entries], ["old", "new"])
 
     def test_unowned_scope_memory_refreshes_without_a_waiter_or_reservation(self) -> None:
         with AdmissionFixture() as fixture:
@@ -15638,43 +15101,6 @@ class CutoverServiceTests(unittest.TestCase):
             self.assertEqual(len(fixture.history()), 1)
 
 
-    def test_priority_replay_after_a_crash_keeps_one_transition_and_the_same_order(self) -> None:
-        from scripts.message.unit_labels import UnitLabels
-        with AdmissionFixture() as fixture:
-            fixture.free(0)
-            fixture.hold_starts()
-            first, second = fixture.request(), fixture.request()
-            labels = {first.identity.session_id: UnitLabels("first", unit="other"),
-                      second.identity.session_id: UnitLabels("second", unit="queue")}
-            with mock.patch.object(gate, "priority_labels", return_value=labels), \
-                 mock.patch.object(buildlog_record, "queue_priority", wraps=buildlog_record.queue_priority) as logged:
-                _ = fixture.server.handle_request(first)
-                _ = fixture.server.handle_request(second)
-                mutation = wire.PrioritySetRequest("priority-once", "queue", "urgent", "director")
-                fixture.fault.stage = "after_state_write"
-                with self.assertRaises(InjectedCrash):
-                    _ = fixture.completed_queue_change(mutation)
-                logged.assert_not_called()
-                fixture.restart()
-                self.assertEqual(fixture.completed_queue_change(mutation), [wire.Ok()])
-                for request in (first, second):
-                    _ = fixture.server.handle_request(request)
-                fixture.restart()
-                for request in (first, second):
-                    _ = fixture.server.handle_request(request)
-                self.assertEqual(fixture.completed_queue_change(mutation), [wire.Ok()])
-            logged.assert_called_once()
-            self.assertEqual(logged.call_args.kwargs["transition_id"], mutation.request_id)
-            viewed = fixture.server.handle_request(wire.ViewRequest())[0]
-            assert isinstance(viewed, wire.ViewReply)
-            self.assertEqual([row["pid"] for _, row in viewed.reading.ordered],
-                             [second.owner.pid, first.owner.pid])
-            self.assertEqual([records.waiter_priority(row) for _, row in viewed.reading.ordered],
-                             [records.PriorityUnit("queue"), records.NormalOrder()])
-            priority = viewed.reading.explanation.priority
-            assert not isinstance(priority, records.NoQueuePriority)
-            self.assertEqual(priority.entries[0]["unit"], "queue")
-
     def test_token_replay_after_a_crash_restores_the_place_and_records_one_gap(self) -> None:
         with AdmissionFixture() as fixture:
             first = fixture.request()
@@ -15690,8 +15116,7 @@ class CutoverServiceTests(unittest.TestCase):
             self.assertEqual(fixture.server.handle_request(mutation), [wire.Ok()])
             self.assertFalse(fixture.server.reservations)
             place, = fixture.server.places.values()
-            self.assertEqual((place.owner, place.since, place.priority_since),
-                             (before.owner, before.since, before.priority_since))
+            self.assertEqual((place.owner, place.since), (before.owner, before.since))
             self.assertIsInstance(place.token_left_at, float)
             self.assertEqual([row["reservation_id"] for row in fixture.history()], [grant.reservation])
             fixture.clock.advance(1)
@@ -15756,7 +15181,7 @@ class CutoverServiceTests(unittest.TestCase):
             held = waiting.last_reply
             assert isinstance(held, wire.Wait)
             self.assertIsInstance((held.reason.cause if isinstance(held.reason, records.HeadAdmissionStatus) else held.reason), records.EstimateExpired)
-            for key in ("since", "priority_since", "need", "need_basis"):
+            for key in ("since", "need", "need_basis"):
                 self.assertEqual(waiting.row.get(key), before.get(key))
             self.assertNotIn(owner_request.episode, fixture.server.reservations)
             self.assertNotIn(waiter.episode, fixture.server.reservations)
@@ -15910,8 +15335,7 @@ class CutoverServiceTests(unittest.TestCase):
             self.assertEqual(granted.need, refreshed.profile.peak.bytes)
             record = fixture.server.reservations[stale.episode]
             self.assertEqual(record.owner, stale.owner)
-            for key in ("since", "priority_since"):
-                self.assertEqual(record.queue_waiter.get(key), before.get(key))
+            self.assertEqual(record.queue_waiter.get("since"), before.get("since"))
 
     def test_retry_of_an_existing_history_row_advances_the_generation(self) -> None:
         with AdmissionFixture() as fixture:
@@ -16044,61 +15468,6 @@ class CutoverServiceTests(unittest.TestCase):
                         "publication must invalidate estimates made after the intent and before the append")
                     self.assertEqual(fixture.server.waiters[stale.episode].row["since"], stale.since)
                     self.assertLess(stale.profile.peak.bytes + reply.snapshot.decision.reserve, 18 * GIB)
-
-    def test_rollback_export_finalizes_an_ended_reservation_before_removing_state(self) -> None:
-        with AdmissionFixture() as fixture:
-            request = fixture.request(step="build")
-            request = replace(request, sidecar=str(fixture.scope(request.owner)))
-            grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 16 * GIB)
-            fixture.fault.stage = "after_finalization_intent"
-            with self.assertRaises(InjectedCrash):
-                _ = fixture.server.handle_request(wire.ReleaseRequest("unfinished-export", grant.reservation, 137))
-            fixture.proc.kill(request.owner)
-            scope = Path(Path(request.sidecar).read_text())
-            _ = (scope / "cgroup.procs").write_text("")
-            _ = (scope / "cgroup.events").write_text("populated 0\n")
-            fixture.server.close()
-            self.assertEqual(fixture.history(), [])
-            finalize = gate.finalize_reservation
-            def record_before_retirement(path: Path, row: records.Reservation, outcome: step_estimator.FinalOutcome,
-                    now: datetime, status: int | step_estimator.OutcomeNotRecorded = gate.OUTCOME_NOT_RECORDED, *,
-                    intents: gate.FinalizationIntents, end_kind: gate.StepEnd | gate.TokenReturn
-                    ) -> gate.HistoryRecorded | gate.NoHistoryRecorded:
-                self.assertTrue((fixture.state_dir / "state.json").exists())
-                return finalize(path, row, outcome, now, status, intents=intents, end_kind=end_kind)
-            with mock.patch.object(service, "SystemProc", return_value=fixture.proc), \
-                 mock.patch.object(gate, "finalize_reservation", side_effect=record_before_retirement) as finished:
-                service.export_priority(fixture.state_dir)
-            self.assertEqual(finished.call_count, 1)
-            row, = fixture.history()
-            self.assertEqual((row["reservation_id"], row["anon_peak_bytes"], row["status"]),
-                (grant.reservation, 16 * GIB, 137))
-            self.assertFalse((fixture.state_dir / "state.json").exists())
-
-    def test_rollback_export_keeps_state_when_pending_finalization_fails(self) -> None:
-        with AdmissionFixture() as fixture:
-            request = fixture.request(step="build")
-            request = replace(request, sidecar=str(fixture.scope(request.owner)))
-            grant = only_admitted(fixture.server.handle_request(request))
-            fixture.scoped_peak(grant, 16 * GIB)
-            fixture.fault.stage = "after_finalization_intent"
-            with self.assertRaises(InjectedCrash):
-                _ = fixture.server.handle_request(wire.ReleaseRequest("failed-export", grant.reservation, 137))
-            fixture.proc.kill(request.owner)
-            scope = Path(Path(request.sidecar).read_text())
-            _ = (scope / "cgroup.procs").write_text("")
-            _ = (scope / "cgroup.events").write_text("populated 0\n")
-            fixture.server.close()
-            with mock.patch.object(service, "SystemProc", return_value=fixture.proc), \
-                 mock.patch.object(gate, "finalize_reservation", side_effect=OSError("history append failed")):
-                with self.assertRaisesRegex(ValueError, grant.reservation):
-                    service.export_priority(fixture.state_dir)
-            saved = admission_state.read_state(fixture.state_dir)
-            self.assertIn(request.episode, saved.reservations)
-            self.assertIsInstance(saved.reservations[request.episode].finalization, dict)
-            self.assertEqual(fixture.history(), [])
-
 
     def test_service_drain_ignores_unknown_state_fields(self) -> None:
         from scripts.build_queue.admission_test_support import TestProcesses
@@ -16310,40 +15679,6 @@ class CutoverServiceTests(unittest.TestCase):
             self.assertNotIn(request.episode, fixture.server.reservations)
 
 
-    def test_priority_orders_new_workers_and_drops_rank_from_persisted_places(self) -> None:
-        from scripts.message.unit_labels import UnitLabels
-        with AdmissionFixture() as fixture:
-            fixture.free(0)
-            fixture.hold_starts()
-            older = fixture.request(need=12 * GIB, since=fixture.clock.now() - 600)
-            chosen = fixture.request(need=12 * GIB, since=fixture.clock.now() - 60)
-            newest = fixture.request(need=12 * GIB, since=fixture.clock.now() - 30)
-            labels = {older.identity.session_id: UnitLabels("older", unit="other"),
-                chosen.identity.session_id: UnitLabels("chosen", unit="chosen"),
-                newest.identity.session_id: UnitLabels("copy", unit="chosen")}
-            with mock.patch.object(gate, "priority_labels", return_value=labels):
-                for request in (older, chosen):
-                    _ = fixture.server.handle_request(request)
-                self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest("priority", "chosen", "user work", "director")), [wire.Ok()])
-                _ = fixture.server.handle_request(newest)
-                view = fixture.server.handle_request(wire.ViewRequest())[0]
-                assert isinstance(view, wire.ViewReply)
-                self.assertEqual([step.pid for step in view.reading.view.waiting],
-                    [chosen.owner.pid, newest.owner.pid, older.owner.pid])
-                state = admission_state.read_state(fixture.state_dir)
-                before = {key: (place.since, place.priority_since)
-                    for key, place in state.places.items()}
-                for waiting in fixture.server.waiters.values():
-                    self.assertNotIn("priority_rank", records.stored_waiter(waiting.row))
-                self.assertEqual(fixture.server.handle_request(wire.PriorityClearRequest("clear", "director", why="clear words")), [wire.Ok()])
-                view = fixture.server.handle_request(wire.ViewRequest())[0]
-                assert isinstance(view, wire.ViewReply)
-                self.assertEqual([step.pid for step in view.reading.view.waiting],
-                    [older.owner.pid, chosen.owner.pid, newest.owner.pid])
-                self.assertEqual({key: (place.since, place.priority_since)
-                    for key, place in fixture.server.places.items()}, before)
-
-
     def test_estimate_expiry_keeps_recovery_place_and_basis_until_refresh(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
@@ -16361,7 +15696,7 @@ class CutoverServiceTests(unittest.TestCase):
             assert isinstance(held, wire.Wait)
             self.assertIsInstance((held.reason.cause if isinstance(held.reason, records.HeadAdmissionStatus) else held.reason), records.EstimateExpired)
             saved = fixture.server.waiters[request.episode].row
-            for key in ("since", "priority_since", "need", "estimated_at", "need_source", "need_basis"):
+            for key in ("since", "need", "estimated_at", "need_source", "need_basis"):
                 self.assertEqual(saved.get(key), place.get(key))
             self.assertEqual(fixture.server.spacing, recovery)
             self.assertFalse(fixture.server.reservations)
@@ -16968,6 +16303,169 @@ class VerifyRunSlotTests(unittest.TestCase):
                              [admission_state.VerifyRunSlot("fixture", wire.Owner(peer.owner.pid, peer.owner.start_time),
                                 admission_state.PendingVerifyGrants(frozenset({granted.grant.reservation})))])
 
+    def direct_run_wait(self, fixture: AdmissionFixture, peer: SocketPeer) -> records.RunLimitWait:
+        """Read the run limit wait of a direct Cargo step."""
+        _ = fixture.server.run_pass()
+        waits = [reply for reply in peer.replies() if isinstance(reply, wire.Wait)]
+        self.assertTrue(waits)
+        reason = waits[-1].reason
+        cause = reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason
+        assert isinstance(cause, records.RunLimitWait), cause
+        return cause
+
+    def start_direct(self, fixture: AdmissionFixture, request: wire.AdmitRequest) -> wire.Admitted:
+        fixture.allow_next_start()
+        return only_admitted(fixture.server.handle_request(request))
+
+    def test_a_direct_cargo_run_and_a_verify_run_share_the_run_limit(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            verify = self.verify_step(fixture)
+            fixture.release(self.grant(fixture, verify).grant)
+            direct = fixture.request(need=GIB)
+            fixture.allow_next_start()
+            peer = fixture.connect(direct)
+            self.assertEqual(self.direct_run_wait(fixture, peer),
+                             records.RunLimitWait(1, 1, "fixture", fixture.server.host))
+            fixture.end_owner(wire.Owner(verify.owner.pid, verify.owner.start_time))
+            fixture.allow_next_start()
+            _ = fixture.server.run_pass()
+            self.assertIn(direct.episode, fixture.server.reservations)
+            # The direct run holds the place by its memory, also after a restart. It gets no Verify slot.
+            self.assertFalse(fixture.server.verify_run_slots)
+            fixture.restart()
+            fixture.allow_next_start()
+            second = self.verify_step(fixture)
+            reply, = fixture.connect(second).replies()
+            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait)
+            self.assertIn(f"1 of 1 fixture runs on {fixture.server.host}", reply.wait.text)
+
+            # A stopped command frees the place.
+            fixture.end_owner(direct.owner)
+            _ = self.grant(fixture, second)
+
+    def test_a_direct_run_that_waits_holds_back_only_its_repository(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.configure(fixture, 1)
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
+                                     "lanes.natedev.fixture=1\nlanes.natedev.other=1\n")
+            _ = self.start_direct(fixture, fixture.request(need=GIB))
+            waiting = fixture.request(need=GIB, step="build")
+            peer = fixture.connect(waiting)
+            fixture.clock.advance(1)
+            other = fixture.request(need=GIB)
+            _ = self.start_direct(fixture, replace(other, profile=replace(other.profile, repo="other")))
+            _ = self.direct_run_wait(fixture, peer)
+            # cargo run does not count, because it keeps its place until its app closes.
+            _ = self.start_direct(fixture, fixture.request(need=GIB, step="run"))
+            self.assertNotIn(waiting.episode, fixture.server.reservations)
+
+    def test_a_cargo_command_below_a_verify_run_uses_the_place_of_that_run(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 2)
+            verify = self.verify_step(fixture)
+            owner = wire.Owner(verify.owner.pid, verify.owner.start_time)
+            fixture.release(self.grant(fixture, verify).grant)
+            other = self.start_direct(fixture, fixture.request(need=GIB))
+
+            def owner_process(pid: int) -> service.OwnerProcessReading:
+                parent = owner.pid if pid == child.owner.pid else 0
+                return gate.ProcessIdentity(parent, fixture.proc.starts[pid])
+
+            # The two places are taken, but the run above this command holds one of them.
+            child = replace(fixture.request(need=GIB, step="mend"), run=wire.RunIdentity(owner.pid, owner.start_time))
+            with mock.patch.object(fixture.proc, "owner_process", side_effect=owner_process):
+                granted = self.start_direct(fixture, child)
+                self.assertEqual(len(fixture.server.verify_run_slots), 1)
+                peer = fixture.connect(fixture.request(need=GIB))
+                fixture.allow_next_start()
+                self.assertEqual(self.direct_run_wait(fixture, peer).used, 2)
+                fixture.release(granted)
+                fixture.release(other)
+                fixture.end_owner(owner)
+
+    def test_a_command_of_a_run_below_a_verify_run_uses_the_place_of_the_outer_run(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture
+
+        for verify_child in (False, True):
+            with self.subTest(verify_child=verify_child), PlacementFixture(private_child_starts=True) as fixture:
+                self.configure(fixture, 1)
+                verify = self.verify_step(fixture)
+                outer = wire.Owner(verify.owner.pid, verify.owner.start_time)
+                fixture.release(self.grant(fixture, verify).grant)
+                slot = admission_state.VerifyRunSlot("fixture", outer)
+                bridge, inner, command = (fixture.proc.spawn() for _ in range(3))
+                for process, parent in ((bridge, outer), (inner, bridge), (command, inner)):
+                    write_process(fixture.proc.path, process.pid, parent=parent.pid, start=process.start_time)
+
+                # The push check is a run of its own. The merge run above it holds the only place and waits for it.
+                run = wire.RunIdentity(inner.pid, inner.start_time)
+                if verify_child:
+                    step = replace(self.verify_step(fixture, owner=command, episode="verify-inner"), run=run)
+                    fixture.release(self.grant(fixture, step).grant)
+                else:
+                    step = replace(fixture.request(need=GIB, step="build"), owner=command, run=run)
+                    fixture.release(self.start_direct(fixture, step))
+                self.assertEqual(list(fixture.server.verify_run_slots.values()), [slot])
+
+                # Another run still waits for the outer run.
+                fixture.allow_next_start()
+                waiting, = fixture.connect(self.verify_step(fixture)).replies()
+                assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
+                reason = waiting.wait.reason
+                self.assertEqual(reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason,
+                    records.RunLimitWait(1, 1, "fixture", fixture.server.host))
+
+    def test_a_remote_step_of_an_inner_run_releases_the_slot_of_each_run(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, authorize_mac, placement_request
+
+        with PlacementFixture(private_child_starts=True) as fixture:
+            self.configure(fixture, 1)
+            verify = self.verify_step(fixture)
+            outer = wire.Owner(verify.owner.pid, verify.owner.start_time)
+            fixture.release(self.grant(fixture, verify).grant)
+            inner, command = fixture.proc.spawn(), fixture.proc.spawn()
+            write_process(fixture.proc.path, inner.pid, parent=outer.pid, start=inner.start_time)
+            write_process(fixture.proc.path, command.pid, parent=inner.pid, start=command.start_time)
+            run = wire.RunIdentity(inner.pid, inner.start_time)
+            remote = replace(self.verify_step(fixture, owner=command, episode="verify-inner-remote"), run=run)
+            # The step can use natedev too, so the wait for the Mac does not free the place (List 5996).
+            remote = replace(remote, constraints=replace(remote.constraints, candidates=(
+                *placement_request(fixture).constraints.candidates, *remote.constraints.candidates)))
+            authorized = authorize_mac(fixture, remote)
+            # The remote step frees the place of the outer run.
+            self.assertFalse(fixture.server.verify_run_slots)
+            fixture.restart()
+
+            # The inner run takes a place of its own. It ends with the local step, because the remote step still runs.
+            local = replace(self.verify_step(fixture, owner=inner, episode="verify-inner-local"), run=run)
+            grant = self.grant(fixture, local)
+            key = admission_state.VerifyRunSlot("fixture", wire.Owner(inner.pid, inner.start_time)).key
+            self.assertEqual(list(fixture.server.verify_run_slots), [key])
+            fixture.release(grant.grant)
+            self.assertIn(remote.episode, fixture.server.current_assignments)
+            attempt = execution_identity.attempt_key(remote.episode, authorized.assignment.attempt)
+            self.assertEqual(fixture.server.remote_verify_slots.get(attempt), key)
+            self.assertFalse(fixture.server.verify_run_slots)
+            _ = self.grant(fixture, self.verify_step(fixture))
+
+    def test_a_command_of_the_user_counts_and_does_not_wait(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.configure(fixture, 1)
+            _ = self.start_direct(fixture, fixture.request(need=GIB))
+            agent = fixture.request(need=GIB)
+            peer = fixture.connect(agent)
+            user = fixture.request(need=GIB)
+            fixture.server.user_command = lambda owner: owner == user.owner
+            fixture.clock.advance(1)
+            _ = self.start_direct(fixture, user)
+            fixture.allow_next_start()
+            self.assertEqual(self.direct_run_wait(fixture, peer).used, 2)
+
     def test_verify_grants_share_one_run_slot_until_exit_including_after_restart(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture
 
@@ -17033,8 +16531,11 @@ class VerifyRunSlotTests(unittest.TestCase):
                     _ = read_aws_gate_evidence(fixture, remote)
                 assignment = assignment_for(fixture, remote)
                 self.assertEqual(assignment.destination.target, target)
+                # The remote step cannot use natedev, so its run already gave back the slot (List 5996).
+                old_slot = admission_state.VerifyRunSlot("fixture", original)
+                self.assertNotIn(old_slot.key, fixture.server.verify_run_slots)
                 peer = self.verify_step(fixture, unit="demo")
-                self.assertIsInstance(fixture.connect(peer).replies()[0], wire.PlacementWait)
+                peer_grant = self.grant(fixture, peer)
                 if target == "hana-gpu":
                     claim = adopt_assignment(fixture, remote, assignment)
                 else:
@@ -17045,12 +16546,10 @@ class VerifyRunSlotTests(unittest.TestCase):
                     claim = binding.claim
                 authorization, = fixture.server.handle_request(consume_permission("verify-remote", assignment, claim))
                 self.assertIsInstance(authorization, wire.FirstAuthorization)
-                old_slot = admission_state.VerifyRunSlot("fixture", original)
                 self.assertNotIn(old_slot.key, admission_state.read_state(fixture.state_dir).verify_run_slots)
                 fixture.restart()
                 self.assertNotIn(old_slot.key, fixture.server.verify_run_slots)
                 self.assertIn(remote.episode, fixture.server.current_assignments)
-                peer_grant = self.grant(fixture, peer)
                 peer_owner = wire.Owner(peer.owner.pid, peer.owner.start_time)
                 peer_slot = admission_state.VerifyRunSlot("fixture", peer_owner)
                 self.assertIn(peer_slot.key, fixture.server.verify_run_slots)
@@ -17072,6 +16571,161 @@ class VerifyRunSlotTests(unittest.TestCase):
                 _ = self.grant(fixture, later)
                 slot, = fixture.server.verify_run_slots.values()
                 self.assertEqual(slot.owner, original)
+
+    def mac_step(self, fixture: AdmissionFixture, first: wire.PlacementRequest, *, natedev: bool) -> wire.PlacementRequest:
+        """Give the next step of a Verify run. The Mac is one place for it, and natedev can be the other place."""
+        from scripts.build_queue.placement_test_support import placement_request
+
+        owner = wire.Owner(first.owner.pid, first.owner.start_time)
+        step = self.verify_step(fixture, owner=owner, episode="verify-mac")
+        mac = placement_request(fixture).constraints.candidates
+        local = step.constraints.candidates if natedev else ()
+        return replace(step, constraints=replace(step.constraints, candidates=(*mac, *local)))
+
+    def test_a_run_that_waits_only_for_the_mac_gives_back_its_slot(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, publish_candidate
+
+        # A Mac-only pin excludes the natedev candidate for good.
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned), PlacementFixture() as fixture:
+                self.configure(fixture, 1)
+                first = self.verify_step(fixture)
+                owner = wire.Owner(first.owner.pid, first.owner.start_time)
+                fixture.release(self.grant(fixture, first).grant)
+                slot = admission_state.VerifyRunSlot("fixture", owner)
+                self.assertEqual(list(fixture.server.verify_run_slots.values()), [slot])
+                peer = self.verify_step(fixture)
+                fixture.allow_next_start()
+                self.assertIsInstance(fixture.connect(peer).replies()[0], wire.PlacementWait)
+
+                step = self.mac_step(fixture, first, natedev=pinned)
+                if pinned:
+                    step = replace(step, constraints=replace(step.constraints, selection=placement.MacOnlyHost()))
+                _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+                self.assertIsInstance(fixture.connect(step).replies()[0], wire.PlacementWait)
+                fixture.allow_next_start()
+                _ = fixture.run_pass()
+                self.assertIn(peer.episode, fixture.server.reservations)
+                self.assertNotIn(slot.key, fixture.server.verify_run_slots)
+
+                # The place does not go back to the first run while the peer has it, in later passes or after a restart.
+                peer_slot = admission_state.VerifyRunSlot("fixture", wire.Owner(peer.owner.pid, peer.owner.start_time))
+                for _ in range(2):
+                    _ = fixture.run_pass()
+                    self.assertEqual(list(fixture.server.verify_run_slots), [peer_slot.key])
+                fixture.restart()
+                self.assertEqual(list(fixture.server.verify_run_slots), [peer_slot.key])
+
+    def test_a_later_natedev_step_takes_a_slot_in_the_usual_order(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, publish_candidate
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            first = self.verify_step(fixture)
+            owner = wire.Owner(first.owner.pid, first.owner.start_time)
+            fixture.release(self.grant(fixture, first).grant)
+            step = self.mac_step(fixture, first, natedev=False)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.connect(step).replies()[0], wire.PlacementWait)
+            _ = fixture.run_pass()
+            self.assertFalse(fixture.server.verify_run_slots)
+            fixture.clock.advance(1)
+            peer = self.verify_step(fixture)
+            peer_grant = self.grant(fixture, peer)
+            fixture.clock.advance(1)
+            younger = self.verify_step(fixture)
+            self.assertIsInstance(fixture.connect(younger).replies()[0], wire.PlacementWait)
+
+            cancel = wire.CancelPlacement("cancel-mac", step.episode, step.owner, "the Mac step ended")
+            self.assertEqual(fixture.connect(cancel).replies(), [wire.Ok()])
+            fixture.clock.advance(1)
+            later = replace(self.verify_step(fixture, owner=owner, episode="verify-later"), since=first.since)
+            waiting, = fixture.connect(later).replies()
+            assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
+            reason = waiting.wait.reason
+            self.assertEqual(reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason,
+                             records.RunLimitWait(1, 1, "fixture", fixture.server.host))
+            fixture.release(peer_grant.grant)
+            fixture.end_owner(wire.Owner(peer.owner.pid, peer.owner.start_time))
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            self.assertIn(later.episode, fixture.server.reservations)
+            self.assertNotIn(younger.episode, fixture.server.reservations)
+
+    def test_a_step_that_can_use_natedev_keeps_the_slot_of_its_run(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, publish_candidate
+
+        for hold in ("memory", "switch", "second step"):
+            with self.subTest(hold=hold), PlacementFixture(private_child_starts=True) as fixture:
+                self.configure(fixture, 1)
+                first = self.verify_step(fixture)
+                owner = wire.Owner(first.owner.pid, first.owner.start_time)
+                fixture.release(self.grant(fixture, first).grant)
+                slot = admission_state.VerifyRunSlot("fixture", owner)
+                # The memory of the first step goes back. The Mac is busy, and natedev is only full or off now.
+                fixture.clock.advance(61)
+                if hold == "switch":
+                    _ = write_config_fixture(fixture.root / "build_targets.conf",
+                                             "lanes.natedev.fixture=1\nenabled.natedev=off\n")
+                else:
+                    fixture.free(0)
+                    fixture.hold_starts()
+                step = self.mac_step(fixture, first, natedev=hold != "second step")
+                mac = replace(step, constraints=replace(step.constraints, candidates=step.constraints.candidates[:1]))
+                _ = publish_candidate(fixture, mac, placement.TemporaryExclusion("busy"))
+                if hold == "second step":
+                    child = fixture.proc.spawn()
+                    write_process(fixture.proc.path, child.pid, parent=owner.pid, start=child.start_time)
+                    local = self.verify_step(fixture, owner=child, episode="verify-local")
+                    self.assertIsInstance(fixture.connect(local).replies()[0], wire.PlacementWait)
+                self.assertIsInstance(fixture.connect(step).replies()[0], wire.PlacementWait)
+                for _ in range(2):
+                    _ = fixture.run_pass()
+                    self.assertEqual(list(fixture.server.verify_run_slots.values()), [slot])
+
+    def test_a_run_that_waits_only_for_the_mac_gives_back_its_kept_memory(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
+
+        for places in ("mac", "mac and natedev"):
+            with self.subTest(places=places), PlacementFixture() as fixture:
+                run = fixture.run_owner()
+                first = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(1, 2))
+                grant = fixture.finish_step(first)
+                self.assertIn(grant.reservation, fixture.server.planned_slots)
+                fixture.allow_next_start()
+                fixture.free(11 * GIB)
+                step = replace(placement_request(fixture), run=run, plan=records.StepPlan(2, 2))
+                _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+                if places != "mac":
+                    step = replace(step, constraints=replace(step.constraints,
+                        candidates=(*step.constraints.candidates, local_candidate(fixture))))
+                    fixture.hold_starts()
+                self.assertIsInstance(fixture.connect(step).replies()[0], wire.PlacementWait)
+                for _ in range(2):
+                    _ = fixture.run_pass()
+                    self.assertEqual(grant.reservation in fixture.server.planned_slots, places != "mac")
+                if places == "mac":
+                    younger = fixture.request(need=8 * GIB, since=step.since + 1)
+                    _ = only_admitted(fixture.server.handle_request(younger))
+                    fixture.restart()
+                    self.assertFalse(fixture.server.planned_slots)
+
+    def test_a_copy_that_waits_for_the_mac_releases_nothing(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, publish_candidate
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            first = replace(self.verify_step(fixture), plan=records.StepPlan(1, 2))
+            grant = self.grant(fixture, first).grant
+            fixture.release(grant)
+            copy = replace(self.mac_step(fixture, first, natedev=False), plan=records.StepPlan(2, 2),
+                           purpose=placement.SpeculativeCopy(first.episode, fixture.clock.now()))
+            _ = publish_candidate(fixture, copy, placement.TemporaryExclusion("busy"))
+            fixture.server.placement_requests[copy.episode] = copy
+            _ = fixture.run_pass()
+            self.assertIn(copy.episode, fixture.server.placement_requests)
+            self.assertEqual(len(fixture.server.verify_run_slots), 1)
+            self.assertIn(grant.reservation, fixture.server.planned_slots)
 
     def test_remote_step_keeps_the_slot_of_a_live_scope_after_its_child_verify_exits(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, authorize_mac, placement_request
@@ -17295,7 +16949,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                 _ = self.grant(fixture, peer)
 
     def test_remote_step_releases_the_slot_of_the_resolved_submitter(self) -> None:
-        from scripts.build_queue.placement_test_support import PlacementFixture, authorize_mac, placement_request
+        from scripts.build_queue.placement_test_support import PlacementFixture, authorize_mac, placement_request, publish_candidate
 
         for inherit in (False, True):
             with self.subTest(inherit=inherit), PlacementFixture() as fixture:
@@ -17309,9 +16963,20 @@ class VerifyRunSlotTests(unittest.TestCase):
                 self.assertIn(key, fixture.server.verify_run_slots)
 
                 remote = self.verify_step(fixture, owner=owner, episode="verify-remote")
-                remote = replace(remote, run=run, constraints=placement_request(fixture).constraints)
+                mac = placement_request(fixture).constraints
+                remote = replace(remote, run=run, constraints=replace(
+                    mac, candidates=(*mac.candidates, *remote.constraints.candidates)))
+                # The step can use natedev too, so its run keeps the slot until the Mac gets its launch permission.
+                fixture.clock.advance(61)
+                fixture.free(0)
+                fixture.hold_starts()
+                _ = publish_candidate(fixture, remote, placement.TemporaryExclusion("busy"))
+                self.assertIsInstance(fixture.connect(remote).replies()[0], wire.PlacementWait)
+                self.assertIn(key, admission_state.read_state(fixture.state_dir).verify_run_slots)
+                fixture.clock.advance(1)
                 _ = authorize_mac(fixture, remote)
                 self.assertNotIn(key, admission_state.read_state(fixture.state_dir).verify_run_slots)
+                fixture.free(60 * GIB)
                 _ = self.grant(fixture, self.verify_step(fixture))
 
     def test_restart_releases_a_slot_when_the_verify_owner_died_during_the_outage(self) -> None:
@@ -17738,7 +17403,15 @@ class RunPlaceTests(unittest.TestCase):
                     "follow-unit", follower_row.row_id, moved.line.revision, wire.QueueDrop(old_row.row_id, "after")))
                 assert isinstance(followed, wire.QueueMoved)
                 self.assertEqual(followed.new_place, 2)
+                _ = fixture.approve_move(old.owner.pid)
+                progress = fixture.approve_move(old.owner.pid, approval=approved_moves.GrantApproval("missing"))
+                self.assertEqual([item.step_key for item in progress.refusals], [old_row.row_id])
+                note = progress.moves[old_row.row_id]
                 pins = fixture.server.queue_pins
+                if routed:
+                    approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("pending",
+                        approved_moves.MoveRun(old_row.row_id, 1, approved_moves.WordsApproval(), 1),
+                        "unit-board", "another-actor", "", fixture.clock.now(), "keep first"))
 
                 fixture.clock.advance(1)
                 assert isinstance(old.run, wire.RunIdentity)
@@ -17748,6 +17421,12 @@ class RunPlaceTests(unittest.TestCase):
                                                         *(request.owner.pid for request in before)])
                 self.assertEqual(self.reading(fixture).view.move_line, followed.line)
                 self.assertEqual(admission_state.read_state(fixture.state_dir).queue_pins, pins)
+                saved = admission_state.read_state(fixture.state_dir).moves
+                self.assertEqual(saved.refusals, ())
+                if routed:
+                    self.assertEqual(saved.moves[old_row.row_id].id, "pending")
+                else:
+                    self.assertEqual(saved.moves[old_row.row_id], note)
 
     def test_replacement_gate_saves_its_move_id_with_the_inherited_arrival(self) -> None:
         with AdmissionFixture() as fixture:
@@ -17773,7 +17452,7 @@ class RunPlaceTests(unittest.TestCase):
             saved = admission_state.read_state(fixture.state_dir).run_places[records.run_owner(run.pid, run.start_time)]
             self.assertEqual((saved.since, saved.move_id, saved.repository), (old.since, move_id, "fixture"))
 
-    def test_returning_gate_uses_its_current_units_priority(self) -> None:
+    def test_returning_gate_uses_its_current_unit(self) -> None:
         with AdmissionFixture() as fixture:
             run = fixture.run_owner()
             first = fixture.request(run=run, step="gate")
@@ -17782,10 +17461,6 @@ class RunPlaceTests(unittest.TestCase):
             saved, = admission_state.read_state(fixture.state_dir).run_places.values()
             self.assertEqual(saved.unit, "former")
             fixture.hold_starts()
-            priority = ("former", "peer", "current")
-            fixture.server.priority = records.QueuePriority(tuple(
-                {"unit": unit, "why": "fixture", "set_at": fixture.clock.now(), "set_by": "fixture"}
-                for unit in priority))
             peer = fixture.request(step="gate")
             peer = replace(peer, identity=replace(peer.identity, unit="peer"))
             returning = fixture.request(run=run, step="gate", need=first.profile.peak.bytes * 2)
@@ -17794,8 +17469,9 @@ class RunPlaceTests(unittest.TestCase):
                 self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
             inputs = fixture.server.last_inputs
             assert isinstance(inputs, records.QueueInputs)
-            self.assertEqual([records.waiter_priority(row) for _, row in gate.ranked_queue_waiters(inputs)],
-                             [records.PriorityUnit("peer", 1), records.PriorityUnit("current", 2)])
+            self.assertEqual([(row["pid"], row.get("unit")) for _, row in inputs.ordered],
+                             [(returning.owner.pid, "current"), (peer.owner.pid, "peer")])
+            _ = fixture.approve_move(peer.owner.pid)
             fixture.allow_next_start()
             write_pressure_reading(fixture.root / "pressure")
             _ = fixture.run_pass()
@@ -17852,11 +17528,18 @@ class RunPlaceTests(unittest.TestCase):
             for name in ("admission_protocol.py", "admission_wire.py", "admission_service.py", "snapshot_codec.py"):
                 source = (old_sources / f"{name}.fixture").read_bytes()
                 _ = (baseline / name).write_bytes(source)
+            # The historical service needs the types for its optional priority field.
+            records_source = old_sources.parent / "7bcad06250" / "admission_records.py.fixture"
+            _ = (baseline / "historical_records.py").write_bytes(records_source.read_bytes())
             check = """
 import sys
 from pathlib import Path
 import scripts.build_queue
 scripts.build_queue.__path__ = [sys.argv[1], *scripts.build_queue.__path__]
+from scripts.build_queue import admission_records, historical_records
+admission_records.QueuePriority = historical_records.QueuePriority
+admission_records.NoQueuePriority = historical_records.NoQueuePriority
+admission_records.NO_QUEUE_PRIORITY = historical_records.NO_QUEUE_PRIORITY
 from scripts.build_queue import admission_service as historical_service, admission_protocol
 place, = historical_service.read_state(Path(sys.argv[2])).run_places.values()
 assert type(place) is admission_protocol.RunPlace
@@ -18021,7 +17704,7 @@ assert not hasattr(place, 'repository')
             fixture.restart()
             self.assertEqual(admission_state.read_state(fixture.state_dir), state)
 
-    def test_phase_ten_state_upgrade_preserves_pending_work_priority_and_replay(self) -> None:
+    def test_state_upgrade_drops_legacy_priority_and_keeps_pending_work_and_replay(self) -> None:
         with AdmissionFixture() as fixture:
             request = fixture.request(step="build")
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
@@ -18032,11 +17715,12 @@ assert not hasattr(place, 'repository')
                 _ = fixture.server.handle_request(wire.ReleaseRequest("pending-release", grant.reservation, 137))
             saved = admission_state.read_state(fixture.state_dir)
             self.assertNotIsInstance(saved.reservations[request.episode].finalization, admission_state.NoFinalizationIntent)
-            priority = records.QueuePriority(({"unit": "queue", "why": "the user", "set_at": fixture.clock.now(),
-                "set_by": "director"},))
-            expected = replace(saved, priority=priority, build_history_generation=7)
+            expected = replace(saved, build_history_generation=7)
             old = wire.parse_record(wire.encode_record(expected), dict[str, object])
             del old["run_places"]
+            old["priority"] = {"kind": "QueuePriority", "entries": [{"unit": "queue", "why": "the user",
+                "set_at": fixture.clock.now(), "set_by": "director"}], "transition": {"kind": "SettledPriority"}}
+            old["bumps"] = {}
             path = fixture.state_dir / "state.json"
             _ = path.write_text(wire.encode_record(old))
             before = path.read_text()
@@ -18718,6 +18402,72 @@ class CiJobStartPlaceTests(unittest.TestCase):
             fixture.job_starts[local.owner.pid] = records.JobStart(fixture.clock.now() - 900)
             _ = fixture.server.handle_request(local)
             self.assertNotIn("ci_job_start", fixture.server.waiters[local.episode].row)
+
+
+class GitHubRunPlaceTests(unittest.TestCase):
+    RUN: ClassVar[records.GitHubRun] = records.GitHubRun("hanallc/hana", 4242, 2)
+
+    def test_the_github_run_stays_from_the_wait_through_a_restart_to_the_running_step(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            request = replace(fixture.service_request(), github_run=self.RUN)
+            _ = fixture.server.handle_request(request)
+            self.assertEqual(fixture.server.waiters[request.episode].row.get("github_run"), self.RUN)
+            fixture.server.persist()
+            place, = admission_state.read_state(fixture.state_dir).places.values()
+            self.assertEqual(place.github_run, self.RUN)
+            fixture.restart()
+            fixture.clock.advance(1)
+            # The repeated request has no GitHub run, so the service uses the saved one.
+            _ = fixture.server.handle_request(replace(request, github_run=records.GITHUB_RUN_NOT_RECORDED))
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+            waiting, = (step for step in reply.reading.view.waiting if step.pid == request.owner.pid)
+            self.assertEqual(waiting.github_run, self.RUN)
+            fixture.free(60 * GIB)
+            fixture.allow_next_start()
+            _ = fixture.server.run_pass()
+            self.assertIn(request.episode, fixture.server.reservations)
+            _ = fixture.server.run_pass()
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+            running, = (step for step in reply.reading.view.running if step.pid == request.owner.pid)
+            self.assertEqual(running.github_run, self.RUN)
+
+    def test_an_older_client_and_an_older_state_have_no_github_run(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            request = replace(fixture.service_request(), github_run=self.RUN)
+            envelope = wire.parse_record(wire.encode_request(request), dict[str, object])
+            del cast(dict[str, object], envelope["data"])["github_run"]
+            legacy = wire.parse_request(wire.encode_record(envelope))
+            assert isinstance(legacy, wire.ServiceEstimateRequest)
+            self.assertEqual(legacy.github_run, records.GITHUB_RUN_NOT_RECORDED)
+            _ = fixture.server.handle_request(legacy)
+            self.assertNotIn("github_run", fixture.server.waiters[request.episode].row)
+            fixture.server.persist()
+            saved = cast(dict[str, object], json.loads(fixture.state_text()))
+            row, = cast(dict[str, dict[str, object]], saved["places"]).values()
+            del row["github_run"]
+            _ = (fixture.state_dir / "state.json").write_text(json.dumps(saved))
+            place, = admission_state.read_state(fixture.state_dir).places.values()
+            self.assertEqual(place.github_run, records.GITHUB_RUN_NOT_RECORDED)
+
+    def test_older_code_ignores_the_github_run(self) -> None:
+        from scripts.build_queue.test_snapshot_codec import CI_CLIENT, pinned_snapshot_reader, service_snapshot
+
+        with AdmissionFixture() as fixture, pinned_snapshot_reader(CI_CLIENT) as (parse, schema, pinned):
+            request = replace(fixture.service_request(), github_run=self.RUN)
+            parse_request = cast(Callable[[str], object], getattr(pinned, "parse_request"))
+            old_request = parse_request(wire.encode_request(request))
+            self.assertEqual(cast(str, getattr(old_request, "episode")), request.episode)
+            snapshot = service_snapshot()
+            snapshot = replace(snapshot, running=(replace(snapshot.running[0], github_run=self.RUN,
+                measured=records.MeasuredMemory(1024)),))
+            old_step, = cast(tuple[object, ...], getattr(parse(codec.snapshot_value(snapshot), schema), "running"))
+            self.assertEqual(cast(str, getattr(old_step, "step")), "service")
 
 
 @dataclass(frozen=True)

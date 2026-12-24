@@ -128,7 +128,7 @@ A failed write prints `buildlog sample: machine facts not saved: <error>` and th
 ### Memory stop notices
 
 The natedev minute sample reads the journal after the machine checks. The first sample saves the journal tail cursor and sends no notices.
-Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, a kernel OOM at the `builds.slice` limit, or a kernel OOM at the limit of an agent pane scope.
+Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, a kernel OOM at the `builds.slice` limit, or a kernel OOM at the limit of an agent pane scope or a direct test scope.
 The kernel limit must give the full path of the queue slice in `oom_memcg`.
 The watch gets the queue slice path from `cgroup_capture.builds_path()`.
 The watch skips journal records that have no boot ID.
@@ -152,6 +152,11 @@ The value `max` gives `no limit` for memory and `no swap limit` for swap.
 If either file is unavailable, the message gives `not known` for the limit.
 The message says that the pane used more memory than the limit and that the other processes continue.
 The key ends in `:pane`. The Memory stop switch on the Alerts page also turns this message off.
+
+A stop at the memory limit of a direct Python test (List 6147) goes to the agent that started the test. The `oom_memcg` path is a `claude-direct-test-` scope, and its name carries the session of the agent.
+The message names the agent, `direct_test.memory_limit_mib` of `test_times.conf`, the stop time, and the stopped program with its PID. It gives `not known` when the journal record names no program.
+When no agent is known or its session is stopped, the message goes to the `unrouted-alerts` duty holder.
+The key contains the host and the scope, so one stop that kills more than one process sends one message.
 
 On a stop, the watch names each queue step that ran at the stop time: admitted before the stop and not ended at it.
 `loan_starts.queue_starts` reads these steps from the queue lifecycle log, `admission/queue_times.jsonl`, over `DEFAULT_LOOKBACK_HOURS`.
@@ -256,8 +261,23 @@ user's next rebuild. No code change is needed when scopes expose `io.stat`.
 The index stores `steps.scope_resources` and the `samples` columns `slices`, `filesystem`, `jobserver` and `zram` as JSON text.
 A schema change rebuilds the derived index from immutable source logs; old rows have no
 current-use reading. The rebuild writes `<index name>.building` under its own lock,
-`<index name>.build-lock`, and commits each JSON lines file alone. It holds no `index.lock`,
-so updates of the older schema do not wait. It moves the file to the index name only when it is complete. Worktree verification uses a scratch `BUILDLOG_DIR`,
+`<index name>.build-lock`. It holds no `index.lock`, so updates of the older schema do not wait.
+The file has no write-ahead log during the rebuild, so the rebuild needs no more disk than the new index.
+The rebuild moves the file to the index name only when it is complete. A stopped rebuild starts again
+from the first line at the next `index.update()`, which removes the unfinished file.
+
+On natedev, only `buildlog hourly` and `buildlog reindex` build a missing index. Until it is complete,
+each reader uses the newest older complete index (`index.read_path_in`). A command prints one line on
+stderr with the time of the older rows (`index.refresh`). With no complete index, the command prints
+"The build log index is not ready. The hourly service makes it." and exits 1. A gate reader needs an
+index with the same gate tables. With none, it has no history and prints nothing.
+Another machine has no hourly service, so a reader builds its index. A reader also builds the index of
+a scratch `BUILDLOG_DIR` on natedev. `buildlog reindex` writes the same
+`.building` file. Readers and updates keep the current index until the new one replaces it, so the disk
+needs room for two. An update removes the `.building` file of a stopped `reindex`.
+A new build removes the unfinished file of each stopped build of another schema.
+
+Worktree verification uses a scratch `BUILDLOG_DIR`,
 never the live index that the installed copy uses: `index.open_for_update`
 deletes an index of another schema version.
 

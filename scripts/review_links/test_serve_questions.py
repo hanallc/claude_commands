@@ -19,21 +19,25 @@ from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from typing import IO, cast
 from urllib.parse import urlencode
 from uuid import uuid4
+from scripts.list_stop import admission as list_admission
 from scripts.message import send_result
+from scripts.message.send import delivery_copy_limit
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     list_question_delivery, go_check, go_ledger, studio_cache, change_page, images, list_page, send_hold, serve,
-    studio_page,
+    notice_alerts, studio_page,
 )
 from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.review_links.review_links_test_support import setUpModule as setUpModule, ReviewLinksServerFixture
+from scripts.review_links.review_links_test_support import (
+    setUpModule as setUpModule, set_at_end, ReviewLinksServerFixture,
+)
 
 AUTHORITY_SNAPSHOT_READ = staff.snapshot
 
@@ -86,9 +90,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             return members
 
         def counted_save(root: Path, ledger: Path, body: str, client: str, *, go_id: str = "",
-                         review_records: list_page.ImmediateReviewRecords
+                         token_checked: bool = False, review_records: list_page.ImmediateReviewRecords
                          ) -> tuple[str, list_page.SavedActionState | None]:
-            saved = save(root, ledger, body, client, go_id=go_id, review_records=review_records)
+            saved = save(root, ledger, body, client, go_id=go_id, token_checked=token_checked, review_records=review_records)
             at_reply.append(len(reads))
             return saved
 
@@ -176,7 +180,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         def fail_first(_owner: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
             started.set()
             if not release.wait(5):
-                raise change_page.UnconfirmedSend("The action response did not arrive first.")
+                raise AssertionError("The action response did not arrive first.")
             raise OSError("The recipient is offline.")
 
         with (patch.object(change_page, "send_to_staff", side_effect=fail_first) as first_send,
@@ -206,7 +210,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         responses: list[tuple[int, bytes]] = []
         retry = urlencode({**fields, "action": "retry-words"})
 
+        retry_options: list[tuple[str, ...]] = []
+
         def send_saved(_owner: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
+            retry_options.append(change_page.review_send_options("review:park", _owner))
             started.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
                 raise AssertionError("Concurrent retry did not return.")
@@ -219,7 +226,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 code, payload = self.post(list_page.PAGE_PATH, retry)
                 self.assertEqual(code, 200, payload)
-                self.assertEqual(json.loads(payload)["words_delivery"], "unconfirmed")
+                # The saved failure stays until a send proves delivery, also while the retry runs.
+                self.assertEqual(json.loads(payload)["words_delivery"], "failed")
             finally:
                 release.set()
                 worker.join(TEST_HANG_GUARD_SECS)
@@ -228,6 +236,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(json.loads(payload)["words_delivery"], "delivered")
             self.assertEqual(self.post(list_page.PAGE_PATH, retry), (code, payload))
         self.assertEqual(send.call_args_list, first_send.call_args_list)
+        self.assertIn("--retry-words", retry_options[0])
         self.assertIs(list_records.load(morty.id, item.id).parked_until, list_records.NoTimestamp.UNSET)
 
     def test_list_go_on_the_last_ask_of_a_waiting_item_clears_needs_me_and_sends_the_producer_one_message(self) -> None:
@@ -339,7 +348,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             message = cast(str, initial.call_args.args[2])
             self.assertIn("Nate's words:\nCheck the notes.", message)
             self.assertIn("--next-step", message)
-            with (patch.object(change_page, "send_to_staff") as retry,
+            def resend(person: staff.StaffId, *_args: str, **_options: str) -> change_page.DeliveryOutcome:
+                self.assertIn("--retry-words", change_page.review_send_options("review:go", person))
+                return change_page.DeliveryConfirmed()
+
+            with (patch.object(change_page, "send_to_staff", side_effect=resend) as retry,
                   patch.object(the_list, "give_go", side_effect=AssertionError("Go repeated"))):
                 code, reply = self.post(go_ledger.GO_PATH, body + "&delivery-mode=status")
                 self.assertEqual((code, json.loads(reply)["words_delivery"]), (200, "unconfirmed"))
@@ -352,6 +365,326 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(retry.call_args_list, [initial.call_args])
             self.assertEqual(list_records.load(morty.id, item.id), saved)
         alert.assert_not_called()
+
+    def test_list_timer_limits_each_send_and_continues_after_a_timeout(self) -> None:
+        _ = write_config_fixture(conf.path("send"))
+        settings = conf.read("send")
+        limit = settings.number("delivery_timeout") + settings.number("caller_margin_seconds")
+        morty, first = self.list_keeper_item("First")
+        _, second = self.list_keeper_item("Second")
+        for item in (first, second):
+            _ = the_list.save_feedback(morty.id, item.id, list_records.PageFeedback(uuid4().hex, "Check this."))
+        sent = subprocess.CompletedProcess(["send.py"], 0, "SENT: ok", "")
+        stopped = subprocess.TimeoutExpired("send.py", limit)
+        members = staff.StaffSnapshot((morty,))
+        wire = Mock(side_effect=[stopped, sent, stopped, stopped, stopped, sent])
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch("scripts.message.send.review_copies", return_value=0),
+              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            for count in range(1, 5):
+                self.server.resend_list_words()
+                self.assertEqual(wire.call_count, count + 1)
+                self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit] * (count + 1))
+                self.assertTrue(all("--retry-words" not in call.args[0] for call in wire.call_args_list))
+                if count > 1:
+                    self.assertEqual(wire.call_args_list[count], wire.call_args_list[0])
+                notices = [next(iter(the_list.feedback_requests(list_records.load(morty.id, item.id)).values()))
+                           for item in (first, second)]
+                self.assertCountEqual([(n.state, n.failed_recipients) for n in notices],
+                                      [("pending", (morty.id,)), ("sent", ())])
+                waiting = next(n for n in notices if n.state == "pending")
+                identity = first.id if waiting == notices[0] else second.id
+                source = list_records.folder(morty.id) / f"{identity}.md"
+                key = change_page.review_delivery_key(source, identity, waiting.request)
+                path = self.root / notice_alerts.FOLDER / notice_alerts.filename(key, morty.id)
+                self.assertEqual(notice_alerts.read(path).stops, count)
+                self.assertEqual(alert.call_count, int(count >= delivery_copy_limit()))
+                self.assertIn("Not sent to morty.", list_page.render(self.root).decode())
+            recovered = self.restart_and_recover_all(Mock(return_value=change_page.DeliveryUnconfirmed(held=True)))
+            self.assertEqual(len(recovered), 1)
+            self.assertIn("Not sent to morty.", list_page.render(self.root).decode())
+            list_page.recover_notices(self.root, startup=True)
+            self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit] * 5 + [None])
+            self.assertEqual(wire.call_args_list[-1].args, wire.call_args_list[0].args)
+            alert.assert_called_once()
+            for item in (first, second):
+                notice, = the_list.feedback_requests(list_records.load(morty.id, item.id)).values()
+                self.assertEqual((notice.state, notice.failed_recipients), ("sent", ()))
+            self.assertFalse(list((self.root / notice_alerts.FOLDER).glob("*.json")))
+
+    def test_list_copy_limit_survives_restart_until_the_postmaster_confirms_delivery(self) -> None:
+        # The sender issues the failure notice when its three copies have no receipt.
+        held = subprocess.CompletedProcess(["send.py"], 0, "KEPT: waiting for a receipt", "")
+        self.check_list_restart_after_failure(held, page_alerts=0)
+
+    def test_list_refusal_alerts_once_before_restart(self) -> None:
+        failed = subprocess.CompletedProcess(["send.py"], 3, "FAILED: offline", "")
+        self.check_list_restart_after_failure(failed, page_alerts=1)
+
+    def check_list_restart_after_failure(self, initial: subprocess.CompletedProcess[str], *, page_alerts: int) -> None:
+        _ = write_config_fixture(conf.path("send"))
+        morty, item = self.list_keeper_item("Check the copy limit")
+        request = uuid4().hex
+        _ = the_list.save_feedback(morty.id, item.id, list_records.PageFeedback(request, "Check this."))
+        lost = subprocess.CompletedProcess(["send.py"], 6, "RETRY: no copy left\nSEND_NOT_ARRIVED: copy limit", "")
+        arrived = subprocess.CompletedProcess(["send.py"], 0, "SKIPPED: postmaster confirmed delivery of entry fixture", "")
+        members = staff.StaffSnapshot((morty,))
+        wire = Mock(side_effect=[initial, initial, initial, lost, lost, arrived])
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(staff, "authority_snapshot", return_value=members),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
+              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+            for step in range(5):
+                self.server.resend_list_words()
+                notice = the_list.feedback_requests(list_records.load(morty.id, item.id))[request]
+                self.assertEqual(notice.state, "alerted" if page_alerts else "pending")
+                self.assertEqual(notice.failed_recipients, (morty.id,) if page_alerts or step >= 3 else ())
+            self.assertEqual(wire.call_count, 5)
+            sent = self.restart_and_recover_all(Mock(return_value=change_page.DeliveryUnconfirmed(
+                held=True, not_arrived="copy limit")))
+            self.assertEqual(len(sent), 1)
+            self.assertIn("Not sent to morty.", list_page.render(self.root).decode())
+            self.server.resend_list_words()
+            self.assertEqual(wire.call_count, 6)
+            self.assertEqual(alert.call_count, page_alerts)
+            self.assertNotIn("Not sent to morty.", list_page.render(self.root).decode())
+            self.assertEqual(the_list.feedback_requests(list_records.load(morty.id, item.id))[request].state, "sent")
+
+    def test_timer_checks_saved_copies_after_the_owner_leaves(self) -> None:
+        for early in (True, False):
+            with self.subTest(receipt_before_departure=early):
+                self.check_former_owner(early)
+
+    def check_former_owner(self, early: bool) -> None:
+        from scripts.message import send, sessions
+        from scripts.message.send_test_support import relay_transcript
+
+        morty, unit, item, _, body = self.go_fixture()
+        go, _ = list_page.save_go(self.root, self.root, body, "192.0.2.2")
+        go_ledger.mark_sent(self.root, go, [morty.id], set())
+        request = uuid4().hex
+        start = f"list-follower:{morty.id}:{item.id}:{uuid4().hex}"
+        for identity in (request, start):
+            _ = the_list.save_feedback(morty.id, item.id, list_records.PageFeedback(
+                identity, "Read the note.", action="tell" if identity == request else "follower-start",
+                recipient=unit.id, typed_words=identity == request, recipient_names=((unit.id, unit.name),)))
+        source = list_records.folder(morty.id) / f"{item.id}.md"
+        history = self.root / "session.jsonl"
+        at = datetime.now(timezone.utc)
+        _ = history.write_text(relay_transcript("Other words", at))
+        keys: send.KeyStates = {}
+        files: list[Path] = []
+        lines: list[str] = []
+        for identity in (request, go, start):
+            key = start if identity == start else change_page.review_delivery_key(source, item.id, identity)
+            files.append(self.root / notice_alerts.FOLDER / notice_alerts.filename(key, unit.id))
+            tag = uuid4().hex
+            text = "Read the note. · Delivery ID: " + tag
+            lines.append(relay_transcript(text, at + timedelta(seconds=1)))
+            proof = send.RelayTranscriptReceipt(session=unit.current_session, text="", sent_at=at.isoformat(),
+                                                delivery_id=tag, body_sha256=send.text_hash(text))
+            if identity == request:
+                keys[key] = {"last": {}, "review_receipts": {unit.id: [proof]}}
+            elif identity == go:
+                keys[key] = {"last": {}, "review_notices": {send.staff_queue_key(unit.id): tag}}
+                keys["kept-attempt:" + tag] = {"last": {}, "kept_receipts": [proof]}
+            else:
+                keys[key] = {"last": {}, "missed_reviews": {unit.id: send.MissedReview(
+                    reason="copy limit", queued_at=at.isoformat(), mailbox="session:" + unit.current_session,
+                    receipts=[proof], copies_exhausted=True)}}
+
+        members = staff.StaffSnapshot((morty,))
+        with (patch.object(send, "STATE", self.root / "messages"),
+              patch.object(staff, "snapshot", return_value=members),
+              patch.object(staff, "authority_snapshot", return_value=members),
+              patch.object(sessions, "transcript_locations", return_value=[history]),
+              patch.object(send, "read_key_states", wraps=send.read_key_states) as reads,
+              patch.object(send, "relay_body_received", wraps=send.relay_body_received) as scans,
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alerts,
+              patch.object(change_page, "send_to_staff") as transport):
+            send.STATE.mkdir(exist_ok=True)
+            send.write_key_states(keys)
+            for _ in range(0 if early else 2):
+                self.server.resend_list_words()
+                self.assertEqual((reads.call_count, scans.call_count), (1, 3))
+                self.assertEqual(alerts.call_count, 3)
+                self.assertTrue(all(path.exists() for path in files))
+                self.assertIn(f"Not sent to {unit.name}.", list_page.render(self.root).decode())
+                self.assertFalse(go_ledger.read(self.root, go)["sent"][unit.id])
+            _ = history.write_text("".join(lines))
+            self.server.resend_list_words()
+            self.assertEqual(alerts.call_count, 0 if early else 3)
+            self.assertFalse(any(path.exists() for path in files))
+            self.assertNotIn(f"Not sent to {unit.name}.", list_page.render(self.root).decode())
+            self.assertTrue(go_ledger.read(self.root, go)["sent"][unit.id])
+            notices = the_list.feedback_requests(list_records.load(morty.id, item.id))
+            self.assertEqual(notices[request].state, "sent")
+            self.assertNotIn(start, notices)
+            transport.assert_not_called()
+
+    def test_twenty_saved_notices_share_one_transcript_read_before_list_admission(self) -> None:
+        from scripts.production import worker_admission
+        from scripts.message import send, waiting_notice
+        from scripts.message.send_test_support import relay_transcript
+
+        _ = write_config_fixture(conf.path("send"))
+        morty, unit, _, _, body = self.go_fixture()
+        morty = replace(morty, launch_folder=staff.SessionLaunchFolder(send.machine(), self.root))
+        members = staff.StaffSnapshot((morty, unit))
+        state = self.root / "messages"
+        (state / "queue").mkdir(parents=True)
+        path = self.root / "history.jsonl"
+        at = datetime.now(timezone.utc)
+        stamp = at.isoformat()
+        session_mailbox = "session:" + morty.current_session
+        staff_mailbox = send.staff_queue_key(morty.id)
+        keys: send.KeyStates = {}
+        rows: list[str] = []
+        _ = path.write_text(relay_transcript("other", at))
+        with (patch.object(send, "STATE", state), patch.object(staff, "snapshot", return_value=members),
+              patch.object(staff, "authority_snapshot", return_value=members),
+              patch.object(waiting_notice, "paths_for", return_value={morty.current_session: {path}})):
+            _, item = self.list_keeper_item("Check the timer")
+            first = uuid4().hex
+            _ = the_list.save_feedback(morty.id, item.id, list_records.PageFeedback(first, "Send first."))
+            source = list_records.folder(morty.id) / f"{item.id}.md"
+            first_key = change_page.review_delivery_key(source, item.id, first)
+            for index in range(20):
+                mailbox = staff_mailbox if index == 1 else session_mailbox
+                request = uuid4().hex
+                words = f"Check notice {index}"
+                ended = index >= 10
+                feedback = list_records.PageFeedback(request, words, failed_recipients=(morty.id,) if ended else ())
+                _ = the_list.save_feedback(morty.id, item.id, feedback)
+                words = f"List page: nate's words for item {item.number}\n{words}"
+                key = change_page.review_delivery_key(list_records.folder(morty.id) / f"{item.id}.md", item.id, request)
+                receipt = send.RelayTranscriptReceipt(session=morty.current_session, text="", sent_at=stamp,
+                    delivery_id=request, body_sha256=send.text_hash(words + " · Delivery ID: " + request))
+                record = send.KeyState(last={morty.id: stamp, mailbox: stamp}, review_notices={morty.id: request})
+                keys[key] = record
+                if ended:
+                    record["missed_reviews"] = {morty.id: send.MissedReview(mailbox=mailbox, queued_at=stamp,
+                        reason="Delivery copy limit reached.", copies_exhausted=True, receipts=[receipt])}
+                else:
+                    for slot in (morty.id, mailbox):
+                        send.save_key_handoff(record, slot, stamp, send_result.HandoffWait.QUEUED, send.text_hash(words))
+                    if index >= 2:
+                        keys["kept-attempt:" + request] = {"last": {}, "delivery_copies": {mailbox: 1},
+                                                           "kept_receipts": [receipt]}
+                    rows.append(json.dumps({"from": "List", "to": mailbox, "key": key, "time": stamp, "text": words,
+                        "reason": "waiting", "summary": words, "review_recipient": morty.id, "stable_recipient": mailbox,
+                        "review_notice": request, "kept_id": request, "kept_after_busy": True,
+                        "recipient_session": morty.current_session, "kept_notice_at": at.timestamp() + 900}))
+            send.write_key_states(keys)
+            _ = send.queue_path(staff_mailbox).write_text(rows.pop(1) + "\n")
+            _ = send.queue_path("session-" + morty.current_session).write_text("\n".join(rows) + "\n")
+            first_row = cast(dict[str, str], json.loads(rows[0]))
+            reader = waiting_notice.ReceiptReader()
+            reader.requested.add(first_row["key"])
+            with patch.object(waiting_notice, "paths_for", side_effect=AssertionError("No copy needs a transcript")):
+                self.assertIn((first_row["key"], morty.id), reader.prepare().waits)
+            attempt = "kept-attempt:" + first_row["review_notice"]
+            keys[attempt] = {"last": {}, "delivery_copies": {session_mailbox: 1}}
+            send.write_key_states(keys)
+            reader.requested.add(first_row["key"])
+            self.assertFalse(reader.prepare().waits)
+            del keys[attempt]
+            send.write_key_states(keys)
+            held = subprocess.CompletedProcess(["send.py"], 0, "KEPT: waiting", "")
+            wire = Mock(return_value=held)
+            with (patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire)),
+                  patch.object(worker_admission, "transcript_record", wraps=worker_admission.transcript_record) as decode):
+                # The first round learns the keys. Each later start replaces the key file.
+                self.server.resend_list_words()
+                self.assertEqual(wire.call_count, 21)
+                self.assertEqual(decode.call_count, 0)
+                first_command = cast(list[str], wire.call_args_list[0].args[0])
+                self.assertEqual(first_command[first_command.index("--key") + 1], first_key)
+                wire.reset_mock()
+
+                def publish(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                    self.assertEqual(command[command.index("--key") + 1], first_key)
+                    send.write_key_states(keys)
+                    return held
+
+                wire.side_effect = publish
+                for _ in range(2):
+                    self.server.resend_list_words()
+                    self.assertEqual(wire.call_count, 1)
+                    self.assertEqual(decode.call_count, 1)
+                    wire.reset_mock()
+                wire.side_effect = None
+                wire.return_value = subprocess.CompletedProcess(["send.py"], 0, "SENT: ok", "")
+                self.server.resend_list_words()
+                self.assertEqual(wire.call_count, 1)
+                wire.reset_mock()
+                wire.return_value = held
+                self.server.resend_list_words()
+                self.assertEqual(decode.call_count, 1)
+                self.server.resend_list_words()
+                self.assertEqual(decode.call_count, 1)
+                self.assertEqual(wire.call_count, 0)
+                with patch.object(send, "now", return_value=at + timedelta(minutes=15)):
+                    self.server.resend_list_words()
+                self.assertEqual(wire.call_count, 10)
+                wire.reset_mock()
+                with change_page.retry_saved_words():
+                    self.server.resend_list_words()
+                self.assertEqual(wire.call_count, 20)
+                wire.reset_mock()
+                with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((
+                        replace(morty, current_session=staff.StaffId("new-session")), unit))):
+                    self.server.resend_list_words()
+                self.assertEqual(wire.call_count, 20)
+
+            entered = threading.Event()
+            release = threading.Event()
+            scan = waiting_notice.scan
+
+            def hold(source: Path, receipts: list[send.RelayTranscriptReceipt],
+                     previous: waiting_notice.CheckedTranscript | None, matches: set[str],
+                     checkpoint: Callable[[], None]) -> waiting_notice.CheckedTranscript:
+                entered.set()
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                return scan(source, receipts, previous, matches, checkpoint)
+
+            with (patch.object(waiting_notice, "scan", side_effect=hold), ThreadPoolExecutor(1) as pool,
+                  patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+                timer = pool.submit(self.server.resend_list_words)
+                try:
+                    self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                    self.assertEqual(self.post_go(body)[0], 200)
+                    _ = the_list.save_title(morty.id, item.id, uuid4().hex, item.title, "Edited")
+                finally:
+                    release.set()
+                timer.result()
+
+    def test_list_timer_releases_admission_before_the_next_item(self) -> None:
+        morty, first = self.list_keeper_item("First")
+        _, second = self.list_keeper_item("Second")
+        for item in (first, second):
+            _ = the_list.save_feedback(morty.id, item.id, list_records.PageFeedback(uuid4().hex, "Check this."))
+        events: list[str] = []
+
+        @contextmanager
+        def operation(*, wait: bool) -> Generator[list_admission.Admission]:
+            self.assertFalse(wait)
+            if events:
+                events.append("stopped")
+                yield list_admission.Admission.STOPPED
+                return
+            events.append("enter")
+            yield list_admission.Admission.ADMITTED
+            events.append("release")
+
+        def deliver(_notice: list_page.ListFeedbackDelivery) -> None:
+            events.append("send")
+
+        with (patch.object(self.server, "list_operation", side_effect=operation),
+              patch.object(self.server, "deliver_list_notice", side_effect=deliver)):
+            self.server.resend_list_words()
+        self.assertEqual(events, ["enter", "send", "release", "stopped"])
 
     def test_server_restart_resends_pending_park_and_go_words(self) -> None:
         morty, _unit, go_item, _ask, body = self.go_fixture(waiting=True)
@@ -380,19 +713,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         finished = threading.Event()
         recover = list_page.recover_pending
 
-        def finish_recovery(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object],
-                            stopping: Callable[[], bool]) -> None:
-            try:
-                recover(ledger, send_notice=send_notice, stopping=stopping)
-            finally:
-                finished.set()
-
         with (patch.object(change_page, "send_to_staff", return_value=None) as send,
               patch.object(change_page, "alert_delivery_failures") as alert,
               patch.object(the_list, "park", side_effect=AssertionError("Park repeated")),
               patch.object(the_list, "give_go", side_effect=AssertionError("Go repeated")),
-              patch.object(list_page, "recover_pending", side_effect=finish_recovery),
-              serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted):
+              patch.object(list_page, "recover_pending", side_effect=set_at_end(recover, finished)),
+              self.restarted_server() as restarted):
             self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(restarted.store_folder, self.root)
             list_page.recover_goes(self.root)
@@ -434,12 +760,29 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(go_ledger.read(self.root, entry.stem)["client"], client)
                 self.assertFalse(list_records.load(morty.id, item.id).asks[0].is_open)
 
+    def check_held_go_failure(self, body: str, reason: str) -> None:
+        failures: list[send_hold.HeldResponse] = []
+        defer = send_hold.DirectSave.defer_reply
+
+        def record(save: send_hold.DirectSave, response: send_hold.HeldResponse) -> bool:
+            failures.append(response)
+            return defer(save, response)
+
+        with (patch.object(send_hold.DirectSave, "defer_reply", record),
+              patch.object(send_hold, "result_wait", return_value=0)):
+            code, marker, reply = self.held_http("POST", go_ledger.GO_PATH, body.encode(),
+                                                headers={"Content-Type": "application/x-www-form-urlencoded"})
+        failure, = failures
+        self.assertEqual((failure.status, json.loads(failure.body)), (503, {"reason": reason}))
+        self.assertEqual((code, marker), (202, "held"), reply)
+        self.assertIn(reply["hold"], self.server.send_holds.open_saves())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+
     def test_list_go_removes_the_ledger_record_when_the_list_save_fails(self) -> None:
         morty, _unit, item, _ask, body = self.go_fixture()
         with (patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")),
               patch.object(change_page, "send_to_staff") as delivery):
-            code, reply = self.post(go_ledger.GO_PATH, body)
-        self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]), (503, "The Go could not be saved. Try again."))
+            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
         delivery.assert_not_called()
         self.assertEqual(self.go_ledger_records(), [])
         self.assertEqual(list_records.load(morty.id, item.id), item)
@@ -455,10 +798,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             return load(keeper, identity)
         with (patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")),
               patch.object(list_records, "load", side_effect=load_fails_after_the_click_read)):
-            code, reply, _delivery = self.post_go(body)
-        self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]), (503, "The Go could not be saved. Try again."))
-        # The server stops before it repeats the failed Go, so only the next start reads the record.
-        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
+        # An older server stored no save beside this record, so the next start has only the record.
+        shutil.rmtree(self.root / send_hold.HOLD_FOLDER)
         kept, = self.go_ledger_records()
         self.assertTrue(load(morty.id, item.id).asks[0].is_open)
         self.assertEqual(go_ledger.check(self.root, kept.stem, unit.id),
@@ -469,6 +811,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(self.restart_and_recover_goes(), [])
         self.assertEqual(self.go_ledger_records(), [])
         self.assertEqual(load(morty.id, item.id).asks, (ask,))
+
+    def test_server_start_finishes_a_stored_go_one_time(self) -> None:
+        morty, unit, item, _ask, body = self.go_fixture()
+        with patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")):
+            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
+        self.assertTrue(list_records.load(morty.id, item.id).asks[0].is_open)
+        self.assertEqual(sorted(self.restart_and_recover_goes()), sorted([unit.id, morty.id]))
+        entry, = self.go_ledger_records()
+        given = list_records.load(morty.id, item.id).asks[0]
+        self.assertEqual((given.is_open, given.go_id), (False, entry.stem))
+        self.assertEqual(self.restart_and_recover_goes(), [])
 
     def test_list_go_logs_a_failed_send_once_and_server_start_sends_only_unsent(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture()
@@ -535,9 +888,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                  why="It needs nate.", config=False, requester=morty.id, source="morty")
         token = list_page.signed_token(list_page.form_secret(self.root), morty.id, item.id, go_ledger.token_prefix(other.ask_id))
         body = urlencode({"keeper": morty.id, "id": item.id, "ask": other.ask_id, "token": token, "page": "page"})
-        with patch.object(the_list, "_save", side_effect=atomic_file.AtomicDurabilityUnconfirmed("The write failed.")):
-            code, _reply, delivery = self.post_go(body)
-        self.assertEqual(code, 503)
+        with (patch.object(the_list, "_save", side_effect=atomic_file.AtomicDurabilityUnconfirmed("The write failed.")),
+              patch.object(change_page, "send_to_staff") as delivery):
+            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
         delivery.assert_not_called()
         self.assertEqual(self.go_ledger_records(), [entry])
         self.assertTrue(list_records.load(morty.id, item.id).asks[1].is_open)
@@ -557,10 +910,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 raise OSError("The read failed.")
             return load(keeper, identity)
         with (patch.object(the_list, "_save", side_effect=save_then_fail),
-              patch.object(list_records, "load", side_effect=load_fails_after_save)):
-            code, reply, delivery = self.post_go(body)
-        self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]),
-                         (503, "The Go is saved. It is sent at the next server start."))
+              patch.object(list_records, "load", side_effect=load_fails_after_save),
+              patch.object(change_page, "send_to_staff") as delivery):
+            self.check_held_go_failure(body, "The Go is saved. The server sends it again until it arrives.")
         delivery.assert_not_called()
         entry, = self.go_ledger_records()
         closed = list_records.load(morty.id, item.id).asks[0]
@@ -598,7 +950,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         child = textwrap.dedent("""
             import json, sys
             from pathlib import Path
-            from unittest.mock import patch
+            from unittest.mock import Mock, patch
             from scripts.lib import file_lock
             from scripts.review_links import go_ledger
             root = Path(sys.argv[1])
@@ -756,13 +1108,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             before = [list_records.load(keeper.id, item.id) for item in (source, target)]
             endpoint = f"{send_hold.HOLD_PATH}/{empty['hold']}"
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            status, _, refused = self.held_http("GET", endpoint)
+            status, _, refused = self.held_result(endpoint)
             self.assertEqual((status, refused.get("reason")), (400, "Use the Sequence shown on this page."), refused)
             self.assertEqual([list_records.load(keeper.id, item.id) for item in (source, target)], before)
             endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
             self.assertCountEqual(self.hold_states(), ["joined", "pending", "released"])
             self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
-            self.assertEqual(self.held_http("GET", endpoint)[2].get("hold_state"), "undone")
+            self.assertEqual(self.held_result(endpoint)[2].get("hold_state"), "undone")
             self.assertCountEqual(self.hold_states(), ["joined", "released", "undone"])
         self.assertEqual(the_list.after_numbers(list_records.load(keeper.id, source.id)), (target.number,))
 
@@ -785,7 +1137,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 reopened.recover()
                 status, hold, retried = self.post_sequence_hold(keeper.id, target, target.number, hold_id=joined_request)
                 self.assertEqual((status, hold, retried), (202, "held", {"hold": first["hold"], "seconds": 0}))
-                status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{joined_request}")
+                status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{joined_request}")
                 self.assertEqual((status, result.get("hold_state")), (404, "undone"))
                 self.assertEqual(reopened.sequence_unlinks(), {})
         self.assertEqual(the_list.after_numbers(list_records.load(keeper.id, source.id)), (target.number,))
@@ -805,7 +1157,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual((status, state, joined.get("hold")), (202, "held", first.get("hold")), joined)
             endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertEqual(self.held_result(endpoint)[0], 200)
         saved = list_records.load(keeper.id, after.id)
         self.assertEqual(the_list.after_numbers(saved), ())
         self.assertEqual(saved.related_to, (related.number,))
@@ -826,7 +1178,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertIn("replacement links", str(refused.get("reason")))
             endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertEqual(self.held_result(endpoint)[0], 200)
         self.assertEqual(list_records.load(keeper.id, first.id).related_to, (last.number,))
         self.assertEqual(list_records.load(keeper.id, last.id).related_to, ())
 
@@ -869,7 +1221,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             finally:
                 finish.set()
                 _ = self.server.send_holds.undo(unrelated["hold"])
-            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertEqual(self.held_result(endpoint)[0], 200)
             self.assertNotIn(f'data-sequence-number="{target.number}"'.encode(), detail(source))
             self.assertTrue(initial.same(self.server.studio_inputs()))
 
@@ -938,12 +1290,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             clock.return_value = expiry
             delivered = threading.Event()
 
-            def finish_delivery(_submission: list_page.ListActionSubmission) -> None:
+            def finish_delivery(_submission: list_page.ListActionSubmission) -> change_page.DeliveryOutcome:
                 delivered.set()
+                return change_page.DeliveryConfirmed()
 
             with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))),
                   patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-                  patch.object(list_page, "deliver", side_effect=finish_delivery) as deliver):
+                  patch.object(list_page, "deliver_with_outcome", side_effect=finish_delivery) as deliver):
                 code, response = self.post(list_page.PAGE_PATH, body)
                 self.assertEqual(code, 200)
                 self.assertEqual(json.loads(response)["parked"], "false")
@@ -1027,13 +1380,15 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 raise OSError("Fixture directory sync failed after replacement.")
             sync_folder(path)
 
-        def finish_delivery(_delivery: list_page.ListFeedbackDelivery | change_page.NoMessageDelivery) -> None:
+        def finish_delivery(_delivery: list_page.ListFeedbackDelivery | change_page.NoMessageDelivery
+                            ) -> change_page.DeliveryOutcome:
             delivered.set()
+            return change_page.DeliveryConfirmed()
 
         with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(atomic_file, "sync_folder", side_effect=fail_list_sync),
-              patch.object(list_page, "deliver", side_effect=finish_delivery) as deliver):
+              patch.object(list_page, "deliver_with_outcome", side_effect=finish_delivery) as deliver):
             code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
             saved = list_records.load(morty.id, item.id)
             self.assertEqual(saved.state, list_records.ItemState.CLOSED)
@@ -1333,6 +1688,39 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
                 self.assertEqual(status.request_attempts, {})
 
+    def test_list_resend_starts_when_due_and_skips_an_active_send(self) -> None:
+        keeper = self.configure_list_keeper().id
+        item = the_list.add(keeper, "Check the queue", owner=keeper, source="nate", changes={})
+        _ = the_list.save_feedback(keeper, item.id, list_records.PageFeedback("tell", "Check the queue."))
+        sending, release = threading.Event(), threading.Event()
+
+        def send(*_args: object, **_options: object) -> None:
+            sending.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        def tick() -> None:
+            self.server.next_code_check = 0
+            serve.ReviewLinksServer.service_actions(self.server)
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              patch.object(serve, "loaded_module_stamps", return_value={})):
+            tick()
+            self.assertIsNone(self.server.list_words_resend)
+            self.server.next_list_words_resend = 0
+            tick()
+            thread = self.server.list_words_resend
+            assert thread is not None
+            try:
+                self.assertTrue(sending.wait(TEST_HANG_GUARD_SECS))
+                self.server.next_list_words_resend = 0
+                tick()
+                self.assertIs(self.server.list_words_resend, thread)
+            finally:
+                release.set()
+                thread.join(TEST_HANG_GUARD_SECS)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(the_list.feedback_requests(list_records.load(keeper, item.id))["tell"].state, "sent")
+
     def test_the_server_sends_a_failed_list_question_again(self) -> None:
         keeper = self.configure_list_keeper().id
         item = the_list.add(keeper, "Check the queue", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
@@ -1341,11 +1729,15 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         pending = list_question_delivery.ask_question(keeper, item.id, request, status)
         assert isinstance(pending, change_page.PageQuestionSend)
         refused = question_outcome("refused", "producer offline")
-        with (patch.object(change_page, "send_question", side_effect=[refused, refused, question_outcome()]) as send,
-              patch.object(status, "alert_studio_failure"), redirect_stderr(StringIO()),
+        ended = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("retry", "waiting", "", not_arrived="limit"))
+        with (patch.object(change_page, "send_question", side_effect=[(ended, "limit"), refused, refused, question_outcome()]) as send,
+              patch.object(status, "alert_studio_failure") as alert, redirect_stderr(StringIO()),
               patch.object(serve, "loaded_module_stamps", return_value={})):
             change_page.deliver(pending, status)
-            for _ in range(2):
+            alert.assert_not_called()
+            self.assertEqual(change_page.read_question_attempt(status.path(pending.page, pending.row)).state,
+                             delivery_state.QuestionSendState.UNKNOWN)
+            for _ in range(3):
                 self.server.next_code_check = 0
                 self.server.next_question_resend = 0
                 serve.ReviewLinksServer.service_actions(self.server)
@@ -1355,7 +1747,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertFalse(thread.is_alive())
         saved = change_page.read_question_attempt(status.path(pending.page, pending.row))
         self.assertEqual(saved.state, delivery_state.QuestionSendState.SENT)
-        self.assertEqual([call.args for call in send.call_args_list], [(keeper, saved.message, saved.message_id)] * 3)
+        self.assertEqual([call.args for call in send.call_args_list], [(keeper, saved.message, saved.message_id)] * 4)
 
     def test_list_question_claim_failure_and_explicit_new_ask(self) -> None:
         keeper = self.configure_list_keeper().id
@@ -1476,17 +1868,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         fields = {"keeper": morty.id, "id": item.id, "request": request, "words": words, "until": "",
                   "token": list_page.request_token(self.root, morty.id, item.id, request), "action": "question"}
         finished = threading.Event()
-        real_deliver = list_page.deliver
+        real_deliver = list_page.deliver_with_outcome
 
-        def deliver(submission: list_page.ListActionSubmission) -> None:
+        def deliver(submission: list_page.ListActionSubmission) -> change_page.DeliveryOutcome:
             try:
-                real_deliver(submission)
+                return real_deliver(submission)
             finally:
                 finished.set()
 
         with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(list_page, "deliver", side_effect=deliver),
+              patch.object(list_page, "deliver_with_outcome", side_effect=deliver),
               patch.object(change_page, "send_question", return_value=question_outcome()) as send):
             self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(fields))[0], 200)
             self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS), "List question delivery did not finish.")
@@ -1503,21 +1895,21 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         fields = {"keeper": morty.id, "id": item.id, "request": request, "words": words, "until": "",
                   "token": list_page.request_token(self.root, morty.id, item.id, request), "action": "question"}
         finished = threading.Event()
-        real_deliver = list_page.deliver
+        real_deliver = list_page.deliver_with_outcome
         messages: list[str] = []
 
-        def deliver(submission: list_page.ListActionSubmission) -> None:
+        def deliver(submission: list_page.ListActionSubmission) -> change_page.DeliveryOutcome:
             try:
                 if isinstance(submission, list_page.ListQuestionDelivery):
                     messages.append(submission.delivery.message)
-                real_deliver(submission)
+                return real_deliver(submission)
             finally:
                 finished.set()
 
         with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty, team))),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(list_page, "counts_strip", return_value=""),
-              patch.object(list_page, "deliver", side_effect=deliver),
+              patch.object(list_page, "deliver_with_outcome", side_effect=deliver),
               patch.object(change_page, "send_to_staff", return_value=None) as alert,
               patch.object(change_page, "send_question", return_value=question_outcome("refused", "Producer offline")) as send):
             code, response = self.post(list_page.PAGE_PATH, urlencode(fields))

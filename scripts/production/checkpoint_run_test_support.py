@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
-from typing import ClassVar, NamedTuple, TextIO, cast, final, override
+from typing import ClassVar, NamedTuple, NoReturn, TextIO, cast, final, override
 from unittest import mock
 from unittest.mock import Mock, patch
 import argparse
@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import unittest
 import zoneinfo
 
@@ -53,8 +54,8 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import process_table, session_records, session_send, sessions
 from scripts.production import (
-    bump_gate, change_review, change_routing, checkpoint_gate, checkpoint_merge_test_support, fast_track, gate, land_queue,
-    delivery_store, land_runs, list_records, merge_bisect, merge_checkpoint, merge_group_record, merge_records,
+    after_merge_gate, change_review, change_routing, checkpoint_gate, checkpoint_merge_test_support, fast_track, gate, land_queue,
+    delivery_store, item_changes, land_runs, list_records, merge_bisect, merge_checkpoint, merge_group_record, merge_records,
     production_doc, record_store, showrunners, staff, the_list, unit_lookup,
 )
 from scripts.review_links import image_store
@@ -83,9 +84,9 @@ _PUBLISHER_BINDINGS = tuple((module, cast(dict[str, object], vars(module).copy()
     delivery_store, image_store, conf, conf_reads, file_lock, main_push_lock, build_folders, the_list, process_table,
     folder_publication, runtime_names, land_queue, pane_record,
 ))
-_BUMP_GATE = [merge_checkpoint.PYTHON, str(Path(bump_gate.__file__).resolve()), "--record"]
+_AFTER_MERGE_GATE = [merge_checkpoint.PYTHON, str(Path(after_merge_gate.__file__).resolve()), "--record"]
 _GATE_BINDINGS = tuple((module, cast(dict[str, object], vars(module).copy())) for module in (
-    bump_gate, copies, copy_record, gate, first_step, admission_records, queue_place, step_estimator,
+    after_merge_gate, copies, copy_record, gate, first_step, admission_records, queue_place, step_estimator,
     merge_bisect, land_runs, sessions, session_records, session_send,
 ))
 # Both functools.cache and functools.lru_cache use this wrapper.
@@ -140,7 +141,8 @@ def _reset_publisher() -> None:
         (change_review, ("_COMMON_DIRS", "_MAIN_TIPS", "_MAIN_COMMITS")),
         (conf, ("_repository_fixtures", "_reported_bad_edits")),
         (record_store, ("_history_cache", "_question_encoding")),
-        (list_records, ("_decoded_items",)),
+        (list_records, ("_decoded_items", "_kept_items")),
+        (item_changes, ("_kept_changes",)),
         (the_list, ("feedback_claims", "_projection_rejections", "_decoded_projections", "_after_indexes")),
         (staff, ("_PARSED", "_staff_lock_exports")),
         (main_push_lock, ("_HELD_LOCKS",)),
@@ -183,7 +185,7 @@ _fork_gate = ContextVar("fork_gate", default=False)
 
 
 @contextmanager
-def forked_bump_gate() -> Generator[None]:
+def forked_after_merge_gate() -> Generator[None]:
     token = _fork_gate.set(True)
     try:
         yield
@@ -191,7 +193,8 @@ def forked_bump_gate() -> Generator[None]:
         _fork_gate.reset(token)
 
 
-def _bump_gate_child() -> int:
+def _run_as_program(main: Callable[[], int]) -> int:
+    """Start from the production functions, with no saved reads of the parent process."""
     _reset_publisher()
     _restore_bindings(_GATE_BINDINGS)
     for module, name in (
@@ -201,29 +204,72 @@ def _bump_gate_child() -> int:
     ):
         cast(dict[object, object] | set[object], vars(module)[name]).clear()
     with production_paths(os.environ):
-        # The parent still holds the record lock. A fresh context makes the gate take its own lock.
-        return Context().run(bump_gate.main)
+        # The parent can hold a lock. A fresh context makes the program take its own lock.
+        return Context().run(main)
 
 
-def fork_bump_gate(record: Path, environment: Mapping[str, str], folder: Path, output: TextIO) -> ForkedCheck:
+def _after_merge_gate_child() -> int:
+    return _run_as_program(after_merge_gate.main)
+
+
+def _checkpoint_child() -> int:
+    return _run_as_program(merge_checkpoint.main)
+
+
+def _reloading_checkpoint() -> int:
+    """Keep the process of a group reload, with its locks and arguments, but not a second import of its modules."""
+    def replace_image(executable: str, arguments: Sequence[str]) -> NoReturn:
+        program = [sys.executable, "-I", "-B", merge_checkpoint.__file__]
+        assert [executable, *arguments[1:len(program)]] == program, arguments
+        status = 1
+        try:
+            sys.argv = [*arguments[len(program) - 1:]]
+            status = _run_as_program(_reloading_checkpoint)
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            _ = sys.stdout.flush()
+            _ = sys.stderr.flush()
+            # The replaced program never continues, so none of its cleanup can run.
+            os._exit(status)
+
+    with patch.object(os, "execv", replace_image), \
+            patch.object(merge_checkpoint, "subprocess", _CheckpointProcesses()):
+        return merge_checkpoint.main()
+
+
+def _reloading_checkpoint_child() -> int:
+    return _run_as_program(_reloading_checkpoint)
+
+
+def fork_checkpoint(arguments: Sequence[str], environment: Mapping[str, str],
+                    folder: Path, *, fork_programs: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run the checkpoint in its own process that a signal can end, without a second import of its modules.
+
+    With fork_programs, a group reload and the publisher also run without a second import."""
+    return forked_main(_reloading_checkpoint_child if fork_programs else _checkpoint_child,
+                       [merge_checkpoint.__file__, *arguments], environment, folder, timeout=TEST_HANG_GUARD_SECS)
+
+
+def fork_after_merge_gate(record: Path, environment: Mapping[str, str], folder: Path, output: TextIO) -> ForkedCheck:
     with open(os.devnull) as empty:
         streams = GroupStreams(empty, output, output, (), start_new_session=True)
-        leader = forked_main(_bump_gate_child, [*_BUMP_GATE[1:], str(record)], environment, folder, group=streams)
+        leader = forked_main(_after_merge_gate_child, [*_AFTER_MERGE_GATE[1:], str(record)], environment, folder, group=streams)
     return ForkedCheck(leader.pid, leader.args)
 
 
 class _CheckpointProcesses:
-    """Fork the ordinary publisher and the bump gates that the case selects."""
+    """Fork the ordinary publisher and the after-merge gates that the case selects."""
 
     def __getattr__(self, name: str) -> object:
         return cast(object, getattr(subprocess, name))
 
     @staticmethod
     def Popen(command: list[str], **options: object) -> object:
-        if _fork_gate.get() and len(command) == 4 and command[:3] == _BUMP_GATE:
+        if _fork_gate.get() and len(command) == 4 and command[:3] == _AFTER_MERGE_GATE:
             assert options["start_new_session"] is True
             assert options["stdin"] == subprocess.DEVNULL and options["stderr"] == subprocess.STDOUT
-            return fork_bump_gate(Path(command[3]), cast(Mapping[str, str], options["env"]),
+            return fork_after_merge_gate(Path(command[3]), cast(Mapping[str, str], options["env"]),
                                   cast(Path, options["cwd"]), cast(TextIO, options["stdout"]))
         if command[:len(_PUBLISHER)] != _PUBLISHER:
             return cast(Callable[..., object], subprocess.Popen)(command, **options)

@@ -107,7 +107,7 @@ class UnitEffortTests(unittest.TestCase):
         identities["notes"] = notes.current_session
         fake_unit_host.write(os.environ, units)
         for index, unit in enumerate(units):
-            self.native_target(unit, 991001 + index * 2, 998050 + index,
+            self.native_target(unit, fake_unit_host.FIRST_SHELL + index * 2, 998050 + index,
                                identities.get(unit.session, fixture_runtime_id(unit.session)))
 
     def native_target(self, unit: HostedUnit, shell: int, pid: int, identity: str) -> None:
@@ -216,7 +216,7 @@ class UnitEffortTests(unittest.TestCase):
         _ = responses.write_text(json.dumps(replies))
         unit = HostedUnit("native", "w1:p1", {}, screen("❯ \x1b[2mtry this\x1b[22m"))
         fake_unit_host.write(os.environ, [unit])
-        self.native_target(unit, 991001, 998060, identity)
+        self.native_target(unit, fake_unit_host.FIRST_SHELL, 998060, identity)
         with mock.patch.object(unit_lookup, "every_labeled_session", return_value=unit_lookup.LabeledProductions(
                 {"show": {"native": marked}})):
             code, out, err = self.run_main("high")

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory, short_socket_directory
 from scripts.message import codex_daemon
 from scripts.production import fake_unit_host
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -31,9 +31,7 @@ class CodexDaemonTests(unittest.TestCase):
     def setUp(self) -> None:
         with (tempfile.TemporaryDirectory() as configuration,
               mock.patch.dict(os.environ, {"CONF_DIR": configuration}, clear=True)):
-            directory = short_socket_directory()
-            self.addCleanup(directory.cleanup)
-            self.root = Path(directory.name)
+            self.root = Path(self.enterContext(shared_socket_directory()))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **fake_unit_host.environment(self.root), "HOME": str(self.root)}, clear=True)))
 
@@ -397,7 +395,7 @@ class CodexDaemonTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_explicit_daemon_socket_timeout_never_falls_back_to_the_process_home(self) -> None:
-        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED))
+        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.ATTACHED))
         for waiting_on in ("initialize", "thread/queue/add"):
             with self.subTest(waiting_on=waiting_on):
                 chosen = self.root / f"{waiting_on.replace('/', '-')}.sock"
@@ -419,7 +417,10 @@ class CodexDaemonTests(unittest.TestCase):
                     result = codex_daemon.queue(codex_daemon.CodexDaemon(chosen.parent.parent, chosen), "thread", "message",
                                                timeout=0.25, before_request=lambda: started.append(waiting_on))
 
-                self.assertEqual(result, codex_daemon.QueueTimedOut(0.25, submitted=waiting_on == "thread/queue/add"))
+                expected = codex_daemon.QueueTimedOut(0.25)
+                if waiting_on == "thread/queue/add":
+                    expected = codex_daemon.QueueTimedOut(0.25, submitted=True, arrival=codex_daemon.ClientPresence.ATTACHED)
+                self.assertEqual(result, expected)
                 self.assertEqual(started, [waiting_on] if waiting_on == "thread/queue/add" else [])
                 run.assert_not_called()
 

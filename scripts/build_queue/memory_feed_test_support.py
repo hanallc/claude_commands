@@ -28,7 +28,7 @@ from scripts.aws_target import aws_cli, gate_dispatch, ledger
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.buildlog import aws_costs, charts, cost_actions, costs, machine_facts, store
 from scripts.build_queue import (
-    admission_client, admission_protocol as wire, memory_feed, person_actions, step_estimator, progress_profile,
+    admission_client, admission_protocol as wire, memory_feed, step_estimator, progress_profile,
     queue_view, queue_snapshot, target_availability,
 )
 from scripts.build_queue.admission_wire import ReservedCloudSlot
@@ -98,21 +98,12 @@ def captured_reading(*, running: tuple[admission_records.RunningStep, ...] = (),
     return gate.queue_read_from(inputs, admission_policy_fixture())
 
 
-def with_queue_priority(reading: admission_records.QueueRead, units: tuple[str, ...] = ("research",)
-                        ) -> admission_records.QueueRead:
-    """Add a private user priority to the reading."""
-    priority = admission_records.QueuePriority(tuple({"kind": "UnitPriorityEntry", "unit": unit, "why": "the user's bump",
-        "set_at": reading.explanation.now, "set_by": "fixture-user"} for unit in units))
-    return replace(reading, explanation=replace(reading.explanation, priority=priority))
-
-
-def queued_reading(reading: admission_records.QueueRead, units: tuple[str, ...]) -> admission_records.QueueRead:
-    """Supply an ordered queue with repeated units and an older normal step."""
+def queued_reading(reading: admission_records.QueueRead) -> admission_records.QueueRead:
+    """Supply an ordered queue with repeated units and an older step."""
     waiting = tuple(admission_records.WaitingStep(200 + index, f"wait-{index}", unit, "nextest",
         f"/fixture/{unit}", 100 - index * 10, admission_records.GIB, admission_records.NeedsMemory(), unit=unit)
         for index, unit in enumerate(("research", "research", "cables", "normal")))
-    current = replace(reading, view=replace(reading.view, waiting=waiting))
-    return with_queue_priority(current, units) if units else current
+    return replace(reading, view=replace(reading.view, waiting=waiting))
 
 
 def report_fixture(*, empty: bool = False) -> charts.PageData:
@@ -261,7 +252,7 @@ class MemoryFeedFixture(unittest.TestCase):
         proc = self.root / "proc"
         proc.mkdir()
         _ = (proc / "meminfo").write_text("SwapTotal: 8388608 kB\nSwapFree: 8388608 kB\n")
-        _ = (self.root / "buildlog.conf").write_text("# whole: 1..\ntop_cost_recent_days=3\n")
+        _ = write_config_fixture(self.root / "buildlog.conf", "top_cost_recent_days=3\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(self.root),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
@@ -396,7 +387,7 @@ class MemoryFeedFixture(unittest.TestCase):
             line = admission_records.QueueMoveLine(f"fixture-{index}", members)
             ordered = [(self.root / str(step.pid), gate.rank_waiter({
                 "pid": step.pid, "since": step.since, "start_time": "wait-start", "need": step.need,
-                "move_id": member.row_id}, admission_records.NormalOrder()))
+                "move_id": member.row_id}))
                 for step, member in zip(steps, members, strict=True)]
             reading = replace(base, view=replace(base.view, waiting=steps, move_line=line), ordered=ordered,
                               explanation=replace(base.explanation, now=base.explanation.now + index))
@@ -1050,25 +1041,6 @@ process.stdout.write(JSON.stringify({
               mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,)))):
             return memory_feed.reading()
 
-    def bump_fixture(self) -> AdmissionFixture:
-        fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
-        fixture.free(0)
-        fixture.hold_starts()
-        fixture.clock.epoch = datetime(2026, 11, 23, 16, 30, tzinfo=UTC).timestamp()
-        request = fixture.request(owner=fixture.fixture_owner(200, "200"))
-        request = replace(request, identity=replace(request.identity, unit="report"))
-        _ = self.enterContext(mock.patch.object(unit_labels, "unit_labels_for",
-            return_value={request.identity.session_id: unit_labels.UnitLabels("report", "fixture-runner", "report")}))
-        _ = fixture.server.handle_request(request)
-        person_actions.save_bump(fixture.state_dir, person_actions.Bump("gone",
-            person_actions.SetBump("departed-step"), "queue", "user", fixture.clock.now(), "urgent"))
-        _ = fixture.server.run_pass()
-        step_key = fixture.server.waiters[request.episode].row.get("move_id", "")
-        assert step_key
-        person_actions.save_bump(fixture.state_dir, person_actions.Bump("waiting",
-            person_actions.SetBump(step_key), "report", "user", fixture.clock.now(), "urgent"))
-        return fixture
-
     def macroute_page(self, *, local_reason: str = "",
                       mac_state: Literal["claim", "hold", "outage", "free", "staging hold", "two holds",
                                          "staging only", "staging second"] = "claim",
@@ -1082,7 +1054,7 @@ process.stdout.write(JSON.stringify({
         from scripts.mac_test import claim_state, eligibility, mac_test
 
         reading = queued_reading(captured_reading(host=admission_records.HostMemory(
-            0, 60 * admission_records.GIB)), ("build", "mend", "direct"))
+            0, 60 * admission_records.GIB)))
         # The Mac fit note reads the claim folder, so the running job has its claim there too.
         record: claim_state.ProcessBoundClaim = {
             "claim_id": "fixture", "episode": "fixture", "attempt": "fixture", "submitting_session": "", "pid": 4242,
@@ -1118,9 +1090,12 @@ process.stdout.write(JSON.stringify({
                                  else placement.AllowedHost())
             destination = placement.PlacementDestination("mac", "mac", "mac", step_scope)
             candidate = placement.CandidateEligibility(destination, eligibility_state)
+            local = placement.PlacementDestination("local", "natedev", "natedev", step_scope)
+            candidates = (candidate,) if mac_only else (
+                placement.CandidateEligibility(local, placement.AllowedHost()), candidate)
             eligible = ("mac",) if mac_only else ("natedev", "mac")
             placed = rows if recorded_scope else rows[:1]
-            rows = tuple(replace(row, placement_candidates=(candidate,), placement_targets=eligible)
+            rows = tuple(replace(row, placement_candidates=candidates, placement_targets=eligible)
                          for row in placed) + rows[len(placed):]
         reading = replace(reading, view=replace(reading.view, waiting=rows))
         hold = targets.Held("fixture owner", "fixture hold", datetime.fromtimestamp(reading.explanation.now - 60, UTC),
@@ -1748,7 +1723,7 @@ process.stdout.write(JSON.stringify({
 
     def tool_split(self, *waiting: int) -> memory_feed.BuildToolRam:
         waiters: list[admission_records.RankedWaiter] = [
-            {"pid": pid, "start_time": str(pid), "need": 1024, "since": 0, "order": admission_records.NormalOrder()}
+            {"pid": pid, "start_time": str(pid), "need": 1024, "since": 0}
             for pid in waiting]
         with (mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root / "runtime")}),
               mock.patch.object(memory_feed, "PROC", self.root / "proc"),

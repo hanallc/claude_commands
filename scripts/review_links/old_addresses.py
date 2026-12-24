@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 from scripts.production import list_settings, staff, the_list
 from scripts.production.list_settings import Family
 from scripts.review_links import (
-    family_routes, page_frame, record_table, review_actions, review_items, review_page,
+    family_routes, for_you, item_links, page_frame, record_table, review_actions, review_items, review_page,
 )
 from scripts.review_links.review_items import ReviewType
 
@@ -150,6 +150,8 @@ def record(root: Path, snapshot: review_page.ReviewSnapshot, fields: Fields, ref
     url = snapshot.filed_item_url(root, key, include_done=True)
     if url and "report" not in parse_qs(urlsplit(url).query):
         return Studio(url)
+    if url := item_links.change_link(key):
+        return Studio(url)
     if key in snapshot.records or review_page.completed_item(root, key, snapshot.members, legacy="") is not None:
         return Card(review_actions.studio_card_url(key))
     return Message("The server could not find this record. Check the link or select the item in Studio.")
@@ -203,6 +205,9 @@ def page_kind(page: str, fields: Fields) -> str:
 def destination(root: Path, page: str, query: str, fragment: str, snapshot: review_page.ReviewSnapshot,
                 moved: set[Family]) -> Result:
     fields = place_fields(query, fragment)
+    if any(for_you.is_action_card(key) for name in (*SELECTION, *LINKS) for key in fields.get(name, [])):
+        # The page opens each action link on the Needs me list.
+        return NoChange()
     kind = page_kind(page, fields)
     if page == "investigations":
         fields["legacy"] = ["investigation"]
