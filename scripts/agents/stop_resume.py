@@ -2008,6 +2008,8 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
         if not isinstance(ended, SwitchStepsOpen):
             return ended
         work_path = path.with_suffix(".work.json")
+        if journal.step in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED):
+            staff.require_delivery_family(row.id, settings.kind)
         if journal.step is ProfileSwitchStep.ROLLBACK_RESERVED:
             claim = _admit_profile_switch(source, request)
             return _recover_profile_source(record, original, settings.kind, operation, path, journal, claim,
@@ -2079,6 +2081,8 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             active = staff.authority_snapshot().by_id(fenced.id)
             if not _matches_profile_source(active, fenced, fenced.current_session):
                 raise ValueError("the fenced source changed before the stop")
+            # The member can take a delivery duty until the fence. A fenced member cannot take one.
+            staff.require_delivery_family(fenced.id, settings.kind)
             if before == "codex":
                 journal = _read_source_queue(fenced, journal)
                 journal.save(path)

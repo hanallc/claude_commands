@@ -7276,7 +7276,14 @@ class DeliveryLock(NamedTuple):
 def delivery_locks(row: StaffRow, *, leaving_for: str = "") -> tuple[DeliveryLock, ...]:
     """The locks of a delivery holder. With a new family, only the locks that forbid it."""
     return tuple(DeliveryLock(row.name, duty) for duty in row.duties
-                 if duty in DELIVERY_FAMILY and leaving_for not in ("assigned", DELIVERY_FAMILY[duty]))
+                 if duty in DELIVERY_FAMILY and leaving_for != DELIVERY_FAMILY[duty])
+
+
+def require_delivery_family(member: StaffId, family: str) -> None:
+    """Refuse a program change that takes a delivery holder off the family of its duty."""
+    row = authority_snapshot().by_id(member)
+    for lock in delivery_locks(row, leaving_for=family) if row is not None else ():
+        raise StaffRefused(lock.refusal)
 
 
 def _require_delivery_holder(row: StaffRow, duty: Duty) -> None:
@@ -7284,6 +7291,8 @@ def _require_delivery_holder(row: StaffRow, duty: Duty) -> None:
     family = DELIVERY_FAMILY.get(duty)
     if family is None:
         return
+    if isinstance(row.ownership, RecordedOwnership) and row.ownership.fenced:
+        raise StaffRefused(f"{row.name} changes its program now. {duty} needs a unit on {family.capitalize()}.")
     actual = _profile_registry().member_family(row)
     if actual != family:
         reason = f"The family of {row.name} is unknown" if actual == "assigned" else f"{row.name} runs on {actual.capitalize()}"

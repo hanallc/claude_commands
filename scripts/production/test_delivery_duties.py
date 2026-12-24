@@ -119,6 +119,7 @@ class DeliveryDutyTests(StaffTestCase):
         self.assertEqual(staff.publish_switch_owner(fenced, target, proof, home=codex_home).home, codex_home)
         changes: tuple[tuple[str, Callable[[], staff.StaffRow]], ...] = (
             ("home", lambda: staff.set_home(free.id, codex_home)),
+            ("unknown home", lambda: staff.set_home(free.id, staff.SessionHome(self.root / "other"))),
             ("session", lambda: staff.update_current_session(
                 free.current_session, staff.native_id(fixture_runtime_id("free-codex")), home=codex_home)),
         )
@@ -132,10 +133,19 @@ class DeliveryDutyTests(StaffTestCase):
         unit, other = self.unit("courier", ".claude3"), self.unit("other")
         _ = staff.move_duty(CLAUDE, unit.id)
         path = staff.record_path()
-        _ = path.write_text(path.read_text().replace(str(self.root / ".claude3"), str(self.root / ".codex2")))
-        self.assertEqual(staff.rename(other.id, "renamed").name, "renamed")
-        self.assertEqual(staff.rename(unit.id, "courier-two").name, "courier-two")
-        self.assertEqual(staff.set_home(unit.id, staff.SessionHome(self.root / ".claude3")).id, unit.id)
+        for wrong in (".codex2", "unknown"):
+            with self.subTest(home=wrong):
+                _ = path.write_text(path.read_text().replace(str(self.root / ".claude3"), str(self.root / wrong)))
+                self.assertEqual(staff.rename(other.id, f"other-{wrong}").name, f"other-{wrong}")
+                self.assertEqual(staff.rename(unit.id, f"courier-{wrong}").name, f"courier-{wrong}")
+                self.assertEqual(staff.set_home(unit.id, staff.SessionHome(self.root / ".claude3")).id, unit.id)
+
+    def test_an_unknown_family_is_also_a_change_of_family(self) -> None:
+        unit = self.unit("courier", ".claude3")
+        _ = staff.move_duty(CLAUDE, unit.id)
+        for family, locked in (("claude", False), ("codex", True), ("assigned", True)):
+            with self.subTest(family=family):
+                self.assertEqual(bool(staff.delivery_locks(self.holder(), leaving_for=family)), locked)
 
     def test_a_saved_generation_must_be_an_integer_of_one_or_more(self) -> None:
         unit = self.unit("courier", ".claude3")
