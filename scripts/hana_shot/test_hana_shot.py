@@ -31,10 +31,13 @@ import zlib
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog import store
+from scripts.copies import copies
 from scripts.hana_shot import hana_shot
 from scripts.lib import conf, process_group, process_start, process_stop
 from scripts.lib import scratch as scratch_folders
-from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.build_copies_test_support import private_copy_config
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.nix_env_test_support import NixFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.notify import push_texts
@@ -1199,6 +1202,38 @@ class LaunchBuildWarningTests(BuildLogIsolatedTest):
         self.assertEqual(state.get("uncommitted_paths"), paths)
         saved = cast(dict[str, object], json.loads((self.root / "launch.json").read_text()))
         self.assertEqual(saved["uncommitted_paths"], paths)
+
+
+class NumberedCopyLaunchTests(NixFixture):
+    def test_launch_loads_the_shell_of_a_held_numbered_copy_that_nobody_allowed(self) -> None:
+        repository = self.home / "rust/hana"
+        _ = self.envrc(repository)
+        (repository / "crates/hana").mkdir(parents=True)
+        _ = (repository / "crates/hana/Cargo.toml").write_text("[package]\n")
+        private = private_copy_config(self.root)
+        nix_settings = Path(self.env["CONF_DIR"]) / "nix_env.conf"
+        _ = private.settings.with_name("nix_env.conf").write_bytes(nix_settings.read_bytes())
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**private.environment, "DIRENV_DENY": "1"})))
+        _ = subprocess.run(["git", "init", "-q", str(repository)], check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run(["git", "-C", str(repository), "remote", "add", "origin", "https://example.invalid/hana.git"],
+                           check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = commit_repository(repository, "hana")
+        executable = self.root / "hana"
+        self.script(executable, "import os\nprint(os.environ['IN_NIX_SHELL'], os.environ['BRP_EXTRAS_PORT'], os.getcwd())\n")
+
+        def wait_for_exit(_brp: hana_shot.Brp, process: subprocess.Popen[bytes], log: Path) -> None:
+            code = process.wait(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(code, 0, log.read_text())
+
+        with (
+            copies.standing("hana-shot-proof", repository, copies.CommittedSource("HEAD")) as checkout,
+            mock.patch.object(hana_shot, "port_answers", return_value=False),
+            mock.patch.object(hana_shot, "wait_ready", side_effect=wait_for_exit),
+            redirect_stderr(io.StringIO()),
+        ):
+            state, _ = hana_shot.launch(15797, str(checkout), str(executable), purpose="numbered copy", owner="proof")
+            self.assertEqual(Path(state["log"]).read_text(), f"impure 15797 {checkout}\n")
+            self.assertIn({"args": ["allow", str(checkout / ".envrc")], "cwd": str(checkout)}, self.direnv_calls())
 
 
 class LaunchRecordRecoveryTests(HanaShotTest):
