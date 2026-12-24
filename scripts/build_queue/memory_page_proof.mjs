@@ -2483,7 +2483,7 @@ try {
               ['ci-run', 'kill-ci-run-dark.png', ciWarning]]) {
               await openSharedRows();
               const shown = await evaluate(`(() => {
-                document.querySelector('.legend-box:not(#build-limits)').open = false;
+                document.querySelector('.legend-box').open = false;
                 for (const section of document.querySelectorAll('#leftovers, #swap, #report-charts')) section.hidden = true;
                 document.body.style.paddingBottom = '520px';
                 document.querySelector('#walk-title').scrollIntoView({block:'start'});

@@ -200,7 +200,7 @@ A Task files a List item of type Task, and the chosen assignee owns it (List 111
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
 For a new draft, **To** selects the page owner or the showrunner who receives items for that unit.
-On an unavailable AWS Machines page owned by the AWS unit, **To** selects its showrunner, builds.
+On an unavailable AWS page owned by the AWS unit, **To** selects its showrunner, builds.
 On the **To** line, at its right side, a muted reason says why the server chose that recipient, such as `(why morty? because morty owns the Studio page!)` and a duck emoji.
 The reason shows only while that chip is selected; a long reason wraps onto more lines, aligned right.
 The To group's accessible description reads the reason without the emoji.
@@ -386,7 +386,7 @@ The server reads Git once at startup and again after each restart.
   - Its modification time is at or after process start, even before the server records its first stamp.
   - Its size or modification time differs from the recorded stamp.
 
-The navigation shows Accounts, Alerts, AWS, AWS Machines, Builds, Disks, Jack panel, Mockups, Placement disk POC, Review, Studio, and Workflows.
+The navigation shows Accounts, Alerts, AWS, Builds, Disks, Jack panel, Machines, Mockups, Placement disk POC, Review, Studio, and Workflows.
 The desktop has no top bar: each page shows its title once, as its own heading.
 The two POC pages use their own layouts and styles. Each has a title and owner control.
 The other pages use `page_frame.STYLE`.
@@ -694,7 +694,6 @@ Older browser folders still accept answers that a page posts to them.
 `config/console.conf` defines entries in file order.
 The server reads it through `conf.read("console")` at each console request.
 Each entry defines `page.<id>.label`, `.icon`, `.title`, and `.url`, and can define `.items`.
-AWS Machines follows AWS in the navigation.
 The configuration has no Changes, Investigations or Questions entries or age limits.
 The console renders every configured entry without a skip rule for Review.
 The URL value has the form `python:<module>:<function>`.
@@ -716,31 +715,26 @@ The Builds entry calls `memory_feed.page_url`.
 That function returns the configured Builds page URL without publishing a reading.
 The AWS entry calls `aws_page.page_url`.
 That function returns the AWS page URL without publishing the page.
-The AWS Machines entry calls `machines_page.page_url`.
-The function returns the URL for `machines.html` in `aws_page.output_folder()`.
-The entry shows **Not available** until the publisher writes that file.
-`serve.published_console_page` identifies the published path as `aws_machines`.
-The server uses the configured AWS Machines owner in the published page and the unavailable view.
+The AWS entry shows **Not available** until the publisher writes that page.
+`serve.published_console_page` identifies the published path as `aws`.
+The server uses the configured AWS owner in the published page and the unavailable view.
 The New item button names the recipient resolved from that owner's staff record.
-The AWS Machines entry uses the Lucide `server` icon.
+The Machines entry uses the Lucide `server` icon.
 
 A page includes `__PAGE_SETTING_CONTROLS__` once in its head.
 `page_frame.template` replaces that slot with the style and script from `setting_controls.py`.
 The page renders these controls with the following functions.
 
-1. `slider` takes the label, bounds, step, chosen value, live value, decimal places, an optional unit and an optional live note.
+1. `slider` takes the label, bounds, step, chosen value, live value, decimal places, and an optional unit.
    A unit such as `s` or `days` follows each shown value after a space, also in `format(value)`.
    `pageSettingControls.connectSlider(root)` connects the native range input to the display.
    Read `value` for the choice or `live` for the saved value.
-   Use `setValue(value)`, `setLive(value, note)` and `format(value)` to update or display a value.
+   Use `setValue(value)`, `setLive(value)` and `format(value)` to update or display a value.
    Use `input` to listen for the native range input events.
 2. `amount_box` takes the text before and after the USD field, its minimum, step and value.
    Read or write the field through `valueAsNumber`.
-   Listen for its native `change` event to apply the amount to the slider.
 3. `go_button` takes the button label and the page and key for the setting.
-   Call `pageSettingControls.connectGo(root, slider, amount, describe)` with the slider and the amount input.
-   Return `newValue`, `monthlyChange` in USD, and an optional `liveNote` from `describe`.
-   A control without an amount input passes `null` for `amount` and returns `summary`, the confirmation sentence.
+   Call `pageSettingControls.connectGo(root, slider, describe)` with the slider. `describe` returns the confirmation sentence.
    Go uses the slider live value as the old value in each confirmation.
    The Go button shows the confirmation line before Confirm can send the choice.
    Cancel closes the confirmation. Confirm disables the controls while the server saves.
@@ -759,7 +753,6 @@ A replay of a held request needs the hold replay proof in place of the request t
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
 The server validates exact decimal steps from the minimum.
 It refuses pairs absent from the table.
-The AWS Machines page uses `aws_machines` in this table and in the POST.
 The table holds `settings` with `github_unlock_days` in `config/accounts.conf`, whole days from 1 to 90.
 The route calls `tune.py` with the page and Go button in the reason and user words.
 It returns Saved with HTTP 200, Refused with HTTP 400, or SaveFailed with HTTP 503.
@@ -2500,7 +2493,12 @@ A page load does not wait for a render that only brings news from the files.
 - After a save, an answer or an Undo from a browser, a load waits until a kept page includes it.
   It takes the first page whose render started after the save, even if a file changed during that render.
   An item that the user answered does not come back in an old page.
-- The first load after a server start has no kept page, so it waits for the render.
+- After a code restart, a load gets the start page of the server before the restart (List 1128).
+  This page can miss changes by agents until the first refresh. It misses no save.
+  The old server holds the save lock and writes the page to a memory file. The memory file has no path on the disk.
+  The first render of the new server replaces the page.
+  The old server passes on no page if a save runs or if a save is newer than the page.
+- The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
 Reads of a retained query share one render.
@@ -5767,6 +5765,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   When no attempt is live, an exception leaves the serve loop and the listening socket stays open.
   The server prints `review-links: code changed: <path>` and calls `os.execve(sys.executable, sys.orig_argv, …)`.
   It passes the listening socket's descriptor in `REVIEW_LINKS_LISTEN_FD`.
+  It passes the descriptor of the kept Studio page in `REVIEW_LINKS_STUDIO_PAGE_FD`. If the replacement fails, it closes that memory file and releases the save lock.
   The new process keeps the pid, arguments and environment.
   It takes that socket when the socket listens on the same address and port, and binds a new one otherwise.
   The kernel holds connections that arrive during the restart, and the new process answers them, so no request is refused.
