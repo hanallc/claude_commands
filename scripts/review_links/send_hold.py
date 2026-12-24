@@ -11,11 +11,12 @@ import http.client
 import json
 import math
 import secrets
+import stat
 import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -31,13 +32,16 @@ HOLD_PATH = "/send-hold"
 HOLD_HEADER = "X-Undo-Hold"
 REQUEST_HEADER = "X-Undo-Request"
 REPLAY_HEADER = "X-Undo-Replay"
+# A tool that sends for an agent sets this header to "1". A POST without it is a save of nate.
+AGENT_HEADER = "X-Console-Agent"
 REPLAY_PROOF_HEADER = "X-Undo-Replay-Proof"
 LIST_COMMIT_HEADER = "X-Undo-List-Commit"
 HOLD_FOLDER = ".review-link-holds"
-# Keep the body type, origin checks, and receipt request for replay.
+# Keep the body type, origin checks, agent mark, and receipt request for replay.
 REVIEW_DELIVERY_RESULT_HEADER = "X-Review-Delivery-Result"
 PICTURES_HEADER = "X-Save-Pictures"
-REPLAY_HEADERS = frozenset((PICTURES_HEADER.lower(), "x-review-save-attempt", "content-type", "origin", "host", "accept", REVIEW_DELIVERY_RESULT_HEADER.lower()))
+REPLAY_HEADERS = frozenset((PICTURES_HEADER.lower(), "x-review-save-attempt", "content-type", "origin", "host", "accept",
+                            AGENT_HEADER.lower(), REVIEW_DELIVERY_RESULT_HEADER.lower()))
 # The server waits this long after the browser's Undo time ends, so a late Undo click still wins.
 RELEASE_GRACE_SECONDS = 1.0
 RESULT_WAIT_SECONDS = 25.0
@@ -380,6 +384,7 @@ class Holds:
         self._recovering: set[str] = set()
         self._read_retries: set[str] = set()
         self._retrying: set[str] = set()
+        self._yielding: set[str] = set()
         self._retry_delays: dict[str, float] = {}
         self._targets: dict[str, save_log.Target] = {}
         self._order: dict[str, frozenset[str]] = {}
@@ -610,7 +615,10 @@ class Holds:
                     self._record_replay(key, action.result)
                 else:
                     with self._lock:
-                        self._retrying.add(key)
+                        if isinstance(action.result, HeldResponse) and action.result.status == 202:
+                            self.pending_retry(key)
+                        else:
+                            self._retrying.add(key)
             finally:
                 with self._lock:
                     del self._direct[key]
@@ -682,7 +690,9 @@ class Holds:
     def first_saves(self) -> dict[str, tuple[float, PendingFile]]:
         """Return the oldest open save of each order group and the start of its alert time."""
         with self._lock:
-            keys = sorted((key for key in self._active if self._unfinished(key)), key=lambda key: self._active[key]["due"])
+            # As in `_ready`, a save that yields waits for each other save of its group.
+            keys = sorted((key for key in self._active if self._unfinished(key)),
+                          key=lambda key: (key in self._yielding, self._active[key]["due"]))
             first = [key for number, key in enumerate(keys)
                      if not any(self._shares_order(key, earlier) for earlier in keys[:number])]
             now = time.time()
@@ -877,6 +887,10 @@ class Holds:
         with self._lock:
             return self._lock.wait_for(self.stop_if_idle, timeout)
 
+    def pending_retry(self, hold_id: str) -> None:
+        """Keep the request in order after a pending reply."""
+        self._retrying.add(hold_id)
+
     def _ready(self, hold_id: str) -> bool:
         """Give interrupted actions one attempt first within their admission group."""
         outside = self._outside_list(hold_id)
@@ -890,7 +904,15 @@ class Holds:
             return True
         group = (key for key in self._active if not keys.isdisjoint(self._order[key])
                  and self._outside_list(key) == outside)
-        return hold_id == min(group, key=lambda key: self._active[key]["due"])
+        first = ""
+        for key in group:
+            if key in self._yielding:
+                if key not in self._timers:
+                    return False
+                continue
+            if not first or self._active[key]["due"] < self._active[first]["due"]:
+                first = key
+        return not first or first == hold_id
 
     def wait_for_recovery(self) -> None:
         """Let other startup workers wait without blocking the HTTP listener."""
@@ -989,8 +1011,14 @@ class Holds:
         with self._lock:
             if not after_stop and hold_id in self._waiting_for_list:
                 return
-            if self._stopping or self._timers.pop(hold_id, None) is None:
+            if self._stopping or hold_id not in self._timers:
                 return
+            # A new save can claim the item while a retry enters List admission.
+            if hold_id in self._yielding and not self._ready(hold_id):
+                self._waiting_for_list.discard(hold_id)
+                self._start_timer(hold_id, 0)
+                return
+            del self._timers[hold_id]
             self._releasing.add(hold_id)
             released = self._unwritten.get(hold_id)
         answered = False
@@ -1036,6 +1064,7 @@ class Holds:
         del self._active[hold_id]
         del self._targets[hold_id]
         del self._order[hold_id]
+        self._yielding.discard(hold_id)
 
     def _send(self, hold_id: str) -> bool:
         """Keep the request until its handler or its receipt supplies the result."""
@@ -1093,7 +1122,10 @@ class Holds:
             return False
         if self._check is not None and outcome.needs_retry():
             with self._lock:
-                self._retrying.add(hold_id)
+                if outcome.status == 202:
+                    self.pending_retry(hold_id)
+                else:
+                    self._retrying.add(hold_id)
             return True
         self._record_replay(hold_id, outcome)
         return True
@@ -1262,8 +1294,11 @@ class Holds:
             return
         for path in self._folder.iterdir():
             if path.suffix != ".json" or not valid_hold_id(path.stem):
-                if path.is_file() and path.stat().st_mtime < oldest:
-                    path.unlink(missing_ok=True)
+                # A write can rename its temporary file at any time.
+                with suppress(FileNotFoundError):
+                    details = path.stat()
+                    if stat.S_ISREG(details.st_mode) and details.st_mtime < oldest:
+                        path.unlink()
                 continue
             with self._lock:
                 if path.stem in self._active:

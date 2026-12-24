@@ -42,28 +42,42 @@ class _RecordStep(Protocol):
 def _write(identity: str, step: WorkStep, event_id: str, started: datetime, tool: str, worker: str) -> bool:
     """Return false only when the tool must retry the write."""
     try:
-        keeper = staff.list_keeper_id()
-        if list_settings.read_model(list_records.folder(keeper)) is list_settings.Model.OLD:
-            return True
-        with admission.operation(wait=False) as access:
-            if access is admission.Admission.STOPPED:
-                print(f"{tool}: {identity}: the List is stopped.", file=sys.stderr)
-                return False
-            item = list_records.load(keeper, identity)
-            if item.state is list_records.ItemState.WORKING:
-                event = list_records.StepStarted(event_id, item.working_count, tool, worker, step, started)
-                record_step = cast(_RecordStep, import_module("scripts.production.the_list").record_step)
-                _ = record_step(keeper, identity, event, source=tool)
-        return True
+        return staff.record_command(__file__, [identity, step.value, event_id, started.isoformat(), tool, worker],
+                                    main) == 0
     except Exception as error:
         print(f"{tool}: {identity}: {' '.join(str(error).splitlines())}", file=sys.stderr)
         return False
 
 
+def main(argv: list[str]) -> int:
+    """Save one step on natedev. The Mac sends the same arguments."""
+    identity, step, event_id, started, tool, worker = argv
+    try:
+        keeper = staff.list_keeper_id()
+        if list_settings.read_model(list_records.folder(keeper)) is list_settings.Model.OLD:
+            return 0
+        with admission.operation(wait=False) as access:
+            if access is admission.Admission.STOPPED:
+                print(f"{tool}: {identity}: the List is stopped.", file=sys.stderr)
+                return 1
+            item = list_records.load(keeper, identity)
+            if item.state is list_records.ItemState.WORKING:
+                event = list_records.StepStarted(event_id, item.working_count, tool, worker, WorkStep(step),
+                                                 datetime.fromisoformat(started))
+                record_step = cast(_RecordStep, import_module("scripts.production.the_list").record_step)
+                _ = record_step(keeper, identity, event, source=tool)
+        return 0
+    except Exception as error:
+        print(f"{tool}: {identity}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        return 1
+
+
 def proving(live: Mapping[Path, set[str]], read_rows: Callable[[Path], list[dict[str, str]]]) -> set[Path]:
     """Read each affected change list once, after the scan releases its locks."""
     try:
-        if list_settings.read_model(list_records.folder(staff.list_keeper_id())) is list_settings.Model.OLD:
+        # The Mac has no List. natedev reads the model for each step.
+        if staff.is_owner() and list_settings.read_model(
+                list_records.folder(staff.list_keeper_id())) is list_settings.Model.OLD:
             return set()
     except Exception as error:
         print(f"change_review: {' '.join(str(error).splitlines())}", file=sys.stderr)
@@ -159,3 +173,7 @@ def gate_started(run: Path, command: Sequence[str], phase_id: str, run_id: str, 
     phases = recorder_state.open_phases(state)
     if phases and isinstance(phase := _gate_phase(run, phases, phase_id, command, item), dict):
         record(run, phases, phase, WorkStep.TESTING, run_id, started, "detached_runs", director)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

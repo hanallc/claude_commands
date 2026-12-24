@@ -12,6 +12,34 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+The Mac runs List, question, investigation, proposal, change, efficiency, picture and unit queue record commands on natedev.
+Each command carries the caller’s session ID and starts in the folder `/`, so a relative path finds no file.
+natedev cannot read a file of the Mac. Copy the file to natedev first and give its path there.
+A process with its own `STAFF_FILE` runs these commands locally on either machine.
+The Mac keeps `fire-scheduled`, `plan_tool.py save` without `--item`, the reply to a New item that the Mac sent, local Git and document checks, pane checks, and the registration, timer, log and question migration commands.
+`plan_tool.py save` without `--item` takes its numbers from the List of the Mac, so natedev can give the same number to a different item.
+A production with its document on the Mac cannot ask a question, because natedev reads the document path on its own disk.
+natedev also cannot demote a showrunner with its document, checkout and pane on the Mac.
+An open press on the Mac sends no alert, because the alert writes records. The Mac sends the press again, and its log shows the first failure.
+The console of the Mac shows the Studio, the questions, the pictures and Settings of natedev, and saves there.
+The Mac also keeps a copy of the theme and the Undo time for its own pages, for example Accounts and Builds.
+If natedev does not answer, the command prints the error and exits with a nonzero code.
+If the Mac cannot connect to natedev, the command ends after the short connect limit and says that nothing was sent.
+For one minute after that, each command gives the same answer at once (`peer.not_reached_seconds`).
+After the time limit, or when the connection breaks, the result is not known. Read the record before you repeat the command.
+It leaves local records unchanged.
+The session start text, the stop hook, the units table and `plan_tool.py format` ask natedev for the work of an owner.
+When natedev is off, the session start text and the stop hook show nothing and use the short connect limit.
+A rename on the Mac changes the unit names in the List and the queues, and the name of the change list, on natedev.
+The Mac keeps the old name in its rename notice until natedev has the new name. The next rename run finishes the work.
+A wrap on the Mac first moves the open filings on natedev. Then it removes the local state.
+A fast track on the Mac saves its delivery and its changes on natedev before main moves. natedev gets the commit from the Mac copy.
+The style tools of the Mac send each decision write to natedev.
+A decision that natedev makes comes to the Mac with the notes. Until then the finding stays held, and the next run adds it.
+See [Unit work queue](showrunner-automation.md#unit-work-queue).
+`item_steps.py` sends each step of a Mac unit to natedev. `style_item.py` sends the ticket count from the Mac ledger.
+If this send fails, the unit tool prints the error and continues.
+
 ## The cull report and the New list
 
 Run these commands from the repository root. Keep the reports outside the List store.
@@ -69,8 +97,8 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-The reader skips the record for a version 10 entry with the current record stamp.
-For versions 6 through 9 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
+The reader skips the record for a version 11 entry with the current record stamp.
+For versions 6 through 10 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
 The first scan reads each older record once.
 It rebuilds rows with asks, feedback or possible escaped fields.
 It can reuse a matching version 8 or older entry only if the record rules out a design, a `not_before` time and a Question.
@@ -114,9 +142,10 @@ That refusal names the findings of all sent fields. Each finding starts with its
 Its end names the length limit of each text field and each fixed rule, so the corrected call can keep them. A limit that cannot be read is left out.
 After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
-Each new item of a caller has its own `add` draft. The next `add` of the caller continues a refused draft when it keeps one text of that draft, or its owner, type, requester and related items.
-So the refusal of one new item does not spend or clear the refusal of another.
-A successful `add` clears all refusals of its draft.
+Each new item of a caller has its own `add` draft, and the title identifies it.
+An `add` with another title can be an edit or a different item. It gets no model review when it shares one text of a refused draft, or its owner, unit, type, requester and related items.
+That `add` takes only the shared texts and settings from the draft. The refusal of the first item stays, so its corrected `add` passes.
+A successful `add` clears all refusals of the draft with its title.
 The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
@@ -666,7 +695,7 @@ The log also accepts Step started, Not before passed, Queue done and Plan approv
 Only a Working item has a current step. The first event with each event ID counts.
 The latest start time for the current Working count selects the step. The last entry wins a tie.
 The stored step keys are `design`, `writing`, `reviewing`, `testing`, `merging`, `proving`, `investigating`, `reporting` and `task_working`.
-The unit board supplies the display words. No List page uses this rule yet.
+The unit board supplies the display words.
 
 The new model adds one to `working_count` each time an item enters Working.
 A type change in Working also starts a new count.
@@ -680,8 +709,15 @@ The same write records the first step.
 A tool calls `the_list.record_step` with a `StepStarted` event.
 For a retry, the tool uses the same event ID and start time.
 The List checks the ID and saves a new event under one write lock.
+It saves nothing if the item is not Working or if the event names a different Working count.
 The step leaves the unread mark unchanged and sends no message.
 The old model keeps the count and adds no step events.
+
+With the new model, the List row shows the current step beside the Working pill.
+The published page reads `ListSummary.step`. For a full record, the page calls `shown_step`.
+The page uses `steps.<step>.shown` from `config/workflow.conf` and omits a word that repeats Working.
+The row keeps the word in `data-step` even when a mark or question replaces the Working pill.
+Each action reply supplies the current word or an empty string when the row needs no step.
 
 A save keeps unknown header fields, extra sections, log fields, extra keys and unknown log entries.
 The writer calculates section lengths, the scheduled check and question push fields again.
@@ -938,7 +974,7 @@ It also returns to `writing` if the current count includes `writing`, `reviewing
 The `proving` step alone does not indicate code work.
 Other Tasks return to `task_working`.
 A return from a later step starts a new count.
-If the item already shows the return step, the answer keeps the count and adds no step.
+If the item already shows the return step or `design`, the answer keeps the count and adds no step.
 
 The related item keeps the owner and producer. It names nate as requester and skips New.
 Its description holds the original words. Its status names the item and question that led to it.
@@ -977,7 +1013,9 @@ Closing the Plan leaves its items unchanged.
 
 The index stores the shown step, the parent Plan number, the delivery history flag and the Plan approval flag.
 The delivery flag is true only if the item names a Plan and reached Delivered at least once.
-The approval flag records whether the log contains a Plan approval.
+The approval flag is true for a Plan in each state except New and Closed.
+For a New Plan, the log must contain a Plan approval.
+For a Closed Plan, the log must contain an approval or an earlier state other than New and Closed.
 `plan_state.counted` can use these summaries without reading the item logs.
 
 ## Plan approval
@@ -987,43 +1025,112 @@ It uses `~/` for paths under the home folder and an absolute path elsewhere.
 The same write sets the design to ready only if the design still names the run.
 `plan_document.document` expands `~` on the local machine and returns `NoDocument.ABSENT` when the item has no text path.
 
-The signed List action `approve-plan` uses the Undo hold and the List stop.
+With the new model, the List groups members by List folder and `part_of`.
+For an approved, open Plan, `plan_state.counted` supplies the state, Needs me mark and count of closed items.
+The row and the filters use the same state and marks. The count changes only the Needs me mark.
+A counted delivery gives no New mark to the Plan. Each member keeps its own delivery key.
+The Plan row shows no ETA or late reason.
+An unapproved New Plan shows New without a count. A Closed Plan keeps its saved state.
+The published page uses the member summaries from its scan.
+The open Plan lists each member by number with its title and state.
+The row version includes the local date and the file stamps of the Plan document and the latest press.
+It also includes the revision and the Parked state of each member and of each item of the latest press.
+So an open Plan panel follows each item that it lists, and a park time that ends also refreshes it.
+Each List read therefore reads the press file of each open Plan. A damaged press file adds no items to the version.
+The first refresh with a new local date updates the heading in an open Plan.
+The page reads the document path from the Plan header and checks the file metadata.
+A member change or a document edit updates the page without a write to the Plan.
+
+The signed List action `approve-plan` respects the List stop. The page offers no Undo for approval.
 The `revision` field names the saved document. The `words` field selects **Work on now** or **Add to queue**.
-The action reads the saved text from `plan_approval.approved_text`. With the new model off, it changes nothing and sends nothing.
+The action reads the saved text from `plan_approval.approved_text`. With the new model off, the action changes nothing and sends nothing.
+An open press with the same request ID stays pending until the new model returns.
 
 The caller holds List admission while `plan_approval.approve` applies one button to a revision.
 The SHA-256 of the document text identifies the revision.
 
-1. Save the text on each attempt at `<state root>/<keeper>/approved-plans/<revision>.md`.
-2. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
-3. Write the After links for the items that this revision created.
-4. Apply the button in line order.
-5. Record the revision and button in the Plan log if no line failed.
+1. Save the text at `<state root>/<keeper>/approved-plans/<revision>.md`.
+2. Save the open press before the first item changes.
+3. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
+   An item with After entries also gets the Blocked mark and the After words in its next step.
+4. Write the missing After links of each line whose item is New, Queued or Scheduled, no matter who made the item.
+   The other links, the next step and the marks of the item stay.
+   For an item that this Plan made, the write also removes the After words of step 3 and their Blocked mark.
+   That mark stays when the item also waits for a different condition.
+   When the next step of such an item is no longer the After words, the next step and the mark stay.
+   The producer of the Plan then gets one line to remove Blocked if the item waits for nothing else.
+   One revision writes a link one time. A link that a person removes after the press does not come back at the next press of that revision.
+   A new revision can write it again.
+   When a link is not possible, the producer gets one line and the item does not start. Examples are an item that does not exist and a circle of links.
+   When a title in After has no item, an item that step 3 made keeps its place in the queue and stays Blocked. Each other item does not start.
+5. Apply the button in document order.
+6. Save each successful result after the item or queue change.
+7. Record the revision and button in the Plan log when all items have results.
+8. Save the final texts and the completion time.
 
-**Work on now** starts each ready Queued item that supports the button.
-The start checks readiness again under the List write lock.
-Items that must wait go first in each owner's queue, in line order.
+**Work on now** starts each ready Queued item of any type.
+The List checks the state, owner and readiness again under the write lock.
+The press and the owner's queue use one readiness rule, `work_read.prepare`.
+An approved Plan before the item counts by the state of its members.
+If a member cannot be read, the item gets its place in the queue and does not start. The press does not try it again.
+A Task waits for each of its links, whatever the condition of the link.
+The current owner receives the start notice.
+Items that must wait go first in each owner's queue, in document order.
+A retry inserts each missing item after the nearest earlier item that the press placed in the same queue.
+The retry uses that item's current position. Without an earlier item, the missing item goes first.
+
 **Add to queue** places only the items that this revision created.
 A retry inserts each missing item before the first later line that already has a queue position.
 If no later line has a position, the item goes last.
-Both buttons keep existing marks and leave items without an owner or outside **Queued** in place.
+Both buttons use the current owner when they place an item.
+If the owner changes, the press takes the new owner's queue lock and keeps the Plan order.
+The press saves the result after it writes the queue.
+Both buttons leave items without an owner or outside **Queued** in place.
 
+The result heading shows the button, local completion time and time zone.
+For an earlier day, the heading also shows the month and day.
 The result lists each item and its outcome.
-It reports unreadable lines, missing or repeated numbers, unresolved owners and problems with After entries to the producer.
+In a window of 620 pixels or less, each result is below its item.
+
+- **Started** identifies an item that the press started.
+- **Rank** shows the queue position at completion and any unfinished After items, as in **Rank 1. After #531 Draft the plan**.
+  `max_chars.plan_result_title` in `config/review_links.conf` limits each title. A longer title ends at a word with "…".
+  If the queue has no rank for the item, the result uses the configured word for its present state.
+- **No change** identifies an item already Working or an existing Queued item that **Add to queue** leaves in place.
+- **Did not start:** or **Not added:** gives the state as the page shows it or says the item has no owner.
+  For a New item that shows the button, the text also names the button to press on the item. For a Scheduled item, it says that the item starts at its time.
+
+The press reports unreadable lines, missing or repeated numbers, unresolved owners and problems with After entries to the producer.
 The first line with a repeated number controls its item.
 If any After title has no unique match, the approval saves all After entries as text without links.
 The next step names the missing work. The owner removes Blocked after the producer corrects the dependency.
 
-After a failure, repeat the request to finish the approval.
-The first log entry identifies items that this revision created.
-A retry keeps the saved start notice and repairs the queue order.
-After approval, a retry leaves the After links as they are.
+The server writes the latest press atomically to `<state root>/<keeper>/approved-plans/<identity>.json`.
+The file holds the request ID, button, revision, results by item number and IDs of requests that later presses replaced.
+A file error, a lock or a time limit can end by itself. Such a fault on an item keeps the press open.
+Each other fault on an item ends its line, and the press can complete.
+The row then says "Did not start: morty must repair this item." or "Not added: morty must repair this item."
+It names the producer of the Plan. The reason goes to that producer and to the server log.
+A fault in the queue after a saved start gives the result **Started**.
+The server log gets an error of a repeat only when the error changes.
+An item with a refused After link stays Blocked with the After words as text.
+If the Plan log write fails, the press stays open.
+After `save.receipt_alert_minutes`, the producer of the Plan gets one alert about a press that is still open.
+If the press waits for a different save of the Plan, the alert names that save.
+The server retries the same request after `save.retry_seconds`, even after a restart.
+It skips items with saved results, so a later queue move stays in effect.
+If an attempt fails while its press file has this request, the server keeps the request and repeats it.
+A failure before the press file exists is a normal refusal.
+If the press file is damaged, the server also keeps and repeats the request. It changes nothing, and the producer gets the alert.
+A repeat of a complete press returns its saved results.
+A new request replaces the previous press.
+It keeps each Started result of the replaced press whose start notice still waits, so that the notice goes out. A repeat of a replaced request ends without changes.
 
-The reply gives `plan_approved` and a `plan_lines` entry for each numbered result, including failures.
-Each entry gives the number, title, creation flag, result and reason.
-The action sends each pending start notice to its item owner.
-It saves one message on the Plan for all lines that need a correction and sends it to the producer.
-A retry uses the first message for that request and skips notices that the sender confirmed.
+The pass that completes the press sends each pending start notice to its item owner.
+When the press completes, it saves one message on the Plan for all lines that need a correction.
+It sends this message to the producer.
+If the server cannot save the producer notice, it retries the request even after the press completes.
+The retry uses the saved results and the same notice ID. It skips notices that the sender confirmed.
 Delivery continues after a failure and reports the first result without confirmation.
 
 ## Work queue
@@ -1338,6 +1445,15 @@ Only `done` and `refused` store `result` and `result_at`.
   Older ledger entries keep their existing one-use check.
 - `the_list.py go-result <item> <ask> --state done|refused --result <line>` saves a running request's result.
   The team or the target can save the result. The List records the time in `result_at`.
+- Run `go_check.py` directly before the action.
+- `the_list.py go-result <item> <ask> --state not-started --result <reason>` returns a Go when no part of its action ran.
+  If a part ran, send `done` or `refused`.
+  Only the target can return it, because the target ran the check. The request goes from `running` to `given` with the same go id.
+  The next `go_check.py` of that id prints `go ok` again. The item log keeps the reason.
+  An older Go without team details stays `given`. Its ledger record decides whether it was used.
+  The command asks the server, so it works from the Mac and from a session that cannot write the ledger.
+  Repeat the command when it reports that the server is not available.
+  A repeat after a later `go ok` of the target is a false report, because it frees the new start.
 - `the_list.py go-close-in-tab <item> <ask>` records the Go that nate gave in the team tab.
   The team or the target can close an open request.
 - `close_go_no` records a No on an open request.

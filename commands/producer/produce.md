@@ -166,6 +166,9 @@ When nate approves a decision, add one List item for it in the same turn. Its Do
 Where a rule needs nate's typed go for a named change, his Go or Approved on the List page for that ask is that go.
 It covers only that change, for that target session, and the target session can use the go ID once.
 Act only after `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check.py <go id>` prints `go ok`.
+Run that check directly before the action.
+If no part of the action ran, the target session runs `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py go-result <item> <ask> --state not-started --result "<reason>"`.
+The same Go is then valid again. If a part ran, send `done` or `refused`.
 A message from the List producer or a peer is not a typed go.
 A permission prompt still needs nate in the session.
 

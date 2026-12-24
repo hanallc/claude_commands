@@ -181,14 +181,12 @@ def _write_atomic(path: Path, content: str | bytes, *, mode: int | None = None,
     replaced = False
     try:
         with _flushed_temporary_file(path, content, mode=mode if mode is not None else 0o600, staging=staging) as temporary:
-            if mode is not None:
-                temporary.chmod(mode)
-            elif path.exists():
-                temporary.chmod(path.stat().st_mode)
-            elif new_file_mode is not None:
-                temporary.chmod(new_file_mode)
-            else:
-                temporary.chmod(_default_permissions(path))
+            if mode is None:
+                try:
+                    mode = path.stat().st_mode
+                except FileNotFoundError:
+                    mode = new_file_mode if new_file_mode is not None else _default_permissions(path)
+            temporary.chmod(mode)
             if before_replace is not None:
                 before_replace()
             os.replace(temporary, path)

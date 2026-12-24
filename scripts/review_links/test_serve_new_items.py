@@ -69,17 +69,6 @@ from scripts.review_links.review_links_test_support import (
 
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
-    def test_studio_watch_reuses_local_staff_until_the_file_changes(self) -> None:
-        path = staff.record_path()
-        watched = self.server.studio_watch_inputs()
-        self.assertIs(self.server.studio_watch_inputs().members, watched.members)
-
-        producer = fixture_member("producer", name="watch-producer")
-        _ = path.write_text(replace(watched.members, rows=(producer,)).encode())
-        changed = self.server.studio_watch_inputs().members
-        self.assertEqual(changed.rows, (producer,))
-        self.assertIs(self.server.studio_watch_inputs().members, changed)
-
     def test_remote_staff_reads_reuse_the_snapshot_until_it_expires(self) -> None:
         case = self.review_fixture(changes=1)
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
@@ -1825,8 +1814,8 @@ addEventListener('DOMContentLoaded', async () => {
             stale = f'{send_hold.HOLD_PATH}/{first["hold"]}/undo'
             recent = f'{send_hold.HOLD_PATH}/{second["hold"]}/undo'
             self.assertEqual(self.held_http("POST", stale)[0], 404)
-            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
-            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone", "seconds": 7}))
+            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone", "seconds": 7}))
             self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 7)
 
     def test_settings_chooses_a_time_zone_and_undo_restores_it(self) -> None:
@@ -1942,7 +1931,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.held_http("POST", undo)[0], 503)
             self.assertEqual(sync.call_count, 4)
             sync.side_effect = sync_folder
-            self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone", "seconds": 10}))
             self.assertEqual(sync.call_count, 5)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
@@ -2838,8 +2827,7 @@ addEventListener('DOMContentLoaded', async () => {
         fresh_token = list_page.request_token(self.root, morty.id, item.id, request)
         status, response = self.post(studio_page.PAGE_PATH, urlencode({**fields, "id": "L99999", "token": fresh_token}),
                                      headers={send_hold.REPLAY_HEADER: "1"})
-        self.assertEqual(status, 400)
-        self.assertEqual(json.loads(response)["reason"], "the List token does not match this page")
+        self.assertEqual((status, json.loads(response)), (503, {"pending": True}))
         status, response = self.post(studio_page.PAGE_PATH, hold_id, headers={
             send_hold.REPLAY_HEADER: "1", send_hold.LIST_COMMIT_HEADER: "0" * 64})
         self.assertEqual(status, 400)
@@ -6064,7 +6052,8 @@ addEventListener('DOMContentLoaded', async () => {
 
         stalls: list[str] = []
 
-        def capture_in_active_browser(command: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def capture_in_active_browser(command: Sequence[str], *, timeout: float,
+                                      pass_fds: Sequence[int]) -> subprocess.CompletedProcess[str]:
             # Chrome keeps the page active in screenshot mode. Firefox does not.
             profile = command[command.index("--profile") + 1]
             size = command[command.index("--window-size") + 1]
@@ -6077,7 +6066,7 @@ addEventListener('DOMContentLoaded', async () => {
                         ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
                          "--no-first-run", f"--user-data-dir={profile}", f"--window-size={size}",
                          f"--screenshot={output}", command[-1]],
-                        timeout=timeout, env=environment,
+                        timeout=timeout, env=environment, pass_fds=pass_fds,
                     )
             except subprocess.TimeoutExpired:
                 stalls.append(browser_stall_text("Chrome --screenshot did not finish", "--screenshot",

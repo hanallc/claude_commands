@@ -1240,6 +1240,99 @@ class LandQueueTests(unittest.TestCase):
             land_queue.start_push()
             self.assertTrue(land_runs.running_land_records()[0].get("pushing"))
 
+    def test_a_land_counts_as_pushing_when_its_record_cannot_show_that_it_waits(self) -> None:
+        self._private_list()
+        self._add_approved("unit l1", "a" * 40)
+        group = self._claim()
+        plain: land_runs.LandRecord = {"pid": os.getpid(), "start": "1", "commits": ["a" * 40]}
+        claimed: land_runs.LandRecord = {**plain, "claim_id": "c-1"}
+        grouped: land_runs.LandRecord = {**plain, "group_id": group.group_id}
+        pushing: land_runs.LandRecord = {**claimed, "pushing": True}
+        self.assertTrue(land_queue.land_pushes(plain), "A land with no group and no claim records no push")
+        self.assertFalse(land_queue.land_pushes(claimed))
+        self.assertTrue(land_queue.land_pushes(pushing))
+        self.assertFalse(land_queue.land_pushes(grouped))
+        _ = group.begin(merge_group_record.Step.PUSHING, tip="1" * 40)
+        self.assertTrue(land_queue.land_pushes(grouped))
+        _ = (land_queue.line_path().parent / "groups" / f"{group.group_id}.json").write_text("{")
+        self.assertTrue(land_queue.land_pushes(grouped), "An unreadable group can be on its way to main")
+
+    def test_a_kill_can_stop_a_group_land_only_through_its_own_run_record(self) -> None:
+        self._private_list()
+        self._add_approved("unit l1", "a" * 40)
+        group = self._claim()
+        own, other = self.root / "run.json", self.root / "other.json"
+        with land_runs.landing(["a" * 40], group_id=group.group_id, destination="example"):
+            land, = land_runs.running_land_records()
+            write_text_atomic(own, json.dumps({"status": "running", "command_group": land["pid"],
+                                               "command_started": land["start"]}))
+            write_text_atomic(other, json.dumps({"status": "running", "command_group": land["pid"],
+                                                 "command_started": "another start"}))
+            self.assertTrue(land_queue.land_can_stop(land, own))
+            self.assertFalse(land_queue.land_can_stop(land, other))
+            _ = group.begin(merge_group_record.Step.PUSHING, tip="1" * 40)
+            self.assertFalse(land_queue.land_can_stop(land, own))
+
+    def test_a_killed_group_stays_stopped_until_resume_group(self) -> None:
+        self._private_list()
+        self._add_approved("unit l1", "a" * 40)
+        group = self._claim()
+        land_queue.request_rerun(group.group_id)
+        land_queue.hold_killed(group.group_id)
+
+        self.assertEqual(land_queue.interruption(group.group_id), "Killed from the Builds page")
+        self.assertEqual(self.run_line("recover-group"), (0, "", ""))
+        self.assertEqual(self.run_line("claim-group"), (0, "", ""))
+        for start in (land_queue.run_claim, land_queue.reconcile_group):
+            with self.assertRaisesRegex(production_doc.Refusal, f"Request resume-group {group.group_id} before"):
+                _ = start(group.group_id)
+        self.assertEqual(self._rows()["unit l1"].get("claimed_by"), group.group_id, "The rows stay in the killed group")
+        self.assertIn(f"(Killed from the Builds page, claimed by group {group.group_id})", land_queue.listing())
+        self._add_approved("other l1", "b" * 40)
+        other = self._claim()
+        self.assertEqual([member.row.unit for member in other.members], ["other"])
+        _ = other.close()
+
+        self.merge_units["example"] = RUNNER
+        self.wakes.clear()
+        self.assertEqual(self.run_line("resume-group", group.group_id), (0, "", ""))
+        self.assertEqual([member for member, _ in self.wakes], [RUNNER.id])
+        self.assertEqual(self.run_line("recover-group"), (0, f"{group.group_id}\n", ""))
+        self.assertEqual(self.run_line("resume-group", group.group_id)[0], 1)
+
+    def test_a_killed_urgent_claim_holds_no_other_change_and_runs_only_after_resume_group(self) -> None:
+        claim_id = self._first_claim()
+        land_queue.hold_killed(claim_id)
+
+        self.assertEqual(self.run_line("take-merge-first"), (0, "", ""))
+        words = shlex.split(self._claim_words(claim_id))
+        with self.assertRaisesRegex(production_doc.Refusal, "Killed from the Builds page"), land_queue.run_urgent_claim(claim_id, words):
+            self.fail("A killed claim must not run")
+        with self.assertRaisesRegex(production_doc.Refusal, "Killed from the Builds page"):
+            land_queue.withdraw("show one")
+        self.assertIn(f"(Killed from the Builds page, claim {claim_id})", land_queue.listing())
+        self._add_approved("show two", "b" * 40)
+        group = self._claim()
+        self.assertEqual([member.row.phase for member in group.members], ["two"])
+        self.assertTrue(land_queue.killed(claim_id), "A line pass keeps the hold")
+        _ = group.close()
+
+        self.assertEqual(self.run_line("resume-group", claim_id), (0, "", ""))
+        self.assertIn("a" * 40, self.run_line("take-merge-first")[1])
+
+    def _claim_words(self, claim_id: str) -> str:
+        claim = land_queue._active_urgents()[claim_id]  # pyright: ignore[reportPrivateUsage]
+        return shlex.join(land_queue._urgent_words(claim))  # pyright: ignore[reportPrivateUsage]
+
+    def test_a_line_pass_removes_the_hold_of_a_killed_group_that_ended(self) -> None:
+        self._private_list()
+        self._add_approved("unit l1", "a" * 40)
+        group = self._claim()
+        land_queue.hold_killed(group.group_id)
+        _ = group.close()
+        self.assertEqual(self.run_line("recover-group")[0], 0)
+        self.assertFalse(land_queue.killed(group.group_id))
+
     def test_replace_keeps_merge_first_and_ends_a_bypass_for_another_commit(self) -> None:
         self._private_list()
         for kind, commit, keeps in (("merge-first", "b" * 40, True), ("bypass", "b" * 40, False), ("bypass", "a" * 40, True)):

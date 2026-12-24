@@ -4129,6 +4129,13 @@ function installCardTransport(view){
             with self.subTest(key=key):
                 link = review_page.ListReviewLink(key, review_page.list_review_copy(linked[key]))
                 self.assertIs(unpublished.resolve_list_link(self.root, link).state, state)
+        for name in ('linked-notes.md', 'linked-notes.txt'):
+            with self.subTest(name=name):
+                other = source.with_name(name)
+                _ = other.write_text('# Notes\nThis file is no Proposal.\n' if other.suffix == '.md' else author_left)
+                for wrong in (review_items.proposal_record_key(other), f'proposal/backlog: {other}: A row that left'):
+                    self.assertEqual(review_items.records_by_key(self.root, wrong, snapshot.members), [])
+                    self.assertFalse(list_page.removed_proposal(wrong))
 
     def test_malformed_linked_question_keeps_the_full_read_notice_and_other_records(self) -> None:
         keeper, identity, report, _ = self.completed_list_investigation()
