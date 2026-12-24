@@ -2833,8 +2833,7 @@ addEventListener('DOMContentLoaded', async () => {
         fresh_token = list_page.request_token(self.root, morty.id, item.id, request)
         status, response = self.post(studio_page.PAGE_PATH, urlencode({**fields, "id": "L99999", "token": fresh_token}),
                                      headers={send_hold.REPLAY_HEADER: "1"})
-        self.assertEqual(status, 400)
-        self.assertEqual(json.loads(response)["reason"], "the List token does not match this page")
+        self.assertEqual((status, json.loads(response)), (503, {"pending": True}))
         status, response = self.post(studio_page.PAGE_PATH, hold_id, headers={
             send_hold.REPLAY_HEADER: "1", send_hold.LIST_COMMIT_HEADER: "0" * 64})
         self.assertEqual(status, 400)

@@ -10162,6 +10162,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with self.assertRaisesRegex(list_records.ListError, "reopen the Closed item"):
             _ = the_list.queue_item(MORTY.id, fresh.id, top=False, source="runner")
 
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for kind in (ItemType.TASK, ItemType.QUESTION):
+            with self.subTest(kind=kind):
+                item = the_list.add(MORTY.id, "Check the draft", owner=RUNNER.id, source="nate",
+                                    changes={"item_type": kind, "state": ItemState.QUEUED}, from_unit_queue=True)
+                reason = f"Work on now and Add to queue are unavailable for {item.id} with this type or model."
+                with self.assertRaises(the_list.ActionChanged) as error:
+                    _ = the_list.work_on_now(MORTY.id, item.id, uuid4().hex)
+                self.assertEqual(str(error.exception), reason)
+                self.assertEqual(list_records.load(MORTY.id, item.id), item)
+
     def test_a_showrunner_session_queues_and_starts_its_items(self) -> None:
         item = self.add()
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
