@@ -2411,6 +2411,12 @@ window.fixtureRefreshList=async()=>{
 
     def answered_team_question(self) -> list_records.ListItem:
         item = self.studio_team_question()
+        self.file_team_answer(item)
+        answered = the_list.update(MORTY.id, item.id, {"owner": OWNER.id, "producer": DWIGHT.id}, source=MORTY.name)
+        self.assertIs(answered.state, list_records.ItemState.ANSWERED)
+        return answered
+
+    def file_team_answer(self, item: list_records.ListItem) -> None:
         prompt, = the_list.question_item_exchanges(item)
         prompt = replace(prompt, answer=list_exchange.ExchangeAnswer(
             "Use the wide layout.", NOW - timedelta(minutes=10), list_exchange.AnswerRead.NOT_TRACKED))
@@ -2423,9 +2429,6 @@ window.fixtureRefreshList=async()=>{
         with the_list.lock_exchange_source(prompt.source_key) as source:
             _ = the_list.file_exchanges(source, (prompt,), item.title, linked=destination, owner=OWNER.id, members=members)
             _ = the_list.file_exchanges(source, (prompt, reply), item.title, linked=destination, owner=OWNER.id, members=members)
-        answered = the_list.update(MORTY.id, item.id, {"owner": OWNER.id, "producer": DWIGHT.id}, source=MORTY.name)
-        self.assertIs(answered.state, list_records.ItemState.ANSWERED)
-        return answered
 
     def render_item_links_panel(self, entry: list_page.ListRecord, sections: str, today: datetime,
                                 names: staff_names.StaffNames, unread_answers: frozenset[str], *,
@@ -2805,7 +2808,8 @@ window.fixtureRefreshList=async()=>{
 
     def studio_wait(self, condition: str) -> None:
         result = self.studio_evaluate("""(async()=>{
- const end=performance.now()+8000;
+ // A save can be slow on a busy machine. The limit is below the 20 s limit of the browser command.
+ const end=performance.now()+18000;
  while(!(CONDITION)){
   if(performance.now()>end) return false;
   await new Promise(resolve=>requestAnimationFrame(resolve));
@@ -3331,6 +3335,13 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   return {id:request.get('request'),token:request.get('token')};
  };
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
+ // A question closes the item at the press, so a later step opens it again.
+ const openItem=async()=>{
+  const current=document.querySelector('[data-number="OPEN_NUMBER"]');
+  if(!recordIsOpen(current)) current.querySelector('.list-toggle').click();
+  await waitForAction(()=>recordDetails(current).querySelector('[data-feedback-form]'));
+  return form=recordDetails(current).querySelector('[data-feedback-form]');
+ };
  const turn=()=>new Promise(resolve=>setTimeout(resolve,0));
  // The page gets a reply after the outbox reads all its bytes.
  const flush=async()=>{

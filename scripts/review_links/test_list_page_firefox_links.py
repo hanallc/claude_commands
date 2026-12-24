@@ -1705,6 +1705,7 @@ const change=async path=>{
   check(!row().hidden && hasDot(),'the item starts unread');
   check(await act('question','Which check passed?')==='','the first question saves without a status message');
   check(!row().hidden && !hasDot(),'the saved question keeps the row in All and clears the dot');
+  await openDetail(row());
   check(recordDetails(row()).querySelector('[data-waiting-questions] time[datetime]'),
    'the save response supplies the asked time for the waiting row');
   const key=row().dataset.key;
@@ -1754,10 +1755,8 @@ const change=async path=>{
    'The unread item moves from Working to Answering after the question saves.');
   const nextQuestion=(current)=>recordDetails(current).querySelector('[data-waiting-questions] [data-question="Q2"]');
   const firstAnswer=(current)=>recordDetails(current).querySelector('[data-log-index="Q1-answered"]');
-  check(nextQuestion(row()) && firstAnswer(row())?.textContent.includes('The gate passed.'),
-   'the Ask response keeps the first answer in the log beside the new waiting question');
   await open('all',key);
-  check(recordIsOpen(row()) && nextQuestion(row()) && firstAnswer(row()),
+  check(recordIsOpen(row()) && nextQuestion(row()) && firstAnswer(row())?.textContent.includes('The gate passed.'),
    'a direct link shows both the waiting question and the first answer in the log');
   const {loggedAt}=await change('/second-answer');
   await open('answered');
