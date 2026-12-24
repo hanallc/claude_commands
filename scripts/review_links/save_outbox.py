@@ -345,7 +345,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    const refused=read(key);
    if(refused?.path!==path) return [];
    localStorage.removeItem(key);
-   return [{body:refused.body,response:new Response(refused.reply.body,refused.reply)}];
+   return [{id:key.slice(refusedPrefix.length),body:refused.body,response:new Response(refused.reply.body,refused.reply)}];
   });
  }
  async function finish(entry,response){

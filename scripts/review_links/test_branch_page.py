@@ -361,7 +361,7 @@ class BranchPageTests(unittest.TestCase):
             body = urlencode({"token": page.token, "branch": branch})
             headers = {"Content-Type": "application/x-www-form-urlencoded"}
             before = fixture.remote_names()
-            with serve.ReviewLinksServer((serve.tailscale_ip(), 0), root) as server:
+            with started_review_server(("127.0.0.1", 0), root) as server:
                 thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
                 thread.start()
                 connection = HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)
