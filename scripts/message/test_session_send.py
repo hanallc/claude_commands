@@ -217,7 +217,7 @@ class SessionSendTests(unittest.TestCase):
         arguments = ["--to", "uds:/fixture/socket", "--text", "Line one.\nLine two."]
         launcher = str(session_send.PYTHON_LAUNCHER)
         sender = [launcher, str(session_send.SEND_SCRIPT), *arguments]
-        with mock.patch.object(os, "execv") as exec_sender:
+        with mock.patch.object(os, "execvp") as exec_sender:
             with mock.patch.object(sys, "argv", ["session_send", *arguments]):
                 with self.assertRaisesRegex(SystemExit, "usage"):
                     session_send.main()

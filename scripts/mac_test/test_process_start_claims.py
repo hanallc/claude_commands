@@ -173,8 +173,7 @@ class ClaimProcessStartTests(unittest.TestCase):
                 "repo_name": scope.name, "repo_key": scope.key,
                 "remote_host": "fixture-box",
             }
-            canonical = mac_test.claim_path(paths, scope)
-            path = canonical.with_name(canonical.stem + ".slot-2.json")
+            path = mac_test.claim_path(paths, scope)
             path.parent.mkdir()
             mac_test.write_json(path, record)
             held, = mac_test.read_claims(paths)
@@ -192,10 +191,10 @@ class ClaimProcessStartTests(unittest.TestCase):
                   redirect_stdout(output)):
                 with mac_test.locked(paths.lock):
                     result = mac_test.take_over_kept_claim(args, held, {**record}, session=session)
-                self.assertEqual(result, mac_test.ClaimFinished(13, ("leftovers: fixture-box", "slot: 2")))
+                self.assertEqual(result, mac_test.ClaimFinished(13, ("leftovers: fixture-box",)))
                 self.assertEqual(output.getvalue(), "")
                 self.assertEqual(mac_test.command_claim(args, paths, watch_claim=False, session=session), 13)
-            self.assertEqual(output.getvalue().splitlines(), ["leftovers: fixture-box", "slot: 2"])
+            self.assertEqual(output.getvalue().splitlines(), ["leftovers: fixture-box"])
             saved, = mac_test.read_claims(paths)
             self.assertEqual(saved.scope, scope)
             self.assertEqual(claim_state.claim_identity(saved.record), claim_state.claim_identity(record))

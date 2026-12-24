@@ -407,7 +407,7 @@ class DenyRuleReachTests(TestCase):
         self.assertTrue(calls(function(ledger, "append"), "writing"))
         writer = function(function(ledger, "writing"), "write")
         self.assertTrue(calls(writer, "os.write"))
-        hook = python_source("hooks/user-prompt-submit-conversation-pause.py")
+        hook = python_source("hooks/prompt_steps.py")
         self.assertTrue(calls(hook, "prompt_ledger.append"))
         recorder = python_source(PROMPT_RECORD)
         for name in ("record_queued", "_import"):

@@ -171,7 +171,10 @@ class PageCleanupTests(unittest.TestCase):
             result = self.cleanup.run_if_due()
         assert result is not None
         self.assertIs(result.kind, CleanupKind.LIMIT)
-        self.assertIn("full cleanup at the memory limit", self.cleanup.journal_lines(result)[0])
+        self.assertEqual(self.cleanup.journal_lines(result)[0], (
+            f"full cleanup at the memory limit: 0.00 s, {result.removed} objects removed, "
+            f"{int(FIRST_SIZE * LIMIT_GROWTH)} memory blocks at the start, {FIRST_SIZE} at last known size, "
+            f"{int(FIRST_SIZE * LIMIT_GROWTH)} stay"))
 
     def test_the_memory_has_a_limit_with_no_quiet_moment_after_the_start(self) -> None:
         self.cleanup.start()
@@ -226,9 +229,9 @@ class PageCleanupTests(unittest.TestCase):
 
     def test_the_short_cleanups_share_one_journal_line(self) -> None:
         self.started()
-        short = CleanupResult(CleanupKind.QUIET, SLOW_SECONDS / 2, 3, FIRST_SIZE)
+        short = CleanupResult(CleanupKind.QUIET, SLOW_SECONDS / 2, 3, FIRST_SIZE, FIRST_SIZE, FIRST_SIZE)
         self.assertEqual(self.cleanup.journal_lines(short), [])
-        slow = CleanupResult(CleanupKind.BUSY, SLOW_SECONDS, 0, FIRST_SIZE)
+        slow = CleanupResult(CleanupKind.BUSY, SLOW_SECONDS, 0, FIRST_SIZE, FIRST_SIZE, FIRST_SIZE)
         self.assertEqual(self.cleanup.journal_lines(slow), [slow.text()])
         self.readings.now += REPORT_SECONDS - FIRST_PAGES_SECONDS - QUIET_SECONDS * 2
         self.assertEqual(self.cleanup.journal_lines(short), [

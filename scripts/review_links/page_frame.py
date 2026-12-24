@@ -588,11 +588,14 @@ PAGE_SAVE_SCRIPT = ("const pageSaveReportPath=" + json.dumps(PAGE_SAVE_REPORT_PA
 const failedPages=new Set();
 const pageSaveFetch=window.fetch.bind(window);
 class PageSaveRefusal extends Error{}
+// The server marks a failed action that it does not repeat. The page sends one fault report for it.
+class PageActionFault extends Error{}
 async function pageSaveReply(response){
  let reply;
  try{reply=await response.json();}catch{throw new Error('The server reply is unreadable.');}
  if(response.ok) return reply;
  const reason=typeof reply?.reason==='string' && reply.reason ? reply.reason : 'HTTP '+response.status;
+ if(reply?.fault) throw new PageActionFault(reason);
  throw response.status<500 ? new PageSaveRefusal(reason) : new Error(reason);
 }
 async function reportPageSave(page,report,command=false){
@@ -2000,7 +2003,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
  });
 }
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          slot,replace,onStored,itemName,buttonName,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
+                          slot,replace,keepRefusal,onStored,itemName,buttonName,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const headers=new Headers(init.headers);
  if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
@@ -2019,7 +2022,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const button=buttonName ?? undoLabel ?? (control?.closest('button')?.textContent.trim() ||
   headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || '');
  const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button || document.title,
-  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body));
+  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),keepRefusal);
  const closing=new AbortController();
  const stop=()=>closing.abort();
  addEventListener('pagehide',stop,{once:true});

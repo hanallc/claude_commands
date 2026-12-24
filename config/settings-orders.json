@@ -91,6 +91,9 @@
     "sweep": 11,
     "sweep_build_floor_gib.natedev": 6
   },
+  "list_copy": {
+    "leave_out.list": 5854
+  },
   "mac_test": {
     "free_floor_gib": 27,
     "offload": 65,

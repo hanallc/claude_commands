@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
@@ -222,10 +223,12 @@ class FormerOwners:
 
     @cached_property
     def snapshot(self) -> tuple[int, ...]:
-        try:
-            return generation((send.STATE / "keys.json").stat())
-        except FileNotFoundError:
-            return ()
+        parts: list[int] = []
+        # An append changes only the second file. The file number keeps the two results apart.
+        for number, name in enumerate(("keys.json", "keys.changes")):
+            with suppress(FileNotFoundError):
+                parts.extend((number, *generation((send.STATE / name).stat())))
+        return tuple(parts)
 
     @cached_property
     def states(self) -> send.KeyStates:

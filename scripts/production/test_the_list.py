@@ -40,7 +40,7 @@ from scripts.list_stop import admission
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import atomic_file, conf, file_lock, main_publish, operation_deadline
+from scripts.lib import atomic_file, conf, file_lock, operation_deadline, ssh_command
 from scripts.lib.garbage_test_support import loop_objects
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
@@ -3163,19 +3163,19 @@ the_list.fire_scheduled(timedelta(minutes=2))
         run_key = "fixture run"
         receipt = subprocess.CompletedProcess(["ssh"], 0, f"confirmed {item.id}\n", "")
         with (patch.object(remote, "local_machine", return_value="mac"),
-              patch.object(sys, "platform", "darwin"),
-              patch.object(main_publish, "ssh", return_value=receipt) as ssh):
+              patch.object(staff, "is_owner", return_value=False),
+              patch.object(ssh_command, "run_command", return_value=receipt) as ssh):
             the_list.fire_scheduled(UPKEEP_INTERVAL)
             self.assertEqual(attempted.read_text(), "")
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(self.command("confirm", "--id", item.id, "--run", run_key),
                              (0, f"confirmed {item.id}\n", ""))
-            args = cast(tuple[str, ...], ssh.call_args.args)
-            self.assertEqual(shlex.split(args[0]), ["CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={MORTY.current_session}",
+            ssh.assert_called_once()
+            command, limit = cast(tuple[list[str], float], ssh.call_args.args)
+            self.assertEqual((command[0], command[-2], limit), (os.environ.get("ZONE_SSH") or "ssh", "natedev", 45))
+            self.assertEqual(shlex.split(command[-1]), ["cd", "/", "&&", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={MORTY.current_session}",
                              "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/production/the_list.py",
                              "confirm", "--id", item.id, "--run", run_key])
-            ssh.assert_called_once_with(args[0], ssh_program=os.environ.get("ZONE_SSH") or "ssh", host="natedev",
-                                        time_limit=main_publish.CommandTimeLimit(45))
 
     def test_repeat_series_limit_uses_the_live_setting(self) -> None:
         start = "2026-11-30T17:00:00Z"
@@ -5849,6 +5849,46 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertFalse(index.exists(), "a reader does not create the index")
         _ = the_list.update(MORTY.id, plain.id, {"title": "Plain item, third title"}, source="nate")
         self.assertEqual(index.read_text(encoding="utf-8"), scanned, "the next save writes the index")
+
+    def test_a_page_reads_the_saved_index_and_the_new_keys_of_the_opened_item(self) -> None:
+        opened, other = self.add("Opened item"), self.add("Other item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        for item, key in ((opened, "runner/C11"), (other, "runner/C12")):
+            with patch.object(the_list, "_record_handoffs"):
+                _ = the_list.file_change_verdict_report(item.id, key, "Check the margin.", title=item.title)
+        row = list_records.ScannedListRow(MORTY.id, list_records.load(MORTY.id, opened.id))
+
+        def found(index: the_list.ReviewHandoffIndex) -> list[str]:
+            return [entry.item.id for entry in the_list.review_handoff_list_records(
+                {"runner/C11", "runner/C12"}, set(), ZoneInfo("UTC"), sources=[], on_read_error=Mock(),
+                on_read_success=Mock(), index=index)]
+
+        with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("a page request read every List row")):
+            self.assertEqual(found(the_list.ReviewHandoffIndex.for_page(ZoneInfo("UTC"), (row,))), [opened.id])
+        self.assertEqual(found(the_list.ReviewHandoffIndex()), [opened.id, other.id])
+        self.assertEqual(found(the_list.ReviewHandoffIndex.for_page(ZoneInfo("UTC"))), [opened.id, other.id])
+
+    def test_a_save_does_not_wait_for_an_index_rebuild_and_keeps_its_row(self) -> None:
+        saved, unrecorded = self.add("Saved in the scan"), self.add("Unrecorded item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        with patch.object(the_list, "_record_handoffs"):
+            _ = the_list.file_change_verdict_report(unrecorded.id, "runner/C12", "Check the gap.", title=unrecorded.title)
+        scan = the_list._scanned_handoff_index  # pyright: ignore[reportPrivateUsage]
+
+        def save_after_scan(*, on_read_error: Callable[[Path, Exception], None],
+                            on_read_success: Callable[[Path], None] | None = None,
+                            zone: ZoneInfo | None = None) -> the_list.HandoffIndex:
+            index = scan(on_read_error=on_read_error, on_read_success=on_read_success, zone=zone)
+            with ThreadPoolExecutor(1) as other:
+                _ = other.submit(the_list.file_change_verdict_report, saved.id, "runner/C11", "Check the margin.",
+                                 title=saved.title).result(timeout=20)
+            return index
+
+        with patch.object(the_list, "_scanned_handoff_index", side_effect=save_after_scan) as scanned:
+            for _ in range(2):
+                self.assertEqual({row.item.id for row in the_list.handoff_list_records({"runner/C11", "runner/C12"})},
+                                 {saved.id, unrecorded.id})
+            scanned.assert_called_once()
 
     def test_one_unreadable_handoff_row_reports_one_read_error(self) -> None:
         held = self.add("Report item")
@@ -9106,6 +9146,69 @@ the_list.fire_scheduled(timedelta(minutes=2))
                   patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session})):
                 self.assertEqual(self.command(*args), (1, "", f"the_list: no List folder for keeper {missing}\n"))
                 self.assertFalse(list_records.folder(missing).parent.exists())
+
+    def test_a_question_of_nate_takes_only_older_requests_out_of_needs_me(self) -> None:
+        def at(minutes: int) -> datetime:
+            return START + timedelta(minutes=minutes)
+
+        def ask_for(kind: list_records.AskKind, item: list_records.ListItem, minutes: int) -> None:
+            with patch.object(the_list, "now", return_value=at(minutes)):
+                _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what="Publish the report.",
+                                     why="The meeting needs it.", config=False, requester=MORTY.id, source="morty")
+
+        def shown(item: list_records.ListItem) -> tuple[bool, int, int]:
+            """Read the place in Needs me, its asks and its Go rows from the full record and from its published row."""
+            full = list_records.load(MORTY.id, item.id)
+            rows = the_list.display_projected_list_records(
+                lambda row: row.studio.display,
+                lambda _keeper, _item, _row: self.fail("The published row must be current."), only_keeper=MORTY.id)
+            published, = (row for row in rows if row.id == item.id)
+            self.assertTrue(published.display_only)
+            members = staff.snapshot()
+            results = {(the_list.needs_nate(row, members, parked=False, asked_after_park=False),
+                        len(the_list.needs_me_asks(row, members)), len(the_list.go_requests(row, members)))
+                       for row in (full, published)}
+            result, = results
+            return result
+
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        marked = frozenset({list_records.ItemMark.NEEDS_ME})
+        for name, kind, marks, before in (
+            ("approval", list_records.AskKind.APPROVAL, list_records.NO_ITEM_MARKS, (True, 1, 0)),
+            ("Go", list_records.AskKind.GO, list_records.NO_ITEM_MARKS, (False, 0, 1)),
+            ("mark", None, marked, (True, 0, 0)),
+            ("mark and Go", list_records.AskKind.GO, marked, (True, 0, 1)),
+        ):
+            with self.subTest(name):
+                with patch.object(the_list, "now", return_value=START):
+                    item = self.add(changes={"state": list_records.ItemState.WORKING})
+                    if marks:
+                        _ = the_list.update(MORTY.id, item.id, {"marks": marks, "needs_me_sentence": "Read the report."},
+                                            source="morty")
+                if kind is not None:
+                    ask_for(kind, item, 1)
+                self.assertEqual(shown(item), before)
+                with patch.object(the_list, "now", return_value=at(2)):
+                    _ = list_question_delivery.ask_question(
+                        MORTY.id, item.id, list_records.PageRequest(f"ask-{item.id}", "question", "Which report?"), status)
+                self.assertEqual(shown(item), (False, 0, 0))
+                asked = list_records.load(MORTY.id, item.id)
+                self.assertEqual((len(the_list.answerable_asks(asked, staff.snapshot())), asked.marks),
+                                 (0 if kind is None else 1, marks))
+                # A request that opens after his question shows at once.
+                ask_for(list_records.AskKind.APPROVAL, item, 3)
+                later = 1 if kind is list_records.AskKind.GO else 0
+                self.assertEqual(shown(item), (True, 1 + (kind is list_records.AskKind.APPROVAL), later))
+                with patch.object(the_list, "now", return_value=at(4)):
+                    _ = list_question_delivery.ask_question(
+                        MORTY.id, item.id, list_records.PageRequest(f"again-{item.id}", "question", "Which part?"), status)
+                self.assertEqual(shown(item), (False, 0, 0))
+                with patch.object(the_list, "now", return_value=at(5)):
+                    for question in ("Q1", "Q2"):
+                        code, _, error = self.command("answer", item.id, "--question", question, "--text", "The first one.")
+                        self.assertEqual((code, error), (0, ""))
+                self.assertEqual(shown(item)[1:], (1 + (kind is list_records.AskKind.APPROVAL), later))
+                self.assertTrue(shown(item)[0])
 
     def test_page_mark_read_keeps_a_waiting_item_with_an_open_question(self) -> None:
         item = self.add(changes={"state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.NEEDS_ME})})

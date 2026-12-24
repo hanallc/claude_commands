@@ -677,7 +677,7 @@ class OffloadCommandTests(MacCommandFixture):
             self.assertIn(fragment, receiver_argument)
         self.assertIn("--exclude=/mac.keep", copy["args"])
         self.assertEqual(copy["args"][-2:], [f"{self.repository}/", f"mac:{shlex.quote(str(checkout))}/"])
-        self.assertEqual(copy.get("exclude"), "/.git\n/target\n/generated/\n/.linux-run.json\n")
+        self.assertEqual(copy.get("exclude"), "/.git\n/target\n/generated/\n")
 
         run = events[2]["args"]
         self.assertEqual(run[: len(ssh_arguments)], ssh_arguments)

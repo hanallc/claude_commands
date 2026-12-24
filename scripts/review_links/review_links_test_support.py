@@ -60,7 +60,7 @@ from scripts.review_links.browser_test_support import (
     firefox_test_environment, shared_firefox, marionette_command, marionette_limit,
     USE_SESSION_TIMEOUT, wait_for_firefox_load,
 )
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.setting_controls_test_support import (
     MODEL_CONFIG_FIXTURE, write_accounts_console_config, write_model_config_fixture,
 )
@@ -1416,7 +1416,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
         def on_mac(ssh: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(ssh[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
-            forwarded = shlex.split(ssh[4])[2:]
+            command = shlex.split(ssh[4])
+            forwarded = command[3:command.index(")")]
             self.assertEqual(forwarded[0], "answer-question")
             self.assertNotIn("--machine", forwarded)
             output = StringIO()
@@ -1424,7 +1425,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                   patch.object(reply_tokens, "path", return_value=case.root / "absent-reply-token.key"),
                   patch.object(record_store, "local_machine", return_value=mac), redirect_stdout(output)):
                 status = change_page.main(forwarded)
-            return subprocess.CompletedProcess(ssh, status, output.getvalue(), "")
+            # SSH to the Mac ends with 0 for each command.
+            return subprocess.CompletedProcess(ssh, 0, output.getvalue() + f"\nrc={status}\n", "")
 
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(natedev / "review"),
                                     "SHOWRUNNER_STATE_DIR": str(natedev / "state")}),
@@ -2783,7 +2785,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             return lambda path, headers, data: replay(path, {
                 name: value.replace(f":{self.port}", f":{port}") for name, value in headers.items()}, data)
         with (patch.object(send_hold, "replay_to", replay_from_the_new_port),
-              serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted, patch.object(restarted, "service_actions")):
+              ReviewLinksTestServer(("127.0.0.1", 0), self.root) as restarted):
             answering = threading.Thread(target=restarted.serve_forever, daemon=True)
             answering.start()
             try:
@@ -2866,17 +2868,19 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                            server: serve.ReviewLinksServer | None = None) -> tuple[int, dict[str, object]]:
         """Post an Accounts move. For a submitted move, wait for its end and give its result."""
         status, reply = self.accounts_move_start(fields, port=port)
-        if status != 202:
+        if status != 200 or fields["action"] != "submit" or "when" in fields:
             return status, reply
         run = (server or self.server).profile_moves.find(str(fields["request_id"]))
         assert run is not None
         return run.reply.result(timeout=TEST_HANG_GUARD_SECS)
 
-    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
+    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None,
+                            press: str = "") -> tuple[int, dict[str, object]]:
         port = self.port if port is None else port
         with contextlib.closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as connection:
             connection.request("POST", accounts_page.PAGE_PATH, json.dumps(dict(fields)),
-                               {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"})
+                               {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json",
+                                **({send_hold.REQUEST_HEADER: press} if press else {})})
             response = connection.getresponse()
             return response.status, cast(dict[str, object], json.loads(response.read()))
 
@@ -3162,6 +3166,8 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
               patch.object(serve, "builds_operator", return_value=True),
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(time, "time", return_value=1000) as clock):
             if read_before_expiry:
                 self.assertEqual(json.loads(self.request(kill_action.PATH).body)["results"], [saved])
