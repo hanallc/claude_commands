@@ -41,15 +41,18 @@ Expect no error. `checkout` and `loaded` must both be the commit that `git rev-p
 Then read the second Mac, `max`. The facts command does not read it. These commands only read:
 
 ```sh
-ssh max 'git -C ~/.claude rev-parse HEAD; git -C ~/.claude status --porcelain --untracked-files=no; echo "rc=$?"'
-ssh max 'curl -s -m 10 http://100.101.47.74:8765/console/loaded-revision; echo "rc=$?"'
+ssh max 'git -C ~/.claude rev-parse HEAD; echo "rev-parse rc=$?"; git -C ~/.claude status --porcelain --untracked-files=no; echo "status rc=$?"'
+ssh max 'curl -s -m 10 http://100.101.47.74:8765/console/loaded-revision; echo "curl rc=$?"'
 ```
 
-Expect `rc=0` two times and no changed file.
+If `ssh` cannot connect to `max`, write "max does not answer" in the report and continue. A Mac that is off or asleep cannot write.
+If `max` answers, expect `rc=0` three times and no changed file.
 The commit of the checkout and the `revision` value must both be the commit that `git rev-parse HEAD` prints on natedev.
+If a value is different, wait 15 minutes for one run of `claude-sync` on `max`. Then read both values again.
 Send the two values to workqueue. `ssh` can exit 0 after a failed command, so read the `rc` lines.
 
-Row 0 fails if a command gives an error, if one of the two Macs does not answer, if `max` has a changed file, or if one of the values is different.
+Row 0 fails for the first Mac if its command gives an error, if it does not answer, or if one of its values is different.
+Row 0 fails for `max` only if it answers and one of these is true: a command gives an error, a file is changed, or a value is still different after the wait.
 Then the cutover does not start and no data changes. The director tells workqueue, and workqueue tells simone at once.
 After a repair of a Mac, repeat row 0 from its first command.
 
