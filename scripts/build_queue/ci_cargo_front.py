@@ -187,7 +187,9 @@ def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_fo
             now, str(sidecar), repository, worktree,
             os.environ.get("RUNNER_NAME", ""), os.environ.get("GITHUB_JOB", ""), test_width,
             route=records.direct_cargo_route(),
-            job_start=queue_job_start(boot_start, now=now, boot_now=time.clock_gettime(time.CLOCK_BOOTTIME)), item=item)
+            job_start=queue_job_start(boot_start, now=now, boot_now=time.clock_gettime(time.CLOCK_BOOTTIME)), item=item,
+            github_run=records.parse_github_run(os.environ.get("GITHUB_REPOSITORY", ""),
+                os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")))
         with ExitStack() as reservation:
             try:
                 held = reservation.enter_context(queue_place.held_reservation(request))

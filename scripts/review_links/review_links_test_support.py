@@ -3017,6 +3017,8 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
               patch.object(serve, "builds_operator", return_value=True),
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(time, "time", return_value=1000) as clock):
             if read_before_expiry:
                 self.assertEqual(json.loads(self.request(kill_action.PATH).body)["results"], [saved])

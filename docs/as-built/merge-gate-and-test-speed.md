@@ -1504,6 +1504,12 @@ A fix for an open blocking item still goes to the front. Its kept place ends.
 Withdraw, replacement, migration, and cleanup save the disposition of each row before they change the line.
 Builds reads a preview of the group claims and queue.
 `resume-group` schedules the same group for rows that reach a search limit.
+A Kill of a merge test on the Builds page saves a hold in `groups/killed/` of the gate state folder (List 1010).
+Each run and recovery of that group or urgent claim refuses or skips it, and `list` shows **Killed from the Builds page**.
+The hold keeps the rows of the group. It holds back no other row.
+A killed urgent claim refuses `withdraw` and a replacement until `resume-group`.
+`resume-group <id>` ends the hold and wakes the merge unit. A line pass removes the hold of a group or claim that ended.
+The units of the group get no stop notice for a Kill.
 The units board reads the line to show `<Nth> in line` for a waiting checkpoint.
 
 ### Queued checkpoint batches

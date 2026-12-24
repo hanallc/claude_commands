@@ -18405,6 +18405,72 @@ class CiJobStartPlaceTests(unittest.TestCase):
             self.assertNotIn("ci_job_start", fixture.server.waiters[local.episode].row)
 
 
+class GitHubRunPlaceTests(unittest.TestCase):
+    RUN: ClassVar[records.GitHubRun] = records.GitHubRun("hanallc/hana", 4242, 2)
+
+    def test_the_github_run_stays_from_the_wait_through_a_restart_to_the_running_step(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            request = replace(fixture.service_request(), github_run=self.RUN)
+            _ = fixture.server.handle_request(request)
+            self.assertEqual(fixture.server.waiters[request.episode].row.get("github_run"), self.RUN)
+            fixture.server.persist()
+            place, = admission_state.read_state(fixture.state_dir).places.values()
+            self.assertEqual(place.github_run, self.RUN)
+            fixture.restart()
+            fixture.clock.advance(1)
+            # The repeated request has no GitHub run, so the service uses the saved one.
+            _ = fixture.server.handle_request(replace(request, github_run=records.GITHUB_RUN_NOT_RECORDED))
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+            waiting, = (step for step in reply.reading.view.waiting if step.pid == request.owner.pid)
+            self.assertEqual(waiting.github_run, self.RUN)
+            fixture.free(60 * GIB)
+            fixture.allow_next_start()
+            _ = fixture.server.run_pass()
+            self.assertIn(request.episode, fixture.server.reservations)
+            _ = fixture.server.run_pass()
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+            running, = (step for step in reply.reading.view.running if step.pid == request.owner.pid)
+            self.assertEqual(running.github_run, self.RUN)
+
+    def test_an_older_client_and_an_older_state_have_no_github_run(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            request = replace(fixture.service_request(), github_run=self.RUN)
+            envelope = wire.parse_record(wire.encode_request(request), dict[str, object])
+            del cast(dict[str, object], envelope["data"])["github_run"]
+            legacy = wire.parse_request(wire.encode_record(envelope))
+            assert isinstance(legacy, wire.ServiceEstimateRequest)
+            self.assertEqual(legacy.github_run, records.GITHUB_RUN_NOT_RECORDED)
+            _ = fixture.server.handle_request(legacy)
+            self.assertNotIn("github_run", fixture.server.waiters[request.episode].row)
+            fixture.server.persist()
+            saved = cast(dict[str, object], json.loads(fixture.state_text()))
+            row, = cast(dict[str, dict[str, object]], saved["places"]).values()
+            del row["github_run"]
+            _ = (fixture.state_dir / "state.json").write_text(json.dumps(saved))
+            place, = admission_state.read_state(fixture.state_dir).places.values()
+            self.assertEqual(place.github_run, records.GITHUB_RUN_NOT_RECORDED)
+
+    def test_older_code_ignores_the_github_run(self) -> None:
+        from scripts.build_queue.test_snapshot_codec import CI_CLIENT, pinned_snapshot_reader, service_snapshot
+
+        with AdmissionFixture() as fixture, pinned_snapshot_reader(CI_CLIENT) as (parse, schema, pinned):
+            request = replace(fixture.service_request(), github_run=self.RUN)
+            parse_request = cast(Callable[[str], object], getattr(pinned, "parse_request"))
+            old_request = parse_request(wire.encode_request(request))
+            self.assertEqual(cast(str, getattr(old_request, "episode")), request.episode)
+            snapshot = service_snapshot()
+            snapshot = replace(snapshot, running=(replace(snapshot.running[0], github_run=self.RUN,
+                measured=records.MeasuredMemory(1024)),))
+            old_step, = cast(tuple[object, ...], getattr(parse(codec.snapshot_value(snapshot), schema), "running"))
+            self.assertEqual(cast(str, getattr(old_step, "step")), "service")
+
+
 @dataclass(frozen=True)
 class ScopedMemoryTrace:
     reader: service.OperatingSystemReader

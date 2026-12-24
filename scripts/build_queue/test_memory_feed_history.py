@@ -3102,10 +3102,11 @@ class MemoryFeedTests(MemoryFeedFixture):
         with mock.patch.object(land_runs, "process_start", side_effect=read_start):
             lands, _, _ = memory_feed._land_queue_views(self.merge_archive, memory_feed.FeedStaff(staff.StaffSnapshot(())))  # pyright: ignore[reportPrivateUsage]
         processes = {**gate.process_table(proc), 74: gate.ProcessIdentity(0, "74")}
-        lookup = memory_feed._process_land_group  # pyright: ignore[reportPrivateUsage]
-        match = memory_feed._LandMatch  # pyright: ignore[reportPrivateUsage]
-        self.assertIs(lookup(processes, lands, 73, "73"), match.STANDALONE)
-        self.assertIs(lookup(processes, lands, 74, "74"), match.NO_RECORD)
+        lookup = memory_feed._process_land  # pyright: ignore[reportPrivateUsage]
+        land = lookup(processes, lands, 73, "73")
+        assert land is not None
+        self.assertIs(lands[land], memory_feed._LandMatch.STANDALONE)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(lookup(processes, lands, 74, "74"))
 
     def test_a_merge_row_names_its_real_state_and_cause(self) -> None:
         group = self.merge_group_fixture()
@@ -3140,6 +3141,8 @@ class MemoryFeedTests(MemoryFeedFixture):
             "waits for Merge first of linus x",
             "waits for the merge group of 63 changes to finish",
             "waits for its first test run"])
+        land_queue.hold_killed(group.group_id)
+        self.assertEqual(state(group, view, running=False, line=line(stops, {}, 63)), "Killed from the Builds page")
         words = memory_feed._merge_run_words  # pyright: ignore[reportPrivateUsage]
         self.assertEqual([words({**view, "part": "all", "changes": 63, "round": 1}),
                           words({**view, "part": "main", "pending": 38, "round": 2}),
