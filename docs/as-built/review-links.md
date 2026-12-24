@@ -3833,7 +3833,7 @@ After a lost Park or Close response, the List reads the current item before it r
 It checks the receipt for the exact request, including a Close that saved without a notice.
 Changed feedback uses the fresh signed request from the page.
 Each new send adds a random part to the signed request ID, also the first send. A second send from the same page text thus has its own ID.
-If the server refuses an ID because a different send used it, the page sends the words one time again with a new ID.
+If the server refuses an ID because a different send used it, the page shows the reason and keeps the words. The next press uses a new ID.
 A successful send clears the saved request ID and only the text that the user sent.
 The page checks the current text even when the user edits the words and then restores them.
 A complete read keeps the names of all missing recipients, including those for notices without words.
