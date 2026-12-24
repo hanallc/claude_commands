@@ -43,6 +43,7 @@
 // The verdict names each cell with pass or its error.
 // Use --kill-both-shot with an output PNG path for the full Builds page.
 // Use --kill-remote-shot with an output PNG path to capture the Running rows.
+// Use <output-folder> --kill-shared-shot to capture the Kill window of a merge test and of a CI run.
 // Use --step-count-shot with an output PNG path to capture the planned hold.
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
@@ -118,12 +119,13 @@ const killControlProof = previousPage === '--kill-control';
 const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : undefined;
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
+const killSharedShot = previousPage === '--kill-shared-shot';
 const stepCountShot = previousPage === '--step-count-shot';
 // List 1010: each running row kind shows Kill when its run has a stop route.
 const killRemoteShot = previousPage === '--kill-remote-shot';
 const killEveryRow = previousPage === '--kill-every-row' || killRemoteShot;
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof
-  || killEveryRow;
+  || killEveryRow || killSharedShot;
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
   || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || runningCardShots || standingProof || handlerTipProof
   || runningHeaderShot || laneLimitsProof || outsideQueueProof || killProof || newItemProof || swapFocusProof
@@ -1217,6 +1219,8 @@ try {
   const outsideStopped = {reference:outsideRef,step:outsideRow?.command,pid:outsideRow?.pid,
     stop:'Stopped',delivery:'Message sent',time:killTime,recipient_role:'worker',recipient_name:outsideRow?.owner,
     kill_number:2};
+  // The offers of the rows that share one Kill (List 1010).
+  let sharedOffers = {};
   let killPost;
   let killPostReply;
   let killRequest;
@@ -1409,7 +1413,7 @@ try {
       if (!killProof) {
         res.writeHead(403).end('{}');
       } else if (req.method === 'POST') {
-        if (killShot || killVerifyShot || killBothShot || killEveryRow) {
+        if (killShot || killVerifyShot || killBothShot || killEveryRow || killSharedShot) {
           res.writeHead(405).end('{}');
           return;
         }
@@ -1450,6 +1454,7 @@ try {
         const offers = {[killRef]:killOffer, ...(killShot || killVerifyShot ? {} : outsideOffers)};
         if (killBothShot) offers[researchRef] = researchOffer;
         if (killEveryRow) Object.assign(offers, everyRowOffers);
+        Object.assign(offers, sharedOffers);
         const query = new URL(req.url, 'http://localhost').searchParams;
         killReadReferences = new Set(query.getAll('reference'));
         const listed = [
@@ -2743,6 +2748,63 @@ try {
             }
             break browserProof;
           }
+          // List 1010: the rows of one merge test share one Kill. A CI run has one Kill and no recipient.
+          const mergeRef = '1'.repeat(64), ciRef = '2'.repeat(64);
+          const mergeWarning = 'This stops the whole merge test.', ciWarning = 'This cancels the whole CI run.';
+          const openSharedRows = async () => {
+            const aws = readings.kill_running.walk.find(row => row.scaler_run);
+            const ci = readings.remote_verify_kill.walk.find(row => row.machine === 'natedev' && row.ci_label);
+            assert.ok(aws && ci, 'The fixture needs an AWS row and a CI row.');
+            // The merge run has its own PID. No row shows it.
+            sharedOffers = {
+              [mergeRef]:{...killOffer, handle:'3'.repeat(64), pid:3100001, step:'merge test', warning:mergeWarning,
+                started_by:'natemerge, a unit director', recipient_name:'linus',
+                message:`${killMessage('merge test', 3100001)} The merge stays stopped. To run it again: land_queue.py resume-group c-1`},
+              [ciRef]:{handle:'4'.repeat(64), pid:3100004, started_by:'GitHub CI on hana-linux-2', recipient_name:'',
+                step:'CI run', warning:ciWarning, message:killMessage('CI run', 3100004)},
+            };
+            killResults = [];
+            retainedKillResults = [];
+            killPost = killPostReply = undefined;
+            servedReading = {...base, psi:{some:0,full:0}, pressure:'none', waiters:[], held_places:[], outside_queue:[],
+              staff_names:{...base.staff_names, ...readings.kill_running.staff_names, ...readings.remote_verify_kill.staff_names},
+              walk:[
+                {...local, key:'merge-local', name:'unit-board test affected', title:{unit:'unit-board',step:'test affected'},
+                  pid:3100002, kill_ref:mergeRef},
+                {...aws, key:'merge-aws', pid:3100003, kill_ref:mergeRef, started_at:fixtureTime - 600},
+                {...ci, key:'ci-run', pid:3100004, kill_ref:ciRef, started_at:fixtureTime - 300},
+                local]};
+            await navigate('memory_live.html');
+            await evaluate('refreshKill()');
+          };
+          if (killSharedShot) {
+            const paths = [];
+            for (const [key, name, warning] of [['merge-aws', 'kill-merge-test-dark.png', mergeWarning],
+              ['ci-run', 'kill-ci-run-dark.png', ciWarning]]) {
+              await openSharedRows();
+              const shown = await evaluate(`(() => {
+                document.querySelector('.legend-box:not(#build-limits)').open = false;
+                for (const section of document.querySelectorAll('#leftovers, #swap, #report-charts')) section.hidden = true;
+                document.body.style.paddingBottom = '520px';
+                document.querySelector('#walk-title').scrollIntoView({block:'start'});
+                document.querySelector('tr[data-tip="row:${key}"] .kill-run').click();
+                const dialog = document.querySelector('#kill-dialog');
+                const boxes = ['#walk-title', '#walk', '#kill-dialog'].map(part => document.querySelector(part).getBoundingClientRect());
+                const left = Math.max(0, Math.min(...boxes.map(box => box.left)) - 8);
+                const top = Math.max(0, Math.min(...boxes.map(box => box.top)) - 8);
+                const right = Math.min(innerWidth, Math.max(...boxes.map(box => box.right)) + 8);
+                const bottom = Math.max(...boxes.map(box => box.bottom)) + 8;
+                return {open:dialog.open, warning:document.querySelector('#kill-effect').textContent,
+                  clip:{x:left+scrollX,y:top+scrollY,width:right-left,height:bottom-top,scale:1}};
+              })()`);
+              assert.deepEqual([shown.open, shown.warning], [true, warning]);
+              const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip:shown.clip});
+              paths.push(join(folder, name));
+              await writeFile(paths.at(-1), Buffer.from(shot.data,'base64'));
+            }
+            console.log(JSON.stringify({pass:true,paths}));
+            break browserProof;
+          }
           if (killBothShot) {
             const width = 1600;
             const height = await evaluate(`(async () => {
@@ -3014,6 +3076,52 @@ try {
               return {label:row.querySelector('td.kill').title, icon:!!row.querySelector('.kill-run')};
             })()`);
             assert.deepEqual(unavailable,{label:'Kill is not available for this run yet',icon:false});
+            await openSharedRows();
+            const sharedDialog = key => evaluate(`(() => {
+              const control = document.querySelector('tr[data-tip="row:${key}"] .kill-run');
+              showKillTip(control);
+              const pid = document.querySelector('#kill-tip:not([hidden]) dd span').textContent;
+              control.click();
+              const dialog = document.querySelector('#kill-dialog[open]');
+              const shown = element => element.getClientRects().length > 0;
+              const message = dialog.querySelector('#kill-message');
+              const view = {pid, warning:dialog.querySelector('#kill-warning').innerText.trim(),
+                labels:[...dialog.querySelectorAll('dt')].filter(shown).map(label => label.textContent),
+                values:[...dialog.querySelectorAll('dd')].filter(shown).length,
+                message:shown(message) ? message.textContent : null,
+                words:[...dialog.querySelectorAll('#kill-words, label[for="kill-words"]')].map(shown)};
+              dialog.querySelector('#kill-cancel').click();
+              return view;
+            })()`);
+            const normalView = {pid:String(killOffer.pid), warning:killWarning(killOffer.recipient_name),
+              labels:['Run','Pid','Progress','Started by'], values:4, message:killOffer.message, words:[true,true]};
+            const mergeView = pid => ({pid, warning:`${mergeWarning} This message goes to ${sharedOffers[mergeRef].recipient_name}:`,
+              labels:['Run','Started by'], values:2, message:sharedOffers[mergeRef].message, words:[true,true]});
+            const ciView = {pid:'3100004', warning:ciWarning, labels:['Run','Started by'], values:2, message:null,
+              words:[false,false]};
+            // A normal offer after each shared offer shows all lines again.
+            for (const [key, view] of [['merge-local', mergeView('3100002')], ['kill-fixture', normalView],
+              ['ci-run', ciView], ['kill-fixture', normalView], ['merge-aws', mergeView('3100003')]]) {
+              assert.deepEqual(await sharedDialog(key), view, key);
+            }
+            const mergeStates = `['merge-local', 'merge-aws'].map(key => {
+              const row = document.querySelector('tr[data-tip="row:' + key + '"]');
+              return [row.querySelector('.kill-state')?.textContent ?? '', !!row.querySelector('.kill-run')];
+            })`;
+            const bothStopping = [['Stopping',false],['Stopping',false]];
+            assert.deepEqual(await evaluate(mergeStates), [['',true],['',true]]);
+            assert.deepEqual(await evaluate(`(() => {
+              document.querySelector('tr[data-tip="row:merge-aws"] .kill-run').click();
+              document.querySelector('#kill-submit').click();
+              return ${mergeStates};
+            })()`), bothStopping);
+            assert.deepEqual(await nextKillPost(), {reference:mergeRef,token:killToken,handle:sharedOffers[mergeRef].handle,
+              words:'',kill_number:'0'});
+            const mergeStopping = {...stoppingResult,reference:mergeRef,step:'merge test',pid:sharedOffers[mergeRef].pid};
+            killResults = [mergeStopping];
+            killPostReply(mergeStopping);
+            await evaluate('window.killReplies[0]');
+            assert.deepEqual(await evaluate(mergeStates), bothStopping, 'The saved record must show on both rows.');
             console.log(JSON.stringify({pass:true,proof:'Kill control'}));
           }
           break browserProof;

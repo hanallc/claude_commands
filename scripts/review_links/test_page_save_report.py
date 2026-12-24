@@ -38,9 +38,7 @@ class PageSaveReportTests(ReviewLinksServerFixture):
                        settings_page.SCRIPT, settings_page.THEME_SCRIPT, settings_zone.SCRIPT, settings_page.SETTING_REQUEST,
                        settings_page.STUDIO_CLOSED_SCRIPT, alerts_page.SCRIPT, accounts_page.SCRIPT, pause_actions.SCRIPT):
             for text in ("Not saved", "No answer in ", "console-page-save-reports"):
-                # The row of a scheduled account move has this text one time. The repair of List 6217 removes this permit.
-                expected = int(script is accounts_page.SCRIPT and text == "Not saved")
-                self.assertEqual(script.count(text), expected, text)
+                self.assertNotIn(text, script)
 
     def test_a_failed_save_goes_to_the_save_faults_duty_and_returns_the_notice(self) -> None:
         notice: review_save_bug.SaveNotice = {"save_fault": "Save failed at 08:00; sent to receiver", "alert_pending": False}

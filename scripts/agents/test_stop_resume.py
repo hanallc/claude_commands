@@ -79,7 +79,7 @@ from scripts.notify.phone_footer import MESSAGE_MAX, phone_message_limit
 from scripts.notify.push_texts import RenderedPush, render
 from scripts.production import unit_lookup, test_worker
 from scripts.direct import pass_record, progress_history, step_record
-from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
+from scripts.lib.test_models_registry import claude_catalog_environment, use_default_code_mode, write_registry
 from scripts.agents.test_pane_record_recovery import FakeClient, fixture_launch_transcript
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
@@ -6031,6 +6031,7 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual("fixture daemon refused" in errors.getvalue(), unread)
 
     def test_a_live_switch_restores_code_mode_in_the_second_move(self) -> None:
+        _ = write_registry(models_registry.registry_path(), {"code_mode": {"unit": "false", "showrunner": "false"}}, update=True)
         variable = {code_mode.CODE_MODE_ENV: "1"}
         cases: tuple[tuple[staff.Kind, str], ...] = (("unit", "variable"), ("showrunner", "variable"), ("unit", "mark"),
                                                      ("showrunner", "mark"), ("unit", "off"))
@@ -8920,11 +8921,13 @@ class StopResumeTests(unittest.TestCase):
                                 doc=staff.LiveDoc(remote.local_machine(), document))
         _ = staff.set_home(stored.id, staff.SessionHome(account_home))
 
-        marked = staff.set_code_mode(stored.id)
+        use_default_code_mode()
+        ordinary = staff.by_id(stored.id)
+        assert ordinary is not None
 
         def start(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, *,
                   source_switch: code_mode.CodeModeSwitch, **_options: object) -> str:
-            self.assertEqual(row, marked)
+            self.assertEqual(row, ordinary)
             self.assertEqual(source_switch.transcript, transcript)
             _ = staff.update_current_session(staff.native_id(source), fresh)
             return "w1:p9"
@@ -9624,8 +9627,8 @@ class StopResumeTests(unittest.TestCase):
         _ = document.write_text("# Fixture production\n", encoding="utf-8")
         row = fixture_member("showrunner", name=name, runtime_id=self.entry["session_id"],
                              doc=staff.LiveDoc(remote.local_machine(), document))
-        _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
-        return staff.set_code_mode(row.id)
+        use_default_code_mode()
+        return staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
 
     def test_move_keeps_the_live_takeover_on_its_account_and_does_not_start_the_source(self) -> None:
         cases = (
@@ -9739,7 +9742,8 @@ class StopResumeTests(unittest.TestCase):
     def check_paused_move_starts_takeover(self) -> None:
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         home = self.root / ".claude3"
-        row = staff.set_code_mode(self.paused_move_unit(home).id)
+        row = self.paused_move_unit(home)
+        use_default_code_mode()
         source = home / "projects/fixture" / f"{row.current_session}.jsonl"
         _ = source.write_text('{"type":"repl-mode","replMode":false}\n', encoding="utf-8")
         abandoned = staff.native_id(fixture_runtime_id("stopped-paused-move-takeover"))
@@ -9786,6 +9790,45 @@ class StopResumeTests(unittest.TestCase):
                                                       home=staff.SessionHome(self.root / ".claude4")))
         restore.assert_not_called()
         continuation.assert_not_called()
+
+    def test_a_move_changes_an_ordinary_director_to_code_mode(self) -> None:
+        for caller in ("", "w1:p2"):
+            with self.subTest(own_pane=bool(caller)), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, StopResumeTests())
+                case.check_move_changes_an_ordinary_director(caller)
+
+    def check_move_changes_an_ordinary_director(self, caller: str) -> None:
+        row = self._code_mode_move_director()
+        source = self.root / ".claude3/projects/fixture" / f"{row.current_session}.jsonl"
+        _ = source.write_text('{"type":"repl-mode","replMode":false}\n', encoding="utf-8")
+        replacement = staff.native_id(fixture_runtime_id("ordinary-move-takeover"))
+        pane = "w1:p9"
+
+        def launch(_session: str, _destination: herdr.ExistingPane | herdr.NewTab,
+                   prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
+                   opening: herdr.OpeningPrompt, timeout: int, **_options: object) -> herdr.AgentLaunched:
+            self.assertEqual(kind, "claude")
+            self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+            self.assertNotIn("--resume", arguments)
+            self.assertIn(f"Take over session {row.current_session}.", opening.text)
+            self.assertIn(str(source), opening.text)
+            _ = opening.before_prompt(herdr.SessionTranscript(Path(prepared.env["CLAUDE_CONFIG_DIR"]), replacement))
+            self.launched.add(replacement)
+            return herdr.AgentLaunched(pane, self.client.submit_opening_prompt(
+                pane, opening, datetime.now(timezone.utc), timeout))
+
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": caller}),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started,
+              patch.object(self.client, "remember_row_tab"),
+              patch.object(restart, "_restore_workers", return_value=())):
+            result = stop_resume.move(row.name, "claude4", why="maintenance")
+        self.assertEqual(result, stop_resume.ClaudeUp(replacement, pane, "claude4"), repr(result))
+        started.assert_called_once()
+        self.start.assert_not_called()
+        self.assertEqual(staff.by_id(row.id), replace(row, current_session=replacement,
+                                                      home=staff.SessionHome(self.root / ".claude4")))
+        self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["requested", "confirmed"])
 
     def _check_move_with_pending_takeover(self, *, same_pane: bool, replacement_live: bool, restore_fails: bool) -> None:
         moves.store_file().unlink(missing_ok=True)
@@ -9862,6 +9905,8 @@ class StopResumeTests(unittest.TestCase):
 
     def test_move_resumes_the_director_in_its_saved_pane_when_no_takeover_is_pending(self) -> None:
         row = self._code_mode_move_director()
+        transcript = self.root / ".claude3/projects/fixture" / f"{row.current_session}.jsonl"
+        _ = transcript.write_text('{"type":"repl-mode","replMode":true}\n', encoding="utf-8")
         result = stop_resume.move(row.name, "claude4", why="maintenance")
 
         self.assertEqual(result, stop_resume.ClaudeUp(row.current_session, "w1:p2", "claude4"), repr(result))

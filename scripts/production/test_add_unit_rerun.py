@@ -368,12 +368,15 @@ class AddUnitRerunTests(AddUnitTestCase):
         # The conversation is in the folder of another account.
         transcript = home.with_name(".claude3") / "projects/fixture" / f"{opening['session_id']}.jsonl"
         transcript.parent.mkdir(parents=True, exist_ok=True)
-        _ = transcript.write_text('{"type":"user"}\n')
+        # The Claude fixture made an empty transcript in the folder of the first account.
+        (home / "projects/fixture" / transcript.name).unlink()
         saved = pending.read_bytes()
-        # The role changes to Codex before the repeat.
+        # The role changes to Codex before the repeat. Code Mode has no saved value.
         self.write_agent_config(family="codex", claude_set=False)
-        for conversation in (True, False):
-            with (self.subTest(conversation=conversation),
+        _ = write_registry(self.agent_config, replace_sections=("code_mode",), update=True)
+        for conversation, code_mode in ((True, False), (True, True), (False, False)):
+            _ = transcript.write_text('{"type":"user"}\n' + json.dumps({"type": "repl-mode", "replMode": code_mode}) + "\n")
+            with (self.subTest(conversation=conversation, code_mode=code_mode),
                   patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
                   patch.object(unit_lookup, "labeled_session", return_value=None),
                   patch.object(accounts, "select_unit_codex_account", side_effect=accounts.AccountsError("Codex start")),
@@ -392,6 +395,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                     self.assertEqual(arguments[arguments.index("--resume") + 1], opening["session_id"])
                     environment = cast(dict[str, str], launch.call_args.args[4])
                     self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(home))
+                    self.assertEqual(environment.get("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"), "1" if code_mode else None)
                     self.assertIn(member_launch.KEPT_LAUNCH_ENV, environment)
                     self.assertFalse(Path(environment[member_launch.KEPT_LAUNCH_ENV]).exists())
                 else:
