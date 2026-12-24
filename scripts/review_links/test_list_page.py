@@ -3388,6 +3388,10 @@ addEventListener('load',async()=>{
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                if "detail=1" not in self.path:
+                    # The fixture reads the full page before the test starts.
+                    super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
+                    return
                 write = self.wfile.write
 
                 def disconnect(data: bytes) -> int:
