@@ -144,7 +144,8 @@ After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
 Each new item of a caller has its own `add` draft, and the title identifies it.
 An `add` with another title can be an edit or a different item. It gets no model review when it shares one text of a refused draft, or its owner, unit, type, requester and related items.
-That `add` takes only the shared texts and settings from the draft. The refusal of the first item stays, so its corrected `add` passes.
+That `add` takes the shared texts and all settings from the draft. The refusal of the first item stays with the texts that remain.
+The corrected `add` of the first item passes when it keeps its title or another remaining text. If it keeps none of them, the model can refuse it again.
 A successful `add` clears all refusals of the draft with its title.
 The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
@@ -881,6 +882,12 @@ An empty rule gives one run.
 **Edit schedule** uses the same controls.
 The type filter shows the clock icon. **Start now** remains available.
 The scheduled job starts the work and sends the owner a message.
+If the message cannot arrive yet, the sender holds a copy. The run stays held until the copy arrives or the owner confirms with the run key.
+If the copy does not arrive in the confirmation time, the producer gets one message. A producer who is the owner gets none.
+When the item closes, a run ends if its instruction was sent, is held or is in the send.
+The close does not withdraw the copy, so a held copy can arrive after the item is closed.
+If a check saved the run but its send did not start before the close, the next check still sends the instruction, and the run waits for confirmation.
+The producer can still get the start message of that run. A run that no check saved does not start.
 Confirmation keeps the item Working. Delivery needs proof.
 Each delivery saves the proof and status. A repeat returns to Scheduled until the next run.
 The last delivery sets Delivered. Then nate can close the item.
@@ -1440,6 +1447,8 @@ Only `done` and `refused` store `result` and `result_at`.
   For example, use `the_list.py withdraw-ask L5 --ask A1 --reason "nate answered in words."`.
   A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
+  Use `--kind go` only when work stops until the answer. Otherwise use `--kind approval`.
+  The Studio shows an open Go request that waits for nate now under "Stops work now".
   The List producer, the item producer, or the named team that owns the item can open it.
   The CLI reads the List producer from `page.list.owner`.
   The existing Go command form without the three new flags still works for producers.

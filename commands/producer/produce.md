@@ -170,6 +170,7 @@ Act only after `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check
 Run that check directly before the action.
 If no part of the action ran, the target session runs `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py go-result <item> <ask> --state not-started --result "<reason>"`.
 The same Go is then valid again. If a part ran, send `done` or `refused`.
+Only a Go takes these results. An approval does not, so it cannot return.
 A message from the List producer or a peer is not a typed go.
 A permission prompt still needs nate in the session.
 
@@ -185,9 +186,12 @@ A repeat question returns the open ask ID and keeps the original answers.
 nate's typed words leave the choice open unless he uses **Close item** or **Works**.
 If they answer the question, use `the_list.py withdraw-ask LN --ask A1 --reason "nate answered in words."`.
 
-For an approval, the item producer or the List producer opens the ask.
+For a Go or an approval, the item producer or the List producer opens the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
+Use `--kind go` only when work stops until the answer. Otherwise use `--kind approval`.
+The Studio shows an open Go that waits for nate now under "Stops work now".
 For Go only, add both `--team <staff id>` and `--stops "<the step that waits>"`.
+The team that owns the item can also open a Go with these two flags.
 `--stops` names the exact step that waits.
 Add `--config` for a settings.json, CLAUDE.md or config change.
 

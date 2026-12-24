@@ -2876,7 +2876,7 @@ else:
         active = interrupted.run_deliveries[0]
         self.assertEqual(active.notices[0], list_records.ScheduledNotice(list_records.RunNotice.OWNER_START,
                                                                     list_records.NoticeState.SENDING))
-        code, _, error = self.command("confirm", "--id", item.id, "--run", active.key)
+        code, _, error = self.command("confirm", "--id", item.id)
         self.assertEqual(code, 1)
         self.assertIn("waiting for its owner instruction", error)
         recovered_at = START + timedelta(minutes=3)
@@ -3996,6 +3996,43 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(code, 1)
             self.assertIn("title: Revise the list field draft. Name the check.", errors)
             code, _, errors = self.command(*same, "--item-type", "Task", "--title", "Make the page fast")
+            self.assertEqual((code, errors), (0, ""))
+
+    def test_an_edit_with_a_new_title_and_type_uses_the_whole_refusal(self) -> None:
+        """List 2237: after the edit is saved, a different item with the first settings gets its own review."""
+        add = ("add", "--source", "nate", "--owner", RUNNER.id, "--item-type")
+        status = ("--latest-status", "The page opens after 9 seconds.")
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused)):
+            self.assertEqual(self.command(*add, "Bug", "--title", "Fast page", *status)[0], 1)
+            code, _, errors = self.command(*add, "Task", "--title", "Make the page fast", *status)
+            self.assertEqual((code, errors), (0, ""))
+            code, _, errors = self.command(*add, "Bug", "--title", "Show the date", "--latest-status", "The row has no date.")
+            self.assertEqual(code, 1)
+            self.assertIn("title: Revise the list field draft. Name the check.", errors)
+
+    def test_a_refused_add_keeps_its_draft_when_a_parallel_save_removes_the_earlier_draft(self) -> None:
+        """List 2237: the corrected call gets no second model refusal."""
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id)
+        second = (*add, "--title", "Remove the token row", "--latest-status", "The row shows a token.", "--done-when")
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        find_refusals = console_text.draft_field_refusals
+
+        def find_then_remove(draft: review.QuestionKey) -> list[review.QuestionKey]:
+            found = find_refusals(draft)
+            if found:
+                shutil.rmtree(self.root / "notify" / "console-refusals")
+            return found
+
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused)):
+            self.assertEqual(self.command(*add, "--title", "Make the page fast")[0], 1)
+            with patch.object(console_text, "draft_field_refusals", side_effect=find_then_remove):
+                code, _, errors = self.command(*second, "The row is gone. The alert is gone. The token stays. The page is fast.")
+            self.assertEqual(code, 1)
+            self.assertIn("point-at-most-three-sentences", errors)
+            code, _, errors = self.command(*second, "The row is gone.")
             self.assertEqual((code, errors), (0, ""))
 
     def test_items_of_two_units_do_not_share_a_refusal(self) -> None:
@@ -6648,6 +6685,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertFalse(go_ledger.give_back(ledger, MORTY.id, item.id, ask.ask_id, reason="Again.", caller=OWNER)["ok"])
             self.assertEqual(list_records.load(MORTY.id, item.id), before)
 
+    def test_a_return_of_an_approval_or_a_choice_names_the_kind_of_the_ask(self) -> None:
+        ledger = self.root / "reviews"
         for details in (list_records.NoGoDetails.APPROVAL, list_records.ChoiceDetails(("Keep", "Undo"), "We continue.")):
             item = self.add()
             choice = isinstance(details, list_records.ChoiceDetails)
@@ -6657,7 +6696,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertIsInstance(ask, list_records.AskOpened if choice else list_records.Ask)
             _ = the_list.give_go(MORTY.id, item.id, "A1", "d" * 32, source="nate", answer="Keep" if choice else "")
             before = list_records.load(MORTY.id, item.id)
-            self.assertFalse(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="Again.", caller=OWNER)["ok"])
+            kind = "choice" if choice else "approval"
+            self.assertEqual(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="Again.", caller=OWNER),
+                             {"ok": False, "text": f"A1 is an ask of the kind {kind}; only a Go can wait for its start again"})
             self.assertEqual(list_records.load(MORTY.id, item.id), before)
 
     def test_a_returned_go_does_not_keep_the_item_unread_after_a_later_go(self) -> None:
@@ -9219,6 +9260,38 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         self.assertEqual((code, error), (0, ""))
                 self.assertEqual(shown(item)[1:], (1 + (kind is list_records.AskKind.APPROVAL), later))
                 self.assertTrue(shown(item)[0])
+
+    def test_the_last_ask_of_equal_words_takes_a_newer_request_out_of_needs_me(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        status = change_page.DeliveryStatus(self.root / "reviews")
+
+        def at(minutes: int) -> datetime:
+            return START + timedelta(minutes=minutes)
+
+        def waits_after_ask(item: str, request: str, minutes: int,
+                            route: the_list.OrdinaryQuestion | the_list.QuestionBack) -> bool:
+            with patch.object(the_list, "now", return_value=at(minutes)):
+                _ = list_question_delivery.ask_question(
+                    MORTY.id, item, list_records.PageRequest(request, "question", "Which report?"), status, route=route)
+            return the_list.nate_waits_for_team(list_records.load(MORTY.id, item))
+
+        for back in (False, True):
+            with self.subTest(question_back=back):
+                route: the_list.OrdinaryQuestion | the_list.QuestionBack = the_list.OrdinaryQuestion.ASK
+                with patch.object(the_list, "now", return_value=START):
+                    item = self.add()
+                    if back:
+                        question = the_list.ask_question(MORTY.id, item.id, RUNNER, "Which view?", waits=True, request="view")
+                        route = the_list.QuestionBack(question.question_id)
+                self.assertTrue(waits_after_ask(item.id, "first", 1, route))
+                with patch.object(the_list, "now", return_value=at(2)):
+                    _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                                         what="Publish the report.", why="The meeting needs it.", config=False,
+                                         requester=MORTY.id, source="morty")
+                self.assertFalse(the_list.nate_waits_for_team(list_records.load(MORTY.id, item.id)))
+                self.assertTrue(waits_after_ask(item.id, "again", 3, route))
+                asked, = list_records.load(MORTY.id, item.id).questions
+                self.assertEqual((asked.words, asked.answer), ("Which report?", None))
 
     def test_page_mark_read_keeps_a_waiting_item_with_an_open_question(self) -> None:
         item = self.add(changes={"state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.NEEDS_ME})})

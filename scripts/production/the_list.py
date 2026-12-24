@@ -6904,8 +6904,11 @@ def _with_run_delivery(item: ListItem, delivery: RunDelivery, moment: datetime, 
 
 def _settle_run_confirmations(item: ListItem, moment: datetime) -> ListItem:
     for delivery in item.run_deliveries:
-        if isinstance(delivery.confirmation, (AwaitingArrival, AwaitingConfirmation)):
-            sent = delivery.end_hold() if isinstance(delivery.confirmation, AwaitingArrival) else delivery
+        # A close during the send settles the run, so the later save of the result changes nothing.
+        closed_in_send = (item.state is ItemState.CLOSED
+                          and ScheduledNotice(RunNotice.OWNER_START, NoticeState.SENDING) in delivery.notices)
+        if closed_in_send or isinstance(delivery.confirmation, (AwaitingArrival, AwaitingConfirmation)):
+            sent = delivery if isinstance(delivery.confirmation, AwaitingConfirmation) else delivery.end_hold()
             settled = replace(sent, confirmation=RunResult.MANUALLY_SETTLED)
             item = _with_run_delivery(item, settled, moment)
     return item
@@ -6944,6 +6947,7 @@ def _prepare_scheduled_runs(item: ListItem, moment: datetime, normal_window: tim
             expired = replace(delivery, confirmation=RunResult.NOT_CONFIRMED, notices=notices)
             item = _with_run_delivery(item, expired, moment, model=model)
         elif (isinstance(confirmation, AwaitingArrival) and moment >= confirmation.report_at
+              and delivery.owner != delivery.producer
               and all(notice.kind is not RunNotice.PRODUCER_HELD for notice in delivery.notices)):
             late = replace(delivery, notices=(*delivery.notices, ScheduledNotice(RunNotice.PRODUCER_HELD)))
             item = _with_run_delivery(item, late, moment, model=model)
@@ -6981,13 +6985,11 @@ def confirm_scheduled(keeper: staff.StaffId, identity: str, caller: staff.StaffR
         moment = now()
         if confirmation is RunResult.CONFIRMED:
             return
-        if confirmation is AwaitingInstruction.OWNER:
-            raise ListError("the scheduled run is waiting for its owner instruction")
         if confirmation is RunResult.MANUALLY_SETTLED:
             raise ListError("a manual state change settled the scheduled run")
-        if isinstance(confirmation, AwaitingArrival):
-            # Only the instruction gives the run key, so the key proves the arrival before the next check.
-            if run_key != delivery.key:
+        if isinstance(confirmation, (AwaitingInstruction, AwaitingArrival)):
+            # Only the instruction gives the run key, so the key proves the arrival before the List saves it.
+            if run_key != delivery.key or ScheduledNotice(RunNotice.OWNER_START, NoticeState.READY) in delivery.notices:
                 raise ListError("the scheduled run is waiting for its owner instruction")
             delivery = delivery.end_hold()
         elif not isinstance(confirmation, AwaitingConfirmation) or moment >= confirmation.deadline:
@@ -7000,19 +7002,42 @@ def _scheduled_notice_key(identity: str, delivery: RunDelivery, notice: RunNotic
     return f"list-run:{identity}:{delivery.key}:{notice.name.lower()}"
 
 
-def _held_copies() -> Callable[[str], bool]:
-    """Give a test for a key: does the sender still hold its copy? The first use reads the sender's records for all keys."""
+class CopyRecord(Enum):
+    """What the sender's records on this machine prove about the copy of a notice."""
+    MAY_WAIT = auto()
+    RECIPIENT_CLAIMED = auto()
+    NO_PROOF = auto()
+
+
+# The sender uses this address for its queue to the other machine. It does not name the recipient.
+_PEER_QUEUE_PREFIX = "peer:"
+
+
+def _copy_records() -> Callable[[str], CopyRecord]:
+    """Give the copy record for a key. The first use reads the sender's records for all keys."""
     @cache
-    def waiting_keys() -> Callable[[str], bool]:
+    def read_records() -> Callable[[str], CopyRecord]:
         from scripts.message import send
 
         try:
-            return partial(send.copy_waits, send.read_key_states(require_readable=True))
+            states = send.read_key_states(require_readable=True)
         except (OSError, ValueError) as error:
+            # A hold is the safe answer: a later check corrects it, and the producer hears of it at the report time.
             print(f"the_list: held instructions stay held, the sender's records are unreadable: {error}", file=sys.stderr)
-            return lambda _: True
+            return lambda _: CopyRecord.MAY_WAIT
 
-    return lambda key: waiting_keys()(key)
+        def copy_record(key: str) -> CopyRecord:
+            if send.copy_waits(states, key):
+                return CopyRecord.MAY_WAIT
+            state = states.get(key)
+            # After a copy enters the queue to the other machine, only that machine knows if it arrived.
+            if state is None or not state["last"] or any(slot.startswith(_PEER_QUEUE_PREFIX) for slot in state["last"]):
+                return CopyRecord.NO_PROOF
+            return CopyRecord.RECIPIENT_CLAIMED
+
+        return copy_record
+
+    return lambda key: read_records()(key)
 
 
 def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunNotice) -> tuple[list[str], str]:
@@ -7212,7 +7237,7 @@ def _settle_notice(store: record_store.NumberedRecords, item: ListItem, delivery
 
 
 def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str, run_key: str,
-                              kind: RunNotice, wait: timedelta, *, require_full_budget: bool) -> bool:
+                              kind: RunNotice, wait: timedelta, record: CopyRecord, *, require_full_budget: bool) -> bool:
     """Return whether the deadline prevented the sender from starting."""
     operation_deadline.check()
     with ExitStack() as capture_files, ExitStack() as preparing:
@@ -7226,7 +7251,9 @@ def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str
         if notice is None:
             return False
         if notice.state is NoticeState.SENDING:
-            _settle_notice(store, item, delivery, kind, NoticeState.UNCERTAIN, wait)
+            # An earlier pass did not save the result of its send.
+            held = kind is RunNotice.OWNER_START and record is CopyRecord.MAY_WAIT
+            _settle_notice(store, item, delivery, kind, NoticeState.HELD if held else NoticeState.UNCERTAIN, wait)
             return False
         if notice.state not in (NoticeState.READY, NoticeState.HELD):
             return False
@@ -7243,7 +7270,9 @@ def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str
                                              require_full_budget=require_full_budget)
         except (ListError, OSError, subprocess.SubprocessError) as error:
             print(f"the_list: {identity}: {kind}: {error}", file=sys.stderr)
-            result = NoticeState.UNCERTAIN
+            # The copy can wait on the owner's machine, so a failed call does not end a hold that has no proof here.
+            result = (NoticeState.HELD if saved is NoticeState.HELD and record is CopyRecord.NO_PROOF
+                      else NoticeState.UNCERTAIN)
         if result is NoticeState.READY:
             # A restore failure before replacement leaves SENDING, so the next pass records UNCERTAIN.
             if saved is NoticeState.SENDING:
@@ -7289,7 +7318,7 @@ def _run_workflow_scan(keeper: staff.StaffId, identity: str) -> None:
 
 
 def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, moment: datetime,
-                         normal_window: timedelta, held_copy: Callable[[str], bool]) -> FiringResult:
+                         normal_window: timedelta, copy_record: Callable[[str], CopyRecord]) -> FiringResult:
     """COMPLETE ends the work of this pass, not the run. A held instruction keeps its run open for the next pass."""
     with exclusive(store.lock_path(), wait=False) as lock:
         if lock is LockResult.BUSY:
@@ -7319,20 +7348,22 @@ def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, mom
     attempted = deferred = False
     try:
         with operation_deadline.within(monotonic() + _SCHEDULED_ITEM_SENDS * _scheduled_send_seconds()):
-            for delivery in prepared.run_deliveries:
-                for notice in delivery.notices:
-                    if not notice.needs_check() or (
-                            notice.state is NoticeState.HELD
-                            and held_copy(_scheduled_notice_key(identity, delivery, notice.kind))):
-                        continue
-                    if (attempted and notice.state is not NoticeState.SENDING
-                            and _scheduled_send_budget_is_short(operation_deadline.remaining())):
-                        deferred = True
-                        continue
-                    if _deliver_scheduled_notice(store, identity, delivery.key, notice.kind, wait,
-                                                 require_full_budget=attempted):
-                        deferred = True
-                    attempted = attempted or notice.state is not NoticeState.SENDING
+            checks = [(delivery, notice, CopyRecord.NO_PROOF if notice.state is NoticeState.READY
+                       else copy_record(_scheduled_notice_key(identity, delivery, notice.kind)))
+                      for delivery in prepared.run_deliveries for notice in delivery.notices if notice.needs_check()]
+            # A hold with no proof here can use the full time on each pass, so it goes after the other notices.
+            checks.sort(key=lambda check: check[1].state is NoticeState.HELD and check[2] is CopyRecord.NO_PROOF)
+            for delivery, notice, record in checks:
+                if notice.state is NoticeState.HELD and record is CopyRecord.MAY_WAIT:
+                    continue
+                if (attempted and notice.state is not NoticeState.SENDING
+                        and _scheduled_send_budget_is_short(operation_deadline.remaining())):
+                    deferred = True
+                    continue
+                if _deliver_scheduled_notice(store, identity, delivery.key, notice.kind, wait, record,
+                                             require_full_budget=attempted):
+                    deferred = True
+                attempted = attempted or notice.state is not NoticeState.SENDING
     except TimeoutError:
         return FiringResult.DEFERRED
     return FiringResult.DEFERRED if deferred else FiringResult.COMPLETE
@@ -7377,7 +7408,7 @@ def fire_scheduled(interval: timedelta) -> None:
         resume_after = previous
         deferred_after = ""
         workflow_scan = ""
-        held_copy = _held_copies()
+        copy_record = _copy_records()
         for index, path in enumerate(ordered):
             try:
                 operation_deadline.check()
@@ -7392,7 +7423,7 @@ def fire_scheduled(interval: timedelta) -> None:
                     fields = record_store.read_header(path, keys=_SCHEDULED_CHECK_FIELDS)
                     moment = now()
                     due = _schedule_due(fields, moment, lambda name: store.field(path.stem, name))
-                result = (_fire_scheduled_item(store, path.stem, moment, 2 * interval, held_copy) if due
+                result = (_fire_scheduled_item(store, path.stem, moment, 2 * interval, copy_record) if due
                           else FiringResult.COMPLETE)
                 if result is FiringResult.WORKFLOW_SCAN:
                     workflow_scan = path.stem
@@ -12883,15 +12914,17 @@ GO_NOT_STARTED = "not-started"
 
 
 def require_go_return(ask: Ask, reason: str, *, caller: staff.StaffRow) -> None:
-    """Refuse the return of a Go that is not running. An older Go has no running state, so its ledger record decides.
+    """Refuse the return of an ask that is not a running Go. An older Go has no running state, so its ledger record decides.
 
     Only the target ran the check, so only the target knows that no part of the action ran.
     """
     validate_one_line(reason, "Go result")
+    if ask.kind is not AskKind.GO:
+        raise ListError(f"{ask.ask_id} is an ask of the kind {ask.kind}; only a Go can wait for its start again")
     if caller.id != ask.target:
         target = staff.snapshot().by_id(ask.target)
         raise ListError(f"only {target.name if target is not None else ask.target}, the target of this Go, can return it")
-    if ask.kind is not AskKind.GO or not isinstance(ask.status, (GoRunning, AskGiven)):
+    if not isinstance(ask.status, (GoRunning, AskGiven)):
         raise ListError(f"{ask.ask_id} is {ask.state}; only a running Go can wait for its start again")
 
 
@@ -13156,6 +13189,7 @@ def _mark_request_time(item: ListItem) -> Timestamp:
 def nate_waits_for_team(item: ListItem) -> bool:
     """Tell if nate's open question is newer than each ask, mark and question that waits for him.
 
+    Equal words select the open question again, so the time of the last ask counts.
     Needs me, its Go rows and all its counts use this rule. A request after his question shows at once.
     A request with no recorded time also shows.
     """
@@ -13171,6 +13205,9 @@ def nate_waits_for_team(item: ListItem) -> bool:
               and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN and isinstance(exchange.asked_at, datetime)]
     if not asked:
         return False
+    opened = open_question_ids(item)
+    asked += [entry.time for entry in item.log
+              if isinstance(entry.what, QuestionRequestReceipt) and entry.what.question_id in opened]
     requests: list[Timestamp | list_exchange.TimeNotRecorded] = [ask.opened for ask in open_asks(item)]
     if _marked_for_nate(item):
         requests.append(_mark_request_time(item))
@@ -14544,12 +14581,23 @@ def _cli_review_texts(changes: ItemChanges, add_evidence: str) -> list[tuple[str
     return fields
 
 
+_SETTINGS_MARK = "settings:"
+
+
+def _draft_marks(record: Path) -> set[str]:
+    """Read the marks of a draft. A parallel call can remove the file, so a missing file has no marks."""
+    with suppress(FileNotFoundError):
+        return set(record.read_text(encoding="utf-8").split())
+    return set()
+
+
 @dataclass(frozen=True)
 class NewItemDraft:
     """The refusal draft of one new item, and the file that lets the next call of its caller find it.
 
     The title tells one item from another. A call with another title can be an edit of a refused item or a
-    different item. It uses the earlier refusal, but it takes only the marks that it shares (List 2237).
+    different item. It uses the earlier refusal and takes the shared texts and the settings from that draft.
+    After this, only the texts that stay can find the earlier draft (List 2237).
     """
     key: review.QuestionKey
     record: Path
@@ -14561,29 +14609,40 @@ class NewItemDraft:
     def keep(self) -> None:
         """Keep the draft after a refusal, so that the edited call uses its one refusal."""
         try:
-            if self.refused_record != self.record:
-                console_text.keep_refusal(console_text.draft_field_key(self.key, "title"))
-                self._take_shared_marks()
-            kept = set(self.record.read_text(encoding="utf-8").split()) if self.record.is_file() else set[str]()
-            self.record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
+            with self._locked():
+                kept = _draft_marks(self.record)
+                write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
+                if self.refused_record != self.record:
+                    console_text.keep_refusal(console_text.draft_field_key(self.key, "title"))
+                    self._take_marks()
         except OSError as error:
             print(f"Could not keep the List add draft. {error}", file=sys.stderr)
 
     def forget(self, review_keys: list[review.QuestionKey]) -> None:
         """Clear the refusal of this item after its save. The refusal of an item with another title stays."""
-        if self.refused_record != self.record:
-            with suppress(OSError):
-                self._take_shared_marks()
-            return
-        for key in review_keys:
-            console_text.clear_refusal(key)
-        with suppress(OSError):
+        with suppress(OSError), self._locked():
+            if self.refused_record != self.record:
+                self._take_marks()
+                return
+            for key in review_keys:
+                console_text.clear_refusal(key)
             self.record.unlink(missing_ok=True)
 
-    def _take_shared_marks(self) -> None:
-        left = set(self.refused_record.read_text(encoding="utf-8").split()) - self.marks
-        write_text_atomic(self.refused_record, "\n".join(sorted(left)) + "\n", new_file_mode=0o600)
+    def _locked(self) -> AbstractContextManager[LockResult]:
+        """Lock all drafts of the caller while one call reads and writes them."""
+        folder = self.record.parent
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return exclusive(folder.with_suffix(".lock"))
+
+    def _take_marks(self) -> None:
+        """Take the shared texts and all settings from the earlier draft. Remove that draft when no text stays."""
+        left = {mark for mark in _draft_marks(self.refused_record) - self.marks if not mark.startswith(_SETTINGS_MARK)}
+        if left:
+            write_text_atomic(self.refused_record, "\n".join(sorted(left)) + "\n", new_file_mode=0o600)
+            return
+        for key in console_text.draft_field_refusals(self.refused_key):
+            console_text.clear_refusal(key)
+        self.refused_record.unlink(missing_ok=True)
 
 
 def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange.Nate, changes: ItemChanges,
@@ -14595,7 +14654,7 @@ def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange
     from scripts.notify import review
 
     settings = tuple(str(changes.get(name, "")) for name in ("owner", "unit", "item_type", "requested_by", "related_to"))
-    settings_mark = review.question_part_digest(("settings", *settings))
+    settings_mark = _SETTINGS_MARK + review.question_part_digest(("settings", *settings))
     texts = {field[0]: review.question_part_digest(field) for field in _cli_review_texts(changes, add_evidence) if field[1].strip()}
     marks = frozenset({settings_mark, *texts.values()})
     folder = review.state_path() / "console-refusals" / "new-items" / review.question_part_digest(("list-field", keeper, caller))
@@ -14604,7 +14663,7 @@ def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange
         return console_text.draft_key("list-field", keeper, "new", caller, record.name)
 
     saved: list[tuple[Path, set[str]]] = []
-    for path in sorted(folder.glob("*")):
+    for path in sorted(folder.glob("[!.]*")):
         with suppress(OSError):
             saved.append((path, set(path.read_text(encoding="utf-8").split())))
     title, status = ({digest for name, digest in texts.items() if name == field} for field in ("title", "latest_status"))
@@ -15090,7 +15149,8 @@ def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentPar
     _ = answer.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + _CALLER_FIRST_HELP)
     ask = commands.add_parser("ask", help="ask nate for a choice, a Go or an approval")
     _ = ask.add_argument("id", help="the List item ID, such as L1")
-    _ = ask.add_argument("--kind", required=True, choices=[kind.value for kind in AskKind])
+    _ = ask.add_argument("--kind", required=True, choices=[kind.value for kind in AskKind],
+                         help="go: only when work stops until the answer; approval: work continues; choice: a question with 2 to 4 answers")
     _ = ask.add_argument("--target", required=True, help="the staff ID of the session that needs the answer")
     _ = ask.add_argument("--what", required=True, help="the question or the change that needs approval")
     _ = ask.add_argument("--why", required=True, help="why the session needs nate's word")
@@ -15098,7 +15158,7 @@ def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentPar
     _ = ask.add_argument("--then", help="say what happens after the choice")
     _ = ask.add_argument("--config", action="store_true", help="the change is a settings.json, CLAUDE.md or config change")
     _ = ask.add_argument("--team", help="the staff ID of the team that needs the Go")
-    _ = ask.add_argument("--stops", help="what waits for the Go")
+    _ = ask.add_argument("--stops", help="for a Go: the exact work that stops until the answer")
     _ = ask.add_argument("--command", dest="go_command", help="the refused command and reason on one line")
     for name in ("go-result", "go-close-in-tab"):
         go = commands.add_parser(name)
