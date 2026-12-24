@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.style.test_rules import same_judgment
 from scripts.style.style_reader_test_support import candidates
-from scripts.production import list_records, style_units
+from scripts.production import list_records, list_settings, style_units
 from scripts.agents import remote
 
 from scripts.style.ledger_test_support import legacy_overlapping_tickets, run_import_check
@@ -36,7 +36,7 @@ from scripts.prioritize import renumber as ranking
 from scripts.style import rules
 from scripts.style import coverage_report
 from scripts.style import style_finding, style_ledger, style_next_adapter
-from scripts.style import style_proposals
+from scripts.style import live_proposals, style_proposals
 from scripts.style import unit_plans
 from scripts.style import add_style, style_config
 from scripts.style.ledger_test_support import write_style_units
@@ -668,6 +668,21 @@ class StyleProposalsTests(unittest.TestCase):
         self.assertEqual(fields["stage"], ["active"])
         self.assertNotIn("review_state", fields)
 
+    def test_mac_decision_writes_go_through_the_issue_command(self) -> None:
+        issue = Path.home() / "sample/issues/decision.md"
+        done = subprocess.CompletedProcess([], 0, "list-report decision.md: unchanged\n", "")
+        failed = subprocess.CompletedProcess([], 1, "", "natedev: timed out")
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(style_proposals, "proposal_command", proposal_command),
+              mock.patch.object(subprocess, "run", side_effect=[done, done, failed]) as run):
+            proposal_command("start", str(issue))
+            style_proposals.confirm_list_report(issue, issue.parent, owner=None)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "timed out"):
+                style_proposals.confirm_list_report(issue, issue.parent, owner=None)
+        report = ["list-report", "~/sample/issues/decision.md", "--folder", "~/sample/issues"]
+        self.assertEqual([found.args[0][2:] for found in run.call_args_list],
+                         [["start", "~/sample/issues/decision.md"], report, report])
+
     def test_proposal_blob_git_failures_are_not_absence(self) -> None:
         with self.ledger() as ledger:
             reader = style_proposals.GitProposalReader(ledger)
@@ -823,6 +838,95 @@ class StyleProposalsTests(unittest.TestCase):
         ledger.file_held(finding.finding_id, path)
         item, = move_to_list((path,), owner, keeper)
         return path, item
+
+    def test_a_style_command_on_the_mac_reads_the_proposals_of_natedev(self) -> None:
+        keeper = self.configure_list_keeper().id
+        owner = proposal_issue.staff_reference("sample-style", "showrunner").id
+        unit = proposal_issue.staff_reference("names", "unit").id
+        fake, answer = self.root / "ssh", self.root / "answer.json"
+        _ = fake.write_text("""#!/bin/sh
+if [ "$OFFLINE" = yes ]; then echo "natedev unavailable" >&2; exit 255; fi
+cat "$ANSWER"
+""")
+        fake.chmod(0o700)
+        supplied: list[dict[str, live_proposals.SuppliedProposal]] = []
+
+        def plan(_pending: object, *arguments: str) -> dict[str, object]:
+            text = Path(arguments[arguments.index("--proposals") + 1]).read_text()
+            supplied.append(cast(dict[str, live_proposals.SuppliedProposal], json.loads(text)))
+            return {"schema": 1, "closes": [], "refreshes": []}
+
+        with self.ledger() as ledger:
+            with redirect_stdout(io.StringIO()):
+                path, _ = self.moved_decision(ledger, self.hold(ledger), keeper, owner)
+                _ = proposal_issue.approve(path, {"unit": "names"}, "user", owner, date(2026, 12, 24))
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(live_proposals.main(["all"]), 0)
+            self.assertEqual(list(cast(dict[str, object], json.loads(output.getvalue()))), ["~/rust/hanadocs/issues/names.md"])
+            _ = answer.write_text(output.getvalue())
+            # The Mac has a closed note and no route file.
+            _ = path.write_text(path.read_text().replace("status: open", "status: closed"))
+            list_settings.write_routes(list_records.folder(keeper), {list_settings.Family.PROPOSALS: list_settings.Route.SOURCE})
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            with (redirect_stdout(io.StringIO()), mock.patch.object(staff, "snapshot", return_value=staff.snapshot()),
+                  mock.patch.object(staff, "is_owner", return_value=False),
+                  # The ledger policy is not under test, and its tip read needs the Rust program.
+                  mock.patch.object(ledger, "withdraw_superseded", return_value=style_ledger.Withdrawal((), ())),
+                  mock.patch.object(style_proposals, "_proposal_request", new=plan),
+                  mock.patch.dict(os.environ, {"ZONE_SSH": str(fake), "ANSWER": str(answer), "OFFLINE": "no"})):
+                self.assertEqual(style_proposals.run_withdrawal(writer, dry_run=False), ())
+                fields = supplied[0][str(path)]["fields"]
+                self.assertEqual((fields["status"], fields["unit"]), (["open"], [unit]))
+                os.environ["OFFLINE"] = "yes"
+                with self.assertRaisesRegex(OSError, "natedev does not answer .natedev unavailable."):
+                    _ = style_proposals.run_withdrawal(writer, dry_run=False)
+
+    def test_each_proposal_read_on_the_mac_asks_natedev_one_time(self) -> None:
+        keeper = self.configure_list_keeper().id
+        owner = proposal_issue.staff_reference("sample-style", "showrunner").id
+        source = {list_settings.Family.PROPOSALS: list_settings.Route.SOURCE}
+        asked: list[str] = []
+
+        def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+            asked.append(arguments[0])
+            use_moved_route(keeper)
+            try:
+                with redirect_stdout(io.StringIO()) as output, mock.patch.object(staff, "is_owner", return_value=True):
+                    code = live_proposals.main(arguments)
+            finally:
+                list_settings.write_routes(list_records.folder(keeper), source)
+            return subprocess.CompletedProcess(arguments, code, output.getvalue(), "")
+
+        with self.ledger() as ledger:
+            finding = self.hold(ledger)
+            with redirect_stdout(io.StringIO()):
+                path, item = self.moved_decision(ledger, finding, keeper, owner)
+                _ = proposal_issue.approve(path, {"unit": "names"}, "user", owner, date(2026, 12, 24))
+            # The Mac has a closed note and no route file.
+            _ = path.write_text(path.read_text().replace("status: open", "status: closed"))
+            list_settings.write_routes(list_records.folder(keeper), source)
+            key = style_proposals.DecisionKey(finding.rule, "alpha", finding.rule_blob)
+            absent = path.with_name("absent.md")
+            with mock.patch.object(staff, "is_owner", return_value=False), mock.patch.object(staff, "owner_read", new=natedev):
+                self.assertEqual(live_proposals.read_proposal(path).value("status"), "open")
+                reader = live_proposals.ProposalReader((path, item, absent))
+                self.assertEqual([reader.exists(issue) for issue in (path, item, absent)], [True, True, False])
+                self.assertEqual(style_proposals.ledger_path(reader.read(item)), path)
+                with self.assertRaises(FileNotFoundError):
+                    _ = reader.read(absent)
+                self.assertEqual(asked, ["records"] * 2)
+                listed, = live_proposals.proposal_store_issues(path.parent, owner=owner)
+                self.assertEqual((listed.path, listed.value("status"), "body" in listed.fields), (path, "open", False))
+                missing = replace(key, crate="beta")
+                found = style_proposals.find_decisions(path.parent, (key, missing), owner=owner)
+                self.assertEqual(found[key], path)
+                self.assertIsInstance(found[missing], proposal_issue.DecisionNotFiled)
+                self.assertEqual(asked, ["records"] * 2 + ["store", "find"])
+                approved = style_proposals.approval_check((path, absent))
+                self.assertEqual([approved(path), approved(absent), approved(path)], [True, False, True])
+                self.assertEqual(asked, ["records"] * 2 + ["store", "find", "records"])
+                self.assertFalse(live_proposals.ProposalReader(()).exists(path))
+                self.assertEqual(len(asked), 5)
 
     def test_long_actions_load_the_modules_of_the_moved_route_before_the_ledger(self) -> None:
         keeper = self.configure_list_keeper().id
@@ -1130,7 +1234,7 @@ class StyleProposalsTests(unittest.TestCase):
             finding = self.hold(ledger)
             path, item = self.moved_decision(ledger, finding, keeper, owner)
             original = path.read_bytes()
-            self.assertEqual(style_proposals.decision_parent(item), "original")
+            self.assertEqual(style_proposals.decision_parent(proposal_issue.read_proposal(item)), "original")
             saved, = style_proposals.issue_findings(ledger, item)
             self.assertEqual(saved.finding_id, finding.finding_id)
             ledger.waive_held(finding.finding_id, style_ledger.WaiveByPerson("nate"))

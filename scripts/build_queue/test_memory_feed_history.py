@@ -379,7 +379,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             if clock[0] > 65:
                 raise FeedStopped
 
-        def check(_reading: queue_view.MacBuildReading) -> None:
+        def check(_reading: queue_view.MacBuildReading, _notified: set[tuple[int, float]]) -> None:
             checks.append(clock[0])
 
         def wait(configuration: memory_feed.FeedConfiguration) -> None:
@@ -389,13 +389,11 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(memory_feed, "wait_for_viewer", new=wait),
               mock.patch.object(charts, "page_data") as report,
               mock.patch.object(aws_costs, "read_saved_costs") as costs,
-              mock.patch.object(memory_feed, "notify_unplaced_mac_runs") as unplaced,
-              mock.patch.object(memory_feed, "notify_mac_script_sources", side_effect=check),
+              mock.patch.object(memory_feed, "notify_unplaced_mac_runs", side_effect=check),
               mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
               self.assertRaises(FeedStopped)):
             _ = memory_feed.main([])
         self.assertEqual(checks, [0.0, 30.0, 60.0])
-        self.assertEqual(unplaced.call_count, 3)
         for read in (queue, report, costs):
             read.assert_not_called()
         self.assertFalse((self.output / memory_files.DATA_NAME).exists())
@@ -3102,10 +3100,11 @@ class MemoryFeedTests(MemoryFeedFixture):
         with mock.patch.object(land_runs, "process_start", side_effect=read_start):
             lands, _, _ = memory_feed._land_queue_views(self.merge_archive, memory_feed.FeedStaff(staff.StaffSnapshot(())))  # pyright: ignore[reportPrivateUsage]
         processes = {**gate.process_table(proc), 74: gate.ProcessIdentity(0, "74")}
-        lookup = memory_feed._process_land_group  # pyright: ignore[reportPrivateUsage]
-        match = memory_feed._LandMatch  # pyright: ignore[reportPrivateUsage]
-        self.assertIs(lookup(processes, lands, 73, "73"), match.STANDALONE)
-        self.assertIs(lookup(processes, lands, 74, "74"), match.NO_RECORD)
+        lookup = memory_feed._process_land  # pyright: ignore[reportPrivateUsage]
+        land = lookup(processes, lands, 73, "73")
+        assert land is not None
+        self.assertIs(lands[land], memory_feed._LandMatch.STANDALONE)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(lookup(processes, lands, 74, "74"))
 
     def test_a_merge_row_names_its_real_state_and_cause(self) -> None:
         group = self.merge_group_fixture()
@@ -3140,6 +3139,8 @@ class MemoryFeedTests(MemoryFeedFixture):
             "waits for Merge first of linus x",
             "waits for the merge group of 63 changes to finish",
             "waits for its first test run"])
+        land_queue.hold_killed(group.group_id)
+        self.assertEqual(state(group, view, running=False, line=line(stops, {}, 63)), "Killed from the Builds page")
         words = memory_feed._merge_run_words  # pyright: ignore[reportPrivateUsage]
         self.assertEqual([words({**view, "part": "all", "changes": 63, "round": 1}),
                           words({**view, "part": "main", "pending": 38, "round": 2}),

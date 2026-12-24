@@ -367,10 +367,10 @@ def fragment(root: Path, open_id: str) -> str:
     return body
 
 
-def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_page.NoMessageDelivery:
+def save(root: Path, body: str, *, token_checked: bool = False) -> review_actions.ListFeedbackDelivery | change_page.NoMessageDelivery:
     """Save one queue action of the view. Start now sends the owner a start message."""
     fields = list_page.list_action_fields(body)
-    address = list_page.ListActionRequest.read(root, fields)
+    address = list_page.ListActionRequest.read(root, fields, token_checked=token_checked)
     keeper, identity, action, words = address.keeper, address.identity, fields["action"][0], fields["words"][0]
     if action in ("queue-move", "queue-bottom", "queue-top"):
         request = list_records.PageRequest(address.request, action, words)

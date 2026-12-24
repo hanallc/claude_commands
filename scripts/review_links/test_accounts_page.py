@@ -42,9 +42,11 @@ from scripts.agents import code_mode, remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
-from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
+from scripts.hooks import prompt_steps
+from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, ssh_command, tune, waiting_rows
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import use_default_code_mode
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
 from scripts.review_links import (
@@ -644,7 +646,7 @@ class MovesBoardTests(unittest.TestCase):
         prompt = f'<cross-session-message from="uds:/fixture" from-name="shutdown">\n{stamped}\n</cross-session-message>'
         hook = import_module("scripts.hooks.user-prompt-submit-conversation-pause")
         payload = json.dumps({"session_id": session, "prompt": prompt})
-        with (patch("sys.stdin", StringIO(payload)), patch.object(hook, "_record_activity"),
+        with (patch("sys.stdin", StringIO(payload)), patch.object(prompt_steps, "record_activity"),
               patch("scripts.hooks.conversation_pause.session_staff", return_value=staff.StaffSnapshot(()))):
             cast(Callable[[], None], getattr(hook, "main"))()
         saved = moves.read_tracked_move(record.progress.batch_id)
@@ -3584,6 +3586,11 @@ window.fetch=(url,options)=>{
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ // The page reads each reply in its own time. Wait for the result, not for a number of frames.
+ const until=async(test,label)=>{
+  for(const end=performance.now()+300000;performance.now()<end;await paint()) if(test()) return;
+  throw Error(label);
+ };
  try{
   const off=document.querySelector('[data-credit-account=codex1]');
   const on=document.querySelector('[data-credit-account=codex2]');
@@ -3602,14 +3609,18 @@ window.fetch=(url,options)=>{
    'the second request names the account and off');
   requests[1].reply(Response.json({state:'saved'}));await paint();
   check(on.getAttribute('aria-checked')==='false','success keeps the requested state');
-  requests[0].reply(Response.json({reason:'first failure',credit_use:false},{status:400}));await paint();
+  requests[0].reply(Response.json({reason:'first failure',credit_use:false},{status:400}));
+  await until(()=>requests.length===3,'the last press follows the first save');await paint();
   check(status.hidden && off.getAttribute('aria-checked')==='true','the result of an older press changes nothing');
-  check(requests.length===3 && requests[2].form.credit_use==='on','the last press follows and the press between is replaced');
-  requests[2].reply(Response.json({reason:'fixture failure',credit_use:false},{status:400}));await paint();
+  check(requests[2].form.credit_use==='on','the last press follows and the press between is replaced');
+  requests[2].reply(Response.json({reason:'fixture failure',credit_use:false},{status:400}));
+  await until(()=>!status.hidden,'the page shows the second failure');
   check(off.getAttribute('aria-checked')==='false','failure shows the live state');
-  check(!status.hidden && status.textContent.startsWith('codex1: fixture failure'),'the page shows the save error');
+  check(status.textContent.startsWith('codex1: fixture failure'),'the page shows the save error');
   off.click();
-  requests[3].reply(Response.json({reason:'no live state'},{status:400}));await paint();
+  await until(()=>requests.length===4,'the press after a failure sends a request');
+  requests[3].reply(Response.json({reason:'no live state'},{status:400}));
+  await until(()=>!status.hidden,'the page shows the last failure');
   check(off.getAttribute('aria-checked')==='false','the switch keeps the previous state without a live state');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -4034,14 +4045,18 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
             identity = staff.native_id(f"00000000-0000-0000-0000-{index:012d}")
             return staff.StaffRow(identity, kind, name, staff.StaffRoot(), current_session=identity)
 
+        use_default_code_mode()
         configured = replace(member(1, "staff-mode", "unit"), code_mode=staff.CodeMode())
         launched = member(2, "launch-mode", "showrunner")
-        standard = member(3, "standard-mode", "unit")
+        ordinary = member(3, "ordinary-mode", "unit")
+        marked = replace(member(5, "marked-ordinary-mode", "unit"), code_mode=staff.CodeMode())
+        for row in (ordinary, marked):
+            self.assertIsInstance(code_mode.role_mode(row), staff.CodeMode)
         paused = replace(member(4, "paused-mode", "unit"), code_mode=staff.CodeMode(),
                          paused=staff.Paused("now", "user", "fixture"))
         live = [sessions.SessionRecord(pid=pid, sessionId=row.current_session, name=row.name,
                                       messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="idle")
-                for pid, row in enumerate((configured, launched, standard), 100)]
+                for pid, row in enumerate((configured, launched, ordinary, marked), 100)]
         root = self.review_root.parent
         directory = root / ".claude1"
         scan = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_observed_role_sessions"))
@@ -4052,13 +4067,13 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(sessions, "running_sessions", return_value=live),
               patch.object(pane_launch, "record_directory", return_value=root / "launches"),
               patch.object(staff, "local_snapshot",
-                           return_value=staff.StaffSnapshot((configured, launched, standard, paused))),
+                           return_value=staff.StaffSnapshot((configured, launched, ordinary, marked, paused))),
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts, "_local_codex_processes", return_value={}),
               patch.object(accounts, "account_dir", return_value=directory),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
               patch.object(pane_reader, "process_environment",
-                           side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
+                           side_effect=[{code_mode.CODE_MODE_ENV: "1"}, {code_mode.CODE_MODE_ENV: "1"}, {}, {}]),
               patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown()),
               patch.object(transcripts, "open_transcript", side_effect=AssertionError("status opened a transcript")),
               patch.object(transcripts, "transcript_paths", side_effect=AssertionError("status searched transcripts")),
@@ -4074,6 +4089,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 row = roles.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
                 last_cell = row.rsplit('<td class="right">', 1)[1]
                 self.assertRegex(last_cell, rf"(?:^|>){expected}(?:</span>|</td>)")
+        self.assertIn("1 in code mode (staff-mode)", roles)
         self.assertIn("1 not running: 1 paused (paused-mode)", roles)
 
     def test_code_mode_count_names_sessions_in_the_not_running_tooltip_form(self) -> None:
@@ -6176,7 +6192,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
     def test_claude_credit_switch_forwards_the_action_from_the_mac(self) -> None:
         args = ["claude1", "off", "--why", "Fixture reason.", "--user-words", "Fixture approval."]
         with (patch.object(platform, "system", return_value="Darwin"),
-              patch.object(main_publish, "forward", return_value=0) as forward,
+              patch.object(ssh_command, "forward", return_value=0) as forward,
               patch.object(tune, "change", side_effect=AssertionError("The Mac must forward the Save.")),
               patch.dict(os.environ, {"ZONE_SSH": "fixture-ssh", "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": ""})):
             self.assertEqual(console_tune.main(args), 0)
@@ -6555,6 +6571,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(lambda _query: b"", no_studio_inputs)
             root: Path = home
             bound_address: str = "127.0.0.1"
+            forward: None = None
             mode: serve.ServerMode = serve.ServerMode.LIVE
             accounts_cache: serve.AccountsPageCache = serve.AccountsPageCache()
 
@@ -7042,8 +7059,8 @@ const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'cod
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 let submitReply, failSubmit='', runs=[];
-const queuedProfiles=[];
-let loseSchedule=false, updateRoleDefault=false, previewFields={};
+const queuedProfiles=[], timedSaves=new Set();
+let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={};
 let releaseMoveData, failMoveData=false;
 let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
@@ -7062,6 +7079,7 @@ function getRows({scope,target}){
   desired_profile:target.profile,actual_account:'',desired_account:target.account,eligible:true,reason:'',revision:'fixture-revision'}];
 }
 window.fetch=async(path,options)=>{
+ if(path.endsWith('/confirm')) return Response.json({});
  if(path===location.pathname+'?view=move-data'){
   if(moveDataGate) await moveDataGate;
   if(failMoveData instanceof Error || failMoveData instanceof DOMException) throw failMoveData;
@@ -7083,8 +7101,14 @@ window.fetch=async(path,options)=>{
  }
  submits.push(request);
  if(request.when){
-  if(loseSchedule){loseSchedule=false;throw new Error('Fixture connection closed.');}
-  return reply({state:'scheduled'});
+  if(loseSchedule==='reply'){loseSchedule='busy';timedSaves.add(request.request_id);throw new TypeError('Connection lost');}
+  if(loseSchedule){loseSchedule=false;return Response.json({state:'unknown',reason:'The queue is locked.'},{status:503});}
+  if(refuseSchedule){
+   const reason=refuseSchedule;refuseSchedule='';
+   return Response.json({state:'refused',reason},{status:409});
+  }
+  timedSaves.add(request.request_id);
+  return Response.json({state:'scheduled'});
  }
  if(rejectSubmit){rejectSubmit=false;throw new Error('Fixture connection closed.');}
  if(submitReply){const response=submitReply;submitReply=null;return response;}
@@ -7336,16 +7360,25 @@ window.fetch=async(path,options)=>{
   const percent=field('[name=percent]');percent.value='7';percent.dispatchEvent(new Event('input',{bubbles:true}));await flush();
   check(hint()==='Save sets producers to opus · high and restarts 2 sessions on claude1 when claude3 has 7% left of all models.',
    'Say which percent starts the move.');
-  loseSchedule=true;field('[data-move-submit]').click();
+  refuseSchedule='The account is full.';field('[data-move-submit]').click();
   const mark=()=>roleRow('producer').querySelector('[data-move-member-mark]');
   check(!dialog.open && mark()?.textContent==='Saving' && !accountPosts.length,'A timed save closes the window at the press.');
   await flush();await flush();
-  check(mark()?.textContent==='Not saved: The server did not answer. Try again.','The row shows a lost timed save.');
+  check(mark()?.textContent==='Not moved: The account is full.','The row shows a refused timed save.');
   mark().click();await flush();
   check(dialog.open && field('[name=target][value=claude1]').checked && field('[name=when][value=percent]').checked &&
    percent.value==='7','The failure opens the same choices.');
-  field('[data-move-submit]').click();await flush();await flush();
-  const timed=submits.at(-1);
+  loseSchedule='reply';field('[data-move-submit]').click();
+  const timed=submits.at(-1), sent=submits.length, wrong=[];
+  const watch=new MutationObserver(()=>{if(/Not saved|Not moved|Try again/.test(document.body.innerText)) wrong.push(mark()?.textContent);});
+  watch.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true});
+  await flush();await refreshMoves();
+  check(!loseSchedule && mark()?.textContent==='Saving','A timed save that waits keeps its mark.');
+  while(mark()) await flush();
+  watch.disconnect();
+  check(!wrong.length && submits.length===sent+2 && timedSaves.size===1 &&
+   submits.slice(sent).every(again=>JSON.stringify(again)===JSON.stringify(timed)),
+   'After a lost reply and a busy server the page repeats the same timed save, and the server saves it one time.');
   check(!dialog.open && !mark() && timed.target.profile==='claude:opus:high' && timed.target.account==='claude1' &&
    JSON.stringify(timed.when)==='{"source":"claude3","percent":7,"measure":"all-models"}','Save the timed move of the role.');
   members.find(member=>member.id==='producer-2').override=true;
@@ -7408,6 +7441,88 @@ window.fetch=async(path,options)=>{
 })();
 </script>"""
         page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_a_new_page_shows_a_scheduled_move_that_still_waits(self) -> None:
+        waiting = r"""<script>
+let store;
+Object.defineProperty(window,'saveOutbox',{get:()=>store,set(outbox){
+ store=outbox;
+ // An earlier page left these saves.
+ for(const role of ['producer','showrunner']) store.start('left-'+role,location.pathname,
+  new Headers({'Content-Type':'application/json'}),JSON.stringify({action:'submit',scope:{role},
+   target:{profile:'claude:opus:high',account:'claude1'},preview_id:'p',request_id:'timed-'+role,
+   when:{source:'claude3',percent:7,measure:'all-models'}}),'Accounts','Save');
+}});
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const mark=role=>document.querySelector('[data-pilot-role='+role+'] [data-move-member-mark]')?.textContent;
+ try{
+  releaseMoveData();await flush();await flush();
+  check(submits.length===2 && mark('producer')==='Saving' && mark('showrunner')==='Saving','Show the saves that wait.');
+  answers['timed-producer'](Response.json({state:'refused',reason:'The account is full.'},{status:409}));
+  answers['timed-showrunner'](Response.json({state:'scheduled'}));
+  await flush();await flush();
+  check(mark('producer')==='Not moved: The account is full.','The row shows the reason of the server.');
+  check(mark('showrunner')===undefined && submits.length===2,'A saved move leaves the row.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        hold = """<script>
+const answers={}, fixtureFetch=window.fetch;
+window.fetch=(path,options)=>{
+ const request=options?.body?.startsWith?.('{') && JSON.parse(options.body);
+ if(!request?.when) return fixtureFetch(path,options);
+ submits.push(request);
+ return new Promise(resolve=>{answers[request.request_id]=resolve;});
+};
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        first, last = page.split("</script>", 1)
+        page = first + "</script>" + hold + waiting + last
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_a_new_page_shows_one_time_a_refusal_that_a_different_page_got(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=JSON.parse(sessionStorage.failures ?? '[]'),check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const mark=()=>document.querySelector('[data-pilot-role=producer] [data-move-member-mark]')?.textContent;
+ const visit=Number(sessionStorage.visit ?? 0);
+ try{
+  releaseMoveData();await flush();await flush();
+  if(visit===0){
+   // This send has no row on the page, as a send from a different page.
+   const entry=saveOutbox.start('left',location.pathname,new Headers({'Content-Type':'application/json'}),
+    JSON.stringify({action:'submit',scope:{role:'producer'},target:{profile:'claude:opus:high',account:'claude1'},
+     preview_id:'p',request_id:'timed',when:{source:'claude3',percent:7,measure:'all-models'}}),
+    'Accounts','Save',undefined,undefined,undefined,undefined,true);
+   await saveOutbox.send(entry);
+   check(mark()===undefined,'The first page does not show the refusal.');
+  }else if(visit===1) check(mark()==='Not moved: The account is full.','The next page shows the reason: '+mark());
+  else check(mark()===undefined,'A later page does not show it again: '+mark());
+ }catch(error){failures.push(String(error));}
+ if(visit<2){
+  sessionStorage.failures=JSON.stringify(failures);sessionStorage.visit=visit+1;location.reload();return;
+ }
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        refuse = """<script>
+const fixtureFetch=window.fetch;
+window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(options.body).when
+ ? Promise.resolve(Response.json({state:'refused',reason:'The account is full.'},{status:409}))
+ : fixtureFetch(path,options);
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        first, last = page.split("</script>", 1)
+        page = first + "</script>" + refuse + last
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
@@ -8108,12 +8223,12 @@ window.fetch=async(path,options)=>{
   field('[name=target][value=codex1]').click();
   field('[name=when][value=percent]').click();await flush();
   check(field('[data-move-source]').textContent==='claude1','Use the selected group account instead of the member pin.');
-  loseSchedule=true;field('[data-move-submit]').click();await flush();
+  refuseSchedule='The account is full.';field('[data-move-submit]').click();await flush();
   const saved=submits.at(-1);
   await flush();
   const lost=document.querySelector('[data-pilot-role=unit] [data-move-member-mark]');
-  check(!dialog.open && saved.request_id.startsWith('timed-') && lost?.textContent.startsWith('Not saved: '),
-   'The row shows a lost timed save.');
+  check(!dialog.open && saved.request_id.startsWith('timed-') && lost?.textContent.startsWith('Not moved: '),
+   'The row shows a refused timed save.');
   lost.click();await flush();
   check(dialog.open && field('[name=when][value=percent]').checked,'The failure opens the same time.');
   field('[data-move-submit]').click();

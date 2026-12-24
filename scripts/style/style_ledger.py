@@ -56,7 +56,7 @@ from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingE
 from scripts.style import style_item, style_rules
 from scripts.style import style_config, style_finding
 from scripts.style import style_reader
-from scripts.style.live_proposals import ProposalFiles, named_proposals
+from scripts.style.live_proposals import ProposalFiles, ProposalReader, named_proposals
 from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
 from scripts.style import approved_renames
 from scripts.style.approved_renames import (AppliedCheck, AppliedInCode, BindingRename, FileRename, Folder,
@@ -3451,9 +3451,10 @@ class Ledger:
                 edit = style_reader.json_object(reply["edit"])
                 rules = edit["decision_rules"]
                 if rules is not None:
-                    for path, rule in style_reader.json_object(rules).items():
-                        issue = Path(path)
-                        if proposal_issue.read_proposal(issue).value("style_rule") != rule:
+                    expected = {Path(path): rule for path, rule in style_reader.json_object(rules).items()}
+                    decisions = ProposalReader(expected)
+                    for issue, rule in expected.items():
+                        if decisions.read(issue).value("style_rule") != rule:
                             raise ChangedBeforeLock(f"{id}: the decision changed before release")
                 self._rust_ticket_edit(ticket, "refuse", _now(), edit)
             return self.bulk_refusals(id)

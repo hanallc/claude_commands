@@ -323,6 +323,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Bound a List page request; the CLI keeps each saved description editable within it.",
     ),
     InternalLiteral(
+        "scripts/review_links/capture_profile.py", "MEMORY_FREE_BYTES",
+        "Leave memory for the 12 MB Firefox profiles of the pictures that run at the same time.",
+    ),
+    InternalLiteral(
         "scripts/review_links/form_nonce.py", "NONCE_BYTES",
         "Each form of a page carries a random value of this fixed size.",
     ),

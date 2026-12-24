@@ -2,6 +2,7 @@
 
 import io
 import os
+import shlex
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from typing import NamedTuple
@@ -11,7 +12,7 @@ from scripts.list_stop import admission
 from scripts.production import list_records, list_settings, owner_work, session_work, staff, the_list, unit_queue_map
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, recorded_unit
 from scripts.production.work_read import WorkAction, WorkCase
-from scripts.style import rules, style_ledger, style_plan
+from scripts.style import rules, style_item, style_ledger, style_plan
 from scripts.style.ledger_test_support import LedgerTestCase, ticket_owner_id
 
 
@@ -85,6 +86,9 @@ class StyleItemTests(LedgerTestCase):
         tickets.ticket_drop("2")
         self.assertEqual([(row.id, row.latest_status) for row in the_list.records(keeper, include_closed=True)],
                          [(item.id, "0 open, 1 merged, 1 dropped")])
+        for database, status in ((None, "0 open, 0 merged, 0 dropped"),
+                                 (style_ledger.ledger_location(self.repo).database, "0 open, 1 merged, 1 dropped")):
+            self.assertEqual(style_item.publish_in_stop(owner, database).latest_status, status)
 
     def test_failed_write_keeps_the_assignment(self) -> None:
         keeper, owner, _, tickets = self.team()
@@ -109,6 +113,42 @@ class StyleItemTests(LedgerTestCase):
         self.assertEqual(tickets.ticket_get("1")["state"], "dropped")
         tickets.ticket_drop("3")
         self.assertEqual(list_records.load(keeper, item.id).latest_status, "0 open, 0 merged, 3 dropped")
+
+    def test_mac_count_goes_to_natedev(self) -> None:
+        keeper, owner, _, tickets = self.team(moved=False)
+        calls, fake = self.root / "calls", self.root / "ssh"
+        _ = fake.write_text("""#!/bin/sh
+if [ "$OFFLINE" = yes ]; then echo "natedev unavailable" >&2; exit 255; fi
+for word; do :; done
+printf '%s\\n' "$word" >> "$CALLS"
+""")
+        fake.chmod(0o700)
+        os.environ.update({"ZONE_SSH": str(fake), "CALLS": str(calls), "OFFLINE": "yes"})
+        with patch.object(staff, "is_owner", return_value=False):
+            with redirect_stderr(io.StringIO()) as errors:
+                tickets.ticket_assign("1", "main")
+            self.assertEqual(errors.getvalue(), "style_item: natedev: natedev unavailable. The result is not known. " +
+                                                "Read the record before you repeat the command.\n")
+            self.assertEqual(tickets.ticket_get("1")["state"], "assigned")
+            os.environ["OFFLINE"] = "no"
+            with redirect_stderr(io.StringIO()) as errors:
+                tickets.style_counts.refresh(owner, start=True)
+                tickets.ticket_drop("2")
+            self.assertEqual(errors.getvalue(), "")
+        sent = [shlex.split(line) for line in calls.read_text().splitlines()]
+        start, change = [line[line.index("$HOME/.claude/scripts/style/style_item.py") + 1:] for line in sent]
+        self.assertEqual([start, change], [[owner, "1 open, 0 merged, 0 dropped", "start"],
+                                           [owner, "1 open, 0 merged, 1 dropped"]])
+
+        self.assertEqual(style_item.main(start), 0)
+        self.assertEqual(the_list.records(keeper), [])
+        self.move(keeper, owner)
+        self.assertEqual(style_item.main(change), 0)
+        self.assertEqual(the_list.records(keeper), [])
+        for arguments in (start, change):
+            self.assertEqual(style_item.main(arguments), 0)
+            item, = the_list.records(keeper)
+            self.assertEqual((item.owner, item.latest_status), (owner, arguments[1]))
 
     def test_withdrawal_and_checkpoint_restoration(self) -> None:
         os.environ["UNIT_QUEUE_STATE_DIR"] = str(self.root / "queues")
@@ -152,3 +192,11 @@ class StyleItemTests(LedgerTestCase):
         self.assertIsInstance(style_plan.next_phase("names", plan, self.repo), style_plan.RepairFirst)
         item, = the_list.records(keeper)
         self.assertEqual((item.owner, item.latest_status), (owner, "1 open, 0 merged, 1 dropped"))
+
+        # The Mac has no map. natedev gets the count and decides.
+        unit_queue_map.map_path(owner).unlink()
+        with (patch.object(staff, "snapshot", return_value=staff.snapshot()),
+              patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "record_command", return_value=0) as send):
+            self.assertIsInstance(style_plan.next_phase("names", plan, self.repo), style_plan.RepairFirst)
+        send.assert_called_once_with(style_item.__file__, [owner, "1 open, 0 merged, 1 dropped", "start"], style_item.main)

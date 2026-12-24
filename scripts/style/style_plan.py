@@ -61,11 +61,11 @@ from scripts.style.style_ledger import (PendingPublication, SplitDeadline as Spl
 from scripts.style import approved_renames
 from scripts.style import style_footprint
 from scripts.style import style_proposals
-from scripts.style.live_proposals import LiveProposals, ProposalFiles, live_proposals
+from scripts.style.live_proposals import LiveProposals, ProposalFiles, ProposalReader, live_proposals, named_proposals
 from scripts.production.issues import Issue, frontmatter
 from scripts.production import proposal_issue, record_store, session_staff, staff, unit_queue_map
 from scripts.production.production_doc import Refusal
-from scripts.production.proposal_issue import ApprovedDecision, DecisionStores, decision_answer, require_generated_body, staff_reference
+from scripts.production.proposal_issue import ApprovedDecision, DecisionStores, decision_answer, staff_reference
 from scripts.style.unit_files import UnitWorktree, changed_files, git, report_unit_problems_once, unit_file_holders, unit_worktrees
 from scripts.style.unit_plans import AllCrates, PilotScope, delegation_context, family_plan_texts, family_pilot_scopes, parse_pilot_scope, unit_plan_path
 
@@ -1217,7 +1217,7 @@ def approved_ticket(
     """
     if not origin.finding_ids:
         raise style_ledger.LedgerError("proposal ticket " + made_before_decisions(ticket_id))
-    issues = tuple(style_proposals.ledger_path(path) for path in origin.issues)
+    issues = style_proposals.ledger_paths(origin.issues)
     by_id = {finding.finding_id: finding for issue in issues for finding in ledger.proposal_findings(issue)}
     if any(identity not in by_id for identity in origin.finding_ids):
         raise style_ledger.LedgerError("proposal ticket findings changed")
@@ -1226,8 +1226,9 @@ def approved_ticket(
            or finding.build_ticket != style_ledger.BuildTicket(ticket_id) for finding in findings):
         raise style_ledger.LedgerError("proposal approval or filed findings changed")
     crate = ledger.ticket_crate(ticket_id)
+    proposals = ProposalReader(issues)
     for issue in issues:
-        decision = proposal_issue.read_proposal(issue)
+        decision = proposals.read(issue)
         selected_rules = frozenset(style_ledger.base_rule(finding.rule) for finding in findings
                                    if isinstance(finding.state, style_ledger.Filed) and finding.state.proposal == issue)
         if not decision_approves(decision, selected_rules, crate):
@@ -1631,17 +1632,19 @@ def _approved_anchors(ledger: style_ledger.Ledger, ticket_id: str) -> Generator[
     """Select filed anchors that the ticket and the decision cover."""
     cells = ledger.latest_ticket_judgments(ticket_id)
     decisions: dict[Path, Issue] = {}
-    for finding in ledger.held_findings(style_ledger.HeldFindingsInState("filed")):
-        if (not isinstance(finding.state, style_ledger.Filed)
-                or finding.build_ticket not in (style_ledger.NoBuildTicket(), style_ledger.BuildTicket(ticket_id))
-                or not any(cell.rule == finding.rule and (finding.path == cell.path
-                           or finding.path.startswith(cell.path + "/")) for cell in cells)):
+    covered = [finding for finding in ledger.held_findings(style_ledger.HeldFindingsInState("filed"))
+               if finding.build_ticket in (style_ledger.NoBuildTicket(), style_ledger.BuildTicket(ticket_id))
+               and any(cell.rule == finding.rule and (finding.path == cell.path
+                       or finding.path.startswith(cell.path + "/")) for cell in cells)]
+    proposals = ProposalReader(style_proposals.filed_decisions(covered))
+    for finding in covered:
+        if not isinstance(finding.state, style_ledger.Filed):
             continue
         issue = finding.state.proposal
         if issue not in decisions:
-            if not issue.is_file():
+            if not proposals.exists(issue):
                 continue
-            decisions[issue] = proposal_issue.read_proposal(issue)
+            decisions[issue] = proposals.read(issue)
         if not decision_approves(decisions[issue], frozenset({style_ledger.base_rule(finding.rule)}),
                                  ledger.ticket_crate(ticket_id)):
             continue
@@ -3312,7 +3315,9 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
             or (bool(assigned) and len(assigned) >= refill.limit and assigned[0] == reply.get("ticket")
                 and all(effect["kind"] in ("clear_sync_wait", "write_pending_sync", "delete_pending_sync") for effect in effects))
         )
-        if (proposals is ProposalFiles.LIVE) is proposal_issue.moved():
+        # The Mac asks natedev only before the write lock.
+        moved = proposal_issue.moved() if staff.is_owner() else current_proposals is not ProposalFiles.LIVE
+        if (proposals is ProposalFiles.LIVE) is moved:
             raise style_next_adapter.StaleSelection("stale selection: the live place of the proposals changed")
         if no_decisions_to_read:
             pass
@@ -3361,7 +3366,7 @@ def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: sty
         # A boardless reply ends before selection reads the files that other units hold or the proposals.
         holders: dict[str, frozenset[str]] = {}
         board = read_board
-        proposals: LiveProposals = {} if proposal_issue.moved() else ProposalFiles.LIVE
+        proposals = named_proposals(())
     else:
         proposals = live_proposals()
         holders = (unit_file_holders(repo, doc, ledger, unit) if times is None
@@ -3599,7 +3604,8 @@ def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch =
     unit_id = str(row.staff_id)
     repair = any("repair" in line.lower() and re.search(r"status:\s*todo", line)
                  for line in original.splitlines() if line.startswith("### Phase "))
-    if repair and not unit_queue_map.moved(row.staff_id):
+    # The Mac cannot see the map, so its count goes to natedev.
+    if repair and staff.is_owner() and not unit_queue_map.moved(row.staff_id):
         return RepairFirst()
     with style_ledger.open_ledger(repo, resolver=resolver) as ledger:
         ledger.style_counts.refresh(row.staff_id, start=True)
@@ -3692,16 +3698,15 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
     decisions: dict[Path, bool] = {}
     filed: list[dict[str, object]] = []
     findings: dict[str, style_ledger.HeldFinding] = {}
-    for finding in ledger.held_findings(style_ledger.HeldFindingsInState("filed")):
+    held = ledger.held_findings(style_ledger.HeldFindingsInState("filed"))
+    proposals = ProposalReader(path.expanduser().resolve() for path in style_proposals.filed_decisions(held))
+    for finding in held:
         if not isinstance(finding.state, style_ledger.Filed):
             continue
         path = finding.state.proposal.expanduser().resolve()
         if path not in decisions:
-            if not path.is_file():
-                decisions[path] = False
-            else:
-                issue = proposal_issue.read_proposal(path)
-                decisions[path] = isinstance(decision_answer(issue), ApprovedDecision)
+            decisions[path] = (proposals.exists(path)
+                               and isinstance(decision_answer(proposals.read(path)), ApprovedDecision))
         filed.append({"id": finding.finding_id, "rule": finding.rule, "resolved": str(path),
                       "proposal": str(finding.state.proposal),
                       "unbuilt": isinstance(finding.build_ticket, style_ledger.NoBuildTicket)})
@@ -3713,18 +3718,21 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
                        "approved": [str(key) for key, approved in decisions.items() if approved],
                        "selected": {str(issue.path): issue.value("style_rule") for issue in selected}}, ledger))
     pending = tuple(findings[identity] for identity, _, _ in requested)
-    reading = (ledger.declaration_reading((finding.finding_id for finding in pending), style_proposals.approved_decision)
+    reading = (ledger.declaration_reading((finding.finding_id for finding in pending),
+                                          style_proposals.approval_check(style_proposals.filed_decisions(pending)))
                if pending else style_ledger.DeclarationReading(tip, ()))
     outcomes = {outcome.finding.finding_id: outcome for outcome in reading.outcomes}
     skipped: set[Path] = set()
+    proposals = ProposalReader(style_proposals.filed_decisions(
+        outcome.finding for outcome in reading.outcomes
+        if isinstance(outcome, style_ledger.DeclarationMoved | style_ledger.DeclarationRemoved)))
     for outcome in reading.outcomes:
         if isinstance(outcome, style_ledger.DeclarationMoved | style_ledger.DeclarationRemoved):
             if not isinstance(outcome.finding.state, style_ledger.Filed):
                 continue
             path = outcome.finding.state.proposal
             try:
-                require_generated_body(path)
-                _ = style_proposals.decision_parent(path)
+                style_proposals.require_refreshable(proposals.read(path))
             except (style_ledger.LedgerError, Refusal):
                 skipped.add(path.resolve())
     observations: dict[str, dict[str, bool]] = {}
