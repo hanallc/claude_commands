@@ -660,9 +660,8 @@ def send_session(to: str, text: str, key: str, *, once_per_key: bool = False) ->
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
-    command = session_send_argv(to, sender=SENDER, urgent=False, once_key=key if once_per_key else "")
-    if not once_per_key:
-        command.extend(["--key", key])
+    options = () if once_per_key else ("--key", key)
+    command = session_send_argv(to, *options, sender=SENDER, urgent=False, once_key=key if once_per_key else "")
     try:
         result = subprocess.run(command, input=text, text=True, capture_output=True,
                                 timeout=send_budget.seconds(), check=False)
