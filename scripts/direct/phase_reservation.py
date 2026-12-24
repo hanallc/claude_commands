@@ -99,6 +99,7 @@ from scripts.direct.phase_paths import (
     EDIT_WORK_PREFIX as EDIT_WORK_PREFIX,
     PHASES_DIR as PHASES_DIR,
     WORKTREE_FILE as WORKTREE_FILE,
+    live_phase_run,
     phase_directory as phase_directory,
     phase_directory_name as phase_directory_name,
     phase_name as phase_name,
@@ -1456,15 +1457,16 @@ def _code_root() -> Path:
 def _live_run_refusal(path: Path) -> str:
     """Tell why this code must not write to the path, or give an empty text.
 
-    Only the installed code writes to a live run folder. Code from another worktree can hold a fault (List 6018).
+    Only the installed code writes to a live run folder and its phase folders.
+    Code from another worktree can hold a fault (List 6018).
     """
     root = _code_root()
     installed = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude"
     if root == installed.resolve():
         return ""
-    run = session_folder.live_run(path)
-    # The closed copy puts a layer on the run folder, and the layer ends with the program.
-    if run is None or run.is_mount():
+    run = live_phase_run(path)
+    # The closed copy puts a layer on the run and its phase folders, and the layer ends with the program.
+    if run is None or session_folder.copy_layer(run).is_mount():
         return ""
     from scripts.list_copy.box import REAL_CODE
 
@@ -1480,7 +1482,7 @@ def _live_run_refusal(path: Path) -> str:
 
 
 def require_installed_code(path: Path) -> None:
-    """Refuse a write to a live run folder by code that is not installed."""
+    """Refuse a write to a live run folder or its phase folders by code that is not installed."""
     if refusal := _live_run_refusal(path):
         raise StateRefused(refusal)
 
@@ -2455,6 +2457,7 @@ def release_stopped(directory: Path) -> None:
     """Keep the work on its branch when the recorder stops a phase."""
     reservation = "unknown"
     try:
+        require_installed_code(directory)
         _, state = _read_located_phase_state(directory)
         if _string(state.get("kind")) not in HOLDS_RESERVATION:
             return
@@ -2486,6 +2489,7 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
     later commit that `merged` contains. Only an `active` reservation is released. berth's
     release snapshots its worktree's HEAD, so a worktree that moved off the checkpoint keeps the
     reservation held, as does a board that shows another lifecycle or does not confirm the release."""
+    require_installed_code(phase_dir)
     path = phase_dir / STATE_FILE
     try:
         pending = _pending_release_record(path, _read_release_state(path))
@@ -4018,6 +4022,8 @@ def _migrate_work_names(runs: list[str], *, apply: bool, record: staff.StaffSnap
     for path in runs:
         try:
             run = Path(path).resolve(strict=True)
+            if apply:
+                require_installed_code(run)
             owner = _run_unit(run, record)
             binding = _phase_owner_binding(owner, run)
             handoff = binding["work"] if binding is not None else None
