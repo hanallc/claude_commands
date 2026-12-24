@@ -54,7 +54,7 @@ import sys
 import time
 
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
-from scripts.lib import berth_bound  # noqa: E402
+from scripts.lib import berth_bound, hook_limit  # noqa: E402
 
 TYPE_CHECKING = False
 
@@ -73,9 +73,6 @@ if TYPE_CHECKING:
 
 # The record of a path that needs no second check in this Codex session.
 CHECKED = 0
-# The time that stays for the last answer, and for a slow start, before Codex ends the hook.
-ANSWER_SECONDS = 5
-SHORTEST_SECONDS = 0.001
 BERTH_HOOK = ("cargo-berth", "hook", "post-tool-use")
 CHECKED_PREFIX = "berth-shell-checked-"
 EVENT = "PostToolUse"
@@ -99,10 +96,6 @@ NOTICE_LINES = (
     r"Retention-ref maintenance deferred: .+",
     r"Git refused deletion of the recorded HEAD reference .+",
 )
-
-
-class OutOfTime(BaseException):
-    """The time limit of the hook ended. No `except Exception` of a check can hide it."""
 
 
 def _git(cwd: str, *arguments: str) -> str | None:
@@ -471,10 +464,6 @@ def _overlap_answer(text: str, found: Answer | None) -> Answer:
     return _notice(told, told)
 
 
-def _limit_seconds() -> float:
-    return berth_bound.SHELL_HOOK_SECONDS - ANSWER_SECONDS
-
-
 def _unfinished(fields: dict[str, object], cwd: str, cause: str) -> Answer:
     """Tell the worker that the check did not end, and make the next command check each path."""
     import contextlib
@@ -486,7 +475,7 @@ def _unfinished(fields: dict[str, object], cwd: str, cause: str) -> Answer:
 
 
 def _late(fields: dict[str, object], cwd: str) -> Answer:
-    return _unfinished(fields, cwd, f"did not finish in {_limit_seconds():g} seconds")
+    return _unfinished(fields, cwd, f"did not finish in {berth_bound.limit_seconds():g} seconds")
 
 
 def _run_step(step: Callable[[], Answer | None], fields: dict[str, object], cwd: str, ends: float) -> Answer | None:
@@ -494,25 +483,13 @@ def _run_step(step: Callable[[], Answer | None], fields: dict[str, object], cwd:
 
     Only this step can end early. The answer of cargo-berth is read before it, so the caller always has that answer.
     """
-    import signal
-
-    def end(_signal: int, _frame: object) -> None:
-        raise OutOfTime
-
-    previous = signal.signal(signal.SIGALRM, end)
     try:
-        # A timer of zero seconds never ends.
-        _ = signal.setitimer(signal.ITIMER_REAL, max(ends - time.monotonic(), SHORTEST_SECONDS))
-        try:
+        with hook_limit.time_limit(ends):
             return step()
-        finally:
-            _ = signal.setitimer(signal.ITIMER_REAL, 0)
-    except OutOfTime:
+    except hook_limit.OutOfTime:
         return _late(fields, cwd)
     except (Exception, SystemExit) as fault:
         return _unfinished(fields, cwd, f"failed. Tell your unit director: {type(fault).__name__}: {fault}")
-    finally:
-        _ = signal.signal(signal.SIGALRM, previous)
 
 
 def _check_command(fields: dict[str, object], cwd: str) -> Answer | None:
@@ -522,10 +499,10 @@ def _check_command(fields: dict[str, object], cwd: str) -> Answer | None:
     """
     from subprocess import TimeoutExpired
 
-    ends = time.monotonic() + _limit_seconds()
+    ends = time.monotonic() + berth_bound.limit_seconds()
     identity = os.environ.get(BERTH_SESSION_ENV)
     try:
-        result = _run_berth_hook({**fields, "session_id": identity} if identity else fields, cwd, _limit_seconds())
+        result = _run_berth_hook({**fields, "session_id": identity} if identity else fields, cwd, berth_bound.limit_seconds())
     except TimeoutExpired:
         return _late(fields, cwd)
     answer = _berth_answer(result)

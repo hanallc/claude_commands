@@ -21,6 +21,17 @@ For a non-unit Claude session, the Python hook passes the original request to `c
 The native hook uses the session ID from that request.
 `scripts/hooks/codex_hooks.py install` registers and trusts the Codex pre-edit hook.
 
+Claude and Codex allow an edit when the hook does not end before their limit (Codex: 30 seconds, Claude: 600 seconds).
+So the pre-edit hook ends its steps after 25 seconds for Codex and after 90 seconds for Claude.
+It then refuses the edit and gives the reason.
+The agent waits one minute and makes the same edit again. After three such refusals, it tells its unit director.
+On natedev, this time includes the start of the hook.
+A claim that cargo-berth made before the limit is valid, and the same edit records it.
+A fault in the time limit stops no edit: the check then runs with no limit.
+A fault in the check itself refuses each Codex edit and each edit of a bound Claude role.
+The repair arrives with git, which no edit hook stops. For Claude, `CARGO_BERTH_BYPASS=1` also allows the edits.
+No hook has `onFailure` set to `block`: then one fault that stops the start of the hook would refuse each edit.
+
 `scripts/hooks/post-tool-use-berth.py` reports a unit worker's Bash commands after they run.
 It gives the payload to `cargo-berth hook post-tool-use`, with the worker's work name as the session.
 cargo-berth compares the worktree with its saved fingerprint, so a command that changed no file claims nothing.
