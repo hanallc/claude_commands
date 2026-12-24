@@ -19,8 +19,10 @@ from scripts.lib import atomic_file, conf
 # cargo-courier writes this file beside the staff record. A build of the live record takes less than 0.01 s.
 COURIER_INDEX = "staff.index.json"
 COURIER_INDEX_SECONDS = 5
-# The time without a new start after a build that reached its time limit, and after the start of a notice.
+# The time without a new build after a build that reached its time limit.
 COURIER_INDEX_PAUSE_SECONDS = 60
+# The time without a new notice process after the start of one.
+NOTICE_PAUSE_SECONDS = 600
 FAULT_STATE = "staff.index.fault.json"
 NOTICE_LOG = "staff.index.notice.log"
 NOTICE_FAILURES = 2
@@ -40,8 +42,25 @@ class IndexFault:
     stopped_at: float = 0.0
 
 
+class CourierAbsent(OSError):
+    """This machine has no cargo-courier."""
+
+
 def courier_program() -> str:
     return conf.read("send").value("courier.program", str, default="cargo-courier")
+
+
+def find_courier() -> str:
+    """Return the path of cargo-courier. A service can have a PATH without the program folders of the home.
+
+    The copy to the Mac uses the same folders after the PATH of the Mac.
+    """
+    name, home = courier_program(), Path.home()
+    program = shutil.which(name, path=os.pathsep.join(
+        (*os.get_exec_path(), str(home / ".local/bin"), str(home / ".cargo/bin"))))
+    if program is None:
+        raise CourierAbsent(f"{name} is not found")
+    return program
 
 
 def refresh(record: Path) -> None:
@@ -54,31 +73,36 @@ def refresh(record: Path) -> None:
     state = record.with_name(FAULT_STATE)
     fault = _read_fault(state)
     now = time.time()
-    if _is_recent(fault.stopped_at, now):
+    if _is_recent(fault.stopped_at, now, COURIER_INDEX_PAUSE_SECONDS):
         return
     try:
-        name = courier_program()
-        program = shutil.which(name)
-        if program is None:
-            if not record.with_name(COURIER_INDEX).exists():
-                return
-            raise OSError(f"{name} is not in the PATH of this process")
-        built = subprocess.run([program, "staff-index", "build", "--staff", str(record)], stdin=subprocess.DEVNULL,
+        built = subprocess.run([find_courier(), "staff-index", "build", "--staff", str(record)], stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
                                timeout=COURIER_INDEX_SECONDS, check=False)
         if built.returncode:
             raise OSError(built.stderr or f"exit {built.returncode}")
-        state.unlink(missing_ok=True)
     except (OSError, conf.Unusable, subprocess.SubprocessError) as error:
+        if isinstance(error, CourierAbsent) and not record.with_name(COURIER_INDEX).exists():
+            return
         text = _one_line(error)
         print(f"staff: no new cargo-courier index: {text}", file=sys.stderr)
         stopped_at = time.time() if isinstance(error, subprocess.TimeoutExpired) else fault.stopped_at
         _record_failure(record, replace(fault, failures=fault.failures + 1, text=text, first_at=fault.first_at or now,
                                         stopped_at=stopped_at), now)
+    else:
+        _forget_failures(state)
 
 
-def _is_recent(at: float, now: float) -> bool:
-    return 0 <= now - at < COURIER_INDEX_PAUSE_SECONDS
+def _is_recent(at: float, now: float, seconds: float) -> bool:
+    return 0 <= now - at < seconds
+
+
+def _forget_failures(state: Path) -> None:
+    """Remove the saved failures after a good build. The next good build tries again after an error."""
+    try:
+        state.unlink(missing_ok=True)
+    except OSError as error:
+        print(f"staff: the old failure of the cargo-courier index is not removed: {_one_line(error)}", file=sys.stderr)
 
 
 def _record_failure(record: Path, fault: IndexFault, now: float) -> None:
@@ -86,7 +110,7 @@ def _record_failure(record: Path, fault: IndexFault, now: float) -> None:
 
     A later failure starts the notice again, because a send can fail. send.py accepts the key of the series one time.
     """
-    notice = fault.failures >= NOTICE_FAILURES and not _is_recent(fault.notice_at, now)
+    notice = fault.failures >= NOTICE_FAILURES and not _is_recent(fault.notice_at, now, NOTICE_PAUSE_SECONDS)
     if notice:
         fault = replace(fault, notice_at=now)
     try:

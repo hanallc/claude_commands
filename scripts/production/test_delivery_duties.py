@@ -6,18 +6,18 @@ from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import io
+import json
 import os
 from pathlib import Path
-import runpy
 import shutil
 import subprocess
-import sys
 import time
 from typing import override
 from unittest.mock import patch
 
-from scripts.lib import atomic_file
-from scripts.production import courier_index, staff, unrouted_alert
+from scripts.lib import atomic_file, build_folders
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production import courier_index, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 CLAUDE = staff.Duty.CLAUDE_DELIVERY
@@ -221,7 +221,8 @@ class DeliveryDutyTests(StaffTestCase):
         _ = os.environ.pop("STAFF_FILE")
         self.assertTrue(staff.record_path().is_relative_to(self.root), Path.home())
         _ = self.enterContext(patch.object(staff, "_copy_to_mac"))
-        unit = staff.ensure("showrunner", name="courier", runtime_id="019b3a40-4250-7000-8000-000000000001")
+        with patch.object(shutil, "which", return_value=None):
+            unit = staff.ensure("showrunner", name="courier", runtime_id="019b3a40-4250-7000-8000-000000000001")
         tools = self.root / "courier-tools"
         index = staff.record_path().with_name("staff.index.json")
         tools.mkdir()
@@ -257,7 +258,30 @@ class DeliveryDutyTests(StaffTestCase):
                 self.assertIn("timed out", rename("slow"))
             state.unlink()
         with patch.object(shutil, "which", return_value=None):
-            self.assertEqual(rename("lost"), f"{fault}cargo-courier is not in the PATH of this process\n")
+            self.assertEqual(rename("lost"), f"{fault}cargo-courier is not found\n")
+
+
+class CourierProgramTests(StaffTestCase):
+    def test_the_search_uses_the_program_folders_of_the_home_after_the_path(self) -> None:
+        # A cargo-courier of this machine must not be found.
+        self.assertTrue(Path.home().is_relative_to(self.root), Path.home())
+        in_path, in_local, in_cargo, elsewhere = (folder / "cargo-courier" for folder in (
+            self.root / "bin", Path.home() / ".local/bin", Path.home() / ".cargo/bin", self.root / "elsewhere"))
+
+        def install(program: Path) -> None:
+            program.parent.mkdir(parents=True, exist_ok=True)
+            program.touch(0o700)
+
+        with patch.dict(os.environ, {"PATH": str(self.root / "bin")}):
+            with self.assertRaisesRegex(courier_index.CourierAbsent, "^cargo-courier is not found$"):
+                _ = courier_index.find_courier()
+            # Each new program is in a folder that comes earlier in the search.
+            for program in (in_cargo, in_local, in_path):
+                install(program)
+                self.assertEqual(courier_index.find_courier(), str(program))
+            install(elsewhere)
+            with patch.object(courier_index, "courier_program", return_value=str(elsewhere)):
+                self.assertEqual(courier_index.find_courier(), str(elsewhere))
 
 
 class CourierIndexNoticeTests(StaffTestCase):
@@ -330,13 +354,22 @@ class CourierIndexNoticeTests(StaffTestCase):
         self.build_error = "bad record"
         for _ in range(2):
             _ = self.refresh()
-        self.now += courier_index.COURIER_INDEX_PAUSE_SECONDS - 1
+        self.now += courier_index.NOTICE_PAUSE_SECONDS - 1
         _ = self.refresh()
         self.assertEqual(len(self.notices), 1)
         self.now += 1
         _ = self.refresh()
         first, second = self.notices
         self.assertEqual(first[0], second[0])
+
+    def test_a_good_build_is_no_failure_when_the_old_state_stays(self) -> None:
+        self.build_error = "bad record"
+        _ = self.refresh()
+        state = self.record.with_name(courier_index.FAULT_STATE)
+        before, self.build_error = state.read_bytes(), ""
+        with patch.object(Path, "unlink", side_effect=OSError("read only")):
+            self.assertEqual(self.refresh(), "staff: the old failure of the cargo-courier index is not removed: read only\n")
+        self.assertEqual(state.read_bytes(), before)
 
     def test_no_notice_starts_when_the_state_is_not_saved(self) -> None:
         self.build_error = "bad record"
@@ -359,7 +392,7 @@ class CourierIndexNoticeTests(StaffTestCase):
         _ = self.refresh()
         self.assertIn("staff: no notice about the cargo-courier index: no process\n", self.refresh())
         self.notice_error = None
-        self.now += courier_index.COURIER_INDEX_PAUSE_SECONDS
+        self.now += courier_index.NOTICE_PAUSE_SECONDS
         _ = self.refresh()
         self.assertEqual(len(self.notices), 1)
 
@@ -378,7 +411,7 @@ class CourierIndexNoticeTests(StaffTestCase):
             self.assertEqual(self.refresh(), "")
             _ = self.record.with_name(courier_index.COURIER_INDEX).write_text("{}")
             self.assertEqual(self.refresh(), "staff: no new cargo-courier index: "
-                             + "cargo-courier is not in the PATH of this process\n")
+                             + "cargo-courier is not found\n")
 
     def test_a_private_record_starts_nothing(self) -> None:
         self.build_error = "bad record"
@@ -391,7 +424,7 @@ class CourierIndexNoticeTests(StaffTestCase):
 
 class CourierIndexRecipientTests(StaffTestCase):
     def test_the_notice_process_sends_one_keyed_notice_to_the_duty_holder(self) -> None:
-        """Run the started command here, with a replaced send."""
+        """Start the saved command as a process. The private home has a stand-in for the installed send.py."""
         holder = fixture_member("producer", name="keeper")
         _ = staff.move_duty(staff.Duty.MESSAGE_OWNER_NOTICES, holder.id)
         record = self.root / "courier/staff.json"
@@ -407,8 +440,20 @@ class CourierIndexRecipientTests(StaffTestCase):
             del os.environ["STAFF_FILE"]
             for _ in range(2):
                 courier_index.refresh(record)
-        (_, program, key, message), = commands
+        (_, _, key, message), = commands
         self.assertTrue(key.startswith("courier-index:"))
-        with patch.object(sys, "argv", [program, key, message]), patch.object(unrouted_alert, "send_message") as send:
-            _ = runpy.run_path(program, run_name="__main__")
-        send.assert_called_once_with(f"staff:{holder.id}", "courier_index", message, key=key)
+        self.assertTrue(Path.home().is_relative_to(self.root) and staff.record_path().is_relative_to(self.root))
+        sender = Path.home() / ".claude/scripts/message/send.py"
+        sender.parent.mkdir(parents=True)
+        _ = sender.write_text("import json, pathlib, sys\n"
+                              + "_ = pathlib.Path(__file__).with_name('sent.json').write_text("
+                              + "json.dumps([*sys.argv[1:], sys.stdin.read()]))\nprint('SENT: ok')\n")
+        # With a run marker, the process selects send.py of this checkout. TEST_SENDER_GUARD makes that program refuse.
+        markers = (build_folders.GATE_MODULE_FOLDER_ENV, build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV)
+        refused = self.root / "refused"
+        environment = {name: value for name, value in os.environ.items() if name not in markers}
+        done = subprocess.run(commands[0], env={**environment, "TEST_SENDER_GUARD": str(refused)}, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual((done.returncode, done.stderr, refused.exists()), (0, "", False))
+        self.assertEqual(json.loads(sender.with_name("sent.json").read_text()), [
+            "--to", f"staff:{holder.id}", "--from", "courier_index", "--key", key, "--once-per-key", message])

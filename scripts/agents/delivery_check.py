@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -127,12 +126,9 @@ def _check_listener(holder: staff.StaffRow) -> Fault | Literal[Check.PASSED]:
     """Let cargo-courier prove the listener of the session. It takes the session ID without a prefix."""
     unproved = f"The listener of {holder.name} is not proved"
     try:
-        program = courier_index.courier_program()
-        if shutil.which(program) is None:
-            return Fault(f"{unproved}: {program} is not found")
-        done = subprocess.run([program, "listen", "--check", "--session", holder.current_session], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
-                              timeout=LISTENER_SECONDS, check=False)
+        done = subprocess.run([courier_index.find_courier(), "listen", "--check", "--session", holder.current_session],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                              errors="replace", timeout=LISTENER_SECONDS, check=False)
     except subprocess.TimeoutExpired:
         return Fault(f"{unproved}: cargo-courier did not end in {LISTENER_SECONDS:g} s")
     except (OSError, conf.Unusable) as error:

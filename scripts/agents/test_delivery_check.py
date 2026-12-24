@@ -186,7 +186,8 @@ class DeliveryCheckTests(StaffTestCase):
 
     def test_an_absent_cargo_courier(self) -> None:
         self.courier.unlink()
-        # A cargo-courier of this machine must not run.
+        # A cargo-courier of this machine must not run. The search uses the PATH and the home.
+        self.assertTrue(Path.home().is_relative_to(self.root), Path.home())
         with patch.dict(os.environ, {"PATH": str(self.courier.parent)}):
             self.assert_claude_fault("The listener of claude-unit is not proved: cargo-courier is not found.")
 

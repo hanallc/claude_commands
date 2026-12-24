@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import io
 import os
+import pwd
 import shutil
 import signal
 import socket
@@ -214,11 +215,15 @@ class MacCopyTests(StaffTestCase):
         record = home / ".local/state/staff/staff.json"
         record.parent.mkdir(parents=True)
         _ = record.write_text('{"rows": []}\n')
+        # A cargo-courier of this machine must not run. The system folders have the tools of the command.
+        login = pwd.getpwuid(os.getuid()).pw_dir
+        path = os.pathsep.join(folder for folder in os.get_exec_path() if not Path(folder).is_relative_to(login))
+        self.assertIsNone(shutil.which("cargo-courier", path=path))
 
         def receive(payload: str) -> subprocess.CompletedProcess[str]:
             with mock.patch.object(subprocess, "Popen", START_PROCESS):
                 return START_RUN(["sh", "-c", command], input=payload, capture_output=True, text=True, check=False,
-                                 env={**os.environ, "HOME": str(home)})
+                                 env={**os.environ, "HOME": str(home), "PATH": path})
 
         cut = receive('{"rows": [{"kind": "showrunner", "na')
         self.assertEqual(cut.stdout, printed(1))
