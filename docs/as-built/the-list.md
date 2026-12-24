@@ -12,6 +12,34 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+The Mac runs List, question, investigation, proposal, change, efficiency, picture and unit queue record commands on natedev.
+Each command carries the caller’s session ID and starts in the folder `/`, so a relative path finds no file.
+natedev cannot read a file of the Mac. Copy the file to natedev first and give its path there.
+A process with its own `STAFF_FILE` runs these commands locally on either machine.
+The Mac keeps `fire-scheduled`, `plan_tool.py save` without `--item`, the reply to a New item that the Mac sent, local Git and document checks, pane checks, and the registration, timer, log and question migration commands.
+`plan_tool.py save` without `--item` takes its numbers from the List of the Mac, so natedev can give the same number to a different item.
+A production with its document on the Mac cannot ask a question, because natedev reads the document path on its own disk.
+natedev also cannot demote a showrunner with its document, checkout and pane on the Mac.
+An open press on the Mac sends no alert, because the alert writes records. The Mac sends the press again, and its log shows the first failure.
+The console of the Mac shows the Studio, the questions, the pictures and Settings of natedev, and saves there.
+The Mac also keeps a copy of the theme and the Undo time for its own pages, for example Accounts and Builds.
+If natedev does not answer, the command prints the error and exits with a nonzero code.
+If the Mac cannot connect to natedev, the command ends after the short connect limit and says that nothing was sent.
+For one minute after that, each command gives the same answer at once (`peer.not_reached_seconds`).
+After the time limit, or when the connection breaks, the result is not known. Read the record before you repeat the command.
+It leaves local records unchanged.
+The session start text, the stop hook, the units table and `plan_tool.py format` ask natedev for the work of an owner.
+When natedev is off, the session start text and the stop hook show nothing and use the short connect limit.
+A rename on the Mac changes the unit names in the List and the queues, and the name of the change list, on natedev.
+The Mac keeps the old name in its rename notice until natedev has the new name. The next rename run finishes the work.
+A wrap on the Mac first moves the open filings on natedev. Then it removes the local state.
+A fast track on the Mac saves its delivery and its changes on natedev before main moves. natedev gets the commit from the Mac copy.
+The style tools of the Mac send each decision write to natedev.
+A decision that natedev makes comes to the Mac with the notes. Until then the finding stays held, and the next run adds it.
+See [Unit work queue](showrunner-automation.md#unit-work-queue).
+`item_steps.py` sends each step of a Mac unit to natedev. `style_item.py` sends the ticket count from the Mac ledger.
+If this send fails, the unit tool prints the error and continues.
+
 ## The cull report and the New list
 
 Run these commands from the repository root. Keep the reports outside the List store.
@@ -114,9 +142,10 @@ That refusal names the findings of all sent fields. Each finding starts with its
 Its end names the length limit of each text field and each fixed rule, so the corrected call can keep them. A limit that cannot be read is left out.
 After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
-Each new item of a caller has its own `add` draft. The next `add` of the caller continues a refused draft when it keeps one text of that draft, or its owner, type, requester and related items.
-So the refusal of one new item does not spend or clear the refusal of another.
-A successful `add` clears all refusals of its draft.
+Each new item of a caller has its own `add` draft, and the title identifies it.
+An `add` with another title can be an edit or a different item. It gets no model review when it shares one text of a refused draft, or its owner, unit, type, requester and related items.
+That `add` takes only the shared texts and settings from the draft. The refusal of the first item stays, so its corrected `add` passes.
+A successful `add` clears all refusals of the draft with its title.
 The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
@@ -1416,6 +1445,15 @@ Only `done` and `refused` store `result` and `result_at`.
   Older ledger entries keep their existing one-use check.
 - `the_list.py go-result <item> <ask> --state done|refused --result <line>` saves a running request's result.
   The team or the target can save the result. The List records the time in `result_at`.
+- Run `go_check.py` directly before the action.
+- `the_list.py go-result <item> <ask> --state not-started --result <reason>` returns a Go when no part of its action ran.
+  If a part ran, send `done` or `refused`.
+  Only the target can return it, because the target ran the check. The request goes from `running` to `given` with the same go id.
+  The next `go_check.py` of that id prints `go ok` again. The item log keeps the reason.
+  An older Go without team details stays `given`. Its ledger record decides whether it was used.
+  The command asks the server, so it works from the Mac and from a session that cannot write the ledger.
+  Repeat the command when it reports that the server is not available.
+  A repeat after a later `go ok` of the target is a false report, because it frees the new start.
 - `the_list.py go-close-in-tab <item> <ask>` records the Go that nate gave in the team tab.
   The team or the target can close an open request.
 - `close_go_no` records a No on an open request.

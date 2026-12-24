@@ -430,7 +430,7 @@ def _probe_idle_guest(settings: conf.ConfigRead, now: float) -> None:
 
 
 def unusable(target: Target, transport: Transport) -> Outage | Usable:
-    """Only a fixed cause counts: a refused GPU setup, a refused key, or an unreachable SSH target."""
+    """Only a fixed cause counts: a refused setup, a refused key, or an unreachable SSH target."""
     from scripts.aws_target import hana_placement
     from scripts.build_targets import targets
     from scripts.build_targets.execution_transport import HanaGpuNextestTransport
@@ -440,7 +440,7 @@ def unusable(target: Target, transport: Transport) -> Outage | Usable:
     if not isinstance(target, SshTarget):
         return USABLE
     if isinstance(transport, HanaGpuNextestTransport):
-        setup = hana_placement.gpu_setup(transport)
+        setup = hana_placement.open_setup(transport)
         if isinstance(setup, hana_placement.HanaStepRefused):
             return Outage(Unusable(setup.reason), FIRST_SEEN)
         refused = refused_credential()

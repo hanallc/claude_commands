@@ -474,6 +474,11 @@ class PageFeedback:
         return self.typed_words or self.carries_action_words
 
     @property
+    def goes_to_producer(self) -> bool:
+        """Tell if the message holds words of nate that the producer gets when a recipient left the staff."""
+        return self.has_user_words or self.action in ("tell", "not-applied", "moved-form", "scheduled-assignee")
+
+    @property
     def retry_after_alert(self) -> bool:
         # A record without saved failures is older than the automatic retry.
         return self.typed_words or self.studio_save_notice or bool(self.failed_recipients)
@@ -1447,6 +1452,14 @@ class GoStateChanged:
 
 
 @dataclass(frozen=True)
+class GoReturned:
+    """Keep why the action of a checked Go did not start. The Go is valid again."""
+
+    ask: Ask
+    reason: str
+
+
+@dataclass(frozen=True)
 class GoNotDelivered:
     """Show nate that the Go message did not reach one recipient."""
 
@@ -1462,7 +1475,7 @@ PageActivity = PageFeedback | PageReceipt
 
 ListEvent = (AgentQuestionAsked | AgentQuestionAnswered | AgentQuestionWithdrawn | FormatEvent | FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
              | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened
-             | AskWithdrawn | GoGiven | GoStateChanged | GoNotDelivered | PageActivity)
+             | AskWithdrawn | GoGiven | GoStateChanged | GoReturned | GoNotDelivered | PageActivity)
 
 
 LogContent = str | ListEvent
@@ -2856,7 +2869,7 @@ _ACTION_KEYS = {
     "Unparked": {"delivered_change", "delivered_item"}, "Linked reviews": {"keys"}, "Unlinked reviews": {"keys"},
     "Removed Evidence copy": {"copy"}, "Ask opened": {"ask"}, "Ask withdrawn": {"ask", "reason"},
     "Choice answered": {"ask"}, "Answer not delivered": {"ask", "recipient"},
-    "Go given": {"ask"}, "Go state changed": {"ask"}, "Go not delivered": {"ask", "recipient"},
+    "Go given": {"ask"}, "Go state changed": {"ask"}, "Go returned": {"ask", "reason"}, "Go not delivered": {"ask", "recipient"},
     "Step started": {"event_id", "working_count", "tool", "worker", "step", "started"},
     "Not before passed": {"not_before"}, "Queue done": {"row"}, "Plan approved": {"revision", "button"},
 }
@@ -2982,6 +2995,12 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                 if ask.kind is not AskKind.GO or ask.state in (GoState.GIVEN, GoState.WITHDRAWN):
                     raise ListError("invalid Go state change")
                 content = GoStateChanged(ask)
+            case {"action": "Go returned", "ask": value, "reason": str(reason)} if len(fields) == 3:
+                ask = _read_ask(value)
+                if ask.kind is not AskKind.GO or ask.state is not GoState.GIVEN:
+                    raise ListError("a returned Go needs a given Go request")
+                validate_one_line(reason, "Go result")
+                content = GoReturned(ask, reason)
             case {"action": "Go not delivered" | "Answer not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
                 ask = _read_ask(value)
                 _ = staff_id(recipient, "Go recipient")

@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.list_stop.admission import admitted, is_stopped
 from scripts.production import list_records, list_settings
 from scripts.agents import catch_up, staff_record
-from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, transcripts
+from scripts.lib import atomic_file, conf, prompt_ledger, ssh_command, transcripts
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
@@ -402,7 +402,7 @@ def exchange(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], ta
     origin = f"http://{address.host}:{address.port}"
     sent = False
     try:
-        headers = ({"Content-Type": "application/json"} if method == "POST"
+        headers = ({"Content-Type": "application/json", send_hold.AGENT_HEADER: "1"} if method == "POST"
                    else {"X-New-Item-Route": "producer"})
         connection.request(method, target, body=body if method == "POST" else None, headers=headers)
         sent = method == "POST"
@@ -1254,14 +1254,13 @@ def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:
     environment = shlex.join(variables)
     command = ('"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/new_item.py" '
                + shlex.join(arguments))
-    limit = main_publish.CommandTimeLimit(conf.read_or_repository("live_settings").whole("natedev_forward_seconds"))
-    result = main_publish.ssh(f"{environment} {command}", ssh_program=ssh_program, host="natedev", time_limit=limit)
-    if isinstance(result, str):
-        print(f"new_item: natedev: {result}", file=sys.stderr)
+    result = ssh_command.run_owner(f"{environment} {command}", ssh_program=ssh_program)
+    failure = ssh_command.no_answer(result, "" if "--preview" in arguments else MAY_BE_FILED)
+    if failure is not None:
+        print(f"new_item: natedev: {failure}", file=sys.stderr)
         return Outcome.FAILED
-    print(result.stdout, end="")
-    print(result.stderr, end="", file=sys.stderr)
-    return result.returncode
+    assert not isinstance(result, str)
+    return ssh_command.show(result)
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -1274,7 +1273,7 @@ def main(arguments: list[str] | None = None) -> int:
     ssh_program = os.environ.get("ZONE_SSH") or "ssh"
     if argv[0] == "resend-reply":
         if on_mac:
-            return main_publish.forward("review_links/new_item.py", argv, label="new_item", ssh_program=ssh_program)
+            return ssh_command.forward("review_links/new_item.py", argv, label="new_item", ssh_program=ssh_program)
         return resend_reply(argv[1:])
     parser = argparse.ArgumentParser(prog="new_item.py", description=__doc__, epilog=(
         "The item owner receives the reply command through Review delivery. "

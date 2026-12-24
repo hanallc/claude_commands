@@ -10,6 +10,7 @@ import fcntl
 import os
 import shutil
 import subprocess
+import sys
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Generator
@@ -39,7 +40,7 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import change_browser, change_page
 from scripts.statusline import counts_row
-from scripts.lib import urgency
+from scripts.lib import peer_reach, urgency
 from scripts.lint.memory_test_support import write_config_fixture
 
 
@@ -508,6 +509,79 @@ class QuestionIdentityTests(RegistrationFixture):
         if path.exists():
             self.assertEqual(json.loads(path.read_text()), [])
             path.unlink()
+
+    @legacy_question_store()
+    def test_record_commands_use_natedev_on_mac(self) -> None:
+        from scripts.direct import plan_tool
+        from scripts.production import the_list
+        from scripts.review_links import change_page
+
+        title = "/Users/nate/My project"
+        self.file_question()
+        with production_paths(self.env):
+            record, = registration.question_records(read_production("example"), registration.QuestionStaff.read())
+        # The old store can contain a path that the current title check refuses.
+        _ = record.path.write_text(record.path.read_text().replace("Choose the layout", title))
+        before = record.path.read_bytes()
+        calls = self.root / "calls"
+        fake = self.root / "ssh"
+        _ = fake.write_text("""#!/bin/sh
+printf '%s\\n' "$@" > "$CALLS"
+if [ "$OFFLINE" = yes ]; then echo "natedev unavailable" >&2; exit 255; fi
+echo received
+echo detail >&2
+exit 7
+""")
+        fake.chmod(0o700)
+        env = {**self.env, "ZONE_SSH": str(fake), "CALLS": str(calls), "HOME": str(self.root),
+               "CODEX_THREAD_ID": "mac-thread", "CLAUDE_CODE_SESSION_ID": ""}
+        answer = ["answer", "--production", "example", "--item", title]
+        remote_answer = f"answer --production example --item '{title}'"
+        state = self.root / "My state"
+        state.touch()
+        words = "Use /Users/nate/My project"
+        codex, claude = env, {**env, "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "mac-thread"}
+        for module, command_main, arguments, expected, caller, offline in (
+            (registration, registration.main, answer, remote_answer, codex, False),
+            (registration, registration.main, ["questions", "--production", "example", "--state", str(state)],
+             f"questions --production example --state '{state}'", codex, False),
+            (plan_tool, lambda: plan_tool.main(sys.argv[1:]), ["save", f"--plan={state}", "--item", "L1"],
+             f"save '--plan={state}' --item L1", claude, False),
+            (change_page, lambda: change_page.main(sys.argv[1:]), ["answer-question", "--item", "question/a/b", "--text", words],
+             f"answer-question --item question/a/b --text '{words}'", claude, False),
+            (the_list, the_list.main, ["answer", "L1", "--question", "Q1", "--text", words],
+             f"answer L1 --question Q1 --text '{words}'", claude, False),
+            (registration, registration.main, answer, remote_answer, codex, True),
+        ):
+            with self.subTest(arguments=arguments, offline=offline), mock.patch.object(staff, "is_owner", return_value=False):
+                result = invoke_cli(module, command_main, arguments, {**caller, "OFFLINE": "yes" if offline else "no"},
+                                    self.checkout, production_state=True)
+                self.assertEqual(record.path.read_bytes(), before)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (255, "", "update_registration: natedev: natedev unavailable. The result is not known. " +
+                                  "Read the record before you repeat the command.\n") if offline else (7, "received\n", "detail\n" + (
+                                     "natedev cannot read a file of the Mac. Copy the file to natedev and use its path there.\n"
+                                     if str(state) in expected else "")))
+                names = "CODEX_THREAD_ID=mac-thread CLAUDE_CODE_SESSION_ID=''" if caller is codex else (
+                    "CODEX_THREAD_ID='' CLAUDE_CODE_SESSION_ID=mac-thread")
+                script = Path(str(module.__file__))
+                command = (f'cd / && {names} "$HOME/.claude/scripts/lib/py" '
+                           + f'"$HOME/.claude/scripts/{script.parent.name}/{script.name}" {expected}')
+                self.assertEqual(calls.read_text().splitlines(), [*peer_reach.ssh_options(), "natedev", command])
+                calls.unlink()
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(remote, "other_machine", return_value="natedev"):
+            self.assertTrue(env["STAFF_FILE"])
+            result = invoke_cli(registration, registration.main, ["open", "--production", "example"], env,
+                                self.checkout, production_state=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Keep the layout?", result.stdout)
+            self.assertFalse(calls.exists())
+        for platform, arguments in (("darwin", ["delivery", "--owner", "example"]), ("linux", answer)):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                result = invoke_cli(registration, registration.main, arguments, env, self.checkout, production_state=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(calls.exists())
+        self.assertEqual(self.question_rows(), [])
 
     @legacy_question_store()
     def test_migrated_question_commands_never_access_the_legacy_list(self) -> None:

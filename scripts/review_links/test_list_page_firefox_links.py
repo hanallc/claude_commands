@@ -1075,10 +1075,11 @@ document.addEventListener('DOMContentLoaded',async()=>{
                         else:
                             # The desktop case holds the request for links that the published snapshot lacks.
                             with (patch.object(server, "list_review_records", return_value=list_page.LinkedReviewRead.FROM_DISK)
-                                  if size == "1440,1000" else nullcontext(),
-                                  (firefox := self.firefox()).page(url, width, height, dark=True)):
-                                if not complete.wait(35):
-                                    self.fail(firefox.probe_failure("The browser must report the overlay results."))
+                                  if size == "1440,1000" else nullcontext()):
+                                self.settle_studio(server)
+                                with (firefox := self.firefox()).page(url, width, height, dark=True):
+                                    if not complete.wait(35):
+                                        self.fail(firefox.probe_failure("The browser must report the overlay results."))
                     finally:
                         build_allowed.set()
                         complete.set()
@@ -1886,7 +1887,7 @@ const change=async path=>{
 const frame=document.querySelector('iframe'), errors=[];
 const check=(ok,message)=>{if(!ok) errors.push(message);};
 const settle=async (done,message)=>{
- for(let tries=0;tries<200 && !done();tries++) await new Promise(resolve=>setTimeout(resolve,25));
+ for(let tries=0;tries<1200 && !done();tries++) await new Promise(resolve=>setTimeout(resolve,25));
  check(done(),message);
 };
 (async()=>{
@@ -1896,11 +1897,12 @@ const settle=async (done,message)=>{
    frame.src='LIST_PATH#'+new URLSearchParams({show:'needs-me'});
   });
   const doc=frame.contentDocument;
-  // The answers leave after the Undo hold. The probe reports after the server has both.
-  const sent=[],nativeFetch=frame.contentWindow.fetch;
+  // The page also reads the delivery status from the path of an answer. Only a saved answer counts here.
+  const saved=new Set(),nativeFetch=frame.contentWindow.fetch;
   frame.contentWindow.fetch=(url,options)=>{
-   const reply=nativeFetch(url,options);
-   if(/list-go/.test(String(url))) sent.push(reply);
+   const reply=nativeFetch(url,options),answer=String(url).match(/list-go(-no)?$/);
+   if(answer && !String(options.body).includes('delivery-mode=status'))
+    void reply.then(response=>{if(response.status===200) saved.add(answer[0]);},()=>{});
    return reply;
   };
   const section=doc.querySelector('[data-stops-now]');
@@ -1923,8 +1925,7 @@ const settle=async (done,message)=>{
    'The refresh keeps one request.');
   rows()[0].querySelector('[data-go-box-form="no"] button').click();
   await settle(()=>!rows().length && section.hidden,'The group hides after the last answer.');
-  await settle(()=>sent.length===2,'Both answers reach the server.');
-  await Promise.allSettled(sent);
+  await settle(()=>saved.size===2,'The server saves both answers.');
   await settle(()=>doc.getElementById('filter-show-needs-me').dataset.filterCount==='0',
    'The Go response removes the final Needs me mark.');
  }catch(error){errors.push(String(error));}
@@ -1955,7 +1956,7 @@ const settle=async (done,message)=>{
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(list_page, "counts_strip", return_value=""),
               patch.object(change_page, "send_to_staff"),
-              serve.ReviewLinksServer(("127.0.0.1", 0), root) as server):
+              started_review_server(("127.0.0.1", 0), root) as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:

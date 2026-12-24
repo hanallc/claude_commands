@@ -588,11 +588,14 @@ PAGE_SAVE_SCRIPT = ("const pageSaveReportPath=" + json.dumps(PAGE_SAVE_REPORT_PA
 const failedPages=new Set();
 const pageSaveFetch=window.fetch.bind(window);
 class PageSaveRefusal extends Error{}
+// The server marks a failed action that it does not repeat. The page sends one fault report for it.
+class PageActionFault extends Error{}
 async function pageSaveReply(response){
  let reply;
  try{reply=await response.json();}catch{throw new Error('The server reply is unreadable.');}
  if(response.ok) return reply;
  const reason=typeof reply?.reason==='string' && reply.reason ? reply.reason : 'HTTP '+response.status;
+ if(reply?.fault) throw new PageActionFault(reason);
  throw response.status<500 ? new PageSaveRefusal(reason) : new Error(reason);
 }
 async function reportPageSave(page,report,command=false){
