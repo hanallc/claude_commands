@@ -6066,9 +6066,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if len(tokens) != 1 or (not token_checked and not self.valid_request_token(tokens[0])):
             raise PermissionError("The Go token expired. Confirm again.")
         expected = {"page", "key", "value"}
-        machines = fields.get("page") == [machines_page.PAGE]
-        lane = (fields.get("page") == [console_tune.BUILDS_PAGE]
-                or (machines and any(key.startswith(("lanes.", "switch.")) for key in fields.get("key", ()))))
+        lane = (fields.get("page") == [machines_page.PAGE]
+                and any(key.startswith(("lanes.", "switch.")) for key in fields.get("key", ())))
         if lane:
             expected.add("shown_value")
         if set(fields) != expected or any(len(values) != 1 for values in fields.values()):
@@ -7740,15 +7739,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
         if route.path == console_tune.PAGE_PATH:
-            try:
-                if self.tune_form(body)["page"] != console_tune.BUILDS_PAGE:
-                    raise ValueError("Use Undo on the Builds page.")
-            except PermissionError as error:
-                self.hold_admission_refusal(route.path, 403, str(error))
-                return
-            except ValueError as error:
-                self.hold_admission_refusal(route.path, 400, str(error))
-                return
+            self.hold_admission_refusal(route.path, 400, "This setting has no Undo.")
+            return
         if self.is_preview_request(route.path, body):
             self.apply_capture(body)
             return
@@ -8101,7 +8093,9 @@ class StudioSendHolds(send_hold.Holds):
             return frozenset()
         fields = dict(parse_qsl(base64.b64decode(saved["body"]).decode(errors="replace")))
         if path == console_tune.PAGE_PATH:
-            return frozenset(("setting/" + fields.get("key", ""),))
+            # Different Machines keys can change the same machine, so an old choice must apply before a newer one.
+            page = fields.get("page", "")
+            return frozenset((f"setting/{page if page == machines_page.PAGE else fields.get('key', '')}",))
         action = fields.get("action", "")
         if action not in org_chart.QUEUE_ACTIONS and action not in ("top", "clear-top"):
             return frozenset()
