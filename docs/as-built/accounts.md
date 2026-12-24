@@ -1914,6 +1914,14 @@ If the server does not answer a scheduled save, the row keeps **Saving** and the
 A repeat of a saved request changes nothing. If the server refuses the save, the row shows **Not moved:** and the reason.
 A new Accounts page shows a save that still waits.
 If a different page gets the refusal, the next Accounts page shows it one time.
+The browser also keeps and repeats **Cancel move**, **Clear** in **Earlier moves**, and **Save** of a group's next move.
+It also keeps and repeats a **Now** move of a group, **Stop move**, **Move back** and **Move <unit> again**.
+It also keeps and repeats a **Now** move from the profile window of a role or member.
+The server does each action of a group or a move one time. If the server stops during the action, it does not run the action again.
+It answers 409, and the page shows **The console did not finish this action. Read the page, then try again if it is necessary.**
+If one of these actions or **Clear** of a group's next move fails, the 409 reply has `"fault": true`. The page then sends one report to the `save-faults` duty.
+A refusal, such as no capacity or a move in progress, has no `fault` and sends no report.
+The server knows a repeat of these actions, **Clear** or a group save by its request ID. It keeps that mark for `save.result_keep_days` (30 days). A repeat of **Cancel move** changes nothing.
 Move results stay pending until the controller can verify the destination or record a final result.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.
