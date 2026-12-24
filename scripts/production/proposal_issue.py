@@ -62,6 +62,8 @@ NUMBER = re.compile(r"P(\d+)")
 # The vault keeps closed issues under archive/ beside the issues folder; their numbers stay taken.
 ARCHIVE = "archive"
 STYLE_AREA = "style"
+# Each report key of a proposal starts with this text.
+KEY_START = "proposal/"
 
 
 class Refusal(ValueError):
@@ -733,10 +735,13 @@ def list_proposals(owner: staff.StaffId | None = None, identity: str = "") -> It
 
 def proposal_sources(identity: str = "", *, naming: tuple[str, ...] = ()
                      ) -> Iterator[tuple[Issue, new_records.ProposalDetails, Path]]:
-    """Return each List proposal with the file that holds its state. With naming, read only the rows that hold a key."""
+    """Return each List proposal with the file that holds its state. With naming, read only the rows that hold a key.
+
+    Without naming, decode only the rows that hold a proposal key.
+    """
     members = staff.snapshot()
     only_items = frozenset((identity,)) if identity else list_records.AllItems.INCLUDED
-    rows = list_records.scan_list_records(only_items=only_items, naming=naming)
+    rows = list_records.scan_list_records(only_items=only_items, naming=naming or (KEY_START,))
     for row in rows:
         path = list_records.item_store(row.keeper).path(row.item.id)
         for report in list_records.item_reports(row.item):

@@ -277,7 +277,7 @@ from pathlib import Path
 
 options = sys.argv[1:]
 rows = sorted(path.stem for path in Path({str(list_records.folder(keeper))!r}).glob("L*.md"))
-notice = dict(address=options[options.index("--to") + 1], words=options[options.index("--text") + 1], rows=rows,
+notice = dict(address=options[options.index("--to") + 1], words=sys.stdin.read(), rows=rows,
               urgent="--urgent" in options)
 with Path({str(log)!r}).open("a") as stream:
     print(json.dumps(notice), file=stream)
@@ -451,7 +451,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
                         + "page.accounts.url=python:scripts.review_links.accounts_page:page_url\n"
                         + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
                 with (configuration / "review_links.conf").open("a", encoding="utf-8") as settings:
-                    _ = settings.write("# range: 0..\nframe_retry_seconds=2\n")
+                    _ = settings.write("# range: 0..\nframe_retry_seconds=2\n"
+                                       + "# whole: 1..\nconsole_down.after_seconds=10\n"
+                                       + "# whole: 1..\nconsole_down.no_answer_seconds=60\n"
+                                       + "# whole: 1..\nconsole_down.ask_minutes=15\n")
             if worker_move:
                 with (configuration / "accounts.conf").open("a", encoding="utf-8") as settings:
                     _ = settings.write("# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
@@ -1013,11 +1016,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
         item, = the_list.records(morty.id, include_closed=True)
         notice, copy = read_new_item_notices(log)
         self.assertEqual(copy["rows"], [item.id])
-        self.assertEqual(copy["address"], f"session:{unit.current_session}")
+        self.assertEqual(copy["address"], f"staff:{unit.id}")
         self.assertIn(words, copy["words"])
         self.assertNotIn("answer-question --item", copy["words"])
         self.assertEqual(notice["rows"], [item.id])
-        self.assertEqual(notice["address"], f"session:{producer.current_session}")
+        self.assertEqual(notice["address"], f"staff:{producer.id}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
         reference = f"List item {item.number}"

@@ -43,6 +43,7 @@ class ActionChanged(ListError, question_record.AnswerRefused):
 
 
 AFTER_CONDITION = "Delivered"
+REQUEST_USED_REFUSAL = "this request already has a different action or words"
 
 
 MARKABLE_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})

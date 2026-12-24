@@ -1325,7 +1325,9 @@ document.body.append(result);
                     _ = seen.write_bytes(original)
                     waits.stop()
                 _ = self.studio_evaluate("window.dispatchEvent(new Event('online'))")
-                self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
+                # The next case blocks the record again. This save must end first.
+                self.studio_wait("![...window.saveOutbox.active.values()].some(entry=>entry.path.includes('delivered-seen=1'))"
+                                 + f" && !{mark} && {notice}.hidden && !{notice}.textContent")
 
             def refresh_after_late_save(entry: list_records.ListItem) -> None:
                 deliver_on_open_page(entry, 7)
@@ -1634,7 +1636,7 @@ document.body.append(result);
                 list_page.deliver(delivery)
             if number == 17:
                 send.assert_called_once()
-                self.assertEqual(send.call_args.args[0], f"session:{moved.current_session}")
+                self.assertEqual(send.call_args.args[0], f"staff:{moved.id}")
                 self.assertEqual(list_records.load(MORTY.id, item.id).questions[0].recipient, DWIGHT.id)
             if number in (18, 19):
                 _ = the_list.update(MORTY.id, item.id, {"latest_status": "A new check passed."}, source="morty")
@@ -6496,7 +6498,7 @@ document.body.append(result);
  form.elements.words.value='Close the duplicate.';
  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  readback=(key,request)=>{
-  check(key===row.dataset.key && request===EXPECTED_REQUEST,'Readback asks for the second Remove receipt.');
+  check(key===row.dataset.key && request.startsWith(EXPECTED_REQUEST+'.'),'Readback asks for the second Remove receipt.');
   return SAVED_STATE;
  };
  submit('remove');losePost();await flush();

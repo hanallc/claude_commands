@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo
 from xml.etree import ElementTree
 from scripts.aws_target import aws_page
 from scripts.agents.remote import local_machine
-from scripts.build_queue import memory_feed
+from scripts.build_queue import kill_action, memory_feed
 from scripts.for_you.action import ActionClearCheck, ActionListItem, ActionStore, NoActionListItem, UserAction
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
@@ -85,6 +85,40 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertTrue(self.go_posts.wait_until_none_run())
             self.assertCountEqual([(call.args[0], call.args[2]) for call in sent.call_args_list],
                 [(person, f"nate answered Undo on item {item.number}.\nQuestion: Which view?") for person in (unit.id, item.producer)])
+
+    def test_each_action_with_words_accepts_200_000_characters(self) -> None:
+        # List 6182: only the total save size limits the words.
+        keeper, unit, item, _, body = self.go_fixture()
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        words = "Keep every word of this text. ".ljust(200_000, "x")
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
+        tell = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                          "action": "tell", "words": words, "until": ""})
+        kill = {"token": self.server.new_item_token, "reference": "a" * 64, "handle": "b" * 64, "words": words, "kill_number": "0"}
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(serve, "builds_operator", return_value=True),
+              patch.object(self.server.kill_actions, "stop", return_value={"reference": "a" * 64}) as stop):
+            status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, tell.encode(), headers=form)
+            self.assertEqual(status, 200, reply)
+            saved = list_records.load(keeper.id, item.id)
+            self.assertEqual(the_list.feedback_requests(saved)[request].words, words)
+            status, _, reply = self.held_http("POST", kill_action.PATH, urlencode(kill).encode(), headers=form)
+            self.assertEqual(status, 200, reply)
+            self.assertEqual(stop.call_args.args[2], words)
+            status, _, reply = self.held_http("POST", go_ledger.GO_PATH, (body + "&" + urlencode({"words": words})).encode(), headers=form)
+            self.assertEqual(status, 200, reply)
+            record, = self.go_ledger_records()
+            self.assertEqual(json.loads(record.read_text())["feedback"], words)
+            refused = the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.GO, target=unit.id, what="Merge it again.",
+                                       why="The merge needs nate's go.", config=False, requester=keeper.id, source="morty")
+            token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id, go_ledger.token_prefix(refused.ask_id))
+            decline = urlencode({"keeper": keeper.id, "id": item.id, "ask": refused.ask_id, "token": token,
+                                 "page": studio_page.PAGE_PATH + "?" + "x" * 200_000})
+            status, _, reply = self.held_http("POST", go_ledger.GO_NO_PATH, decline.encode(), headers=form)
+            self.assertEqual(status, 200, reply)
+        asks = {saved.ask_id: saved for saved in list_records.load(keeper.id, item.id).asks}
+        self.assertIsInstance(asks[refused.ask_id].status, list_records.GoClosedNo)
 
     def test_go_words_state_names_what_the_server_has(self) -> None:
         keeper, unit, item, _, body = self.go_fixture()
@@ -2682,22 +2716,22 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
  Object.defineProperty(actionFrame.contentWindow.navigator,'clipboard',{value:clipboard});
  access.querySelector('[data-copy-code]').click();
  check(copied==='github-warmup' && badgeCount()==='2','Copy keeps the open action.');
- const details=rebuild.querySelector('.stop-controls a');
+ const details=rebuild.querySelector('.stop-main a');
  check(details?.textContent==='Rebuild details' && details.getAttribute('href')==='/console/?page=rebuilds' &&
        details.target==='_top' && !access.querySelector('a[href="/console/?page=rebuilds"]'),
        'Only the rebuild links to Rebuild details.');
- rebuild.querySelector('[data-for-you-clear]').focus();
+ rebuild.querySelector('[data-copy-code]').focus();
 })();
 """)
             browser = shared_chrome(self)
             for event in ("rawKeyDown", "keyUp"):
-                _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Tab", "code": "Tab",
+                _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Tab", "code": "Tab", "modifiers": 8,
                                                                "windowsVirtualKeyCode": 9}, browser.session)
             evaluate(r"""
 (async()=>{
  const original=page(), rebuild=stops().querySelector('[data-action="rebuild/natedev"]');
- const details=rebuild.querySelector('.stop-controls a');
- check(original.activeElement===details,'Tab moves from Clear to Rebuild details.');
+ const details=rebuild.querySelector('.stop-main a');
+ check(original.activeElement===details,'Shift and Tab move from Copy to Rebuild details.');
  details.click();
  const frame=document.querySelector('iframe[data-console-page=rebuilds]');
  await until(()=>frame?.contentDocument?.location.pathname==='/console/rebuilds.html' &&
@@ -2822,7 +2856,7 @@ const until=async(test,message)=>{
  for(const [key,roles,linked] of expected){
   const row=findRow(key),chain=row.querySelector('.stop-chain');
   const words=roles.map(([label,name])=>label+' '+name);
-  if(!linked) words.push('no List item');
+  if(!linked) check(row.querySelector('.stop-number').innerText==='No List item','Missing Item text: '+key);
   check(chain.textContent===words.join(' · '),'The row has an incorrect sender chain: '+chain.textContent);
   const names=[...chain.querySelectorAll('.staff-name')];
   check(names.length===roles.length && roles.every(([,name,color],i)=>
@@ -2830,7 +2864,8 @@ const until=async(test,message)=>{
    'The row has incorrect staff names or colors: '+key);
   const owner=row.querySelector('.stop-owner .staff-name');
   check(owner.textContent===roles[0][1] && getComputedStyle(owner).color===roles[0][2] &&
-   names.at(-1).textContent===roles.at(-1)[1] && chain.getBoundingClientRect().height<=1,
+   names.at(-1).textContent===roles.at(-1)[1] && chain.getBoundingClientRect().height>1 &&
+   chain.innerText===words.join(' · ') && getComputedStyle(chain).clipPath==='none',
    'The row has an incorrect owner or producer: '+key);
   const main=row.querySelector('.stop-main'),facts=row.querySelector('.stop-facts');
   check(main.getBoundingClientRect().right<=facts.getBoundingClientRect().left && row.scrollWidth<=row.clientWidth,

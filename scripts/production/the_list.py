@@ -18,6 +18,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import zlib
 from bisect import bisect_right
@@ -32,8 +33,8 @@ from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast, overload
-from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
+from typing import IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast, overload, override
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 if __name__ == "__main__":
@@ -262,7 +263,6 @@ class NoScheduledAssigneeCopy(Enum):
 GO_UNDO_WINDOW = timedelta(seconds=10)
 
 
-LIST_POST_MAX_BYTES = 100_000
 _IMAGE_ANSWER_NEXT_STEP = "act on nate's answer to picture "
 feedback_claims: dict[tuple[Path, str], threading.Event] = {}
 feedback_claims_lock = threading.Lock()
@@ -1915,6 +1915,14 @@ def _kept_projection(store: record_store.NumberedRecords, path: Path, index_stam
     return kept[1]
 
 
+def _saved_sources(data: _SavedListProjection) -> tuple[tuple[int, NewItemSource], ...]:
+    return tuple((target, NewItemSource(
+        number, question,
+        list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
+        datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
+        for target, number, question, answerer, recorded, answered in data["sources"])
+
+
 def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListProjection:
     keeper = store.owner
     fields = data["fields"]
@@ -1937,11 +1945,7 @@ def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListP
         work["part_of"] if work["part_of"] is not None else list_records.NoPlan.ABSENT,
         work["delivered_in_plan"], work["plan_approved"], projected.design, time_value(work["not_before"]),
         work["is_question"], tags)
-    sources = tuple((target, NewItemSource(
-        number, question,
-        list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
-        datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
-        for target, number, question, answerer, recorded, answered in data["sources"])
+    sources = _saved_sources(data)
     related = read_related_items(cast(object, json.loads(fields["related_to"])))
     closed = data["closed"]
     return ListProjection(summary, related, sources, tuple(tag.text for tag in tags),
@@ -7001,7 +7005,8 @@ def _held_copies() -> Callable[[str], bool]:
     return lambda key: waiting_keys()(key)
 
 
-def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunNotice) -> list[str]:
+def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunNotice) -> tuple[list[str], str]:
+    """Return the sender command and the message for its stdin."""
     due = schedule_time_text(delivery.run.start)
     number = identity[1:]
     key = _scheduled_notice_key(identity, delivery, notice)
@@ -7016,9 +7021,8 @@ def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunN
         message = f"Scheduled List item {number} {problem}. {delivery.title} was due at {due}."
     recipient = delivery.owner if notice is RunNotice.OWNER_START else delivery.producer
     # The owner acts at the start time, so the instruction does not wait for a message group.
-    return session_send.send_argv("--from", "the List", "--key", key, *repeat,
-                                  "--to", f"staff:{recipient}", "--text", message,
-                                  urgent=notice is RunNotice.OWNER_START)
+    return session_send.send_argv("--from", "the List", "--key", key, *repeat, "--to", f"staff:{recipient}",
+                                  urgent=notice is RunNotice.OWNER_START), message
 
 
 # Adopt and reap children that remain in the sender group after the sender exits.
@@ -7067,7 +7071,7 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
     # Keep the sender output available even if a child keeps its descriptors open.
     report, output, errors = capture.report, capture.output, capture.errors
     try:
-        sender = _scheduled_notice_command(identity, delivery, notice)
+        sender, message = _scheduled_notice_command(identity, delivery, notice)
         report_fd = report.fileno()
         command = [sys.executable, "-I", "-c", _WAIT_FOR_SENDER_GROUP,
                    str(Path(__file__).resolve().parents[2]), str(report_fd), *sender]
@@ -7080,9 +7084,13 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
             return NoticeState.READY
         budget = min(time_left, send_seconds)
         deadline = min(inherited_deadline, launch_time + send_seconds)
-        child = subprocess.Popen(["timeout", "--signal=KILL", "--kill-after=1", str(budget), *command],
-                                 stdout=output, stderr=errors, start_new_session=True,
-                                 pass_fds=(report_fd,), env=environment)
+        # A file as stdin holds a message of any length before the sender starts.
+        with tempfile.TemporaryFile() as words:
+            _ = words.write(message.encode(errors="replace"))
+            _ = words.seek(0)
+            child = subprocess.Popen(["timeout", "--signal=KILL", "--kill-after=1", str(budget), *command],
+                                     stdin=words, stdout=output, stderr=errors, start_new_session=True,
+                                     pass_fds=(report_fd,), env=environment)
     except TimeoutError:
         return NoticeState.READY
     timed_out = False
@@ -8388,6 +8396,25 @@ _after_index_lock = threading.Lock()
 _after_indexes: dict[Path, dict[Path, _FolderRow]] = {}
 
 
+def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: record_store.FileStamp,
+                      zone: str) -> _FolderRow | None:
+    """Read only the links of a current index entry. The complete row costs several times as much."""
+    try:
+        data = cast(_SavedListProjection, json.loads(zlib.decompress(_projection_path(path.parent, path.stem).read_bytes())))
+        if (data["version"] != _LIST_PROJECTION_VERSION or data["zone"] != zone or tuple(data["stamp"]) != stamp
+                or tuple(data["allowance_stamp"]) not in (record_store.MISSING_STAMP, allowance)):
+            return None
+        fields = data["fields"]
+        links = read_dependencies(cast(object, json.loads(fields["blocked_by"])))
+        return _FolderRow(stamp, int(fields["number"]),
+                          tuple(link.number for link in links if link.condition == AFTER_CONDITION),
+                          read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_sources(data),
+                          tuple(tag.text for tag in read_tags(cast(object, json.loads(fields["tags"])))),
+                          tuple(link.number for link in links))
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
+        return None
+
+
 def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
     """Index the links of each item. A call reads again only the rows that changed."""
     store = item_store(keeper)
@@ -8403,6 +8430,8 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
             stamp = record_store.file_stamp(path)
             row = known.get(path)
             if row is None or row.stamp != stamp:
+                row = _saved_folder_row(physical / path.name, stamp, allowance, zone.key) if zone is not None else None
+            if row is None:
                 try:
                     projected, pending = (_read_list_projection(store, physical / path.name, allowance, zone.key, limit, None)
                                           if zone is not None else (UnindexedListRevision.MISSING, True))
@@ -8459,7 +8488,7 @@ def _folder_sequence_links(rows: tuple[ListProjection | _FolderRow, ...]) -> tup
 class ListProjectionLinks:
     """Give the references and Sequence from the same projected rows."""
 
-    references: Mapping[int, ListSummary]
+    references: Mapping[int, ListItem | ListSummary]
     sequence: SequenceLinkIndex
     sources: Mapping[int, NewItemSource]
     tags: frozenset[str]
@@ -8473,6 +8502,50 @@ def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
     sequence, sources = _folder_sequence_links(rows)
     return ListProjectionLinks({row.number: row.summary for row in rows}, sequence, sources,
                                frozenset(tag for row in rows for tag in row.tags))
+
+
+class _FolderReferences(Mapping[int, ListItem | ListSummary]):
+    """Read an item of the folder only when a link shows it."""
+
+    def __init__(self, keeper: staff.StaffId, numbers: Iterable[int]) -> None:
+        self._store: record_store.NumberedRecords = item_store(keeper)
+        self._numbers: dict[int, None] = dict.fromkeys(numbers)
+
+    @override
+    def __getitem__(self, number: int) -> ListItem | ListSummary:
+        if number not in self._numbers:
+            raise KeyError(number)
+        path = record_store.folder_identity(self._store.folder()) / f"{self._store.prefix}{number}.md"
+        zone = kept_zone()
+        try:
+            if zone is not None:
+                row, _ = _read_list_projection(self._store, path, _projection_allowance_stamp(), zone.key,
+                                               _projection_cache_limit(), None)
+                if isinstance(row, ListProjection):
+                    return row.summary
+            return _load(self._store, path.stem, zone, retain=False)
+        except (OSError, ListError, UnicodeError) as error:
+            raise KeyError(number) from error
+
+    @override
+    def __iter__(self) -> Iterator[int]:
+        return iter(self._numbers)
+
+    @override
+    def __len__(self) -> int:
+        return len(self._numbers)
+
+
+def folder_projection_links(keeper: staff.StaffId) -> tuple[ListProjectionLinks, ListLinkVersion | None]:
+    """Read the links of one List folder, and the version that they agree with. The items are read when a link shows them."""
+    folder = list_folder_identity(keeper)
+    version = list_link_version(folder)
+    # The Studio page orders the links by file name, so the two Sequence versions agree.
+    rows = tuple(sorted(_folder_rows(keeper), key=lambda row: f"{row.number}."))
+    sequence, sources = _folder_sequence_links(rows)
+    links = ListProjectionLinks(_FolderReferences(keeper, (row.number for row in rows)), sequence, sources,
+                                frozenset(tag for row in rows for tag in row.tags))
+    return links, version if rows and version == list_link_version(folder) else None
 
 
 def list_folder_projections(keeper: staff.StaffId) -> ListProjectionScan:
@@ -13018,12 +13091,12 @@ def previous_page_request(
             if target != request.parked_until:
                 raise ListError("this request already has a different parking time")
             if not picture_links.same_request_words((key.form_words, request.form_words)):
-                raise ListError("this request already has a different action or words")
+                raise ListError(list_records.REQUEST_USED_REFUSAL)
         elif key.action == request.action and request.action in ("unpark", "unpause"):
             if not picture_links.same_request_words((key.form_words, request.form_words)):
-                raise ListError("this request already has a different action or words")
+                raise ListError(list_records.REQUEST_USED_REFUSAL)
         elif not key.matches(request):
-            raise ListError("this request already has a different action or words")
+            raise ListError(list_records.REQUEST_USED_REFUSAL)
     return previous
 
 
@@ -14000,46 +14073,6 @@ OWNER_KINDS: tuple[staff.Kind, ...] = ("showrunner", "unit", "producer")
 OWNER_REFUSAL = "owner must name a showrunner, unit or producer staff id"
 
 
-def _check_cli_description_size(keeper: staff.StaffId, identity: str, description: str) -> None:
-    def field_size(value: str) -> int:
-        # Match the form encoding of URLSearchParams.
-        return len(quote_plus(value, safe="*").replace("~", "%7E"))
-
-    def form_size(old_words: str) -> int:
-        words = json.dumps([old_words, "x"], ensure_ascii=False, separators=(",", ":"))
-        return form_overhead + field_size(words)
-
-    form_overhead = len(urlencode({"keeper": "", "id": "", "request": "0" * 32 + "." + "0" * 32,
-                                   "token": "0" * 64, "action": "edit-description", "words": "", "until": ""}))
-    form_overhead += field_size(identity)
-    keeper_size = field_size(keeper)
-    root = record_store.state_root()
-    try:
-        name_max = os.pathconf(root, "PC_NAME_MAX")
-    except OSError:
-        name_max = -1
-    if name_max > 0:
-        # A character uses at most four UTF-8 bytes. The form can triple each byte.
-        longest_words = 12 * len(description)
-        longest_keeper = max(keeper_size, 3 * name_max)
-        if form_size("") + longest_words + longest_keeper <= LIST_POST_MAX_BYTES:
-            return
-
-    physical = list_folder_identity(keeper)
-    # Studio can use another keeper for the same List folder.
-    for path in root.glob("*/list"):
-        if record_store.folder_identity(path) != physical:
-            continue
-        try:
-            alias_size = field_size(path.parent.name)
-        except UnicodeEncodeError:
-            continue
-        keeper_size = max(keeper_size, alias_size)
-    if form_size(description) + keeper_size > LIST_POST_MAX_BYTES:
-        byte_limit = f"{LIST_POST_MAX_BYTES:,}"
-        raise ListError(f"The description must leave room for an edit in the List page's {byte_limit}-byte form limit.")
-
-
 def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot) -> ItemChanges:
     options = cast(dict[str, object], vars(args))
     changes: ItemChanges = {}
@@ -14321,11 +14354,10 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
         delivery = review_send_options(once_key, recipient.id)
     else:
         delivery = ("--key", once_key, "--once-per-key") if once_key else ()
-    command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", list_sender_name(staff.snapshot()), "--text", text, *delivery, urgent=urgent)
     remaining = operation_deadline.remaining()
-    result = subprocess.run(command, capture_output=True, text=True, check=False,
-                            timeout=None if math.isinf(remaining) else remaining)
+    result = session_send.send_words(text, "--to", recipient.id, "--recipient-kind", recipient.kind,
+                                     "--from", list_sender_name(staff.snapshot()), *delivery, urgent=urgent,
+                                     timeout=None if math.isinf(remaining) else remaining)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if (isinstance(outcome, send_result.ConfirmedSendOutcome)
             and (outcome.header.outcome in ("sent", "kept", "skipped")
@@ -15304,8 +15336,6 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             if ItemMark.PAUSED in mark_edit.clear_marks:
                 source = caller.name
             changes = _cli_changes(args, record)
-            if "description" in changes:
-                _check_cli_description_size(keeper, identity, changes["description"])
             draft = console_text.draft_key("list-field", keeper, identity, caller.id)
             saved_title = list_records.load(keeper, identity).title if "title" in changes else None
             review_keys = _review_cli_fields(draft, changes, add_evidence or "", saved_title=saved_title)

@@ -9,18 +9,21 @@ from dataclasses import replace
 import os
 import re
 import struct
+import subprocess
+import sys
 from pathlib import Path
+import socket
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import record_store, staff
-from scripts.review_links import settings_page, studio_cache
+from scripts.review_links import serve, settings_page, studio_cache
 
 ZONE = ZoneInfo("America/New_York")
 
@@ -1067,6 +1070,109 @@ class StudioPageCacheTests(unittest.TestCase):
             return page.page.body.decode(), "old"
         return page.body.decode(), "current"
 
+    def restarted(self, before: Fixture) -> tuple[Fixture, list[str]]:
+        """Give the start page to a new cache, as an exec does. Return that cache and its report lines."""
+        after, lines = self.fixture(interval=0.01), list[str]()
+        after.cache.report = lines.append
+        _ = after.record.write_text("changed during the restart", encoding="utf-8")
+        with before.cache.page_for_restart() as passed:
+            assert passed is not None
+            after.cache.inherit_page(os.dup(passed))
+        return after, lines
+
+    @unittest.skipUnless(sys.platform == "linux", "The memory file needs Linux.")
+    def test_a_page_load_after_a_restart_gets_the_page_of_the_old_server_until_the_first_render(self) -> None:
+        before = self.fixture()
+        with periods(60):
+            kept = before.cache.read("")
+            case, lines = self.restarted(before)
+            self.assertEqual(self.loaded(case.cache.load("")), (":first:1", "old"))
+            self.assertIsNotNone(case.cache.kept_version(kept.etag))
+            self.assertIn("(page before the restart)", lines[-1])
+            case.cache.start()
+            self.assertTrue(case.renderer.rendered.wait(10))
+            current = case.cache.read("")
+            self.assertEqual(current.body, b":changed during the restart:1")
+            self.assertIn("(start)", next(line for line in lines if "Studio render 1" in line))
+            # The page program can be new, so a tab gets the full page and no list of changes.
+            self.assertEqual(current.history, ())
+            self.assertEqual(self.loaded(case.cache.load("")), (":changed during the restart:1", "current"))
+
+    @unittest.skipUnless(sys.platform == "linux", "The memory file needs Linux.")
+    def test_a_save_or_a_view_change_after_a_restart_waits_for_a_new_page(self) -> None:
+        for change in ("save", "view change"):
+            with self.subTest(change), periods(60):
+                before = self.fixture()
+                _ = before.cache.read("")
+                case, lines = self.restarted(before)
+                if change == "save":
+                    with case.cache.saving():
+                        write(case.record, "saved")
+                else:
+                    write(case.record, "saved")
+                    case.inputs.reviews = "second version"
+                self.assertEqual(self.loaded(case.cache.load("")), (":saved:1", "current"))
+                self.assertIn(f"({change})", lines[-1])
+
+    def test_a_restart_passes_on_no_page_that_can_miss_a_save(self) -> None:
+        case = self.fixture()
+        with periods(60):
+            with case.cache.page_for_restart() as passed:
+                self.assertIsNone(passed)
+            _ = case.cache.read("")
+            with case.cache.saving():
+                with case.cache.page_for_restart() as passed:
+                    self.assertIsNone(passed)
+            with case.cache.page_for_restart() as passed:
+                self.assertIsNone(passed)
+
+    @unittest.skipUnless(sys.platform == "linux", "The memory file needs Linux.")
+    def test_a_failed_restart_closes_the_memory_file_and_accepts_saves_again(self) -> None:
+        case = self.fixture()
+        passed: list[int] = []
+
+        def refuse(_program: str, _arguments: list[str], environment: dict[str, str]) -> None:
+            passed.append(int(environment[serve.STUDIO_PAGE_FD]))
+            self.assertTrue(os.get_inheritable(passed[0]))
+            raise OSError("The new program cannot start.")
+
+        with periods(60), socket.socket() as listener:
+            _ = case.cache.read("")
+            server = MagicMock(spec=serve.ReviewLinksServer)
+            server.socket, server.studio_cache = listener, case.cache
+            with patch.object(os, "execve", side_effect=refuse), self.assertRaisesRegex(OSError, "cannot start"):
+                serve.restart(server)
+            with self.assertRaises(OSError):
+                _ = os.fstat(passed[0])
+            with case.cache.saving():
+                write(case.record, "saved after the failed restart")
+            self.assertEqual(self.loaded(case.cache.load("")), (":saved after the failed restart:2", "current"))
+
+    @unittest.skipUnless(sys.platform == "linux", "The memory file needs Linux.")
+    def test_the_page_stays_through_a_real_exec(self) -> None:
+        program = '''import os, sys
+from zoneinfo import ZoneInfo
+from scripts.production import staff
+from scripts.review_links import serve, settings_page, studio_cache
+
+restarted = serve.STUDIO_PAGE_FD in os.environ
+inputs = studio_cache.StudioInputs(staff.StaffSnapshot(()), ZoneInfo("UTC"), "same", settings_page.SystemTheme())
+cache = studio_cache.StudioPageCache(lambda _query: b"new" if restarted else b"old", lambda: inputs)
+if restarted:
+    serve.inherit_studio_page(cache)
+    shown = cache.load("")
+    assert isinstance(shown, studio_cache.OldStudioPage)
+    print(shown.page.body.decode(), cache.read("").body.decode(), serve.STUDIO_PAGE_FD in os.environ)
+else:
+    cache.read("")
+    with cache.page_for_restart() as page:
+        os.execve(sys.executable, sys.orig_argv, os.environ | {serve.STUDIO_PAGE_FD: str(page)})
+'''
+        source = Path(__file__).resolve().parents[2]
+        result = subprocess.run([sys.executable, "-B", "-c", program], cwd=source, capture_output=True, text=True,
+                                env=os.environ | {"PYTHONPATH": str(source)}, timeout=60)
+        self.assertEqual((result.stdout, result.returncode), ("old new False\n", 0), result.stderr)
+
     def test_a_failed_render_keeps_no_page_and_the_next_read_tries_again(self) -> None:
         case = self.fixture()
         case.renderer.failure = OSError("The List folder is unavailable.")
@@ -1100,6 +1206,24 @@ class StudioPageCacheTests(unittest.TestCase):
         self.assertEqual(shown, ["Studio render 1 of the start query: N s, CPU N s (read)",
                                  "Studio render 2 of 'show=answered': N s, CPU N s (read)",
                                  "Studio render 3 of the start query: N s, CPU N s (save)"])
+
+    def test_each_page_load_writes_one_report_line_with_the_cause_of_its_wait(self) -> None:
+        case = self.fixture()
+        lines: list[str] = []
+        case.cache.report = lines.append
+        with periods(60):
+            _ = case.cache.load("")
+            _ = case.cache.load("")
+            _ = case.cache.read("")
+            with case.cache.saving():
+                write(case.record, "second")
+            _ = case.cache.load("")
+        self.assertEqual([re.sub(r"\d+\.\d\d s", "N s", line) for line in lines],
+                         ["Studio render 1 of the start query: N s, CPU N s (load)",
+                          "Studio load of the start query: N s (no kept page)",
+                          "Studio load of the start query: N s (kept page)",
+                          "Studio render 2 of the start query: N s, CPU N s (load)",
+                          "Studio load of the start query: N s (save)"])
 
     def test_the_worker_drops_a_query_after_the_warm_period_but_keeps_the_start_query(self) -> None:
         case = self.fixture()

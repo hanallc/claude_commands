@@ -26,7 +26,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
     followers, delivery_state, family_move, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
-    repeat_rule, showrunners, staff, the_list, unrouted_alert, update_registration, workflow, session_pane,
+    repeat_rule, showrunners, staff, the_list, update_registration, workflow, session_pane,
 )
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folders, conf, file_lock, scratch
@@ -35,6 +35,7 @@ from scripts.lib.process_supervisor import launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message import session_send
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
@@ -43,7 +44,7 @@ from scripts.review_links import (
     change_browser, change_page, new_item_dialog, page_version, review_events, review_items, review_link,
     review_page,
 )
-from scripts.review_links.browser_test_support import Chrome, firefox_probe_results
+from scripts.review_links.browser_test_support import Chrome, firefox_probe_results, outage_view_script
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.list_page_test_support import (
@@ -746,7 +747,7 @@ class ListPageTests(ListPageFixture):
                 assert isinstance(first.delivery, change_page.PageQuestionSend)
                 path = status.path(first.delivery.page, first.delivery.row)
                 wire = Mock(side_effect=[first_result, stopped, sent])
-                with patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
+                with patch.object(session_send, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
                     list_page.deliver(first)
                     self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.UNKNOWN)
                     if case == "server start":
@@ -767,7 +768,7 @@ class ListPageTests(ListPageFixture):
                 self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
                 commands = [cast(list[str], call.args[0]) for call in wire.call_args_list]
                 self.assertEqual(commands[1:], commands[:1] * 2)
-                self.assertIn("Which views are available?", " ".join(commands[0]))
+                self.assertIn("Which views are available?", cast(str, wire.call_args_list[0].kwargs["input"]))
                 self.assertEqual({cast(float, call.kwargs["timeout"]) for call in wire.call_args_list}, {55})
 
     def test_found_work_answers_use_the_signed_page_action(self) -> None:
@@ -880,8 +881,55 @@ class ListPageTests(ListPageFixture):
  Object.defineProperty(window,'localStorage',{get(){throw new Error('Storage unavailable.');}});
  submit('answer-question',reply);
  check(reply.getClientRects().length && field.value==='Use blue.','Unsaved words stay visible.');
+ const posts=requests.length;
+ check(field.readOnly,'The words cannot change while the save waits.');
+ check([...reply.querySelectorAll('button[value]')].every(button=>button.disabled),'No second press is possible.');
+ reply.querySelector('[value="answer-question"]').click();
+ check(requests.length===posts,'One press sends one save.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Storage unavailable.');
+ check(!field.readOnly && field.value==='Use blue.','A refusal opens the box with the same words.');
+ check([...reply.querySelectorAll('button[value]')].every(button=>!button.disabled),'A refusal gives the buttons back.');
+ field.value='Use dark blue.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply);
+ check(requests.at(-1).get('words')==='Use dark blue.','The next press sends the changed words.');
+ finishPost({reason:'Storage unavailable.'});
+ await waitForAction(()=>!field.readOnly);
+""", add_item=False, open_number=item.number)
+
+    def test_browser_answer_without_a_reply_waits_under_the_outage_page(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.browser_action_sequence(outage_view_script() + r"""
+ const reply=recordDetails(row).querySelector('[data-agent-reply]'),field=reply.elements.words;
+ const buttons=()=>[...reply.querySelectorAll('button[value]')];
+ Object.defineProperty(window,'localStorage',{get(){throw new Error('Storage unavailable.');}});
+ const respond=window.fetch,sent=[];
+ window.fetch=(path,options={})=>{
+  const answer=respond(path,options);
+  if(options.method!=='POST' || String(path).endsWith('/confirm')) return answer;
+  sent.push(new Headers(options.headers).get('X-Undo-Request'));
+  return consoleDown ? Promise.reject(new TypeError('The connection broke.')) : answer;
+ };
+ field.value='Use blue.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply);
+ await waitForAction(shownPress);
+ check(/^Answer on “Check the colors”, with your words, at \d\d:\d\d \+07\.\s+This browser keeps it and sends it when the console is back\.$/.test(shownPress()),shownPress());
+ const waits=()=>reply.getClientRects().length && field.readOnly && field.value==='Use blue.' && buttons().every(button=>button.disabled)
+  && !recordDetails(row).textContent.includes('You answered');
+ check(waits(),'The box waits with the words, and nothing shows as saved.');
+ const before=sent.length;
+ consoleDown=false;
+ await waitForAction(()=>!document.getElementById('console-down').open && sent.length>before);
+ check(waits(),'The box waits until the server replies.');
+ check(new Set(sent).size===1 && sent[0],'Each repeat has the same request number.');
+ finishPost({reason:'Cannot save.'});
+ await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Cannot save.');
+ check(!field.readOnly && field.value==='Use blue.' && buttons().every(button=>!button.disabled),'The box opens again with the same words.');
+ check(!saveOutbox.lastPress(),'A press with a reply is no longer the last press.');
 """, add_item=False, open_number=item.number)
 
     def test_work_buttons_by_model_type_state_and_owner(self) -> None:
@@ -3190,8 +3238,32 @@ addEventListener('load',async()=>{
         changed = self.render_sequence_detail(base)
         self.assertNotIn(list_page.list_tag_fragment(tag.text), changed)
         self.assertEqual(sequence_numbers(sequence_section(changed)), [[71]])
-        with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail rescanned the folder")):
+        with patch.object(the_list, "_folder_rows", side_effect=AssertionError("detail rescanned the folder")):
             self.assertEqual(sequence_numbers(sequence_section(self.render_sequence_detail(other))), [[73], [72]])
+
+    def test_the_first_detail_of_a_process_reads_only_the_items_that_it_shows(self) -> None:
+        base = self.add("First step", number=71)
+        later = self.add("Next step", number=72)
+        tagged = self.add("Unrelated", number=73)
+        self.add_after(later, base.number)
+        tag = list_records.Tag("gpuhana")
+        _ = the_list.add_tag(MORTY.id, tagged.id, tag, source="morty")
+        base = the_list.update(MORTY.id, base.id, {"description": "Read #gpuhana."}, source="morty")
+        _ = the_list.refresh_list_projections()
+        for name in ("_decoded_projections", "_after_indexes"):
+            cast(dict[object, object], getattr(the_list, name)).clear()
+        cast(dict[object, object], getattr(list_page, "_published_links")).clear()
+        read = cast(Callable[..., object], getattr(the_list, "_read_list_projection"))
+        _ = self.enterContext(patch.object(form_nonce, "take", return_value="a" * 32))
+        with patch.object(the_list, "_read_list_projection", side_effect=read) as reads:
+            markup = self.render_sequence_detail(base)
+        self.assertEqual({cast(Path, call.args[1]).stem for call in reads.call_args_list}, {base.id, later.id})
+        self.assertEqual(sequence_numbers(sequence_section(markup)), [[71], [72]])
+        self.assertIn(list_page.list_tag_fragment(tag.text), markup)
+        _ = list_page.render(self.root / "reviews", include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
+        published = self.render_sequence_detail(base)
+        first, second = (ElementTree.tostring(sequence_section(text), encoding="unicode") for text in (markup, published))
+        self.assertEqual(first, second)
 
     def test_sequence_snapshot_reuses_the_group_layout_and_version(self) -> None:
         base = self.add("Check the first item")

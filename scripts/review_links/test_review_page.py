@@ -3950,6 +3950,23 @@ function installCardTransport(view){
                          [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.ALL])
         self.assertEqual([call.args[4] for call in project.call_args_list], [frozenset({'question/missing'})] * 2)
 
+    def test_an_item_detail_reads_the_question_history_only_for_a_missing_copy(self) -> None:
+        keeper, identity, key, current, archive = self.linked_question_copies()
+
+        def scopes(copy: Path) -> list[object]:
+            with patch.object(review_items, 'question_items', wraps=review_items.question_items) as read:
+                detail = list_page.render_item_detail(
+                    self.root, list_page.ListRecord(keeper, list_records.load(keeper, identity)),
+                    status=self.status, review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+            shown = next(item for item in list_page.read_linked_reviews(self.root, members=staff.snapshot())
+                         if review_items.source_path(item) == copy)
+            self.assertIn(f'list-copy={review_page.list_review_copy(shown)}', detail)
+            return [call.kwargs['history_scope'] for call in read.call_args_list if key.rpartition('/')[2] in str(call.kwargs)]
+
+        self.assertEqual(scopes(current.path), [record_store.HistoryScope.CHECKOUT])
+        current.path.unlink()
+        self.assertEqual(scopes(archive), [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.ALL])
+
     def test_deferred_list_updates_use_question_checkout_before_history(self) -> None:
         _, _, key, current, archive = self.linked_question_copies()
         snapshot = review_page.build_snapshot(self.root)

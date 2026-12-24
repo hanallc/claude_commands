@@ -326,6 +326,12 @@ class EfficiencyMoveTests(ListPageFixture):
 
         one, many = read_work(0), read_work(0, 1, 2, 3)
         self.assertEqual((one, many), ((2, 0), (2, 0)))
+        found = list(candidates.list_candidates())
+        self.assertCountEqual([saved.key for saved in found], map(self.key, range(3)))
+        # A scan without the key decodes each row.
+        rows = list_records.scan_list_records()
+        with patch.object(list_records, "scan_list_records", return_value=rows):
+            self.assertEqual(list(candidates.list_candidates()), found)
 
     def test_stored_line_of_an_evening_opens(self) -> None:
         evening = STORED.replace(" menu:", "-evening menu:", 1)

@@ -134,6 +134,16 @@ SCRIPT = r'''window.saveOutbox || (() => {
   update(entry);
   setTimeout(()=>{for(const row of entry.pictures) void sendPicture(entry,row);},0);
  }
+ function changed(){window.dispatchEvent(new Event('console-save-changed'));}
+ function lastPress(){
+  // Only the open page keeps a press that the browser cannot store.
+  const presses=[...active.values()].filter(entry=>!entry.stored && !entry.confirmed && !canceled.has(entry));
+  try{
+   presses.push(...Object.keys(localStorage).filter(key=>key.startsWith(prefix)).map(read).filter(entry=>entry?.stored));
+  }catch{}
+  return presses.filter(entry=>entry.pressedAt && !entry.final)
+   .sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
+ }
  function returnPictures(entry){
   returns.get(entry)?.();
   returns.delete(entry);
@@ -157,7 +167,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   active.delete(entry.key);
   senders.delete(entry);
   if(!entry.stored || read(entry.key)===unavailable) return;
-  try{localStorage.removeItem(entry.key);}catch{}
+  try{localStorage.removeItem(entry.key);changed();}catch{}
  }
  function failed(entry,code){
   entry.failedAt??=Date.now();
@@ -175,6 +185,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  // Give each attempt a new deadline. A signal from the caller applies only to the first attempt.
  async function exchange(entry,url,options,stage,initialSignal){
+  const left=frameSignals.get(entry);
+  // The browser completes a keepalive request after its frame closes, but its answer never arrives here.
+  const closedFrame=options.keepalive && left && new Promise((_,reject)=>left.addEventListener('abort',()=>reject(left.reason),{once:true}));
+  if(closedFrame) closedFrame.catch(()=>{});
   for(let attempt=0;;attempt++){
    if(stage==='post' && canceled.has(entry)){
     remove(entry);
@@ -182,11 +196,13 @@ SCRIPT = r'''window.saveOutbox || (() => {
    }
    let code,signal,closed=false;
    const frame=frameSignals.get(entry);
+   const keepalive=!attempt && Boolean(options.keepalive);
+   const answered=answer=>keepalive && closedFrame ? Promise.race([answer,closedFrame]) : answer;
    try{
     const timeout=AbortSignal.timeout(entry.timeout);
-    const ends=[!attempt && initialSignal,!frame?.aborted && frame].filter(Boolean);
+    const ends=[!attempt && initialSignal,!keepalive && !frame?.aborted && frame].filter(Boolean);
     signal=ends.length ? AbortSignal.any([...ends,timeout]) : timeout;
-    const response=await sender(entry).fetch(url,{...options,signal,keepalive:!attempt && Boolean(options.keepalive)});
+    const response=await answered(sender(entry).fetch(url,{...options,signal,keepalive}));
     const state=response.headers.get('X-Send-Hold');
     const outcome=response.headers.get('X-Send-Hold-Outcome');
     if(stage==='confirm'){
@@ -197,12 +213,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
       continue;
      }
     }else{
-     if(stage==='picture' && response.status>=400 && response.status<500){
-      failed(entry);
-      return response;
-     }
      // Fetch can resolve before the last byte arrives.
-     const body=await response.clone().text();
+     const body=await answered(response.clone().text());
      const json=stage==='picture' || state==='held' || state==='pending' || response.headers.get('Content-Type')?.includes('application/json');
      const reply=json && response.status!==204 ? JSON.parse(body) : null;
      code=reply?.code;
@@ -240,7 +252,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
     }
    }catch{
     // A page that closes stops its request. This is not a failed send, so it gives no outage time.
-    closed=signal?.aborted && signal.reason?.name==='AbortError';
+    closed=signal?.aborted && signal.reason?.name==='AbortError' || keepalive && Boolean(frame?.aborted);
    }
    if(stage!=='picture' && !closed) failed(entry,code);
    await retryAfter(delays[Math.min(attempt,delays.length-1)]);
@@ -256,7 +268,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const entry=read(key);
   return entry===unavailable ? undefined : entry;
  }
- function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,keepRefusal){
+ function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,keepRefusal,hasWords){
   const key=prefix+id;
   const existing=active.get(key) ?? read(key);
   if(existing && existing!==unavailable){staged.delete(id);return existing;}
@@ -265,7 +277,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   staged.delete(id);
   if(batch) headers.set('X-Save-Pictures',String(batch.rows.length));
   const entry={id,key,slot,order:++order,
-   path:path.pathname+path.search,headers:[...headers],body,item,button,pressedAt:Date.now(),
+   path:path.pathname+path.search,headers:[...headers],body,item,button,hasWords,pressedAt:Date.now(),
    stored:true,timeout:(seconds ?? 30)*1000,...(keepRefusal && {keepRefusal})};
   active.set(entry.key,entry);
 
@@ -275,6 +287,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    for(const row of batch.rows) writes.set(row,keepPicture(row,batch.pictures[row.number-1]).catch(()=>{}));
   }
   entry.stored=existing!==unavailable && write(entry);
+  changed();
   if(slot && replace){
    for(const older of active.values()){
     if(older!==entry && older.slot===slot && !older.sent && (!older.stored || entry.stored && read(older.key)!==unavailable)){
@@ -307,6 +320,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(replies.size>64) replies.delete(replies.keys().next().value);
  }
  addEventListener('storage',event=>{
+  if(!event.key || event.key.startsWith(prefix)) changed();
   if(!event.key?.startsWith(prefix) || !event.newValue) return;
   try{
    const entry=JSON.parse(event.newValue);
@@ -364,7 +378,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return response;
  }
  async function result(entry,onPending){
-  let missing=0;
+  let missing=0,pending=0;
   for(;;){
    const headers=onPending ? {[requestHeader]:entry.hold} : {};
    const response=await exchange(entry,base+entry.hold,{cache:'no-store',headers},'result');
@@ -388,6 +402,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
    }
    if(response.headers.get('X-Send-Hold')!=='pending') return finish(entry,response);
    if(onPending && await onPending(response)) onPending=null;
+   // The server can answer at once while a delivery waits.
+   await retryAfter(Math.min(250*2**Math.min(pending++,2),delays[0]));
   }
  }
  async function deliver(entry,options,onHeld,onPending){
@@ -439,6 +455,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    }
   }
   return promise.then(response=>{
+   changed();
    const copy=response.clone();
    if(entry.failedAt!==undefined) retried.add(copy);
    return copy;
@@ -450,8 +467,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(replies.has(prefix+id)) return saved({key:prefix+id});
   return send({id,key:prefix+id,hold:id,timeout:(seconds ?? 30)*1000},undefined,undefined,onPending);
  }
- function resume(){
+ async function resume(){
+  // Each frame shares this queue. Let each retry enter fetch before recovery ends.
   for(const wake of wakeups) wake();
+  await Promise.resolve();
   let keys;
   try{keys=Object.keys(localStorage);}catch{return;}
   const entries=keys.filter(key=>key.startsWith(prefix) && !active.has(key))
@@ -462,7 +481,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();
