@@ -3283,7 +3283,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         profile_scope = set_model.ProfileMoveScope("workers")
         desired = set_model.ProfileMoveTarget(model, "high", target)
         request = "i1716-gomez-2-group-" + family
-        pane = "w1:p4"
+        pane = "w1:p1"
         destinations: list[staff.StaffId] = []
         admitted_operations: list[str] = []
         stops: list[str] = []
@@ -3343,13 +3343,6 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             world.end_agent("w1:p1")
             return stop_results.Stopped(identity, pid)
 
-        def reserve(launch: restart.ProfileSwitchLaunch, client: herdr.Herdr) -> str:
-            self.assertIs(client, fixture.world)
-            self.assertEqual(launch.member.id, old.id)
-            shell = replace(old, current_session=staff.native_id(fixture_runtime_id(request + "-shell")))
-            world.add(shell, pane, live=False, label=launch.title, tab="w1:t2")
-            return pane
-
         def start(launch: restart.ProfileSwitchLaunch, selected: str, client: herdr.Herdr, *,
                   started_at: datetime) -> restart.ProvedSwitchDestination:
             self.assertEqual(selected, pane)
@@ -3372,10 +3365,11 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         def launch_fixture(name: str, location: herdr.ExistingPane, environment: herdr.PreparedAgentEnvironment,
                            kind: str, arguments: list[str], opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt,
                            timeout: int, *, agent: str, client: herdr.Herdr,
-                           configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+                           configured: member_launch.ConfiguredLaunch,
+                           agent_name: str | herdr.AgentNameSource) -> herdr.AgentLaunched:
             self.assertIs(client, fixture.world)
             return fixture.world.launch(name, location, environment, kind, arguments, opening, timeout,
-                                        agent=agent, configured=configured)
+                                        agent=agent, agent_name=agent_name, configured=configured)
 
         def foreground(selected: str, kind: staff.NativeFamily) -> herdr.ForegroundLaunch:
             self.assertEqual((selected, kind), (pane, target_family))
@@ -3450,11 +3444,11 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             _ = stack.enter_context(peer.connected())
             _ = stack.enter_context(patch.object(shutdown_record, "record_path", return_value=restart_record))
             history_read = stack.enter_context(patch.object(catch_up, "find_transcript", side_effect=find_history))
+            new_tab = stack.enter_context(patch.object(restart, "profile_switch_pane"))
             queue_move = stack.enter_context(patch.object(moves, "queue_member_move", wraps=moves.queue_member_move))
             edit_profile = stack.enter_context(patch.object(models_registry, "apply_profile_edit", wraps=models_registry.apply_profile_edit))
             for module, method, callback in (
                 (stop_resume, "stop", stop_source),
-                (restart, "profile_switch_pane", reserve),
                 (restart, "start_profile_destination", start),
                 (herdr, "launch_prepared_agent", launch_fixture),
                 (fixture.world, "pane_activity", pane_activity),
@@ -3538,6 +3532,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             if condition != "implicit-request":
                 self.assertEqual(submit(), result)
             history_read.assert_not_called()
+            new_tab.assert_not_called()
             self.assertEqual(shutdown_record.read(), [])
 
         moved, = result.report.get("members", [])

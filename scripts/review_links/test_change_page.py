@@ -5274,7 +5274,7 @@ class ChangePageTests(unittest.TestCase):
             for render in renderers:
                 with self.subTest(height=height, render=render), patch.object(conf, "read", wraps=conf.read) as read:
                     content = render().decode()
-                    self.assertIn(f'<textarea id="feedback-C1" name="feedback" rows="{height}">\n</textarea>', content)
+                    self.assertRegex(content, rf'<textarea (?:data-[a-z-]+ )*id="feedback-C1" name="feedback" rows="{height}">\n</textarea>')
                     self.assertIn('label,textarea{display:block}', content)
                     self.assertIn('resize:vertical', content)
                     self.assertEqual(sum(call.args == ("review_links",) for call in read.call_args_list), 1)
@@ -6044,7 +6044,8 @@ class ChangePageTests(unittest.TestCase):
    let sent;
    window.fetch=async(url,request)=>{
     if(request.method!=='POST') return {headers:new Headers(),ok:false};
-    sent=request.body;return {headers:new Headers(),ok:true,json:async()=>({answer:outcome})};
+    if(String(url).endsWith('/confirm')) return Response.json({});
+    sent=new URLSearchParams(request.body);return Response.json({answer:outcome});
    };
    return ()=>sent;
   };
@@ -6153,7 +6154,10 @@ class ChangePageTests(unittest.TestCase):
      ['validate','Check the number'],['question','Which number?'],['feedback','Use larger numbers']]){
     for(const row of rows){row.dataset.pending='true';const form=row.querySelector('form');if(form) form.hidden=false;}
     navigate();check(current!==null,'the card exists before '+outcome+' with filter '+tab);
-    const row=current,form=row.querySelector('form');form.querySelector('textarea').value=comment;
+    const row=current,form=row.querySelector('form'),box=form.querySelector('textarea');
+    box.value=comment;box.dispatchEvent(new Event('input',{bubbles:true}));
+    for(const action of form.querySelectorAll('button[value="question"],button[value="feedback"]'))
+     check(action.disabled===!comment,'Question and feedback require words.');
     const sent=stubSave(outcome);
     await save(row,form,outcome);
     check(sent().get('outcome')===outcome && sent().get('feedback')===comment,outcome+' sends the shared field');
@@ -6166,18 +6170,19 @@ class ChangePageTests(unittest.TestCase):
    navigate();const row=current,form=row.querySelector('form'),field=form.querySelector('textarea');
    field.value='Keep <these> words';
    let answer;
-   window.fetch=()=>new Promise(resolve=>{answer=resolve;});
+   window.fetch=url=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) :
+    new Promise(resolve=>{answer=resolve;});
    const saving=save(row,form,'not works');
    check(current!==row && row.dataset.pending==='false','Does not work shows the next change before the server answers');
    check(saveNotice.hidden && !saveNotice.textContent,'The pending review shows no action status.');
    const shown=current;
-   answer({headers:new Headers(),ok:false,json:async()=>({reason:'Fixture save failed.'})});await saving;
+   answer(Response.json({reason:'Fixture save failed.'},{status:400}));await saving;
    check(current===shown,'a failed save does not move the shown change');
    check(row.dataset.pending==='true' && !form.hidden,'a failed save puts the change back in the list');
    check(field.value==='Keep <these> words','failed save keeps the text');
-   check(row.querySelector('[data-save-state]').textContent==='Not saved: Fixture save failed.','failed save shows the reason');
+   check(row.querySelector('[data-save-state]').textContent==='Fixture save failed.','failed save shows the reason');
    check(row.dataset.shown && [row.querySelector('h1').textContent, row.querySelector('.change-details dd')?.textContent].includes(row.dataset.shown),'the notice uses the item number or title the card shows');
-   check(saveNotice.textContent==='Not saved: '+row.dataset.shown+'. Fixture save failed. Open it','the notice names the change that was not saved');
+   check(saveNotice.textContent===row.dataset.shown+'. Fixture save failed. Open it','the notice names the change that was not saved');
    saveNotice.querySelector('button').click();
    check(current===row && saveNotice.hidden,'Open it shows the change again');
    for(const row of rows) row.dataset.pending='false';
@@ -6282,7 +6287,7 @@ class ChangePageTests(unittest.TestCase):
   if(String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
   if(request.method!=='POST') return new Promise(()=>{});
   const held=new Headers(request.headers).get('X-Undo-Hold');
-  posts.push([request.body.get('outcome'),held]);
+  posts.push([new URLSearchParams(request.body).get('outcome'),held]);
   if(held==='1') return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   return Response.json({answer:''});
  };
@@ -6325,7 +6330,8 @@ class ChangePageTests(unittest.TestCase):
    const row=current,form=row.querySelector('form'),field=form.elements.feedback;
    field.value='Keep my words.';
    let reply;
-   window.fetch=()=>new Promise(resolve=>{reply=resolve;});
+   window.fetch=url=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) :
+    new Promise(resolve=>{reply=resolve;});
    const saving=save(row,form,action);
    if(current===row || waiting().includes(row)) failures.push(action+' did not advance at once.');
    await motion.settled();
@@ -6334,7 +6340,7 @@ class ChangePageTests(unittest.TestCase):
    if(current!==row) saveNotice.querySelector('button').click();
    await motion.settled();
    if(current!==row || row.hidden || form.hidden || !waiting().includes(row) ||
-      field.value!=='Keep my words.' || row.querySelector('[data-save-state]').textContent!=='Not saved: Try again.')
+      field.value!=='Keep my words.' || row.querySelector('[data-save-state]').textContent!=='Try again.')
     failures.push(action+' did not restore the card, words and reason.');
   }
  }catch(error){failures.push(String(error));}
@@ -6436,7 +6442,7 @@ class ChangePageTests(unittest.TestCase):
  const row=current,form=row.querySelector('form');
  window.fetch=async(url,options)=>{
   if(String(url).endsWith('/undo')) return Response.json({outcome:'already sent'},{status:409});
-  if(String(url).startsWith('/send-hold/')) return Response.json({answer:''});
+  if(String(url).startsWith('/send-hold/')) return Response.json({answer:''},{headers:{'X-Send-Hold-Outcome':'result'}});
   return respond(url,options);
  };
  try{
@@ -6463,7 +6469,12 @@ class ChangePageTests(unittest.TestCase):
  const failures=[],realFetch=window.fetch.bind(window),row=current,form=row.querySelector('form');
  let reply,release;
  const response=new Promise(resolve=>{release=resolve;});
- window.fetch=async(url,options={})=>options.method==='POST' ? (reply=options.body,response) : realFetch(url,options);
+ window.fetch=async(url,options={})=>{
+  if(options.method!=='POST') return realFetch(url,options);
+  if(String(url).endsWith('/confirm')) return Response.json({});
+  reply=new URLSearchParams(options.body);
+  return response;
+ };
  const skipping=save(row,form,'skip');
  if(current!==null || waiting().length) failures.push('Skip hides the last question while it saves.');
  release(Response.json({answer:''}));
@@ -6833,7 +6844,8 @@ class ChangePageTests(unittest.TestCase):
         _ = (feature_log.state_dir() / "proposals/page-owner/C1.json").write_text("{", encoding="utf-8")
         reply = self.request(self.page_path, self.answer())
         self.assertEqual(reply.status, 503)
-        self.assertIn("Not saved: The feature log could not be updated.", reply.body)
+        self.assertIn("The feature log could not be updated.", reply.body)
+        self.assertNotIn("Not saved", reply.body)
         self.assertEqual(self.review_list.read_bytes(), before)
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
         self.assertIn("Change review stays open", self.messages[0][2])
@@ -6868,7 +6880,8 @@ class ChangePageTests(unittest.TestCase):
         with patch.dict(feature_log.PROJECTS, {"natedev": project}):
             reply = self.request(self.page_path, self.answer())
         self.assertEqual(reply.status, 503)
-        self.assertIn("Not saved: The feature log could not be updated.", reply.body)
+        self.assertIn("The feature log could not be updated.", reply.body)
+        self.assertNotIn("Not saved", reply.body)
         self.assertEqual(self.review_list.read_bytes(), before)
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
 
@@ -7113,7 +7126,8 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(reply.status, 503)
         self.assertIn("<style>", reply.body)
         self.assertIn("<main>", reply.body)
-        self.assertIn("Not saved: The feature log could not be updated.", reply.body)
+        self.assertIn("The feature log could not be updated.", reply.body)
+        self.assertNotIn("Not saved", reply.body)
         self.assertNotIn(str(self.temporary), reply.body)
         self.assertNotIn("Traceback", reply.body)
         self.assertNotIn("feature_log:", reply.body)

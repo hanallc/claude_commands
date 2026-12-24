@@ -3813,7 +3813,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
         actions = ("berth-drops-table", "berth-queue-drop", "withdraw-superseded")
         cleanup = ("berth-drops-table", "berth-queue-drop", "berth-finish-drop")
         self.compare_ticket_writers(ledger, actions * 2 + cleanup, exercise,
-                                    proves=("withdraw-superseded", "decide-withdrawal/select"))
+                                    proves=("withdraw-superseded", "decide-withdrawal/select"), other_writer=True)
 
     def test_ticket_writer_share(self) -> None:
         first, second = self.fixed_style_units()
@@ -4339,7 +4339,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
 
         actions = ("berth-worktrees-table", "berth-save-worktree") * 2 + ("tip-done",)
         self.compare_ticket_writers(seed, actions, exercise,
-                                    proves=("decide-reservation-plan/assign",))
+                                    proves=("decide-reservation-plan/assign",), other_writer=True)
 
     def test_ticket_writer_reservation_plans(self) -> None:
         first, second, _ = self.yield_proposal(self.kept_rename, self.freed_rename, self.yield_files)
@@ -4465,7 +4465,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
 
         self.compare_ticket_writers(seed, ("yield-path", "yield-findings", "yield-path", "reservation"), exercise,
                                     proves=("yield-path", "reservation", "decide-proof-rows/yield_path",
-                                            "decide-reservation-finish/update"))
+                                            "decide-reservation-finish/update"), other_writer=True)
 
     def test_ticket_writer_yields(self) -> None:
         def yield_path(copy: style_ledger.Ledger) -> object:
@@ -4641,7 +4641,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             return replies[-1]
 
         self.compare_ticket_writers(seed, ("refuse", "refuse"), exercise,
-                                    proves=("refuse",))
+                                    proves=("refuse",), other_writer=True)
 
     def test_ticket_writer_widen_and_release(self) -> None:
         ledger, _, ids = self.refusal_ticket()

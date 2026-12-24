@@ -518,7 +518,7 @@ TEST_CONFIG_DEFAULTS = {
         "worker_settle_seconds=30\n"
         "worker_compact_seconds=30\n"
         "pane_agent_start_seconds=30\n"
-        "worker_publish_lock_seconds=15\n"
+        "# range: 0.01..600\nworker_publish_lock_seconds=15\n"
         "verify_result_env_names=NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR CI TZ LANG LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME LC_ADDRESS LC_IDENTIFICATION LC_MEASUREMENT LC_NAME LC_PAPER LC_TELEPHONE\n"
         "verify_result_env_prefixes=HANA_ WGPU_ BEVY_ INSTA_ TRACE_\n"
         "verify_test_fixed_env=TERM=xterm-256color COLORTERM=truecolor TERM_PROGRAM=verify COLUMNS=80 LINES=24\n"

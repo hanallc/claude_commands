@@ -599,6 +599,21 @@ class OldNumbersEndTests(unittest.TestCase):
             entry, = change_review.add_changes(fixture.repo, fixture.doc, "integration", merge)
         self.assertIn((work.id, merge[:8]), change_review.unfilled_entries())
         self.assertEqual(change_review.add_changes(fixture.repo, fixture.doc, "integration", merge), [])
+
+        def taken_back(entry: str, previous: list_records.ListItem) -> list_records.ListItem:
+            """The item keeps the change as withdrawn. All other content stays the same."""
+            item, key = list_records.load(keeper, work.id), change_review.row_id(entry)
+            self.assertNotIn(key, previous.record_details)
+            self.assertTrue(item.record_details[key].get("withdrawn"))
+            self.assertNotIn(key, {row["#"] for row in change_review.pending(path)})
+            details = {name: value for name, value in item.record_details.items() if name != key}
+            self.assertEqual(item.log[-1].what,
+                             "Withdrawn: The change did not reach main, so it is taken off its item")
+            self.assertEqual(replace(item, record_details=details, log=item.log[:-1],
+                later_reports=tuple(report for report in item.later_reports if report.evidence_key != key),
+                reviews=tuple(link for link in item.reviews if link != key)), previous)
+            return item
+
         fill = replace(change, item=replace(line, change="Ready change"), checkpoint=merge, entry_fill=True)
         filled, = publish(fill)
         self.assertEqual(change_review.row_id(filled), change_review.row_id(entry))
@@ -606,13 +621,13 @@ class OldNumbersEndTests(unittest.TestCase):
         self.assertNotIn((work.id, merge[:8]), change_review.unfilled_entries())
         result, = change_review.take_back_changes([merge], fixture.doc)
         self.assertIn(change_review.row_id(entry), result)
-        self.assertEqual(list_records.load(keeper, work.id), saved)
+        withdrawn = taken_back(entry, saved)
         entry, = change_review.add_changes(fixture.repo, fixture.doc, "integration", merge)
         self.assertEqual(list_records.load(keeper, work.id).later_reports[-1].words, fill.item.change)
         self.assertNotIn((work.id, merge[:8]), change_review.unfilled_entries())
         result, = change_review.take_back_changes([merge], fixture.doc)
         self.assertIn(change_review.row_id(entry), result)
-        self.assertEqual(list_records.load(keeper, work.id), saved)
+        withdrawn = taken_back(entry, withdrawn)
 
         request = uuid4().hex
         command = ("add", "--production", "top", "--list", str(path), "--repo", str(fixture.repo),
@@ -625,12 +640,13 @@ class OldNumbersEndTests(unittest.TestCase):
         self.assertIn("the add request is already saved", error)
         added = list_records.load(keeper, work.id)
         self.assertEqual([report.evidence_key for report in added.later_reports],
-                         [key + "-2", f"change/{work.owner}/{work.id}/{request[:8]}"])
+                         [report.evidence_key for report in withdrawn.later_reports]
+                         + [f"change/{work.owner}/{work.id}/{request[:8]}"])
         code, shown, error = test_change_review.run("show", "--row", work.id)
         self.assertEqual(code, 0, error)
         self.assertIn("The panel shows a date", shown)
         self.assertEqual(old_changes.run(fixture.doc, old_changes.ListNames({}, "top"), write=True, examples=1),
-                         ["The List items already hold the finished work. There are no changes to add."])
+                         ["Changes are on the List now, so this command wrote nothing."])
 
         @item_changes.session
         def concurrent_add() -> None:
@@ -658,8 +674,8 @@ class OldNumbersEndTests(unittest.TestCase):
             self.assertEqual(publish(replace(fill, checkpoint=record.checkpoint)), [])
 
         concurrent_removal()
-        self.assertNotIn(change_review.row_id(original_entry), list_records.load(keeper, work.id).record_details)
-        self.assertIn(change_review.row_id(other_entry), list_records.load(keeper, task.id).record_details)
+        self.assertTrue(list_records.load(keeper, work.id).record_details[change_review.row_id(original_entry)].get("withdrawn"))
+        self.assertFalse(list_records.load(keeper, task.id).record_details[change_review.row_id(other_entry)].get("withdrawn"))
 
         def scan(sha: str, *entries: change_review.PublicationChange) -> list[str]:
             return change_review.append_rows(path, entries, change_review.today(), sha, fixture.doc,
@@ -670,7 +686,10 @@ class OldNumbersEndTests(unittest.TestCase):
         stopped_item = task.id
         with patch.object(the_list, "save_item", new=stop_write), self.assertRaises(list_records.ListError):
             _ = scan("3" * 40, left, right)
-        resumed, = scan("3" * 40, left, right)
+        first_saved = list_records.load(keeper, work.id)
+        prior, resumed = Context().run(scan, "3" * 40, left, right)
+        self.assertEqual(change_review.row_id(prior), f"change/{work.owner}/{work.id}/33333333")
+        self.assertEqual(list_records.load(keeper, work.id), first_saved)
         self.assertEqual(change_review.row_id(resumed), f"change/{task.owner}/{task.id}/33333333")
         self.assertEqual([row["Item"] for row in change_review.pending(path) if row["Change"] == left.item.change],
                          [work.id, task.id])
@@ -709,7 +728,7 @@ class OldNumbersEndTests(unittest.TestCase):
         store = list_records.item_store(keeper)
         with store.locked():
             the_list.save_item(store, replace(legacy, item_type=list_records.NoItemType.ABSENT))
-        _ = publish(replace(change, item=replace(line, change="Open the menu", work_item=change_review.WorkListItem(legacy.id))))
+        _ = publish(replace(change, entry=3, item=replace(line, change="Open the menu", work_item=change_review.WorkListItem(legacy.id))))
         self.assertEqual(list_records.load(keeper, legacy.id).item_type, list_records.ItemType.BUG)
 
         pending = replace(separate, checkpoint=source, item=replace(separate.item, change="Keep the draft", from_record=True))
@@ -728,15 +747,15 @@ class OldNumbersEndTests(unittest.TestCase):
                 self.assertEqual((delivered.state, delivered.eta, delivered.next_step, len(delivered.log)),
                                  (list_records.ItemState.DELIVERED, list_records.EtaStatus.DELIVERED,
                                   pending.item.how(), len(proving.log) + 1))
-        list_settings.write_routes(folder, {Family.CHANGES: Route.SOURCE})
-        source_row, = publish(change)
-        self.assertEqual(change_review.row_id(source_row), "C1")
-        list_settings.write_routes(folder, {Family.CHANGES: Route.MOVED})
+        closing, = publish(replace(change, checkpoint="8" * 40))
+        closing_key = change_review.row_id(closing)
+        self.assertIn(closing_key, list_records.load(keeper, work.id).reviews)
         follower = the_list.add(keeper, "Check the saved panel", owner=fixture.unit.id, source="test", changes={
             "item_type": list_records.ItemType.TASK,
             "blocked_by": (list_records.ItemDependency(work.number, the_list.AFTER_CONDITION),)})
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
             _ = the_list.close(keeper, work.id, "The panel works.", source="test")
         self.assertEqual(list_records.load(keeper, follower.id).state, list_records.ItemState.WORKING)
-        old_row, = change_review.review_snapshot(path).reviewed
-        self.assertEqual(change_review.current_verdict(old_row).kind, change_review.ChangeVerdictKind.WORKS)
+        closed = item_changes.cells(list_records.load(keeper, work.id), closing_key)
+        self.assertEqual(change_review.current_verdict(closed).kind, change_review.ChangeVerdictKind.WORKS)
+        self.assertEqual(path.read_bytes(), original)
