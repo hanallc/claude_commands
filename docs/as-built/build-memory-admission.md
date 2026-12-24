@@ -3158,6 +3158,13 @@ When the stop does not happen, the server removes the hold.
 Then the merge line shows **Killed from the Builds page**, and only `land_queue.py resume-group <id>` lets the merge run again.
 The showrunner of the merge unit gets the one Kill message, with that command. With no merge unit, the starter gets it.
 A CI row offers Kill when its step has a `GitHubRun`: the repository, the run id and the run attempt.
+The runners on natedev use a pinned copy that sends no run, and the Mac reader cannot read the run of the user `hana-ci`.
+For such a row, `ci_runs.py` finds the run through the running jobs at GitHub.
+A job owns the row when it runs on the machine and the runner of the row, started at or before the row, and was still running after the row started.
+A Mac row records no runner, so exactly one of our Mac jobs must match.
+The feed asks GitHub only while such a row with no known job is on the page, and at most once in `memory_feed.mac_activity_refresh_seconds`.
+It saves one answer, `ci-runner-jobs.json`, in the feed folder. Each page view and the page server use that answer.
+Without an answer, the row has no Kill.
 At confirmation the server reads that attempt at GitHub.
 Exactly one running job must have the runner and the machine of the row, and a start at or before the start of the row.
 The server then runs `gh run cancel`, which cancels each job of the run.

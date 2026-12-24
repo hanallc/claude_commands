@@ -44,7 +44,7 @@ from scripts.build_queue import (
     queue_snapshot, target_availability,
 )
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import kill_action, memory_trace, rustc_cpu
+from scripts.build_queue import ci_runs, kill_action, memory_trace, rustc_cpu
 from scripts.build_queue.memory_files import PAGE_NAME, PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
@@ -1903,6 +1903,36 @@ document.getElementById("result").textContent =
                 page = memory_feed.reading()
                 self.assertEqual({row["pid"]: row.get("kill_ref") for row in page["walk"]},
                                  {50: expected, 710001: expected})
+
+    def test_a_ci_row_without_a_recorded_run_asks_github_until_its_job_is_known(self) -> None:
+        # List 1010: the pinned copy on natedev sends no run, and the Mac row of the user hana-ci has no runner either.
+        _ = write_config_fixture(self.root / "build_admission.conf", "ci_label=hana CI · {runner} · {job}\n")
+        inputs = reservation_reading(project="hana").explanation.decided_from
+        now = inputs.now
+        github = admission_records.GitHubRun("hanallc/hana", 4242, 2)
+        run = kill_action.CiRunCandidate(50, "", github, "hana-linux-2", "natedev", now - 30)
+        known = ci_runs.RunnerJobs(now, (ci_runs.RunnerJob(github, "hana-linux-2", "natedev", now - 60),
+                                         ci_runs.RunnerJob(github, "hana-macos", "mac", now - 60)))
+        step = replace(inputs.running[0], ci_runner="hana-linux-2", started_at=now - 30)
+        build = queue_view.MacBuild(710001, "", now - 20, "cargo nextest run", "hana",
+                                    queue_view.MacBuilding(), gate_label=queue_view.MacGateLabel.CI)
+        cases: tuple[tuple[str, admission_records.RunningStep, tuple[queue_view.MacBuild, ...], ci_runs.RunnerJobs,
+                           bool, dict[int, str | None]], ...] = (
+            ("no answer", step, (build,), ci_runs.RunnerJobs(), True, {50: None, 710001: None}),
+            ("known job", step, (build,), known, False, {50: run.reference, 710001: run.reference}),
+            ("no CI row", inputs.running[0], (), ci_runs.RunnerJobs(), False, {}))
+        for name, row, builds, jobs, asks, expected in cases:
+            reading = gate.queue_read_from(replace(inputs, running=(row,)), admission_policy_fixture())
+            with (self.subTest(name),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, builds)),
+                  mock.patch.object(ci_runs, "saved_answer", return_value=jobs),
+                  mock.patch.object(ci_runs.RunnerJobsRefresh, "update") as update,
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev")):
+                page = memory_feed.reading(ci_jobs_refresh=ci_runs.RunnerJobsRefresh())
+                update.assert_called_once_with(asks, mock.ANY)
+                if expected:
+                    self.assertEqual({entry["pid"]: entry.get("kill_ref") for entry in page["walk"]}, expected)
 
     def test_a_cargo_step_of_a_copies_command_has_the_kill_of_that_command(self) -> None:
         # List 1010: Cargo runs in a shell command of copies.py, so Kill stops copies.py.
