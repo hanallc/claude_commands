@@ -229,6 +229,16 @@ def in_account_projects(source: Path) -> bool:
     return projects.name == "projects" and account.name.startswith(".claude") and account.parent == home
 
 
+def in_codex_account_sessions(source: Path, thread: str) -> bool:
+    """Whether a resolved path is the rollout of the thread in a Codex account in the password-file home."""
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    if not source.is_relative_to(home):
+        return False
+    folders = source.relative_to(home).parts[:-1]
+    return (len(folders) == 5 and folders[0].startswith(".codex") and folders[1] == "sessions"
+            and bool(thread) and source.name.startswith("rollout-") and source.name.endswith(f"-{thread}.jsonl"))
+
+
 def transcript_source(path: Path) -> Path:
     if path.suffix == ".zst":
         return path

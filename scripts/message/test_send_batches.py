@@ -1283,6 +1283,32 @@ class SendTests(SendFixture):
         self.assertEqual(send.send(resume).outcome, "skipped")
         self.assertEqual(len(self.relayed), 1)
 
+    def test_continuation_of_a_codex_director_takes_the_mail_of_its_thread(self) -> None:
+        paused = replace(self.pause_recipient(), home=staff.SessionHome(self.root / ".codex2"))
+        send.enqueue(send.Message("codex:recipient", "impl", "", "Saved thread report.", None), "unavailable", send.now(),
+                     recipient=send.StableRecipient("codex:recipient"))
+        resume = self.resume_recipient(paused)
+        row = replace(daemon_session_row(self.daemon_owner(), "recipient", "Recipient"),
+                      reach=roster.Messageable("codex:recipient"), pane=HerdrPlace("fixture", "w1:p1"))
+        (self.root / "sessions/recipient.json").unlink()
+        prompts: list[str] = []
+
+        def prompt(_place: HerdrPlace, text: str, *, target: str, timeout: float) -> None:
+            self.assertEqual(target, "recipient")
+            self.assertGreater(timeout, 0)
+            prompts.append(text)
+
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([row], [])),
+              mock.patch.object(send, "_prompt_pane", side_effect=prompt)):
+            result = send.send(resume)
+        self.assertEqual(result.outcome, "sent", result.detail)
+        text, = prompts
+        self.assertIn("Continue where you stopped.", text)
+        assert resume.key is not None
+        saved = review_hold.PauseFiles(paused.id, resume.key).sealed_path
+        self.assertIn(review_hold.PAUSE_FILE_NOTICE + str(saved), text)
+        self.assertEqual(saved.read_text(encoding="utf-8").count("Saved thread report."), 1)
+
     def test_resume_report_names_an_unreadable_legacy_hold(self) -> None:
         row = self.pause_recipient()
         _ = self.paused_message("impl", "A readable report.")

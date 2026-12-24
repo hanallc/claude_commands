@@ -33,7 +33,7 @@ from scripts.lib.git_test_support import commit_repository, write_fixture_git_co
 from scripts.message import send as message_send
 from scripts.production import showrunners
 from scripts.production import unit_lookup
-from scripts.production import session_staff, unit_config
+from scripts.production import session_pane, session_staff, unit_config
 from scripts.production import checkpoint_store, stranded_checkpoints
 from scripts.production import waits_on
 from scripts.astra import astra_work
@@ -2978,9 +2978,10 @@ class UnitPhasesTests(unittest.TestCase):
                 snapshot = staff.StaffSnapshot((owner, member, second))
                 marked: dict[str, unit_lookup.LabeledSession] = {"first": observed} if observed is not None else {}
                 listing = unit_lookup.LabeledProductions({owner.name: marked}, {owner.name: ("first", "second")})
-                with patch.object(staff, "snapshot", return_value=snapshot) as staff_read:
+                with (patch.object(staff, "snapshot", return_value=snapshot) as staff_read,
+                      patch.object(session_pane, "agent_status", return_value=herdr.AgentStatus.IDLE)):
                     units = live_units.units_in(owner.name, listing)
-                    self.assertEqual(units[0].status, expected)
+                    self.assertEqual((units[0].status, unit_phases.director_status(units[0])), (expected, expected))
                     self.assertEqual(units[0].machine, machine)
                     output = unit_phases.table(units, {}, repository=self.root, snapshot=snapshot,
                                                census_read=LOCAL)
