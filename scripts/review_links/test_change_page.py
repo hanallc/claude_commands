@@ -649,6 +649,7 @@ class ChangePageTests(unittest.TestCase):
             reply = subprocess.CompletedProcess(["ssh"], ssh_status, output, errors)
             shown, failed = StringIO(), StringIO()
             with (self.subTest(ssh_status=ssh_status, output=output), patch.object(remote, "local_machine", return_value="natedev"),
+                  patch.object(remote, "machine_alias", return_value=remote.MachineAlias("mac")),
                   patch.object(remote, "this_machine", return_value="natedev"),
                   patch.object(subprocess, "run", return_value=reply) as run,
                   redirect_stdout(shown), redirect_stderr(failed)):
@@ -683,7 +684,7 @@ class ChangePageTests(unittest.TestCase):
         with (patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(remote, "machine_alias", return_value=remote.MachineAlias("mac")),
               patch.object(remote, "this_machine", return_value="natedev"),
-              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "\nrc=0\n", "")) as ssh):
             self.assertEqual(change_page.main([
                 "answer-question", "--machine", "mac", "--item", "submission/question/owner/item/request",
                 "--question", question.question_id, "--text", words,
