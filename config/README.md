@@ -894,7 +894,7 @@ An exhausted retry returns the `vault_locked` cause.
 The outage state saves the error text in `vault_pull.json` as `outage.detail`.
 
 Each peer retains its own status in `sync-peers/<encoded-peer>.json`.
-`sync.json` retains the Mac status for existing readers.
+`sync.json` retains the status of one Mac for existing readers: `mac`, else the first macOS target.
 A failed peer does not prevent another peer's exchange.
 The pause setting prevents exchanges with every peer.
 Transfers exclude admission and pending state directories.

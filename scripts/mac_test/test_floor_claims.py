@@ -38,7 +38,8 @@ class FloorClaimReplyTests(unittest.TestCase):
         })
         output = io.StringIO()
         mirror = floor_claims.HeldMirror(floor_claims.MirrorIdentity("mac", "mirror"), "mirror\nholder\x1b")
-        with (mock.patch.object(mac_test, "state_paths", return_value=mac_test.StatePaths(root)),
+        with (mock.patch.object(floor_claims, "claim_sources", return_value=floor_claims.ClaimSources(("",))),
+              mock.patch.object(mac_test, "state_paths", return_value=mac_test.StatePaths(root)),
               mock.patch.object(mac_test, "read_claims", return_value=claims),
               mock.patch.object(mac_test, "read_lost_mac_fences", return_value=(fence,)),
               mock.patch.object(remote_copy_records, "held_remote_mirrors", return_value=(mirror,)),
