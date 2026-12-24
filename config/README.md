@@ -542,6 +542,9 @@ the Mac. An empty `ci_repo` disables CI calls. `CONF_DIR` selects the fixture fo
 
 `abandoned_session_minutes` sets the minimum age for removing abandoned compiler sessions before builds on the Mac.
 
+`delete_build_output=off` in the settings file of a Mac target stops each deletion of build output that natedev starts there:
+the trim after a run, the removal of abandoned compiler sessions, and the floor sweep. A file with no key keeps them on.
+
 The Mac floor sweep reads `sweep_floor_gib=150` from this file.
 The value must meet `free_floor_gib`. A missing or lower floor refuses the pass.
 `sweep_floor_roots` names `/tmp`, `~/rust`, and `~/.local/state/mac-test/mirror`.

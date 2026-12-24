@@ -3956,6 +3956,12 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
         if unit.name == "main":
             outputs.append(MacBuildOutput(unit, repo.name, MacOutputLocation.BUILD, build))
             continue
+        if build_folders.has_mac_mirror_mark(unit):
+            # A fixed checkout holds source. Only its target folder is build output.
+            target = unit / "target"
+            if removal_guard.is_real_directory(target):
+                outputs.append(MacBuildOutput(target, repo.name, MacOutputLocation.FIXED_CHECKOUT, build))
+            continue
         for folder in mac_child_directories(unit):
             form = build_folders.parse_resolved_form(folder, build)
             if isinstance(form, build_folders.WorktreeOutput):
@@ -3965,6 +3971,10 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
                 if removal_guard.is_real_directory(target) and is_cargo_target(str(target)):
                     outputs.append(MacBuildOutput(target, repo.name, MacOutputLocation.NUMBERED_COPY, build))
     return outputs
+
+
+def has_fixed_checkout(outputs: Iterable[MacBuildOutput]) -> bool:
+    return any(output.location is MacOutputLocation.FIXED_CHECKOUT for output in outputs)
 
 
 class MacOutputDirectories:
@@ -4816,10 +4826,13 @@ def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free
             break
         last_use, repository = heappop(idle)
         outputs = by_repository[repository]
-        if dry_run:
+        # nate has not approved the removal of a fixed checkout's output. The floor only lists its repository.
+        waits = has_fixed_checkout(outputs)
+        if dry_run or waits:
             for output in outputs:
                 if output.location is not MacOutputLocation.NUMBERED_COPY:
-                    print(f"lint sweep: the floor lists {output.path}, last used {when(last_use)}")
+                    print(f"lint sweep: the floor lists {output.path}, last used {when(last_use)}"
+                          + (", waits for nate's approval" if waits else ""))
             continue
         try:
             result = cull_mac_repository(repository, outputs, names(repository), policy, settings,
@@ -4921,7 +4934,8 @@ def cull_mac_repository(
                 repo = build / name
                 if repo.parent == build and removal_guard.is_real_directory(repo):
                     current.extend(mac_repository_build_outputs(repo, build))
-        return current
+        # A checkout that a run made after the first scan keeps its whole repository.
+        return [] if has_fixed_checkout(current) else current
 
     recent: dict[MacBuildOutput, MacOutputObservation] = {}
     for output in removable:

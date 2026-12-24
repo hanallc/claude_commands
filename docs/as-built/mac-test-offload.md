@@ -634,6 +634,9 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The runner prints `mac_test: running on the Mac (macOS, host <host>); tree copied in <N> s`.
   Nextest exit 4 becomes `NoTestMatchedOnMac` and runner exit 75.
   The runner prints `mac_test: no test matched on the Mac; running on natedev instead`.
+- **Deletion switch.** `delete_build_output=off` in the settings file of a Mac target stops the next two deletions and the floor sweep there.
+  A run then reports `mac_cleanup=kept`. Below `free_floor_gib`, the Mac gets no run.
+  A file with no key keeps the deletions on. A value other than `on` stops them.
 - **Abandoned compiler sessions.** Before a build on the Mac, the step removes old abandoned compiler sessions and their locks.
   It removes them only from its own mirror's default build folder.
   `abandoned_session_minutes` sets the minimum age.
@@ -934,7 +937,8 @@ The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow
 - A confirmed verdict survives an SSH failure. Reach and control checks require their own `rc=<n>` answer.
 - Tests run nothing on the Mac: stand-in `ssh`, `rsync`, `gh` on `PATH`, state under `MAC_TEST_STATE_DIR`, config under `MAC_TEST_CONFIG`. Tests set these variables for a checkout's scripts; installed scripts refuse to run with either set. A test reaching the footer sets `MAC_TEST_STATE_DIR` too.
 - The Mac stores offload source in the fixed checkout under `~/build`.
-  The floor sweep can remove Cargo output from the checkout.
+  The floor sweep lists the `target` folder of the checkout and removes nothing of its repository.
+  The list line ends `waits for nate's approval`. The trim after a run can remove Cargo groups from that folder.
   The Mac writes step records. Natedev writes call records.
 - Each Mac floor removal that frees space writes one `sweep_trim` row with the `floor take` cause. A whole output removal has the `whole` extent, or `partial` when an entry failed; a trim of a recent repository has `partial`.
 - The claim files live on natedev. Process-bound claims expire when their owner ends. Remote claims require release.

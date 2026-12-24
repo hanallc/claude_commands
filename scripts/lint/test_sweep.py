@@ -8382,6 +8382,44 @@ class MacCullTests(SweepCase):
         self.assertTrue(recent.parent.is_dir())
         self.assertTrue(payload.is_file())
 
+    def test_the_floor_only_lists_a_fixed_checkout_that_nate_has_not_approved(self) -> None:
+        now = time.time()
+        build = self.build_home / "build"
+        tree, payload = cargo_target(build / "hana", "mac", DEMO, now - 5 * DAY)
+        checkout = tree.parents[1]
+        (checkout / "crates").mkdir()
+        _ = (checkout / "crates/lib.rs").write_text("// source")
+        _ = (checkout / floor_claims.MIRROR_MARK).write_text("")
+        self.date_output(tree.parent, now - 5 * DAY)
+        mirror, _ = self.output("hana", now - 5 * DAY)
+        other, _ = self.output("other", now - 4 * DAY)
+        _ = write_config_fixture(conf.path("mac_test"), "delete_build_output=on\n")
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            outcome = self.cull(lambda _: 0)
+        self.assertEqual(outcome.status, 0)
+        self.assertIn(f"lint sweep: the floor lists {tree.parent}, last used ", printed.getvalue())
+        self.assertIn(", waits for nate's approval\n", printed.getvalue())
+        self.assertNotIn(str(checkout / "crates"), printed.getvalue())
+        self.assertTrue(payload.is_file())
+        self.assertTrue(mirror.parent.is_dir())
+        self.assertFalse(other.parent.exists())
+
+    def test_a_fixed_checkout_made_after_the_scan_keeps_its_repository(self) -> None:
+        now = time.time()
+        mirror, payload = self.output("hana", now - 4 * DAY)
+        checkout = self.build_home / "build/hana/mac"
+
+        def free(_home: str) -> int:
+            if not checkout.exists():
+                _tree, _payload = cargo_target(checkout.parent, "mac", DEMO, now - 4 * DAY)
+                _ = (checkout / floor_claims.MIRROR_MARK).write_text("")
+            return 0
+
+        self.assertEqual(self.cull(free).status, 0)
+        self.assertTrue(mirror.parent.is_dir())
+        self.assertTrue(payload.is_file())
+
     def test_file_reads_do_not_renew_the_repository_age(self) -> None:
         now = time.time()
         tree, payload = self.output("sample", now - 4 * DAY)
