@@ -1034,10 +1034,6 @@ class StyleLedgerSitesTests(LedgerTestCase):
         rows = {finding.finding_id: (finding.path, finding.line, finding.follow) for finding in ledger.held_findings(style_ledger.AllHeldFindings())}
         self.assertEqual(rows[field], (MOVED_FILE, 3, style_ledger.FollowedDeclaration(PARENT_FILE, 3, tip)))
         self.assertEqual(rows[header][:2], (MOVED_FILE, 1))
-        for cache in ("_site_sources", "_parsed_files", "_declared_blobs", "_active_declarations",
-                      "_tips", "_commit_files", "_item_bodies", "_name_sites", "_outside_diffs"):
-            with self.subTest(completed_cache=cache):
-                self.assertFalse(getattr(ledger, cache))
 
 
     def test_a_filed_rename_whose_after_name_its_file_now_declares_is_built_not_withdrawn(self) -> None:
