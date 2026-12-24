@@ -533,17 +533,16 @@ class StyleLedgerSitesTests(LedgerTestCase):
         reading = ledger.declaration_reading(ids, approved)
         self.assertEqual(tuple(type(outcome) for outcome in reading.outcomes),
                          (style_ledger.DeclarationInPlace, style_ledger.DeclarationMoved))
-        original = cast(Callable[[tuple[str, ...], style_ledger.RepositoryTip, Callable[[Path], bool]],
-                                 style_ledger.DeclarationReading], getattr(ledger, "_declaration_reading"))
+        original = cast(Callable[..., style_ledger.DeclarationReading], getattr(ledger, "_proposal_declarations"))
         connection = cast(sqlite3.Connection, getattr(ledger, "_connection"))
         calls: list[tuple[tuple[str, ...], bool]] = []
 
-        def observe(requested: tuple[str, ...], snapshot: style_ledger.RepositoryTip,
-                    approval: Callable[[Path], bool]) -> style_ledger.DeclarationReading:
+        def observe(requested: tuple[str, ...], at: str, approval: Callable[[Path], bool],
+                    **options: object) -> style_ledger.DeclarationReading:
             calls.append((requested, connection.in_transaction))
-            return original(requested, snapshot, approval)
+            return original(requested, at, approval, **options)
 
-        with mock.patch.object(ledger, "_declaration_reading", side_effect=observe):
+        with mock.patch.object(ledger, "_proposal_declarations", side_effect=observe):
             self.assertEqual(ledger.follow_declarations(ids, tip, approved, reading=reading), reading)
         self.assertEqual(calls, [((moving,), True)])
         self.assertEqual({finding.finding_id: finding.path for finding in ledger.named_held(ids)},
@@ -897,12 +896,17 @@ class StyleLedgerSitesTests(LedgerTestCase):
         self.write(self.sources[0], source.replace("old", "fresh").replace("second", "next"))
         checkpoint = self.commit("Rename both bindings")
         with mock.patch.object(ledger, "_rust_rename_proofs", wraps=getattr(ledger, "_rust_rename_proofs")) as proof:
-            self.assertEqual([ledger.applied_check(finding, checkpoint) for finding in findings], [AppliedInCode()] * 2)
+            self.assertEqual(ledger.proposal_applied_check(findings, checkpoint),
+                             {finding.finding_id: AppliedInCode() for finding in findings})
             self.assertEqual(proof.call_count, 1)
             self.assertEqual(len(cast(tuple[style_ledger.HeldFinding, ...], proof.call_args.args[0])), 2)
-            self.assertEqual([ledger.applied_check(finding, base) for finding in findings],
-                             [RenameNotApplied(self.sources[0])] * 2)
+            self.assertEqual(ledger.proposal_applied_check(findings, base),
+                             {finding.finding_id: RenameNotApplied(self.sources[0]) for finding in findings})
             self.assertEqual(proof.call_count, 2)
+        # A single check must read the companion rename too.
+        self.assertEqual([ledger.applied_check(finding, checkpoint) for finding in findings], [AppliedInCode()] * 2)
+        self.assertEqual([ledger.applied_check(finding, base) for finding in findings],
+                         [RenameNotApplied(self.sources[0])] * 2)
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint("1", checkpoint)
         self.assertEqual(ledger.ticket_merge("1"), ())

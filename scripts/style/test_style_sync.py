@@ -166,7 +166,8 @@ class LintRecord(NamedTuple):
 
 
 def lint_records(output: str, checkout: Path) -> tuple[LintRecord, ...]:
-    result = _rule_request.read("lint_records", scope="output", output=output, checkout=str(checkout))
+    with _rule_request.session():
+        result = _rule_request.read("lint_records", scope="output", output=output, checkout=str(checkout))
     return tuple(LintRecord(str(row["tool"]), row["passed"] is True, MappingProxyType(cast(dict[str, int], row["diagnostics"])))
                  for row in cast(list[dict[str, object]], result["records"]))
 

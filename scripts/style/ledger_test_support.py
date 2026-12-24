@@ -26,7 +26,6 @@ from unittest import mock
 from scripts.style import _rule_request, rules
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.style import style_config, style_ledger, style_reader
-from scripts.style.approved_renames import AppliedCheck
 from scripts.style import style_rules
 from scripts.style.test_ledger_revision import MIGRATIONS
 from scripts.production import staff
@@ -45,8 +44,10 @@ def run_import_check(repo: Path, *action: str) -> subprocess.CompletedProcess[st
 import sys
 from pathlib import Path
 from unittest.mock import patch
-from scripts.style import style_ledger
+from scripts.style import style_config, style_ledger
 
+# The fixture shifts numeric settings. The installed reader uses protocol 1.
+patch.object(style_config, "reader_protocol", return_value=1).start()
 before = set()
 def observe(action):
     def start(*args, **kwargs):
@@ -1042,24 +1043,25 @@ class LedgerTestCase(WriterComparisonCase):
 
     def assert_refused_after_a_write_during_the_check(self, ledger: style_ledger.Ledger, finding_id: str,
                                                       update: str, parameters: tuple[str, ...], error: str) -> None:
-        """Another writer runs update during the first applied check; the next attempt refuses and writes nothing."""
+        """Another writer runs update after the first Rust proof; the next attempt refuses and writes nothing."""
         before = self.held_rows(ledger.database)
-        check = style_ledger.Ledger.applied_check
-        calls = 0
+        proof_read = cast(Callable[..., dict[str, object]], getattr(ledger, "_proof_read"))
+        proofs = 0
 
-        def check_while_another_writer_runs(self_: style_ledger.Ledger, finding: style_ledger.HeldFinding,
-                                            commit: str) -> AppliedCheck:
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                with closing(sqlite3.connect(ledger.database)) as connection, connection:
-                    _ = connection.execute(update, parameters)
-            return check(self_, finding, commit)
+        def read_before_another_writer_runs(operation: str, **inputs: object) -> dict[str, object]:
+            nonlocal proofs
+            reply = proof_read(operation, **inputs)
+            if operation == "build_proof":
+                proofs += 1
+                if proofs == 1:
+                    with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                        _ = connection.execute(update, parameters)
+            return reply
 
-        with (mock.patch.object(style_ledger.Ledger, "applied_check", check_while_another_writer_runs),
+        with (mock.patch.object(ledger, "_proof_read", read_before_another_writer_runs),
               self.assertRaisesRegex(style_ledger.LedgerError, re.escape(error))):
             _ = ledger.mark_built_at_merge((finding_id,), self.initial_tip, style_ledger.ReadByPerson("nate"))
-        self.assertEqual(calls, 1)
+        self.assertEqual(proofs, 1)  # The second proof refuses, so it returns no reply.
         self.assertEqual(self.held_rows(ledger.database), before)
 
     def judged_type_finding(self) -> tuple[style_ledger.Ledger, str, str]:

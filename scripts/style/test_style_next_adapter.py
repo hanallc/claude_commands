@@ -25,7 +25,7 @@ from unittest import mock
 from scripts.lib import berth_board
 from scripts.production.issues import Issue
 from scripts.production import record_store, session_staff, staff
-from scripts.style import rules, unit_files
+from scripts.style import _rule_request, rules, unit_files
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, LedgerTestCase, PARENT_FILE, ticket_owner_id
 from scripts.style.live_proposals import ProposalFiles
@@ -467,14 +467,22 @@ class FollowEffectTests(LedgerTestCase):
 
     def test_follow_refuses_a_claim_missing_from_the_locked_read(self) -> None:
         ledger, effect, mutations = self.mixed_follow()
-        plan = ledger.declaration_reading(mutations, style_proposals.approved_decision)
-        missing = replace(plan, outcomes=plan.outcomes[:-1])
         context = style_next_adapter.EffectContext(ledger, self.repo)
         before = self.held_rows(ledger.database)
-        with (mock.patch.object(ledger, "_declaration_reading", side_effect=[plan, missing]) as read,
+        read = ledger._proposal_declarations  # pyright: ignore[reportPrivateUsage]
+
+        def without_last(ids: tuple[str, ...], at: str, approved: Callable[[Path], bool], *,
+                         renamed: tuple[style_ledger.HeldFinding, ...] = (),
+                         changes: dict[str, object] | None = None) -> style_ledger.DeclarationReading:
+            reading = read(ids, at, approved, renamed=renamed, changes=changes)
+            return replace(reading, outcomes=reading.outcomes[:-1])
+
+        # In a selection, only the read under the write lock uses this function.
+        with (mock.patch.object(ledger, "_proposal_declarations", side_effect=without_last) as locked,
               self.assertRaisesRegex(StaleSelection, "different follow candidates"), ledger.selection_write()):
             style_next_adapter.apply_effects(context, [effect])
-        self.assertEqual(read.call_count, 2)
+        locked.assert_called_once()
+        self.assertEqual(cast(tuple[object, ...], locked.call_args.args)[0], mutations)
         self.assertEqual(self.held_rows(ledger.database), before)
 
     def test_a_removed_rename_source_replays_without_a_declaration_anchor(self) -> None:
@@ -513,20 +521,22 @@ class FollowEffectTests(LedgerTestCase):
 
     def test_follow_reads_only_the_requested_finding_facts_on_a_cold_ledger(self) -> None:
         ledger, effect, (_, rename_id, _, _) = self.mixed_follow()
-        finding, = ledger.named_held((rename_id,))
-        anchor = ledger.finding_anchor(finding)
-        assert isinstance(anchor, style_ledger.FindingAnchor)
         tip = style_reader.json_text(effect["tip"])
-        expected = {self.git("rev-parse", f"{commit}:{finding.path}") for commit in (anchor.commit, tip)}
         client = style_reader.ReaderClient(fixed_reader(self.root, "follow"))
         with (mock.patch.dict(os.environ, {"LC_ALL": "C"}),
               style_reader.use_client(client),
               mock.patch.object(style_reader, "read_blob_facts", wraps=style_reader.read_blob_facts) as facts,
+              mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as proofs,
               style_ledger.Ledger(self.repo, ledger.database) as cold):
             reading = cold.follow_declarations((rename_id,), tip, style_proposals.approved_decision)
         self.assertIsInstance(reading.outcomes[0], style_ledger.DeclarationRenamed)
         requested = {blob for call in facts.call_args_list for blob in cast(tuple[Path, tuple[str, ...]], call.args)[1]}
-        self.assertEqual(requested, expected)
+        self.assertEqual(requested, set())
+        # Rust reads the source. Each follow request must name only the requested finding.
+        snapshots = [cast(dict[str, object], cast(dict[str, object], call.kwargs)["request"]) for call in proofs.call_args_list
+                     if cast(tuple[object, ...], call.args)[0] == "ticket_snapshot"]
+        follows = [cast(tuple[str, ...], request["ids"]) for request in snapshots if request["operation"] == "follow"]
+        self.assertEqual(set(follows), {(rename_id,)})
 
     def test_follow_validates_candidate_ids_and_keeps_the_legacy_read(self) -> None:
         ledger, effect, mutations = self.mixed_follow()
@@ -944,8 +954,7 @@ class InstalledBinaryTests(StylePlanFixture):
             _ = ledger.follow_declarations((removed_id,), self.tip, style_proposals.approved_decision)
             withdrawn, = ledger.proposal_findings(issue)
             self.assertIsInstance(withdrawn.state, style_ledger.Withdrawn)
-            revision = {"revision": ledger.selection_revision()}
-            close, = style_proposals._withdrawal_plan(ledger, {}, revision).closes  # pyright: ignore[reportPrivateUsage]
+            close, = style_proposals._withdrawal_plan(ledger, {}).closes  # pyright: ignore[reportPrivateUsage]
             self.assertEqual(close.issue, issue)
 
         old_text = issue.read_text().replace("status: open\n", "status: open\nreason: earlier reason\n", 1)

@@ -12,10 +12,11 @@ import io
 import re
 import subprocess
 import unittest
+from collections.abc import Callable, Sequence
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from typing import final
+from typing import cast, final
 from unittest import mock
 
 
@@ -698,9 +699,17 @@ class StylePlanTests(StylePlanFixture):
         _ = self.held_proposal(read, self.sources[0])
         with self.ledger() as ledger:
             before = ledger.ticket_open(ticket_owner_id("names"))
+            real = cast(Callable[..., object], subprocess.run)
             for code in (errno.EMFILE, errno.ENOENT):
                 failure = OSError(code, "PRIVATE launch failure")
-                with self.subTest(errno=code), mock.patch.object(subprocess, "run", side_effect=failure):
+
+                def run(command: Sequence[str], *, failed: OSError = failure, **options: object) -> object:
+                    # Only the selection fails. Git still opens the ledger.
+                    if "queue" in command:
+                        raise failed
+                    return real(command, **options)
+
+                with self.subTest(errno=code), mock.patch.object(subprocess, "run", side_effect=run):
                     with self.assertRaises(OSError) as refused:
                         _ = self.queue_tickets()
                     self.assertIs(refused.exception, failure)

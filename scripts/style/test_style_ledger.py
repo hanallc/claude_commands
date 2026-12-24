@@ -609,24 +609,14 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         old = (self.repo / path).read_text()
         self.write(path, "pub fn changed() -> u64 { 2 }\n")
         current = self.commit("Change one source")
-        read = style_ledger._git  # pyright: ignore[reportPrivateUsage]
-        trees: list[tuple[str, ...]] = []
-
-        def git(repo: Path, *arguments: str) -> str:
-            if arguments[0] == "ls-tree":
-                trees.append(arguments)
-            return read(repo, *arguments)
-
-        with mock.patch.object(style_ledger, "_git", side_effect=git):
+        with mock.patch.object(style_reader, "read_trees", wraps=style_reader.read_trees) as trees:
             cache = style_ledger.GitReadCache(self.repo)
             for _ in range(2):
                 self.assertEqual(cache.text(self.initial_tip, path), old)
                 self.assertEqual(cache.text(current, path), "pub fn changed() -> u64 { 2 }\n")
+                self.assertTrue(cache.blob(current, self.sources[1]))
                 self.assertEqual(cache.blob(current, self.sources[1]), cache.blob(self.initial_tip, self.sources[1]))
-        self.assertEqual(len(trees), 2)
-        self.assertEqual({arguments[-1] for arguments in trees}, {self.initial_tip, current})
-        self.assertTrue(all(any(option.startswith("-") and "r" in option for option in arguments[1:-1])
-                            for arguments in trees))
+        self.assertEqual(trees.call_args_list, [mock.call(self.repo, (self.initial_tip,)), mock.call(self.repo, (current,))])
 
     def test_git_read_cache_and_ledgers_resolve_a_branch_again_after_it_moves(self) -> None:
         cache = style_ledger.GitReadCache(self.repo)
@@ -1418,7 +1408,8 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         file_rule, module_rule, crate_rule, _, path = self.comment_scope_rules()
         for relative in (self.sources[0], self.sources[1], path, "crates/alpha/src/theme/mod.rs", "crates/alpha/src/theme.rs"):
             self.comment_only_change(relative)
-        self.set_tip(self.commit("Change comments only"))
+        tip = self.commit("Change comments only")
+        self.set_tip(tip)
         with self.ledger() as ledger, self.tip_builds() as builds:
             for _ in range(2):
                 for rule, judged in ((file_rule, self.sources[0]), (module_rule, path), (crate_rule, self.sources[0])):
@@ -1427,8 +1418,8 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                         self.assertEqual(states[judged], "current")
             _ = ledger.declaration_reading((), lambda _: False)
         commits = [cast(tuple[Path, str], call.args)[1] for call in builds.call_args_list]
-        self.assertGreaterEqual(len(commits), 2)
-        self.assertEqual(len(commits), len(set(commits)))
+        # Rust reads the judged commits. Python builds only the synced tip, once.
+        self.assertEqual(commits, [tip])
 
     def test_a_names_cell_goes_stale_after_a_comment_only_change(self) -> None:
         _, _, _, names_rule, _ = self.comment_scope_rules()
@@ -1738,9 +1729,9 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.record(read, self.sources[2], pending_tip, "held")
         ledger = self.ledger()
 
-        with mock.patch.object(ledger, "_coverage", wraps=cast(object, getattr(ledger, "_coverage"))) as coverage:
+        with mock.patch.object(ledger, "_coverage_report", wraps=cast(object, getattr(ledger, "_coverage_report"))) as coverage:
             repository_counts = ledger.rule_counts(style_ledger.WholeRepository())
-            coverage.assert_called_once_with(None, None)
+            coverage.assert_called_once_with(None, None, cells=False)
         by_rule = {row.rule_id: row for row in repository_counts}
         self.assertEqual(by_rule, {
             read: style_ledger.RuleCounts(read, "C", 1, 1, 1, 1, 1, "file"),
@@ -1769,15 +1760,16 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             }),
         ):
             with self.subTest(crate=crate):
-                with mock.patch.object(ledger, "_coverage", wraps=cast(object, getattr(ledger, "_coverage"))) as coverage:
+                with mock.patch.object(ledger, "_coverage_report", wraps=cast(object, getattr(ledger, "_coverage_report"))) as coverage:
                     scoped = ledger.rule_counts(style_ledger.CrateCoverage(crate))
-                    coverage.assert_called_once_with(None, crate)
+                    coverage.assert_called_once_with(None, crate, cells=False)
                 self.assertEqual({row.rule_id: row for row in scoped}, expected)
 
         finding = self.hold_finding(read, 1)
         ledger.file_held(finding, self.root / "proposal.md")
         ledger.handoff_add(pending_tip)
-        with mock.patch.object(ledger, "_coverage", side_effect=AssertionError("summary_of rescanned cells")):
+        with (mock.patch.object(ledger, "_coverage", side_effect=AssertionError("summary_of rescanned cells")),
+              mock.patch.object(ledger, "_coverage_report", side_effect=AssertionError("summary_of rescanned cells"))):
             summary = ledger.summary_of(repository_counts)
         self.assertEqual(summary, ledger.summary())
         self.assertEqual((summary.rules_done, summary.rules_total, summary.stale, summary.proposals), (0, 2, 2, 1))
@@ -2081,9 +2073,9 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.assertNotIn(legacy, progress)
         counted = [row for row in progress.values() if row.tier in ("A", "B", "C", "D")]
 
-        with mock.patch.object(ledger, "_coverage", wraps=cast(object, getattr(ledger, "_coverage"))) as coverage:
+        with mock.patch.object(ledger, "_coverage_report", wraps=cast(object, getattr(ledger, "_coverage_report"))) as coverage:
             summary = ledger.summary()
-            coverage.assert_called_once_with(None, None)
+            coverage.assert_called_once_with(None, None, cells=False)
 
         self.assertEqual(summary.rules_done, sum(row.complete for row in counted))
         self.assertEqual(summary.rules_total, len(counted))
@@ -2611,7 +2603,7 @@ else:
         with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
             _ = connection.execute("CREATE TRIGGER interrupt_release BEFORE UPDATE OF released ON ticket_berth_claims "
                                    + "BEGIN SELECT RAISE(ABORT,'interrupted'); END")
-            with self.assertRaisesRegex(sqlite3.IntegrityError, "interrupted"):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "^interrupted$"):
                 ledger.ticket_drop("1583")
             self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
             _ = connection.execute("DROP TRIGGER interrupt_release")

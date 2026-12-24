@@ -676,7 +676,7 @@ class AddStyleTests(unittest.TestCase):
                     second = case.run_bootstrap()
                     self.assertEqual(original, case.sync())
                     self.assertEqual(case.calls()[-1], case.resume_call())
-                    self.assertEqual(starts.call_count, 5)
+                    self.assertEqual(starts.call_args_list.count(mock.call(use="ticket")), 5)
                     plans = sorted((case.checkout / add_style.PLAN_DIRECTORY).glob("*.md"))
                     self.assertEqual(len(plans), len(add_style.FAMILIES))
                     evidence = [invalid.stderr, preview.stdout, first.stdout, second_preview.stdout, second.stdout,

@@ -124,10 +124,15 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(self.reference_gate(ticket),
                          (1, f"review: {ids[1]}: second -> next not applied in {self.sources[0]}\n"))
         self.write(self.sources[0], source.replace("old", "fresh").replace("second", "next"))
-        with mock.patch.object(style_plan, "binding_rename_check", wraps=approved_renames.binding_rename_check) as proof:
+        saved_base = self.ledger().ticket_get(ticket)["base"]
+        self.assertNotEqual(saved_base, self.git("rev-parse", "HEAD"))
+        work = style_plan._ticket_work  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(style_plan, "_ticket_work", wraps=work) as proof:
             self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
-            self.assertEqual(proof.call_count, 1)
-            self.assertEqual(len(cast(tuple[approved_renames.BindingRename, ...], proof.call_args.args[3])), 2)
+        request, = (inputs for call in proof.call_args_list
+                    if (inputs := cast(dict[str, object], call.kwargs)).get("origin") == "renames")
+        self.assertCountEqual(cast(list[str], request["ids"]), ids)
+        self.assertEqual(cast(dict[str, object], request["comparison"])["base"], saved_base)
 
     def test_binding_gate_keeps_identical_pairs_in_different_paths_separate(self) -> None:
         source = "fn f() {\n    let old = input;\n    consume(old);\n}\n"

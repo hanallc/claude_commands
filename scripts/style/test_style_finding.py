@@ -125,8 +125,14 @@ class ProofRetries(LedgerTestCase):
         with patch.object(style_config, "reader_protocol", return_value=1):
             ledger = self.ledger()
             finding, = ledger.named_held((identity,))
-            changed = {"status": "changed", "message": "snapshot changed"}
-            with patch.object(_rule_request, "read", return_value=changed):
+            read = _rule_request.read
+
+            def changed_snapshot(operation: str, **inputs: object) -> dict[str, object]:
+                if operation == "ticket_snapshot":
+                    return {"status": "changed", "message": "snapshot changed"}
+                return read(operation, **inputs)
+
+            with patch.object(_rule_request, "read", changed_snapshot):
                 with self.assertRaisesRegex(style_ledger.ChangedBeforeLock, "^snapshot changed$"):
                     _ = ledger.proposal_applied_check(finding, tip)
                 with self.assertRaisesRegex(style_ledger.ChangedBeforeLock, "^snapshot changed$"):

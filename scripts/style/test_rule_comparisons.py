@@ -14,7 +14,7 @@ from unittest import mock
 from scripts.style.test_rules import same_judgment, identity_at
 from scripts.style.ledger_test_support import LedgerTestCase
 from scripts.style import style_admin, style_ledger
-from scripts.style import _rule_request, rules, style_rules
+from scripts.style import _rule_request, rules, style_reader, style_rules
 
 
 def metadata(path: Path) -> dict[str, object]:
@@ -196,6 +196,7 @@ class RuleComparisons(unittest.TestCase):
         for tool in ("clippy", "rustfmt", "mend"):
             _ = (folder / f"{tool}.md").write_bytes(
                 f"---\r\ntier: A\r\nmechanism: {tool}\r\npre_filter: {tool}\r\n---\r\n# {tool}\r\n".encode())
+        _ = style_reader.reader_binary(use="ticket")  # Check the program before the count starts.
         with (mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as starts):
             catalog = rules.load_rules(None)
             self.assertEqual(len(catalog), 3)

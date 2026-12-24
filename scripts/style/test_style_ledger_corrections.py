@@ -10,7 +10,9 @@ from collections.abc import Generator, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import cast, final, override
+from unittest import mock
 
+from scripts.style import _rule_request
 from scripts.style import rules
 from scripts.style import style_ledger
 from scripts.style import style_reader
@@ -144,7 +146,7 @@ class HeldCellCorrectionTests(LedgerTestCase):
                     self.fail(f"changed inputs must permit a new clean judgment: {error}")
                 definitions = {definition.rule_id: definition for definition in rules.load_rules(self.repo)}
                 if changed == "comments":
-                    result = self.withdraw_after_comment_edit(ledger, finding, definitions, tip)
+                    result = self.withdraw_after_comment_edit(ledger, finding, definitions)
                     self.assertEqual(ledger.named_held(tuple(row.finding_id for row in other_findings)), other_findings)
                 else:
                     result = ledger.withdraw_superseded(definitions)
@@ -155,7 +157,7 @@ class HeldCellCorrectionTests(LedgerTestCase):
                 self.assertEqual([row[7] for row in rows if row[1] == rule], ["held", "clean"])
 
     def withdraw_after_comment_edit(self, ledger: style_ledger.Ledger, finding: style_ledger.HeldFinding,
-                                    definitions: dict[str, rules.Rule], judged: str) -> style_ledger.Withdrawal:
+                                    definitions: dict[str, rules.Rule]) -> style_ledger.Withdrawal:
         source = (self.repo / finding.path).read_text()
         self.write(finding.path, "// Explain the change.\n" + source)
         tip = self.commit("Change only a comment")
@@ -167,13 +169,16 @@ class HeldCellCorrectionTests(LedgerTestCase):
                 verdict = eager.judged_again_without(finding, definitions[finding.rule])
             assert isinstance(verdict, style_ledger.SupersedingJudgment)
             requests.clear()
-            with self.ledger() as lazy:
+            with self.ledger() as lazy, mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as reads:
                 result = lazy.withdraw_superseded(definitions)
             self.assertEqual(result, style_ledger.Withdrawal((style_ledger.WithdrawnFinding(finding, verdict),), ()))
-        facts = [request for request in requests if request.get("facts")]
-        self.assertEqual([request["facts"] for request in facts], [["rust_code"], ["rust_code"]])
-        self.assertEqual([request["blobs"] for request in facts],
-                         [[self.git("rev-parse", f"{commit}:{finding.path}")] for commit in (judged, tip)])
+        # Rust reads the source in one proof for this rule. Python requests no source facts.
+        self.assertEqual([request for request in requests if request.get("facts")], [])
+        sent = [style_reader.json_object(cast(dict[str, object], call.kwargs)["request"]) for call in reads.call_args_list
+                if "request" in cast(dict[str, object], call.kwargs)]
+        proofs = [style_reader.json_object(style_reader.json_object(request["decision"])["superseding"])
+                  for request in sent if request["operation"] == "build"]
+        self.assertEqual([proof["candidates"] for proof in proofs], [[[finding.rule, finding.rule_blob, "file"]]])
         return result
 
     def test_clean_uses_the_existing_manifest_cell_mapping(self) -> None:

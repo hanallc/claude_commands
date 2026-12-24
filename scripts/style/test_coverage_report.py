@@ -531,7 +531,7 @@ class CoverageReportTests(unittest.TestCase):
             for crate, passes in (("", 1), ("crates/alpha", 2)):
                 with self.subTest(crate=crate):
                     with (
-                        mock.patch.object(ledger, "_coverage", wraps=cast(object, getattr(ledger, "_coverage"))) as coverage,
+                        mock.patch.object(ledger, "_coverage_report", wraps=cast(object, getattr(ledger, "_coverage_report"))) as coverage,
                         mock.patch.object(ledger, "status", side_effect=AssertionError("report parsed status text")),
                     ):
                         output = coverage_report.render_report(ledger, crate=crate)

@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Callable
 from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -1098,6 +1099,17 @@ fn lint_commands_parse() {
         self.assertEqual((ticket["kind"], ticket["proposal"], ticket["files"]), ("proposal", str(issue), [self.sources[0]]))
         self.assertEqual(frontmatter(issue)["stage"], ["active"])
 
+    def only_footprint(self, footprint: mock.Mock) -> SimpleNamespace:
+        """Answer only the footprint check. Run each other command."""
+        real = cast(Callable[..., object], subprocess.run)
+
+        def run(command: list[str], **options: object) -> object:
+            if any(part.endswith("style_footprint.py") for part in command):
+                return cast(object, footprint(command, **options))
+            return real(command, **options)
+
+        return SimpleNamespace(run=run)
+
     def test_structure_gate_names_unjudged_cells_before_running_the_footprint_check(self) -> None:
         first = self.rule("structure-first", "tier: D\nfamily: modules\n")
         last = self.rule("structure-last", "tier: D\nfamily: modules\n")
@@ -1111,7 +1123,7 @@ fn lint_commands_parse() {
         footprint = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
         with (style_ledger.open_ledger(self.repo) as ledger,
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
-              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint)),
+              mock.patch.object(style_plan, "subprocess", self.only_footprint(footprint)),
               redirect_stdout(output)):
             self.assertEqual(style_plan.gate(self.repo, "3001"), 1)
             footprint.assert_not_called()
@@ -1122,7 +1134,7 @@ fn lint_commands_parse() {
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
+              mock.patch.object(style_plan, "subprocess", self.only_footprint(footprint))):
             self.assertEqual(style_plan.gate(self.repo, "3001"), 0)
             footprint.assert_called_once()
         arguments = cast(list[str], footprint.call_args.args[0])
@@ -1147,7 +1159,7 @@ fn lint_commands_parse() {
         with (mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
+              mock.patch.object(style_plan, "subprocess", self.only_footprint(footprint))):
             self.assertEqual(style_plan.gate(self.repo, "1"), 0)
             footprint.assert_called_once()
         with style_ledger.open_ledger(self.repo) as reopened:
@@ -1169,7 +1181,7 @@ fn lint_commands_parse() {
               mock.patch.object(style_ledger.Ledger, "ticket_origin", return_value=origin),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
+              mock.patch.object(style_plan, "subprocess", self.only_footprint(footprint))):
             self.assertEqual(style_plan.gate(self.repo, "1"), 0)
         arguments = cast(list[str], footprint.call_args.args[0])
         self.assertEqual(arguments[arguments.index("--base") + 1], "base-from-origin")

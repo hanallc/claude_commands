@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import date, datetime
@@ -86,7 +86,7 @@ tags: [issue]
 
 
 def prepare_stored_filing(root: Path, count: int) -> None:
-    """Add filed findings with stored declaration proofs."""
+    """Add filed findings whose source changed after the judgment."""
     fixture = StyleProposalsTests(methodName="runTest")
     fixture.root = root
     try:
@@ -95,7 +95,7 @@ def prepare_stored_filing(root: Path, count: int) -> None:
             f"pub fn item_{index}_{line}() -> u32 {{ 0 }}" for line in range(384)) + "\n"
             for index in range(count) if not (fixture.repo / f"alpha/src/batch_{index}.rs").is_file()}
         with fixture.ledger() as ledger:
-            # Only the first declaration anchors a finding. Store all 384 declarations at the measured tip.
+            # Only the first declaration anchors a finding. The measured follow reads all 384 declarations.
             sites = tuple((path, 1, source.partition("\n")[0]) for path, source in files.items())
             _ = fixture.commit_tip(ledger, {path: text + "\n" for path, _, text in sites})
             _ = fixture.judge(ledger, sites, kind="restructure", before="return a constant", after="return the input")
@@ -104,20 +104,17 @@ def prepare_stored_filing(root: Path, count: int) -> None:
             changes = {path: source.replace("{ 0 }", "{ 1 }", 1) for path, source in files.items()}
             _ = fixture.commit_tip(ledger, changes)
             ids = tuple(finding.finding_id for finding in style_proposals.unfiled_and_filed(ledger))
-            _ = ledger.declaration_reading(ids, style_proposals.approved_decision)
-            with closing(sqlite3.connect(ledger.database)) as connection:
-                row = cast(tuple[int], connection.execute(
-                    "SELECT count(*) FROM refill_findings f JOIN refill_finding_results r ON f.result=r.digest "
-                    + "WHERE f.view='synced' AND f.dirty_version=0 AND json_array_length(r.result,'$.tuple[3].tuple') > 0"
-                ).fetchone())
-            if row[0] != count:
-                raise AssertionError(f"Expected {count} stored proofs with declaration metadata. Found {row[0]}.")
+            if len(ids) != count:
+                raise AssertionError(f"Expected {count} filed findings. Found {len(ids)}.")
+            outcomes = ledger.declaration_reading(ids, style_proposals.approved_decision).outcomes
+            if tuple(outcome.finding.finding_id for outcome in outcomes) != ids:
+                raise AssertionError("The follow must read each filed finding")
     finally:
         _ = fixture.doCleanups()
 
 
 def measure_stored_filing(root: Path) -> int:
-    """Measure peak RSS in a fresh process that uses stored follow results."""
+    """Measure peak RSS in a fresh process that follows the filed findings."""
     with (mock.patch.object(style_rules, "NATE_STYLE_DIR", root / "nate_style"),
           style_ledger.open_ledger(root / "sample") as ledger, redirect_stdout(io.StringIO())):
         result = style_proposals.file_proposals(ledger, root / "vault/issues", "parent")
@@ -267,7 +264,7 @@ class StyleProposalsTests(unittest.TestCase):
         with mock.patch.object(style_proposals, "_withdrawal_plan", wraps=cast(object, getattr(style_proposals, "_withdrawal_plan"))) as plan:
             output = self._compare_follow(ledger.database, (issue,))
             pending = {finding.finding_id: {"issue": str(issue), "reason": {"kind": "declaration_gone", "value": tip}}}
-            self.assertEqual(plan.call_args_list, [mock.call(mock.ANY, pending, mock.ANY)] * 2)
+            self.assertEqual(plan.call_args_list, [mock.call(mock.ANY, pending)] * 4)
         self.assertIn(f"close {issue}:", output)
         self.assertEqual(frontmatter(issue)["status"], ["closed"])
 
@@ -490,7 +487,7 @@ class StyleProposalsTests(unittest.TestCase):
             finding = self.hold(ledger, record=False)
             revision = ledger.selection_revision()
             row: dict[str, object] = {
-                "id": finding.finding_id, "status": "needs_judgment",
+                "id": finding.finding_id, "status": "needs_judgment", "reason": "no judging ticket for source anchor",
                 "declaration": {"status": "declaration_not_read"},
                 "site_evidence": {"status": "filing_eligible_without_history", "path": finding.path, "line": finding.line},
             }
@@ -1088,7 +1085,8 @@ class StyleProposalsTests(unittest.TestCase):
             self.assertEqual(len(self.calls), calls)
             self.assertEqual(frontmatter(alpha)["style_count"], ["2"])
             self.assertEqual((beta.stat().st_mtime_ns, beta.read_bytes()), before[beta])
-            # A no-change run reads the rule list once, and its git work does not grow with the decisions.
+            # A no-change run reads the rule list for the decisions and for the withdrawal check.
+            # Its git work does not grow with the decisions.
             runs: list[int] = []
             for added in (False, True):
                 if added:
@@ -1097,8 +1095,9 @@ class StyleProposalsTests(unittest.TestCase):
                 with (mock.patch.object(rules, "load_rules", wraps=rules.load_rules) as load,
                       mock.patch.object(subprocess, "run", wraps=subprocess.run) as run):
                     self.assertEqual(self.file(ledger), ())
-                self.assertLessEqual(load.call_count, 1)
-                runs.append(run.call_count)
+                self.assertLessEqual(load.call_count, 2)
+                commands = [cast(tuple[Sequence[str], ...], call.args)[0] for call in run.call_args_list]
+                runs.append(sum(command[0] == "git" for command in commands))
             self.assertEqual(len(open_issues(self.proposals, "style")), 3)
             self.assertEqual(runs[1], runs[0])
 
@@ -3063,11 +3062,11 @@ class StyleProposalsTests(unittest.TestCase):
             finally:
                 connection.set_trace_callback(None)
 
-            finding_reads = [query for query in queries if query.startswith("SELECT ") and "FROM held_findings" in query]
+            finding_reads = [query for query in queries if query.startswith("SELECT style_ticket_write('decide-finding-")]
             self.assertEqual(len(finding_reads), len(effects))
             for query, path in zip(finding_reads, expected):
-                self.assertIn("FROM held_findings h LEFT JOIN", query)
-                self.assertIn(f"WHERE h.proposal='{path}' ORDER BY h.created_at,h.finding_id", query)
+                self.assertIn("'decide-finding-proposal'", query)
+                self.assertIn(json.dumps([str(path)]), query)
             self.assertEqual({path: path.read_bytes() for path in expected}, expected)
 
     def test_rule_urls_use_both_github_remotes_and_cache_each_root(self) -> None:
@@ -4346,6 +4345,7 @@ class StyleProposalsTests(unittest.TestCase):
             ledger.ticket_assign(ticket, "main")
             _ = ledger.ticket_base(ticket)
             yielded = self.hold(ledger, ticket=ticket, file="b.rs", record=False)
+            after_yield: list[tuple[tuple[style_ledger.HeldFinding, ...], dict[Path, bytes]]] = []
 
             def outcome_after_yield(finding: style_ledger.HeldFinding, *args: object) -> style_ledger.DeclarationOutcome:
                 outcome = outcome_of(finding, *args)
@@ -4353,11 +4353,30 @@ class StyleProposalsTests(unittest.TestCase):
                     with self.ledger() as writer:
                         _ = writer.ticket_yield(ticket, destination)
                     _ = ledger.finding_anchor(filed)
+                    after_yield.append(self.written(ledger))
                 return outcome
 
-            with (mock.patch.object(style_ledger, "_rust_declaration_outcome", side_effect=outcome_after_yield),
-                  self.assertRaisesRegex(style_ledger.LedgerError, f"unknown held finding {yielded.finding_id}")):
+            # The follow changes neither finding, so it writes nothing after the yield.
+            with mock.patch.object(style_ledger, "_rust_declaration_outcome", side_effect=outcome_after_yield):
                 _ = follow((yielded.finding_id, filed.finding_id), self.tip, lambda _: False)
+            self.assertEqual(after_yield, [self.written(ledger)])
+            self.assertNotIn(yielded.finding_id, {finding.finding_id for finding in after_yield[0][0]})
+
+            # A finding that the follow must move goes away before the write lock. The read under the lock refuses.
+            _ = self.commit_tip(ledger, {destination: None, source: PARENT})
+            before, _ = self.written(ledger)
+
+            def outcome_after_delete(finding: style_ledger.HeldFinding, *args: object) -> style_ledger.DeclarationOutcome:
+                outcome = outcome_of(finding, *args)
+                self.assertIsInstance(outcome, style_ledger.DeclarationMoved)
+                with closing(sqlite3.connect(ledger.database)) as writer, writer:
+                    _ = writer.execute("DELETE FROM held_findings WHERE finding_id=?", (finding.finding_id,))
+                return outcome
+
+            with (mock.patch.object(style_ledger, "_rust_declaration_outcome", side_effect=outcome_after_delete),
+                  self.assertRaisesRegex(style_ledger.LedgerError, f"unknown held finding {moved.finding_id}")):
+                _ = follow((moved.finding_id,), self.tip, lambda _: False)
+            self.assertEqual(self.written(ledger)[0], tuple(item for item in before if item.finding_id != moved.finding_id))
 
     def held_list(self, *arguments: str) -> str:
         with (mock.patch.object(sys, "argv", ["style_ledger.py", "held", "list", "--repo", str(self.repo), *arguments]),
@@ -4768,7 +4787,7 @@ class StyleProposalsTests(unittest.TestCase):
                 nonlocal observed_reads
                 result = read(active, ids, approved)
                 observed_reads += 1
-                for cache in ("_site_sources", "_parsed_files", "_declared_blobs", "_tips"):
+                for cache in ("_site_sources", "_declared_blobs", "_tips"):
                     self.assertFalse(getattr(active, cache))
                 return result
 

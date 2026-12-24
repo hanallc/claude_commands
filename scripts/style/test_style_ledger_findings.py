@@ -1376,6 +1376,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         _ = self.git("rm", "-q", old, new)
         neither = self.commit("Remove both files")
         ledger = self.ledger()
+        finding, = ledger.named_held((finding.finding_id,))  # The fixture filed the finding after it returned the row.
         self.assertEqual(ledger.applied_check(finding, unapplied), RenameNotApplied(old))
         self.assertEqual(ledger.applied_check(finding, applied), AppliedInCode())
         self.assertEqual(ledger.applied_check(finding, both), NoAppliedCheck("rename"))
@@ -3286,19 +3287,18 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         with self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved"):
             _ = ledger.follow_declarations([finding_id], read, lambda _: True)
         self.assertEqual(self.held_rows(ledger.database), before)
-        original_read = declarations.read_declarations
         changed = False
 
-        def read_during_sync(text: str) -> declarations.DeclaredFile:
+        def sync_after_read(_plan: style_ledger.DeclarationReading) -> None:
             nonlocal changed
             if not changed:
                 changed = True
                 _ = self.commit_tip(ledger, {MOVED_FILE: "fn helper() {}\n"})
-            return original_read(text)
 
-        with (mock.patch.object(style_ledger, "read_declarations", read_during_sync),
-              self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved")):
-            _ = ledger.follow_declarations([finding_id], planned, lambda _: True)
+        # The sync comes after the plan and before the write lock.
+        with self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved"):
+            _ = ledger.follow_declarations([finding_id], planned, lambda _: True, validate=sync_after_read)
+        self.assertTrue(changed)
         self.assertEqual(self.held_rows(ledger.database), before)
         outcome, = self.follow_approved(ledger, [finding_id])
         self.assertIsInstance(outcome, style_ledger.DeclarationMoved)
@@ -3307,19 +3307,18 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             _ = self.commit_tip(other, {PARENT_FILE: source, MOVED_FILE: "// empty\n", TWIN_FILE: "// empty\n"})
             _, (finding_id,) = self.hold_parent(other, ((1, "fn original() {"),), kind="restructure")
             _ = self.commit_tip(other, {PARENT_FILE: source.replace("original", "renamed")})
-            judged = style_ledger.Ledger.finding_anchor
             wrote = False
 
-            def read_during_row_change(reader: style_ledger.Ledger, finding: style_ledger.HeldFinding) -> style_ledger.FindingAnchor | style_ledger.NeedsJudgment:
+            def change_row_after_read(_plan: style_ledger.DeclarationReading) -> None:
                 nonlocal wrote
                 if not wrote:
                     wrote = True
                     with closing(sqlite3.connect(other.database)) as connection, connection:
                         _ = connection.execute("UPDATE held_findings SET text='fresh request' WHERE finding_id=?", (finding_id,))
-                return judged(reader, finding)
 
-            with mock.patch.object(style_ledger.Ledger, "finding_anchor", read_during_row_change):
-                outcome, = self.follow_approved(other, [finding_id])
+            outcome, = other.follow_declarations([finding_id], other.synced_commit(), lambda _: True,
+                                                 validate=change_row_after_read).outcomes
+            self.assertTrue(wrote)
             self.assertIsInstance(outcome, style_ledger.DeclarationMoved)
             row, = other.held_findings(style_ledger.AllHeldFindings())
             self.assertEqual(row.text, "fresh request")
