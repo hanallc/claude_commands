@@ -194,6 +194,23 @@ It sends the pending reader the file and line of each damaged enqueue that can c
 It reports an incomplete last record only after all previous processes ended.
 If the notice fails, the worker keeps the request and retries the notice.
 It keeps each remaining message in the staff mailbox and sends it to the current session.
+Each recovered message starts with a line that gives the date and time of its first arrival.
+The line says that the previous session did not read the message and asks for a check before an action.
+The transcript has no age limit, so a message can be some days old.
+
+A process restart that resumes the same session loses the messages in its queue.
+The session start hook asks Staff for a recovery when a Claude session of a staff member resumes.
+The request names that session and the time of the restart.
+The worker reads the transcript once and ignores each message that arrived after the restart.
+The new process holds those messages in its own queue.
+The worker then saves the restart time in `queue/<mailbox>.recovered`.
+A later recovery of that session skips the messages and the damage from before this time.
+Without a saved time, the worker searches the full transcript. A repeated message is possible, but no message is lost.
+Each resume starts this recovery, also after an account move. One worker reads the transcripts in sequence.
+A restart of all staff sessions together takes about 90 seconds of reading.
+A Codex restart uses the program change below.
+
+If a later session also does not read the message, the first line stays the same.
 The mailbox follows later session changes.
 The Claude relay keeps the sender, text, Sent time and original Delivery ID or batch receipt.
 Codex keeps the Sent time and group text but omits the Delivery ID from the message text.
@@ -221,6 +238,15 @@ A Codex rollout ends the search without a failure report.
 At the limit, the worker reports a missing transcript, an invalid request or a removed mailbox.
 A stop between the staff commit and the request can prevent recovery.
 Missing receipt evidence can cause a second delivery.
+
+A [program change](shutdown-and-restart.md#program-change) recovers the unread messages of a Codex source itself.
+Codex holds accepted messages in the queue of its daemon until their turns start.
+Before the stop, `switch_queue.read_source_queue` reads this queue and the switch journal saves the messages.
+After the new session is published, `switch_queue.keep_for_member` keeps each message once for the staff ID.
+After a way back, `switch_queue.without_received` first leaves out each message that the old session received.
+If the queue read fails, the change continues and prints one anomaly line.
+If the messages cannot be kept, they stay in the journal for a repeat of the command.
+Text typed into a Codex pane without a daemon has no queue. The new session does not get it if its turn did not start.
 
 One release worker serves the timers and kept messages on each machine.
 A timer saves a request and checks the worker lock before it starts Python.
@@ -273,7 +299,7 @@ Send uses the caller’s clock to check for old event keys.
 The modification time of the empty file `keys.pruned` beside `keys.json` records the last check.
 Send checks when this file is missing, its time is at least 24 hours old or its time is in the future.
 Send converts large files with the old layout even when the check is not due.
-Only keys with the prefixes `worker-completion:`, `producer-batch:` and `detached-run:` can expire.
+Only keys with the prefixes `worker-completion:`, `producer-batch:`, `detached-run:` and `switched-input:` can expire.
 Send requires at least one time in `last`. Every time must have a time zone and exceed seven days in age.
 Send permits `pending` only when it contains an empty object. It keeps even resolved entries in `pending`.
 Send also permits `once_accepted` and `once_confirmed`. Each flag must be true if present.
@@ -291,7 +317,7 @@ If the wait expires, the producer keeps the group for retry.
 The producer release holds the conversation lock during the relay.
 A slow relay can delay other sends to that producer until the relay returns.
 Send checks staff records and relay transcripts outside the shared lock.
-The relay excludes descriptors for the shared lock when it passes the session folder descriptor.
+The relay inherits no lock descriptor.
 A standalone release receives only the conversation lock on standard input.
 Send explicitly unlocks shared state before it closes the file.
 The group saves the sender’s staff ID so the notice follows the sender to a new session.
@@ -540,6 +566,9 @@ The worker delivers other older rows without `kept_notice_at` without a late not
 The worker checks the notice deadline even if the conversation lock stays busy.
 At each saved deadline, the worker attempts one notice to the sender if the row is still late.
 The same rule for late group messages prevents repeated attempts.
+The command `send.py received NAME HH:MM` prints again a message that the calling Claude session read.
+It reads the transcript of that session and changes nothing. For a group, it prints only the entry of that sender.
+The Sent time has no date, so the first line of each result gives the date and time when the session read it.
 The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
 It releases the conversation lock before it waits for shared state.
 It releases both locks before it prints the messages.

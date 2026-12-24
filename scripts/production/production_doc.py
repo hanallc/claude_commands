@@ -16,7 +16,7 @@ from typing import NamedTuple, cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.agents import remote
-from scripts.lib import conf, git_files
+from scripts.lib import conf, git_files, peer_reach
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff
@@ -581,8 +581,9 @@ def _local_protected_checkouts(
 
 
 def _remote_protection_command(host: remote.MachineAlias, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["ssh", "-o", "BatchMode=yes", host.alias, shlex.join(args)],
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False)
+    return peer_reach.confirmed_process(
+        host.alias, ("ssh", "-o", "BatchMode=yes", host.alias), shlex.join(args),
+        lambda argv: subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False))
 
 
 @dataclass(frozen=True)

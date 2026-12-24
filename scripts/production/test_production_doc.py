@@ -12,6 +12,7 @@ from unittest.mock import patch
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.agents import remote
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.mac_test.mac_ssh_test_support import answer, hidden_exit_codes
 from scripts.production import production_doc, session_staff, staff
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.lib.user_zone import user_zone
@@ -262,6 +263,18 @@ class ProductionDocumentTests(StaffTestCase):
                              "fixture uses this production merge branch")
         self.assertEqual(calls, [("cat", str(document)),
                                  ("git", "-C", str(integration), "symbolic-ref", "--quiet", "HEAD")])
+
+    def test_a_merge_checkout_read_that_fails_on_the_mac_never_opens_the_branch(self) -> None:
+        document = self.root / "remote" / "production-live.md"
+        enrolled_document(document, Path("/srv/fixture/integration"))
+        _ = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc("fixture-remote", document))
+        content = document.read_text(encoding="utf-8")
+        for replies in ((answer(1, "", "no such file\n"),), (subprocess.CompletedProcess(["ssh"], 0, content, ""),),
+                        (answer(0, content), answer(128, "", "not a git repository\n"))):
+            with (self.subTest(replies=replies), hidden_exit_codes(),
+                  patch.object(remote, "machine_alias", remote.MachineAlias),
+                  patch.object(subprocess, "run", side_effect=replies)):
+                self.assertRegex(production_doc.origin_ref_protection("refs/heads/other"), "^staff .*, host fixture-remote: ")
 
 
 if __name__ == "__main__":

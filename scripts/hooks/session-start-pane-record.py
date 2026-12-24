@@ -20,7 +20,7 @@ from typing import TypedDict, cast
 from collections.abc import Callable, Mapping
 
 from scripts.production.development_roles import base_kind
-from scripts.agents import pane_record  # noqa: E402
+from scripts.agents import code_mode, pane_record  # noqa: E402
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.lib import claude_flags
 from scripts.production import session_staff, staff  # noqa: E402
@@ -201,7 +201,7 @@ def _record_pane(payload: HookInput, environment: dict[str, str], codex: bool) -
         return
     # The payload folder follows a cd in the shell tool; the proved process keeps its launch folder.
     folder = owner.cwd if isinstance(owner.cwd, str) and owner.cwd else payload.get("cwd") or os.getcwd()
-    launch = pane_record.launch(pane_id, session_id, folder, environment, arguments)
+    launch = pane_record.launch(pane_id, session_id, folder, code_mode.observed_environment(environment), arguments)
     if staff.runtime_id(owner.pid) == session_id:
         from scripts.message import sessions
         started = sessions.process_start(owner.pid)

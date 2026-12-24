@@ -403,6 +403,19 @@ Workers use `scratch.py new --worker` only for downloads and other files unrelat
 `build_copies.take_copy` takes the lowest free existing number for the repo and unit.
 If none is free, it takes the smallest unused number.
 A worker has no fixed number.
+
+`run` takes the copy, then replaces itself with the small Bash of `scripts/lib/build_copy_wait.sh`.
+The pid stays, so the lease still names the live owner. Bash keeps each lock open while it waits.
+Its memory stays below `wait_memory_limit_kb` in `config/waits.conf`.
+`scripts/lib/build_copy_wait.py` does the two Python steps:
+
+- `start` restores the signals and the environment, keeps only the locks of the command, and becomes the command.
+- `finish` ends each program that the command left, releases the copy and removes the private Git reference.
+
+Bash runs both steps through a descriptor that is open before the wait, so a revert does not break a run that waits.
+Ctrl-C ends the command and releases the copy with exit code 130.
+TERM ends only the waiter. The programs of the command keep the locks until they end.
+
 The scan uses the standard Git ignore rules.
 The maker skips a copy with untracked directories outside those rules.
 The maker saves work in `refs/rescue/` before it checks out the requested commit.
@@ -511,6 +524,10 @@ In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Carg
 Under the locks one walk checks the fingerprint and gives the part rule its newest mtime, then the part is removed.
 The build log records each removal with the cause `leftover part`.
 `LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
+A finished build folder, an idle build folder, a kind 1 row and a kind 2 row are of the removal kind `build-output`.
+The sweep removes such a row only with nate's approval of `build-output` and the proof record `build-output-removal-proof.json` (`sweep.BUILD_OUTPUT_RULE`).
+With the approval but without the proof record, the row stays with `old build output waits for the build-output proof record`.
+`BuildOutputProofTests` proves in bubblewrap that only the listed rows go. A folder in use, a changed folder and a row of another reason stay.
 A kind 3 row removes only when its proof record `old-unit-removal-proof.json` exists (`target_leftovers.OLD_UNIT_RULE`, the session proof idiom below).
 Until then the line of the output ends with `kept n: kind 3 rows wait for the old-unit proof record`.
 With the record, a kind 3 row also waits for nate's approval of `old-unit` ("nate's approval of each kind" below).
@@ -678,6 +695,7 @@ With the record, session rows also wait for nate's approval of `session` ("nate'
 After the tests are on main and three report runs in a row passed, `scripts/lint/sweep.py prove session <list> <list> <list>`
 writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
 `sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
+`sweep.py prove build-output <list> <list> <list>` writes `build-output-removal-proof.json` the same way. Each list must hold a `build-output` row.
 `sweep.py prove ended-work-folder <list> <list> <list>` writes `ended-work-folder-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain an ended work folder row.
 `sweep.py prove retired-unit-run <list> <list> <list>` writes `retired-unit-run-removal-proof.json` in the sweep state folder.

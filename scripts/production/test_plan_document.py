@@ -5,6 +5,7 @@ from contextlib import chdir
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from typing import cast
 
 from scripts.production import list_records, list_settings, new_records, plan_document, the_list
 from scripts.production.list_records import DesignReady, FieldChange, ItemType
@@ -30,7 +31,7 @@ class PlanDocumentTests(unittest.TestCase):
                 self.assertEqual(result, saved)
                 self.assertEqual(plan_document.document(saved), path)
                 header = new_records.decode(store.read(plan.id).fields["record_details"])
-                self.assertEqual(header["plan"]["document"], "~/plans/release.md")
+                self.assertEqual(cast(dict[str, object], header["plan"])["document"], "~/plans/release.md")
                 self.assertEqual(saved.unread_since, before.unread_since)
                 self.assertEqual(saved.log[:-1], before.log)
                 self.assertEqual(saved.log[-1].source, "design-ready")

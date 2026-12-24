@@ -217,8 +217,8 @@ def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
 
 def admit_switch_worker(expected: staff.StaffRow, run: Path) -> WorkerStartAllowed:
     """Check the continuing worker and its run before stopping its source."""
-    if expected.kind != "test_worker":
-        raise AdmissionRefused(f"{expected.id}: the member is outside the test worker switch")
+    if base_kind(expected.kind) != "worker":
+        raise AdmissionRefused(f"{expected.id}: the member is not a worker")
     try:
         record = staff.authority_snapshot()
         row = record.by_id(expected.id)

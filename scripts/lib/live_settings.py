@@ -414,6 +414,8 @@ class MacWriteSuperseded(StrEnum):
 
 def write_mac(stem: str, key: str, value: str, *, order: int) -> str | MacWriteSuperseded:
     """Write the value live on the Mac now; the Mac pull brings the commit later."""
+    from scripts.mac_test import mac_transport
+
     arguments = [stem, key, value]
     if conf.full_model_color_key(stem, key):
         arguments.insert(0, "--accepted-model-color")
@@ -421,12 +423,13 @@ def write_mac(stem: str, key: str, value: str, *, order: int) -> str | MacWriteS
         arguments.insert(0, CHECKED_ON_NATEDEV)
     command = (f'{SAVE_ORDER_ENV}={order} "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lib/live_settings.py" '
                + shlex.join(arguments))
-    done = main_publish.ssh(command, ssh_program=os.environ.get("ZONE_SSH") or "ssh",
-                            time_limit=main_publish.CommandTimeLimit(_seconds("mac_write_seconds")))
-    if isinstance(done, str) or done.returncode:
-        reason = done if isinstance(done, str) else main_publish.first_line(done)
+    done = mac_transport.run_mac_command((), command, lambda argv: main_publish.ssh(
+        argv[-1], ssh_program=os.environ.get("ZONE_SSH") or "ssh",
+        time_limit=main_publish.CommandTimeLimit(_seconds("mac_write_seconds"))))
+    if not isinstance(done, mac_transport.MacCommandExited) or done.status:
+        reason = done if isinstance(done, str) else mac_transport.failure_line(done)
         return f"mac: not live yet ({reason}); the Mac pull brings it"
-    if done.stdout.strip() == MacWriteSuperseded.NEWER_SAVE:
+    if done.output.strip() == MacWriteSuperseded.NEWER_SAVE:
         return MacWriteSuperseded.NEWER_SAVE
     return f"mac: live now: {key}={value}"
 

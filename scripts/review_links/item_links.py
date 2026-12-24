@@ -14,7 +14,7 @@ from urllib.parse import SplitResult, urlencode, urlsplit
 
 from scripts.lib import conf
 from scripts.production.list_destination import ListDestination
-from scripts.production import record_store, staff, list_records
+from scripts.production import item_changes, record_store, staff, list_records
 from scripts.review_links import page_frame
 
 _TAG_END = r"""(?:[^>"']|"[^"]*"|'[^']*')*>"""
@@ -119,6 +119,20 @@ class ItemLinkTarget:
         return studio_dialog_link(href, label, title=self.title, style=style, review_overlay=True)
 
 
+def row_target(row: list_records.ScannedListRow) -> ItemLinkTarget:
+    item = row.item
+    return ItemLinkTarget(row.keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED)
+
+
+def change_link(key: str) -> str:
+    """Return the item that holds a moved change. A change on no item has no address here."""
+    if item_changes.moved():
+        index = item_changes.index()
+        if identity := index.holders.get(key):
+            return row_target(index.items[identity]).studio_url()
+    return ""
+
+
 type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
 # Give the href that filters the List by a tag, or None when no item has that tag.
 type TagLinkLookup = Callable[[str], str | None]
@@ -135,6 +149,7 @@ def select_old_item[Row: list_records.ScannedListRow](keys: frozenset[str], cand
     return max(candidates, key=rank)
 
 
+@item_changes.session
 def old_item_targets(rows: Iterable[list_records.ScannedListRow],
                      aliases: Iterable[tuple[str, str]] = (),
                      destinations: Iterable[tuple[str, ListDestination]] = (),
@@ -163,7 +178,12 @@ def old_item_targets(rows: Iterable[list_records.ScannedListRow],
             candidates.setdefault(question.source_key, []).append(row)
         for report in list_records.item_reports(item):
             candidates.setdefault(report.evidence_key, []).append(row)
-            connect(report.evidence_key, report.submission_scope)
+            if (report.kind is list_records.ReportKind.CHANGE and report.evidence_key in item.record_details
+                    and item_changes.moved()):
+                if report.submission_scope:
+                    candidates.setdefault(report.submission_scope, []).append(row)
+            else:
+                connect(report.evidence_key, report.submission_scope)
             connect(report.evidence_key, report.original_evidence_key)
 
     result: dict[str, list_records.ScannedListRow] = {}

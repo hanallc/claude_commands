@@ -248,7 +248,7 @@ class ApproveTests(unittest.TestCase):
     def test_build_output_without_a_proof_record_cannot_be_approved(self) -> None:
         status, out = self.approve("build-output")
         self.assertEqual(status, 1)
-        self.assertIn("proof record: none (missing)", out)
+        self.assertIn("build-output-removal-proof.json (missing)", out)
         self.assertFalse(self.place.folder.exists())
 
     def test_without_sudo_nothing_is_asked_or_written(self) -> None:

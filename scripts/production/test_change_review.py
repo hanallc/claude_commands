@@ -4,7 +4,7 @@ Every test works in a temporary git repository and a temporary list; none reads 
 """
 from __future__ import annotations
 
-from scripts.production import list_destination
+from scripts.production import item_changes, list_destination, list_settings, new_records
 from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.production.staff_test_support import foreign_hostname
@@ -2031,6 +2031,23 @@ class ReadyListTests(ProducerFixture):
             self.assertTrue(any(work.id in row.get(change_review.ITEM, "") for row in pending), "the later row stays open")
             self.assertFalse(any(plain in row.get(change_review.ITEM, "") for row in pending))
         del plain_merge
+
+    def test_a_merge_closes_the_entry_that_its_reviewer_confirmed(self) -> None:
+        from scripts.production import merge_records
+
+        for route in (list_settings.Route.SOURCE, list_settings.Route.MOVED):
+            with self.subTest(route=route):
+                list_settings.write_routes(list_records.folder(KEEPER_ID), {list_settings.Family.CHANGES: route})
+                work = the_list.add(KEEPER_ID, "Change the runner", owner=self.unit.id, source="test", changes={})
+                merged = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: none — runner only",
+                                           branch=f"hidden-{route}")
+                source = self.git("rev-parse", "HEAD^2")
+                _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, source, f"{merged}^1",
+                                                  merged, "integration")
+                _ = merge_records.confirm_no_visible_change(source, work.id, "runner only", "astra")
+                _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+                row, = [row for row in change_review.review_rows(self.listing) if work.id in row.get(change_review.ITEM, "")]
+                self.assertEqual(row.get("Verdict"), f"works: {delivery_store.NO_VISIBLE_CHANGE}, confirmed by astra")
 
     def test_a_rerun_closes_a_backfill_row_that_a_stop_left_open(self) -> None:
         _, _, plain, plain_merge = self.backfilled_pair()
@@ -4620,6 +4637,371 @@ class ActionTest(unittest.TestCase):
         _ = self.path.write_text(LIST, encoding="utf-8")
         self.fresh = root / "change-review" / "change-review - natedev.md"
 
+    def moved_work(self) -> list_records.ListItem:
+        list_settings.write_routes(list_records.folder(KEEPER_ID), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        original = self.path.read_bytes()
+        self.addCleanup(lambda: self.assertEqual(self.path.read_bytes(), original))
+        return the_list.add(KEEPER_ID, "Check the panel", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+
+    def test_resume_item_request(self) -> None:
+        from contextvars import Context
+
+        work = self.moved_work()
+        line = replace(GRID, image=fixture_image(), work_item=change_review.WorkListItem(work.id))
+        merge = "b" * 40
+        request = "a" * 32
+        def publish(request_id: str) -> list[str]:
+            return change_review.append_rows(self.path, [line, line], change_review.today(), merge, PRODUCTION,
+                producers=[staff.StaffId(DEMO_ID)] * 2, record=staff.snapshot(), request_id=request_id,
+                automatic_image="same-shot", bind_items=True)
+
+        save = the_list.save_item
+        def stop(store: record_store.NumberedRecords, item: list_records.ListItem) -> None:
+            if len(item.reviews) == 2:
+                raise OSError("second save")
+            save(store, item)
+
+        with mock.patch.object(the_list, "save_item", new=stop), self.assertRaisesRegex(OSError, "second save"):
+            _ = publish(request)
+        first, = list_records.load(KEEPER_ID, work.id).reviews
+        edited = replace(line, change="Use the blue panel")
+        _ = change_review.edit_row(self.path, first, edited, change_review.today(), PRODUCTION)
+        before = list_records.load(KEEPER_ID, work.id)
+        rows = Context().run(publish, "f" * 32)
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual(tuple(map(change_review.row_id, rows)), saved.reviews)
+        self.assertEqual(saved.reviews, (first, first + "-2"))
+        self.assertEqual(list_records.item_reports(saved), (before.report,
+            list_records.ListReport(list_records.ReportKind.CHANGE, first + "-2", line.change, request)))
+        for i, key in enumerate(saved.reviews, 1):
+            details = cast(new_records.ChangeDetails, saved.record_details[key])
+            self.assertEqual((details["merge"], details["request"], details.get("entry")), (merge, request, i))
+        self.assertEqual(replace(saved, reviews=before.reviews, later_reports=before.later_reports,
+                                 record_details=before.record_details), before)
+        with self.assertRaisesRegex(change_review.ChangeReviewError, "already saved"):
+            _ = Context().run(publish, request)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+        self.assertEqual(run("clear-item", "--list", str(self.path), "--item", work.id, "--row", first)[0], 0)
+        self.assertEqual(change_review.unbound_rows([self.path], merge), [first])
+
+    def test_commit_entry_number(self) -> None:
+        work = self.moved_work()
+        image = fixture_image()
+        line = f"{SEE} | image {image}"
+        message = f"Test the panel\n\nChange-Review-Item: {work.id}\n{line}\n{line}"
+        commit = change_review.Commit("f" * 40, "Test the panel", message, (), 0)
+        record = staff.snapshot()
+        first, second = change_review.publication_changes([commit], PRODUCTION, record=record,
+            known_producer=staff.StaffId(DEMO_ID), recorded_producers={})
+        merge = "b" * 40
+        for selected in ([second], [first, second]):
+            _ = change_review.append_rows(self.path, selected, change_review.today(), merge, PRODUCTION,
+                record=record, bind_items=True, merge_changes=[first, second])
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual([(saved.record_details[key].get("entry"), saved.record_details[key].get("request"))
+                          for key in saved.reviews], [(2, commit.sha), (1, commit.sha)])
+        self.assertEqual([report.submission_scope for report in list_records.item_reports(saved)], [commit.sha] * 2)
+
+        merge = "c" * 40
+        first = replace(first, item=replace(first.item, change="Show the panel"))
+        second = replace(second, item=replace(second.item, change="Hide the panel"))
+
+        def publish(selection: list[change_review.PublicationChange]) -> list[str]:
+            return change_review.append_rows(self.path, selection, change_review.today(), merge, PRODUCTION,
+                record=record, bind_items=True, merge_changes=[first, second])
+
+        folder = change_routing.review_root() / ".change-publication"
+        # The tests of this module share one review root.
+        earlier_journals = set(folder.glob("*.json"))
+        with (mock.patch.object(the_list, "save_item", side_effect=OSError("before save")),
+              self.assertRaisesRegex(OSError, "before save")):
+            _ = publish([first, second])
+        journal, = set(folder.glob("*.json")) - earlier_journals
+        later, = publish([second])
+        partial = cast(dict[str, object], json.loads(journal.read_text()))
+        self.assertNotIn("complete", partial)
+        changed = replace(first, item=replace(first.item, change="Open the panel"))
+        earlier, = publish([changed])
+        base = change_review.row_id(earlier)
+        self.assertEqual(change_review.row_id(later), base + "-2")
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual([item_changes.cells(saved, key)["Change"] for key in (base, base + "-2")],
+                         ["Open the panel", "Hide the panel"])
+        self.assertEqual(set(folder.glob("*.json")) - earlier_journals, {journal})
+        completed = cast(dict[str, object], json.loads(journal.read_text()))
+        self.assertIs(completed.pop("complete"), True)
+        self.assertEqual(completed["reported_warnings"], partial["reported_warnings"])
+        self.assertEqual([binding["row"] for binding in cast(list[dict[str, str]], completed["bindings"])],
+                         [base, base + "-2"])
+        self.assertEqual(publish([changed]), [])
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+        self.assertEqual(list(map(change_review.row_id, publish([first, second]))), [base, base + "-2"])
+        self.assertEqual(set(folder.glob("*.json")), earlier_journals)
+
+    def test_second_line_of_a_moved_merge(self) -> None:
+        """A merge from before the move can still get its next line, and a line that the item holds gets no second row."""
+        work = self.moved_work()
+        # No commit has this hash, so the words show which line the change covers.
+        merge = "b" * 40
+        key = item_changes.row_key(self.path, "C4136")
+        _ = item_changes.save(self.path, work.id, "Open the panel", {"request": "", "listing": self.path.name,
+            "merge": merge[:8], "live": "2026-12-21 13:58", "check": "Open", "image": "", "production": DEMO_ID,
+            "producer": DEMO_ID, "urgency": "", "from_record": False}, False, key=key)
+        store = list_records.item_store(KEEPER_ID)
+        with store.locked():
+            held = list_records.load(KEEPER_ID, work.id)
+            # The move gives a change from a table no entry number.
+            details = {name: value for name, value in held.record_details[key].items() if name != "entry"}
+            the_list.save_item(store, replace(held, record_details={**held.record_details, key: details}))
+        image = fixture_image()
+        lines = "\n".join(f"Change-Review: {words} | Open | Panel | image {image}" for words in ("Open the panel", "Hide the panel"))
+        commit = change_review.Commit("f" * 40, "Test the panel", f"Test the panel\n\nChange-Review-Item: {work.id}\n{lines}", (), 0)
+        record = staff.snapshot()
+        changes = change_review.publication_changes([commit], PRODUCTION, record=record,
+            known_producer=staff.StaffId(DEMO_ID), recorded_producers={})
+        live: dict[str, Visible] = {}
+
+        def publish() -> list[str]:
+            return change_review.append_rows(self.path, changes, change_review.today(), merge, PRODUCTION,
+                record=record, bind_items=True, merge_changes=changes, live=live)
+
+        added, = publish()
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual([item_changes.cells(saved, name)["Change"] for name in saved.reviews],
+                         ["Open the panel", "Hide the panel"])
+        self.assertEqual(live.keys(), {"C4136", change_review.row_id(added)})
+        self.assertEqual(publish(), [])
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+
+    def test_a_second_add_of_one_merge_names_the_row(self) -> None:
+        work = self.moved_work()
+        line = replace(GRID, image=fixture_image(), work_item=change_review.WorkListItem(work.id))
+
+        def publish(request: str) -> list[str]:
+            return change_review.append_rows(self.path, [line], change_review.today(), "b" * 40, PRODUCTION,
+                producers=[staff.StaffId(DEMO_ID)], record=staff.snapshot(), request_id=request, bind_items=True)
+
+        row, = publish("a" * 32)
+        saved = list_records.load(KEEPER_ID, work.id)
+        with self.assertRaisesRegex(change_review.ChangeReviewError,
+                                    f"{change_review.row_id(row)} already holds that change from merge b"):
+            _ = publish("c" * 32)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+
+    def test_withdrawn_publication_retry(self) -> None:
+        work = self.moved_work()
+        path = self.path.with_name("change-review - linus.md")
+        merge = "ab17f51a"
+        stamp = "2026-12-21 13:58"
+        merged = f"{stamp} · {merge}"
+        line = Visible("Show the panel", delivery_store.ENTRY_CHECK, "Panel", from_record=True,
+                       work_item=change_review.WorkListItem(work.id))
+        key = item_changes.row_key(path, "C4136")
+        _ = item_changes.save(path, work.id, line.change, {"request": "", "listing": path.name, "merge": merge,
+            "live": stamp, "check": line.how(), "image": "", "production": DEMO_ID, "producer": DEMO_ID,
+            "urgency": "", "from_record": True, "withdrawn": True,
+            "verdict": {"words": change_review.WITHDRAWN, "date": "2026-12-21"}}, False, key=key)
+        journal = change_routing.review_root() / ".change-publication" / "previous.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        _ = journal.write_text(json.dumps({"bindings": [{"row": "C4136", "entry": 0, "request": "",
+            "merged": merged, "image": ""}], "reported_warnings": []}))
+
+        def publish() -> str:
+            change = change_review.PublicationChange(line, change_review.UnresolvedSource(), staff.StaffId(DEMO_ID),
+                                                     "a" * 40, "", entry=1)
+            row, = change_review.append_rows(path, [change], change_review.today(), merge, PRODUCTION,
+                                              record=staff.snapshot(), bind_items=True, merge_changes=[change])
+            return change_review.row_id(row)
+
+        before = the_list.change_item_records()
+        self.assertEqual(publish(), "C4136")
+        self.assertEqual(the_list.change_item_records(), before)
+        completed = cast(dict[str, object], json.loads(journal.read_text()))
+        self.assertIs(completed.get("complete"), True)
+        self.assertEqual(completed["bindings"], [{"row": "C4136", "entry": 0, "request": "",
+                                                  "merged": merged, "image": ""}])
+        native = publish()
+        self.assertEqual(change_review.remove_changes(merge, PRODUCTION), [native])
+        self.assertEqual(publish(), native + "-2")
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual(item_changes.cells(saved, native)["Verdict"], change_review.WITHDRAWN)
+        self.assertEqual(saved.reviews, (key, native, native + "-2"))
+
+    def test_dated_fault_history(self) -> None:
+        work = self.moved_work()
+        words = "not works: The light stays off."
+        verdict: new_records.ChangeVerdict = {"words": words, "date": "2026-12-01"}
+        stamp = datetime.now(UTC).replace(microsecond=0)
+        for action in ("reopen", "withdraw", "timed"):
+            key = item_changes.save(self.path, work.id, action, {"request": action, "listing": self.path.name,
+                "merge": "", "live": "2026-11-30", "check": "Check.", "image": "", "production": DEMO_ID,
+                "producer": DEMO_ID, "urgency": "", "from_record": False, "verdict": verdict}, False)["#"]
+            if action == "timed":
+                change_review.record_review_log(self.path, key, words, PRODUCTION, "nate", event_time=stamp)
+            row = item_changes.cells(list_records.load(KEEPER_ID, work.id), key)
+            if action == "withdraw":
+                self.assertTrue(change_review.withdraw_row(self.path, key, "Old", stamp, PRODUCTION))
+            else:
+                for _ in range(2):
+                    change_review.reopen_linked_fault(self.path, row, PRODUCTION)
+            saved = list_records.load(KEEPER_ID, work.id)
+            self.assertEqual(saved.record_details[key].get("earlier_verdicts"), [verdict])
+            cells = item_changes.cells(saved, key)
+            events = review_events.decode(cells["Review log"])
+            if action == "withdraw":
+                prior, withdrawal = events
+                self.assertEqual((prior.time, prior.who), (stamp, withdrawal.who))
+            else:
+                prior, = events
+                self.assertEqual(change_review.current_verdict(cells).words, words)
+                self.assertEqual(change_review.linked_verdict_words(cells), words)
+            if action == "timed":
+                self.assertEqual((prior.time, prior.who, prior.words), (stamp, "nate", words))
+            else:
+                self.assertGreaterEqual(prior.time, stamp)
+                self.assertEqual(prior.words, f"Previous verdict (2026-12-01) — {words}")
+
+    def test_item_validation_retry(self) -> None:
+        work = self.moved_work()
+        attempt = "current"
+        validation: new_records.ChangeValidation = {"attempt": attempt, "feedback": "Check again.", "state": "sent",
+                                                   "recipients": [DEMO_ID]}
+        key = item_changes.save(self.path, work.id, "Check the light", {"request": "first", "listing": self.path.name,
+            "merge": "", "live": "2026-12-22", "check": "Check the light.", "image": "", "production": DEMO_ID,
+            "producer": DEMO_ID, "urgency": "", "from_record": False, "validation": validation}, False)["#"]
+        root = Path(os.environ["REVIEW_LINKS_ROOT"])
+        delivery = change_routing.delivery_path(root, self.path, key)
+        delivery.parent.mkdir(parents=True, exist_ok=True)
+        _ = delivery.write_text(json.dumps({"validation": {**validation, "attempt": "old"}}))
+        batch = self.path.parent / "batch.json"
+        entry = {"list": str(self.path), "production": DOC, "op": "verdict", "row": key, "verdict": "works"}
+        _ = batch.write_text(json.dumps([entry | {"validation": "old"}]))
+        before = list_records.load(KEEPER_ID, work.id)
+        self.assertIsInstance(change_review.save_verdict(self.path, key, "works", PRODUCTION, validation_id="old"),
+                              change_review.VerdictRefused)
+        with self.assertRaisesRegex(change_review.ChangeReviewError, "does not match"):
+            _ = change_review.batch(batch)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), before)
+        words = "not works: No light."
+        review_later.save(key, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+
+        def check() -> change_review.VerdictSaved | change_review.VerdictRefused:
+            return change_review.save_verdict(self.path, key, words, PRODUCTION, validation_id=attempt)
+
+        with (mock.patch.object(the_list, "save_change_text", side_effect=OSError("before save")),
+              self.assertRaisesRegex(OSError, "before save")):
+            _ = check()
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), before)
+        with (mock.patch.object(review_later, "cleared", side_effect=OSError("after save")),
+              self.assertRaisesRegex(OSError, "after save")):
+            _ = check()
+        self.assertIn(key, review_later.times())
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual(saved.record_details[key].get("validation"),
+                         {**validation, "completed_validation": attempt, "result": words})
+        self.assertIsNone(item_changes.pending_validation(cast(new_records.ChangeDetails, saved.record_details[key])))
+        self.assertIn("No light.", item_changes.cells(saved, key)["Review log"])
+        event, = review_events.decode(item_changes.cells(saved, key)["Review log"])
+        self.assertEqual(event.feedback_request_id, change_review.LIST_VERDICT_MARK + attempt)
+
+        result = check()
+        self.assertIsInstance(result, change_review.VerdictSaved)
+        self.assertEqual(check(), result)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+        self.assertNotIn(key, review_later.times())
+        self.assertIsNone(delivery_state.read_fields(delivery)["validation"])
+        conflict = change_review.save_verdict(self.path, key, "works", PRODUCTION, validation_id=attempt)
+        self.assertIsInstance(conflict, change_review.VerdictRefused)
+        self.assertIn(words, cast(change_review.VerdictRefused, conflict).reason)
+
+        def next_check(item: list_records.ListItem, key: str) -> list_records.ListItem:
+            details = cast(new_records.ChangeDetails, item.record_details[key]).copy()
+            assert "validation" in details
+            details["earlier_validations"] = [details["validation"]]
+            details["validation"] = {**validation, "attempt": "next"}
+            return replace(item, record_details={**item.record_details, key: details})
+
+        item_changes.edit_change(self.path, key, next_check)
+        review_later.save(key, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+        before = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual(check(), result)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), before)
+        self.assertIn(key, review_later.times())
+        _ = batch.write_text(json.dumps([entry | {"validation": "next", "verdict": words}]))
+        self.assertEqual(change_review.batch(batch), result.lines)
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual(change_review.batch(batch), result.lines)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+        self.assertNotIn(key, review_later.times())
+
+    def test_resume_batch_reports(self) -> None:
+        from contextvars import Context
+
+        work = self.moved_work()
+        line = replace(GRID, image=fixture_image(), work_item=change_review.WorkListItem(work.id))
+        rows = change_review.append_rows(self.path, [line, line, line, line], change_review.today(), "", PRODUCTION,
+            producers=[staff.StaffId(DEMO_ID)] * 4, record=staff.snapshot(), request_id="e" * 32, bind_items=True)
+        first, second, third, fourth = map(change_review.row_id, rows)
+        validation = {"attempt": "current", "state": "sent", "feedback": "Read.", "recipients": [DEMO_ID]}
+        def seed(item: list_records.ListItem, key: str) -> list_records.ListItem:
+            details = {**item.record_details[key], "validation": validation}
+            return replace(item, record_details={**item.record_details, key: details})
+        for key in (third, fourth):
+            item_changes.edit_change(self.path, key, seed)
+            # A check that waits always has its delivery file.
+            delivery = change_routing.delivery_path(change_routing.review_root(), self.path, key)
+            delivery.parent.mkdir(parents=True, exist_ok=True)
+            _ = delivery.write_text(json.dumps({"validation": validation}))
+            review_later.save(key, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+        batch = self.path.parent / "batch.json"
+        entry = {"list": str(self.path), "production": DOC, "op": "verdict"}
+        _ = batch.write_text(json.dumps([entry | {"row": first, "verdict": "not works: Red."},
+                                        entry | {"row": second, "verdict": "not works: Blue."},
+                                        entry | {"row": third, "verdict": "works", "validation": "current"},
+                                        entry | {"row": fourth, "verdict": "works", "validation": "current"}]))
+        file_report = the_list.file_change_verdict_report
+        def stop(identity: str, key: str, words: str, *, title: str, keyed_verdict: bool = False
+                 ) -> list_destination.ListDestination | investigation.NoListDestination:
+            if key == first:
+                raise OSError("first report")
+            return file_report(identity, key, words, title=title, keyed_verdict=keyed_verdict)
+        clear = review_later.cleared
+
+        @contextmanager
+        def interrupt(key: str) -> Generator[None]:
+            if key == third:
+                raise OSError("validation stopped")
+            with clear(key):
+                yield
+
+        with (mock.patch.object(the_list, "file_change_verdict_report", new=stop),
+              mock.patch.object(review_later, "cleared", new=interrupt),
+              self.assertRaisesRegex(change_review.ChangeReviewError, "first report")):
+            _ = change_review.batch(batch)
+        partial = list_records.load(KEEPER_ID, work.id)
+
+        def check_faults(item: list_records.ListItem) -> None:
+            for key, words in ((first, "not works: Red."), (second, "not works: Blue.")):
+                event, = review_events.decode(item_changes.cells(item, key)["Review log"])
+                self.assertEqual(event.words, words)
+                self.assertTrue(event.feedback_request_id.startswith(change_review.LIST_VERDICT_MARK))
+                self.assertEqual(list_records.change_verdicts(item, key), ())
+
+        check_faults(partial)
+        self.assertIn(third, review_later.times())
+        self.assertNotIn(fourth, review_later.times())
+        completed = {**validation, "completed_validation": "current", "result": "works"}
+        for key in (third, fourth):
+            self.assertEqual(partial.record_details[key].get("validation"), completed)
+            self.assertEqual(change_review.linked_verdict_for_attempt(item_changes.cells(partial, key), "current"), "works")
+        _ = Context().run(change_review.batch, batch)
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertNotIn(third, review_later.times())
+        self.assertEqual(saved.record_details[third].get("validation"), completed)
+        check_faults(saved)
+        _ = Context().run(change_review.batch, batch)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+
     def test_add_retry_keeps_the_original_staff_requester(self) -> None:
         caller = fixture_member("producer", name="change-caller")
         retry_caller = fixture_member("producer", name="change-retry-caller")
@@ -4662,6 +5044,19 @@ class ActionTest(unittest.TestCase):
                 code, _, errors = run_with_image(*command, "--check", "Open the panel.")
                 self.assertEqual(code, 0, errors)
                 self.assertIn("Keep the icons visible", self.path.read_text())
+
+    def test_a_fixed_rule_refusal_of_a_change_is_its_one_refusal(self) -> None:
+        command = ("add", "--production", DOC, "--list", str(self.path), "--image", fixture_image(),
+                   "--change", "Keep the icons visible", "--see", "Both icons stay visible.")
+        refused = review.QuestionReviewFailed("", ("Name the panel.",))
+        with mock.patch.object(review, "review_question", return_value=refused) as reader:
+            code, _, errors = run(*command, "--check", "Read /tmp/icons.png.")
+            self.assertEqual(code, 1)
+            self.assertIn("omit-file-path: /tmp/icons.png", errors)
+            self.assertIn("Name the panel.", errors)
+            code, _, errors = run(*command, "--check", "Open the panel.")
+            self.assertEqual(code, 0, errors)
+            reader.assert_called_once()
 
     def test_change_add_accepts_a_repeat_after_model_feedback(self) -> None:
         command = ("add", "--production", DOC, "--list", str(self.path), "--image", fixture_image(),

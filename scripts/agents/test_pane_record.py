@@ -426,7 +426,7 @@ class PaneRecordTests(unittest.TestCase):
         self.assertEqual({key: value for key, value in entry.items() if key != "written_at"}, {
             "pane_id": "w1:p2", "session_id": "019b3a40-4250-7000-8000-000000000102", "config_dir": str(self.root / ".claude3"),
             "cwd": "/work/alpha", "name": "alpha", "model": "opus", "remote_control": True,
-            "environment": {"ENABLE_TOOL_SEARCH": "true"},
+            "environment": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", "ENABLE_TOOL_SEARCH": "true"},
             "flags_read": True, "ended": False, "kind": "claude"})
 
     def test_hook_records_the_process_folder_after_a_shell_cd(self) -> None:
@@ -496,9 +496,9 @@ class PaneRecordTests(unittest.TestCase):
             del self.env[key]
         self.assertEqual(self.start("w1:p2", "019b3a40-4250-7000-8000-000000000102").returncode, 0)
         environment = cast(dict[str, str], self.entries()["w1:p2"]["environment"])
-        self.assertEqual(environment, {"ENABLE_TOOL_SEARCH": "true"})
+        self.assertEqual(environment, {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", "ENABLE_TOOL_SEARCH": "true"})
         self.assertEqual(self.start("w1:p2", "different-conversation").returncode, 0)
-        self.assertEqual(self.entries()["w1:p2"]["environment"], {"ENABLE_TOOL_SEARCH": "true"})
+        self.assertEqual(self.entries()["w1:p2"]["environment"], {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", "ENABLE_TOOL_SEARCH": "true"})
 
     def test_resume_projection_uses_current_session_without_rewriting_retained_evidence(self) -> None:
         from scripts.production.staff_test_support import fixture_session, isolated_staff_file, isolated_source_readers, source_environment
@@ -773,11 +773,11 @@ class PaneRecordTests(unittest.TestCase):
             for _compaction in range(2):
                 hook = self.start("w1:p2", "019b3a40-4250-7000-8000-000000000102", source="compact")
                 self.assertEqual(hook.returncode, 0, hook.stderr)
-                self.assertEqual(self.entries()["w1:p2"]["environment"], {"ENABLE_TOOL_SEARCH": "true"})
+                self.assertEqual(self.entries()["w1:p2"]["environment"], {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", "ENABLE_TOOL_SEARCH": "true"})
                 self.assertEqual(self.entries()["w1:p2"]["staff_id"], owner.id)
             hook = self.start("w1:p2", "different-conversation")
             self.assertEqual(hook.returncode, 0, hook.stderr)
-            self.assertEqual(self.entries()["w1:p2"]["environment"], {"ENABLE_TOOL_SEARCH": "true"})
+            self.assertEqual(self.entries()["w1:p2"]["environment"], {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", "ENABLE_TOOL_SEARCH": "true"})
 
     def test_codex_publication_and_label_repair_keep_kind_without_claude_settings(self) -> None:
         from scripts.production import session_staff

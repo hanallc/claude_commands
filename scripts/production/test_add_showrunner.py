@@ -96,6 +96,22 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         self.assertEqual(launch.call_args.args[2], "row-name")
         self.assertNotIn("STAFF_ID", cast(dict[str, str], launch.call_args.args[4]))
 
+    def test_a_resumed_showrunner_keeps_claude_when_the_role_names_codex(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        document = self.root / "demo-production.md"
+        _ = document.write_text("# Demo production\n")
+        owner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
+        models = write_registry(self.root / "models.conf", {"roles": {"showrunner": "codex:gpt-test:high"}})
+        saved = models_registry.LaunchSettings("claude", "saved-model", "low", "")
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}),
+              patch.object(member_launch, "saved_launch_settings", return_value=saved),
+              patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", return_value=
+              herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))) as launch):
+            _ = add_showrunner.launch(read_production("demo"), "", "", owner.current_session,
+                                      self.root, accounts.NamedAccount("claude1", self.root))
+        configured = cast(member_launch.ConfiguredLaunch, launch.call_args.kwargs["configured"])
+        self.assertEqual((configured.account.tool, configured.model, configured.effort), ("claude", "saved-model", "low"))
+
     def test_fresh_showrunner_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
@@ -1387,6 +1403,24 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         (self.state / "live-agents").touch()
         self.refused(self.run_command("kid", "--check"), "a tab named kid is already open in herdr session agents")
         self.assertIn(["--session", "agents", "pane", "list"], self.herdr_calls())
+
+    def test_the_check_before_a_promotion_finds_another_retained_shell_of_the_live_unit(self) -> None:
+        """List 5673: a promotion stopped its unit, then found the shell that a cast had left open."""
+        case = StaffTestCase()
+        case.setUp()
+        try:
+            world = PaneWorld()
+            world.setup(case)
+            unit = fixture_member("unit", name="demo", parent=fixture_member("showrunner", name="parent").id)
+            world.add(unit, "w1:p1")
+            ending = add_showrunner.EndingUnitTab("w1:p1")
+            with patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]):
+                self.assertFalse(add_showrunner.herdr_tab_open("child", ending))
+                world.add(unit, "w1:p2", live=False, label="Test session")
+                world.record(unit, "w1:p2")
+                self.assertTrue(add_showrunner.herdr_tab_open("child", ending))
+        finally:
+            case.doCleanups()
 
     def test_each_refusal_names_its_cause_and_starts_nothing(self) -> None:
         not_a_doc = self.invoke(["--production", "unknown", "--model", "opus", "--effort", "high"])
