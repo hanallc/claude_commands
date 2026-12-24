@@ -3164,6 +3164,7 @@ At the press, the item closes, its row leaves Needs me and the count changes. Th
 Undo brings the row back at once, and the form keeps the words. A failed save also brings the row back. The reason shows above the rows and in the item.
 A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.
 **Ask a question** on a row opens only the question box at that row, with the cursor in the field (List 410).
+The box can open on a kept copy of the detail. The current detail replaces the copy, and the words and the cursor stay.
 The box is the item dialog with the attribute `data-ask-box`. It shows the title of the row, the words field, **Cancel** and **Ask question** of the item form.
 It opens below its link, or above the row if the space below is too small.
 Escape and **Cancel** close the box and keep the words as a draft. The item has no second question form.

@@ -1598,6 +1598,65 @@ window.reloadRetries=async row=>{
                     self.studio_review_check(refresh)
                     self.studio_wait(f"shown(place()) && needsMeCount()==={start}")
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome replaces the detail under the question box.")
+    def test_question_box_keeps_its_words_when_the_current_detail_replaces_a_copy(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        _ = self.enterContext(fsync_skipped())
+        helpers = r"""
+ window.place=()=>row(NUMBER).querySelector('.wait-item');
+ window.askLink=()=>[...place()?.querySelectorAll('a') ?? []].find(link=>link.textContent==='Ask a question');
+ window.box=()=>dialog.querySelector('textarea[data-ask-keep]');
+ window.old=()=>dialog.querySelector('[data-old-detail]');
+ window.posts=0;
+ const read=window.fetch.bind(window),query=url=>new URL(url,location.href).searchParams;
+ const released=new Promise(resolve=>{window.release=resolve;});
+ window.fetch=async(url,options)=>{
+  if(options?.method==='POST' && url===location.pathname) posts++;
+  if(query(url).get('detail')!=='1' || query(url).has('copy')) return read(url,options);
+  await released;
+  return read(url,options);
+ };
+ document.querySelector('#filter-show-needs-me').click();
+"""
+        question = self.studio_team_question()
+        _ = self.add("Publish the report", number=2)
+        _ = self.request(2)
+        items = {2: "words", question.number: "feedback"}
+        self.assertEqual(question.number, 1)
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin):
+            for number, field in items.items():
+                with self.subTest(field=field):
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(f"await openRow(row({number}));")
+                    if field == "words":
+                        _ = the_list.update(MORTY.id, "L2", {"next_step": "The second step."}, source="morty")
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(helpers.replace("NUMBER", str(number)))
+                    self.studio_wait("askLink()?.getClientRects().length")
+                    self.studio_review_check("askLink().click();")
+                    self.studio_wait(f"old() && box()?.name==='{field}' && document.activeElement===box()")
+                    self.studio_review_check(r"""
+ window.first=box();
+ first.value='Which totals?';first.dispatchEvent(new Event('input',{bubbles:true}));first.setSelectionRange(5,5);
+""")
+                    if field == "feedback":
+                        # An answer from a different device takes the question card away.
+                        self.file_team_answer(question)
+                    self.studio_review_check("release();")
+                    self.studio_wait("!old() && box() && box()!==first && document.activeElement===box()")
+                    self.assertEqual(self.studio_evaluate(
+                        "[box().name,box().value,box().selectionStart,box().selectionEnd,document.querySelector('[data-list-review-dialog]').dataset.askBox]"),
+                        ["words", "Which totals?", 5, 5, "ready"])
+                    self.studio_review_check(r"""
+ dialog.querySelector('button[data-ask-keep]').click();
+ check(!dialog.open,'The press closes the box.');
+""")
+                    self.studio_wait("!document.sendActive() && !document.querySelector('[data-send-undo]')")
+                    self.assertEqual(self.studio_evaluate("posts"), 1)
+            for identity in ("L2", question.id):
+                self.assertEqual([asked.words for asked in list_records.load(MORTY.id, identity).questions], ["Which totals?"])
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks simultaneous approvals.")
     def test_approval_forms_share_pending_and_saved_answers(self) -> None:
         for number in range(1, 4):

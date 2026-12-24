@@ -14811,7 +14811,7 @@ function startAskBox({link,question}){
  const {left,bottom}=link.getBoundingClientRect(),{top}=row.getBoundingClientRect();
  // The heading names the item, because the box covers other rows.
  reviewTitle.textContent=row.querySelector('h2')?.textContent.trim() || reviewTitle.textContent;
- askBox={left,top,bottom,question,form:null,observer:new MutationObserver(drawAskBox)};
+ askBox={left,top,bottom,question,form:null,words:null,observer:new MutationObserver(drawAskBox)};
  reviewDialog.dataset.askBox='loading';
  reviewClose.textContent='Cancel';
  askBox.observer.observe(listOverlay,{childList:true,subtree:true,attributes:true,attributeFilter:['data-loaded']});
@@ -14840,11 +14840,14 @@ function drawAskBox(){
  if(!form){
   if(detail.querySelector('[data-list-loading]:not(.record-row-status),[data-loaded="loading"]')) return;
   // Without a question form, the item shows in full.
+  moveAskWords(detail.querySelector('[data-feedback-form] textarea[name="words"]'));
   endAskBox();
   return;
  }
- askBox.form=form;
  const words=form.elements.words ?? form.elements.feedback;
+ moveAskWords(words);
+ askBox.form=form;
+ askBox.words=words;
  const editor=form.querySelector('[data-refusal-editor]');
  if(editor) editor.hidden=false;
  const status=form.querySelector('[data-send-status]') ?? form.closest('[data-studio-question-card]')?.querySelector('[data-send-status]');
@@ -14852,6 +14855,20 @@ function drawAskBox(){
  reviewDialog.dataset.askBox='ready';
  placeAskBox();
  words.focus({preventScroll:true});
+}
+/** Put the words and the cursor of a replaced form in the field of the current detail. */
+function moveAskWords(field){
+ const old=askBox.words;
+ if(!old || !field) return;
+ // A different form can have its own words, and they stay first. It can also have the old words as a draft.
+ let value=field.name===old.name ? old.value : field.value;
+ if(!value.includes(old.value)) value+=(value.trim() ? '\n\n' : '')+old.value;
+ if(field.value!==value){
+  field.value=value;
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+ }
+ const start=value.lastIndexOf(old.value);
+ field.setSelectionRange(start+old.selectionStart,start+old.selectionEnd);
 }
 function endAskBox(){
  if(!askBox) return;
