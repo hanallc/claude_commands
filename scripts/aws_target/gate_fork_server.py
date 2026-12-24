@@ -26,7 +26,6 @@ from typing import TypedDict, cast
 from scripts.aws_target import cloud_gate, gate_fork_waiter
 from scripts.lib import conf
 from scripts.message import send_budget, session_send
-from scripts.production import duty_alert
 
 CONTROLLER_MODULE = 'scripts.aws_target.cloud_gate'
 RESTART_ALERT_KEY = 'fork_server_restart_to'
@@ -74,6 +73,9 @@ def alert_unclean_end(marker: Path) -> None:
         return
     if previous == os.getpid() or Path(f'/proc/{previous}').exists():
         return
+    # Each run keeps the code that this server imports. Only this alert needs the staff code.
+    from scripts.production import duty_alert
+
     try:
         recipient = duty_alert.configured(conf.read('cloud_gate'), RESTART_ALERT_KEY)
         text = recipient.message(f'The AWS gate fork server (pid {previous}) ended with no clean exit and started again. '

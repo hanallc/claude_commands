@@ -11,8 +11,8 @@ import subprocess
 import tempfile
 import time
 import unittest
-from collections.abc import Callable
-from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -1735,6 +1735,267 @@ unit.director=flex
         self.assertEqual((owner.native_session, owner.family, owner.generation), (member.current_session, family, 2))
         self.assertEqual(registry_rows.rows(self.registry.read_text()), original)
 
+    LIVE_PROFILES: ClassVar[dict[staff.NativeFamily, tuple[str, str]]] = {"claude": ("opus", "high"), "codex": ("sol", "high")}
+
+    @contextmanager
+    def live_move_world(self, kind: staff.Kind, family: staff.NativeFamily, *, default: str = ""
+                        ) -> Generator[tuple[test_stop_resume.LiveSwitchWorld, str]]:
+        """Run one live member with its own model row. Give the key of that row too."""
+        with ExitStack() as stack:
+            fixture = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())
+            _ = stack.enter_context(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
+            _ = set_up_fixture(stack.callback, fixture)
+            world = test_stop_resume.LiveSwitchWorld(fixture, kind, family, name=f"l2400-move-{kind}")
+            key = models_registry.resolve_profile_owner(kind, world.member.id, staff.authority_snapshot()).key.removesuffix(".model")
+            roles = {key: f"{family}:{':'.join(self.LIVE_PROFILES[family])}"}
+            if default:
+                roles[kind] = default
+            _ = write_registry(self.registry, {"roles": roles},
+                               base_text=REGISTRY.replace("sol=gpt-6.1-sol", "sol=gpt-6.2-sol") + conf_fixture.APPROVED_MODEL_PROFILES)
+            fixture.select_launch_account("workers", "codex1")
+            fixture.select_launch_account(role_map.member_account_role(moves.member_group(world.member), "claude"), "claude3")
+
+            def capacity(tool: staff.NativeFamily, *_: object) -> accounts.ProfileAccountCapacity:
+                label = world.account(tool).label
+                return accounts.ProfileAccountCapacity(
+                    label, (accounts.PickReason(label, accounts.NoWindow(), accounts.NoWindow(), "ready"),))
+
+            _ = stack.enter_context(patch.object(accounts, "profile_account_capacity", side_effect=capacity))
+            _ = stack.enter_context(world.connected())
+            # These cases prove the switch to Codex, which the commands refuse until the hooks run.
+            _ = stack.enter_context(patch.object(set_model, "_refuse_codex_production"))
+            yield world, key
+
+    def model_row(self, key: str) -> str:
+        return models_registry.parse_registry(self.registry.read_text())["roles"].get(key, "")
+
+    def live_command(self, world: test_stop_resume.LiveSwitchWorld, family: staff.NativeFamily, *, account: bool = True,
+                     remove: bool = False, dry_run: bool = False) -> tuple[int, set_model.ModelPreview, str]:
+        output, errors = io.StringIO(), io.StringIO()
+        model, effort = ("", "") if remove else self.LIVE_PROFILES[family]
+        with redirect_stdout(output), redirect_stderr(errors):
+            code = set_model.run(world.member.kind + "s", model, effort, member=world.member.id,
+                                 account=world.account(family).label if account and not remove else "",
+                                 dry_run=dry_run, remove_override=remove)
+        return code, cast(set_model.ModelPreview, json.loads(output.getvalue())), errors.getvalue()
+
+    def assert_live_launch(self, world: test_stop_resume.LiveSwitchWorld, family: staff.NativeFamily) -> None:
+        launch = world.launches[-1]
+        self.assertEqual((launch.settings.kind, launch.settings.effort, launch.home),
+                         (family, "high", staff.SessionHome(world.account(family).home)))
+        self.assertIn(launch.settings.model, " ".join(launch.arguments))
+
+    def test_one_move_changes_the_model_effort_and_account_of_a_live_member(self) -> None:
+        for kind in staff.LIVE_SWITCH_KINDS:
+            for source in self.LIVE_PROFILES:
+                with self.subTest(kind=kind, source=source), self.live_move_world(kind, source) as (world, key):
+                    other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+                    # The second Move goes the other way.
+                    for family in (other, source):
+                        code, report, _errors = self.live_command(world, family)
+                        self.assertEqual((code, report.get("status")), (0, "confirmed"), report)
+                        world.assert_settled(world.row.current_session, family)
+                        self.assertTrue(self.model_row(key).startswith(f"{family}:{':'.join(self.LIVE_PROFILES[family])}"))
+                        self.assert_live_launch(world, family)
+                        group = role_map.member_account_role(moves.member_group(world.row), family)
+                        pin = moves.member_pin(world.member.id, group, test_member=False)
+                        assert not isinstance(pin, moves.FollowMemberGroup), pin
+                        self.assertEqual(pin.label, world.account(family).label)
+                    self.assertEqual((world.row.id, world.row.name, world.row.parent),
+                                     (world.member.id, world.member.name, world.member.parent))
+                    self.assertEqual(len(world.launches), 2)
+
+    def test_a_model_and_account_command_keeps_the_same_program_and_conversation(self) -> None:
+        from scripts.agents import stop_results
+
+        ready = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        for kind in staff.LIVE_SWITCH_KINDS:
+            with self.subTest(kind=kind), self.live_move_world(kind, "claude") as (world, key):
+                selected = ["claude3"]
+
+                def proof(*_: object) -> set_model.SessionResult:
+                    return set_model.SessionResult(set_model.SessionState.CONFIRMED, account=selected[-1])
+
+                def move(row: staff.StaffRow, _record: staff.StaffSnapshot, account: str, *_: object) -> stop_results.ClaudeUp:
+                    selected.append(account)
+                    return stop_results.ClaudeUp(row.current_session, "w1:p1", account)
+
+                output = io.StringIO()
+                destination = accounts.NamedAccount("claude2", world.case.root / ".claude2")
+                with (patch.object(accounts, "profile_account_capacity",
+                                   return_value=accounts.ProfileAccountCapacity("claude2", (ready,))),
+                      patch.object(accounts, "check_profile_switch_account", return_value=destination),
+                      patch.object(accounts, "move_profile_account", side_effect=move),
+                      patch.object(set_model, "_profile_account_proof", side_effect=proof),
+                      patch.object(set_model, "_checks", return_value=set_model.ScreenChecks(0, 30)),
+                      patch.object(set_model, "_update_sessions", return_value={
+                          world.member.id: set_model.SessionResult(set_model.SessionState.CONFIRMED)}),
+                      redirect_stdout(output)):
+                    code = set_model.run(kind + "s", "fable", "high", member=world.member.id, account="claude2")
+                report = cast(set_model.ModelPreview, json.loads(output.getvalue()))
+                self.assertEqual((code, report.get("status"), report.get("observed_account")), (0, "confirmed", "claude2"), report)
+                self.assertEqual(self.model_row(key), "claude:fable:high")
+                self.assertEqual((selected, world.launches, world.stopped), (["claude3", "claude2"], [], []))
+                self.assertEqual(world.row.current_session, world.member.current_session)
+
+    def test_remove_moves_a_live_member_to_the_program_of_its_default(self) -> None:
+        for kind in staff.LIVE_SWITCH_KINDS:
+            for source in self.LIVE_PROFILES:
+                other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+                default = f"{other}:{':'.join(self.LIVE_PROFILES[other])}"
+                with (self.subTest(kind=kind, source=source),
+                      self.live_move_world(kind, source, default=default) as (world, key)):
+                    _code, preview, errors = self.live_command(world, other, remove=True, dry_run=True)
+                    self.assertIn("A new conversation starts. It reads the old conversation first.", errors.splitlines())
+                    self.assertEqual(preview["account"], world.account(other).label)
+                    self.assertEqual(world.launches, [])
+                    code, report, _errors = self.live_command(world, other, remove=True)
+                    self.assertEqual((code, report.get("status")), (0, "confirmed"), report)
+                    world.assert_settled(world.row.current_session, other)
+                    self.assertNotEqual(world.row.current_session, world.member.current_session)
+                    self.assertEqual(self.model_row(key), "")
+                    self.assert_live_launch(world, other)
+
+    def test_remove_with_the_same_program_keeps_the_live_conversation(self) -> None:
+        for kind in staff.LIVE_SWITCH_KINDS:
+            with (self.subTest(kind=kind), self.live_move_world(kind, "claude", default="claude:fable:medium") as (world, _key),
+                  patch.object(set_model, "_apply_prepared_profile", return_value=0) as apply):
+                _code, preview, errors = self.live_command(world, "claude", remove=True, dry_run=True)
+                self.assertEqual((preview["profile"]["family"], preview["profile"]["model"]), ("claude", "fable"))
+                self.assertNotIn("A new conversation starts", errors)
+                self.assertEqual(set_model.run(kind + "s", "", "", member=world.member.id, remove_override=True), 0)
+                apply.assert_called_once()
+                self.assertEqual((world.launches, world.stopped), ([], []))
+                self.assertEqual(world.row, world.member)
+
+    def test_the_same_command_continues_an_open_live_move(self) -> None:
+        for kind in staff.LIVE_SWITCH_KINDS:
+            with self.subTest(kind=kind):
+                self.check_open_live_move(kind, remove=False)
+
+    def test_the_same_command_continues_an_open_live_remove(self) -> None:
+        self.check_open_live_move("unit", remove=True)
+
+    def check_open_live_move(self, kind: staff.Kind, *, remove: bool) -> None:
+        with self.live_move_world(kind, "claude", default="codex:sol:high" if remove else "") as (world, key):
+            before = self.model_row(key)
+            world.refuse_start |= {"claude", "codex"}
+            code, report, _errors = self.live_command(world, "codex", remove=remove)
+            self.assertEqual((code, report.get("status")), (1, "pending"), report)
+            self.assertIsInstance(world.claim, moves.MemberMoveClaim)
+            world.refuse_start.clear()
+            code, second, _errors = self.live_command(world, "codex", remove=remove)
+            self.assertEqual((code, second.get("status"), second.get("operation_id")),
+                             (1, "rolled back", report.get("operation_id")), second)
+            world.assert_settled(world.member.current_session, "claude")
+            self.assertEqual(self.model_row(key), before)
+            code, third, _errors = self.live_command(world, "codex", remove=remove)
+            self.assertEqual((code, third.get("status")), (0, "confirmed"), third)
+            world.assert_settled(world.row.current_session, "codex")
+
+    def test_a_stopped_live_move_continues_after_the_new_session_is_published(self) -> None:
+        for source in self.LIVE_PROFILES:
+            other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+            with (self.subTest(source=source), self.live_move_world("unit", source) as (world, _key)):
+                with (patch.object(staff, "end_live_switch", side_effect=SystemExit("Fixture stop.")),
+                      self.assertRaisesRegex(SystemExit, "Fixture stop")):
+                    _ = self.live_command(world, other)
+                code, report, _errors = self.live_command(world, other)
+                self.assertEqual((code, report.get("status")), (0, "confirmed"), report)
+                world.assert_settled(world.row.current_session, other)
+                self.assertEqual(len(world.launches), 1)
+
+    def test_a_paused_live_member_saves_its_model_row_and_account(self) -> None:
+        for kind in staff.LIVE_SWITCH_KINDS:
+            for source in self.LIVE_PROFILES:
+                other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+                with self.subTest(kind=kind, source=source), self.live_move_world(kind, source) as (world, key):
+                    world.end_session()
+                    _ = staff.pause(str(world.member.id), "fixture", keep_workers=True)
+                    code, report, _errors = self.live_command(world, other)
+                    self.assertEqual((code, report.get("status")), (0, "scheduled"), report)
+                    self.assertTrue(self.model_row(key).startswith(other + ":"))
+                    group = role_map.member_account_role(moves.member_group(world.row), other)
+                    pin = moves.member_pin(world.member.id, group, test_member=False)
+                    assert not isinstance(pin, moves.FollowMemberGroup), pin
+                    self.assertEqual(pin.label, world.account(other).label)
+                    self.assertEqual((world.launches, world.stopped), ([], []))
+                    self.assertEqual(world.row.current_session, world.member.current_session)
+
+    def test_a_repeat_for_a_paused_live_member_keeps_the_first_model_row(self) -> None:
+        for source in self.LIVE_PROFILES:
+            other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+            source_settings = models_registry.LaunchSettings(source, *self.LIVE_PROFILES[source], "")
+            with (self.subTest(source=source), self.live_move_world("unit", source) as (world, key),
+                  patch.object(member_launch, "saved_launch_settings", return_value=source_settings)):
+                before = self.model_row(key)
+                world.end_session()
+                _ = staff.pause(str(world.member.id), "fixture", keep_workers=True)
+                with (patch.object(moves, "pin_member", side_effect=SystemExit("Fixture stop.")),
+                      self.assertRaisesRegex(SystemExit, "Fixture stop")):
+                    _ = self.live_command(world, other)
+                self.assertTrue(self.model_row(key).startswith(other + ":"))
+                for _attempt in range(2):
+                    code, report, _errors = self.live_command(world, other)
+                    self.assertEqual((code, report.get("status")), (0, "scheduled"), report)
+                world.refuse_start.add(other)
+                with redirect_stderr(io.StringIO()):
+                    _ = stop_resume.resume(str(world.member.id))
+                self.assertEqual(self.model_row(key), before)
+                world.assert_settled(world.member.current_session, source)
+
+    def test_a_pause_during_a_live_move_names_the_command_that_finishes_it(self) -> None:
+        with self.live_move_world("unit", "claude") as (world, _key):
+            with (patch.object(restart, "start_profile_destination", side_effect=ValueError("Fixture start is unknown.")),
+                  self.subTest(step="open")):
+                code, report, _errors = self.live_command(world, "codex")
+                self.assertEqual((code, report.get("status")), (1, "pending"), report)
+            _ = staff.pause(str(world.member.id), "fixture", keep_workers=True)
+            code, report, _errors = self.live_command(world, "codex")
+            text = report.get("reason", "")
+            self.assertEqual((code, text), (1, "the member paused during the switch. To finish the move, "
+                                               + f"run `agents resume {world.member.name}`."))
+            options = shutdown._parse_command(shlex.split(text.split("`")[1])[1:])  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(options.command, "resume")
+
+    def test_a_confirmed_live_move_reports_the_note_of_the_switch(self) -> None:
+        with self.live_move_world("unit", "claude") as (world, _key):
+            note = "cannot read the unread messages of the old session: Fixture refusal."
+            with patch.object(stop_resume, "switch_profile", return_value=stop_resume.ProfileSwitchConfirmed(world.member, note)):
+                code, report, _errors = self.live_command(world, "codex")
+            self.assertEqual((code, report.get("status"), report.get("reason")), (0, "confirmed", note))
+
+    def test_a_live_move_uses_the_saved_launch_when_no_row_has_its_program(self) -> None:
+        saved = models_registry.LaunchSettings("codex", "gpt-6.2-sol", "medium", "")
+        with (self.live_move_world("unit", "codex") as (world, key),
+              patch.object(member_launch, "saved_launch_settings", return_value=saved)):
+            text = registry_rows.replay(self.registry.read_text(), [registry_rows.RowChange("roles", key, "")], False)
+            _ = self.registry.write_text(text)
+            _code, preview, _errors = self.live_command(world, "claude", dry_run=True)
+            self.assertEqual(preview["actual_profile"], {"family": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
+            code, report, _errors = self.live_command(world, "claude")
+            self.assertEqual((code, report.get("status")), (0, "confirmed"), report)
+
+    def test_a_live_member_cannot_schedule_a_move(self) -> None:
+        for kind in staff.LIVE_SWITCH_KINDS:
+            with self.subTest(kind=kind), self.live_move_world(kind, "claude") as (world, _key):
+                for target in (moves.ProfileMoveTarget("sol", "high", "codex1"), moves.ProfileMoveTarget(account="claude3")):
+                    with self.assertRaisesRegex(ValueError, "^Only test members can schedule a move\\.$"):
+                        _ = accounts.preview_move(moves.ProfileMoveScope(kind, world.member.id), target, uuid4().hex, scheduled=True)
+
+    def test_a_live_move_names_an_account_without_capacity(self) -> None:
+        with (self.live_move_world("producer", "claude") as (world, _key),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ()))):
+            _code, preview, _errors = self.live_command(world, "codex", dry_run=True)
+            with self.assertRaises(ValueError) as refused:
+                _ = self.live_command(world, "codex")
+        text = preview["reason"]
+        self.assertEqual(str(refused.exception), text)
+        self.assertEqual(text, f"codex1: no capacity for {preview['profile']['model']}. To see the accounts, run `agents status`. "
+                               + "Then move again with a different account.")
+        options = shutdown._parse_command(shlex.split(text.split("`")[1])[1:])  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(options.command, "status")
+
     def test_a_claude_switch_start_finds_the_worker_in_a_folder_of_its_unit(self) -> None:
         start_agent = herdr.Herdr.start_agent  # The client of the fixture replaces it.
         stack = self.enterContext(ExitStack())
@@ -2003,7 +2264,7 @@ unit.director=flex
             else:
                 self.assertNotEqual(refused.exit_code, 0, refused.report)
                 reason = refused.report.get("reason", "")
-            self.assertIn("the member has an admitted move", reason)
+            self.assertIn("is still open. To finish it, run `agents ", reason)
             self.assertEqual(moves.read_member_move_claims(worker.id), claims)
             self.assertEqual(stop_resume.ProfileSwitchJournal.read(path, worker), journal)
             self.assertEqual(stopped, [worker.current_session])
@@ -2437,7 +2698,7 @@ unit.director=flex
                 self.assertEqual((pending.exit_code, pending.report.get("status")), (1, "pending"), pending.report)
                 outcomes = {item["owner"]: item for item in pending.report.get("members", [])}
                 self.assertEqual([outcomes[row.id]["status"] for row in workers], ["confirmed", "confirmed", "pending"])
-                self.assertIn("the member has an admitted move", outcomes[workers[2].id]["reason"])
+                self.assertIn("is still open. To finish it, run `agents ", outcomes[workers[2].id]["reason"])
                 self.assertEqual(imports, [row.id for row in workers[:2]])
                 self.assertEqual(resumed, imports)
                 finish.assert_not_called()
@@ -2512,6 +2773,10 @@ unit.director=flex
                 self.assertEqual(claim.request.operation, pending.report.get("operation_id"))
             self.assertIsInstance(staff.resolve_owner(staff.snapshot(), workers[1].id), staff.OwnerFenced)
             refused = False
+            with redirect_stdout(io.StringIO()):
+                code = set_model.run(scope.role, target.model, target.effort, account=target.account, request_id=request,
+                                     preview_id=preview["preview_id"])
+            self.assertEqual(code, 0)
             confirmed = submit()
             self.assertEqual((confirmed.exit_code, confirmed.report.get("status")), (0, "confirmed"), confirmed.report)
             self.assertEqual(confirmed.report.get("operation_id"), pending.report.get("operation_id"))
@@ -2540,6 +2805,19 @@ unit.director=flex
                                          for row, _ in panes[:2]])
         settings = models_registry.launch_settings("direct", "impl")
         self.assertEqual((settings.kind, settings.model, settings.effort), ("codex", "gpt-6.2-sol", "high"))
+
+    def test_a_live_unit_or_showrunner_cannot_move_to_codex(self) -> None:
+        for kind in ("unit", "showrunner"):
+            with self.subTest(kind=kind):
+                parent = self.member("parent", "showrunner")
+                row = self.row(kind, FakePane("claude", "Fixture history"), member=replace(
+                    self.member(kind, kind), parent=staff.ReportsTo(parent.id) if kind == "unit" else staff.StaffRoot()))
+                before = self.registry.read_text()
+                code, _output, error = self.invoke(kind + "s", "sol", "high", "--member", row[0].id,
+                                                   panes=(row,), absent=(parent,))
+                self.assertEqual(code, 2)
+                self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
+                self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
 
     def test_f007_update_live_codex_showrunners(self) -> None:
         with patch.object(state_backup_peer, "restore_for_switch", side_effect=AssertionError("Restored a live role.")):

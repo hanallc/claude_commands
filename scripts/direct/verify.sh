@@ -3274,6 +3274,8 @@ LINT_FIX_INCOMPLETE=0
 # The machine where a held clippy failed; only a pass there clears the failure.
 LINT_HELD_CLIPPY_TARGET=""
 LINT_USED_REMOTE_MEND=0
+# The remote target where the last clippy judgment passed; empty for natedev.
+LINT_CLIPPY_HOST=""
 LINT_USED_DUAL_JUDGMENT=0
 LINT_NATEDEV_FOLLOWUP_STATUS=0
 PLACEMENT_FAILED=0
@@ -4075,6 +4077,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ( "$result_word" == passed || "$result_word" == failed ) ]]; then
         LINT_USED_REMOTE_MEND=1
     fi
+    if [[ "$CMD" == lint && "${HANA_GPU_LOCAL_LINT:-0}" == 0 && "$MAC_VERB" == clippy && "$result_word" == passed ]]; then
+        LINT_CLIPPY_HOST=$selected_target
+    fi
     BUILDLOG_MAC="$result_word"
     BUILDLOG_MAC_REASON="$result_reason"
     BUILDLOG_MAC_S="$result_seconds"
@@ -4444,6 +4449,7 @@ route_compiling_step() {
         shift || true
         if [[ "$MAC_VERB" == mend && "${LINT_MAC_FIX:-0}" == 1 ]]; then MAC_VERB=mend-fix
         elif [[ "$MAC_VERB" == mend ]]; then MAC_VERB=mend-check; fi
+        if [[ "$MAC_VERB" == clippy ]]; then LINT_CLIPPY_HOST=""; fi
         if [[ "$command" != cargo || ( "$MAC_VERB" != check && "$MAC_VERB" != doc && "$MAC_VERB" != clippy && "$MAC_VERB" != mend-check && "$MAC_VERB" != mend-fix && "$MAC_VERB" != build && "$MAC_VERB" != nextest ) ]]; then
             build_check_stop 2 'cannot route this compiling step to the Mac'
             return 2
@@ -5742,7 +5748,7 @@ cache_lookup() {
             esac
         done <<< "$record_text"
         if [[ "$kind" == pass ]]; then
-            # Pass records must match the requested host. A natedev test record has no host line.
+            # Pass records must match the requested host. A natedev record has no host line.
             if [[ ( ( "$LOCAL_ONLY" == 1 || -n "${LOCAL_FACT:-}" ) && -n "$host" ) || ( "$MAC_ONLY" == 1 && "$host" != mac ) ]]; then
                 continue
             fi
@@ -5796,10 +5802,11 @@ build_seconds() {
 # Records a pass, or a lint failure, under the tree its verdict was judged on
 # (VERDICT_KEY; lint's rewrites are part of it), before the token is released
 # so a peer queued on the same call finds it. A record replaces the other kind
-# on the same tree. The third word names the remote target of a test pass
-# (`host=<target>`). A natedev-pinned call reuses no remote test pass, and a Mac
-# call reuses only a Mac pass. Fails when there is nothing to record,
-# or when the tree has changed since that verdict.
+# on the same tree. The third word names the remote target of a test pass, or of
+# the clippy judgment of a lint pass (`host=<target>`). A natedev-pinned call
+# reuses no remote pass. A Mac test call reuses only a Mac pass; a Mac lint call
+# reuses no record. Fails when there is nothing to record, or when the tree has
+# changed since that verdict.
 # The time in the user's zone setting, with its label; UTC (labeled) when the setting cannot be read.
 user_clock() {
     TZ="$("$PY" -S "$(dirname "${VERIFY_ENTRY_SCRIPT:-${BASH_SOURCE[0]}}")/../lib/user_zone.py" 2>/dev/null)" date '+%Y-%m-%d %H:%M:%S %Z'
@@ -5890,7 +5897,7 @@ lint_failure_is_the_tree() {
 # Logs the finished run and records a pass or a lint failure. Runs once:
 # INT/TERM and then EXIT both reach it.
 finish_run() {
-    local status=$1 outcome=failed wall build repeat kind="" code="${EXIT_STATUS}"
+    local status=$1 outcome=failed wall build repeat kind="" host="" code="${EXIT_STATUS}"
     [[ -n "${RUN_LOG}" ]] || return 0
     # Admission only prepares a request. It supplies no test result.
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
@@ -5905,13 +5912,13 @@ finish_run() {
         repeat=0
     fi
     case "${status}" in
-        completed) outcome=ran kind=pass ;;
+        completed) outcome=ran kind=pass host=${LINT_CLIPPY_HOST:-} ;;
         interrupted) outcome=interrupted ;;
         cancelled) outcome=cancelled ;;
         error) lint_failure_is_the_tree && kind=fail ;;
     esac
     note_event "${outcome}" "${RUN_STARTED}" "${wall}" "${build:-0}" 0 "${code}"
-    if [[ -z "${kind}" || -z "${CACHE_DIR}" ]] || ! cache_record "${kind}" "${repeat}"; then
+    if [[ -z "${kind}" || -z "${CACHE_DIR}" ]] || ! cache_record "${kind}" "${repeat}" "${host}"; then
         rm -f "${RUN_LOG}"
     fi
     RUN_LOG=""

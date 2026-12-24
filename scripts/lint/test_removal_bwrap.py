@@ -67,10 +67,10 @@ from scripts.disks import cleanup_old_folders as cleanup
 
 def fake_ssh(args):
     assert args[:4] == ("ssh", "-o", "BatchMode=yes", "mac"), args
-    assert args[-1].endswith(" --json"), args
+    assert args[-1].splitlines()[1].endswith(" --json"), args
     assert (Path.home() / "rust/hanadocs/payload").read_text() == "keep this content\\n"
     mac = cleanup.HostList(cleanup.Machine.MAC, ()).record()
-    return subprocess.CompletedProcess(args, 0, json.dumps(mac), "")
+    return subprocess.CompletedProcess(args, 0, json.dumps(mac) + "\\n\\nrc=0\\n", "")
 
 cleanup.PROC_ROOT = proc
 raise SystemExit(cleanup.run_cli(arguments, run_ssh=fake_ssh))

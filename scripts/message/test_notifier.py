@@ -1032,6 +1032,17 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
         _ = self.successful("tick", now=MINUTE + 120)
         self.assertEqual(self.wait_for_text(output, "runrun"), "runrun")
 
+    def test_a_marked_line_of_a_run_stays_in_the_fire_log(self) -> None:
+        job = self.root / "job"
+        _ = job.write_text("#!/bin/sh\necho 'plain line'\necho 'fire-log: unit-one: not refused: a | b' >&2\n")
+        job.chmod(0o755)
+        _ = self.successful("new", "example", "--every", "1", "--run", str(job))
+        _ = self.successful("tick", now=MINUTE + 60)
+        _ = self.wait_for_text(self.state_dir / "example" / "fire.log", "run result exit 0")
+        self.assertEqual([line.split(" | ", 1)[-1] for line in self.lines()],
+                         ["unit-one: not refused: a | b", "run result exit 0"])
+        self.assertEqual(self.run_cli("health", "example", now=MINUTE + 60).returncode, 0)
+
     def test_health_fails_after_one_run_timeout(self) -> None:
         slow = self.root / "slow-run"
         blocked = self.root / "run-blocked"

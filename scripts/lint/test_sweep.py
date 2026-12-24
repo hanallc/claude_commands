@@ -53,6 +53,7 @@ from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
 from scripts.lib.process_supervisor import launch
+from scripts.lib.removal_bwrap_test_support import proved_build_output
 from scripts.lib.sizes import MIB, gib
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.mac_test import claim_state, floor_claims, mac_test
@@ -192,6 +193,7 @@ def setUpModule() -> None:
     }))
     # These tests check the removal checks after nate's approval; test_removal_approval checks the approval.
     _ = unittest.enterModuleContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
+    _ = unittest.enterModuleContext(proved_build_output())
 
 
 @contextmanager

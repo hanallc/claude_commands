@@ -554,6 +554,7 @@ class GateFolderGuardTests(unittest.TestCase):
 
     def _remove_finished_build_output(self) -> None:
         from scripts.lib import finished_output
+        from scripts.lib.removal_bwrap_test_support import proved_build_output
         from scripts.lint import sweep
         from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
@@ -579,6 +580,7 @@ class GateFolderGuardTests(unittest.TestCase):
                   mock.patch.object(sweep, "form_folder_use", return_value=""),
                   mock.patch.object(sweep, "record_target_deletes"),
                   mock.patch.object(removal_approval, "approval_fault", return_value=""),
+                  proved_build_output(),
                   mock.patch.object(finished_output, "record_sweep_removal", return_value=True)):
                 guard = removal_guard.read(build_top=build, names=names)
                 with guard.check(output) as checked:
@@ -855,6 +857,13 @@ class GateModuleOwnerTests(unittest.TestCase):
             self.assertEqual(environment["SHOWRUNNER_STATE_DIR"], str(root / "showrunner-state"))
             self.assertEqual(environment["SESSION_TEMP_ROOT"], str(root / "session"))
             self.assertFalse((root / "showrunner-state").exists())
+
+    def test_a_module_reads_the_settings_of_the_checkout_unless_the_caller_selects_a_folder(self) -> None:
+        checkout = str(Path(gate.__file__).resolve().parents[2] / "config")
+        for caller, folder in (({}, checkout), ({"CONF_DIR": "/fixture/config"}, "/fixture/config")):
+            with self.subTest(caller=caller), tempfile.TemporaryDirectory() as temporary:
+                environment = gate.test_module_environment(Path(temporary), {"PATH": os.defpath, **caller})
+                self.assertEqual(environment["CONF_DIR"], folder)
 
     def test_a_module_uses_its_own_run_folder_and_state(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

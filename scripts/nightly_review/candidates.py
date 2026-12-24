@@ -408,12 +408,13 @@ def record(report: Path) -> int:
         for index, candidate in enumerate(entries_to_save):
             if candidate.head in recorded or _recorded_index(candidate, known) is not None:
                 continue
-            console_text.require((candidate.title, candidate.scope, candidate.gain_text),
-                                 "efficiency candidate")
             key = console_text.draft_key("nightly-candidate", str(ledger.resolve()), str(report.resolve()), str(index))
             draft = f"{candidate.scope}\n\n{candidate.gain_text}".strip()
-            outcome = console_text.check(draft, "efficiency candidate", key=key, title=candidate.title)
-            if reason := console_text.refusal_reason(outcome, "efficiency candidate"):
+            # The check of the draft counts only the sentences of the scope.
+            gain = console_text.fast_refusal(candidate.gain_text, "efficiency candidate")
+            outcome = console_text.check(draft, "efficiency candidate", key=key, title=candidate.title,
+                                         caller_refused=bool(gain))
+            if reason := "\n".join(filter(None, (console_text.refusal_reason(outcome, "efficiency candidate"), gain))):
                 reasons.append(f"{candidate.title}: {reason}")
             else:
                 reviewed.append((candidate._replace(by=by), key))

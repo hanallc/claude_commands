@@ -6,12 +6,14 @@ import json
 import os
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable
-from contextlib import chdir, redirect_stderr
+from contextlib import chdir, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,13 +24,25 @@ from scripts.berth import work_name
 from scripts.direct import phase_reservation
 from scripts.direct.test_phase_reservation import isolate_fixture_git
 from scripts.hooks import berth_edit_check
-from scripts.lib import unit_runs
+from scripts.lib import berth_bound, hook_limit, unit_runs
 from scripts.lib.git_test_support import commit_repository
 from scripts.production import staff
 
 
 class _Decide(Protocol):
     def __call__(self, raw: str, *, claude: bool) -> int: ...
+
+
+def wait_for_the_limit(*_arguments: object, **_options: object) -> berth_edit_check.EditCheck:
+    """Do not answer, so the time limit of the hook ends this check."""
+    time.sleep(600)
+    raise AssertionError("no time limit ended this check")
+
+
+def slow_check(*_arguments: object, **_options: object) -> berth_edit_check.EditCheck:
+    """Allow the edit after a short wait."""
+    time.sleep(0.5)
+    return berth_edit_check.EditCheck()
 
 
 @final
@@ -42,6 +56,7 @@ class ClaudeBerthTests(unittest.TestCase):
     protected_tip = ""
     board_status = ""
     native_status = 0
+    native_waits = False
     fail_all_calls = False
     fail_after_release = False
     release_failure: tuple[str, str] | OSError | subprocess.TimeoutExpired | None = None
@@ -78,6 +93,8 @@ class ClaudeBerthTests(unittest.TestCase):
             if self.fail_all_calls and isinstance(self.release_failure, Exception):
                 raise self.release_failure
             if command[1] == "hook":
+                if self.native_waits:
+                    time.sleep(600)
                 return subprocess.CompletedProcess(command, self.native_status, "", "")
             acquired = {"reservation_id": "r1", "coordination_run_id": "c1", "phase_start_head": self.head,
                         "session_mapping_publication": {"status": "published"}}
@@ -187,10 +204,89 @@ class ClaudeBerthTests(unittest.TestCase):
               mock.patch("sys.stdin", io.StringIO(self.payload())),
               mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "1"}),
               mock.patch.object(berth_edit_check, "check_edit", side_effect=RuntimeError("fixture error")),
+              mock.patch.object(hook_limit, "process_age", return_value=0.0),
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(main(), 2)
         self.assertIn("fixture error", errors.getvalue())
         self.assertEqual(self.calls, [])
+
+    def refusal(self, payload: str) -> str:
+        """Run the hook for Claude and return the reason of its one answer, a refusal."""
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.decide(payload, claude=True), 0)
+        answer = cast(dict[str, dict[str, str]], json.loads(output.getvalue()))["hookSpecificOutput"]
+        self.assertEqual(answer["permissionDecision"], "deny")
+        return answer["permissionDecisionReason"]
+
+    def test_a_check_that_does_not_finish_refuses_the_claude_edit(self) -> None:
+        # List 6170: Claude allows an edit when its hook does not end in time.
+        self.native_waits = True
+        with mock.patch.object(berth_bound, "CLAUDE_EDIT_SECONDS", 1):
+            self.assertIn("did not finish in 1 seconds", self.refusal(self.payload("producer-session")))
+            with mock.patch.object(berth_edit_check, "check_edit", wait_for_the_limit):
+                self.assertIn("did not finish in 1 seconds", self.refusal(self.payload()))
+
+    def test_codex_and_claude_have_their_own_limit_that_counts_a_slow_start(self) -> None:
+        self.assertGreater(hook_limit.process_age(), 0)
+        hook = Path(__file__).with_name("pre-tool-use-berth.py")
+        main = cast(Callable[[], int], runpy.run_path(str(hook))["main"])
+
+        def answer(age: float, *arguments: str) -> str:
+            with (mock.patch("sys.argv", [str(hook), *arguments]), mock.patch("sys.stdin", io.StringIO(self.payload())),
+                  mock.patch.object(hook_limit, "process_age", return_value=age),
+                  mock.patch.object(berth_edit_check, "check_edit", slow_check),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(main(), 0)
+            return output.getvalue()
+
+        # Codex ends its hook after 30 seconds. Claude waits, so the same slow check can finish there.
+        self.assertIn("did not finish in 25 seconds", answer(26))
+        self.assertEqual(answer(26, "--claude"), "")
+        self.assertIn("did not finish in 90 seconds", answer(91, "--claude"))
+
+    def test_a_cleanup_that_drops_the_alarm_does_not_stop_the_time_limit(self) -> None:
+        with self.assertRaises(hook_limit.OutOfTime), hook_limit.time_limit(time.monotonic()):
+            with suppress(hook_limit.OutOfTime):
+                time.sleep(600)
+            time.sleep(600)
+
+    def test_a_fault_in_the_time_limit_stops_no_edit(self) -> None:
+        with (mock.patch.dict(sys.modules, {"scripts.lib.hook_limit": None}), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual([call[0][0] for call in self.calls], ["claim", "check"])
+
+    def test_no_cargo_berth_command_of_a_claude_edit_makes_a_network_read(self) -> None:
+        # List 5687: the calls get the environment of this process, or a copy of it.
+        hook = Path(__file__).with_name("pre-tool-use-berth.py")
+        _ = os.environ.pop("CARGO_BERTH_NO_REMOTE_READ", None)
+        run, seen = subprocess.run, list[tuple[str, str | None]]()
+
+        def read(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[0] == "cargo-berth":
+                environment = cast(dict[str, str], options.get("env") or os.environ)
+                seen.append((command[1], environment.get("CARGO_BERTH_NO_REMOTE_READ")))
+            return cast(Callable[..., subprocess.CompletedProcess[str]], run)(command, **options)
+
+        for session in ("fixture-session", "producer-session"):
+            main = cast(Callable[[], int], runpy.run_path(str(hook))["main"])
+            with (mock.patch("sys.argv", [str(hook), "--claude"]), mock.patch("sys.stdin", io.StringIO(self.payload(session))),
+                  mock.patch.object(subprocess, "run", side_effect=read), redirect_stdout(io.StringIO())):
+                self.assertEqual(main(), 0)
+        self.assertEqual(seen, [("claim", "1"), ("check", "1"), ("hook", "1")])
+
+    def test_a_check_with_no_alarm_has_no_limit(self) -> None:
+        # List 6170: the check must also run when the system refuses the handler or the timer.
+        before = signal.getsignal(signal.SIGALRM)
+        for name in ("signal", "setitimer"):
+            with self.subTest(name=name):
+                self.calls.clear()
+                with (redirect_stdout(io.StringIO()) as output,
+                      mock.patch.object(signal, name, side_effect=ValueError("fixture"))):
+                    self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(self.calls[-1][0][0], "check")
+                self.assertEqual(signal.getsignal(signal.SIGALRM), before)
 
     def test_a_producer_uses_the_native_hook_after_an_import_or_staff_error(self) -> None:
         self.native_status = 7

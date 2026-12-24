@@ -226,12 +226,16 @@ class ImageCaption:
         return "\n".join((self.title, *(f"Look for: {line}" for line in self.look_for)))
 
 
-def _caption_fields(title: str, look_for: tuple[str, ...], limit: int) -> ImageCaption:
+def _title_limit_finding(title: str, limit: int) -> str:
+    if len(title) <= limit:
+        return ""
+    return f"--title has {len(title)} characters. The limit is {limit}. Put the details in --look-for lines."
+
+
+def _caption_fields(title: str, look_for: tuple[str, ...]) -> ImageCaption:
     title = title.strip()
     if title.splitlines() != [title]:
         raise ValueError("The image title must be one nonempty line.")
-    if len(title) > limit:
-        raise ValueError(f"--title has {len(title)} characters. The limit is {limit}. Put the details in --look-for lines.")
     lines = tuple(line.strip() for line in look_for)
     if any(line.splitlines() != [line] for line in lines):
         raise ValueError("Each --look-for value must be one nonempty line.")
@@ -244,7 +248,9 @@ def _prepare_caption_rewrite(draft: ConsoleDraft, limit: int, extra: str) -> Con
     title, *lines = draft.text.removesuffix(extra).splitlines()
     if any(not line.startswith("Look for:") for line in lines):
         raise ValueError("The caption needs a title and Look for lines.")
-    caption = _caption_fields(title, tuple(line.removeprefix("Look for:") for line in lines), limit)
+    caption = _caption_fields(title, tuple(line.removeprefix("Look for:") for line in lines))
+    if finding := _title_limit_finding(caption.title, limit):
+        raise ValueError(finding)
     return ConsoleDraft(caption.text + extra)
 
 
@@ -258,7 +264,7 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
     A sequence names every image in order, and image is its first image.
     """
     limit = conf.read("review_links").whole("max_chars.image_title")
-    caption = _caption_fields(title, look_for, limit)
+    caption = _caption_fields(title, look_for)
     if staff.snapshot().by_id(owner) is None:
         raise ValueError(f"no staff record for owner {owner}")
     if two_halves and (before is not None or sequence):
@@ -290,6 +296,7 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
                 lines.append(f"{field.capitalize()}: {answer}")
     extra = "".join(f"\n{line}" for line in lines)
     console_text.require(caption.text + extra, "image caption", identity=key, caption_layout=layout, list_item=list_item,
+                         caller_findings=_title_limit_finding(caption.title, limit),
                          prepare_rewrite=lambda draft: _prepare_caption_rewrite(draft, limit, extra))
     with record_store.list_destination_lock() if list_item is not None else nullcontext():
         keeper = the_list.image_list_keeper(list_item) if list_item is not None else None

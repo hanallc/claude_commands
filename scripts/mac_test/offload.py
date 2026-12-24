@@ -136,7 +136,7 @@ class TreeCopyFailed:
 
 
 def read_tree_key(directory: Path) -> TreeKey:
-    key = treekey.read_tree_key(str(directory))
+    key = treekey.read_source_key(directory)
     return UnavailableTreeKey(key.reason) if isinstance(key, treekey.KeyUnread) else KnownTreeKey(key)
 
 
