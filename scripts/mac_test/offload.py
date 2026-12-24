@@ -1474,6 +1474,14 @@ class LegacyMirrorBusyRefusal:
 
 
 @dataclass(frozen=True)
+class UnresolvedSlotStartup:
+    """No code makes this value.
+
+    A build_targets process that started before the update still reads the name when it imports this module late.
+    """
+
+
+@dataclass(frozen=True)
 class CleanupAfterVerdict:
     """Start the cleanup deadline when the command sends its verdict."""
 
@@ -2667,8 +2675,7 @@ def read_claim_refusal(result: CommandOutput) -> MacClaimChildRefusal:
 
 
 def read_claim_answer(result: command_capture.CapturedCommandResult, *,
-                      expected: claim_state.ClaimIdentity | claim_state.NoClaimIdentity = claim_state.NO_CLAIM_IDENTITY,
-                      ) -> MacClaimAnswer:
+                      expected: claim_state.ClaimIdentity | claim_state.NoClaimIdentity = claim_state.NO_CLAIM_IDENTITY) -> MacClaimAnswer:
     if not isinstance(result, CommandOutput):
         return MacClaimNotConfirmed("state", "", "")
     if result.status == claim_state.LEGACY_WAIT_CLAIM_RELEASED:

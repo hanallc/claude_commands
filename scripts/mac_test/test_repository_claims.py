@@ -599,6 +599,22 @@ class RepositoryClaimTests(unittest.TestCase):
         self.assertEqual((saved.record["pid"], saved.record.get("remote_host")), (102, destination.host))
         self.assertEqual(output.getvalue().splitlines(), ["claimed"])
 
+    def test_legacy_linux_claim_holds_repository_until_its_owner_ends(self) -> None:
+        source = self.repository("project", "https://github.com/nate/project.git")
+        paths = mac_test.state_paths("linux")
+        self.assertEqual(self.claim("linux", source, 101)[0], 0)
+        claim, = mac_test.read_claims(paths)
+        legacy = claim.path.with_name(claim.path.stem + ".slot-2.json")
+        _ = claim.path.rename(legacy)
+
+        self.assertEqual(self.claim("linux", source, 102)[0], 11)
+        self.assertTrue(legacy.is_file())
+        self.dead.add(101)
+
+        self.assertEqual(self.claim("linux", source, 102)[0], 0)
+        self.assertFalse(legacy.exists())
+        self.assertTrue(claim.path.is_file())
+
 
 if __name__ == "__main__":
     _ = unittest.main()

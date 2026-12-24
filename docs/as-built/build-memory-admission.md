@@ -544,7 +544,7 @@ The watcher keeps result collection and loser stopping.
 Local queue readings keep their existing wire form when no cloud row exists.
 
 AWS admission requires the spending guard.
-Each Linux caller uses the local admission and hold checks.
+Each Linux caller except `verify-mac` uses the local admission and hold checks.
 
 ### Temporary build folders
 
@@ -2144,7 +2144,7 @@ Slice lines use the snapshots nearest each edge within `SNAPSHOT_DISTANCE_S` (12
 ### Mac sync pause (`scripts/buildlog/sync.py`)
 
 The hourly task exchanges records with every configured SSH peer.
-After a completed Linux offload run, natedev releases the slot claim before it calls `sync_target(target)`.
+`sync_target(target)` exchanges records with one target. No program calls it.
 This exchange contacts only that target and preserves its configured host paths, including `aws-build/`.
 It skips a paused sync and never waits for the sync lock.
 It uses the configured connection, reach, and rsync timeouts.
