@@ -357,16 +357,16 @@ class MemoryFeedTests(MemoryFeedFixture):
                 with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(captured_reading())),
                       mock.patch.object(queue_view, "refresh_mac_builds", side_effect=refresh),
                       mock.patch.object(time, "monotonic", side_effect=(
-                          0.0, 0.0, 0.0, 0.0,
-                          29.0, 29.0, 29.0, 29.0,
+                          0.0, 0.0,
+                          29.0, 29.0,
                           # The third cycle has no token dump request.
-                          30.0, 30.0, 30.0,
+                          30.0,
                       )) as clock,
                       mock.patch.object(time, "sleep", side_effect=after_cycle)):
                     with self.assertRaises(FeedStopped):
                         _ = memory_feed.main([])
                 self.assertEqual(published, expected)
-                self.assertEqual(clock.call_count, 11)
+                self.assertEqual(clock.call_count, 5)
 
     def test_with_no_open_page_the_feed_makes_no_reading_and_the_mac_alerts_continue(self) -> None:
         _ = self.enterContext(mock.patch.object(memory_feed, "viewer_present", new=memory_files.viewer_present))

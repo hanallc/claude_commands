@@ -925,11 +925,11 @@ process.stdout.write(JSON.stringify({
               mock.patch.object(charts, "page_data", return_value=report_fixture()) as provider,
               mock.patch.object(aws_costs, "read_saved_costs", return_value=fixed_costs),
               mock.patch.object(scheduled_runs.ScheduledRuns, "refresh", return_value=timeline) as scheduled,
-              # Each cycle reads the clock for the loop, token dump, Mac source, and limits source.
+              # Each cycle reads the clock for the loop and the token dump.
               mock.patch.object(time, "monotonic", side_effect=(
-                  0.0, 0.0, 0.0, 0.0,
-                  100.0, 100.0, 100.0, 100.0,
-                  301.0, 301.0, 301.0, 301.0,
+                  0.0, 0.0,
+                  100.0, 100.0,
+                  301.0, 301.0,
               )) as clock,
               mock.patch.object(time, "sleep", side_effect=advance),
               mock.patch.object(memory_feed, "write_text_atomic", wraps=atomic_file.write_text_atomic) as write):
@@ -942,7 +942,7 @@ process.stdout.write(JSON.stringify({
             with self.assertRaises(FeedStopped):
                 _ = memory_feed.main([])
         self.assertEqual(queue.call_count, 3)
-        self.assertEqual(clock.call_count, 12)
+        self.assertEqual(clock.call_count, 6)
         self.assertEqual(report_calls_per_cycle, expected)
         self.assertEqual(scheduled_calls_per_cycle, expected)
         self.assertEqual(provider.call_args_list, [mock.call(7, n=3), mock.call(7, n=3)])
