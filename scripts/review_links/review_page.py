@@ -1525,7 +1525,7 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
     if proposals:
         selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in proposals.items()})
         items.extend(review_items.proposal_items(members, documents, sources=sources, include_registered=True,
-                                                 zone=zone, selection=selection, history_scope=history_scope))
+                                                 zone=zone, selection=selection))
     if efficiencies:
         selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in efficiencies.items()})
         items.extend(review_items.efficiency_items(members, documents, zone=zone, sources=sources, selection=selection))
@@ -2082,7 +2082,7 @@ class ReviewSnapshotCache:
         if self.initialize_on_start:
             try:
                 with admission.operation(wait=False) as entered:
-                    if entered is admission.Admission.ADMITTED:
+                    if entered is admission.Admission.ADMITTED and staff.is_owner():
                         _ = review_submissions.move_reply_proofs(review_submissions.LocalProofMove(self.root), dry_run=False)
             except (review_submissions.ProofMoveNoteFailure, record_store.ReviewScanRefusal) as error:
                 raise OSError(f"Cannot start Review links because the reply proof move failed. {error}") from None
@@ -2649,10 +2649,8 @@ class ReviewSnapshotCache:
         return record_store.stable_list_read(self._read_stores)
 
     def _read_stores(self) -> ReviewSnapshot:
-        try:
-            prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
-        except record_store.ReviewSourceRevisionChanged:
-            prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
+        prepared = record_store.read_again_after_change(
+            lambda: prepare_review_questions(self.root, question_queue=self.question_queue))
         return build_snapshot(self.root, prepared=prepared)
 
     def _rebuild(self, snapshot: ReviewSnapshot | SnapshotUnavailable, moved: Mapping[Path, FileStamp], *,
