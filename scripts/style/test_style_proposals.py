@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.production import list_records, style_units
+from scripts.production import list_records, list_settings, style_units
 from scripts.agents import remote
 
 from scripts.style.ledger_test_support import legacy_overlapping_tickets, run_import_check
@@ -36,7 +36,7 @@ from scripts.prioritize import renumber as ranking
 from scripts.style import rules
 from scripts.style import coverage_report
 from scripts.style import style_finding, style_ledger, style_next_adapter
-from scripts.style import style_plan, style_proposals, style_reader
+from scripts.style import live_proposals, style_plan, style_proposals, style_reader
 from scripts.style import unit_plans
 from scripts.style import add_style, style_config
 from scripts.style.ledger_test_support import assert_finding_proof_source, write_style_units
@@ -965,6 +965,46 @@ class StyleProposalsTests(unittest.TestCase):
         ledger.file_held(finding.finding_id, path)
         item, = move_to_list((path,), owner, keeper)
         return path, item
+
+    def test_a_style_command_on_the_mac_reads_the_proposals_of_natedev(self) -> None:
+        keeper = self.configure_list_keeper().id
+        owner = proposal_issue.staff_reference("sample-style", "showrunner").id
+        unit = proposal_issue.staff_reference("names", "unit").id
+        fake, answer = self.root / "ssh", self.root / "answer.json"
+        _ = fake.write_text("""#!/bin/sh
+if [ "$OFFLINE" = yes ]; then echo "natedev unavailable" >&2; exit 255; fi
+cat "$ANSWER"
+""")
+        fake.chmod(0o700)
+        supplied: list[dict[str, live_proposals.SuppliedProposal]] = []
+
+        def plan(_pending: object, *arguments: str) -> dict[str, object]:
+            text = Path(arguments[arguments.index("--proposals") + 1]).read_text()
+            supplied.append(cast(dict[str, live_proposals.SuppliedProposal], json.loads(text)))
+            return {"schema": 1, "closes": [], "refreshes": []}
+
+        with self.ledger() as ledger:
+            with redirect_stdout(io.StringIO()):
+                path, _ = self.moved_decision(ledger, self.hold(ledger), keeper, owner)
+                _ = proposal_issue.approve(path, {"unit": "names"}, "user", owner, date(2026, 12, 24))
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(live_proposals.main(["all"]), 0)
+            self.assertEqual(list(cast(dict[str, object], json.loads(output.getvalue()))), ["~/rust/hanadocs/issues/names.md"])
+            _ = answer.write_text(output.getvalue())
+            # The Mac has a closed note and no route file.
+            _ = path.write_text(path.read_text().replace("status: open", "status: closed"))
+            list_settings.write_routes(list_records.folder(keeper), {list_settings.Family.PROPOSALS: list_settings.Route.SOURCE})
+            with (mock.patch.object(staff, "snapshot", return_value=staff.snapshot()),
+                  mock.patch.object(staff, "is_owner", return_value=False),
+                  mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                  mock.patch.object(style_proposals, "_proposal_request", new=plan),
+                  mock.patch.dict(os.environ, {"ZONE_SSH": str(fake), "ANSWER": str(answer), "OFFLINE": "no"})):
+                _ = self.withdraw(ledger)
+                fields = supplied[0][str(path)]["fields"]
+                self.assertEqual((fields["status"], fields["unit"]), (["open"], [unit]))
+                os.environ["OFFLINE"] = "yes"
+                with self.assertRaisesRegex(OSError, "natedev does not answer .natedev unavailable."):
+                    _ = self.withdraw(ledger)
 
     def test_long_actions_load_the_modules_of_the_moved_route_before_the_ledger(self) -> None:
         keeper = self.configure_list_keeper().id

@@ -61,7 +61,7 @@ from scripts.style.style_ledger import (PendingPublication, SplitDeadline as Spl
 from scripts.style import approved_renames
 from scripts.style import style_footprint
 from scripts.style import style_proposals
-from scripts.style.live_proposals import LiveProposals, ProposalFiles, live_proposals
+from scripts.style.live_proposals import LiveProposals, ProposalFiles, live_proposals, named_proposals
 from scripts.production.issues import Issue, frontmatter
 from scripts.production import proposal_issue, record_store, session_staff, staff, unit_queue_map
 from scripts.production.production_doc import Refusal
@@ -4105,7 +4105,9 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
             or (bool(assigned) and len(assigned) >= refill.limit and assigned[0] == reply.get("ticket")
                 and all(effect["kind"] in ("clear_sync_wait", "write_pending_sync", "delete_pending_sync") for effect in effects))
         )
-        if (proposals is ProposalFiles.LIVE) is proposal_issue.moved():
+        # The Mac asks natedev only before the write lock.
+        moved = proposal_issue.moved() if staff.is_owner() else current_proposals is not ProposalFiles.LIVE
+        if (proposals is ProposalFiles.LIVE) is moved:
             raise style_next_adapter.StaleSelection("stale selection: the live place of the proposals changed")
         if no_decisions_to_read:
             pass
@@ -4154,7 +4156,7 @@ def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: sty
         # A boardless reply ends before selection reads the files that other units hold or the proposals.
         holders: dict[str, frozenset[str]] = {}
         board = read_board
-        proposals: LiveProposals = {} if proposal_issue.moved() else ProposalFiles.LIVE
+        proposals = named_proposals(())
     else:
         proposals = live_proposals()
         holders = (unit_file_holders(repo, doc, ledger, unit) if times is None
