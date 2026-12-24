@@ -128,11 +128,6 @@ class ImagesFixture(unittest.TestCase):
         assert self.mockups_owner is not None
         return self.mockups_owner.id
 
-    @property
-    def mockups_owner_session(self) -> str:
-        assert self.mockups_owner is not None
-        return self.mockups_owner.current_session
-
     def submit(self, body: str) -> None:
         delivery = images.submit(self.root, body, self.status)
         if not isinstance(delivery, images.ImageAnswerSent):
@@ -149,7 +144,7 @@ class ImagesFixture(unittest.TestCase):
                          ) -> tuple[send_result.ConfirmedSendOutcome, str]:
         owner = staff.snapshot().by_id(recipient)
         assert owner is not None
-        self.capture(f"session:{owner.current_session}", change_page.SENDER, message)
+        self.capture(f"staff:{owner.id}", change_page.SENDER, message)
         return question_outcome()
 
     def owner_id(self) -> staff.StaffId:
@@ -982,7 +977,7 @@ class ImagesTests(ImagesFixture):
         self.assertEqual(fields["producer"], [producer.id])
         with patch.object(staff, "snapshot", return_value=members):
             self.submit(approval["body"])
-        names = {f"session:{member.current_session}": member.name for member in members.rows}
+        names = {f"staff:{member.id}": member.name for member in members.rows}
         receivers = [names[recipient] for recipient, _, message in self.sent if "Too dark." in message]
         self.assertIn(producer.name, receivers)
         self.assertEqual(approval["receiver"], " and ".join(receivers))
@@ -1850,7 +1845,7 @@ class ImagesTests(ImagesFixture):
                     if (recipient_key, key) in received:
                         return "skipped"
                     received.append((recipient_key, key))
-                    if action == "approved" and recipient == f"session:{owner.current_session}":
+                    if action == "approved" and recipient == f"staff:{owner.id}":
                         images.delete(self.root, record["id"])
                     return None
 
@@ -1881,7 +1876,7 @@ class ImagesTests(ImagesFixture):
         self.assertEqual(record.get("list_keeper"), legacy)
         self.submit(self.feedback_body(record, "Check the width."))
         self.assertIs(list_records.load(legacy, item.id).state, list_records.ItemState.WORKING)
-        self.assertEqual(self.sent[-1][0], f"session:{producer.current_session}")
+        self.assertEqual(self.sent[-1][0], f"staff:{producer.id}")
 
     def test_deleted_picture_keeps_the_pending_producer_send(self) -> None:
         keeper, producer, item = self.list_item()
@@ -2349,7 +2344,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
         assert self.owner is not None
         self.assertEqual(len(self.sent), 1)
         recipient, sender, message = self.sent[0]
-        self.assertEqual((recipient, sender), (f"session:{self.owner.current_session}", "images"))
+        self.assertEqual((recipient, sender), (f"staff:{self.owner.id}", "images"))
         self.assertEqual(message, "\n".join((
             "From the user (via the Mockups page): your image is not approved. The feedback follows.",
             "Feedback: The counts are wrong.",
@@ -5807,7 +5802,7 @@ async function pasteImage(id, png, scenario) {
             self.recover_mockups_feedback()
             self.recover_mockups_feedback()
         (recipient, _, message), = self.sent
-        self.assertEqual(recipient, f"session:{producer.current_session}")
+        self.assertEqual(recipient, f"staff:{producer.id}")
         self.assertIn(record["id"], message)
         self.assertIn(words, message)
         self.assertIn("has no staff record.", message)
@@ -5840,7 +5835,7 @@ async function pasteImage(id, png, scenario) {
             status, _, response = self.legacy_answer_post(self.feedback_body(record, "Keep the header."))
         self.assertEqual(status, 200, response)
         (recipient, _, message), = self.sent
-        self.assertEqual(recipient, f"session:{producer.current_session}")
+        self.assertEqual(recipient, f"staff:{producer.id}")
         self.assertIn("Keep the header.", message)
         self.assertIn("Mockups sent this feedback to you because a recipient is unavailable.", message)
         self.assertIn("shot-worker is unavailable (closed).", message)
@@ -5912,7 +5907,7 @@ async function pasteImage(id, png, scenario) {
                 if not owner_route_fails:
                     return send_result.send_outcome(5, "PENDING: No receipt yet."), ""
                 return send_result.send_outcome(3, reason), reason
-            self.assertEqual(recipient, f"session:{producer.current_session}")
+            self.assertEqual(recipient, f"staff:{producer.id}")
             producer_sends.append(message)
             return send_result.send_outcome(0, "SENT: Confirmed."), ""
 
@@ -5958,7 +5953,7 @@ async function pasteImage(id, png, scenario) {
             self.assertEqual(status, 202, response)
 
         def deliver(recipient: str, sender: str, message: str, **delivery: str) -> None:
-            self.assertEqual(recipient, f"session:{producer.current_session}")
+            self.assertEqual(recipient, f"staff:{producer.id}")
             self.capture(recipient, sender, message, **delivery)
 
         with patch.object(change_page, "send_message",
@@ -6447,9 +6442,9 @@ async function pasteImage(id, png, scenario) {
         self.assertEqual(saved["attempts"][key]["confirmed"], [self.mockups_owner_id])
         new_delivery, saved_delivery = self.sent
         assert self.owner is not None
-        self.assertEqual(new_delivery[0], f"session:{self.owner.current_session}")
+        self.assertEqual(new_delivery[0], f"staff:{self.owner.id}")
         self.assertIn("Use the short title.", new_delivery[2])
-        self.assertEqual(saved_delivery[0], f"session:{self.mockups_owner_session}")
+        self.assertEqual(saved_delivery[0], f"staff:{self.mockups_owner_id}")
         self.assertIn("Keep the border.", saved_delivery[2])
 
     def recover_mockups_feedback(self, *, due: bool = False) -> None:
@@ -6728,7 +6723,7 @@ async function pasteImage(id, png, scenario) {
                                   "waits": [{"recipient": "shot-owner", "wait": "resume"},
                                             {"recipient": producer.name, "wait": "queued"}]})
             self.assertEqual(wire.call_count, 3)
-            self.assertEqual(wire.call_args.args[0], f"session:{producer.current_session}")
+            self.assertEqual(wire.call_args.args[0], f"staff:{producer.id}")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_sends_a_restored_draft_after_both_picture_records_disappear(self) -> None:
@@ -6779,7 +6774,7 @@ async function pasteImage(id, png, scenario) {
 })()"""), True)
         (recipient, _, message), = self.sent
         assert self.owner is not None
-        self.assertEqual(recipient, f"session:{self.owner.current_session}")
+        self.assertEqual(recipient, f"staff:{self.owner.id}")
         self.assertIn(f"Feedback on picture {identity}.", message)
         self.assertIn(words, message)
         self.assertEqual(list_records.load(keeper.id, item.id), item)
@@ -6808,7 +6803,7 @@ async function pasteImage(id, png, scenario) {
             status, _, payload = self.legacy_answer_post(retry)
             self.assertEqual(status, 200, payload)
         (recipient, _, message), = self.sent
-        self.assertEqual(recipient, f"session:{self.mockups_owner_session}")
+        self.assertEqual(recipient, f"staff:{self.mockups_owner_id}")
         self.assertIn(f"Feedback on picture {identity}.", message)
         self.assertIn(words, message)
 
@@ -6846,7 +6841,7 @@ async function pasteImage(id, png, scenario) {
                     self.assertEqual(status, 200, payload)
                 (recipient, _, message), = self.sent
                 assert self.owner is not None
-                self.assertEqual(recipient, f"session:{self.owner.current_session}")
+                self.assertEqual(recipient, f"staff:{self.owner.id}")
                 self.assertIn(f"Feedback on picture {identity}.", message)
                 self.assertIn(words, message)
                 saved = image_store.read_answers(directory, identity)
@@ -6875,7 +6870,7 @@ async function pasteImage(id, png, scenario) {
                         _ = staff.pause(recipient, "Test pause")
                     assert self.owner is not None
                     delivery = images.ImageAnswerDelivery("An ordinary queued answer.", routes={
-                        recipient: images.ImageDeliveryAddress(f"session:{self.owner.current_session}")})
+                        recipient: images.ImageDeliveryAddress(f"staff:{self.owner.id}")})
                     self.assertEqual(delivery.send(recipient, images.SENDER, key),
                                      change_page.DeliveryConfirmed(already_accepted=True))
 
@@ -6979,7 +6974,7 @@ async function pasteImage(id, png, scenario) {
             logged = send.Message(self.owner_id(), images.SENDER, "", "", key, sent_header="")
             send.record_acceptance(logged, stamp)
             assert self.owner is not None
-            send.log(replace(logged, to=f"session:{self.owner.current_session}"), send.Result("sent", "relay socket"), stamp)
+            send.log(replace(logged, to=f"staff:{self.owner.id}"), send.Result("sent", "relay socket"), stamp)
             skip = send.key_window_skip_reason(key, self.owner_id(), stamp.isoformat(), 52560000)
             wire.return_value = (send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("skipped", skip, "")), "")
             wire.reset_mock()
@@ -7045,7 +7040,7 @@ async function pasteImage(id, png, scenario) {
                 self.assertEqual(list_records.load(keeper.id, item.id), item)
                 (recipient, _, message), = self.sent
                 assert self.owner is not None
-                self.assertEqual(recipient, f"session:{self.owner.current_session}")
+                self.assertEqual(recipient, f"staff:{self.owner.id}")
                 self.assertIn(f"Feedback on picture {record['id']}.", message)
                 self.assertIn(words, message)
 
@@ -7165,7 +7160,7 @@ async function pasteImage(id, png, scenario) {
         self.assertIn(f'data-image-answer-pending="{interrupted["id"]}"', page)
         self.sent.clear()
         self.recover_mockups_feedback()
-        names = {f"session:{member.current_session}": member.name for member in staff.snapshot().rows}
+        names = {f"staff:{member.id}": member.name for member in staff.snapshot().rows}
         self.assertEqual([names[recipient] for recipient, _, _ in self.sent], ["shot-owner", producer.name])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")

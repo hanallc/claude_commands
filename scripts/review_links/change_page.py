@@ -976,7 +976,7 @@ def send_question(recipient: staff.StaffId, message: str, message_id: str) -> tu
         return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", "No staff record.", "")), "No staff record."
     owner = page_frame.console_owner(members, recipient)
     if isinstance(owner, staff.LegacyOwner):
-        return console_words_outcome(f"session:{owner.row.current_session}", SENDER, message, message_id, recipient)
+        return console_words_outcome(f"{STAFF_PREFIX}{owner.row.id}", SENDER, message, message_id, recipient)
     return owned_words_outcome(owner, SENDER, message, message_id)
 
 
@@ -2870,7 +2870,7 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
         if wait and unrouted_alert.status_unchanged(identity, wait.reason):
             return DeliveryUnconfirmed(held=True, kept=bool(wait.digest), not_arrived=wait.reason)
     if isinstance(owner, staff.LegacyOwner):
-        address = f"session:{owner.row.current_session}"
+        address = f"{STAFF_PREFIX}{owner.row.id}"
         if not key:
             _ = send_message(address, sender, message)
             return DeliveryConfirmed()

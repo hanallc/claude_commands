@@ -2495,9 +2495,8 @@ def watch_registered_prompt(inspection: PromptInspection, watch: WatchedUnit | W
     parent = record.parent_of(row)
     recipient: PromptRecipient | NoPromptRecipient = NoPromptRecipient()
     if alerts and parent is not None and parent.kind == "showrunner":
-        if not is_test_kind(parent.kind) or isinstance(parent.ownership, staff.LegacyOwnership):
-            recipient = PromptRecipient(f"session:{parent.current_session}")
-        elif isinstance(staff.resolve_owner(record, parent.id), staff.StaffOwner):
+        if (not is_test_kind(parent.kind) or isinstance(parent.ownership, staff.LegacyOwnership)
+                or isinstance(staff.resolve_owner(record, parent.id), staff.StaffOwner)):
             recipient = PromptRecipient(f"staff:{parent.id}")
     queue_prompt(watch, recipient, pane, row.current_session, observed_at, now, zone, alert_seconds, grace,
                  pending, claude=inspection.claude, place=inspection.place, pid=inspection.pid, deadline=deadline,

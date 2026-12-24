@@ -129,7 +129,7 @@ def repeat(test: TestCase, server: serve.ReviewLinksServer, path: str, body: str
             test.assertEqual(notice.recipient, current.producer)
             producer = staff.snapshot().by_id(current.producer)
             assert producer is not None
-            test.assertEqual(recipients[-1], f"session:{producer.current_session}")
+            test.assertEqual(recipients[-1], f"staff:{producer.id}")
         else:
             test.assertEqual(len(recipients) + questions.call_count, messages)
         test.assertEqual(record(), first)

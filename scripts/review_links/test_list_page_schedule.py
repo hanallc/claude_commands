@@ -1634,7 +1634,7 @@ document.body.append(result);
                 list_page.deliver(delivery)
             if number == 17:
                 send.assert_called_once()
-                self.assertEqual(send.call_args.args[0], f"session:{moved.current_session}")
+                self.assertEqual(send.call_args.args[0], f"staff:{moved.id}")
                 self.assertEqual(list_records.load(MORTY.id, item.id).questions[0].recipient, DWIGHT.id)
             if number in (18, 19):
                 _ = the_list.update(MORTY.id, item.id, {"latest_status": "A new check passed."}, source="morty")

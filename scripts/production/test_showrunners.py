@@ -539,7 +539,7 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
                   redirect_stdout(output), redirect_stderr(errors)):
                 self.assertEqual(showrunners.main(list(command)), 1)
             if command[0] == "address":
-                self.assertEqual(output.getvalue(), f"session:{showrunners.owner_for('healthy').current_session}\n")
+                self.assertEqual(output.getvalue(), f"staff:{showrunners.owner_for('healthy').id}\n")
             else:
                 self.assertIn("healthy", output.getvalue())
             self.assertEqual(errors.getvalue().count("showrunners: skipping showrunner-stalled:"), 1)
@@ -737,7 +737,7 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
 
     def test_address_finds_the_running_test_showrunner(self) -> None:
         row = self.running_test_showrunner()
-        self.assertEqual(self.successful("address", row.name), f"session:{row.current_session}\n")
+        self.assertEqual(self.successful("address", row.name), f"staff:{row.id}\n")
 
     def test_name_finds_the_running_test_showrunner(self) -> None:
         row = self.running_test_showrunner()
@@ -747,7 +747,7 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         self.showrunner("live")
         before = self.successful(*command)
         if command[0] == "address":
-            self.assertEqual(before, f"session:{showrunners.owner_for('live').current_session}\n")
+            self.assertEqual(before, f"staff:{showrunners.owner_for('live').id}\n")
         else:
             self.assertIn("live", before)
         test = self.running_test_showrunner()
@@ -782,10 +782,10 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         _ = self.record("legacy-test-showrunner", identity)
         with (mock.patch.dict(os.environ, self.environment()),
               mock.patch.multiple(showrunners, NOTIFIER_STATE_DIR=self.notifier, SESSIONS=self.sessions_script)):
-            self.assertEqual(showrunners.current_address("live"), f"session:{showrunners.owner_for('live').current_session}")
+            self.assertEqual(showrunners.current_address("live"), f"staff:{showrunners.owner_for('live').id}")
             instance.mkdir()
             write_text_atomic(instance / "conf", f"TARGET=session:{test.id}\n")
-            self.assertEqual(showrunners.current_address("live"), f"session:{showrunners.owner_for('live').current_session}")
+            self.assertEqual(showrunners.current_address("live"), f"staff:{showrunners.owner_for('live').id}")
 
     def test_unreadable_session_records_are_an_error_not_a_stopped_showrunner(self) -> None:
         self.instance("showrunner-show", doc=self.doc)

@@ -4783,7 +4783,7 @@ def _nightly_diagnostic_text(items: Sequence[NightlyUnitDiagnostic], failures: S
 def _send_nightly_notice(unit: staff.StaffRow, identity: str, text: str, *, key: str = "") -> bool:
     from scripts.production import showrunners
     try:
-        notice = showrunners.send_to_address(f"session:{unit.current_session}",
+        notice = showrunners.send_to_address(f"staff:{unit.id}",
             key or f"gate-nightly:{identity}:{unit.id}", text, recipient=unit.name, sender="gate")
         if not notice.failed:
             return True

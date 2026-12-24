@@ -4731,7 +4731,7 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
                                         started_at=datetime.now(timezone.utc))
             self.assertEqual(change_page.resend_submission_reply(saved.key), saved.id)
         before, after = accepted
-        self.assertEqual(before[0], f"session:{member.current_session}")
+        self.assertEqual(before[0], f"staff:{member.id}")
         self.assertEqual(after[0], f"codex:{moved.current_session}")
         self.assertNotEqual(before[1], after[1])
 

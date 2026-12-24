@@ -1427,8 +1427,8 @@ def _legacy_image_delivery_address(members: staff.StaffSnapshot, row: staff.Staf
                                    ) -> ImageDeliveryAddress | UnavailableImageRecipient:
     if isinstance(row.exited, staff.Exited):
         return UnavailableImageRecipient(f"{row.name} has stopped.")
-    address = f"session:{row.current_session}"
     if base_kind(row.kind) == "worker":
+        address = f"session:{row.current_session}"
         from scripts.message import roster, send
 
         participants = roster.MessageParticipants(frozenset({row.current_session}))
@@ -1438,7 +1438,8 @@ def _legacy_image_delivery_address(members: staff.StaffSnapshot, row: staff.Staf
             entry = matches.entries[0]
             if roster.is_closed_or_stopped_worker(entry):
                 return UnavailableImageRecipient(f"{row.name} is unavailable ({entry.status}).")
-    return ImageDeliveryAddress(address)
+        return ImageDeliveryAddress(address)
+    return ImageDeliveryAddress(f"{STAFF_PREFIX}{row.id}")
 
 
 def _image_delivery_address(members: staff.StaffSnapshot, recipient: staff.StaffId, key: str,

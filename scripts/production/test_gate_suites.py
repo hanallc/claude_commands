@@ -273,7 +273,7 @@ with patch.object(gate.switch, "allowed", return_value=True), patch.object(gate,
                         if not isinstance(route, send.QueuedStaffRecipient):
                             self.fail("The private owner must resolve through its staff row")
                         received.append((route.address, cast(str, call.kwargs["input"])))
-                    self.assertEqual(received[position:position + 1], [(f"session:{owner.current_session}",
+                    self.assertEqual(received[position:position + 1], [(f"staff:{owner.id}",
                                      "time limit: limit 10 s; elapsed 11 s\nFull report: the gate output")])
         self.assertEqual(len(received), 2)
 

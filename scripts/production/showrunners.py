@@ -290,7 +290,7 @@ def _registered(timer: TimerRegistration, *,
         raise OSError(reach.reason)
     if isinstance(reach, staff.OwnerStopped):
         return Showrunner(session="", socket="", name=timer.name, zone=timer.zone, doc=doc)
-    address = f"staff:{owner.id}" if isinstance(reach, staff.StaffOwner) else ""
+    address = f"staff:{owner.id}"
     if isinstance(reach, staff.StaffOwner) and (
             reach.family == "codex" or staff.worktree_host(reach.host) != staff.worktree_host(remote.local_machine())):
         return Showrunner(session="", socket="", address=address, name=timer.name, zone=timer.zone, doc=doc)
@@ -306,8 +306,8 @@ def _registered(timer: TimerRegistration, *,
         socket = record["messagingSocketPath"] if record is not None and live else ""
         name = owner.name if live else ""
     result = Showrunner(session=name, socket=socket or "", name=timer.name, zone=timer.zone, doc=doc)
-    if address or socket:
-        result["address"] = address or target
+    if isinstance(reach, staff.StaffOwner) or socket:
+        result["address"] = address
     return result
 
 

@@ -1736,7 +1736,7 @@ class NewItemServerTests(unittest.TestCase):
             with delivered:
                 self.assertTrue(delivered.wait_for(lambda: bool(received and copies), TEST_HANG_GUARD_SECS))
                 copy, = copies
-                self.assertEqual(copy[0], f"session:{assignee.current_session}")
+                self.assertEqual(copy[0], f"staff:{assignee.id}")
                 self.assertIn(words, copy[1])
                 copies.clear()
                 return received.pop()
@@ -1756,7 +1756,7 @@ class NewItemServerTests(unittest.TestCase):
                         outcome = new_item.main([item_type, assignee.name, "Check the command filing."])
                     self.assertEqual((outcome, errors.getvalue()), (new_item.Outcome.FILED, ""))
                     command_owner, command = next_delivery("Check the command filing.")
-                    self.assertEqual(command_owner, f"session:{owner.current_session}")
+                    self.assertEqual(command_owner, f"staff:{owner.id}")
                     self.assertIn("List item ", output.getvalue())
                     self.assertTrue(output.getvalue().endswith(f". Reply command goes to {owner.name}, this session.\n"))
                     if item_type == new_item.ItemType.QUESTION:
@@ -1778,7 +1778,7 @@ class NewItemServerTests(unittest.TestCase):
                     row = list_records.load(morty.id, f"L{receipt['list_number']}")
                     self.assertEqual((row.owner, row.producer), (assignee.id, owner.id))
                     window_owner, command = next_delivery(request.words)
-                    self.assertEqual(window_owner, f"session:{owner.current_session}")
+                    self.assertEqual(window_owner, f"staff:{owner.id}")
                     token = self.run_reply_command(command, "The window reply works.")
                     self.assertNotIn(token.encode(), reply.body)
 
@@ -1791,7 +1791,7 @@ class NewItemServerTests(unittest.TestCase):
             server.finish_new_item_posts()
             self.assertNotIn("this session", output.getvalue())
             command_owner, command = next_delivery("Check the caller identity.")
-            self.assertEqual(command_owner, f"session:{owner.current_session}")
+            self.assertEqual(command_owner, f"staff:{owner.id}")
             token = self.run_reply_command(command, "Only the owner received the command.")
             self.assertNotIn(token, output.getvalue())
             self.assertEqual(received, [])
@@ -2263,7 +2263,7 @@ function storedRecipient(id) {
             return items
 
         def send(address: str, sender: str, message: str) -> None:
-            self.assertEqual((address, sender), (f"session:{successor}", change_page.SENDER))
+            self.assertEqual((address, sender), (f"staff:{successor}", change_page.SENDER))
             self.assertEqual(message.splitlines()[-1], change_page.reply_command(saved.key, saved.reply_token))
             self.assertFalse(saved.path.exists())
             lock = case.root / "state" / "investigation-locks" / (successor + ".lock")
