@@ -77,8 +77,8 @@ class UnknownClient:
 
     @property
     def warning(self) -> str:
-        return (f"Codex accepted the message. Arrival is not sure for {self.recipient}. "
-                "Do not send it again. " + " ".join(self.reason.split())[:300])
+        reason = " ".join(self.reason.split())[:300]
+        return f"Codex accepted the message. Arrival is not sure for {self.recipient}. Do not send it again. {reason}"
 
 
 Arrival = ClientPresence | UnknownClient
@@ -113,7 +113,7 @@ def reported_arrival(stderr: str) -> Arrival:
     for line in reversed(stderr.splitlines()):
         if line.startswith(ARRIVAL_REPORT):
             try:
-                return decode_arrival(json.loads(line.removeprefix(ARRIVAL_REPORT)))
+                return decode_arrival(cast(object, json.loads(line.removeprefix(ARRIVAL_REPORT))))
             except (ValueError, RecursionError):
                 break
     return ClientPresence.UNCHECKED
