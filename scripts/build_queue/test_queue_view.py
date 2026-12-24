@@ -266,6 +266,16 @@ class MacQueueViewTests(unittest.TestCase):
         placed = self.mac_source_build(("/usr/local/bin/mac_queue_run",), placement="episode/attempt")
         self.assertEqual((placed.gate_placement, placed.source_name), ("episode/attempt", ""))
 
+    def test_only_a_command_that_compiles_is_a_build(self) -> None:
+        for command, expected in (("/bin/cargo build -p hana", True), ("cargo +nightly --config a.toml clippy", True),
+                                  ("cargo-nextest nextest run", True), ("cargo rustc -p hana", True),
+                                  ("/bin/rustc source.rs", True), ("cargo test it's", True),
+                                  ("cargo fmt", False), ("/bin/cargo fmt --all -- --check", False),
+                                  ("cargo metadata", False), ("cargo", False), ("rustc --version", False),
+                                  ("zsh", False)):
+            with self.subTest(command=command):
+                self.assertEqual(queue_view.compiles(command), expected)
+
     def test_gate_records_classify_process_trees_and_reject_reused_pids(self) -> None:
         with QueueFixture(captured=False) as fixture:
             records = fixture.root / ".local/state/mac-gate/records"
@@ -299,7 +309,7 @@ class MacQueueViewTests(unittest.TestCase):
             result = subprocess.run(["sh", "-c", script], text=True, capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             data = cast(dict[str, list[dict[str, object]]], json.loads(result.stdout.removesuffix("rc=0\n")))
-            self.assertEqual([row["pid"] for row in data["unplaced_runs"]], [50, 90, 100])
+            self.assertEqual([row["pid"] for row in data["unplaced_runs"]], [50, 70, 90, 100])
             self.assertEqual({row["pid"]: row["gate_label"] for row in data["builds"]},
                 {11: "placement episode/attempt", 21: "user", 40: "hana-ci", 70: "unplaced"})
             _ = (fixture.root / "mac_test.conf").write_text("host=fixture-mac\n# range: 5e-324..\nconnect_timeout_s=2\n")
@@ -308,7 +318,9 @@ class MacQueueViewTests(unittest.TestCase):
                   mock.patch.object(queue_view, "mac_reading_path", return_value=path)):
                 queue_view.refresh_mac_builds()
                 reading = queue_view.read_mac_builds()
-            self.assertEqual([run.pid for run in reading.unplaced_runs], [50, 90, 100])
+            # rustc --version compiles nothing. A program under launchd started pid 21 with no placement.
+            self.assertEqual([run.pid for run in reading.unplaced_runs], [70, 21, 90, 100])
+            self.assertEqual(reading.unplaced_runs[0].command, "cargo build")
             self.assertEqual([build.pid for build in reading.builds], [40, 70, 11, 21])
 
     @unittest.skipIf(os.geteuid() == 0, "Root can read a folder with mode 000.")

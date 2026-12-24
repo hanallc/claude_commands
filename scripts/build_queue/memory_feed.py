@@ -68,7 +68,7 @@ from scripts.build_queue import approved_moves, cloud_progress, limits_view, pla
 from scripts.build_targets import build_targets, gate_targets, targets
 from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
-from scripts.build_queue import admission_alerts, aws_bill_categories
+from scripts.build_queue import aws_bill_categories
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
@@ -6690,24 +6690,6 @@ def notify_unplaced_mac_runs(reading: queue_view.MacBuildReading, notified: set[
         notified.update((run.pid, run.started_at) for run in new_runs)
 
 
-def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
-    """Report each Mac script without a named source through the shared ledger."""
-    if reading.error:
-        return
-    for build in reading.builds:
-        script = build.script_source
-        if script is None:
-            continue
-        source = admission_alerts.SourceLocation(build.repository, build.folder)
-        command = admission_alerts.source_command_text(build.command)
-        process = f"{build.pid} {admission_alerts.source_observed_program(build.command)}"
-        parent = f"{script.parent_pid} {admission_alerts.source_observed_program(script.parent_command)}"
-        message = admission_alerts.source_refusal_message(source, observed_at=reading.read_at, machine="mac",
-            command=command, process=process, parent=parent)
-        admission_alerts.start_source_refusal_alert(
-            admission_state.SourceAlert(source.alert_key("", script.program), message))
-
-
 def refresh_aws_costs(instant: int, previous: aws_costs.AwsCosts | None) -> aws_costs.AwsCosts:
     try:
         return aws_bill_categories.read_report(instant)
@@ -6721,7 +6703,6 @@ def check_mac_builds(notified: set[tuple[int, float]]) -> None:
     queue_view.refresh_mac_builds()
     mac_reading = queue_view.read_mac_builds()
     notify_unplaced_mac_runs(mac_reading, notified)
-    notify_mac_script_sources(mac_reading)
 
 
 def wait_for_viewer(configuration: FeedConfiguration) -> None:
