@@ -3185,9 +3185,10 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 job = start_gate_job(suite, path, argv, repo, job_environment, log, kind=request.kind)
                             elif container:
                                 job = start_gate_job(suite, path, argv, repo, job_environment, log, container=True)
+                            elif starter is None or rerunning or is_control(f"{suite}/{path.name}"):
+                                job = start_gate_job(suite, path, argv, repo, job_environment, log)
                             else:
-                                job = start_gate_job(suite, path, argv, repo, job_environment, log,
-                                                     starter=None if rerunning or is_control(f"{suite}/{path.name}") else starter)
+                                job = start_gate_job(suite, path, argv, repo, job_environment, log, starter=starter)
                             job.folder_cleanup = folder_cleanup
                             job.cpu_slot = slot
                             running.append(job)
