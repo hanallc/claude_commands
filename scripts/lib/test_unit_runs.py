@@ -94,6 +94,26 @@ class UnitRunsTest(StaffTestCase):
             self.assertTrue(unit_runs.is_unit_run(unit))
             self.assertFalse(unit_runs.is_unit_run(sessions / "demo/L2899"))
 
+    def test_a_unit_folder_holds_each_ended_run_that_it_keeps(self) -> None:
+        sessions = self.root / "session"
+        unit, other = sessions / "demo/unit", sessions / "other/unit"
+        ended = unit / unit_runs.ENDED_RUNS_DIR / "first.json"
+        for folder in (ended.parent, other):
+            folder.mkdir(parents=True)
+        self.write_json(ended, {"run_id": "first"})
+        self.write_json(other / unit_runs.STATE_FILE, {"run_id": "third"})
+        saved = sessions / "former/unit"
+        with patch.dict(os.environ, {session_folder.ROOT_ENV: str(sessions)}):
+            for case, current in (("no later run", ""), ("a later run", "second")):
+                with self.subTest(case=case):
+                    if current:
+                        self.write_json(unit / unit_runs.STATE_FILE, {"run_id": current})
+                    self.assertEqual(unit_runs.present_runs(saved, "first"), (unit,))
+                    self.assertEqual(unit_runs.run_record(unit, "first"), ended)
+            self.assertEqual(unit_runs.present_runs(saved, "second"), (unit,))
+            self.assertEqual(unit_runs.run_record(unit, "second"), unit / unit_runs.STATE_FILE)
+            self.assertEqual(unit_runs.present_runs(saved, "unknown"), ())
+
     def test_open_run_reads_the_current_session_and_supplied_record(self) -> None:
         owner = fixture_member("showrunner", name="open-owner")
         path = self.root / "open-run"

@@ -21,8 +21,7 @@ from scripts.lib.recorder_snapshot import (
 OPEN_PHASES_KEY = "open_phases"
 # The folder name of each phase in a unit that has no run level.
 WORK_NAMES_KEY = "work_names"
-# A unit that has no run level keeps the state of each ended run here, with the run id as its name.
-ENDED_RUNS_DIR = "ended_runs"
+ENDED_RUNS_DIR = unit_runs.ENDED_RUNS_DIR
 
 
 @dataclass(frozen=True)

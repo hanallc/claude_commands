@@ -28,6 +28,7 @@ from scripts.production import list_records
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem, WordDecision
 from scripts.lib import conf
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -40,6 +41,7 @@ from scripts.review_links import (
 from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters, requester_chain
 from scripts.review_links.browser_test_support import MarionetteFirefox
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER
+from scripts.review_links.test_page_question import question_outcome
 from scripts.statusline import rebuild_row
 
 
@@ -943,6 +945,62 @@ section.querySelector('[data-go-box-form="go"] button').click();
 """}))
                         self.assertEqual(result["value"], [True, True, "1"])
                         unapplied_saves.clear(self.root / "reviews", MORTY.id, item.id, "A1")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the row of a question.")
+    def test_a_question_keeps_its_go_row_away_until_a_complete_read(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions")}))
+        _ = self.enterContext(fsync_skipped())
+        item = self.add("Start the report", number=1)
+
+        def ask_nate(kind: list_records.AskKind) -> None:
+            _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what="Start the report.",
+                                 why="The meeting needs it.", config=False, requester=MORTY.id, source=MORTY.name)
+
+        with patch.object(the_list, "now", return_value=NOW - timedelta(days=1)):
+            ask_nate(list_records.AskKind.GO)
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_review_check(r"""
+ window.goRow=()=>document.querySelector('[data-stops-now] article:has([data-go-box-form])');
+ window.shown=node=>Boolean(node?.getClientRects().length);
+ window.words=()=>dialog.querySelector('textarea:is([name=words],[name=feedback])');
+ window.partial=true;window.partialReads=0;
+ const send=window.fetch,rows=document.querySelector('[data-stops-now]').dataset.stopsPath;
+ window.fetch=async(url,options)=>{
+  const response=await send(url,options);
+  if(url!==rows || !partial) return response;
+  // This read has no Go rows, because their source failed.
+  let page=(await response.text()).replace('<div data-for-you-cards','<div data-for-you-cards data-keep-rows="list-go"');
+  // After the save, a different source has a new request of the same item.
+  if(window.savedAt!==undefined) page=page.replace(/<div data-for-you-cards[^>]*>/,cards=>cards+
+   '<article data-action="question/new" data-card-revision="new" data-list-key="'+goRow().dataset.listKey+'">Which date?</article>');
+  partialReads++;
+  return new Response(page);
+ };
+""")
+            self.studio_wait("shown(goRow())")
+            self.studio_review_check(r"""
+ [...goRow().querySelectorAll('a')].find(link=>link.textContent==='Ask a question').click();
+""")
+            self.studio_wait("dialog.open && shown(words())".replace("dialog", "document.querySelector('[data-list-review-dialog]')"))
+            self.studio_review_check(r"""
+ words().value='Which totals?';words().dispatchEvent(new Event('input',{bubbles:true}));
+ [...dialog.querySelectorAll('button')].find(button=>shown(button) && button.textContent==='Ask question').click();
+ check(!shown(goRow()),'The press takes the row away.');
+""")
+            self.studio_wait("!document.sendActive()")
+            self.studio_review_check("window.savedAt=partialReads;setInterval(()=>dispatchEvent(new Event('focus')),200);")
+            # The third read starts after the page applied a read that has the saved question.
+            self.studio_wait("partialReads>=savedAt+3")
+            self.assertEqual(self.studio_evaluate("[Boolean(goRow()),shown(goRow()),"
+                                                  + "shown(document.querySelector('[data-stops-now] [data-action=\"question/new\"]'))]"),
+                             [True, False, True])
+            self.studio_review_check("window.partial=false;")
+            self.studio_wait("!goRow()")
+            ask_nate(list_records.AskKind.APPROVAL)
+            self.studio_wait("shown(goRow())")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
     def test_escape_returns_from_the_item_to_the_needs_me_row(self) -> None:
