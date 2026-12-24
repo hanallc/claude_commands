@@ -1794,7 +1794,8 @@ def write_key_states(states: KeyStates) -> None:
 
 
 def read_key_states(*, require_readable: bool = False) -> KeyStates:
-    return cast(KeyStates, review_hold.read_message_keys(_notice_keys.get() or STATE, require_readable=require_readable))
+    return cast(KeyStates, review_hold.read_message_keys(_notice_keys.get() or STATE, require_readable=require_readable,
+                                                         state=STATE))
 
 
 @contextmanager
@@ -9706,8 +9707,29 @@ def submit_peer_copy(options: Options) -> Result:
         return result
 
 
+def report_damaged_keys() -> None:
+    """Tell the reader of the message notices which key changes a writer could not read."""
+    for directory in (STATE, STATE / "notice-recovery"):
+        path = directory / review_hold.DAMAGED_KEYS
+        if not path.exists():
+            continue
+        try:
+            receipt = text_hash(path.read_bytes().hex())
+            saved = path.with_name(f"{path.name}.{receipt}")
+            _ = save_failed_message("message keys", "send.py",
+                                    f"Send could not read some message key changes and moved them to {saved}. "
+                                    + "A message with one of these keys can arrive twice or not at all.",
+                                    "Check the damaged message keys.", receipt, print_archive=False)
+            _ = review_hold.request_kept_delivery(PENDING_READER)
+            _ = path.rename(saved)
+        except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
+            # The next send tries again. The receipt permits one notice.
+            repeat_guard.warn(f"damaged message keys: {path}: {error}")
+
+
 def send(options: Options) -> Result:
     review_hold.prepare_message_keys(STATE, now())
+    report_damaged_keys()
     if options.kept_entry is None and (any((STATE / "unresolved-replies").glob("*.jsonl"))
                                        or any((STATE / "socket-reply-queues").glob("*.jsonl"))):
         review_hold.start_reply_timer_check()
@@ -13198,7 +13220,7 @@ def select_kept_store(owner: str, mixed: bool, delivery: ExitStack) -> tuple[boo
     def read(use_recovery: bool) -> KeyStates:
         if use_recovery:
             directory.mkdir(mode=0o700, exist_ok=True)
-            return cast(KeyStates, review_hold.read_message_keys(directory, require_readable=True))
+            return cast(KeyStates, review_hold.read_message_keys(directory, require_readable=True, state=STATE))
         return read_key_states(require_readable=True)
 
     try:

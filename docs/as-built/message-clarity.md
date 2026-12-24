@@ -287,15 +287,20 @@ Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
 A scan of all records copies only the records that it can change.
 Send includes all changes in each full write of `keys.json`.
-Send writes the full file when the base is smaller than `LARGE_KEY_FILE`.
-For a base at or above `LARGE_KEY_FILE`, Send appends one line to `keys.changes` under the shared lock.
+Send writes the full file when the base is smaller than `LARGE_KEY_FILE` or has all keys on one line.
+For a base with one key on each line at or above `LARGE_KEY_FILE`, Send appends one line to `keys.changes` under the shared lock.
 This rule also applies after a full read and when a delivery mark changes.
 Each line contains all edits from one write. A null value removes a key.
 Readers always apply the changes to the current base. The last edit for each key takes precedence.
 If the base changes during a read, the reader tries again up to three reads in total.
 If the base changes during all three reads, the reader takes the shared lock and reads one more time.
+The files in `notice-recovery` use the same shared lock as the main files.
 Readers ignore an incomplete final line. The next writer removes that part.
-A strict reader reports damage to a complete line.
+If a complete line is damaged, the reader tries again, because a writer can replace that line during the read.
+A line that stays damaged stops no read and no write. The reader ignores it and applies all other lines.
+The next writer moves the damaged line to `keys.damaged` and joins the other lines with the base.
+The next send gives one notice to the holder of the message notices. It then renames the file and gives the new path in the notice.
+A message with a key in the damaged line can arrive twice or not at all.
 When the changes reach the limit, Send joins both files.
 The join reads the current base again, because an earlier step under the same lock can replace it.
 If that join fails after the append, Send reports a warning. The next write tries the join again.
@@ -317,7 +322,7 @@ It replaces the file only if it can take the lock immediately and the original f
 Send retries on the next call if the lock is busy or the file changes during the check.
 Send records a completed check even if no key expires or the data is unreadable.
 It leaves `keys.json` intact unless it removes a key or converts the layout.
-The normal reader reports damaged data. Readers still use the latest edit in `keys.changes`.
+A strict reader reports a damaged `keys.json`. Readers still use the latest edit in `keys.changes`.
 
 For an immediate release, Send saves the urgent producer message and releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.

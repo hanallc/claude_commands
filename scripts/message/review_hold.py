@@ -206,6 +206,7 @@ def _logged_review_asks(log: Path) -> Generator[str]:
 KEY_HEADER = b"{\n\t\n"
 KEY_FOOTER = b"\n}\n"
 LARGE_KEY_FILE = 1024 * 1024
+DAMAGED_KEYS = "keys.damaged"
 KEY_RETENTION = timedelta(days=7)
 EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:", "switched-input:")
 FINISHED_FIELDS = frozenset(("last", "pending", "once_accepted", "once_confirmed"))
@@ -221,29 +222,49 @@ def _key_line(key: str, value: object) -> bytes:
     return (json.dumps(key) + ":" + json.dumps(value, separators=(",", ":"))).encode("ascii")
 
 
-def _read_changes(path: Path) -> dict[str, object]:
+def _read_changes(path: Path) -> tuple[dict[str, object], bytes]:
+    """Return the readable changes and the damaged lines. One bad line must not stop every send."""
     try:
         stream = path.open("rb")
     except FileNotFoundError:
-        return {}
+        return {}, b""
     changes: dict[str, object] = {}
+    damaged = b""
     with stream:
         for line in stream:
             if not line.endswith(b"\n"):
                 break
-            row = cast(object, json.loads(line))
-            if not isinstance(row, dict):
-                raise ValueError(f"Invalid message key change in {path}")
-            changes.update(cast(dict[str, object], row))
-    return changes
+            try:
+                row = cast(object, json.loads(line))
+            except (ValueError, RecursionError):
+                row = None
+            if isinstance(row, dict):
+                changes.update(cast(dict[str, object], row))
+            else:
+                damaged += line
+    return changes, damaged
+
+
+def _save_damaged(directory: Path, lines: bytes) -> None:
+    """Keep the lines before a full write removes them. The next send reports this file."""
+    if not lines:
+        return
+    path = directory / DAMAGED_KEYS
+    try:
+        saved = path.read_bytes()
+    except FileNotFoundError:
+        saved = b""
+    if lines not in saved:
+        write_bytes_atomic(path, saved + lines, mode=0o600)
 
 
 class MessageKeyRecords(MutableMapping[str, object]):
     """Read a changed key first. Decode a base record only when a caller needs it."""
 
-    def __init__(self, text: bytes, changes: dict[str, object]) -> None:
+    def __init__(self, text: bytes, changes: dict[str, object], *, damaged: bool = False) -> None:
         self.text: bytes = text
         self.changes: dict[str, object] = changes
+        self.damaged: bool = damaged
         self.before: dict[str, object] = {}
         self.loaded: dict[str, object] = {}
 
@@ -300,10 +321,13 @@ class MessageKeyRecords(MutableMapping[str, object]):
         size = _append_changes(path, updates)
         self.before.update(deepcopy(updates))
         try:
-            if size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
+            if self.damaged or size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
                 # Another write under this lock can replace the base after our read.
-                write_bytes_atomic(base, _joined_keys(base.read_bytes(), _read_changes(path)))
+                changes, damaged = _read_changes(path)
+                _save_damaged(directory, damaged)
+                write_bytes_atomic(base, _joined_keys(base.read_bytes(), changes))
                 _remove_changes(path)
+                self.damaged = False
         except (OSError, ValueError) as error:
             print(f"Send saved the changes but could not join {path}: {error}", file=sys.stderr)
 
@@ -469,24 +493,29 @@ def prepare_message_keys(directory: Path, at: datetime) -> None:
         return
 
 
-def read_message_keys(directory: Path, *, require_readable: bool = False) -> object:
+def read_message_keys(directory: Path, *, require_readable: bool = False, state: Path | None = None) -> object:
+    """Name the state folder when its lock also protects the keys of another folder."""
     path = directory / "keys.json"
     try:
         for attempt in range(4):
             # The lock stops other writers, so the last read can finish.
-            with nullcontext() if attempt < 3 else lock_message_state(directory):
+            with nullcontext() if attempt < 3 else lock_message_state(state or directory):
                 try:
                     stream = path.open("rb")
                 except FileNotFoundError:
                     records: dict[str, object] = {}
-                    _apply_changes(records, _read_changes(directory / "keys.changes"))
+                    changes, _ = _read_changes(directory / "keys.changes")
+                    _apply_changes(records, changes)
                     if not path.exists():
                         return records
                     continue
                 with stream:
                     source = os.fstat(stream.fileno())
                     data = stream.read()
-                    changes = _read_changes(directory / "keys.changes")
+                    changes, damaged = _read_changes(directory / "keys.changes")
+                    if damaged and attempt < 2:
+                        # A writer can replace an incomplete line during this read. The caller can hold the lock.
+                        continue
                     try:
                         current = path.stat()
                     except FileNotFoundError:
@@ -494,7 +523,7 @@ def read_message_keys(directory: Path, *, require_readable: bool = False) -> obj
                     if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
                         continue
                     if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
-                        return MessageKeyRecords(data, changes)
+                        return MessageKeyRecords(data, changes, damaged=bool(damaged))
                     decoded = cast(object, json.loads(data))
                     if changes:
                         if not isinstance(decoded, dict):
@@ -516,7 +545,8 @@ def write_message_keys(directory: Path, keys: object) -> None:
     pending = path.exists()
     if pending:
         # A full snapshot includes the changes from its read. Keep replay safe until removal.
-        changes = _read_changes(path)
+        changes, damaged = _read_changes(path)
+        _save_damaged(directory, damaged)
         records = cast(dict[str, object], keys)
         edits = {key: records.get(key) for key, old in changes.items() if records.get(key) != old}
         if edits:

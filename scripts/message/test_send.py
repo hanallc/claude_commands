@@ -3813,6 +3813,39 @@ class SendTests(SendFixture):
                 self.assertEqual(changes.exists(), not old_sends)
                 self.assertTrue(send.once_accepted(key))
 
+    def test_a_damaged_key_line_stops_no_send_and_gives_one_notice(self) -> None:
+        self.session("id-1", "recipient")
+        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
+        wake = self.enterContext(mock.patch.object(review_hold, "request_kept_delivery", return_value=True))
+        review_hold.write_message_keys(send.STATE, {"padding": {"last": {"p": "x" * 1024}}})
+        review_hold.prepare_message_keys(send.STATE, send.now())
+        _ = (send.STATE / "keys.changes").write_bytes(b"broken\n")
+        for key in ("first", "second", "third"):
+            self.assertEqual(self.send("--to", "session:id-1", "--from", "test", "--text", key, "--key", key).outcome, "sent")
+        self.assertEqual([message.text for message in self.relayed], ["first", "second", "third"])
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+        damaged, = send.STATE.glob(review_hold.DAMAGED_KEYS + "*")
+        self.assertIn(str(damaged), notice["text"])
+        self.assertEqual(damaged.read_bytes(), b"broken\n")
+        wake.assert_called_once_with(send.PENDING_READER)
+
+    def test_a_failed_damage_notice_waits_for_the_next_send(self) -> None:
+        self.session("id-1", "recipient")
+        _ = self.enterContext(mock.patch.object(review_hold, "request_kept_delivery", return_value=True))
+        damaged = send.STATE / review_hold.DAMAGED_KEYS
+        damaged.parent.mkdir(parents=True, exist_ok=True)
+        _ = damaged.write_bytes(b"broken\n")
+        with (mock.patch.object(send, "save_failed_message", side_effect=OSError("no space")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(self.send("--to", "session:id-1", "--from", "test", "--text", "first").outcome, "sent")
+        self.assertIn("no space", errors.getvalue())
+        self.assertTrue(damaged.exists())
+        self.assertEqual(self.send("--to", "session:id-1", "--from", "test", "--text", "second").outcome, "sent")
+        self.assertFalse(damaged.exists())
+        _ = damaged.write_bytes(b"broken\n")
+        self.assertEqual(self.send("--to", "session:id-1", "--from", "test", "--text", "third").outcome, "sent")
+        self.assertEqual(len(send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))), 1)
+
     def test_expired_reply_allows_a_resend_with_the_same_once_key(self) -> None:
         address = self.relay_record(42, "verify")
         key = "retry-expired-reply"

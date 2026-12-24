@@ -931,9 +931,9 @@ class MessageKeyTests(unittest.TestCase):
         records = self.read()
         records["one"] = {"last": {}}
         review_hold.write_message_keys(self.root, records)
-        original = cast(Callable[[Path], dict[str, object]], getattr(review_hold, "_read_changes"))
+        original = cast(Callable[[Path], tuple[dict[str, object], bytes]], getattr(review_hold, "_read_changes"))
 
-        def replace_base(path: Path) -> dict[str, object]:
+        def replace_base(path: Path) -> tuple[dict[str, object], bytes]:
             if path == self.changes and replacement.exists():
                 os.replace(replacement, self.base)
             return original(path)
@@ -945,10 +945,10 @@ class MessageKeyTests(unittest.TestCase):
                              {"replacement": {}, "one": {"last": {}}})
 
     def test_reader_takes_the_lock_when_writers_change_every_read(self) -> None:
-        original = cast(Callable[[Path], dict[str, object]], getattr(review_hold, "_read_changes"))
+        original = cast(Callable[[Path], tuple[dict[str, object], bytes]], getattr(review_hold, "_read_changes"))
         writes: list[int] = []
 
-        def write_before(path: Path) -> dict[str, object]:
+        def write_before(path: Path) -> tuple[dict[str, object], bytes]:
             with suppress(review_hold.MessageStateBusy), review_hold.lock_message_state(self.root, timeout=0):
                 writes.append(len(writes))
                 write_text_atomic(self.base, json.dumps({"write": {"count": len(writes)}}))
@@ -960,7 +960,7 @@ class MessageKeyTests(unittest.TestCase):
                                  {"write": {"count": len(writes)}})
         self.assertEqual(len(writes), 6)
 
-    def test_partial_tail_and_damaged_line(self) -> None:
+    def test_partial_tail(self) -> None:
         records = self.read()
         records["two"] = {"last": {}}
         review_hold.write_message_keys(self.root, records)
@@ -971,10 +971,90 @@ class MessageKeyTests(unittest.TestCase):
         records["three"] = {"last": {}}
         review_hold.write_message_keys(self.root, records)
         self.assertEqual(set(self.read()), {"one", "two", "three", "padding"})
-        with self.changes.open("ab") as stream:
-            _ = stream.write(b'broken\n{"two":null}\n')
-        with self.assertRaises(ValueError):
-            _ = self.read()
+
+    def test_a_damaged_line_stops_no_read_or_write(self) -> None:
+        damaged = b'broken\n["two"]\n\xff\n'
+        for snapshot in (False, True):
+            with self.subTest(snapshot=snapshot):
+                review_hold.write_message_keys(self.root, self.initial)
+                review_hold.prepare_message_keys(self.root, self.at - timedelta(days=1))
+                _ = self.changes.write_bytes(b'{"before":{}}\n' + damaged + b'{"after":{}}\n')
+                # The caller can hold the lock during the read.
+                with review_hold.lock_message_state(self.root):
+                    records = self.read()
+                    self.assertEqual(set(records), {"one", "padding", "before", "after"})
+                    records["new"] = {"last": {}}
+                    review_hold.write_message_keys(self.root, dict(records) if snapshot else records)
+                self.assertFalse(self.changes.exists())
+                self.assertEqual(json.loads(self.base.read_bytes()),
+                                 {**self.initial, "before": {}, "after": {}, "new": {"last": {}}})
+                self.assertEqual((self.root / review_hold.DAMAGED_KEYS).read_bytes(), damaged)
+
+    def test_a_damaged_line_stays_until_its_copy_is_saved(self) -> None:
+        _ = self.changes.write_bytes(b"broken\n")
+        records = self.read()
+        records["new"] = {"last": {}}
+        with (mock.patch.object(review_hold, "write_bytes_atomic", side_effect=OSError("no space")),
+              redirect_stderr(io.StringIO()) as errors):
+            review_hold.write_message_keys(self.root, records)
+        self.assertIn("no space", errors.getvalue())
+        self.assertTrue(self.changes.read_bytes().startswith(b"broken\n"))
+        fresh = self.read()
+        self.assertEqual(fresh["new"], {"last": {}})
+        fresh["next"] = {"last": {}}
+        review_hold.write_message_keys(self.root, fresh)
+        self.assertFalse(self.changes.exists())
+        self.assertEqual((self.root / review_hold.DAMAGED_KEYS).read_bytes(), b"broken\n")
+
+    def test_reader_retries_an_incomplete_line_that_a_writer_replaces(self) -> None:
+        original = cast(Callable[[Path], tuple[dict[str, object], bytes]], getattr(review_hold, "_read_changes"))
+        reads: list[int] = []
+
+        def replace_line(path: Path) -> tuple[dict[str, object], bytes]:
+            result = original(path)
+            reads.append(len(reads))
+            _ = self.changes.write_bytes(b'{"two":{}}\n')
+            return result
+
+        _ = self.changes.write_bytes(b'{"par{"two":{}}\n')
+        with mock.patch.object(review_hold, "_read_changes", replace_line):
+            self.assertIn("two", self.read())
+        self.assertEqual(len(reads), 2)
+
+    def test_a_missing_base_keeps_the_saved_change(self) -> None:
+        records = self.read()
+        records["two"] = {"last": {}}
+        self.base.unlink()
+        with redirect_stderr(io.StringIO()) as errors:
+            review_hold.write_message_keys(self.root, records)
+        self.assertIn("could not join", errors.getvalue())
+        fresh = cast(dict[str, object], review_hold.read_message_keys(self.root, require_readable=True))
+        self.assertEqual(fresh, {"two": {"last": {}}})
+        review_hold.write_message_keys(self.root, fresh)
+        self.assertFalse(self.changes.exists())
+        self.assertEqual(json.loads(self.base.read_bytes()), fresh)
+
+    def test_the_last_read_of_another_folder_takes_the_state_lock(self) -> None:
+        folder = self.root / "notice-recovery"
+        folder.mkdir()
+        locked: list[Path] = []
+        original = review_hold.lock_message_state
+
+        @contextmanager
+        def record(directory: Path, *, timeout: float | None = None) -> Generator[None]:
+            locked.append(directory)
+            with original(directory, timeout=timeout):
+                yield
+
+        def change_base(_path: Path) -> tuple[dict[str, object], bytes]:
+            if not locked:
+                write_text_atomic(folder / "keys.json", "{}")
+            return {}, b""
+
+        with (mock.patch.object(review_hold, "lock_message_state", record),
+              mock.patch.object(review_hold, "_read_changes", change_base)):
+            self.assertEqual(review_hold.read_message_keys(folder, require_readable=True, state=self.root), {})
+        self.assertEqual(locked, [self.root])
 
     def test_append_reports_a_sync_failure(self) -> None:
         records = self.read()
@@ -1234,21 +1314,6 @@ class MessageKeyTests(unittest.TestCase):
         self.assertFalse(self.changes.exists())
         self.assertEqual(json.loads(self.base.read_bytes()), dict(fresh))
 
-        base = self.base.read_bytes()
-        records = self.read()
-        records["four"] = {"last": {}}
-        _ = self.changes.write_bytes(b"broken\n")
-        with redirect_stderr(io.StringIO()) as errors:
-            review_hold.write_message_keys(self.root, records)
-        self.assertEqual(len(errors.getvalue().splitlines()), 1)
-        self.assertIn("could not join", errors.getvalue())
-        self.assertEqual(self.base.read_bytes(), base)
-        damaged, saved = self.changes.read_bytes().splitlines()
-        self.assertEqual(damaged, b"broken")
-        self.assertEqual(json.loads(saved), {"four": records["four"]})
-        with self.assertRaises(ValueError):
-            _ = self.read()
-
     def test_marked_base_keeps_the_append_after_a_full_or_partial_read(self) -> None:
         for mark in ({"last": {"reader": "old"}}, {"once_accepted": True}, {"once_confirmed": True}):
             for full_read in (False, True):
@@ -1296,6 +1361,14 @@ class MessageKeyTests(unittest.TestCase):
         self.assertEqual(dict(self.read()), self.initial)
 
     def test_two_processes_keep_both_keys(self) -> None:
+        self.check_two_processes(limit=1024 * 1024, writes=1)
+        self.assertEqual(len(self.changes.read_bytes().splitlines()), 2)
+
+    def test_two_processes_keep_every_key_at_the_join_limit(self) -> None:
+        self.check_two_processes(limit=256, writes=20)
+        self.assertLess(self.changes.stat().st_size if self.changes.exists() else 0, 256)
+
+    def check_two_processes(self, *, limit: int, writes: int) -> None:
         self.initial["padding"] = {"text": "x" * (1024 * 1024)}
         review_hold.write_message_keys(self.root, self.initial)
         review_hold.prepare_message_keys(self.root, self.at - timedelta(days=1))
@@ -1305,16 +1378,18 @@ import sys
 from scripts.message import review_hold
 
 root = Path(sys.argv[1])
+review_hold.LARGE_KEY_FILE = int(sys.argv[3])
 print("ready", flush=True)
-with review_hold.lock_message_state(root):
-    records = review_hold.read_message_keys(root, require_readable=True)
-    records[sys.argv[2]] = {"last": {}}
-    review_hold.write_message_keys(root, records)
+for number in range(int(sys.argv[4])):
+    with review_hold.lock_message_state(root):
+        records = review_hold.read_message_keys(root, require_readable=True)
+        records[f"{sys.argv[2]}-{number}"] = {"last": {}}
+        review_hold.write_message_keys(root, records)
 """
         with review_hold.lock_message_state(self.root):
             children: list[subprocess.Popen[str]] = [
                 self.enterContext(subprocess.Popen(
-                    [sys.executable, "-c", program, str(self.root), key], stdout=subprocess.PIPE, text=True,
+                    [sys.executable, "-c", program, str(self.root), key, str(limit), str(writes)], stdout=subprocess.PIPE, text=True,
                     cwd=Path(__file__).resolve().parents[2],
                 ))
                 for key in ("left", "right")
@@ -1324,8 +1399,8 @@ with review_hold.lock_message_state(root):
                 self.assertEqual(cast(str, child.stdout.readline()).strip(), "ready")
         for child in children:
             self.assertEqual(child.wait(), 0)
-        self.assertEqual(len(self.changes.read_bytes().splitlines()), 2)
-        self.assertEqual(dict(self.read()), {**self.initial, "left": {"last": {}}, "right": {"last": {}}})
+        added: dict[str, object] = {f"{key}-{number}": {"last": {}} for key in ("left", "right") for number in range(writes)}
+        self.assertEqual(dict(self.read()), {**self.initial, **added})
 
     def test_random_changes_match_a_dictionary(self) -> None:
         rng = random.Random(3153)
