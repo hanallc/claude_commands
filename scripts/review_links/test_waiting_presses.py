@@ -199,14 +199,15 @@ class SavedAnswerTests(ListPageFixture):
  (await openRow(row({source.number}))).querySelector('[data-list-linked-card]').click();
  check(recordDetails(row({report.number})).querySelectorAll('[data-saved-text]').length===1,'The closed row keeps its line.');
  await until(()=>dialog.querySelector('[data-list-linked-overlay] .list-ask[data-saved-answer]'));
- const lines=[...dialog.querySelectorAll('[data-saved-text]')].map(line=>line.textContent);
+ // The copied row has its own line in a cell that the dialog does not show.
+ const lines=[...dialog.querySelectorAll('[data-saved-text]')].filter(line=>line.getClientRects().length).map(line=>line.textContent);
  check(JSON.stringify(lines)===JSON.stringify([{json.dumps(self.waiting_text("Approved"))}]),'Show one line: '+lines);
 """)
 
             _ = self.studio_evaluate("localStorage.setItem('test-answers','refuse');dispatchEvent(new Event('online'))")
             self.studio_wait(f"{button}?.getClientRects().length")
-            self.assertEqual(self.studio_evaluate(f"""[document.querySelectorAll('[data-list-linked-overlay] [data-saved-text]').length,
-                {ask}.querySelector('h3').textContent]"""), [0, "Needs your approval"])
+            self.assertEqual(self.studio_evaluate(f"""[[...document.querySelectorAll('[data-list-linked-overlay] [data-saved-text]')]
+                .filter(line=>line.getClientRects().length).length,{ask}.querySelector('h3').textContent]"""), [0, "Needs your approval"])
             _ = self.studio_evaluate("localStorage.removeItem('test-answers')")
             self.studio_click(button)
             self.studio_wait(f"!{ask} && !document.sendActive()")
