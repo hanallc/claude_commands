@@ -377,6 +377,8 @@ class TopPriorityAttempt(TypedDict):
     escaped: bool
     dialog: NotRequired[DialogProof]
     unanswered: NotRequired[bool]
+    # The last reason in fire.log. A reason that is not logged changes only last_skip.
+    last_logged: NotRequired[str]
     last_skip: NotRequired[str]
     last_skip_at: NotRequired[float]
     last_screen: NotRequired[str]
@@ -1816,18 +1818,20 @@ def log_decision(agent: str, subject: str, decision: str) -> None:
 
 
 def log_skip(agent: str, subject: str, reason: str, last: str) -> None:
-    """Log each new reason that keeps a prompt open. A sent Escape has its own line, so its later checks add none."""
-    if reason not in (last, ESCAPE_ALREADY_SENT, REFUSAL_ALREADY_RECORDED):
+    """Log each new reason that keeps a prompt open."""
+    if reason != last:
         log_decision(agent, subject, f"not refused: {reason}")
 
 
 def save_top_priority_skip(path: Path, attempt: TopPriorityAttempt, reason: str, now: float,
-                           *, screen: tuple[str, ...] = (), waiting: bool = False) -> None:
+                           *, screen: tuple[str, ...] = (), logged: bool = True) -> None:
     reason = " ".join(reason.splitlines())
     subject = "delegate" if attempt.get("delegate_to") else "top priority"
     print(f"stall-watch: {attempt['agent']}: {subject} prompt: {reason}", file=sys.stderr)
-    if not waiting:
-        log_skip(attempt["agent"], f"{subject} prompt", reason, attempt.get("last_skip", ""))
+    # A sent Escape and a refusal have their own lines, so later checks add none.
+    if logged and not (attempt["escaped"] or attempt["refused"]):
+        log_skip(attempt["agent"], f"{subject} prompt", reason, attempt.get("last_logged", ""))
+        attempt["last_logged"] = reason
     attempt["last_skip"] = reason
     attempt["last_skip_at"] = now
     if screen:
@@ -1840,7 +1844,10 @@ def save_top_priority_skip(path: Path, attempt: TopPriorityAttempt, reason: str,
 def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, session: str, pid: int,
                               call: PendingTool, command: str, now: float, delay: float, deadline: float,
                               *, blocked: bool = True, inspection_error: str = "", delegate_to: str = "") -> None:
-    """Save the call, then refuse it only while the named pane still shows its prompt."""
+    """Save the call, then refuse it only while the named pane still shows its prompt.
+
+    When blocked is false, the watcher found no prompt or could not look, so fire.log gets no reason.
+    """
     if not call.id or call.transcript is None or pid <= 0:
         return
     identity = hashlib.sha256(f"{session}\0{call.id}".encode()).hexdigest()
@@ -1861,23 +1868,23 @@ def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, s
         save_top_priority_skip(path, attempt, "pane shows a credential prompt", now)
         return
     if started is not None and call.started < started:
-        save_top_priority_skip(path, attempt, "call started before the current Claude process", now)
+        save_top_priority_skip(path, attempt, "call started before the current Claude process", now, logged=blocked)
         return
     if attempt["refused"] or attempt["escaped"]:
         save_top_priority_skip(path, attempt, REFUSAL_ALREADY_RECORDED if attempt["refused"] else ESCAPE_ALREADY_SENT, now)
         return
     if inspection_error:
-        save_top_priority_skip(path, attempt, inspection_error, now)
+        save_top_priority_skip(path, attempt, inspection_error, now, logged=blocked)
         return
     if time.monotonic() >= deadline:
-        save_top_priority_skip(path, attempt, "pane inspection deadline exhausted", now)
+        save_top_priority_skip(path, attempt, "pane inspection deadline exhausted", now, logged=blocked)
         return
     if not blocked:
-        save_top_priority_skip(path, attempt, "producer pane is not blocked", now)
+        save_top_priority_skip(path, attempt, "producer pane is not blocked", now, logged=False)
         return
     if now - call.started < delay:
         save_top_priority_skip(path, attempt, "stall delay has not elapsed", now,
-                               screen=permission_screen(pane, claude=True), waiting=True)
+                               screen=permission_screen(pane, claude=True), logged=False)
         return
     labels = [line.strip(FRAME) for line in pane.splitlines()[-PROMPT_LINES:]]
     layout = bash_permission_layout(labels)
@@ -2104,7 +2111,9 @@ def save_prompt_skip(watch: WatchedUnit | WatchedShowrunner, prompt: PromptWait,
                      *, screen: tuple[str, ...] = ()) -> None:
     reason = " ".join(reason.splitlines())
     print(f"stall-watch: {watch.name}: permission refusal: {reason}", file=sys.stderr)
-    log_skip(watch.name, "permission prompt", reason, prompt.get("last_skip", ""))
+    # A sent Escape has its own line, so later checks add none.
+    if not prompt.get("escaped"):
+        log_skip(watch.name, "permission prompt", reason, prompt.get("last_skip", ""))
     prompt["last_skip"] = reason
     prompt["last_skip_at"] = now
     if screen:
