@@ -121,6 +121,7 @@ class LeftOutFiles:
             destination = installed / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.symlink_to(python if relative.suffix == ".py" else shell)
+            os.utime(destination, (0, 0), follow_symlinks=False)
         return tuple(copied)
 
     def watch(self, case: unittest.TestCase, installed: Path) -> None:
@@ -131,11 +132,14 @@ class LeftOutFiles:
 
     def _check(self, fail: Callable[[str], object], installed: Path) -> None:
         used = set(self.log.read_text(encoding="utf-8").splitlines()) if self.log.exists() else set[str]()
-        if not used and any(trap.stat().st_atime for trap in self.traps):
+        read = any(trap.stat().st_atime for trap in self.traps)
+        if read and not used:
             # A program read the text of a trap and did not run it. A link that was followed has a new access time.
-            used = {str(path) for path in installed.rglob("*") if path.is_symlink()
-                    and path.readlink() in self.traps and path.lstat().st_atime_ns > path.lstat().st_ctime_ns}
-        if used:
+            # Path.walk follows no link, and readlink comes last, because each of them sets that time.
+            links = [folder / name for folder, _, names in installed.walk() for name in names if (folder / name).is_symlink()]
+            used = {str(link) for link in links
+                    if (state := link.lstat()).st_atime_ns >= state.st_ctime_ns and link.readlink() in self.traps}
+        if used or read:
             names = "\n".join(sorted(os.path.relpath(name, installed) for name in used))
             _ = fail(f"The test uses files that its fixture leaves out. Add the files to {self.list_file}:\n{names}")
 
