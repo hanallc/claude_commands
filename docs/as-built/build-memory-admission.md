@@ -3042,7 +3042,10 @@ A Verify call that a session shell started has no detached record, so it stops b
 The top `verify.sh` is the highest `verify.sh` above the step holder, with no `copies.py` or other stop owner above it.
 It must be outside a detached scope and have no detached record.
 `verify.sh` stops its step on TERM and ends with 143; the row shows **Stopped** when that `verify.sh` ends.
-`kill_action.queued_target` picks the route of a queued row in this order: detached record, `copies.py` run, session Cargo tree, session Verify call.
+Another command that `copies.py run` starts, such as a shell command, stops by one TERM to its `copies.py` (List 1010).
+`copies.py` sends TERM to its whole command group, removes its copy and ends; the row shows **Stopped** when it ends.
+The nearest stop owner above the step holder must be that `copies.py`, with no `gate.py` above it.
+`kill_action.queued_target` picks the route of a queued row in this order: detached record, Verify call of `copies.py`, other command of `copies.py`, session Cargo tree, session Verify call.
 A hold row between steps keeps the Kill of its steps (List 1010).
 Its `verify.sh` holds no queue place then, so the route starts from the run's own `verify.sh` with the session of the hold's staff row.
 The row then has the same reference as its step rows, so Kill takes the same route.
@@ -3138,11 +3141,29 @@ The page checks results at `page_refresh_seconds` intervals.
 The result stays visible outside the table when the row leaves.
 The page shows finished results for two refresh intervals.
 The Kill cell shows the unavailable tip when the server has no verified stop route.
-A Mac row of a placed run offers Kill when it is not a CI, Verify or merge test row.
+A Mac row of a placed run offers Kill. A CI row and a merge test row use the shared Kill below.
 The server checks the PID, the start time and the owner on the Mac over SSH, then sends one TERM to that process.
 The row shows **Stopping** until the process ends. After `program_stop_seconds` with a live process, it shows the reason and offers Kill again.
 A Mac row keeps no message, because it has no registered starter.
-CI rows need a GitHub job cancellation route.
+A merge test and a GitHub CI run each have one Kill that all their rows share (List 1010).
+The confirmation then shows `KillOffer.warning` and hides the PID and the progress of the row.
+The warning is **This stops the whole merge test.** or **This cancels the whole CI run.**
+Each part of a merge test, on natedev, AWS or the Mac, uses the Kill of the merge run above it.
+`land_queue.land_can_stop` offers this Kill only when the detached run record holds the live merge run and its push has not started.
+A merge run with no group and no claim gets no Kill, because its record cannot show the start of a push.
+The server checks this again at confirmation, then stops the detached run through its record.
+The row shows **Stopped** when the run slice is empty and no gate controller of the run is unconfirmed.
+The merge stays stopped (List 1010). The server saves the Kill hold of its group or urgent claim before the stop.
+When the stop does not happen, the server removes the hold.
+Then the merge line shows **Killed from the Builds page**, and only `land_queue.py resume-group <id>` lets the merge run again.
+The showrunner of the merge unit gets the one Kill message, with that command. With no merge unit, the starter gets it.
+A CI row offers Kill when its step has a `GitHubRun`: the repository, the run id and the run attempt.
+At confirmation the server reads that attempt at GitHub.
+Exactly one running job must have the runner and the machine of the row, and a start at or before the start of the row.
+The server then runs `gh run cancel`, which cancels each job of the run.
+The row shows **Stopping** until GitHub reports the attempt as completed, then **Stopped**.
+After `cloud_gate.termination_timeout_s` without that report, the row shows the reason and offers Kill again.
+A cold `gh` login also gives **Stop unconfirmed**. A CI run has no registered caller, so Kill sends no message.
 The targeted gate cleanup reaps module leaders and has no confirmation for all descendants.
 
 ## Invariants
@@ -3988,6 +4009,9 @@ The read needs a readable `Runner.Worker` ancestor, and a request pid with anoth
 So a CI step that waited from an older front gets its job start when it reconnects after a service reload.
 A later failed read keeps the saved job start.
 The service copies a `JobStart` into the waiting row as `ci_job_start` and into the saved `WaiterPlace`.
+`ServiceEstimateRequest.github_run` carries `GitHubRun(repository, run_id, attempt)` from `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`, or `GitHubRunNotRecorded`.
+The service keeps it in the waiting row, the saved `WaiterPlace` and the running step.
+A repeated request without it uses the saved one. The Mac reading keeps the same identity in `MacBuild.github_run`.
 The service sets `order_since` to the earliest of the step arrival, the run place, and the job start.
 So each step of one CI job ranks at the job start, ahead of steps that arrived after the job started.
 The service uses this time within the run's group.
