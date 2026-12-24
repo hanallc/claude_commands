@@ -471,6 +471,7 @@ KeyedMessage = TypedDict(
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
+        "readers_gone": NotRequired[bool],
         "director_delivery": NotRequired[DirectorDelivery],
         "worker_delivery": NotRequired[WorkerDelivery],
         "result_origin": NotRequired[str],
@@ -531,6 +532,7 @@ UnkeyedMessage = TypedDict(
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
+        "readers_gone": NotRequired[bool],
         "director_delivery": NotRequired[DirectorDelivery],
         "worker_delivery": NotRequired[WorkerDelivery],
         "result_origin": NotRequired[str],
@@ -1919,7 +1921,7 @@ def decode_message_fields(value: object, *, protected: bool = False) -> QueuedMe
     if "send_order" in values and (not isinstance(order, int) or isinstance(order, bool) or order < 0):
         return None
     flags = ("arrival_warning", "review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender",
-             "after_stop", "result_escalated", "result_director_accepted", "duty_due")
+             "after_stop", "result_escalated", "result_director_accepted", "readers_gone", "duty_due")
     if any(field in values and not isinstance(values[field], bool) for field in flags):
         return None
     if "arrival_sources" in values:
@@ -12731,7 +12733,7 @@ def result_rows_locked(path: Path) -> list[QueueRow]:
 
 
 def director_pending(entry: QueuedMessage) -> bool:
-    return result_message(entry) and entry.get("director_delivery") == "pending"
+    return result_message(entry) and entry.get("director_delivery") == "pending" and not entry.get("readers_gone")
 
 
 def needs_release(entry: QueuedMessage) -> bool:
@@ -14647,7 +14649,7 @@ def restore_session_retries(path: Path) -> list[QueueRow]:
 def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
                          socket_mailboxes: set[staff.StaffId] | None = None,
                          result_mailboxes: set[staff.StaffId] | None = None,
-                         accepted_results: set[Path] | None = None) -> dict[staff.StaffId, float]:
+                         parked_results: set[Path] | None = None) -> dict[staff.StaffId, float]:
     """Restore the earliest saved deadline for each mailbox, even without a release request."""
     notices: dict[staff.StaffId, float] = {}
     for path in (STATE / "queue").glob("*.jsonl"):
@@ -14668,8 +14670,8 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
                 if not result_message(row.message):
                     continue
                 prepare_result(row.message)
-                if accepted_results is not None and accepted_and_parked(row.message):
-                    accepted_results.add(path)
+                if parked_results is not None and (accepted_and_parked(row.message) or unaccepted_and_parked(row.message)):
+                    parked_results.add(path)
             if not needs_release(row.message) and not parked_peer(row.message):
                 continue
             owner = _saved_mailbox_key(row.message)
@@ -18051,8 +18053,21 @@ def accepted_and_parked(entry: QueuedMessage) -> bool:
             and not entry.get("duty_due") and not active_kept(entry))
 
 
+def unaccepted_and_parked(entry: QueuedMessage) -> bool:
+    """Only the director of this result can still accept it. The text of a stopped pass goes to no other reader."""
+    return (entry["reason"] == RUN_RESULT and entry.get("director_delivery") == "pending" and "director_id" in entry
+            and not entry.get("after_stop") and not entry.get("duty_due") and not active_kept(entry))
+
+
+def result_notice_accepted(entry: QueuedMessage) -> bool:
+    """The holder of the notices has the full text of the result."""
+    states = read_key_states(require_readable=True)
+    return any(accepted_in_state(states, f"missing-recipient:{role}:{kept_attempt_key(entry)}")
+               for role in ("owner", "alternate"))
+
+
 def remove_results_without_readers(paths: set[Path]) -> None:
-    """Remove a result that its director accepted, after its worker left the staff."""
+    """Remove a result after its worker left the staff, if its director or the notice holder accepted the text."""
     if not paths:
         return
     try:
@@ -18061,35 +18076,54 @@ def remove_results_without_readers(paths: set[Path]) -> None:
         return
     if membership.completeness is not staff.StaffCompleteness.COMPLETE:
         return
-    # A worker with an open retirement can still return.
+    # A member with an open retirement can still return.
     present = {row.id for row in membership.all_rows} | {*membership.pending_retire, *membership.retirement_cleanup}
-
-    def unread(entry: QueuedMessage) -> bool:
-        owner = _saved_mailbox_key(entry)
-        return (accepted_and_parked(entry) and owner.startswith(STAFF_PREFIX)
-                and staff.StaffId(owner.removeprefix(STAFF_PREFIX)) not in present)
 
     for path in sorted(paths):
         try:
             with locked():
-                rows = result_rows_locked(path)
-                removed = [row.message for row in rows if isinstance(row, ReadableQueueRow) and unread(row.message)]
-                if not removed:
+                remaining: list[QueueRow] = []
+                removed: list[tuple[QueuedMessage, str]] = []
+                changed = False
+                for row in result_rows_locked(path):
+                    if isinstance(row, ReadableQueueRow):
+                        entry = row.message
+                        owner = _saved_mailbox_key(entry)
+                        worker_left = (owner.startswith(STAFF_PREFIX)
+                                       and staff.StaffId(owner.removeprefix(STAFF_PREFIX)) not in present)
+                        if worker_left and accepted_and_parked(entry):
+                            removed.append((entry, "The director accepted the result. The worker left the staff."))
+                            continue
+                        if unaccepted_and_parked(entry):
+                            readers_gone = (worker_left and entry.get("director_id") not in present
+                                            and not queued_result_transport(entry))
+                            if readers_gone and result_notice_accepted(entry):
+                                removed.append((entry, "The holder of the notices has the result. "
+                                                + "The worker and the director left the staff."))
+                                continue
+                            # The notice was requested. The result stays, but no try can find a reader.
+                            stopped = readers_gone and entry.get("duty_due") is False
+                            if entry.get("readers_gone", False) != stopped:
+                                entry["readers_gone"] = stopped
+                                row = _new_queue_row(entry)
+                                changed = True
+                    remaining.append(row)
+                if not removed and not changed:
                     continue
-                _rewrite_queue(path, [row for row in rows if not isinstance(row, ReadableQueueRow) or not unread(row.message)])
-                _forget_kept_receipts_locked([receipt for entry in removed
+                _rewrite_queue(path, remaining)
+                _forget_kept_receipts_locked([receipt for entry, _ in removed
                                               for receipt in (entry.get("kept_receipt", ""), kept_attempt_key(entry)) if receipt])
-                for entry in removed:
-                    log_kept_locked(entry, "removed", "The director accepted the result. The worker left the staff.", parked=True)
+                for entry, detail in removed:
+                    log_kept_locked(entry, "removed", detail, parked=True)
         except (OSError, ValueError) as error:
-            report_release_error(path.name, f"accepted result removal: {path}: {error}")
+            report_release_error(path.name, f"parked result removal: {path}: {error}")
 
 
 def check_result_timers() -> None:
     """Wake each unfinished result mailbox without changing its retry deadline."""
     results: set[staff.StaffId] = set()
-    accepted: set[Path] = set()
-    _ = restore_kept_notices(result_mailboxes=results, accepted_results=accepted)
+    parked: set[Path] = set()
+    _ = restore_kept_notices(result_mailboxes=results, parked_results=parked)
     for identity in sorted(results):
         try:
             if not review_hold.start_kept_delivery(identity, timer=True):
@@ -18097,7 +18131,7 @@ def check_result_timers() -> None:
         except OSError as error:
             report_release_error(identity, f"{identity}: wake failed; result remains queued. {error}")
     # The removal can wait for a lock or for the other machine. No wake waits for it.
-    remove_results_without_readers(accepted)
+    remove_results_without_readers(parked)
 
 
 def check_reply_timers() -> None:

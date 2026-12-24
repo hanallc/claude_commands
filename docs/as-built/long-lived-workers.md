@@ -816,7 +816,11 @@ The scan preserves converted rows, claims and unknown records.
 
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
 After a worker leaves the staff, the result timer also removes each parked result that the director accepted.
-It keeps the result if the staff record is incomplete or the retirement of the worker is open.
+If the worker and the director both left the staff, the timer also removes a result that no director accepted.
+It does this only after the holder of the message notices accepted the notice with the full text.
+If the notice is not accepted, the tries of the result stop and the result stays in the queue.
+A result without a saved director, a result after a stop and a result with a waiting director copy keep the usual tries.
+The timer changes nothing if the staff record is incomplete, or if the retirement of the worker or the director is open.
 `log.jsonl` gets one `removed` row for each removed result.
 A failed handoff keeps the worker copy and the run record.
 A late handoff checks the pass again. The next prune can remove the finished run after the retention period.

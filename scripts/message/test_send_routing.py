@@ -4747,6 +4747,83 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertIn("accepted", str(gone["text"]))
         self.assertIn("worker left the staff", str(gone["detail"]))
 
+    def park_result_without_director_acceptance(self, worker: staff.StaffId, director: staff.StaffId, *,
+                                               notice_requested: bool) -> tuple[Path, str]:
+        """Return the queue and the key of the notice for the result."""
+        queue = send.queue_path(send.staff_queue_key(worker))
+        send.queue_run_result(worker, "no-reader", "Detached run: no-reader\nResult: PASS")
+        with send.locked():
+            row, = send.result_rows_locked(queue)
+            assert isinstance(row, send.ReadableQueueRow)
+            entry = row.message
+            entry["director_id"] = director
+            entry["director_delivery"] = "pending"
+            _ = entry.pop("kept_after_busy", None)
+            if notice_requested:
+                entry["duty_due"] = False
+            send._rewrite_queue(queue, [send._new_queue_row(entry)])  # pyright: ignore[reportPrivateUsage]
+        return queue, "missing-recipient:owner:" + send.kept_attempt_key(entry)
+
+    def test_a_result_leaves_the_queue_when_only_the_notice_holder_has_it(self) -> None:
+        worker, _, _ = self.live_codex_worker()
+        director = self.fixture.parent
+        queue, notice = self.park_result_without_director_acceptance(worker.id, director.id, notice_requested=False)
+        saved = queue.read_bytes()
+        gone = staff.StaffSnapshot(())
+        with mock.patch.object(review_hold, "start_kept_delivery"), mock.patch.object(staff, "authority_snapshot") as authority:
+            authority.return_value = gone
+            send.check_result_timers()
+            self.assertEqual(queue.read_bytes(), saved, "the notice is not accepted")
+            send.record_once(notice)
+            kept = {
+                "the director is on the staff": staff.StaffSnapshot((director,)),
+                "the worker is on the staff": staff.StaffSnapshot((worker,)),
+                "the staff record is incomplete": replace(gone, completeness=staff.StaffCompleteness.INCOMPLETE),
+                "the retirement of the director is open": replace(gone, pending_retire=(director.id,)),
+            }
+            for case, membership in kept.items():
+                with self.subTest(case):
+                    authority.return_value = membership
+                    send.check_result_timers()
+                    self.assertEqual(queue.read_bytes(), saved)
+            authority.return_value = gone
+            authority.side_effect = staff.StaffUnreadable("The staff record is unreadable.")
+            send.check_result_timers()
+            self.assertEqual(queue.read_bytes(), saved, "the staff record is unreadable")
+            authority.side_effect = None
+            with mock.patch.object(send, "queued_result_transport", return_value=True):
+                send.check_result_timers()
+            self.assertEqual(queue.read_bytes(), saved, "a copy waits for the director")
+            send.check_result_timers()
+        self.assertFalse(send.read_queue(queue))
+        rows = [cast(dict[str, object], json.loads(line)) for line in (send.STATE / "log.jsonl").read_text().splitlines()]
+        removed, = (row for row in rows if row.get("kept_event") == "removed")
+        self.assertIn("Result: PASS", str(removed["text"]))
+        self.assertIn("The worker and the director left the staff.", str(removed["detail"]))
+
+    def test_a_result_with_no_reader_stays_without_tries_until_its_notice_is_accepted(self) -> None:
+        worker, _, _ = self.live_codex_worker()
+        director = self.fixture.parent
+        queue, notice = self.park_result_without_director_acceptance(worker.id, director.id, notice_requested=True)
+        gone = staff.StaffSnapshot(())
+        with (mock.patch.object(review_hold, "start_kept_delivery") as wake,
+              mock.patch.object(staff, "authority_snapshot", return_value=gone) as authority):
+            send.check_result_timers()
+            wake.assert_called_once()
+            send.check_result_timers()
+            wake.assert_called_once()
+            entry, = send.read_queue(queue)
+            self.assertIn("Result: PASS", entry["text"])
+            self.assertFalse(send.needs_release(entry))
+            authority.return_value = staff.StaffSnapshot((director,))
+            send.check_result_timers()
+            entry, = send.read_queue(queue)
+            self.assertTrue(send.needs_release(entry), "a director that is back gets the result")
+            authority.return_value = gone
+            send.record_once(notice)
+            send.check_result_timers()
+        self.assertFalse(send.read_queue(queue))
+
     def test_expired_run_result_logs_director_handoff_without_worker_delivery(self) -> None:
         worker, pane, observed = self.live_codex_worker()
         world = self.fixture.world
