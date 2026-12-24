@@ -32,6 +32,30 @@ BOB = member("2c1f7d2e-5a43-4a3e-9d0b-6f1f2b9e8c11", "producer", "bob")
 MODELS = member("f5636030-6745-4ff4-aeda-4c2773d18da8", "unit", "models")
 MEMBERS = staff.StaffSnapshot((DWIGHT, BOB, MODELS))
 MAP_HEADER = "# Map a showrunner or unit to the producer it reports to.\n"
+SECTIONED = """# Model settings for the agent launchers.
+
+[roles]
+# text: family:model:effort for one or both families
+unit=claude:opus:medium
+worker.review=codex:astra:xhigh, claude:opus:
+
+[compact_windows]
+# text: auto or a token count
+unit=283800
+
+[code_mode]
+# Start each new Claude session of the role in Code Mode.
+# one of: true, false
+unit=false # each new unit
+
+# one of: true, false
+showrunner=false
+
+[codex.agents]
+gpt-6.2-sol=low,medium,high
+
+[producer_creations]
+"""
 
 
 class TuneTests(PublicationTestCase):
@@ -770,6 +794,96 @@ class TuneTests(PublicationTestCase):
         self.assertIn("amount at line 2", result.stderr)
         self.assertIn(f"amount.{host} at line 4", result.stderr)
         self.assertFalse(repo.ssh_log.exists())
+
+    def commit_sectioned(self) -> Path:
+        repo = self.repository
+        models = repo.config.with_name("models.conf")
+        _ = models.write_text(SECTIONED)
+        _ = repo.git(repo.checkout, "add", "config/models.conf")
+        _ = repo.git(repo.checkout, "commit", "-qm", "sectioned fixture")
+        _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
+        return models
+
+    def test_a_section_name_changes_one_row_live_on_the_mac_and_on_main(self) -> None:
+        repo = self.repository
+        models = self.commit_sectioned()
+        mac, peer = repo.root / "mac", repo.root / "peer"
+        for clone in (mac, peer):
+            _ = repo.git(repo.root, "clone", "-q", "--branch", "main", str(repo.origin), str(clone))
+        mac_env = {**repo.env, "CONF_DIR": str(mac / "config"), "XDG_STATE_HOME": str(mac / "state")}
+        text = SECTIONED
+        for key, stored, old, value in (
+                ("code_mode.unit", "code_mode.unit", "unit=false", "true"),
+                ("showrunner", "code_mode.showrunner", "showrunner=false", "true"),
+                ("roles.worker.review", "roles.worker.review", "worker.review=codex:astra:xhigh, claude:opus:",
+                 "codex:sol:high"),
+                ("codex.agents.gpt-6.2-sol", "codex.agents.gpt-6.2-sol", "gpt-6.2-sol=low,medium,high", "low")):
+            with self.subTest(key=key):
+                text = text.replace(old, f"{old.partition('=')[0]}={value}")
+                saved = self.run_tune("models", key, value, "--why", "Approved role setting", "--user-words", "yes")
+                self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+                self.assertIn(f"live now: {stored}={value}", saved.stdout)
+                self.assertEqual(models.read_text(), text)
+                self.assertEqual([(change.key, change.value) for change in self.waiting()], [(stored, value)])
+                send = [shlex.split(line) for line in repo.ssh_log.read_text().splitlines() if "live_settings.py" in line][-1]
+                self.assertEqual(send[-3:], ["models", stored, value])
+                order = next(word.partition("=")[2] for word in send if word.startswith(live_settings.SAVE_ORDER_ENV))
+                with mock.patch.dict(os.environ, {**mac_env, live_settings.SAVE_ORDER_ENV: order}, clear=True), \
+                        mock.patch("platform.system", return_value="Darwin"):
+                    self.assertEqual(live_settings.main(send[-3:]), 0)
+                self.assertEqual((mac / "config/models.conf").read_text(), text)
+                # Another change of the same file reaches main before the waiting row.
+                _ = repo.git(peer, "pull", "-q", "--ff-only", "origin", "main")
+                peer_models = peer / "config/models.conf"
+                line = f"peer-{order}=high\n"
+                _ = peer_models.write_text(peer_models.read_text() + line)
+                _ = repo.git(peer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                             "commit", "-qam", "Peer change")
+                _ = repo.git(peer, "push", "-q", "origin", "main")
+                text += line
+                for checkout, environment in ((repo.checkout, repo.env), (mac, mac_env)):
+                    _ = repo.git(checkout, "fetch", "-q", "origin", "main")
+                    with mock.patch.dict(os.environ, environment, clear=True):
+                        waiting_rows.move_to(checkout, "origin/main", fast_forward=True)
+                    self.assertEqual((checkout / "config/models.conf").read_text(), text)
+                    self.assertIn(old, repo.git(checkout, "show", "HEAD:config/models.conf"))
+                published = self.publish()
+                self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+                self.assertEqual(models.read_text(), text)
+                self.assertEqual(repo.git(repo.origin, "show", "main:config/models.conf") + "\n", text)
+                self.assertEqual(repo.git(repo.checkout, "log", "-1", "--format=%s"),
+                                 f"tune(models): {stored} {old.partition('=')[2]} -> {value}")
+                self.assertEqual(repo.git(repo.checkout, "status", "--porcelain=v1"), "")
+                self.assertEqual(self.waiting(), [])
+                _ = repo.git(mac, "fetch", "-q", "origin", "main")
+                with mock.patch.dict(os.environ, mac_env, clear=True):
+                    waiting_rows.move_to(mac, "origin/main", fast_forward=True)
+                self.assertEqual((mac / "config/models.conf").read_text(), text)
+
+    def test_a_shared_short_key_or_a_wrong_switch_refuses_without_a_write(self) -> None:
+        repo = self.repository
+        models = self.commit_sectioned()
+        before = self.snapshot()
+        for key, value, reason in (
+                ("unit", "true", "Use roles.unit, compact_windows.unit or code_mode.unit"),
+                ("code_mode.unit", "yes", "expected one of true, false"),
+                ("code_mode.showrunner", "True", "expected one of true, false"),
+                ("code_mode.producer", "true", "exact stored key is missing")):
+            with self.subTest(key=key, value=value):
+                result = self.run_tune("models", key, value, "--why", "Approved role setting", "--user-words", "yes")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(models.read_text(), SECTIONED)
+                self.assertEqual(self.snapshot(), before)
+                self.assertFalse(repo.ssh_log.exists())
+                self.assertEqual(self.waiting(), [])
+
+    def test_each_code_mode_row_of_the_repository_accepts_only_true_or_false(self) -> None:
+        source = SCRIPT.parents[2] / "config/models.conf"
+        for role in ("unit", "showrunner"):
+            conf.check(source, f"code_mode.{role}", "true")
+            with self.assertRaises(conf.Unusable):
+                conf.check(source, f"code_mode.{role}", "on")
 
     def test_exact_host_key_edits_its_first_line_and_preserves_comments(self) -> None:
         self.use_online_mac()
