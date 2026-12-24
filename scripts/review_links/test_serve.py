@@ -3801,7 +3801,14 @@ class SnapshotSweepTests(unittest.TestCase):
             _ = (folder / "image.png").write_bytes(b"fixture image")
             modified = now - age * 86400
             os.utime(folder, (modified, modified))
-        with patch("scripts.production.change_review.lists_directory", return_value=listing):
+        state = self.root.with_name(self.root.name + "-list-state")
+        with (patch("scripts.production.change_review.lists_directory", return_value=listing),
+              patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state)})):
+            # An absent List can hide the name of a picture, so the sweep keeps each one.
+            self.assertEqual(serve.sweep_snapshots(self.root, now), 0)
+            self.assertTrue((self.root / "change-images" / "000000000000").is_dir())
+            state.mkdir()
+            self.addCleanup(state.rmdir)
             self.assertEqual(serve.sweep_snapshots(self.root, now), 1)
         self.assertFalse((self.root / "change-images" / "000000000000").exists())
         self.assertTrue((self.root / "change-images" / "111111111111").is_dir())
