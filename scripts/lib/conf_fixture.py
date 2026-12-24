@@ -686,7 +686,10 @@ TEST_CONFIG_DEFAULTS = {
         "[claude.context]\n"
         "default=200k\n"
         "mythos=5:1m\n\n"
-        "[producer_creations]\n"
+        "[producer_creations]\n\n"
+        "[code_mode]\n"
+        "unit=false\n"
+        "showrunner=false\n"
     ),
     "nightly_review.conf": (
         "state_folder=nightly-review\n"
