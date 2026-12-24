@@ -249,5 +249,5 @@ Do not dispatch until this contract reaches one of its four persisted states.
 6. Run a probe of phase or berth state only with
    `~/.claude/scripts/lib/py ~/.claude/scripts/direct/closed_copy.py --session-dir <run> --repo <repo> -- <program>`.
    The probe reads the real paths. Its writes end with it and change no live run.
-   `phase_reservation.py` from a worktree refuses a live run folder outside the closed copy. The refusal gives the correct command.
+   `phase_reservation.py` from a worktree refuses a live run folder and its phase folders outside the closed copy. The refusal gives the correct command.
 </CoordinatePhaseReservation>
