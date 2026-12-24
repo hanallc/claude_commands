@@ -1741,8 +1741,8 @@ if __name__ == "__main__":
         sys.exit(2)
     # A run by hand reads the settings of this checkout, as a gate run does.
     checkout_settings = Path(__file__).resolve().parents[2] / "config"
-    if checkout_settings.is_dir():
-        _ = os.environ.setdefault("CONF_DIR", str(checkout_settings))
+    if checkout_settings.is_dir() and not os.environ.get("CONF_DIR"):
+        os.environ["CONF_DIR"] = str(checkout_settings)
     with ExitStack() as runner_cleanup:
         from scripts.lib import build_folders
 
