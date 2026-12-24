@@ -17,6 +17,7 @@ from typing import final, override
 
 from scripts.style import style_footprint
 
+from scripts.style.fixture_storage_test_support import fast_fixture_storage
 from scripts.style.style_reader_test_support import python_reader
 
 
@@ -37,6 +38,7 @@ class StyleFootprintTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(fast_fixture_storage())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="style-footprint-template-")))
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo

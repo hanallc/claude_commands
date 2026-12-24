@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.style.fixture_storage_test_support import fast_fixture_storage
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import json
@@ -89,6 +90,7 @@ class CoverageReportTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(fast_fixture_storage())
         cls.repository_seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         builder = cls(methodName="runTest")
         builder.repo = cls.repository_seed
