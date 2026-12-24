@@ -600,8 +600,11 @@ On main, a send can still fail and require manual recovery.
 ## Phase codexwarn — the uncertain-arrival warning survives a stop (List 5979)  · status: done (on main 183a45fd84)
 1. The message row stays until its warning is saved.
 
-## Phase relayacct — merge results after an account move (List 6204)  · status: in test (postmaster-relayacct-r2 8b5164a61a)
+## Phase relayacct — merge results after an account move (List 6204)  · status: done (on main e6196046cf)
 1. A sender with no staff row sends with the current showrunners account. It does not use the account of its process.
 
-## Phase sockworker — a send test leaves no release worker behind (List 6131)  · status: in test (postmaster-sockworker-r1 bd35c5a15c)
-1. The shared fixture of the send tests starts no detached `send.py` or `shutdown.py` worker.
+## Phase sockworker — a send test leaves no release worker behind (List 6131)  · status: done (on main e6196046cf)
+1. The change of List 2628 (5a057576e0) stops the shared send fixture from starting a detached release worker. The change of this unit is not used.
+
+## Phase typezero — the message tool files have no type warnings (List 5860)  · status: in test (postmaster-typezero-r2 417d82e65b)
+1. The files in `scripts/message` have no type errors and no type warnings. The behavior of the message tool stays the same.
