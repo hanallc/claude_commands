@@ -51,7 +51,7 @@ from scripts.message.codex_test_support import FakeDaemon, daemon_session_row, r
 from scripts.message import roster
 from scripts.message import sessions, session_records
 from scripts.accounts import accounts
-from scripts.agents import shutdown, staff_record
+from scripts.agents import shutdown, staff_record, unit_retirement
 from scripts.agents.test_support import ShutdownTestCase, write_machine_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.staff_test_support import (
@@ -102,7 +102,7 @@ class SendTests(SendFixture):
         claim = staff.RetirementCheckoutClaim(token, send.machine(), retired, retired)
         production = Production(self.root / "plan.md", "fixture", "main", self.root, self.root / "log.md",
                                 ZoneInfo("UTC"), parent)
-        unit = shutdown.RetiringUnit(production, row.name, self.root / "retired", "retired", row)
+        unit = unit_retirement.RetiringUnit(production, row.name, self.root / "retired", "retired", row)
         attempts: list[send.Message] = []
 
         def deliver(message: send.Message, _timeout: float) -> send.Result:
@@ -683,7 +683,7 @@ class SendTests(SendFixture):
         del self.staff_rows["recipient"]
         token = "fixture-retirement"
         with mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}):
-            journal = shutdown.retirement_journal(row)
+            journal = unit_retirement.retirement_journal(row)
             journal.parent.mkdir(parents=True)
             _ = journal.write_text(json.dumps({"completed_row": row.to_json(), "cleanup_token": token,
                 "session": row.current_session, "worktree": str(checkout), "checkout": str(checkout),

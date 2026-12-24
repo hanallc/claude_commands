@@ -38,6 +38,15 @@ class WaitTests(unittest.TestCase):
             with self.assertRaisesRegex(conf.Unusable, r"size\.fast\.seconds"):
                 _ = waits.read(waits.WaitSize.FAST)
 
+    def test_the_finish_command_of_a_wait_has_no_env_assignments(self) -> None:
+        wait = ["bash", str(waits.WAIT_SHELL), "--interval", "1", "--pid", "7", "--finish"]
+        cases = (([*wait, "python3 gate.py --tests-only 'a b'"], ("python3", "gate.py", "--tests-only", "a b")),
+                 ([*wait, "env WAIT_RESUME=/state bash verify.sh test"], ("bash", "verify.sh", "test")),
+                 (wait, ()), (wait[:-1], ()), ([*wait, "bash 'open"], ()))
+        for arguments, words in cases:
+            with self.subTest(arguments=arguments[6:]):
+                self.assertEqual(waits.finish_command(arguments), words)
+
     def test_limit_message_names_the_operation_seconds_and_key(self) -> None:
         limit = waits.WaitLimit(waits.OwnWait.STEVIE_POOL, 0.5)
         self.assertEqual(limit.limit_message("the Stevie token pool"),

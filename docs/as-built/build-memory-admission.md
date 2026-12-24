@@ -1070,6 +1070,7 @@ Native Mac and mac-linux each allow one claim per repository across all its chec
 Mac Linux claims use a separate file in the Mac claim directory.
 Adoption and cleanup can still use saved numbered claim files.
 The Mac resolves the repository before it takes the claim lock.
+A stop signal ends the wait of a queued Mac command for this lock (`mac_run.repository_claim`). The claim itself completes before the signal acts.
 The key follows local clone origins to the upstream repository. Git alternates supply objects only.
 The Mac runner reads the step history key from the submitting checkout. This read includes Git worktree URL rewrites.
 The Mac runner uses the shared origin to find the mirror and set the claim key.
@@ -1731,6 +1732,10 @@ The hook runs before each attempt and after a grant. An exception after a grant 
 Without a scope, it raises `QueuePlaceRefused` before the fork.
 Only `BUILDLOG_SCOPE=0` enables process-tree sampling for tests.
 `finish()` rereads `cgroup.procs` until empty before release. It sends TERM, then uses `cgroup.kill` after `program_stop_seconds`.
+After the kill, it waits for the same time. Then it prints the processes that still run (`ProgramStillRuns`).
+The place is then released with the status that the holder has, and the queue counts the memory of that scope as unowned memory.
+The wait for the program leader and the wait for the memory sampler have the same limit.
+The record of a program that still runs stays, and `cleanup_program_starts` tries again at a later start.
 The scoped wrapper requires a published sidecar and a live holder before program execution.
 A place that holds a reservation gives `--scope-start` the word `--reserved` (`program_start.ScopeReservation.HELD`).
 For such a place, the scoped wrapper exports `BUILDLOG_STEP_SCOPE`, the published scope folder, before program execution.
@@ -1742,6 +1747,8 @@ No reservation pays for its scope, so its flycheck compilers stay in the global 
 `test_queue_place.test_editor_server_starts_while_builds_wait` proves that the editor server gets no value.
 `QueuePlace.popen` installs no signal handler.
 It masks TERM, INT, and HUP until program publication and the `on_started` callback finish.
+A masked signal that the holder does not ignore gives the program `program_stop_seconds` to publish. Then `popen` stops the program, and the signal ends the holder.
+Without a signal, the wait for publication has no time limit.
 It then restores the caller's previous signal mask.
 The program wrapper unblocks these signals before exec.
 The program wrapper atomically publishes a `ProgramStart` record before execution.
@@ -1960,6 +1967,7 @@ The queue gives an admit only the local machine and the route that an `AdmitRequ
 After admission, a scoped place replaces its Python holder with Bash (`QueuePlace.wait_in_shell`, List 2710).
 The holder keeps its pid, its start time and its `queue_place.py` command line: it runs `bash -s -- queue_place.py -- <cargo> <arguments>` with `BASH_ENV` naming `queue_place_wait.sh`.
 Bash starts cargo, waits for its ownership record and waits for its end.
+After a stop signal, Bash waits `program_stop_seconds` for the ownership record and then ends the place.
 A second Bash process samples anon plus shmem of the scope into the peak `.max` and near-peak `.wave` files.
 Each keeps to `config/waits.conf` `wait_memory_limit_kb`.
 At the end Bash runs `queue_place.py --shell-wait-end`, which stops the scope, releases the place with cargo's status and removes the place folder.
@@ -2162,6 +2170,18 @@ It skips a paused sync and never waits for the sync lock.
 It uses the configured connection, reach, and rsync timeouts.
 A failed exchange prints one line and preserves the step result for the caller.
 The hourly task can retry the exchange.
+
+The push to a peer sends only the new rows of a month file (`<host>/<YYYY-MM>.jsonl`, `<host>/samples-<YYYY-MM>.jsonl` and the `ci/` month files).
+`copied_ends.py` runs on the peer in the reach command. It prints the size of each copy and the bytes at its two ends.
+Natedev sends new rows with `rsync --append` only when all of these conditions are true:
+
+- the peer copy ends with a whole row and is shorter than the source;
+- the source holds the same bytes at the two ends of that part;
+- the source has the inode that the last complete exchange saved in `sent_files` of the peer status.
+
+Each other changed file gets a full rsync copy, so a rewritten source or a damaged, missing or cut copy is replaced.
+A stopped append leaves source rows and at most one unfinished row, which readers skip. The next exchange then sends the full file.
+A change inside an old part that keeps the inode and the two ends is not found; no writer makes such a change.
 
 `buildlog sync pause <why>` writes `<root>/sync_paused.json` `{since, why}`; `resume` removes it. `sync()` holds an flock on `<root>/sync.lock` for its whole run; paused, it contacts nothing, prints `buildlog sync: paused since <time> (<why>); buildlog sync resume ends it`, returns 0 and leaves `sync.json` alone. `pause` takes the same lock (printing `buildlog sync: waiting for the running sync to finish`), so once it returns nothing contacts the Mac. `hourly` still polls CI while paused. `read_pause -> SyncPaused(since, why) | SyncRunning()`; `read_status -> SyncStatus(at, peer, ok, last_good: LastSynced | NeverSynced) | NeverSynced`. The reach check runs `mkdir -p <REMOTE_ROOT>; echo "rc=$?"` and judges the printed `rc=`; nonzero or missing (`reported rc=<n>` / `no rc= line in command output`) writes `sync.json` `ok: false` and exits 1. ssh exit 255 is a peer that did not answer (one line, exit 0). `rsync` keeps its exit-status checks.
 
@@ -2830,6 +2850,7 @@ A folder setup error prints one line and Claude starts without a prepared folder
 If another process holds the publication name, that line prints only when the launch fails.
 The message relay, the headless message and command checks, and the login probe start short helper sessions.
 `session_folder.helper_launch` gives each one a private `TMPDIR` and removes it after the call.
+Claude Code on the Mac does not use `TMPDIR` for its own files, so the login probe also sets `CLAUDE_CODE_TMPDIR` to that folder.
 A helper session takes no folder name, lock or index link in the session root, so a held name does not affect it.
 It has `CLAUDE_HELPER_SESSION=1`, so `accounts.py exec` and the SessionStart hook make no session folder for it.
 A new worker keeps its launch ID in the folder record if the name is held when staff publishes the worker's ID.
@@ -3472,7 +3493,7 @@ Rows without a unit show their plain name and leave the small text and `Step` em
 The small text is empty when the showrunner is the same name as the unit.
 `Step` shows the step only when the feed's `title.unit` names a unit. When the step text is the unit, the feed sends an empty `title.unit`, so `Step` stays empty and the unit does not show twice.
 `queueRowLabels` gives the row start, the small text, the `Step` cell and the step command from one place.
-For running rows, the table shows `Stage`, `Done`, `Dur`, `Step`, `Machine`, `vCPU`, `CPU`, and `Tokens`, then the Kill control at the row end (List 1076).
+For running rows, the table shows `Stage`, `Done`, `Dur`, `Step`, `Machine`, `Region`, `Machine`, `Cost`, `vCPU` and `CPU`, then the Kill control at the row end (List 1076).
 The table has no `Verify` column (List 1093).
 The `Machine` header shows a server icon. Its `title` and `aria-label` are `Machine` (List 1080).
 The `Machine` icons of running and waiting rows have the same box: a 7% ink background and a 16% ink ring.
@@ -3480,12 +3501,15 @@ In a running row, the `Stage` value uses the stage color: blue for `building` an
 The `Done` value goes from 30% of the stage color at 0% done to the full stage color at 100% done.
 The `Dur` value is green under 20 minutes, yellow from 20 to 40 minutes and red from 40 minutes. The red is full at 60 minutes or more.
 `runningRowLook` sets these colors as `data-stage`, `--done-mix` and `--dur-h`, `--dur-s` and `--dur-l`. Light mode makes `Dur` darker by `--dur-shift`.
-The waiting table uses `#` and `Waiting`, and omits `vCPU`, `CPU` and `Tokens` (List 1060).
-The headers and values for `Done`, `Dur`, `vCPU`, `CPU`, and `Tokens` align to the right.
+The waiting table uses `#` and `Waiting`, and omits `Region`, `Cost`, `vCPU` and `CPU` (List 1060).
+The headers and values for `Done`, `Dur`, `Cost`, `vCPU` and `CPU` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
-The waiting `Machine` cell spans the running `Machine`, `vCPU`, `CPU` and `Tokens` columns and holds every target icon.
+The waiting `Machine` cell spans the running `Machine`, `Region`, `Cost`, `vCPU` and `CPU` columns and holds every target icon.
 The first running `Machine` cell shows the target icon.
-The second shows the target name, including `mac` and `mac-linux`, or the AWS instance type.
+`Region` shows the AWS region of the run, and `—` when no record has it (List 2402).
+A natedev row shows the place from `place.natedev`, and a `mac` or `mac-linux` row shows the place from `place.mac`.
+Both keys are in `config/build_targets.conf`.
+The second `Machine` cell shows the target name, including `mac` and `mac-linux`, or the AWS instance type.
 The row tooltip uses `mac` and `mac-linux` in `Runs on`.
 Build limits uses these names in its headings and tooltips.
 `CPU` shows the row's percent of its whole machine's CPU (List 1024, Nate approved 2026-12-01).
@@ -3828,7 +3852,7 @@ For the kept Hana CPU box, the feed reads the type from the setup record for the
 The Machine cell shows `—` when these records give no type.
 
 The hand command runs the same `gpu_setup` check before its preparation.
-Its folder is the exported trial source under `~/.local/state/gpu-size-trial`.
+Its folder is the exported trial source under `<build root>/claude/.aws`.
 Its need reads only `build` peaks whose folder is under that root, so Cargo build peaks never size it.
 Without such a peak, it uses `program_first_peak_gib.test-affected` (4 GiB) as its first need.
 The row carries no verify call, so it holds no verify place and no `claude_commands` test place.

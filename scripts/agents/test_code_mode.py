@@ -120,11 +120,14 @@ class CodeModeTests(unittest.TestCase):
         )
         self.assertIsInstance(code_mode.transcript_mode(self.transcript), staff.NoCodeMode)
 
-    def test_invalid_json_makes_the_transcript_unavailable(self) -> None:
-        _ = self.transcript.write_text('{"type":"repl-mode","replMode":true}\n{\n', encoding="utf-8")
-        mode = code_mode.transcript_mode(self.transcript)
-        assert isinstance(mode, code_mode.TranscriptUnavailable)
-        self.assertIn("invalid JSON on line 2", mode.reason)
+    def test_a_damaged_line_keeps_the_entries_around_it(self) -> None:
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                before = json.dumps({"type": "repl-mode", "replMode": not enabled})
+                after = json.dumps({"type": "repl-mode", "replMode": enabled})
+                _ = self.transcript.write_text(f'{before}\n{{"type":"assistant"{before}\n{after}\n', encoding="utf-8")
+                self.assertIsInstance(code_mode.transcript_mode(self.transcript),
+                                      staff.CodeMode if enabled else staff.NoCodeMode)
 
     def test_staff_code_mode_wins_over_the_saved_key_and_transcript(self) -> None:
         self.write_transcript({"type": "repl-mode", "replMode": False})

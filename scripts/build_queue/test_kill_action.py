@@ -14,6 +14,7 @@ from itertools import count
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import signal
 import socket
@@ -45,8 +46,8 @@ from scripts.build_queue.test_memory_feed import captured_reading, reservation_r
 from scripts.buildlog import store
 from scripts.direct import progress_history
 from scripts.herdr import turn_end, worker_panes
-from scripts.lib import atomic_file, boot_identity, conf, limit_stops, process_group, process_start, process_stop, scratch
-from scripts.lib.build_steps import CommandUnreadable, live_process_arguments, read_step_names
+from scripts.lib import atomic_file, boot_identity, conf, limit_stops, process_group, process_start, process_stop, scratch, waits
+from scripts.lib.build_steps import CommandUnreadable, command_program, live_process_arguments, read_step_names
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -70,6 +71,41 @@ def wait_for_zombie(process: Path) -> None:
 
 LEGACY_GATE = ('read -r ready || exit 125; watcher_python=$1 watcher_script=$2; shift 2; '
                '(read -r end) <&0 & exec 0</dev/null; exec "$@"')
+
+# verify.sh holds its step in bash.
+HOLDING_VERIFY = """\
+trap 'kill $step; wait $step; exit 143' TERM
+sleep 300 & step=$!
+echo ready
+wait $step
+"""
+# verify.sh replaces itself with the real wait.sh until its step ends, as exec_verify_wait does. wait.sh installs
+# its stop traps before it prints the followed file.
+WAITING_VERIFY = f"""\
+if [[ "${{WAIT_RESUME:-}}" == "$0.state" ]]; then [[ "$WAIT_END" == 'stopped TERM' ]] && exit 143; exit 1; fi
+sleep 300 & step=$!
+echo ready > "$0.ready"
+exec bash {shlex.quote(str(waits.WAIT_SHELL))} --interval 0.05 --pid "$step" --follow "$0.ready" \\
+    --on-stop "kill $step" --finish "env WAIT_RESUME=$0.state bash $0 test"
+"""
+# The queue place holds its program in Python.
+HOLDING_PLACE = "import subprocess\nchild = subprocess.Popen(['sleep', '300'])\nprint('ready', flush=True)\nraise SystemExit(child.wait())\n"
+# The queue place replaces itself with its real Bash wait and the real wait.sh.
+WAITING_PLACE = f"""\
+import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+from scripts.build_queue import queue_place
+child = subprocess.Popen(['sleep', '300'])
+ready, arguments = Path(__file__).with_name('ready'), Path(__file__).with_name('arguments')
+_ = ready.write_text('ready\\n')
+words = ('--interval', '0.05', '--pid', str(child.pid), '--follow', str(ready), '--on-stop',
+         f'kill {{child.pid}} 2>/dev/null')
+_ = arguments.write_bytes(b''.join(word.encode() + b'\\0' for word in words))
+queue_place.exec_bash_wait(['cargo', 'build'], {{
+    **os.environ, 'BASH_ENV': str(queue_place.ADMIT_WAIT_SCRIPT), 'QUEUE_PLACE_ADMIT': str(arguments),
+    'QUEUE_PLACE_WAIT_SH': str(queue_place.WAIT_SCRIPT)}})
+"""
 
 
 read_gate_targets = kill_action.live_gate_targets
@@ -1235,12 +1271,14 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         self.assertFalse(kill_action.detached_watcher(other.pid, processes))
         self.assertFalse(kill_action.detached_watcher(shell.pid, {}))
 
-    def gate_run(self, child: str = "gate.py", *, detached: bool = False) -> ManagedProcess[bytes]:
+    def gate_run(self, child: str = "gate.py", *, detached: bool = False,
+                 nix_launcher: bool = False) -> ManagedProcess[bytes]:
         """Start a copies.py fixture whose child waits for TERM; copies.py then ends with 143.
 
         The gate.py child is the test run (row c). The verify.sh child holds a sleep step, as a Verify call does (row d).
         A detached run starts copies.py through the detached_runs.py command gate, so its supervisor watcher is
         a second child of copies.py (List 1079).
+        With nix_launcher, verify.sh runs itself again below it, as it does to enter the nix shell.
         """
         folder = self.root / ("detached-copies-run" if detached else "copies-run")
         folder.mkdir()
@@ -1249,7 +1287,13 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             _ = child_script.write_text("import signal\nsignal.pause()\n")
             child_command = [sys.executable, str(child_script)]
         else:
-            _ = child_script.write_text("trap 'kill $step; wait $step; exit 143' TERM\nsleep 300 & step=$!\nwait $step\n")
+            silent, step = HOLDING_VERIFY.replace("echo ready\n", ""), "sleep 300"
+            if nix_launcher:
+                again = folder / "nix-shell" / child
+                again.parent.mkdir()
+                _ = again.write_text(silent)
+                step = f"bash {shlex.quote(str(again))}"
+            _ = child_script.write_text(silent.replace("sleep 300", step))
             child_command = ["bash", str(child_script)]
         copies_script = folder / "copies.py"
         _ = copies_script.write_text("\n".join((
@@ -1288,9 +1332,10 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             processes = memory_admit.process_table(kill_action.PROC)
             started = [pid for pid, process in processes.items()
                        if process.parent == copies.pid and kill_action.program(pid, processes) == child]
-            if started and (child == "gate.py" or any(process.parent == started[0] and runs_sleep(pid, process)
-                                                      for pid, process in processes.items())):
-                return copies
+            if started:
+                tree = memory_admit.process_tree({started[0]: processes[started[0]].start}, processes)
+                if child == "gate.py" or any(runs_sleep(pid, processes[pid]) for pid in tree):
+                    return copies
             if time.monotonic() > deadline:
                 raise AssertionError(f"the {child} fixture did not start")
             time.sleep(0.01)
@@ -1352,7 +1397,12 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                                          "session", "nextest", "1")
 
     def test_a_verify_call_under_copies_stops_through_its_copies_run(self) -> None:
-        copies = self.gate_run("verify.sh")
+        self.check_copies_verify_kill(self.gate_run("verify.sh"))
+
+    def test_a_verify_call_that_entered_the_nix_shell_stops_through_its_copies_run(self) -> None:
+        self.check_copies_verify_kill(self.gate_run("verify.sh", nix_launcher=True))
+
+    def check_copies_verify_kill(self, copies: ManagedProcess[bytes]) -> None:
         run = self.verify_holder(copies)
         caller = staff.StaffRow(staff.StaffId("stable-id"), "unit", "report", staff.StaffRoot(),
                                 current_session=staff.StaffId("session"))
@@ -1591,24 +1641,33 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         with patch.object(kill_action, "live", return_value=False):
             self.assertIsInstance(route(), kill_action.NoStopRoute)
 
+    def ready_fixture(self, command: Sequence[str]) -> ManagedProcess[bytes]:
+        """Start a fixture and return when it prints ready. The cleanup ends its process group."""
+        process = self.enterContext(launch(command, stdout=subprocess.PIPE))
+
+        def end_fixture() -> None:
+            process.send_group_signal(signal.SIGKILL)
+            _ = process.wait(TEST_HANG_GUARD_SECS)
+
+        self.addCleanup(end_fixture)
+        assert process.stdout is not None
+        self.assertTrue(select.select([process.stdout], [], [], TEST_HANG_GUARD_SECS)[0], "the fixture did not start")
+        self.assertEqual(cast(bytes, process.stdout.readline()), b"ready\n")
+        return process
+
     def test_a_session_cargo_step_kill_stops_its_queue_place_tree(self) -> None:
+        self.check_session_cargo_kill(HOLDING_PLACE)
+
+    def test_a_session_cargo_step_kill_stops_a_queue_place_that_waits_in_bash(self) -> None:
+        self.check_session_cargo_kill(WAITING_PLACE)
+
+    def check_session_cargo_kill(self, body: str) -> None:
         folder = self.root / "session-cargo"
         folder.mkdir()
         holder_script = folder / "queue_place.py"
-        _ = holder_script.write_text("import subprocess, sys\nsys.exit(subprocess.Popen(['sleep', '300']).wait())\n")
-        holder = self.enterContext(launch([sys.executable, str(holder_script)]))
-
-        def end_fixture() -> None:
-            holder.send_group_signal(signal.SIGKILL)
-            _ = holder.wait(TEST_HANG_GUARD_SECS)
-
-        self.addCleanup(end_fixture)
-        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
-        while not any(process.parent == holder.pid
-                      for process in memory_admit.process_table(kill_action.PROC).values()):
-            if time.monotonic() > deadline:
-                raise AssertionError("the queue place fixture did not start")
-            time.sleep(0.01)
+        _ = holder_script.write_text(body)
+        holder = self.ready_fixture([sys.executable, str(holder_script)])
+        self.assertEqual(Path(os.readlink(f"/proc/{holder.pid}/exe")).name.startswith("bash"), body == WAITING_PLACE)
         processes = memory_admit.process_table(kill_action.PROC)
         # Only the fixture tree: the test's own ancestors can be a gate run.
         table = {pid: processes[pid] for pid in memory_admit.process_tree({holder.pid: processes[holder.pid].start},
@@ -1702,28 +1761,25 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertIsInstance(target(), kill_action.NoStopRoute)
 
     def test_a_session_verify_call_kill_terms_its_verify_sh_and_is_stopped_when_it_ends(self) -> None:
+        self.check_session_verify_kill(HOLDING_VERIFY, "verify.sh")
+
+    def test_a_session_verify_call_that_waits_in_wait_sh_stops_from_the_page(self) -> None:
+        self.check_session_verify_kill(WAITING_VERIFY, "wait.sh")
+
+    def check_session_verify_kill(self, body: str, shown: str) -> None:
         folder = self.root / "session-verify"
         folder.mkdir()
         leader_script = folder / "verify.sh"
-        _ = leader_script.write_text("trap 'kill $step; wait $step; exit 143' TERM\nsleep 300 & step=$!\nwait $step\n")
-        leader = self.enterContext(launch(["bash", str(leader_script)]))
-
-        def end_fixture() -> None:
-            leader.send_group_signal(signal.SIGKILL)
-            _ = leader.wait(TEST_HANG_GUARD_SECS)
-
-        self.addCleanup(end_fixture)
-        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
-        while not (steps := [pid for pid, process in memory_admit.process_table(kill_action.PROC).items()
-                             if process.parent == leader.pid]):
-            if time.monotonic() > deadline:
-                raise AssertionError("the verify.sh fixture did not start")
-            time.sleep(0.01)
+        _ = leader_script.write_text(body)
+        leader = self.ready_fixture(["bash", str(leader_script)])
         processes = memory_admit.process_table(kill_action.PROC)
         # Only the fixture tree: the test's own ancestors can be a gate run.
         table = {pid: processes[pid] for pid in memory_admit.process_tree({leader.pid: processes[leader.pid].start},
                                                                             processes)}
-        (step,) = steps
+        arguments = live_process_arguments(kill_action.PROC / str(leader.pid), processes[leader.pid].start)
+        assert isinstance(arguments, list)
+        self.assertEqual(command_program(arguments), shown)
+        (step,) = (pid for pid in table if table[pid].parent == leader.pid)
         run = kill_action.KillCandidate(step, processes[step].start, step, processes[step].start, "session",
                                         "nextest", "1")
         members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("unit"), "unit", "report", staff.StaffRoot(),
@@ -1731,6 +1787,9 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         with (patch.object(kill_action, "in_detached_scope", return_value=False),
               patch.object(kill_action, "detached_record", return_value=kill_action.NoDetachedRecord())):
             target = kill_action.queued_target(run, members, table)
+            # A call with no local step, such as a Hana check on AWS, starts from its own verify.sh.
+            self.assertEqual(kill_action.verify_owner_target(
+                LiveBuildRun(leader.pid, processes[leader.pid].start, 0.0), "session", members, table), target)
         assert isinstance(target, kill_action.GateKillTarget)
         self.assertEqual((target.candidate.row_pid, target.route), (leader.pid, kill_action.GateChild(
             leader.pid, processes[leader.pid].start, "verify.sh")))
