@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import Counter
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
@@ -1166,12 +1167,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         keeper = self.configure_list_keeper()
         self.server.verified_tailscale_address = self.server.bound_address
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=1\n")
+        # One capture for all cases shows a second message of an earlier save too.
+        sent = self.enterContext(capture_sender("send_to_staff"))
         for action, words in (("tell", "Check the menu."), ("question", "Which menu?"),
                               ("edit-title", json.dumps(["The menu", "New menu"])),
                               ("edit-description", json.dumps(["", "The top row."])), ("add-tag", "red"),
                               ("park", ""), ("read", ""), ("top", "Start here."), ("remove", ""),
                               ("delivered-seen", ""), ("exception", "Check the form."), ("no ID", "Check again.")):
-            with self.subTest(action=action), capture_sender("send_to_staff") as sent:
+            with self.subTest(action=action):
                 item = the_list.add(keeper.id, "The menu", owner=keeper.id, source="nate",
                                     changes={"state": list_records.ItemState.WORKING})
                 if action == "delivered-seen":
@@ -1199,15 +1202,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                     self.assertEqual(result.status, 200, result.body)
                     saved = list_records.load(keeper.id, item.id)
                     self.assertEqual([note.words for note in the_list.feedback_requests(saved).values()], [words])
-                    sent.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
-                    sent.assert_called_once()
-                    self.assertIn(words, cast(str, sent.call_args.args[2]))
+                    self.check_words_message(sent, item, words)
                     continue
                 self.repeat_direct_save(studio_page.PAGE_PATH, body, crash=action == "exception",
                                         attempt=uuid4().hex if action == "read" else "")
                 saved = list_records.load(keeper.id, item.id)
                 if action in ("tell", "exception"):
                     self.assertEqual([note.words for note in the_list.feedback_requests(saved).values()], [words])
+                    self.check_words_message(sent, item, words)
                 elif action == "edit-title":
                     self.assertEqual(saved.title, "New menu")
                 elif action == "edit-description":
@@ -1220,6 +1222,15 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                     self.assertNotEqual(saved.parked_until, item.parked_until)
                 elif action != "read":
                     self.assertNotEqual(saved, item)
+        messages = Counter(cast(tuple[str, str, str], call.args) for call in sent.call_args_list)
+        self.assertEqual(set(messages.values()), {1}, messages)
+
+    def check_words_message(self, sent: ThreadingMock, item: list_records.ListItem, words: str) -> None:
+        """Wait for the message of this save. The server sends it after the reply, so it can come during a later case."""
+        message = f"Studio: nate's words for item {item.number}\n{words}"
+        sent.wait_until_any_call_with(item.producer, "change_page", message)
+        told = [cast(str, call.args[2]) for call in sent.call_args_list]
+        self.assertEqual([text for text in told if f"item {item.number}\n" in text], [message])
 
     def test_queued_read_keeps_its_attempt_until_replay(self) -> None:
         keeper = self.configure_list_keeper()

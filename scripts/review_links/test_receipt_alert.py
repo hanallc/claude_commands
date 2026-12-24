@@ -687,7 +687,7 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
         with (patch.object(time, "time", return_value=START) as clock, redirect_stderr(StringIO()),
               patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent,
               patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
-            with patch.object(review_actions, "ensure_submission_list_item", side_effect=OSError("The item is damaged.")):
+            with patch.object(review_actions, "_ensure_list_filing", side_effect=OSError("The item is damaged.")):
                 case.status.keep_first_message(marker)
                 for seconds in (0, 3599):
                     clock.return_value = START + seconds
