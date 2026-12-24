@@ -895,6 +895,18 @@ SNAPSHOT_READY_HOOK = (
     b" dialog.waitForPageSnapshotForTest = () => pageCapture.status === 'preparing' ? pageCapture.ready : undefined;\n"
     b" return draft;"
 )
+# Give the restored picture to the page only after the window locked its fields.
+PICTURE_READ = b"saveOutbox.pictureFile(row).catch("
+LATE_PICTURE_READ = b"""new Promise(resolve => {
+      const locked = () => {
+       if (!dialog.open || replaceCapture.hidden || !recipientLoading.hidden ||
+           form.getAttribute('aria-busy') === 'true') return;
+       observer.disconnect();
+       resolve(saveOutbox.pictureFile(row));
+      };
+      const observer = new MutationObserver(locked);
+      observer.observe(dialog, {attributes: true, subtree: true});
+     }).catch("""
 
 
 RESTORED_SEND_PROBE = r"""
@@ -1119,6 +1131,10 @@ def fixture_page(width: int, *, photo: bool, script: str = PROBE) -> bytes:
     rendered = page_frame.with_owner(page, "builds", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
     if "waitForPageSnapshotForTest" in script:
         rendered = rendered.replace(b" return draft;", SNAPSHOT_READY_HOOK, 1)
+    if "scenario = 'renew'" in script:
+        if PICTURE_READ not in rendered:
+            raise AssertionError("The page has no picture read to delay.")
+        rendered = rendered.replace(PICTURE_READ, LATE_PICTURE_READ, 1)
     return rendered.replace(b"</body>", b"<script>" + probe.encode() + b"</script></body>")
 
 
