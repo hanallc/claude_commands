@@ -1058,6 +1058,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         for different in ({**row, "account": "claude3"}, {**moved, "profile": "claude:sonnet:high"}):
             with self.subTest(different=different):
                 self.assertEqual(runs.current([of_member], [different], roles, [receipt]), [])
+        # A retry has the same request ID. It starts from the values that the row has now.
+        waits_again = profile_move_runs.MoveReply(200, {"state": "pending", "members": [
+            {"name": "morty", "operation_id": "two", "state": "pending", "reason": "The pane is busy."}]})
+        _ = runs.start(member, {"account": "claude2"}, str(of_member["request_id"]), lambda: waits_again, run_now)
+        [again] = [entry for entry in runs.entries() if entry["scope"] == member]
+        self.assertEqual((again["request_id"], again["reason"]), (of_member["request_id"], "The pane is busy."))
+        for current in ({**row, "account": "claude3"}, moved):
+            self.assertEqual(runs.current([again], [current], roles, [receipt]), [again])
         # The row of a move has the profile of the target. A removal gives the row the role default.
         for name, target in (("alias", {"account": "claude2", "profile": "claude:sonnet:high"}),
                              ("removal", {"remove_override": True})):

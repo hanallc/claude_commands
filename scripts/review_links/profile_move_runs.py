@@ -138,6 +138,8 @@ class ProfileMoveRuns:
 
             if not start_worker("Accounts profile move", work):
                 return None
+            # A retry has the same request ID. Its row values start again.
+            _ = self._failed_rows.pop(request_id, None)
             self._runs[key] = run
             return run
 
