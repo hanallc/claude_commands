@@ -907,6 +907,14 @@ class StaffKindTests(StaffTestCase):
                 self.assertEqual((ended.current_session, ended.ownership), (session, staff.LegacyOwnership()))
                 self.assertEqual(models_registry.member_family(ended), "claude")
 
+    def test_a_live_worker_start_on_codex_records_no_owner(self) -> None:
+        machine, started = remote.local_machine(), datetime.now(timezone.utc)
+        unit = fixture_member("unit", name="live-unit")
+        worker = fixture_member("worker", name="live-worker", parent=unit.id)
+        before = self.staff_file.read_bytes()
+        self.assertEqual(staff.publish_owner(worker, worker.current_session, "codex", machine, started_at=started), worker)
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
     def test_unit_owner_publication_rechecks_after_admission(self) -> None:
         runner = fixture_member("test_showrunner", name="pending-process-owner")
         machine = remote.local_machine()
