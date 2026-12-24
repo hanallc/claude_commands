@@ -386,7 +386,7 @@ The server reads Git once at startup and again after each restart.
   - Its modification time is at or after process start, even before the server records its first stamp.
   - Its size or modification time differs from the recorded stamp.
 
-The navigation shows Accounts, Alerts, AWS, Builds, Disks, Jack panel, Machines, Mockups, Placement disk POC, Review, Studio, and Workflows.
+The navigation shows Accounts, Alerts, AWS, Builds, Disks, Jack panel, Machines, Mockups, Placement disk POC, Studio, and Workflows.
 The desktop has no top bar: each page shows its title once, as its own heading.
 The two POC pages use their own layouts and styles. Each has a title and owner control.
 The other pages use `page_frame.STYLE`.
@@ -695,7 +695,7 @@ Older browser folders still accept answers that a page posts to them.
 The server reads it through `conf.read("console")` at each console request.
 Each entry defines `page.<id>.label`, `.icon`, `.title`, and `.url`, and can define `.items`.
 The configuration has no Changes, Investigations or Questions entries or age limits.
-The console renders every configured entry without a skip rule for Review.
+The console renders every configured entry.
 The URL value has the form `python:<module>:<function>`.
 The function takes no arguments and returns a URL path under the review root.
 The console also accepts a full URL from the configured review origin and converts it to a path.
@@ -911,11 +911,9 @@ A page with no record takes its present keys, so the first visit marks nothing.
 Opening a page clears its icon at once.
 An item that leaves a page and comes back after the user opens the page shows as new again.
 An items function that fails writes one line to the server log, and its page shows no icon.
-While Review has no snapshot, for example during the first build after a restart, the answer also holds `"not_read": ["review"]` (List 5924).
-The open tab then keeps the Review icon that it has, until an answer has a result for Review. It asks again at its normal time.
-Such an answer does not change the record of Review, also when Review is the open page.
-If the user opens Review during its first build and leaves it before a complete answer, the icon can show again until the next visit to Review.
-The server saves no icons. A tab that opens or loads again during the build thus shows no Review icon until the build ends and the tab asks again.
+An items function returns `console.PageNotRead.NO_RESULT` while it has no result. The answer then also names that page in `"not_read"` (List 5924).
+The open tab keeps the icon that the page has, until an answer has a result for it. It asks again at its normal time.
+Such an answer does not change the record of the page, also when it is the open page.
 In the open sidebar the icon's center lines up with the status dots of unavailable pages.
 In the collapsed rail the icon sits at the top right of the page icon.
 At phone width the menu button shows the icon while any page holds new items.

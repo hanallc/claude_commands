@@ -468,9 +468,9 @@ window.fetch=(url,options)=>{
         self.assertEqual(markup.pages, ["accounts", "alerts", "aws", "builds", "disks", "images",
                                         "placement_disk", "studio", "workflow", "settings"])
         self.assertEqual(markup.sources, [])
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 26)
-        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 11)
-        self.assertEqual(source.count('<span class="new-mark" hidden>'), 10)
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 24)
+        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 10)
+        self.assertEqual(source.count('<span class="new-mark" hidden>'), 9)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
         self.assertIn('data-news="/console/news"', source)
         self.assertIn("showNews();\n    loadNews();\n    if (navigate && phone.matches) collapse(true);", source)
