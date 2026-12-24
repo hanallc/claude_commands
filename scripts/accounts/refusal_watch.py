@@ -40,7 +40,7 @@ from scripts.agents import stop_results
 from scripts.production import showrunners, staff
 from scripts.whoami import account
 from scripts.whoami import agent_accounts
-from scripts.whoami.note_file import canonical_label
+from scripts.whoami.note_file import NumberedAccountLabel, canonical_label
 from scripts.whoami import usage_store, weekly_windows
 from scripts.whoami.run_out import WEEK
 from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next_move_line, blocked_next_move_reason_key, notify_blocked_next_move,  # pyright: ignore[reportPrivateUsage]
@@ -1166,6 +1166,21 @@ def _newer_by_hand_move(latest: tuple[datetime, moves.RecordedMoveRequest] | Non
             and (selected_at is None or at > selected_at))
 
 
+def _stays_on_its_account(session: accounts.LiveGroupMember, latest: dict[str, tuple[datetime, moves.RecordedMoveRequest]],
+                          target: str, selected_at: datetime | None) -> bool:
+    """A newer move by hand or a current pin keeps a session on another account than its group."""
+    if _newer_by_hand_move(latest.get(session.session_id), target, selected_at):
+        return True
+    if not session.staff_id:
+        return False
+    try:
+        pin = moves.member_pin(staff.StaffId(session.staff_id), session.group, test_member=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # The next pass reads the pin again.
+        return True
+    return isinstance(pin, NumberedAccountLabel) and pin.label != target
+
+
 def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_FILTER, *,
          refresh_usage: Callable[[], None] = lambda: None, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     account_config = accounts.read_account_settings(account_config)
@@ -1699,8 +1714,8 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                 latest_requests = _latest_claude_requests(moves.read_moves())
             transition = accounts.group_transition(group_name)
             selected_at = transition.at if isinstance(transition, accounts.GroupTransition) else None
-            members = [session for session in members if not _newer_by_hand_move(
-                latest_requests.get(session.session_id), target, selected_at)]
+            members = [session for session in members
+                       if not _stays_on_its_account(session, latest_requests, target, selected_at)]
             if not members:
                 continue
             try:
@@ -1882,8 +1897,8 @@ def complete_local_groups(now: datetime, *, max_age: timedelta,
                     continue
                 if latest_requests is None:
                     latest_requests = _latest_claude_requests(moves.read_moves())
-                members = [session for session in members if not _newer_by_hand_move(
-                    latest_requests.get(session.session_id), planned.target, planned.selected_at)]
+                members = [session for session in members
+                           if not _stays_on_its_account(session, latest_requests, planned.target, planned.selected_at)]
                 if not members:
                     continue
                 if _completion_owned(group_name, planned.selection_id, lines):
