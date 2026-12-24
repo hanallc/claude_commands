@@ -21,7 +21,7 @@ from scripts.lib import peer_reach
 from scripts.lib.process_group import signal_descendant
 from scripts.agents import remote
 from scripts.mac_test.mac_ssh_test_support import answer, printed
-from scripts.production import staff
+from scripts.production import courier_index, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 
 copy_to_mac = cast(Callable[..., None], getattr(staff, "_copy_to_mac"))
@@ -116,7 +116,7 @@ class MacCopyTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.runner = CopyRunner()
-        _ = self.enterContext(mock.patch.object(staff, "_build_courier_index"))
+        _ = self.enterContext(mock.patch.object(courier_index, "refresh"))
         _ = self.enterContext(mock.patch.object(subprocess, "Popen", self.runner.launch))
         _ = self.enterContext(mock.patch.object(subprocess, "run", self.runner.send))
 

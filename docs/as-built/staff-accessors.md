@@ -46,6 +46,11 @@ Other changes keep the number. A row without a delivery duty has no `delivery_ge
 After each staff transaction, the staff writer runs `cargo-courier staff-index build --staff <record>` in the staff lock. The program name is `courier.program` in `send.conf`.
 A transaction with no change runs it also, so the next staff call repairs a stopped run. If the program is not installed, nothing runs. A private record (`STAFF_FILE`) gets no index.
 A failure prints one line to stderr and keeps the staff write. `cargo-courier` refuses the old index as stale.
+`staff.index.fault.json` beside the record keeps the failures in sequence. A good build removes the file.
+From the second failure in sequence, the writer starts a process that sends a notice to the holder of `message-owner-notices`.
+The time of the first failure is the key of the notice. `send.py` accepts one notice for each key, so the holder gets one until a build is good.
+A failure 60 s or more after the last start starts the process again, so a send that failed is tried again. Errors of the send go to `staff.index.notice.log`.
+A build has a limit of 5 s. After a build reached the limit, staff writes do not start the program for 60 s. The index stays old until the first staff call after that time.
 The Mac copy runs the same command on the Mac after it replaces the record there.
 
 `StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). No program writes it yet.
@@ -92,8 +97,8 @@ Review retries if neither recipient can receive the alert.
 | `no-worker-mode-notices` | `accounts.conf` `no_worker_mode_fyi` |
 | `go-copies` | Copies of List Go messages |
 | `change-record-alerts` | Reserved for change record alerts |
-| `claude-delivery` | The unit that delivers urgent messages to Claude sessions (List 6211). No program reads it before the Rust route is on. |
-| `codex-delivery` | The unit that delivers urgent messages to Codex sessions (List 6211). No program reads it before the Rust route is on. |
+| `claude-delivery` | The unit that delivers urgent messages to Claude sessions (List 6211). `agents delivery check` proves the holder, its family, its live process and its `cargo-courier` listener. |
+| `codex-delivery` | The unit that delivers urgent messages to Codex sessions (List 6211). `agents delivery check` proves the holder, its family and its live process, not a listener. |
 | `build-reading-alerts` | The build queue alert for an unreadable memory reading |
 
 `Kind` is `Literal["showrunner", "unit", "worker", "producer", "session"]`.
@@ -352,6 +357,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/adhoc_review/migrate_legacy.py` | read | `local_snapshot` supplies staff IDs and current session IDs for review file migration. |
 | `scripts/adhoc_review/shared_review.py` | read | snapshot supplies the staff names and current sessions for join; lead_identity gives the session of the caller |
 | `scripts/agents/codex_test_support.py` | read | CodexBackend (fixture) |
+| `scripts/agents/delivery_check.py` | read | snapshot, duty_holder, require_delivery_holder, duty_move_command, authority_snapshot, record_path and the delivery duties; `herdr.read_conversation` proves the live process. |
 | `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, supplied_snapshot |
 | `scripts/agents/models_conf_publish_test_support.py` | none | The registry fixture makes no staff calls. |
 | `scripts/agents/restart_support.py` | read | Kind (type only); the continuation send names the recipient kind |
@@ -514,6 +520,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/change_routing.py` | read | duty_holder and resolve_member_reference select the document fallback. authority_snapshot checks if an alert is necessary. |
 | `scripts/production/codex_hard_stop.py` | read | runtime_id identifies a Claude process's session to protect it during a move. |
 | `scripts/production/completion_receipt.py` | read | native_id |
+| `scripts/production/courier_index.py` | read | `Duty.MESSAGE_OWNER_NOTICES`; duty_alert.recipient gives the receiver of the notice for a failed index build |
 | `scripts/production/delegate.py` | read | `snapshot` and `by_current_session` identify the producer and target. `qualified_name` and `worktree_host` check the name and machine. |
 | `scripts/production/delivery_state.py` | read | staff.json path |
 | `scripts/production/demote_showrunner.py` | write | authority_snapshot, by_id, change_director, cli_result, initial_snapshot, move, operation, restore_profile_directors, snapshot |

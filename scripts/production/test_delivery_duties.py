@@ -8,10 +8,16 @@ from datetime import datetime, timedelta, timezone
 import io
 import os
 from pathlib import Path
+import runpy
 import shutil
+import subprocess
+import sys
+import time
+from typing import override
 from unittest.mock import patch
 
-from scripts.production import staff
+from scripts.lib import atomic_file
+from scripts.production import courier_index, staff, unrouted_alert
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 CLAUDE = staff.Duty.CLAUDE_DELIVERY
@@ -243,8 +249,166 @@ class DeliveryDutyTests(StaffTestCase):
             self.assertEqual(index.read_bytes(), staff.record_path().read_bytes())
             install("echo 'bad record' >&2; exit 1")
             self.assertEqual(rename("refused"), f"{fault}bad record\n")
+            # Each failure is the first one, so no notice starts and no pause applies.
+            state = index.with_name(courier_index.FAULT_STATE)
+            state.unlink()
             install("exec sleep 30")
-            with patch.object(staff, "COURIER_INDEX_SECONDS", 0.05):
+            with patch.object(courier_index, "COURIER_INDEX_SECONDS", 0.05):
                 self.assertIn("timed out", rename("slow"))
+            state.unlink()
         with patch.object(shutil, "which", return_value=None):
             self.assertEqual(rename("lost"), f"{fault}cargo-courier is not in the PATH of this process\n")
+
+
+class CourierIndexNoticeTests(StaffTestCase):
+    """Builds and notices start no process. The clock moves only by hand."""
+
+    record: Path = Path()
+    now: float = 0.0
+    build_error: str = ""
+    build_stops: bool = False
+    builds: int = 0
+    # The key and the text of each started notice.
+    notices: list[tuple[str, str]] = []
+    notice_error: OSError | None = None
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = os.environ.pop("STAFF_FILE")
+        self.record = staff.record_path()
+        self.assertTrue(self.record.is_relative_to(self.root), self.record)
+        self.record.parent.mkdir(parents=True, exist_ok=True)
+        self.now, self.builds, self.notices = 1_000_000.0, 0, []
+        self.build_error, self.build_stops, self.notice_error = "", False, None
+        _ = self.enterContext(patch.object(shutil, "which", return_value="/fixture/cargo-courier"))
+        _ = self.enterContext(patch.object(time, "time", lambda: self.now))
+        _ = self.enterContext(patch.object(subprocess, "run", self.build))
+        _ = self.enterContext(patch.object(subprocess, "Popen", self.start_notice))
+
+    def build(self, command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+        self.assertEqual(command, ["/fixture/cargo-courier", "staff-index", "build", "--staff", str(self.record)])
+        self.builds += 1
+        if self.build_stops:
+            raise subprocess.TimeoutExpired(command, courier_index.COURIER_INDEX_SECONDS)
+        return subprocess.CompletedProcess(command, int(bool(self.build_error)), "", self.build_error)
+
+    def start_notice(self, command: list[str], **options: object) -> None:
+        self.assertTrue(options["start_new_session"])
+        self.assertIn(f'"notice_at": {self.now}', self.record.with_name(courier_index.FAULT_STATE).read_text())
+        if self.notice_error is not None:
+            raise self.notice_error
+        self.notices.append((command[-2], command[-1]))
+
+    def refresh(self) -> str:
+        with redirect_stderr(io.StringIO()) as errors:
+            courier_index.refresh(self.record)
+        return errors.getvalue()
+
+    def test_a_sequence_of_failures_sends_one_notice(self) -> None:
+        self.build_error = "bad\nrecord"
+        counts: list[int] = []
+        for _ in range(3):
+            self.assertEqual(self.refresh(), "staff: no new cargo-courier index: bad record\n")
+            counts.append(len(self.notices))
+        self.assertEqual(counts, [0, 1, 1])
+        self.assertEqual(self.notices[0][1], "cargo-courier did not build its index of the staff record 2 times in sequence. "
+                         + "The last error is: bad record\ncargo-courier refuses the old index, so mail through "
+                         + "cargo-courier waits until a build is good.\n"
+                         + f"Run this command by hand: cargo-courier staff-index build --staff {self.record}")
+        self.build_error = ""
+        self.assertEqual(self.refresh(), "")
+        self.assertFalse(self.record.with_name(courier_index.FAULT_STATE).exists())
+        self.now += 1
+        self.build_error = "bad again"
+        for _ in range(2):
+            _ = self.refresh()
+        first, second = self.notices
+        self.assertNotEqual(first[0], second[0])
+
+    def test_a_later_failure_starts_the_notice_again_with_the_same_key(self) -> None:
+        self.build_error = "bad record"
+        for _ in range(2):
+            _ = self.refresh()
+        self.now += courier_index.COURIER_INDEX_PAUSE_SECONDS - 1
+        _ = self.refresh()
+        self.assertEqual(len(self.notices), 1)
+        self.now += 1
+        _ = self.refresh()
+        first, second = self.notices
+        self.assertEqual(first[0], second[0])
+
+    def test_no_notice_starts_when_the_state_is_not_saved(self) -> None:
+        self.build_error = "bad record"
+        _ = self.refresh()
+        with patch.object(atomic_file, "write_text_atomic", side_effect=OSError("no space")):
+            self.assertIn("staff: the failure of the cargo-courier index is not saved: no space\n", self.refresh())
+        self.assertEqual(self.notices, [])
+
+    def test_a_build_at_the_time_limit_stops_the_next_builds_for_a_time(self) -> None:
+        self.build_stops = True
+        self.assertIn("timed out", self.refresh())
+        self.now += courier_index.COURIER_INDEX_PAUSE_SECONDS - 1
+        self.assertEqual((self.refresh(), self.builds, self.notices), ("", 1, []))
+        self.now += 1
+        self.assertIn("timed out", self.refresh())
+        self.assertEqual((self.builds, len(self.notices)), (2, 1))
+
+    def test_a_notice_that_does_not_start_is_tried_again(self) -> None:
+        self.build_error, self.notice_error = "bad record", OSError("no process")
+        _ = self.refresh()
+        self.assertIn("staff: no notice about the cargo-courier index: no process\n", self.refresh())
+        self.notice_error = None
+        self.now += courier_index.COURIER_INDEX_PAUSE_SECONDS
+        _ = self.refresh()
+        self.assertEqual(len(self.notices), 1)
+
+    def test_a_state_that_is_not_readable_counts_as_no_failure(self) -> None:
+        self.build_error = "bad record"
+        state = self.record.with_name(courier_index.FAULT_STATE)
+        for wrong in ("[", "[]", '{"failures": "2"}'):
+            with self.subTest(state=wrong):
+                _ = state.write_text(wrong)
+                _ = self.refresh()
+                self.assertEqual(self.notices, [])
+                self.assertIn('"failures": 1', state.read_text())
+
+    def test_a_lost_program_is_a_failure_only_when_an_index_exists(self) -> None:
+        with patch.object(shutil, "which", return_value=None):
+            self.assertEqual(self.refresh(), "")
+            _ = self.record.with_name(courier_index.COURIER_INDEX).write_text("{}")
+            self.assertEqual(self.refresh(), "staff: no new cargo-courier index: "
+                             + "cargo-courier is not in the PATH of this process\n")
+
+    def test_a_private_record_starts_nothing(self) -> None:
+        self.build_error = "bad record"
+        with patch.dict(os.environ, {"STAFF_FILE": str(self.record)}):
+            for _ in range(3):
+                self.assertEqual(self.refresh(), "")
+        self.assertEqual((self.builds, self.notices), (0, []))
+        self.assertFalse(self.record.with_name(courier_index.FAULT_STATE).exists())
+
+
+class CourierIndexRecipientTests(StaffTestCase):
+    def test_the_notice_process_sends_one_keyed_notice_to_the_duty_holder(self) -> None:
+        """Run the started command here, with a replaced send."""
+        holder = fixture_member("producer", name="keeper")
+        _ = staff.move_duty(staff.Duty.MESSAGE_OWNER_NOTICES, holder.id)
+        record = self.root / "courier/staff.json"
+        record.parent.mkdir()
+        _ = record.with_name(courier_index.COURIER_INDEX).write_text("{}")
+        commands: list[list[str]] = []
+
+        def start(command: list[str], **_options: object) -> None:
+            commands.append(command)
+
+        with (patch.dict(os.environ), patch.object(shutil, "which", return_value=None),
+              patch.object(subprocess, "Popen", start)):
+            del os.environ["STAFF_FILE"]
+            for _ in range(2):
+                courier_index.refresh(record)
+        (_, program, key, message), = commands
+        self.assertTrue(key.startswith("courier-index:"))
+        with patch.object(sys, "argv", [program, key, message]), patch.object(unrouted_alert, "send_message") as send:
+            _ = runpy.run_path(program, run_name="__main__")
+        send.assert_called_once_with(f"staff:{holder.id}", "courier_index", message, key=key)

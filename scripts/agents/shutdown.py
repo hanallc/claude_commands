@@ -31,6 +31,7 @@ def _usage() -> str:
   agents prune-test-state
   agents duty list
   agents duty move DUTY --to STAFF
+  agents delivery check
   agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]
   agents move SESSION_OR_GROUP ACCOUNT_OR_GROUP [--dry-run] [--why TEXT]
   agents reboot [--dry-run]
@@ -1158,6 +1159,8 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     command = duty_commands.add_parser("move", help="Assign a duty to a staff member.")
     _ = command.add_argument("duty", metavar="DUTY", choices=tuple(staff.Duty))
     _ = command.add_argument("--to", required=True, metavar="STAFF", dest="target")
+    delivery_commands = commands.add_parser("delivery").add_subparsers(required=True)
+    _ = delivery_commands.add_parser("check", help="Check the holder of each delivery duty and, for Claude, its listener.")
     command = commands.add_parser("rename")
     _ = command.add_argument("old")
     _ = command.add_argument("new")
@@ -1628,6 +1631,10 @@ def main(argv: list[str] | None = None) -> int:
             previous, destination = staff.move_duty(duty, options.target)
             print(f"{duty}: {previous} -> {destination}")
             return 0
+        if options.command == "delivery":
+            from scripts.agents import delivery_check
+
+            return delivery_check.check()
         if options.command in ("pause", "exit", "resume"):
             with _pause_tree_lock(options):
                 return _lifecycle(options)

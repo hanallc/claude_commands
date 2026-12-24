@@ -3279,39 +3279,7 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     _copy_to_mac()
 
 
-# cargo-courier writes this file beside the staff record. A build of the live record takes less than 0.01 s.
-COURIER_INDEX = "staff.index.json"
-COURIER_INDEX_SECONDS = 5
-
-
-def _courier_program() -> str:
-    return conf.read("send").value("courier.program", str, default="cargo-courier")
-
-
-def _build_courier_index(path: Path) -> None:
-    """Give cargo-courier the index of the new record. A failure leaves the staff write complete.
-
-    The old index names the old record, so cargo-courier refuses it as stale. A private record gets no index.
-    """
-    import shutil
-    import subprocess
-
-    if "STAFF_FILE" in os.environ:
-        return
-    try:
-        program = _courier_program()
-        found = shutil.which(program)
-        if found is None:
-            if path.with_name(COURIER_INDEX).exists():
-                raise OSError(f"{program} is not in the PATH of this process")
-            return
-        built = subprocess.run([found, "staff-index", "build", "--staff", str(path)], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
-                               timeout=COURIER_INDEX_SECONDS, check=False)
-        if built.returncode:
-            raise OSError(built.stderr or f"exit {built.returncode}")
-    except (OSError, conf.Unusable, subprocess.SubprocessError) as error:
-        print(f"staff: no new cargo-courier index: {' '.join(str(error).split())}", file=sys.stderr)
+MAC_COPY_LOCK = "mac-copy.lock"
 
 
 def _copy_to_mac(*, detached: bool = True) -> None:
@@ -3319,6 +3287,7 @@ def _copy_to_mac(*, detached: bool = True) -> None:
     import subprocess
     from scripts.agents import remote
     from scripts.lib import peer_reach
+    from scripts.production import courier_index
 
     def send(argv: list[str]) -> subprocess.CompletedProcess[str]:
         sent = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -3353,7 +3322,7 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$
 }
 mv -f "$temporary" "$directory/staff.json"
 PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
-''' + f"program={shlex.quote(_courier_program())}\n" + '''if command -v "$program" >/dev/null; then
+''' + f"program={shlex.quote(courier_index.courier_program())}\n" + '''if command -v "$program" >/dev/null; then
     "$program" staff-index build --staff "$directory/staff.json" >/dev/null || {
         echo "the Mac has the new record, but no new cargo-courier index" >&2
         exit 1
@@ -3364,7 +3333,7 @@ fi
         machine = remote.other_machine()
         # The holder keeps the lock if the copier exits before SSH.
         result = peer_reach.confirmed_process(machine, (
-            "flock", str(path.with_name("mac-copy.lock")), "sh", "-c",
+            "flock", str(path.with_name(MAC_COPY_LOCK)), "sh", "-c",
             'exec timeout -s KILL "$1" ssh -o BatchMode=yes "$3" "$4" < "$2"', "sh", str(seconds), str(path), machine,
         ), command, send)
         if result.returncode:
@@ -3542,6 +3511,7 @@ def _staff_transaction(
         cleared_test_model_keys: frozenset[str] = _NO_KEYS) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
+    from scripts.production import courier_index
 
     path = _file()
     try:
@@ -3613,7 +3583,7 @@ def _staff_transaction(
                                                   publication_receipts=receipts),
                        before_replace=before_replace)
             # In the lock, so that an older index never replaces a newer one.
-            _build_courier_index(path)
+            courier_index.refresh(path)
         # Only a committed replacement of an existing session needs recovery.
         for member in proposed:
             prior = original.rows_by_id.get(member.id)
@@ -7292,6 +7262,10 @@ def _duty_kinds(duty: Duty) -> tuple[Kind, ...]:
     return ("unit",) if duty in DELIVERY_FAMILY else ("unit", "showrunner", "producer")
 
 
+def duty_move_command(duty: Duty) -> str:
+    return f"agents duty move {duty} --to STAFF"
+
+
 class DeliveryLock(NamedTuple):
     """A delivery duty keeps its holder on one family, because mail of that family waits for the holder."""
 
@@ -7304,7 +7278,7 @@ class DeliveryLock(NamedTuple):
 
     @property
     def move_command(self) -> str:
-        return f"agents duty move {self.duty} --to STAFF"
+        return duty_move_command(self.duty)
 
     @property
     def refusal(self) -> str:
@@ -7335,7 +7309,7 @@ def require_delivery_family(member: StaffId, family: str) -> None:
         raise StaffRefused(lock.refusal)
 
 
-def _require_delivery_holder(row: StaffRow, duty: Duty) -> None:
+def require_delivery_holder(row: StaffRow, duty: Duty) -> None:
     """Refuse a holder that is not proved to run on the family of the duty."""
     family = DELIVERY_FAMILY.get(duty)
     if family is None:
@@ -7356,7 +7330,7 @@ def can_take_duty(row: StaffRow, duties: Iterable[Duty] = ()) -> bool:
         for duty in duties:
             if row.kind not in _duty_kinds(duty):
                 return False
-            _require_delivery_holder(row, duty)
+            require_delivery_holder(row, duty)
     except StaffRefused:
         return False
     return True
@@ -7370,7 +7344,7 @@ def _duty_recipient(record: StaffSnapshot, duty: Duty, to: str, *, holder: Staff
             or new.kind not in kinds):
         allowed = kinds[0] if len(kinds) == 1 else "unit, showrunner, or producer"
         raise StaffRefused(f"{to}: choose an active {allowed} by staff ID or unique name")
-    _require_delivery_holder(new, duty)
+    require_delivery_holder(new, duty)
     if new.id == holder:
         raise StaffRefused(f"{to}: choose another staff member to take the duty")
     return new
