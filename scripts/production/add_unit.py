@@ -712,8 +712,21 @@ def _unit_member(production: Production, unit: str, record: staff.StaffSnapshot,
 
 
 def has_conversation(session_id: str) -> bool:
-    """Search the folder of each Claude account. An empty transcript holds no conversation."""
-    return any(path.stat().st_size for path in sessions.transcript_locations(session_id))
+    """Search the folder of each Claude account. Claude writes startup lines before the first message."""
+    return any(_holds_message(path) for path in sessions.transcript_locations(session_id))
+
+
+def _holds_message(transcript: Path) -> bool:
+    with transcript.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            try:
+                fields = cast(object, json.loads(line))
+            except ValueError:
+                # Claude can stop while it writes a line.
+                continue
+            if isinstance(fields, dict) and cast(dict[str, object], fields).get("type") in ("user", "assistant"):
+                return True
+    return False
 
 
 def _has_no_conversation(row: staff.StaffRow) -> bool:

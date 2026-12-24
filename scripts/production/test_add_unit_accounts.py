@@ -609,7 +609,9 @@ class AddUnitAccountsTests(AddUnitTestCase):
         home = Path(self.env["HOME"]) / ".claude2"
         transcript = home / "projects/fixture" / f"{native}.jsonl"
         transcript.parent.mkdir(parents=True, exist_ok=True)
-        _ = transcript.write_text("{}\n")
+        startup = '{"type":"mode"}\n{"type":"attachment","attachment":{"type":"hook_success"}}\n{"type":"us'
+        conversation = '{"type":"mode"}\n{"type":"user","message":{"role":"user","content":"fixture"}}\n'
+        _ = transcript.write_text(conversation)
         saved = {"session_id": native, "config_dir": str(home)}
         self.assertFalse(codex_start(codex, saved))
         self.assertTrue(opening_file.exists())
@@ -624,12 +626,13 @@ class AddUnitAccountsTests(AddUnitTestCase):
             self.assertFalse(codex_start(codex, saved))
             self.assertFalse(intent_file.exists())
             self.assertTrue(opening_file.exists())
-        transcript.unlink()
-        with self.subTest(claude="no conversation"):
-            self.assertTrue(codex_start(codex, saved))
-            self.assertFalse(opening_file.exists())
+        for content in (startup, ""):
+            with self.subTest(claude="no conversation", content=content):
+                _ = transcript.write_text(content)
+                self.assertTrue(codex_start(codex, saved))
+                self.assertFalse(opening_file.exists())
 
-        _ = transcript.write_text("{}\n")
+        _ = transcript.write_text(conversation)
         row = fixture_member("unit", name=name, parent=staff.ReportsTo(production.owner.id), runtime_id=native)
         with self.subTest(enrolled="claude"):
             self.assertFalse(codex_start(codex, {}))
