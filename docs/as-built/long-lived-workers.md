@@ -921,8 +921,8 @@ The sender restores a parked worker through the usual result route.
 The waiter records the exit status of the leader.
 `finish` checks that the stopped group ended before it delivers the result.
 The folder reader finds pending stops by index and verifies their status in the run record.
-Readers accept `stop_pass_requested` and `run_stop_committed` as names for a committed run stop.
-Writers still use `stop_pass_requested` so older supervisors can read the stop.
+Writers save a committed run stop as `run_stop_committed`.
+Readers also accept `stop_pass_requested`, the name in saved records of older runs.
 
 ### Separate pass cancellation
 
