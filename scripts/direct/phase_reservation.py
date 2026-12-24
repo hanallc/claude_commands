@@ -2791,19 +2791,22 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
         commit = commit_id(root, pending.checkpoint_commit)
         merged_checkpoint = commit_id(root, checkpoint)
         reservation = pending.reservation_id
+        unread = ""
         try:
             found = _lifecycle(root, reservation)
-        except StateRefused:
+        except StateRefused as refused:
             if original == root:
                 raise
             # The target proof below reads the board in the phase's own repository.
-            found = {}
+            found, unread = {}, str(refused)
         status, tip = _string(found.get("status")), _string(found.get("protected_tip"))
         if commit != merged_checkpoint:
             if (_is_ancestor(root, merged_checkpoint, commit)
                     and (status == ACTIVE or _checkpoint_matches(root, found, commit, tip))):
                 return BoundRelease(BoundReleaseState.NOTHING_TO_RELEASE, f"reservation {reservation} belongs to the later "
                                     + f"checkpoint {commit}, which contains {merged_checkpoint}; Berth reports {status}")
+            if unread:
+                raise StateRefused(f"{directory}: {unread}")
             if not _protects(found, merged_checkpoint) or _is_ancestor(root, merged_checkpoint, commit):
                 raise StateRefused(f"{directory}: the pending release names a different checkpoint")
             # Berth protects the merged checkpoint, so the record still names a commit that it replaced.
@@ -2820,7 +2823,8 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
             confirmed = not missing
         if not confirmed:
             if original != root:
-                raise _missing_phase_checkout(directory, original, state, home=root)
+                refusal = _missing_phase_checkout(directory, original, state, home=root)
+                raise StateRefused(f"{refusal} {unread}".rstrip())
             key = phase_session_for_owner(owner, work.run, work.phase, instance=work.instance)
             pair = (reservation, _string(fields.get("coordination_run_id")))
             outstanding = status == "outstanding"

@@ -1864,6 +1864,23 @@ echo "$*" >> {shlex.quote(str(calls))}
             phase_reservation.release_checkout(owner, self.second, self.main, confirm_removal=True)
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
+    def test_release_with_a_missing_checkout_keeps_the_berth_read_error(self) -> None:
+        directory, later = self.recorded_checkpoint(self.second)
+        gone = self.second / "gone"
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(f"{gone}\n")
+        owner = replace(next(row for row in staff.snapshot().rows if row.kind == "unit"), run=staff.OpenRun(self.session))
+        earlier = self.git(self.second, "rev-parse", f"{later}~1")
+        before = phase_reservation.read_state(directory)
+        unread = "Berth cannot read reservation r2: ledger busy"
+        for checkpoint, reason in ((earlier, unread), (later, f"{gone} is missing.*{unread}")):
+            with (self.subTest(checkpoint=checkpoint),
+                  mock.patch.object(phase_reservation, "_berth", return_value={"message": "ledger busy"}),
+                  self.assertRaisesRegex(phase_reservation.StateRefused, reason)):
+                _ = phase_reservation.release_bound_checkpoint(
+                    owner, "2", checkpoint, checkpoint, work=phase_reservation.CheckpointWork(self.session, "2"),
+                    repository=self.main)
+            self.assertEqual(phase_reservation.read_state(directory), before)
+
     def test_claim_moves_from_home_before_the_first_touch(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
         _ = phase_reservation.enroll(directory, "1", "board_ready")
