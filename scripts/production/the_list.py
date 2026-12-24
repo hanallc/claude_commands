@@ -13972,16 +13972,24 @@ def _cli_review_texts(changes: ItemChanges, add_evidence: str) -> list[tuple[str
 
 @dataclass(frozen=True)
 class NewItemDraft:
-    """The refusal draft of one new item, and the file that lets the next call of its caller find it."""
+    """The refusal draft of one new item, and the file that lets the next call of its caller find it.
+
+    The title tells one item from another. A call with another title can be an edit of a refused item or a
+    different item. It uses the earlier refusal, but it takes only the marks that it shares (List 2237).
+    """
     key: review.QuestionKey
     record: Path
     marks: frozenset[str]
-    settings_mark: str
-    shares_text: bool = True
+    # The draft that holds the refusal: this draft, or an earlier one with another title.
+    refused_key: review.QuestionKey
+    refused_record: Path
 
     def keep(self) -> None:
         """Keep the draft after a refusal, so that the edited call uses its one refusal."""
         try:
+            if self.refused_record != self.record:
+                console_text.keep_refusal(console_text.draft_field_key(self.key, "title"))
+                self._take_shared_marks()
             kept = set(self.record.read_text(encoding="utf-8").split()) if self.record.is_file() else set[str]()
             self.record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
@@ -13989,44 +13997,47 @@ class NewItemDraft:
             print(f"Could not keep the List add draft. {error}", file=sys.stderr)
 
     def forget(self, review_keys: list[review.QuestionKey]) -> None:
-        """Clear the refusal after a save. Keep it for the texts of the draft when only the settings matched."""
-        if self.shares_text:
-            for key in review_keys:
-                console_text.clear_refusal(key)
+        """Clear the refusal of this item after its save. The refusal of an item with another title stays."""
+        if self.refused_record != self.record:
+            with suppress(OSError):
+                self._take_shared_marks()
+            return
+        for key in review_keys:
+            console_text.clear_refusal(key)
         with suppress(OSError):
-            if self.shares_text:
-                self.record.unlink(missing_ok=True)
-                return
-            texts = set(self.record.read_text(encoding="utf-8").split()) - {self.settings_mark}
-            write_text_atomic(self.record, "\n".join(sorted(texts)) + "\n", new_file_mode=0o600)
+            self.record.unlink(missing_ok=True)
+
+    def _take_shared_marks(self) -> None:
+        left = set(self.refused_record.read_text(encoding="utf-8").split()) - self.marks
+        write_text_atomic(self.refused_record, "\n".join(sorted(left)) + "\n", new_file_mode=0o600)
 
 
 def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange.Nate, changes: ItemChanges,
                     add_evidence: str) -> NewItemDraft:
     """Find the refused draft that this add edits, or start a new draft (List 2474).
 
-    A draft that shares a text comes before a draft that shares only the settings. A call that shares only
-    the settings can be a full edit or another item, so its save leaves the refusal to the texts of the draft.
+    The same title comes first, then the same status, then another shared text, then equal settings.
     """
     from scripts.notify import review
 
     settings = tuple(str(changes.get(name, "")) for name in ("owner", "unit", "item_type", "requested_by", "related_to"))
     settings_mark = review.question_part_digest(("settings", *settings))
-    texts = {review.question_part_digest(field) for field in _cli_review_texts(changes, add_evidence) if field[1].strip()}
-    marks = frozenset({settings_mark} | texts)
+    texts = {field[0]: review.question_part_digest(field) for field in _cli_review_texts(changes, add_evidence) if field[1].strip()}
+    marks = frozenset({settings_mark, *texts.values()})
     folder = review.state_path() / "console-refusals" / "new-items" / review.question_part_digest(("list-field", keeper, caller))
+
+    def key(record: Path) -> review.QuestionKey:
+        return console_text.draft_key("list-field", keeper, "new", caller, record.name)
+
     saved: list[tuple[Path, set[str]]] = []
-    for record in sorted(folder.glob("*")):
+    for path in sorted(folder.glob("*")):
         with suppress(OSError):
-            saved.append((record, set(record.read_text(encoding="utf-8").split())))
-    for wanted, shares_text in ((texts, True), ({settings_mark}, False)):
-        for record, kept in saved:
-            if wanted & kept:
-                key = console_text.draft_key("list-field", keeper, "new", caller, record.name)
-                return NewItemDraft(key, record, marks, settings_mark, shares_text)
-    identity = review.question_part_digest(sorted(marks))
-    return NewItemDraft(console_text.draft_key("list-field", keeper, "new", caller, identity), folder / identity, marks,
-                        settings_mark)
+            saved.append((path, set(path.read_text(encoding="utf-8").split())))
+    title, status = ({digest for name, digest in texts.items() if name == field} for field in ("title", "latest_status"))
+    record = next((path for path, kept in saved if title & kept), folder / review.question_part_digest(sorted(marks)))
+    refused = next((path for wanted in (title, status, set(texts.values()), {settings_mark})
+                    for path, kept in saved if wanted & kept), record)
+    return NewItemDraft(key(record), record, marks, key(refused), refused)
 
 
 def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
@@ -14881,7 +14892,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
         raise ListError(OWNER_REFUSAL)
     draft = _new_item_draft(keeper, caller_id, changes, add_evidence or "")
     try:
-        review_keys = _review_cli_fields(draft.key, changes, add_evidence or "", new_item=True)
+        review_keys = _review_cli_fields(draft.refused_key, changes, add_evidence or "", new_item=True)
     except ListError:
         draft.keep()
         raise

@@ -3947,6 +3947,46 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(code, 1)
             self.assertIn("Name the check.", errors)
 
+    def test_a_second_item_with_the_same_next_step_keeps_the_refusal_of_the_first(self) -> None:
+        """List 2237: two items with the same settings and next step are not one item, so each gets one refusal at most."""
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id, "--next-step", "You do nothing.")
+        first = (*add, "--title", "Make the page fast", "--latest-status")
+        second = (*add, "--title", "Remove the token row", "--latest-status", "The row shows a token.")
+        four = "The row is gone. The alert is gone. The token stays. The page is fast."
+        for name, refuse_second in (("saved at once", False), ("refused by a fixed rule", True)):
+            with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}),
+                  patch.object(review, "review_question", return_value=refused)):
+                code, _, errors = self.command(*first, "The page is slow.")
+                self.assertEqual(code, 1)
+                self.assertIn("latest_status: Revise the list field draft. Name the check.", errors)
+                if refuse_second:
+                    code, _, errors = self.command(*second, "--done-when", four)
+                    self.assertEqual(code, 1)
+                    self.assertIn("point-at-most-three-sentences", errors)
+                    self.assertNotIn("Name the check.", errors)
+                code, _, errors = self.command(*second, "--done-when", "The row is gone.")
+                self.assertEqual((code, errors), (0, ""))
+                code, out, errors = self.command(*first, "The page opens after 9 seconds.")
+                self.assertEqual((code, errors), (0, ""))
+                self.assertEqual(list_records.load(MORTY.id, out.strip()).latest_status, "The page opens after 9 seconds.")
+                # Both refusals are used, so a third item gets its own review.
+                code, _, errors = self.command(*add, "--title", "Show the date")
+                self.assertEqual(code, 1)
+                self.assertIn("Name the check.", errors)
+
+    def test_a_new_title_with_the_same_status_is_an_edit(self) -> None:
+        """List 2237: a corrected call can change the title and the settings."""
+        same = ("add", "--source", "nate", "--owner", RUNNER.id, "--latest-status", "The page opens after 9 seconds.")
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused)):
+            code, _, errors = self.command(*same, "--item-type", "Bug", "--title", "Fast page")
+            self.assertEqual(code, 1)
+            self.assertIn("title: Revise the list field draft. Name the check.", errors)
+            code, _, errors = self.command(*same, "--item-type", "Task", "--title", "Make the page fast")
+            self.assertEqual((code, errors), (0, ""))
+
     def test_items_of_two_units_do_not_share_a_refusal(self) -> None:
         """List 2474: a new item of another unit gets its own review and keeps the refusal of the first item."""
         refused = review.QuestionReviewFailed("", ("Name the check.",))
