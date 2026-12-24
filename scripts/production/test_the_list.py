@@ -2845,7 +2845,7 @@ else:
         active = interrupted.run_deliveries[0]
         self.assertEqual(active.notices[0], list_records.ScheduledNotice(list_records.RunNotice.OWNER_START,
                                                                     list_records.NoticeState.SENDING))
-        code, _, error = self.command("confirm", "--id", item.id, "--run", active.key)
+        code, _, error = self.command("confirm", "--id", item.id)
         self.assertEqual(code, 1)
         self.assertIn("waiting for its owner instruction", error)
         recovered_at = START + timedelta(minutes=3)

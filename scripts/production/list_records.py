@@ -975,7 +975,7 @@ class RunDelivery:
     notices: tuple[ScheduledNotice, ...]
 
     def end_hold(self, state: NoticeState = NoticeState.ACCEPTED) -> RunDelivery:
-        """Settle the held instruction and drop a held message that the producer did not get yet."""
+        """Settle the instruction and drop a held message that the producer did not get yet."""
         return replace(self, notices=tuple(
             replace(notice, state=state) if notice.kind is RunNotice.OWNER_START else notice for notice in self.notices
             if notice != ScheduledNotice(RunNotice.PRODUCER_HELD)))

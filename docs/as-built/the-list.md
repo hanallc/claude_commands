@@ -873,6 +873,12 @@ An empty rule gives one run.
 **Edit schedule** uses the same controls.
 The type filter shows the clock icon. **Start now** remains available.
 The scheduled job starts the work and sends the owner a message.
+If the message cannot arrive yet, the sender holds a copy. The run stays held until the copy arrives or the owner confirms with the run key.
+If the copy does not arrive in the confirmation time, the producer gets one message. A producer who is the owner gets none.
+When the item closes, a run ends if its instruction was sent, is held or is in the send.
+The close does not withdraw the copy, so a held copy can arrive after the item is closed.
+If a check saved the run but its send did not start before the close, the next check still sends the instruction, and the run waits for confirmation.
+The producer can still get the start message of that run. A run that no check saved does not start.
 Confirmation keeps the item Working. Delivery needs proof.
 Each delivery saves the proof and status. A repeat returns to Scheduled until the next run.
 The last delivery sets Delivered. Then nate can close the item.
