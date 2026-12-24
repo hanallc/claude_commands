@@ -1,6 +1,7 @@
 """Share the List page test fixture: config files, browsers, page helpers and the test order."""
 from __future__ import annotations
 import html
+import http.client
 import io
 import json
 import os
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import BinaryIO, ClassVar, Concatenate, Literal, NotRequired, TypedDict, cast, final, override
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import Request, urlopen
 from uuid import uuid4
 from scripts.production import list_destination
 from scripts.production import list_records
@@ -1620,6 +1622,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             with patch.object(server, "process_request_thread", tracked):
                 worker.start()
                 try:
+                    self.settle_studio(server)
                     yield f"http://127.0.0.1:{server.server_port}"
                 finally:
                     server.shutdown()
@@ -1630,6 +1633,20 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                             request.shutdown(socket.SHUT_RD)
                         thread.join(TEST_HANG_GUARD_SECS)
                         self.assertFalse(thread.is_alive(), f"{thread.name} still runs after the server stopped")
+
+    def settle_studio(self, server: serve.ReviewLinksServer) -> None:
+        """Make the kept page current, so that no refresh replaces the rows during a check."""
+        server.review_cache.read_news()
+        url = f"http://127.0.0.1:{server.server_port}" + studio_page.PAGE_PATH
+        load = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        for _ in range(20):
+            with cast(http.client.HTTPResponse, urlopen(Request(url, headers=load), timeout=TEST_HANG_GUARD_SECS)) as reply:
+                if b"data-page-facts data-studio-old " not in reply.read():
+                    return
+            # A read without a page load waits for the new version.
+            with cast(http.client.HTTPResponse, urlopen(url, timeout=TEST_HANG_GUARD_SECS)) as reply:
+                _ = reply.read()
+        self.fail("Studio did not send its current version.")
 
     def open_studio_review_fixture(self, origin: str, fragment: str = "") -> None:
         browser = self.chrome()
