@@ -29,11 +29,11 @@ from contextvars import ContextVar, copy_context
 from io import StringIO, TextIOWrapper
 from importlib import import_module
 from hashlib import sha256
-from functools import cache, cached_property, partial
+from functools import cache, cached_property, partial, wraps
 from threading import Event, Lock, RLock, Thread
 from time import monotonic
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, Never, Protocol, cast, final, overload, override
+from typing import TYPE_CHECKING, Concatenate, Literal, Never, Protocol, cast, final, overload, override
 from uuid import uuid4
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -1823,6 +1823,22 @@ def _recover_deferred_profile_switch(row: StaffRow, previous_operation: str, req
     previous_path.unlink(missing_ok=True)
 
 
+def _with_task_lock[**P, R](function: Callable[Concatenate[StaffRow, P], R]
+                            ) -> Callable[Concatenate[StaffRow, P], R | ProfileSwitchPending]:
+    """Keep the dispatch and the end-of-turn hook of a worker out of its switch."""
+    @wraps(function)
+    def locked(row: StaffRow, *args: P.args, **kwargs: P.kwargs) -> R | ProfileSwitchPending:
+        from scripts.agents import worker_switch
+        from scripts.herdr import worker_panes
+
+        with worker_switch.task_lock(row) as lock:
+            if isinstance(lock, worker_panes.Kept):
+                return ProfileSwitchPending(f"{row.name}: {lock.blocker}")
+            return function(row, *args, **kwargs)
+    return locked
+
+
+@_with_task_lock
 def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_registry.LaunchSettings, account: str,
                    operation: str, revision: str, original: models_registry.LaunchSettings, *,
                    publish_profile: Callable[[], object], verify_profile: Callable[[], None],
@@ -1965,6 +1981,7 @@ def _keep_source_queue(journal: ProfileSwitchJournal) -> ProfileSwitchJournal | 
     return replace(journal, queued=())
 
 
+@_with_task_lock
 def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_registry.LaunchSettings, account: str,
                         operation: str, revision: str, original: models_registry.LaunchSettings, *,
                         publish_profile: Callable[[], object], verify_profile: Callable[[], None],
@@ -2011,7 +2028,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             if not isinstance(source.ownership, staff.RecordedOwnership):
                 observed = herdr.read_conversation(source.current_session, before)
                 stopped_source = (isinstance(observed, herdr.StoppedConversation) and row.kind in staff.LIVE_SWITCH_KINDS
-                                  and (isinstance(source.paused, staff.Paused) or source.kind == "producer"))
+                                  and (isinstance(source.paused, staff.Paused) or source.kind in ("producer", "worker")))
                 if not stopped_source and (not isinstance(observed, herdr.LiveConversation) or observed.kind != before):
                     return ProfileSwitchPending("the current owner has no native proof")
         # A refused admission leaves the row in its old form.
@@ -2107,8 +2124,7 @@ def _reserve_profile_destination(launch: ProfileSwitchLaunch, client: herdr.Herd
     marked = replace(launch, title=f"{launch.title} {journal.launch_marker}")
     saved_pane = None if opening else restart.find_open_profile_switch_pane(client, marked.title)
     if saved_pane is None:
-        pane = restart.profile_switch_pane(marked, client)
-        saved_pane = restart.ProfileSwitchPane(client.session, pane, client.command_terminal(pane))
+        saved_pane = restart.open_profile_switch_pane(marked, client, journal.source_pane)
     journal = replace(journal, pane=saved_pane.pane, terminal_id=saved_pane.terminal)
     journal.save(path)
     return journal
@@ -2182,12 +2198,13 @@ def _finish_profile_panes(journal: ProfileSwitchJournal) -> None:
             print(f"anomaly: {member}: cannot finish cleanup of {target.pane}: {error}", file=sys.stderr)
 
 
+@_with_task_lock
 def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow, original: models_registry.LaunchSettings,
                           operation: str, path: Path, journal: ProfileSwitchJournal, claim: moves.MemberMoveClaim,
                           launch: ProfileSwitchLaunch, work: ProfileWorkState, restore_profile: Callable[[], None], *,
                           retain_claim: bool) -> ProfileSwitchResult:
     """Start the destination after export and confirm its continuation."""
-    from scripts.agents import restart
+    from scripts.agents import restart, worker_switch
     from scripts.direct import phase_reservation
     from scripts.production import worker_admission
 
@@ -2216,6 +2233,8 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
             return ProfileSwitchPending("the member owner changed before destination start")
         if moves.read_member_move_claims(row.id).admitted != claim:
             return ProfileSwitchPending("the profile move claim changed before destination start")
+        if fenced_generation and base_kind(row.kind) == "worker":
+            worker_switch.settle_finished_task(current, Path(work["run"]), staff.authority_snapshot())
         client = herdr.Herdr(herdr.shared_session())
         journal = _reserve_profile_destination(launch, client, path, journal)
 
@@ -2375,8 +2394,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     if not journal.rollback_pane:
         reserved = restart.find_open_profile_switch_pane(client, launch.title)
         if reserved is None:
-            pane = restart.profile_switch_pane(launch, client)
-            reserved = restart.ProfileSwitchPane(client.session, pane, client.command_terminal(pane))
+            reserved = restart.open_profile_switch_pane(launch, client, journal.source_pane)
         journal = replace(journal, rollback_pane=reserved.pane, rollback_owner=expected,
                           rollback_herdr_session=reserved.session, rollback_terminal=reserved.terminal)
         journal.save(path)
@@ -3991,7 +4009,9 @@ def _open_profile_move(row: StaffRow, entry: pane_record.PaneLaunch | None) -> O
         configured = member_launch.configured_launch(row.id)
         settings = settings_from_profile(member["profile"], configured.service_tier)
         if isinstance(claimed, NoOpenProfileMove):
-            if (member["status"] != "scheduled" or profile_switch_is_terminal(row, operation)
+            from scripts.agents import worker_switch
+
+            if (worker_switch.saves_setting_only(row, staff.authority_snapshot()) or member["status"] != "scheduled" or profile_switch_is_terminal(row, operation)
                     or configured.account.tool != settings.kind or _producer_current_kind(row, entry) == settings.kind):
                 return NoOpenProfileMove.CURRENT
             request = moves.MemberMoveRequest(operation, member["revision"], configured.account.label,
@@ -4008,6 +4028,18 @@ def _open_profile_move(row: StaffRow, entry: pane_record.PaneLaunch | None) -> O
                                partial(replace_model_row, key, published, previous),
                                pin_account=bool(saved.request_target()[1].account), submission=saved)
     return NoOpenProfileMove.CURRENT
+
+
+def resume_worker_program(row: StaffRow, record: StaffSnapshot,
+                          hold: worker_panes.WorkerLockHold) -> ResumeResult | NoOpenProfileMove:
+    """Finish the saved program change of a stopped worker that has an open task."""
+    from scripts.agents import worker_switch
+
+    move = _open_profile_move(row, None)
+    if isinstance(move, NoOpenProfileMove):
+        return move
+    with worker_switch.use_task_lock(hold):
+        return _resume_profile_switch(row, record, move, to="", began=monotonic())
 
 
 def _open_producer_switch(row: StaffRow) -> moves.MemberMoveRequest | NoOpenProfileMove:
