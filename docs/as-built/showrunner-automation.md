@@ -552,7 +552,10 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Local promotion fast-forwards each main checkout to the pushed tip and keeps its waiting setting rows live.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
-     A group run (`land_queue.py run-group`, and each code reload of it) pins its imports at its start under the shared code lock, so a merge by another run cannot move its code (List 5884). A fast track and its check process do the same, also when the call does not push (List 6098).
+     A group run (`land_queue.py run-group`, and each code reload of it) pins its imports at its start under the shared code lock, so a merge by another run cannot move its code (List 5884). A fast track and its check process do the same (List 6098). So does a cleanup run (`sweep.py --unused-folders`). Each fast-track check is a new process, so it uses the code that is installed when it starts.
+     These commands read HEAD before their first import (`code_pin.record_run_start`) and compare it with HEAD under the code lock (`code_pin.pin_run`). A code reload does not read HEAD first, because it inherits the code lock.
+     When a merge moved the checkout between the two reads, the command starts again with the same process id, arguments, standard input and descriptors. An error before the pin ends, such as an import from two commits, makes the same comparison first.
+     After `NEW_START_LIMIT` new starts the command stops before any work. This stop, a failure to take the lock, an error in the lock modules and an error with no move give exit 2 for a fast track, and exit 1 for a group run or a cleanup run.
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
      A merge does nothing for the Mac (nate, Dec 11). The Mac's own 15 minute `claude-sync` job (nixos `modules/common/claude-sync.nix`) pulls main from GitHub.
      A `mac` entry in the Promote line is read and ignored.
