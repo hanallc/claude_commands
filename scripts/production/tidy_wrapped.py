@@ -40,6 +40,9 @@ STATE_DIR = Path(os.environ.get("SHOWRUNNER_STATE_DIR") or Path.home() / ".local
 NOTIFIER_STATE_DIR = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
 
 
+_OWNER = "--owner"
+
+
 class TidyRefused(Exception):
     pass
 
@@ -346,9 +349,9 @@ def transfer_list_questions(source: staff.StaffId, target: staff.StaffId) -> Non
             atomic_file.sync_folder(old.parent)
 
 
-def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffId, ...], document: Path,
+def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffId, ...], document: Path | None,
                            identities: QuestionStaff) -> None:
-    """Move the open user filings before closing records or clearing state."""
+    """Move the open user filings before closing records or clearing state. A document of the Mac is None on natedev."""
     from scripts.production import update_registration as questions
     from scripts.review_links import review_submissions
 
@@ -372,8 +375,9 @@ def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffId, ..
                                                    source, target.id, item.id, new_item_dialog.SubmissionKind(item.kind.value),
                                                    item.submission))
             transfer_list_questions(source, target.id)
-            records = (questions.question_records_for_document(document, identities, strict=True) if source == owner.id
-                       else questions.question_records_for_owner(source, statuses=("open",), strict=True))
+            records = (questions.question_records_for_document(document, identities, strict=True)
+                       if source == owner.id and document is not None else
+                       questions.question_records_for_owner(source, statuses=("open",), strict=True))
             for record in records:
                 if questions.list_question_path(record.path) or not questions.pending_review_reply(record):
                     continue
@@ -424,7 +428,7 @@ def apply_review_moves(moves: list[ReviewRecordMove], parent_doc: Path, identiti
 
 def tidy(production_name: str, document: Path | None = None, *, identities: QuestionStaff | None = None) -> list[Path]:
     """Close the production's questions and delete its state files."""
-    from scripts.production.update_registration import QuestionFolder, QuestionStaff, RegistrationFailure, close_questions, question_folder
+    from scripts.production.update_registration import QuestionFolder, QuestionStaff, close_questions, question_folder
 
     identities = identities if identities is not None else QuestionStaff.read()
     row = identities.owner(document) if document is not None else showrunners.owner_for(production_name, identities.record)
@@ -433,17 +437,19 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
     except OSError as error:
         raise TidyRefused(f"cannot preserve legacy LOG backups: {error}") from error
     paths = owned_paths(row)
-    units: set[staff.StaffId] = set()
-    if document is not None:
-        units.update(unit.id for unit in identities.record.find(kind="unit", parent=row.id))
-        # The saved branch records also name units that wrap already removed.
-        units.update(identity for path in wrap_unit_records(row.id).glob("*.json")
-                     if identities.record.by_id(identity := staff.StaffId(path.stem)) is None)
-        try:
-            keep_open_review_items(row, tuple(sorted(units)), document, identities)
-        except (list_destination.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
-            raise TidyRefused(str(error)) from error
-    if document is not None and can_hold_questions(document):
+    if document is None:
+        return _remove_state(row, set(), paths, identities)
+    units = {unit.id for unit in identities.record.find(kind="unit", parent=row.id)}
+    # The saved branch records also name units that wrap already removed.
+    units.update(identity for path in wrap_unit_records(row.id).glob("*.json")
+                 if identities.record.by_id(identity := staff.StaffId(path.stem)) is None)
+    if not staff.is_owner():
+        # natedev goes first. After a failure the state here still names the units for the next run.
+        if staff.record_command(__file__, [_OWNER, row.id, *sorted(units)], main):
+            raise TidyRefused("natedev did not close the records of this production")
+        return _remove_state(row, units, paths, identities)
+    _keep_open(row, units, document, identities)
+    if can_hold_questions(document):
         try:
             folder = question_folder(document, identities)
             if isinstance(folder, QuestionFolder):
@@ -453,6 +459,37 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
                     paths = (*paths[:-1], *(path for path in directory.iterdir() if path != folder.path))
         except staff.StaffRefused as error:
             raise TidyRefused(str(error)) from error
+    return _remove_state(row, units, paths, identities)
+
+
+def _keep_open(row: staff.StaffRow, units: set[staff.StaffId], document: Path | None, identities: QuestionStaff) -> None:
+    from scripts.production.update_registration import RegistrationFailure
+
+    try:
+        keep_open_review_items(row, tuple(sorted(units)), document, identities)
+    except (list_destination.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
+        raise TidyRefused(str(error)) from error
+
+
+def tidy_for_mac(owner: staff.StaffId, units: set[staff.StaffId]) -> list[Path]:
+    """Move the open filings and delete the state of a wrapped production whose document is on the Mac."""
+    from scripts.production.update_registration import QuestionStaff
+
+    identities = QuestionStaff.read()
+    row = identities.record.by_id(owner)
+    if row is None or not isinstance(row.doc, staff.WrappedDoc):
+        raise TidyRefused(f"{owner}: not wrapped")
+    try:
+        log_backup.preserve_legacy_logs(STATE_DIR, row.id)
+    except OSError as error:
+        raise TidyRefused(f"cannot preserve legacy LOG backups: {error}") from error
+    _keep_open(row, units, None, identities)
+    return _remove_state(row, units, owned_paths(row), identities)
+
+
+def _remove_state(row: staff.StaffRow, units: set[staff.StaffId], paths: tuple[Path, ...],
+                  identities: QuestionStaff) -> list[Path]:
+    """Delete the copies and the state files of this machine."""
     owners = {row.id, *units}
     try:
         for owner in sorted(owners):
@@ -506,6 +543,13 @@ def main(argv: list[str]) -> int:
         return 2
     from scripts.production.update_registration import QuestionStaff, RegistrationFailure
 
+    if argv[0] == _OWNER:
+        try:
+            _ = tidy_for_mac(staff.StaffId(argv[1]), set(map(staff.StaffId, argv[2:])))
+            return 0
+        except (TidyRefused, RegistrationFailure, staff.StaffRefused, staff.StaffUnreadable, OSError, ValueError) as error:
+            print(f"kept: {error}", file=sys.stderr)
+            return 1
     identities: QuestionStaff | None = None
     failed = False
     for name in argv:
@@ -526,4 +570,6 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    # A document of the Mac is read here. tidy() then sends the record writes to natedev.
+    local = any(Path(name).is_file() for name in sys.argv[1:])
+    raise SystemExit(main(sys.argv[1:]) if local else staff.record_command(__file__, sys.argv[1:], main))

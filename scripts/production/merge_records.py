@@ -24,7 +24,7 @@ from typing import TypedDict, cast
 from scripts.production import list_records
 from scripts.lib import conf, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import change_review, item_changes
+from scripts.production import change_review, item_changes, staff
 from scripts.production.delivery_store import NO_VISIBLE_CHANGE as NO_VISIBLE_CHANGE
 from scripts.production.delivery_store import DeliveryKind as DeliveryKind
 from scripts.production.delivery_store import DeliveryRecord as DeliveryRecord
@@ -897,4 +897,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], main))

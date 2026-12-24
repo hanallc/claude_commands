@@ -346,6 +346,10 @@ A request for `selection=python` gives exit 2 before refill changes state.
 3. Withdraw superseded tickets, complete finished proposals and discard phases for merged or dropped tickets.
 4. Restore assigned phases. Restore their workers when the command has `--session-dir`.
 5. Pass the unit settings to `cargo style next`. Supply the board and held paths when selection needs them.
+   When the List holds the proposals, also supply their live fields and text. The selector then reads no proposal file.
+   On the Mac, `live_proposals.py` gets these values from natedev.
+   Each style command reads its proposals through this module. On the Mac, it asks natedev one time for each list of proposals.
+   Without an answer from natedev, the command stops.
 6. Verify the reply against the current Git tips, rule pins, ledger revision and decision inputs.
 7. Apply the reply's effects. Publish the selected phase and restore its worker when applicable.
 8. Repeat selection while the unit has capacity and the selector finds work.

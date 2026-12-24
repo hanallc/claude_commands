@@ -3008,6 +3008,7 @@ def _producer_records(keeper: staff.StaffId, producer: staff.StaffId, *, include
 
 
 _LINK_CYCLE = "dependencies must not form a cycle"
+UNSTARTED_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.SCHEDULED})
 
 
 def _check_links(number: int, changes: ItemChanges, *, require_related: Callable[[int], None],
@@ -5973,7 +5974,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         ended = False
         if (direct or removed) and _new_model(keeper):
             numbers = {link.number for link in (*item.blocked_by, *changed.blocked_by)}
-            befores = _wait_befores(keeper, numbers)
+            befores = wait_befores(keeper, numbers)
             if isinstance(what, _FollowerStart):
                 ended = what.due(item, befores)
             else:
@@ -6884,22 +6885,6 @@ def confirm_scheduled(keeper: staff.StaffId, identity: str, caller: staff.StaffR
             raise ListError("the confirmation time has passed")
         _save(store, _with_run_delivery(item, replace(delivery, confirmation=RunResult.CONFIRMED), moment,
                                         model=list_settings.read_model(store.folder())))
-
-
-def _confirm_on_natedev(identity: str, run_key: str) -> int:
-    from scripts.lib import main_publish
-
-    caller = shlex.quote(staff.caller_identity())
-    args = shlex.join(["confirm", "--id", identity, "--run", run_key])
-    command = (f'CODEX_THREAD_ID= CLAUDE_CODE_SESSION_ID={caller} "$HOME/.claude/scripts/lib/py" '
-               f'"$HOME/.claude/scripts/production/the_list.py" {args}')
-    limit = main_publish.CommandTimeLimit(conf.read("live_settings").whole("natedev_forward_seconds"))
-    result = main_publish.ssh(command, ssh_program=os.environ.get("ZONE_SSH") or "ssh", host="natedev", time_limit=limit)
-    if isinstance(result, str):
-        raise ListError(f"natedev: {result}")
-    print(result.stdout, end="")
-    print(result.stderr, end="", file=sys.stderr)
-    return result.returncode
 
 
 def _scheduled_notice_key(identity: str, delivery: RunDelivery, notice: RunNotice) -> str:
@@ -7982,7 +7967,7 @@ def before_done(item: ListItem | ListSummary) -> bool:
 def _done_before(keeper: staff.StaffId, number: int) -> bool:
     """Tell if the item before is done. A missing item is not done."""
     if _new_model(keeper):
-        return followers.link_done(number, _wait_befores(keeper, {number}))
+        return followers.link_done(number, wait_befores(keeper, {number}))
     try:
         return before_done(list_records.load(keeper, f"L{number}"))
     except (OSError, ListError):
@@ -8092,7 +8077,7 @@ def _plan_members(directory: Path, plans: set[int]) -> dict[int, int]:
         return members
 
 
-def _wait_befores(keeper: staff.StaffId, numbers: set[int]) -> dict[int, ListItem]:
+def wait_befores(keeper: staff.StaffId, numbers: set[int]) -> dict[int, ListItem]:
     rows = {row.number: row for row in _readable_sequence_members(keeper, numbers)}
     plans = {number for number, row in rows.items() if item_type(row) is ItemType.PLAN}
     if not plans:
@@ -8167,7 +8152,7 @@ def _start_follower(keeper: staff.StaffId, number: int, trigger: int | datetime,
         change = _FollowerStart(trigger)
         if isinstance(trigger, datetime):
             numbers = {link.number for link in follower.blocked_by}
-            if not change.due(follower, _wait_befores(keeper, numbers)):
+            if not change.due(follower, wait_befores(keeper, numbers)):
                 return
         elif new:
             for notice in followers.pending_notices(follower):
@@ -8603,11 +8588,21 @@ def wait_for_words(words: str, next_step: str = "", marks: frozenset[ItemMark] =
     return {"next_step": f"{next_step}\n{words}" if next_step else words, "marks": marks | {ItemMark.BLOCKED}}
 
 
-def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str) -> ListItem:
-    """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing."""
+def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str,
+               hold: str = "", unstarted_only: bool = False) -> ListItem:
+    """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing.
+
+    The links replace `hold`: the next step, and the Blocked mark, that held the item before this write.
+    A different next step can name a different wait, so it stays with the mark.
+    The mark stays when the item also waits for a different condition.
+    With `unstarted_only`, an item that started does not change.
+    """
     def edit(item: ListItem) -> ListItem:
-        if before_done(item):
+        if before_done(item) or unstarted_only and item.state not in UNSTARTED_STATES:
             return item
+        if hold and item.next_step == hold:
+            other = len(item.blocked_by) > len(after_numbers(item))
+            item = replace(item, next_step="", marks=item.marks if other else item.marks - {ItemMark.BLOCKED})
         for number in befores:
             if number in after_numbers(item):
                 continue
@@ -11390,14 +11385,24 @@ def choose_mockup(keeper: staff.StaffId, identity: str, choice: list_design.Mock
 QUEUE_BUTTON_TYPES = list_workflows.QUEUE_BUTTON_TYPES
 
 
-def allows_work_buttons(keeper: staff.StaffId, item: ListItem) -> bool:
+def allows_work_buttons(keeper: staff.StaffId, item: ListItem | ListSummary) -> bool:
     return (item_type(item) in QUEUE_BUTTON_TYPES
             and list_settings.read_model(list_records.folder(keeper)) is list_settings.Model.NEW)
 
 
+def _work_button_error(item: ListItem) -> ActionChanged:
+    return ActionChanged(f"Work on now and Add to queue are unavailable for {item.id} with this type or model.")
+
+
 def _require_work_buttons(keeper: staff.StaffId, item: ListItem) -> None:
     if not allows_work_buttons(keeper, item):
-        raise ActionChanged(f"Work on now and Add to queue are unavailable for {item.id} with this type or model.")
+        raise _work_button_error(item)
+
+
+def _require_work_type(item: ListItem) -> None:
+    if item_type(item) not in QUEUE_BUTTON_TYPES:
+        _open(item)
+        raise _work_button_error(item)
 
 
 def start_words(keeper: staff.StaffId, item: ListItem) -> str:
@@ -11417,7 +11422,7 @@ def has_priority_start(item: ListItem, request: str) -> bool:
 
 
 def work_on_now(keeper: staff.StaffId, identity: str, request: str, *,
-                check: Callable[[ListItem], None] = lambda _: None) -> ListItem:
+                check: Callable[[ListItem], None] = _require_work_type) -> ListItem:
     page = PageRequest(request_id(request), "work-on-now", "Work on now")
     return start_item(keeper, identity, {}, source=PAGE_SOURCE, page=page, check=check)
 
@@ -11569,7 +11574,8 @@ def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, so
         check(item)
         _open(item)
         if isinstance(page, PageRequest):
-            _require_work_buttons(keeper, item)
+            if not _new_model(keeper):
+                raise _work_button_error(item)
             if item.state not in (ItemState.NEW, ItemState.QUEUED):
                 raise ActionChanged(f"Only a New or Queued item can start here. {identity} is {item.state}.")
             if isinstance(item.owner, UnassignedOwner):
@@ -14853,6 +14859,12 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
+    if argv[:1] == ["fire-scheduled"]:
+        return _local_main(argv)
+    return staff.record_command(__file__, argv, _local_main)
+
+
+def _local_main(argv: list[str]) -> int:
     parser = _parser(os.path.basename(sys.argv[0]), argv)
     args = parser.parse_args(argv)
     if cast(str, args.command) == "fire-scheduled":
@@ -14886,8 +14898,6 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
         add_evidence = cast(str | None, getattr(args, "add_evidence", None))
         if name != "update":
             _check_cli_source_and_evidence(source, add_evidence)
-        if name == "confirm" and sys.platform == "darwin":
-            return _confirm_on_natedev(cast(str, args.id), cast(str, args.run))
         if name == "fire-scheduled":
             fire_scheduled(timedelta(seconds=cast(float, args.interval_seconds)))
             return 0

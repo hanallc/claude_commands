@@ -2073,7 +2073,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
   onStored?.(entry.stored);
   const signal=init.signal ? AbortSignal.any([closing.signal,init.signal]) : closing.signal;
   const response=await saveOutbox.send(entry,{...init,signal,keepalive},held,onPending && (async pending=>{
-   if(!onPending(await pending.json())) return false;
+   if(!await onPending(await pending.json())) return false;
    if(typeof undo==='function') await undo(pending,true);
    return true;
   }),window);
