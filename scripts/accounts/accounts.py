@@ -53,7 +53,7 @@ from scripts.production.development_roles import base_kind
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, boot_identity, conf, file_lock, machines, models_registry, operation_deadline, peer_reach, process_start, registry_rows, session_folder, session_footer  # noqa: E402
+from scripts.lib import atomic_file, boot_identity, claude_flags, conf, file_lock, machines, models_registry, operation_deadline, peer_reach, process_start, registry_rows, session_folder, session_footer  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -2096,11 +2096,9 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             models_registry.FRESH_LAUNCH_CONFIGURATION)
         name = ""
         if isinstance(source, BackgroundClaudeWorker) and isinstance(source.role, staff.KnownWorkerRole):
-            from scripts.lib.claude_flags import parse_claude_flags
-
             worker_id = staff.StaffId(environment.get("STAFF_ID", ""))
             worker = worker_id if worker_id else member_launch.LAUNCH_WITHOUT_STAFF
-            name = parse_claude_flags(arguments).value(frozenset({"--name", "-n"})) if source.kind == "test_worker" else ""
+            name = claude_flags.parse_claude_flags(arguments).value(frozenset({"--name", "-n"})) if source.kind == "test_worker" else ""
             configuration = models_registry.current_launch_snapshot()
             configured = member_launch.worker_launch(source.role.value, "claude", member=worker, name=name,
                                                      kind=source.kind, configuration=configuration)
@@ -2138,8 +2136,13 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                         and environment.get(models_registry.OPERATION_ENVIRONMENT[0])):
                     configuration = models_registry.launch_snapshot(environment)
                     configured = member_launch.configured_launch(row.id, worker_family=tool, configuration=configuration)
-                elif tool == "codex" and member_launch.session_reference(tool, arguments):
-                    configured = member_launch.configured_launch(row.id, worker_family=tool, resume_family="codex")
+                elif (session := member_launch.session_reference(tool, arguments)) and (
+                        tool == "codex" or session == row.current_session
+                        or claude_flags.parse_claude_flags(arguments).value(claude_flags.RESUME_FLAGS)):
+                    # A new --session-id uses the program of the role. A resume can name a session that the row does not.
+                    configured = member_launch.configured_launch(
+                        row.id, worker_family=tool, resume_family=tool,
+                        saved_settings=member_launch.SavedLaunchOf(staff.StaffId(session)))
                 else:
                     configured = member_launch.configured_launch(row.id, worker_family=tool)
                 name = row.name
@@ -2364,7 +2367,7 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
             if not _profile_reset_usage_ready(entry, entry.trigger.at, fable=fable):
                 print(f"{entry.target.account}: waiting for quota after the reset", file=sys.stderr)
                 return False
-        no_capacity = f"{entry.target.account}: no capacity for {settings.model}"
+        no_capacity = no_capacity_refusal(entry.target.account, settings.model)
         capacity = profile_account_capacity(settings.kind, settings.model, known, datetime.now(timezone.utc))
         if not any(choice.label == entry.target.account for choice in capacity.choices):
             print(no_capacity, file=sys.stderr)
@@ -2537,6 +2540,14 @@ def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
     return lines
 
 
+OTHER_ACCOUNT_STEP = "To see the accounts, run `agents status`. Then move again with a different account."
+
+
+def no_capacity_refusal(label: str, model: str) -> str:
+    """Name the account that cannot run the model and the next step."""
+    return f"{label}: no capacity for {model}. {OTHER_ACCOUNT_STEP}"
+
+
 def check_profile_switch_account(family: member_launch.Family, label: str, *, completed: bool = False) -> AccountSelection:
     """Read the destination home. Check capacity only before a move."""
     if completed:
@@ -2549,7 +2560,7 @@ def check_profile_switch_account(family: member_launch.Family, label: str, *, co
         selected = check_codex_target(label, accounts_home() / ".codex", repair=False)
         blocked = _codex_target_credit_block(selected.label, now)
         if isinstance(blocked, CreditsOffTarget):
-            raise ProfileQuotaUnavailable(f"{label}: credits are off")
+            raise ProfileQuotaUnavailable(f"{label}: no quota is left and credits are off. {OTHER_ACCOUNT_STEP}")
         return CodexWorkersAccount(selected.label, selected.home)
     _ = numbered_account_label(label, "claude")
     ready = check_move_target(label, now, repair=False, profile_move=True)
@@ -2591,7 +2602,8 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
             only = selected
     model_family = refusals.UNKNOWN_FAMILY
     if family == "claude":
-        configured = member_launch.staff_launch_settings(row, record, models_registry.launch_snapshot(), worker_family=family)
+        configured = member_launch.staff_launch_settings(row, record, models_registry.launch_snapshot(), worker_family=family,
+                                                         resume_family=family)
         model_family = refusals.model_family(configured.model, refusals.claude_families())
     candidate = pick(family, now, exclude=frozenset({source}), prefer_weekly_room=True, family=model_family, only=only)
     if isinstance(candidate, PickedAccount) and not account_quota_available(family, candidate.label, candidate.dir, now):
@@ -3945,7 +3957,7 @@ def eligible_producers(membership: staff.StaffSnapshot, family: str) -> tuple[st
 
 def _eligible_session_rows(membership: staff.StaffSnapshot, rows: Sequence[staff.StaffRow],
                            family: str) -> tuple[staff.StaffRow, ...]:
-    """Select local sessions by owner or by launch settings for legacy rows."""
+    """Select local sessions by owner, then by account home, then by launch settings."""
     from scripts.herdr import pane_launch
     from scripts.production import staff
 
@@ -3965,6 +3977,10 @@ def _eligible_session_rows(membership: staff.StaffSnapshot, rows: Sequence[staff
                 and (not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.machine == machine)):
             if base_kind(row.kind) == "producer":
                 settings = producer_settings(row)
+            elif (program := models_registry.member_family(row)) != "assigned":
+                if program == family:
+                    result.append(row)
+                continue
             else:
                 if scope.configuration_failed or row.id in scope.failed_staff_ids:
                     continue

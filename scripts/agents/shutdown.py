@@ -1001,7 +1001,8 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
                 if isinstance(pause, staff.Paused):
                     takeover_pending = base_kind(row.kind) in ("unit", "showrunner") and isinstance(
                         stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)
-                    if takeover_pending or not _paused_resume_needs_message(row):
+                    if (takeover_pending or stop_resume.has_open_live_switch(row)
+                            or not _paused_resume_needs_message(row)):
                         result = stop_resume.resume(str(row.id), why=why, to=target, keep_workers=pause.keep_workers)
                         code = max(code, _result_code(result))
                         if base_kind(row.kind) in ("unit", "showrunner") or not isinstance(result, stop_resume.ClaudeUp):
@@ -1123,9 +1124,9 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = model_command.add_argument("role", metavar="ROLE")
     _ = model_command.add_argument("model", metavar="MODEL", nargs="?", default="")
     _ = model_command.add_argument("effort", metavar="EFFORT", nargs="?", default="")
-    _ = model_command.add_argument("--member", default="", help="Select a test role or a named test profile for design or review.")
+    _ = model_command.add_argument("--member", default="", help="Select a producer, showrunner, unit or worker, or a named test profile for design or review.")
     _ = model_command.add_argument("--remove-override", action="store_true", help="Remove the selected named override.")
-    _ = model_command.add_argument("--account", help="Check the selected numbered account with --dry-run.")
+    _ = model_command.add_argument("--account", help="Move --member to this numbered account, or check the account with --dry-run.")
     _ = model_command.add_argument("--request-id", default="", help="Identify the request.")
     _ = model_command.add_argument("--preview-id", default="", help="Submit or retry with the same preview ID and request ID.")
     _ = model_command.add_argument("--dry-run", action="store_true", help="Print the preview.")
@@ -1210,19 +1211,20 @@ def _parse_command(arguments: list[str]) -> CommandLine:
             cast_parser.error("A unit needs --showrunner and cannot take --job. Use " + CAST_UNIT)
     if options.command == set_model.COMMAND:
         extended_account = False
-        if options.account and options.member and (not options.model or not options.dry_run):
+        if options.account and (not options.model or not options.dry_run):
             try:
-                if options.dry_run:
+                saved_move = bool(not options.dry_run and options.preview_id and options.request_id)
+                extended_account = saved_move and moves.profile_submission_for_request(options.request_id) is not None
+                if options.member and (saved_move or options.dry_run) and not extended_account:
                     extended_account = set_model.is_account_member(options.role, options.member)
-                elif options.preview_id and options.request_id:
-                    extended_account = (moves.profile_submission_for_request(options.request_id) is not None
-                                        or set_model.is_account_member(options.role, options.member))
             except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
                 model_command.error(str(error))
         if not options.model and not options.remove_override and not extended_account:
             model_command.error("the following arguments are required: MODEL")
-        if options.account is not None and not (options.dry_run or extended_account):
-            model_command.error("--account requires --dry-run")
+        member_move = bool(options.account and options.member and options.model and not options.preview_id)
+        if options.account is not None and not (options.dry_run or extended_account or member_move):
+            model_command.error("Use --account with --dry-run, with --member and MODEL, "
+                                + "or with the --request-id and --preview-id of a saved move")
         if options.remove_override and (not options.member or options.model or options.effort or options.account):
             model_command.error("--remove-override needs --member and accepts no model, effort or account")
     return options

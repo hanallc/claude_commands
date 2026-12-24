@@ -158,7 +158,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
     if owner is not None and owner.kind != "session":
         if values.keys() & {"--model", "--effort"}:
             raise ValueError("Staff starts do not take --model or --effort. Use /set_model, then restart.")
-        configured = member_launch.configured_launch(owner.id)
+        configured = member_launch.configured_launch(owner.id, resume_family="claude" if verb == "resume" else "assigned")
         if configured.account.tool != "claude":
             raise ValueError(f"{owner.name}: use the configured {configured.account.tool} launch")
         pane_environment = accounts.configured_launch_environment(configured)
