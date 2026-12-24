@@ -49,6 +49,20 @@ class TimerSendStopped(send_result.UnconfirmedSendOutcome):
 _list_send = ContextVar("list_send", default=False)
 timer_round: ContextVar[TimerRound | None] = ContextVar("timer_round", default=None)
 _saved_status: ContextVar[dict[str, bool]] = ContextVar("saved_status", default={})
+_retry_words = ContextVar("retry_words", default=False)
+
+
+def retry_requested() -> bool:
+    return _retry_words.get()
+
+
+@contextmanager
+def retry_saved_words() -> Generator[None]:
+    token = _retry_words.set(True)
+    try:
+        yield
+    finally:
+        _retry_words.reset(token)
 
 
 @contextmanager
