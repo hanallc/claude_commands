@@ -634,6 +634,9 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The runner prints `mac_test: running on the Mac (macOS, host <host>); tree copied in <N> s`.
   Nextest exit 4 becomes `NoTestMatchedOnMac` and runner exit 75.
   The runner prints `mac_test: no test matched on the Mac; running on natedev instead`.
+- **Deletion switch.** `delete_build_output=off` in the settings file of a Mac target stops the next two deletions and the floor sweep there.
+  A run then reports `mac_cleanup=kept`. Below `free_floor_gib`, the Mac gets no run.
+  A file with no key keeps the deletions on. A value other than `on` stops them.
 - **Abandoned compiler sessions.** Before a build on the Mac, the step removes old abandoned compiler sessions and their locks.
   It removes them only from its own mirror's default build folder.
   `abandoned_session_minutes` sets the minimum age.
@@ -934,7 +937,9 @@ The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow
 - A confirmed verdict survives an SSH failure. Reach and control checks require their own `rc=<n>` answer.
 - Tests run nothing on the Mac: stand-in `ssh`, `rsync`, `gh` on `PATH`, state under `MAC_TEST_STATE_DIR`, config under `MAC_TEST_CONFIG`. Tests set these variables for a checkout's scripts; installed scripts refuse to run with either set. A test reaching the footer sets `MAC_TEST_STATE_DIR` too.
 - The Mac stores offload source in the fixed checkout under `~/build`.
-  The floor sweep can remove Cargo output from the checkout.
+  The floor sweep lists the `target` folder of the checkout and removes nothing of its repository.
+  A checkout with no `target` folder also keeps its repository.
+  The list line ends `waits for nate's approval`. The trim after a run can remove Cargo groups from that folder.
   The Mac writes step records. Natedev writes call records.
 - Each Mac floor removal that frees space writes one `sweep_trim` row with the `floor take` cause. A whole output removal has the `whole` extent, or `partial` when an entry failed; a trim of a recent repository has `partial`.
 - The claim files live on natedev. Process-bound claims expire when their owner ends. Remote claims require release.
@@ -1070,11 +1075,11 @@ Old `failed` records expire at their `unreachable_until` deadline.
 A missing or unreadable deadline leaves an old mark inactive.
 A successful probe removes the mark and retry backoff if both records predate the probe.
 
-While the Mac switch is off, admission on natedev runs the shared host probe every `unreachable_backoff_s` seconds.
+While the switch of a macOS target is off, admission on natedev runs the shared host probe of that Mac every `unreachable_backoff_s` seconds.
 Each completed probe sets the next probe time.
 The alert probe uses no claim and writes no queue backoff or failed-probe record.
-The admission state keeps the last off-switch result for the physical Mac.
-A change from no answer to answer sends alert 76 once.
+The admission state keeps the last off-switch result of each Mac.
+A change from no answer to answer sends alert 76 once for that Mac. The message names the switch.
 The guest has no separate return alert.
 An on switch clears this alert state.
 An unresolved startup or an interrupted target keeps the record unchanged.
@@ -1179,8 +1184,12 @@ The replacement process ends the old threads at `os.execv`.
 An interrupted sweep releases the natedev floor lock and leaves the interruption message.
 
 `floor_claims.serve()` reads claims and mirror leases under `state.lock`.
-It builds the reply under the lock and prints after the lock closes.
+It holds the lock of one target at a time and prints after the last lock closes.
 It exits without reading stdin.
+`--host` names the reading machine. A Mac gets the claims of its own target (`sync.hosts.<target>`), so a run on one Mac stops no cleanup on the other Mac.
+Each other reader gets the claims of `mac` and of every target with `platform.<target>=macos`, also when `targets` does not name it.
+The host name `Mac` identifies no Mac, because macOS gives it to each Mac with no name of its own. Such a reader gets the claims of every Mac.
+The reply leaves out the mirror leases of the other Mac.
 `read_claims()` closes both reader processes before it returns a `ClaimSnapshot`.
 A lost SSH session cannot retain the state lock while the sweep runs.
 An unavailable or unreadable claim reply protects all output.

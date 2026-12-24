@@ -262,6 +262,16 @@ class FloorSweepTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(), f"mac_test: {cause}\n")
                 probe.assert_called_once()
 
+    def test_a_mac_with_deletion_off_starts_no_floor_sweep(self) -> None:
+        with self.settings.open("a") as settings:
+            _ = settings.write("delete_build_output=off\n")
+        with mock.patch.object(self.controller, "capture") as command:
+            self.assertEqual(self.sweep(), offload.SweepShort(50))
+            self.assertEqual(offload.ensure_mac_disk_floor(
+                self.controller, eligibility.probe_settings(conf.read(self.settings)), self.repository, self.before),
+                offload.SweepShort(50))
+        command.assert_not_called()
+
     def test_recheck_failure_keeps_the_disk_exclusion(self) -> None:
         with (mock.patch.object(self.controller, "capture", return_value=offload.CommandOutput(0, "rc=0\n", "")),
               mock.patch.object(offload, "probe_mac", return_value=offload.UNAVAILABLE_PROBE)):

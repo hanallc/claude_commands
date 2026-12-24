@@ -4394,7 +4394,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 count = fixture.probe.call_count
                 fixture.probe.reply(reply)
                 _ = server.run_pass()
-                active = server.mac_off_probe
+                active = server.mac_off_watches["mac"].probe
                 assert active is not None
                 active.thread.join(guard)
                 self.assertFalse(active.thread.is_alive())
@@ -4406,7 +4406,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 count = fixture.probe.call_count
                 fixture.admission.clock.advance(36)
                 _ = server.run_pass()
-                self.assertIsNone(server.mac_off_probe)
+                self.assertIsNone(server.mac_off_watches["mac"].probe)
                 self.assertEqual(fixture.probe.call_count, count)
                 fixture.admission.clock.advance(1)
 
@@ -4446,8 +4446,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
                 _ = write_config_fixture(registry, "enabled.mac=on\n")
                 _ = server.run_pass()
-                self.assertIsInstance(server.mac_off_reading, admission_state.NoMacOffReading)
-                self.assertIsNone(server.mac_off_probe)
+                self.assertEqual(server.mac_off_watches, {})
                 fixture.probe.reply(answered)
                 on_key = server.host_evidence_key(request, fixture.key.destination)
                 server.host_requests[on_key] = request
@@ -4457,6 +4456,81 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertEqual(evidence.eligibility, placement.TemporaryExclusion(service.MAC_BERTH_INSTALL_PENDING))
                 start_install.assert_called_once()
                 self.assertEqual(send.call_count, 2)
+
+    def test_each_mac_that_returns_with_its_switch_off_sends_its_own_alert(self) -> None:
+        from scripts.build_queue import named_machines
+        from scripts.build_targets import target_config
+        from scripts.mac_test import offload
+
+        with self.mac_backoff_fixture(backoff=False) as fixture:
+            server = fixture.admission.server
+            server.watch_mac_return = True
+            registry = conf.path("build_targets")
+            _ = write_config_fixture(registry, "platform.max=macos\nenabled.mac=off\nenabled.max=off\n")
+            _ = write_config_fixture(conf.path("mac_test"), "unreachable_backoff_s=37\n")
+            settings = fixture.admission.root / "max_test.conf"
+            _ = settings.write_text(conf.path("mac_test").read_text().replace("host=fixture-mac\n", "host=fixture-max\n"))
+            targets = (*target_config.read_targets(), target_config.SshTarget("max", "macos", settings))
+
+            def read_targets(*, selected: str = "", **_options: object) -> tuple[target_config.Target, ...]:
+                return tuple(target for target in targets if selected in ("", target.name))
+
+            online: set[str] = set()
+
+            def answer(arguments: Sequence[str]) -> offload.CommandOutput:
+                host = "fixture-max" if "fixture-max" in arguments else "fixture-mac"
+                return (offload.CommandOutput(0, f"free_gib=1000\nhost={host}\nrc=0\n", "") if host in online
+                        else offload.CommandOutput(255, "", "unreachable"))
+
+            def probe_both() -> None:
+                fixture.admission.clock.advance(37)
+                _ = server.run_pass()
+                for watch in server.mac_off_watches.values():
+                    assert watch.probe is not None
+                    watch.probe.thread.join(test_hang_guard.TEST_HANG_GUARD_SECS)
+                    self.assertFalse(watch.probe.thread.is_alive())
+                _ = server.run_pass()
+                _ = server.alerts.submit(lambda: None).result(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+
+            fixture.probe.answer = answer
+            holder = duty_alert.Recipient(staff.StaffId("fixture-outage-duty"))
+            with (mock.patch.object(target_config, "read_targets", side_effect=read_targets),
+                  mock.patch.object(named_machines, "local_machine", return_value=server.host),
+                  mock.patch.object(duty_alert, "recipient", return_value=holder),
+                  mock.patch.object(server.mac_return_alert_send, "send", return_value=True) as send):
+                probe_both()
+                self.assertEqual(set(server.mac_off_watches), {"mac", "max"})
+                self.assertEqual(admission_state.read_state(fixture.admission.state_dir).mac_off_readings,
+                                 server.mac_off_readings)
+                online.add("fixture-max")
+                probe_both()
+                self.assertEqual([call.args[1] for call in send.call_args_list],
+                                 ["Mac available with build queue turned off\nAsk nate if the max switch goes on."])
+                online.add("fixture-mac")
+                probe_both()
+                self.assertEqual([call.args[1] for call in send.call_args_list][1:],
+                                 ["Mac available with build queue turned off\nAsk nate if the Mac switch goes on."])
+                probe_both()
+                self.assertEqual(send.call_count, 2)
+                configured = registry.read_text()
+                _ = registry.write_text(configured.replace("platform.max=macos\n", ""))
+                _ = server.run_pass()
+                self.assertEqual((set(server.mac_off_watches), set(server.mac_off_readings)), ({"mac"}, {"mac"}))
+                _ = registry.write_text(configured.replace("enabled.mac=off\n", "enabled.mac=on\n"))
+                _ = server.run_pass()
+                self.assertEqual(server.mac_off_readings, {})
+
+    def test_an_older_state_with_one_off_switch_reading_loads(self) -> None:
+        state = admission_state.ServiceState({}, {}, {}, records.ReadyToStart())
+        older = cast(dict[str, object], json.loads(wire.encode_record(state)))
+        del older["mac_off_readings"]
+        older["mac_off_reading"] = {"kind": "NoMacOffReading"}
+        self.assertEqual(admission_state.parse_service_state(json.dumps(older)), state)
+        reading = admission_state.MacOffReading("fixture-mac", 12.0, False)
+        written = cast(dict[str, dict[str, object]], json.loads(wire.encode_record(
+            replace(state, mac_off_readings={"mac": reading}))))
+        older["mac_off_reading"] = written["mac_off_readings"]["mac"]
+        self.assertEqual(admission_state.parse_service_state(json.dumps(older)).mac_off_readings, {"mac": reading})
 
     def test_service_places_the_named_berth_install(self) -> None:
         from scripts.build_queue import named_machines

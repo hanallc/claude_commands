@@ -61,6 +61,73 @@ class FloorClaimReplyTests(unittest.TestCase):
         })
 
 
+class TwoMacClaimTests(unittest.TestCase):
+    """List 2782: a run on one Mac stops no cleanup on the other Mac."""
+
+    def setUpTwoMacs(self) -> Path:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = root / "config"
+        config.mkdir()
+        for name in ("mac_test", "second"):
+            _ = (config / f"{name}.conf").write_text("")
+        _ = (config / "build_targets.conf").write_text(
+            "targets=second,mac,natedev\n"
+            + "kind.second=ssh\nplatform.second=macos\nsettings.second=second.conf\nsync.hosts.second=second-host\n"
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\nsync.hosts.mac=first-host\n"
+            + "kind.natedev=local\nplatform.natedev=linux\nsync.hosts.natedev=natedev\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CONF_DIR": str(config), "MAC_TEST_STATE_DIR": str(root / "first"),
+            "BUILD_TARGETS_STATE_DIR": str(root / "targets")})))
+        return root
+
+    def test_each_mac_reads_its_own_claims_and_another_reader_reads_all(self) -> None:
+        root = self.setUpTwoMacs()
+        claims = {root / "first": SimpleNamespace(scope=SimpleNamespace(name="hana"), record={"remote_host": "mac"}),
+                  root / "targets/second": SimpleNamespace(scope=SimpleNamespace(name="bevy"),
+                                                           record={"remote_host": "second-host"})}
+        leases = tuple(floor_claims.HeldMirror(floor_claims.MirrorIdentity(host, "mirror"), "holder")
+                       for host in ("first-host", "second-host", "localhost"))
+
+        def read_claims(paths: mac_test.StatePaths) -> tuple[object, ...]:
+            return (claims[paths.directory],)
+
+        for host, repositories, hosts in (
+                ("first-host", ["hana"], ["first-host", "localhost"]),
+                ("second-host", ["bevy"], ["second-host", "localhost"]),
+                ("natedev", ["bevy", "hana"], ["first-host", "second-host", "localhost"])):
+            with (self.subTest(host=host), redirect_stdout(io.StringIO()) as output,
+                  mock.patch.object(mac_test, "read_claims", side_effect=read_claims),
+                  mock.patch.object(remote_copy_records, "held_remote_mirrors", return_value=leases)):
+                self.assertEqual(floor_claims.serve(host), 0)
+            reply = cast(dict[str, list[object]], json.loads(output.getvalue()))
+            self.assertEqual(reply["repositories"], repositories)
+            self.assertEqual([cast(dict[str, str], mirror)["host"] for mirror in reply["mirrors"]], hosts)
+
+    def test_a_shared_host_name_or_a_mac_outside_targets_hides_no_claim(self) -> None:
+        root = self.setUpTwoMacs()
+        config = root / "config/build_targets.conf"
+        configured = config.read_text().replace("sync.hosts.mac=", "sync.hosts.mac=Mac,")
+        both = floor_claims.ClaimSources(("", "second"))
+        for targets in ("second,mac,natedev", "second,natedev", "mac,natedev", "natedev"):
+            _ = config.write_text(configured.replace("targets=second,mac,natedev", f"targets={targets}"))
+            with self.subTest(targets=targets):
+                self.assertEqual(floor_claims.claim_sources("Mac"), both)
+                self.assertEqual(floor_claims.claim_sources("natedev"), both)
+                self.assertEqual(floor_claims.claim_sources("second-host").targets, ("second",))
+                self.assertEqual(floor_claims.claim_sources("first-host").targets, ("",))
+
+    def test_the_saved_claims_of_a_mac_that_left_the_registry_count(self) -> None:
+        root = self.setUpTwoMacs()
+        for folder in ("left/claims", "fenced/lost-mac-fences", "natedev/claims", "empty/claims"):
+            (root / "targets" / folder).mkdir(parents=True)
+            if not folder.startswith("empty"):
+                _ = (root / "targets" / folder / "claim.json").write_text("{}")
+        for host in ("left-host", "natedev"):
+            with self.subTest(host=host):
+                self.assertEqual(floor_claims.claim_sources(host).targets, ("", "second", "fenced", "left"))
+        self.assertEqual(floor_claims.claim_sources("second-host").targets, ("second",))
+
+
 class LocalClaimReadTests(unittest.TestCase):
     def test_local_only_reads_this_machine_without_ssh(self) -> None:
         commands: list[list[str]] = []
@@ -74,7 +141,7 @@ class LocalClaimReadTests(unittest.TestCase):
               mock.patch.object(floor_claims, "claim_reader_reply", side_effect=reply)):
             snapshot = floor_claims.read_claims(5, local_only=True)
         self.assertEqual(len(commands), 1)
-        self.assertEqual(commands[0][-1], "--serve")
+        self.assertEqual(commands[0][-3:], ["--serve", "--host", "mac"])
         self.assertEqual(snapshot.repositories, frozenset({"hana"}))
 
     def test_off_natedev_without_local_only_also_asks_natedev(self) -> None:
@@ -92,6 +159,7 @@ class LocalClaimReadTests(unittest.TestCase):
               mock.patch.object(floor_claims, "claim_reader_reply", side_effect=reply)):
             snapshot = floor_claims.read_claims(5)
         self.assertEqual([command[0] for command in commands][1:], ["ssh"])
+        self.assertTrue(commands[1][-1].endswith(" --host mac"))
         for host in ("local", "remote"):
             with self.subTest(host=host):
                 self.assertEqual(snapshot.clone_claim(root / "original", root / host),
