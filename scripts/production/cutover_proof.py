@@ -278,21 +278,22 @@ def notices(producer: inside.ScriptedRole, unit: inside.ScriptedRole) -> None:
         the_list.save_item(store, leader)
 
     def old_wait() -> bool:
-        start = cast(Callable[..., None], getattr(the_list, "_start_follower"))
         errors = io.StringIO()
         with redirect_stderr(errors):
-            start(keeper, follower.number, since, new=True)
+            the_list._start_follower(keeper, follower.number, since, new=True)  # pyright: ignore[reportPrivateUsage]
         if errors.getvalue():
             raise RuntimeError(errors.getvalue())
         return (followers.wait_end(follower, [leader]) == end and not inside.outbox()
                 and list_records.load(keeper, follower.id) == follower)
 
     def due_notice() -> bool:
-        fire = cast(Callable[..., bool], getattr(the_list, "_fire_scheduled_item"))
+        # fire_scheduled also sends the notices of the other items in the copy.
+        copy_record = the_list._copy_records()  # pyright: ignore[reportPrivateUsage]
         with store.locked():
             the_list.save_item(store, replace(follower, not_before=since))
         for _ in range(2):
-            _ = fire(store, follower.id, the_list.now(), timedelta(minutes=2))
+            _ = the_list._fire_scheduled_item(  # pyright: ignore[reportPrivateUsage]
+                store, follower.id, the_list.now(), timedelta(minutes=2), copy_record)
         lines = inside.outbox()
         return (len(lines) == 1 and lines[0]["program"] == "send"
                 and f"not-before:{follower.number}:{since.isoformat()}" in lines[0]["arguments"]
