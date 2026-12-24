@@ -113,7 +113,7 @@ def repeat(test: TestCase, server: serve.ReviewLinksServer, path: str, body: str
         before = len(recipients) + questions.call_count
         test.assertEqual(before, messages)
         test.assertEqual(len(set(recipients)), len(recipients), recipients)
-        if kept_button:
+        if kept_button or path == go_ledger.GO_PATH:
             headers[send_hold.REQUEST_HEADER] = send_hold.new_hold_id()
         again = post(refusal)
         if kept_button:
@@ -389,7 +389,7 @@ class ReceiptTests(ListPageFixture):
                 if interrupted:
                     _ = list_page.save_go_no(self.server.root, body)
                 _ = repeat(self, self.server, path, body, saved, messages=2 if go else 1,
-                           kept_button="" if words else ("Go" if go else "No"), pending=True,
+                           kept_button="" if go else "No", pending=True,
                            prior=Partly("owner-message") if interrupted else BEFORE_SAVE)
                 other = go_ledger.GO_NO_PATH if go else go_ledger.GO_PATH
                 self.assertEqual(save_receipts.check(other, {}, body.encode(), ""), NotDone())
