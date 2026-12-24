@@ -4097,8 +4097,9 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         continue
                     if moves.has_open_family_switch(current.id):
                         # The switch journal, not the old session, says which step comes next.
-                        if isinstance(current.paused, staff.Paused):
-                            failed(current, f"The worker is paused. Run `agents resume {name}`", ExitCode.REFUSED)
+                        if isinstance(current.paused, staff.Paused) or isinstance(current.exited, staff.Exited):
+                            state_text = "is paused" if isinstance(current.paused, staff.Paused) else "exited"
+                            failed(current, f"The worker {state_text}. Run `agents resume {name}`", ExitCode.REFUSED)
                             continue
                         launch_kind = partial(worker_panes.resume_launch_kind, worker_panes.dispatch_role(current), current)
                         if workers_held and launch_kind() == "codex":
