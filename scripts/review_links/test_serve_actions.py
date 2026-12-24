@@ -59,7 +59,7 @@ from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import rebuild_row
 from scripts.review_links.review_links_test_support import (
-    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, ReviewLinksServerFixture,
+    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, set_at_end, ReviewLinksServerFixture,
 )
 
 
@@ -4242,6 +4242,18 @@ const until=async(test,message)=>{
             self.assertEqual(updates.status, 200)
             self.assertIn(b"1 change for you", updates.body)
 
+    def test_closed_rows_read_the_status_of_their_reviews_from_their_own_address(self) -> None:
+        _ = self.review_fixture(changes=1)
+        owner = fixture_member("producer", name="morty").id
+        item = the_list.add(owner, "Closed work", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
+        _ = the_list.link(owner, item.id, (f"proposal/{self.root / 'removed proposal.md'}",), source="nate")
+        _ = the_list.close(owner, item.id, "The work is complete.", source="nate")
+        with patch.object(list_page, "counts_strip", side_effect=AssertionError("The Closed rows read the counts.")):
+            updates = self.request(f"{studio_page.PAGE_PATH}?{list_page.CLOSED_REVIEWS_QUERY}")
+        self.assertEqual(updates.status, 200)
+        self.assertIn(f'data-list-review-key="{owner}/{item.id}"'.encode(), updates.body)
+        self.assertIn(b"<span data-list-review-summary>Reviews done</span>", updates.body)
+
     def test_studio_reuses_linked_review_projection_until_a_source_changes(self) -> None:
         case = self.review_fixture(changes=1)
         members = staff.snapshot()
@@ -5398,6 +5410,8 @@ const until=async(test,message)=>{
                     before = list_records.load(morty.id, item.id)
                     self.assertEqual(self.post(list_page.PAGE_PATH, urlencode({**fields, "token": "bad"}))[0], 400)
                     self.assertEqual(list_records.load(morty.id, item.id), before)
+                    # A refused save can end after its reply. The next save of the item then goes through a hold.
+                    self.assertTrue(self.list_posts.wait_until_none_run())
                     sent.clear()
                     completed.clear()
                     code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
@@ -5430,20 +5444,10 @@ const until=async(test,message)=>{
             _ = list_page.submit(self.root, urlencode(fields))
             sent.clear()
             recovered = threading.Event()
-            recover = list_page.recover_pending
-            def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
-                                   stopping: Callable[[], bool]) -> None:
-                try:
-                    recover(ledger, send_notice=send_notice, stopping=stopping)
-                finally:
-                    recovered.set()
-            with patch.object(list_page, "recover_pending", side_effect=recover_and_finish):
-                restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-                try:
-                    self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-                    self.assertTrue(sent.is_set())
-                finally:
-                    restarted.server_close()
+            with (patch.object(list_page, "recover_pending", side_effect=set_at_end(list_page.recover_pending, recovered)),
+                  self.restarted_server()):
+                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(sent.is_set())
 
     def test_not_fixed_replay_defers_code_restart_until_delivery_finishes(self) -> None:
         _ = self.enterContext(patch.object(self.server, "service_actions"))

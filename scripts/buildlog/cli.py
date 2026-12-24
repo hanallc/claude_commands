@@ -106,7 +106,7 @@ def query(args: list[str]) -> int:
         print('usage: buildlog query [--json] "<SQL>"', file=sys.stderr)
         return 2
     began = time.perf_counter()
-    _ = index.update()
+    _ = index.refresh()
     updated = time.perf_counter()
     connection = index.read_only()
     try:
@@ -178,13 +178,9 @@ def day_report(args: list[str]) -> int:
         return 2
     counts = launches.collect()
     print(f"buildlog launches: {counts.summary()}", file=sys.stderr)
-    _ = index.update()
-    connection = index.read_only()
-    try:
+    with index.report_reader() as connection:
         day_selection = report.ReportDaySelection.EXPLICIT_DATE if args else report.ReportDaySelection.CURRENT_DAY
         print(report.report(connection, day, day_selection=day_selection))
-    finally:
-        connection.close()
     return 0
 
 
@@ -201,12 +197,8 @@ def sccache_report(args: list[str]) -> int:
     except ValueError:
         print(usage, file=sys.stderr)
         return 2
-    _ = index.update()
-    connection = index.read_only()
-    try:
+    with index.report_reader() as connection:
         print(report.sccache_hit_rate(connection, first, last))
-    finally:
-        connection.close()
     return 0
 
 
@@ -373,6 +365,18 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError) as error:
         print(f"buildlog: {error}", file=sys.stderr)
         return 2
+    try:
+        return run_command(argv)
+    except sqlite3.OperationalError as error:
+        from scripts.buildlog import index
+
+        if not isinstance(error, index.IndexNotReady):
+            raise
+        print(f"buildlog: {error}", file=sys.stderr)
+        return 1
+
+
+def run_command(argv: list[str]) -> int:
     command, rest = (argv[0], argv[1:]) if argv else ("", [])
     if command == "query":
         return query(rest)
@@ -397,12 +401,8 @@ def main(argv: list[str]) -> int:
         except ValueError:
             print("usage: buildlog usage-hours [YYYY-MM-DD]", file=sys.stderr)
             return 2
-        _ = index.update()
-        connection = index.read_only()
-        try:
+        with index.report_reader() as connection:
             print(report.usage_hours(connection, rest[0] if rest else ""))
-        finally:
-            connection.close()
         return 0
     if command == "mac-report":
         from scripts.buildlog import mac_report

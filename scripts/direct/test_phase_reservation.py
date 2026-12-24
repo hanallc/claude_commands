@@ -477,6 +477,32 @@ class WorktreeAttributionTests(unittest.TestCase):
                              + phase_reservation.PENDING + "\n")
         retry.assert_not_called()
 
+    def test_a_moved_unit_gets_the_order_command_for_an_active_second_phase(self) -> None:
+        # List 5699: the work folders are beside the run folder, so the run folder is not two levels up.
+        root = self.case / "session"
+        run = root / "worktree-27" / session_folder.UNIT
+        run.mkdir(parents=True)
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
+                                   mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)})))
+        state = cast(dict[str, object], json.loads((self.session / plan_history.STATE_FILENAME).read_text()))
+        state["open_phases"] = [{"id": name, "instance_id": name, "status": "active"} for name in ("1", "2")]
+        _ = (run / plan_history.STATE_FILENAME).write_text(json.dumps(state))
+        self.session = run
+        directory = phase_reservation.phase_directory(run, "2")
+        self.assertEqual(directory.parent, run.parent)
+        _ = phase_reservation.enroll(directory, "2", "board_ready")
+        _ = (directory / phase_reservation.FILES_FILE).write_text("second.txt\n")
+        held = phase_reservation.Acquisition("r2", "c2", phase_reservation.commit_id(self.second, "HEAD"))
+        answer = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", held, "published")
+        with mock.patch.object(phase_reservation, "_run_claim", return_value=(answer, {})):
+            self.assertEqual(self.claim("2", self.second), (0, ""))
+        holder = "01a225e2-5ff8-7663-90a4-a4f7e31acead"
+        code, error = self.claim("2", self.second, "--before", holder)
+        self.assertEqual(code, 1)
+        self.assertEqual(shlex.split(error.splitlines()[-1]), [
+            "cargo-berth", "claim", "--reservation", "r2", "--before", holder, "--overlap-why",
+            f"reservation phase 2 integrates before {holder}.", "--path", "file:second.txt"])
+
     def test_order_requires_files_and_a_new_reservation(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
         _ = phase_reservation.enroll(directory, "1", "board_ready")
@@ -4071,7 +4097,7 @@ class HeldForTicketTests(unittest.TestCase):
             self.assertEqual(phase_reservation.read_state(first)["kind"], phase_reservation.PENDING)
             self.assertFalse(any(call[1:3] == ["release", "r1"] for call in self.berth_calls()))
             arguments = ["release-checkpoint", "--phase", "35", "--commit", later_checkpoint]
-            for expected in ("released reservation r2", "no pending bound reservation"):
+            for expected in ("released reservation r2", "no bound reservation released"):
                 with contextlib.redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(phase_reservation.main(arguments), 0)
                 self.assertEqual(output.getvalue(), expected + "\n")
