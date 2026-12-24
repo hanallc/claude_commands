@@ -97,6 +97,7 @@
     "probe_timeout_s": 26
   },
   "models": {
+    "code_mode.unit": 5852,
     "producer.iris": 5850
   },
   "producer_map": {
