@@ -54,6 +54,40 @@ from scripts.review_links.list_page_test_support import (
 from scripts.worktree import worktree_records, worktrees
 
 
+# The read of the current detail of L1 waits for release(). The page shows the kept copy until then.
+FIELD_IN_USE = r"""
+ const released=new Promise(resolve=>{window.release=resolve;});
+ const read=window.fetch.bind(window),query=url=>new URL(url,location.href).searchParams;
+ window.fetch=async(url,options)=>{
+  if(query(url).get('detail')==='1' && query(url).get('item').endsWith('/L1') && !query(url).has('copy')) await released;
+  return read(url,options);
+ };
+ window.card=()=>{
+  const open=document.querySelector('[data-list-linked-overlay] [data-list-item]') ?? row(1);
+  return recordDetails(open);
+ };
+ window.old=()=>card().querySelector('[data-old-detail]');
+ window.type=(field,text)=>{
+  if(document.activeElement!==field()) throw new Error('The field has no cursor.');
+  document.execCommand('insertText',false,text);
+ };
+ window.pause=JSON.parse(document.querySelector('[data-page-status]').dataset.statusOptions).typingQuietSeconds*1000+500;
+"""
+
+OPEN_LINKED_CARD = r"""
+ await openRow(row(2));
+ recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+"""
+LINKED_CARD_IS_READY = ("document.querySelector('[data-list-linked-overlay] [data-list-item]') && !old()"
+                        + " && card().querySelector('[data-sequence-add]')")
+# window.used gives the field in the current detail, and window.field is the element that nate uses.
+FIELD_STAYS = r"""
+ for(const end=performance.now()+pause;performance.now()<end && field.isConnected;)
+  await new Promise(resolve=>setTimeout(resolve,50));
+ if(used()!==field || document.activeElement!==field) throw new Error('The new detail replaced the field in use.');
+"""
+
+
 class ListPageTests(ListPageFixture):
     def test_a_video_link_has_no_thumbnail(self) -> None:
         root = self.root / "reviews"
@@ -3592,33 +3626,43 @@ addEventListener('load',async()=>{
   'The press in the kept copy saves the question one time and shows it.');
 """)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_a_field_in_use_keeps_its_cursor_when_the_current_detail_arrives(self) -> None:
+    def item_with_a_linked_card(self) -> list_records.ListItem:
+        """Add L1 with a Starts menu, and L2 with a link to the card of L1."""
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         item = self.add('Check the window')
         linked = self.add('Check the linked card')
         self.add_after(item, linked.number)
         _ = the_list.update(MORTY.id, linked.id, {'related_to': (item.number,)}, source='morty')
-        _ = the_list.ask_question(MORTY.id, item.id, OWNER, 'Which width?', waits=False, request='width')
-        # The read of the current detail waits for release(). The page shows the kept copy until then.
-        helpers = r"""
- const released=new Promise(resolve=>{window.release=resolve;});
- const read=window.fetch.bind(window),query=url=>new URL(url,location.href).searchParams;
+        return item
+
+    def open_linked_card(self, origin: str) -> None:
+        self.open_studio_review_fixture(origin)
+        self.studio_review_check(FIELD_IN_USE + "release();" + OPEN_LINKED_CARD)
+        self.studio_wait(LINKED_CARD_IS_READY)
+
+    def refresh_after_agent_change(self, item: list_records.ListItem, number: int) -> str:
+        """Change the item as an agent, wait until the page reads the change, and give the new next step."""
+        step = f'The agent step {number}.'
+        # A new link in the description makes the card take the new detail.
+        note = self.add(f'Write note {number}')
+        _ = the_list.update(MORTY.id, item.id, {'description': f'Read item {note.number}.', 'next_step': step}, source='morty')
+        self.studio_review_check(r"""
+ const readPage=window.fetch;
+ window.pageIsRead=false;
  window.fetch=async(url,options)=>{
-  if(query(url).get('detail')==='1' && query(url).get('item').endsWith('/L1') && !query(url).has('copy')) await released;
-  return read(url,options);
+  const response=await readPage(url,options);
+  if(url===location.pathname && response.ok && (await response.clone().text()).includes(STEP)) window.pageIsRead=true;
+  return response;
  };
- window.card=()=>{
-  const open=document.querySelector('[data-list-linked-overlay] [data-list-item]') ?? row(1);
-  return recordDetails(open);
- };
- window.old=()=>card().querySelector('[data-old-detail]');
- window.type=(field,text)=>{
-  if(document.activeElement!==field()) throw new Error('The field has no cursor.');
-  document.execCommand('insertText',false,text);
- };
- window.pause=JSON.parse(document.querySelector('[data-page-status]').dataset.statusOptions).typingQuietSeconds*1000+500;
-"""
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+""".replace('STEP', json.dumps(step)))
+        self.studio_wait("window.pageIsRead")
+        return step
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_field_in_use_keeps_its_cursor_when_the_current_detail_arrives(self) -> None:
+        item = self.item_with_a_linked_card()
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, 'Which width?', waits=False, request='width')
         table = "row(1).querySelector('.list-toggle').click();"
         leave = """
  for(const item of [row(1),row(2)]) if(recordIsOpen(item)) item.querySelector('.list-toggle').click();
@@ -3633,10 +3677,7 @@ addEventListener('load',async()=>{
                         self.studio_review_check("await openRow(row(2));" + leave)
                     _ = the_list.update(MORTY.id, item.id, {'next_step': f'The current step {step}.'}, source='morty')
                     self.open_studio_review_fixture(origin)
-                    self.studio_review_check(helpers + (table if view == 'table' else r"""
- await openRow(row(2));
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
-"""))
+                    self.studio_review_check(FIELD_IN_USE + (table if view == 'table' else OPEN_LINKED_CARD))
                     self.studio_wait("old() && card().querySelector('[data-agent-reply] textarea')")
                     self.studio_review_check(r"""
  window.reply=()=>card().querySelector('[data-agent-reply] textarea');
@@ -3664,7 +3705,7 @@ addEventListener('load',async()=>{
                 with self.subTest(field=name):
                     _ = the_list.update(MORTY.id, item.id, {'next_step': f'The current step {step}.'}, source='morty')
                     self.open_studio_review_fixture(origin)
-                    self.studio_review_check(helpers + table)
+                    self.studio_review_check(FIELD_IN_USE + table)
                     self.studio_wait("old() && card().querySelector('[data-sequence]')")
                     self.studio_review_check(start + f"""
  window.used=()=>card().querySelector({json.dumps(field)});
@@ -3677,6 +3718,104 @@ addEventListener('load',async()=>{
 """)
                     self.studio_wait(f"!old() && card().textContent.includes('The current step {step}.')")
                     self.studio_review_check(leave)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_row_and_the_linked_card_show_the_newest_answer_draft(self) -> None:
+        item = self.item_with_a_linked_card()
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, 'Which width?', waits=False, request='width')
+        reply_is_ready = LINKED_CARD_IS_READY + " && reply()"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(FIELD_IN_USE + r"""
+ window.reply=()=>card().querySelector('[data-agent-reply] textarea');
+ release();
+ await openRow(row(1));
+ check(reply().value==='','The row starts with an empty field.');
+ row(1).querySelector('.list-toggle').click();
+""" + OPEN_LINKED_CARD)
+            self.studio_wait(reply_is_ready)
+            self.studio_review_check(r"""
+ reply().focus();type(reply,'The wide.');
+ reply().setSelectionRange(4,4);type(reply,'very ');
+ check(reply().value==='The very wide.' && reply().selectionStart===9,'The cursor of the copy in use does not move.');
+ const returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
+ close();
+ await returned;
+ await openRow(row(1));
+ check(reply().value==='The very wide.','The row shows the draft of the card: '+reply().value);
+ reply().focus();reply().setSelectionRange(reply().value.length,reply().value.length);
+ type(reply,' one');
+ check(reply().value==='The very wide. one','The next letters extend the newest draft: '+reply().value);
+""" + OPEN_LINKED_CARD)
+            self.studio_wait(reply_is_ready)
+            self.studio_review_check(r"""
+ check(reply().value==='The very wide. one','The card shows the draft of the row: '+reply().value);
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_sequence_field_in_a_linked_card_keeps_its_words_when_an_agent_changes_the_item(self) -> None:
+        item = self.item_with_a_linked_card()
+        fields = {
+            'add box': ("card().querySelector('[data-sequence-add]').click();", '[data-link-add-input]', '#', '2',
+                        "field.value='';field.blur();", '[data-start-delay="0"]'),
+            # The default unit is days, so 12 saves 288 hours.
+            'custom wait': (r"""
+ const choice=card().querySelector('[data-start-delay-choice]');
+ choice.value='custom';choice.dispatchEvent(new Event('change',{bubbles:true}));
+""", '[data-start-delay-count]', '1', '2',
+                            "field.dispatchEvent(new Event('change',{bubbles:true}));", '[data-start-delay="288"]'),
+        }
+        with self.studio_review_server() as origin:
+            for number, (name, (start, selector, before, after, finish, delay)) in enumerate(fields.items()):
+                with self.subTest(field=name):
+                    self.open_linked_card(origin)
+                    self.studio_review_check(start + f"""
+ window.used=()=>card().querySelector({json.dumps(selector)});
+ window.field=used();
+ type(used,{json.dumps(before)});
+""")
+                    step = self.refresh_after_agent_change(item, number)
+                    self.studio_review_check(FIELD_STAYS + f"""
+ type(used,{json.dumps(after)});
+ check(field.value==={json.dumps(before + after)},'The words and the cursor stay: '+field.value);
+""" + finish)
+                    self.studio_wait(f"card().textContent.includes({json.dumps(step)}) && card().querySelector({json.dumps(delay)})")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_start_menu_stays_until_nate_selects_a_value_or_leaves_it(self) -> None:
+        item = self.item_with_a_linked_card()
+        focus_menu = r"""
+ window.used=()=>card().querySelector('[data-start-delay-choice]');
+ window.field=used();
+ field.focus();
+"""
+        cases = (('old detail', 'leave', 0), ('old detail', 'select', 1),
+                 ('linked card', 'leave', 0), ('linked card', 'select', 24))
+        with self.studio_review_server() as origin:
+            # The server keeps a copy of the detail that it read.
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("await openRow(row(1));")
+            for number, (place, end, delay) in enumerate(cases):
+                with self.subTest(place=place, end=end):
+                    step = f'The current step {number}.'
+                    _ = the_list.update(MORTY.id, item.id, {'next_step': step, 'start_delay_hours': 0}, source='morty')
+                    if place == 'old detail':
+                        self.open_studio_review_fixture(origin)
+                        self.studio_review_check(FIELD_IN_USE + r"""
+ if(!recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
+""")
+                        self.studio_wait("old() && card().querySelector('[data-start-delay-choice]')")
+                        self.studio_review_check(focus_menu + "release();")
+                    else:
+                        self.open_linked_card(origin)
+                        self.studio_review_check(focus_menu)
+                        step = self.refresh_after_agent_change(item, number)
+                    # The menu keeps the focus after the selection, so the test sends no blur.
+                    finish = ("field.blur();" if end == 'leave' else
+                              f"field.value='{delay}';field.dispatchEvent(new Event('change',{{bubbles:true}}));")
+                    self.studio_review_check(FIELD_STAYS + finish)
+                    self.studio_wait(f"!old() && card().textContent.includes({json.dumps(step)})"
+                                     + f""" && card().querySelector('[data-start-delay="{delay}"]')""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_reads_detail_on_open_and_retains_the_draft(self) -> None:
