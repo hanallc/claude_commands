@@ -35,7 +35,7 @@ Changes in `production/staff.py`:
 1. Add `CLAUDE_DELIVERY` and `CODEX_DELIVERY` to `Duty` (66-101).
 2. Add one map, `DELIVERY_FAMILY`, from each delivery duty to its family. Each check below reads this map.
 3. `can_take_duty` (7075) accepts only a unit of the correct family for a delivery duty. It reads the family with `member_family` (`lib/models_registry.py:1090`). The answer `assigned` is not a proof and is refused.
-4. `move_duty` (7081) needs no check for one member with both duties. The family check covers it. Phase 1 has such a check, and phase 2 removes it.
+4. `move_duty` (7081) needs no check for one member with both duties. The family check covers it.
 5. Add `delivery_generation` to the row. Only the staff authority writes it, in the same transaction as the change.
 
 The generation grows by one when one of these changes: the holder, the current session, the family, the account home, the machine, or the exited state. A rename, a new parent and a pause do not change it. On a duty move, the new holder gets the generation of the old holder plus one. So a generation is never used two times.

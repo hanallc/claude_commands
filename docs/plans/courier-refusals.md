@@ -16,7 +16,7 @@ Notes:
 
 - The sources of refusals 1 and 2 are `~/rust/hanadocs/iris/messaging-requirements.md` lines 101–103 and `messaging-prototype-plan.md` lines 136–140. They come in phase 2.
 - Refusals 3, 5 and 7 come with the two new duties in phase 1. Nobody holds the duties yet.
-- Refusal 4 (one unit with both duties) is not needed, because refusal 3 already covers it. Phase 1 still has its check. Phase 2 removes that check together with the start of the family lock.
+- Refusal 4 (one unit with both duties) is not built. Refusal 3 already covers this case, because one unit has one family.
 - Refusal 6 (the exit of a holder) is not built. `agents exit hermes` and the exit of a tree work as today. The command prints one line: urgent mail for Claude waits until hermes runs again or the duty moves. The case “Lost session” of `courier-role.md` then applies.
 - A pause works as today. The Courier stops its own work and still delivers urgent mail.
 - A retirement of a holder with no new holder is refused today for each duty. That does not change.

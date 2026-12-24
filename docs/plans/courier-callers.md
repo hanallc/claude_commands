@@ -71,12 +71,33 @@ Keep `session:<id>` where the exact conversation matters: `direct/claude_worker.
 
 ## Order of the moves
 
-1. `session_send.py`: one function selects the program for a recipient. The Rust route is off, so nothing changes. The function needs a record that names each transferred recipient. No plan has one. Proposal to cliff on December 24: the transfer command writes `~/.local/state/cargo-courier/transferred.json` on each machine.
+1. `session_send.py`: one function selects the program for a recipient. The Rust route is off, so nothing changes. The function reads the staff row field `mailbox` (cliff, December 24). No field means the old mailbox. `cargo-courier` means a transferred recipient. Any other value stops the send with an error that names the row.
 2. Change the places that send to `session:<current session>` for a staff member to `staff:<id>`. This ends before the first staff transfer.
 3. Group 1. Move the callers that also have a “Saved” or “Report” class in part 1. Then move the others.
 4. The broadcast.
 5. Group 2. The caller keeps a repeat record with its own key and the `SEND_ID`. One shared function does this for all of them. Replace `--recipient-kind` with `staff:<id>`.
 6. Group 3, after the first staff recipient works. Until then, review delivery, run results and repeat keys keep their present owners and code.
+
+## The mailbox field: rules of cliff, December 24
+
+1. Resolve a name to its staff row first. The field applies only to mail for `staff:<id>`. A `session:<id>` or `codex:<id>` address follows the route switch of its family.
+2. Only the staff authority writes the field.
+3. The read in `session_send.py` only selects the program. `send.py` reads the row again under the lock of the old mailbox, just before each write. The transfer command holds that lock while the staff authority writes the field.
+4. The releases and the remote receiver make the same check.
+5. A refusal says “transferred” and comes before any write, so the caller can start `cargo-courier send`.
+6. A rollback removes the field.
+7. A rehearsal uses a test staff row, not a bare session.
+
+Rules 3, 4 and 5 are not built. They must be on both machines before the first transfer. Until then, a send with an option that only `send.py` accepts goes to `send.py` without a look at the row.
+
+## Before a route is on: results that the callers read
+
+morty found these points in the review of `send_result.py`. Each one must be complete before `courier.route.<family>` is `on`.
+
+1. One test reads a real output of `cargo-courier send` with `SEND_HANDOFF`, `SEND_ID`, `SEND_STATE` and `SEND_ACTION`. It pins the order that `parse_outcome` expects.
+2. `send.py` writes its header text on one line, as `cargo-courier` does. Then no text of a sender can look like a result line.
+3. `handoff_wait` gives no wait for KEPT with the state `submitted`. Some callers read “no wait” as “the message arrived”. Decide each one: `production/stall_watch.py` (2260, 2290, 2711), `production/the_list.py` (7036) and `review_links/change_page.py` (2960, 3039).
+4. `received` is true only for the state `confirmed`. With `submitted`, `direct/claude_worker.py` reports a failed launch and `hooks/conversation_pause.py` reports no send. The message can still arrive. Each of the two must wait for the final state, or say that the result is not known. It must not send again.
 
 ## Answers of iris, December 24
 
