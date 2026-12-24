@@ -1178,10 +1178,12 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A later `package_root.py` run inside an import selects the checkout only and starts no folder.
   `gate.py --affected` uses the gate parent for its outer run.
   A direct test in a modeled checkout keeps each `r*` run folder in `test-runs` in its build output.
+  The checkout is the one that holds the test script, also in another repository. Without such a script, the working folder selects it.
   Worktree and main checkouts use their `target` link to the build output.
   On natedev, a modeled `~/.claude` uses `/build/claude/main/test-runs`.
+  When a cleanup removed the output of a main checkout, the run makes the folder again.
   Numbered copies use their own `target` folder.
-  A checkout without a model output uses `$TMPDIR/test-runs`.
+  A checkout without a model output uses `$TMPDIR/test-runs`. The run stops when that folder is in a session, unit or shared test root.
   A nested legacy run uses the parent of the current run folder.
   A gate job without `MERGE_GATE_MODULE_DIR` keeps the timed runner folders in its `TMPDIR`.
   A direct timed runner selects the output from the checkout that contains `start_dir`.
