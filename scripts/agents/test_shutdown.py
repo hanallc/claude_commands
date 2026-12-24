@@ -288,9 +288,11 @@ class EnrolledProductionShutdownTests(StaffTestCase):
                     checked = shutdown.retirement_check(retiring, settings=settings)
                     if kept:
                         with self.assertRaisesRegex(shutdown.RetirementKeptWork, "protected production"):
-                            _ = shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings)
+                            _ = shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", own_shell=lambda _pid: False,
+                                                                  settings=settings)
                     else:
-                        self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings), [])
+                        self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", own_shell=lambda _pid: False,
+                                                                  settings=settings), [])
                 if kept:
                     self.assertEqual(notices.getvalue(), "")
                     submit.assert_not_called()
@@ -323,12 +325,14 @@ class EnrolledProductionShutdownTests(StaffTestCase):
               patch.object(finished_output, "submit_unused_folder_sweep")):
             checked = shutdown.retirement_check(retiring, settings=settings)
             with patch.object(worktrees, "check_discard_ref", side_effect=worktree_records.Refused(1, "TEST copy fault")):
-                self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings),
+                self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", own_shell=lambda _pid: False,
+                                                                  settings=settings),
                                  ["TEST copy fault"])
             self.assertTrue(feature.is_dir())
             self.assertEqual(self.git("rev-parse", "refs/heads/feature").strip(), tip)
             self.assertTrue(self.git("ls-remote", "--heads", "origin", "feature"))
-            self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings), [])
+            self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", own_shell=lambda _pid: False,
+                                                                  settings=settings), [])
         self.assertFalse(feature.exists())
         self.assertEqual(self.git("branch", "--list", "feature"), "")
         self.assertEqual(self.git("ls-remote", "--heads", "origin", "feature"), "")

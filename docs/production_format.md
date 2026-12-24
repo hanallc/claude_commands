@@ -228,6 +228,7 @@ It pushes no copy. It prints the command that gets one file back.
 It compares the files again after the sessions stop, and a last time after it moves the folder to a second name.
 If a file changed, retire refuses, keeps the folder and prints the new state.
 If a step fails after the save, run `agents retire NAME` again. The same files need no second yes.
+If Git cannot delete some files, the unit still ends. Retire prints the folder that keeps them.
 Retire releases holds, reservations, and Mac claims.
 It removes the unit and worker rows before cleanup.
 The cleanup stops the sessions and closes their panes.

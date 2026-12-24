@@ -1473,8 +1473,11 @@ class RetireUnitTests(RetireUnitFixture):
                         return close(identity, terminal=terminal)
                     remove = shutdown.retirement_remove
                     def remove_worktree(unit: unit_retirement.RetiringUnit, checked: shutdown.RetirementCheck, *,
-                                         close_tabs: Callable[[], str], settings: conf.ConfigRead) -> list[str]:
-                        return ["TEST-removal failed"] if removal_fails else remove(unit, checked, close_tabs=close_tabs, settings=settings)
+                                         close_tabs: Callable[[], str], own_shell: Callable[[int], bool],
+                                         settings: conf.ConfigRead) -> list[str]:
+                        if removal_fails:
+                            return ["TEST-removal failed"]
+                        return remove(unit, checked, close_tabs=close_tabs, own_shell=own_shell, settings=settings)
                     with (mock.patch.object(unit_move, "processes_inside", side_effect=inside),
                           mock.patch.object(shutdown, "retirement_process_session", return_value=""),
                           mock.patch.object(shutdown, "retirement_proc_start", return_value="TEST-start"),
@@ -1546,8 +1549,9 @@ class RetireUnitTests(RetireUnitFixture):
                         pane_record.write("alpha", observed)
 
                     def replace_after_cleanup(unit: unit_retirement.RetiringUnit, checked: shutdown.RetirementCheck, *,
-                                         close_tabs: Callable[[], str], settings: conf.ConfigRead) -> list[str]:
-                        result = remove(unit, checked, close_tabs=close_tabs, settings=settings)
+                                         close_tabs: Callable[[], str], own_shell: Callable[[int], bool],
+                                         settings: conf.ConfigRead) -> list[str]:
+                        result = remove(unit, checked, close_tabs=close_tabs, own_shell=own_shell, settings=settings)
                         case.assertEqual(result, [])
                         replace_pane()
                         return result
