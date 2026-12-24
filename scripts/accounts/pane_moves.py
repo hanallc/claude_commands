@@ -306,12 +306,13 @@ def _resume_destination(move: WorkerMove, decision: WorkerResume, hold: worker_p
 
 def _is_idle(state: worker_panes.WorkerPane,
              tasks: tuple[progress_history.ActiveDispatch | progress_history.NoActiveDispatch
-                          | progress_history.ActiveDispatchUnavailable, ...], *, detached: bool) -> bool:
-    """A closed or stopped worker with an admitted move still has that move to finish."""
+                          | progress_history.ActiveDispatchUnavailable, ...], *, detached: bool,
+             admitted: moves.MemberMoveClaim | moves.NoAdmittedMemberMove = moves.NoAdmittedMemberMove.NONE) -> bool:
+    """A closed or stopped worker with an admitted move still has that move to finish. `admitted` is the move of this call."""
     if detached or not all(isinstance(task, progress_history.NoActiveDispatch) for task in tasks):
         return False
     return (not isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker))
-            or isinstance(moves.read_member_move_claims(state.row.id).admitted, moves.NoAdmittedMemberMove))
+            or moves.read_member_move_claims(state.row.id).admitted in (moves.NoAdmittedMemberMove.NONE, admitted))
 
 
 def select_workers(rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot) -> accounts.WorkerMoveSelection:
@@ -365,7 +366,8 @@ def _restarted(move: WorkerMove) -> bool:
 
 
 def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse =
-                   worker_panes.WorkerLockAtUse.ACQUIRE
+                   worker_panes.WorkerLockAtUse.ACQUIRE,
+                   admitted: moves.MemberMoveClaim | moves.NoAdmittedMemberMove = moves.NoAdmittedMemberMove.NONE
                    ) -> WorkerResume | accounts.IdleWorkerPaneClose | accounts.SessionMoveRefused | stop_results.ClaudeUp:
     """Use the same evidence for a preview and a locked move."""
     locked = worker_panes.check_worker_lock(move.row, lock)
@@ -378,8 +380,11 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
     if isinstance(active, progress_history.ActiveDispatchUnavailable):
         return accounts.SessionMoveRefused(move.row.id, f"anomaly: {' '.join(active.reason.splitlines())}")
     detached = detached_runs.resume_context(move.run / detached_runs.DETACHED_RUNS_DIR, move.row.name)
-    idle = _is_idle(state, (active,), detached=bool(detached))
+    idle = _is_idle(state, (active,), detached=bool(detached), admitted=admitted)
     if idle and isinstance(state, worker_panes.ClosedWorker):
+        if move.operation and not move.restart:
+            # The user selected this account for one worker. Its next task starts there.
+            return accounts.IdleWorkerPaneClose(_source_account(move.row))
         return accounts.SessionMoveRefused(move.row.id, "nothing to move", 0)
     if isinstance(state, worker_panes.OpenWorker):
         running = stop_resume.running_on_account(str(move.row.current_session), state.pane, kind=move.family)
@@ -416,16 +421,17 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
 class WorkerMoveNeedsAdmission:
     move: WorkerMove
     source: str
+    idle: bool = False
 
 
 def _move_locked(move: WorkerMove, hold: worker_panes.WorkerLockHold, claim_renewals: ExitStack, *,
-                 prepared: moves.MemberMoveClaim | moves.NoAdmittedMemberMove = moves.NoAdmittedMemberMove.NONE
-                 ) -> SessionMoveOutcome | WorkerMoveNeedsAdmission | WorkerMoveNeedsRollback:
-    decision = _move_decision(move, lock=hold)
+                 prepared: moves.MemberMoveClaim | moves.NoAdmittedMemberMove = moves.NoAdmittedMemberMove.NONE,
+                 idle: bool = False) -> SessionMoveOutcome | WorkerMoveNeedsAdmission | WorkerMoveNeedsRollback:
+    decision = _move_decision(move, lock=hold, admitted=prepared if idle else moves.NoAdmittedMemberMove.NONE)
     if isinstance(decision, accounts.IdleWorkerPaneClose):
         if move.operation:
             if isinstance(prepared, moves.NoAdmittedMemberMove):
-                return WorkerMoveNeedsAdmission(move, decision.source)
+                return WorkerMoveNeedsAdmission(move, decision.source, idle=True)
             if moves.read_member_move_claims(move.row.id).admitted != prepared:
                 return accounts.SessionMoveRefused(move.row.id, moves.MoveSuperseded(move.row.id).reason)
         closed = worker_panes.close(move.parent, staff.WorkerName.parse(move.row.name), lock=hold)
@@ -568,18 +574,20 @@ def changes_at_next_task(row: staff.StaffRow, record: staff.StaffSnapshot, membe
         return True
     run = run_for_worker(row, record)
     if account and account != member.get("actual_account"):
-        return isinstance(preview_worker(row, record, account, "account move by hand", run), accounts.IdleWorkerPaneClose)
+        decision = preview_worker(row, record, account, "account move by hand", run, operation="preview")
+        return isinstance(decision, accounts.IdleWorkerPaneClose)
     move = _worker_move(row, record, account, "model change by hand", run)
     return isinstance(move, WorkerMove) and isinstance(_observe(move), (worker_panes.ClosedWorker, worker_panes.StoppedWorker))
 
 
 def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
-                   why: str, run: Path, *, restart: bool = False
+                   why: str, run: Path, *, operation: str = "", restart: bool = False
                    ) -> WorkerResume | accounts.IdleWorkerPaneClose | accounts.SessionMoveRefused | stop_results.ClaudeUp:
     """Read a worker's move decision without stopping or resuming it."""
     move = _worker_move(row, record, target, why, run, restart=restart)
     if isinstance(move, accounts.SessionMoveRefused):
         return move
+    move = replace(move, operation=operation)
     if development_roles.is_test_kind(row.kind):
         try:
             _ = moves.test_member_account(move.account_role, requested=target)
@@ -642,7 +650,7 @@ def _move_worker(move: WorkerMove, claim_renewals: ExitStack) -> SessionMoveOutc
     with worker_panes.worker_lock(move.parent, name) as hold:
         if isinstance(hold, worker_panes.Kept):
             return accounts.SessionMoveRefused(row.id, hold.blocker)
-        result = _move_locked(move, hold, claim_renewals, prepared=prepared)
+        result = _move_locked(move, hold, claim_renewals, prepared=prepared, idle=result.idle)
     if isinstance(result, WorkerMoveNeedsRollback):
         return _recover_claim_source(result)
     assert not isinstance(result, WorkerMoveNeedsAdmission)
