@@ -3608,7 +3608,7 @@ def send_holder_message(session: str, message: str, *,
     """Send a session message and distinguish delivery, queuing, and failure."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    command = session_send_argv(session, lint_settings=lint_settings, urgent=False) + crossing_send_argv(repeat)
+    command = session_send_argv(session, *crossing_send_argv(repeat), lint_settings=lint_settings, urgent=False)
     return run_send(command, f"message to {session}", input=message,
                     timeout=send_budget.seconds(lint_settings.number("sweep_sender_timeout_seconds")))
 
@@ -3997,6 +3997,11 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
         if unit.name == "main":
             outputs.append(MacBuildOutput(unit, repo.name, MacOutputLocation.BUILD, build))
             continue
+        if build_folders.has_mac_mirror_mark(unit):
+            # A fixed checkout holds source. Only its target folder is build output.
+            # A checkout with no target folder still keeps its repository.
+            outputs.append(MacBuildOutput(unit / "target", repo.name, MacOutputLocation.FIXED_CHECKOUT, build))
+            continue
         for folder in mac_child_directories(unit):
             form = build_folders.parse_resolved_form(folder, build)
             if isinstance(form, build_folders.WorktreeOutput):
@@ -4006,6 +4011,10 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
                 if removal_guard.is_real_directory(target) and is_cargo_target(str(target)):
                     outputs.append(MacBuildOutput(target, repo.name, MacOutputLocation.NUMBERED_COPY, build))
     return outputs
+
+
+def has_fixed_checkout(outputs: Iterable[MacBuildOutput]) -> bool:
+    return any(output.location is MacOutputLocation.FIXED_CHECKOUT for output in outputs)
 
 
 class MacOutputDirectories:
@@ -4857,10 +4866,13 @@ def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free
             break
         last_use, repository = heappop(idle)
         outputs = by_repository[repository]
-        if dry_run:
+        # nate has not approved the removal of a fixed checkout's output. The floor only lists its repository.
+        waits = has_fixed_checkout(outputs)
+        if dry_run or waits:
             for output in outputs:
                 if output.location is not MacOutputLocation.NUMBERED_COPY:
-                    print(f"lint sweep: the floor lists {output.path}, last used {when(last_use)}")
+                    print(f"lint sweep: the floor lists {output.path}, last used {when(last_use)}"
+                          + (", waits for nate's approval" if waits else ""))
             continue
         try:
             result = cull_mac_repository(repository, outputs, names(repository), policy, settings,
@@ -4962,7 +4974,8 @@ def cull_mac_repository(
                 repo = build / name
                 if repo.parent == build and removal_guard.is_real_directory(repo):
                     current.extend(mac_repository_build_outputs(repo, build))
-        return current
+        # A checkout that a run made after the first scan keeps its whole repository.
+        return [] if has_fixed_checkout(current) else current
 
     recent: dict[MacBuildOutput, MacOutputObservation] = {}
     for output in removable:
@@ -7420,6 +7433,28 @@ def assess_and_report(args: SweepArguments) -> int:
         BUILD_LIST.reset(token)
 
 
+def this_mac_deletes_build_output(mac_settings: conf.ConfigRead) -> bool:
+    """Read the delete_build_output switch of this Mac. A Mac with an unknown name obeys the switch of every Mac."""
+    from scripts.build_targets import target_config
+    from scripts.buildlog.store import host_name
+    from scripts.mac_test import eligibility
+
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    hosts = floor_claims.mac_target_hosts(registry)
+    values = registry.values()
+    for name in floor_claims.own_mac_targets(hosts, host_name()) or tuple(hosts):
+        file = values.get(f"settings.{name}")
+        if name == target_config.MAC_TARGET:
+            settings = mac_settings
+        elif file:
+            settings = conf.read(Path(file).stem)
+        else:
+            continue
+        if not eligibility.deletes_build_output(settings.values()):
+            return False
+    return True
+
+
 def assess(args: SweepArguments) -> int:
     from scripts.lint import tmp_sweep
 
@@ -7433,6 +7468,9 @@ def assess(args: SweepArguments) -> int:
                 mac_floor, mac_roots = mac_floor_settings(mac_settings, mirror_root=mirror_root)
                 lint_settings = conf.read("lint")
                 timeout = mac_settings.number("probe_timeout_s")
+                if not dry_run and not this_mac_deletes_build_output(mac_settings):
+                    print("lint sweep: delete_build_output is off for this Mac. The floor only lists.")
+                    dry_run = True
             with ExitStack() as resources:
                 floor_lock = (resources.enter_context(wait_for_mac_floor_lock(floor_record_path().with_suffix(".lock")))
                               if not dry_run and isinstance(MAC_FLOOR_SESSION.get(), MacFloorSession)

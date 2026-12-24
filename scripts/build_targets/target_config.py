@@ -156,10 +156,25 @@ def linux_targets(registry: conf.ConfigRead) -> frozenset[str]:
                      if isinstance(target, ScalerTarget) or target.platform == "linux")
 
 
+def main_macos_name(names: Sequence[str]) -> str:
+    """The one Mac that takes the steps that need macOS: MAC_TARGET, else the first macOS target (List 2782).
+
+    The order of `targets` places movable runs, so another Mac can stand before this one.
+    """
+    return MAC_TARGET if MAC_TARGET in names or not names else names[0]
+
+
+def macos_names(registry: conf.ConfigRead) -> tuple[str, ...]:
+    """MAC_TARGET and each name with the macOS platform, also one that `targets` does not name."""
+    prefix = "platform."
+    return tuple(sorted({MAC_TARGET, *(key.removeprefix(prefix) for key in registry.keys()
+                                       if key.startswith(prefix) and registry.text(key) == "macos")}))
+
+
 def macos_target(registry: conf.ConfigRead) -> str:
     """The configured macOS target, which a step that needs macOS uses."""
-    return next((target.name for target in read_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
-                 if target.platform == "macos"), MAC_TARGET)
+    return main_macos_name([target.name for target in read_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
+                            if target.platform == "macos"])
 
 
 def gpu_test_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
@@ -287,7 +302,7 @@ def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_t
     key = lane_key(target, repository, gpu_tests=gpu_tests)
 
     def limit(raw: str) -> LaneLimit:
-        if raw not in {"0", "1"} and (target == "mac"
+        if raw not in {"0", "1"} and (target == MAC_TARGET or registry.values().get(f"platform.{target}") == "macos"
                 or registered_gate_guest(registry, target, repository)):
             raise ValueError("expected 0 or 1")
         if not raw.isascii() or not raw.isdecimal():

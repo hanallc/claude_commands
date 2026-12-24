@@ -146,21 +146,24 @@ def installed_sender_command(*arguments: str, urgent: bool) -> str:
     return '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/send.py" ' + options
 
 
-def session_send_argv(to: str, *,
+def session_send_argv(to: str, *options: str,
     urgent: bool,
     sender: str = "disk_floor",
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     once_key: str = "",
 ) -> list[str]:
-    """Build the session message command. Read the message text from stdin."""
+    """Build the session message command. Read the message text from stdin.
+
+    Give each more option here. An option that a caller adds to the command can go to a program that refuses it.
+    """
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    command = send_argv("--to", to, "--from", sender,
-                        "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}", urgent=urgent)
+    key: tuple[str, ...] = ()
     if once_key:
         # send.py refuses --once-per-key with --urgent (List 2893), so an urgent send keeps a plain key.
-        command.extend(("--key", once_key) if urgent else ("--key", once_key, "--once-per-key"))
-    return command
+        key = ("--key", once_key) if urgent else ("--key", once_key, "--once-per-key")
+    return send_argv("--to", to, "--from", sender,
+                     "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}", *options, *key, urgent=urgent)
 
 
 def _report_unknown_mailbox(member: str, reason: str) -> None:

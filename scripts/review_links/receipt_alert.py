@@ -10,11 +10,12 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from importlib import import_module
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from scripts.lib import atomic_file, conf
 from scripts.message import send
@@ -31,9 +32,10 @@ _watch_lock = threading.RLock()
 _checks = threading.Lock()
 
 
-def _late(start: float) -> bool:
+def _late(start: float, *, failed: bool = False) -> bool:
     settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
-    return time.time() - start >= 60 * settings.whole("save.receipt_alert_minutes")
+    minutes = settings.whole("save.failed_alert_minutes") if failed else settings.whole("save.receipt_alert_minutes")
+    return time.time() - start >= 60 * minutes
 
 
 type _AlertOwner = staff.StaffId | producer_map.NoRow
@@ -151,6 +153,29 @@ def _open_save(saved: send_hold.PendingFile) -> _OpenSave:
         "Last error: The save has not finished.", "The save is stored. The server repeats it.")))
 
 
+def _failed_save(late: _OpenSave, first: send_hold.FirstSave) -> _OpenSave:
+    """Name the item, the button and the later saves that wait."""
+    path, body = urlsplit(first.saved["path"]).path, base64.b64decode(first.saved["body"])
+    item = late.row or "none"
+    if late.source.parent.name == "list":
+        try:
+            item = f"{late.row} {list_records.load(staff.StaffId(late.source.parent.parent.name), late.row).title}"
+        except (OSError, ValueError, list_records.ListError):
+            pass
+    button = "Send" if path in NEW_ITEM_PATHS else ""
+    if not button:
+        read = cast(Callable[[str, Mapping[str, list[str]]], str],
+                    import_module("scripts.review_links.unapplied_saves").button_name)
+        try:
+            button = read(path, parse_qs(body.decode(errors="replace"), keep_blank_values=True))
+        except (OSError, ValueError, KeyError):
+            pass
+    return replace(late, text="\n".join((
+        "The server could not apply a save", f"Page: {path}", f"Item: {item}",
+        f"Button: {button or save_log.target(path, body).action}", f"Later saves that wait behind it: {first.waiting}",
+        "The save is stored. The server repeats it.")))
+
+
 def check_saves(holds: send_hold.Holds, *, stopped: bool) -> None:
     """Give one alert for the oldest open save of each order group. The time limit starts again when a List stop ends."""
     with _checks:
@@ -165,11 +190,25 @@ def check_saves(holds: send_hold.Holds, *, stopped: bool) -> None:
                 except OSError as error:
                     print(f"review-links open save {key}: {error}", file=sys.stderr)
             holds.list_stopped = False
-        for key, (start, saved) in holds.first_saves().items():
+        for key, first in holds.first_saves().items():
+            saved, failed_since = first.saved, first.failed_since
             try:
-                if "approval_alert" in saved or not _late(start) or _has_first_message(saved):
+                if "approval_alert" in saved:
+                    continue
+                if saved.get("failed_since") != failed_since:
+                    if failed_since is None:
+                        del saved["failed_since"]
+                    else:
+                        saved["failed_since"] = failed_since
+                    if not holds.update_approval(key, saved):
+                        continue
+                failed = failed_since is not None and _late(
+                    max(failed_since, saved.get("approval_since", 0.0)), failed=True)
+                if not (failed or _late(first.start)) or _has_first_message(saved):
                     continue
                 late = _open_save(saved)
+                if failed:
+                    late = _failed_save(late, first)
                 route = saved.get("approval_route")
                 if route is None:
                     route = _route(late.owner, review_delivery_key(late.source, late.row, key, purpose=late.purpose))
