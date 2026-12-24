@@ -49,7 +49,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
 from scripts.review_links import (
-    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, serve, studio_cache,
+    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, save_receipts, send_hold, serve, studio_cache,
 )
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
@@ -1892,15 +1892,29 @@ window.fetch=(path,options)=>options?.method==='POST' ? new Promise(resolve=>ans
   check(stop.hidden,'Stop leaves at the press');
   refuse();await paint();
   check(!stop.hidden,'a refused Stop brings the button back');
-  check(document.querySelector('[data-color-save-error]').textContent==='Not saved: Fixture refusal.',
-   'a refused Stop shows the reason');"""
+  check(document.querySelector('[data-color-save-error]').textContent==='Fixture refusal.',
+   'a refused Stop shows the reason');
+  stop.click();
+  answers.shift()(Response.json({reason:'Stop failed.'},{status:503}));
+  await paint();
+  const fault=()=>JSON.parse(localStorage.getItem('console-account-command-fault'));
+  check(fault()?.reason==='Stop failed.' && fault()?.outcome==='failed','Stop keeps the unsent fault');
+  answers.shift()(Response.json({}));
+  await paint();
+  stop.click();
+  answers.shift()(Response.json({}));
+  await paint();
+  check(fault()?.outcome==='saved','Stop keeps the recovery report until it arrives');
+  answers.shift()(Response.json({}));
+  await paint();
+  check(!fault(),'Stop clears the confirmed report');"""
         clear = """
   const row=()=>document.querySelector('[data-moves-history] [data-move-row="BATCH"]');
   row().querySelector('[data-clear-move]').click();
   check(!row(),'Clear removes the move at the press');
   refuse();await paint();
   check(row(),'a refused Clear puts the move back');
-  check(document.getElementById('moves-clear-failure').textContent==='Not saved: Fixture refusal.',
+  check(document.getElementById('moves-clear-failure').textContent==='Fixture refusal.',
    'a refused Clear shows the reason');""".replace("BATCH", ended.batch_id)
         for tracked, steps in ((moves.TrackedMove(running, moves.own_claim_owner(), AT), stop),
                                (moves.TrackedMove(ended, moves.own_claim_owner(), AT, ended=AT), clear)):
@@ -2684,8 +2698,9 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         setup = """<script>
 const realFetch=window.fetch.bind(window);let clearForm,holdRefresh=false,heldRefresh=null;
 // After holdRefresh, the first refresh waits for the probe, and later refreshes never answer.
-window.fetch=(url,options)=>options?.method==='POST'
- ? (clearForm=new URLSearchParams(options.body),Promise.resolve({ok:true,json:async()=>({state:'saved'})}))
+window.fetch=(url,options)=>url.endsWith('/confirm') ? Promise.resolve(Response.json({}))
+ : options?.method==='POST'
+ ? (clearForm=new URLSearchParams(options.body),Promise.resolve(Response.json({state:'saved'})))
  : holdRefresh ? new Promise(resolve=>{if(!heldRefresh) heldRefresh=resolve;})
  : realFetch(url,options);
 </script>"""
@@ -2712,6 +2727,9 @@ window.fetch=(url,options)=>options?.method==='POST'
   check(heldRefresh,'a refresh is in flight while the panel is open');
   clear.click();
   check(panel.hidden && button.hidden,'Clear closes the panel and the alert leaves at the press');
+  const stored=Object.keys(localStorage).filter(key=>key.startsWith('console-save:'))
+   .map(key=>JSON.parse(localStorage.getItem(key)));
+  check(stored.some(entry=>entry.button==='Clear' && entry.item==='claude1'),'Clear stores the account and action');
   check(clearForm?.get('quota_account')==='claude1' && clearForm.get('quota_level')==='urgent',
    'Clear posts the account and level');
   await paint();
@@ -2737,7 +2755,8 @@ window.fetch=(url,options)=>options?.method==='POST'
             source = accounts_page.page().decode()
         setup = """<script>
 const realFetch=window.fetch.bind(window);let answer;
-window.fetch=(url,options)=>options?.method==='POST' ? new Promise(resolve=>{answer=resolve;})
+window.fetch=(url,options)=>url.endsWith('/confirm') ? Promise.resolve(Response.json({}))
+ : options?.method==='POST' ? new Promise(resolve=>{answer=resolve;})
  : new Promise(()=>{});
 </script>"""
         probe = r"""<script>
@@ -2749,10 +2768,10 @@ window.fetch=(url,options)=>options?.method==='POST' ? new Promise(resolve=>{ans
   const clear=document.querySelector('#quota-panel [data-quota-clear]');
   button.click();clear.click();
   check(button.hidden,'the alert leaves at the press');
-  answer({ok:false,status:400,json:async()=>({reason:'Fixture refusal.'})});
+  answer(Response.json({reason:'Fixture refusal.'},{status:400}));
   for(let wait=0;wait<3;wait++) await paint();
   check(button.isConnected && !button.hidden,'a refused clear brings the alert back');
-  check(document.querySelector('[data-color-save-error]').textContent==='Not saved: Fixture refusal.',
+  check(document.querySelector('[data-color-save-error]').textContent==='Fixture refusal.',
    'a refused clear shows the reason');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -3554,6 +3573,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         setup = r"""<script>
 const realFetch=window.fetch.bind(window), requests=[];
 window.fetch=(url,options)=>{
+ if(url.endsWith('/confirm')) return Promise.resolve(Response.json({}));
  if(url!==location.pathname) return realFetch(url,options);
  if(options?.method==='POST') return new Promise(reply=>{
   requests.push({reply,form:Object.fromEntries(new URLSearchParams(options.body))});
@@ -3569,23 +3589,29 @@ window.fetch=(url,options)=>{
   const off=document.querySelector('[data-credit-account=codex1]');
   const on=document.querySelector('[data-credit-account=codex2]');
   const status=document.querySelector('[data-color-save-error]');
-  off.focus();off.click();off.click();
-  check(off.disabled && off.getAttribute('aria-checked')==='true','the switch shows on and waits');
-  check(requests.length===1,'a disabled switch sends one request');
+  off.click();
+  check(!off.disabled && off.getAttribute('aria-checked')==='true','the switch shows on and stays usable');
+  off.click();
+  check(off.getAttribute('aria-checked')==='false','a second press shows off during the first save');
+  off.click();
+  check(requests.length===1 && off.getAttribute('aria-checked')==='true','the later presses wait for the first save');
   check(JSON.stringify(requests[0].form)===JSON.stringify({credit_account:'codex1',credit_use:'on'}),
    'the request names the account and on');
   on.click();
-  check(on.disabled && on.getAttribute('aria-checked')==='false','another switch shows off and waits');
+  check(on.getAttribute('aria-checked')==='false','another switch shows off');
   check(JSON.stringify(requests[1].form)===JSON.stringify({credit_account:'codex2',credit_use:'off'}),
    'the second request names the account and off');
-  requests[1].reply({ok:true,json:async()=>({state:'saved'})});await paint();
-  check(!on.disabled && on.getAttribute('aria-checked')==='false','success keeps the requested state');
-  requests[0].reply({ok:false,status:503,json:async()=>({reason:'fixture failure',credit_use:true})});await paint();
-  check(!off.disabled && off.getAttribute('aria-checked')==='true','failure shows the live state');
-  check(!status.hidden && status.textContent.startsWith('codex1: Not saved: fixture failure'),'the page shows the save error');
+  requests[1].reply(Response.json({state:'saved'}));await paint();
+  check(on.getAttribute('aria-checked')==='false','success keeps the requested state');
+  requests[0].reply(Response.json({reason:'first failure',credit_use:false},{status:400}));await paint();
+  check(status.hidden && off.getAttribute('aria-checked')==='true','the result of an older press changes nothing');
+  check(requests.length===3 && requests[2].form.credit_use==='on','the last press follows and the press between is replaced');
+  requests[2].reply(Response.json({reason:'fixture failure',credit_use:false},{status:400}));await paint();
+  check(off.getAttribute('aria-checked')==='false','failure shows the live state');
+  check(!status.hidden && status.textContent.startsWith('codex1: fixture failure'),'the page shows the save error');
   off.click();
-  requests[2].reply({ok:false,status:503,json:async()=>({reason:'no live state'})});await paint();
-  check(!off.disabled && off.getAttribute('aria-checked')==='true','the switch keeps the previous state without a live state');
+  requests[3].reply(Response.json({reason:'no live state'},{status:400}));await paint();
+  check(off.getAttribute('aria-checked')==='false','the switch keeps the previous state without a live state');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
@@ -3626,7 +3652,7 @@ window.fetch=(url,options)=>{
         def post(payload: bytes) -> tuple[int, bytes]:
             posts.append(payload)
             if len(posts) == 1:
-                return 503, b'{"reason":"Fixture write failed."}'
+                return 400, b'{"reason":"Fixture write failed."}'
             return 200, b'{"state":"saved","window":284000,"notice":""}'
 
         probe = b"""<script>
@@ -3659,7 +3685,7 @@ window.fetch=(url,options)=>{
   const failure=document.querySelector('[data-color-save-error]');
   button.click();
   check(saved.textContent==='950k' && saved.dataset.contextValue==='983000','Show the pressed value at the press.');
-  await until(()=>failure.textContent.startsWith('Not saved: Fixture write failed.'),'Show the write error.');
+  await until(()=>failure.textContent.startsWith('Fixture write failed.'),'Show the write error.');
   check(draft.textContent==='251k' && saved.dataset.contextValue==='283800','Restore the last value after a failure.');
   button.click();
   check(saved.textContent==='251k' && saved.dataset.contextValue==='284000','Show the second value at the press.');
@@ -3872,6 +3898,27 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 saved = accounts_page.save_context("unit", "251000")
                 self.assertEqual(saved, accounts_page.ContextWindowSaved("unit", 284000))
                 self.assertEqual(models_registry.parse_registry(registry.read_text(encoding="utf-8")), expected)
+
+    def test_context_recovery_keeps_the_publication_warning(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nunit=283800\n")
+        self.review_root.mkdir(exist_ok=True)
+        save = models_registry.save_compact_window
+
+        def offline(role: models_registry.CompactRole, window: models_registry.CompactWindow) -> models_registry.SavedRegistry:
+            return save(role, window)._replace(publication=models_registry.RegistryPublication.UNCONFIRMED, detail="Offline.")
+
+        with patch.dict(os.environ, MODELS_CONFIG_PUBLISH="0"):
+            with patch.object(models_registry, "save_compact_window", offline):
+                result = accounts_page.save_context("unit", "251000")
+            assert isinstance(result, accounts_page.ContextWindowSaved)
+            self.assertIn("Offline.", result.notice)
+            request = b"context_role=unit&context_tokens=251000"
+            receipt = save_receipts.check(accounts_page.PAGE_PATH, {}, request, send_hold.new_hold_id())
+            self.assertEqual(receipt, save_receipts.Done({"state": "saved", "window": 284000, "notice": result.notice}))
+            self.assertEqual(accounts_page.save_context("unit", "251000"), result)
+            _ = accounts_page.save_context("unit", "252000")
+            self.assertEqual(accounts_page.context_notice("unit", 284000), "")
 
     def test_roles_shows_the_test_route_without_changing_live_rows(self) -> None:
         live = replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",))
@@ -9130,17 +9177,17 @@ window.fetch=async path=>{
   popup.dispatchEvent(new Event('cancel',{cancelable:true}));
   check(!popup.open && label().style.color===original && swatch.style.background===originalSwatch,'dialog cancel restores both saved colors');
   const beforeReopenedSaveFetch=window.fetch;let reopenedSave;
-  window.fetch=(path,options)=>options?.method==='POST' ?
+  window.fetch=(path,options)=>path.endsWith('/confirm') ? Promise.resolve(Response.json({})) : options?.method==='POST' ?
    new Promise(resolve=>reopenedSave=resolve) : beforeReopenedSaveFetch(path,options);
   swatch.click();pick('#123456');action('save').click();swatch.click();
   check(popup.open && picker.value==='#123456','the same account reopens with its pending color');
   pick('#654321');action('try').click();pick('invalid');
-  reopenedSave({ok:false,json:async()=>({reason:'reopened save failed'})});await flush();
+  reopenedSave(Response.json({reason:'reopened save failed'},{status:400}));await flush();
   check(label().style.color===original && swatch.style.background===originalSwatch && swatch.dataset.savedColor==='#af875f',
    'a failed save restores the account colors while its dialog remains open');
   check(popup.open && picker.value==='#af875f' && preview.style.background===originalSwatch && picker.checkValidity() &&
    !action('try').disabled && !action('save').disabled,'a failed save restores the reopened picker and its usable controls');
-  check(line().textContent.includes('claude1: Not saved: reopened save failed') && !line().querySelector('[data-color-save-error]').hidden,
+  check(line().textContent.includes('claude1: reopened save failed') && !line().querySelector('[data-color-save-error]').hidden,
    'a failed reopened save reports its error in the page status');
   check(swatch.isConnected && state()==='Paused','the reopened dialog keeps refresh paused after a failed save');
   pick('#234567');action('try').click();
@@ -9151,7 +9198,7 @@ window.fetch=async path=>{
    'Cancel restores the saved colors after the reopened save fails');
   window.fetch=beforeReopenedSaveFetch;
   const pageFetch=window.fetch, saves=[];
-  window.fetch=(path,options)=>options?.method==='POST' ?
+  window.fetch=(path,options)=>path.endsWith('/confirm') ? Promise.resolve(Response.json({})) : options?.method==='POST' ?
    new Promise((resolve,reject)=>saves.push({path,options,resolve,reject})) : pageFetch(path,options);
   swatch.click();picker.value='#123456';action('save').click();
   check(!popup.open && [...popup.querySelectorAll('input,button')].every(control=>!control.disabled),
@@ -9163,7 +9210,7 @@ window.fetch=async path=>{
   check(saves.length===1 && saves[0].path===location.pathname && saves[0].options.method==='POST','Save posts to this page');
   const form=new URLSearchParams(saves[0].options.body);
   check(form.get('key')==='account.claude1' && form.get('value')==='#123456' && [...form.keys()].length===2 &&
-   saves[0].options.headers['Content-Type']==='application/x-www-form-urlencoded','Save sends the form fields');
+   new Headers(saves[0].options.headers).get('Content-Type')==='application/x-www-form-urlencoded','Save sends the form fields');
   timer().load();dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();
   check(swatch.isConnected && state()==='Paused','a pending POST holds interval and visibility refreshes');
   other.click();
@@ -9172,45 +9219,52 @@ window.fetch=async path=>{
   check(!popup.open && saves.length===2,'another account saves without waiting for the first POST');
   const otherForm=new URLSearchParams(saves[1].options.body);
   check(otherForm.get('key')==='account.claude2' && otherForm.get('value')==='#fedcba','each pending POST retains its account and color');
-  saves[1].resolve({ok:true,json:async()=>({state:'saved'})});await flush();
+  saves[1].resolve(Response.json({state:'saved'}));await flush();
   check(other.dataset.savedColor==='#fedcba' && otherLabel.style.color==='rgb(254, 220, 186)',
    'success stores the second account color');
   check(swatch.isConnected,'refresh remains held until every POST completes');
   other.click();
-  saves[0].resolve({ok:false,json:async()=>({reason:'tune: cannot publish'})});await flush();
+  saves[0].resolve(Response.json({reason:'tune: cannot publish'},{status:400}));await flush();
   check(popup.open && picker.value==='#fedcba','a failed earlier save keeps another account dialog open');
   check(label().style.color===original && swatch.style.background===originalSwatch && swatch.dataset.savedColor==='#af875f',
    'a failed POST restores its own name, swatch, and saved color');
   check(otherLabel.style.color==='rgb(254, 220, 186)' && other.dataset.savedColor==='#fedcba',
    'a failed earlier save preserves the other successful color');
-  check(line().textContent.includes('claude1: Not saved: tune: cannot publish') && !line().querySelector('[data-color-save-error]').hidden,
+  check(line().textContent.includes('claude1: tune: cannot publish') && !line().querySelector('[data-color-save-error]').hidden,
    'the page status line reports the save error');
   action('cancel').click();
   other.click();picker.value='#010203';action('save').click();
   swatch.click();picker.value='#abcdef';action('save').click();
   saves[2].reject(new Error('network unavailable'));await flush();
-  check(other.dataset.savedColor==='#fedcba' && otherLabel.style.color==='rgb(254, 220, 186)' &&
-   other.style.background==='rgb(254, 220, 186)','a network failure restores the second account prior colors');
+  check(other.dataset.savedColor==='#fedcba' && otherLabel.style.color==='rgb(1, 2, 3)' &&
+   other.style.background==='rgb(1, 2, 3)','A lost request keeps the pressed color and the previous saved color.');
   check(label().style.color==='rgb(171, 205, 239)' && swatch.isConnected,'a network failure preserves another pending color and the refresh hold');
-  check(line().textContent.includes('claude2: Not saved: network unavailable'),'the page status line reports network errors');
+  check(!line().textContent.includes('network unavailable'),'The pending save shows no network error.');
+  dispatchEvent(new Event('online'));await flush();
+  const retry=saves.pop();
+  check(new Headers(retry.options.headers).get('X-Undo-Request')===new Headers(saves[2].options.headers).get('X-Undo-Request'),
+   'The retry keeps the request ID.');
+  retry.resolve(Response.json({reason:'Choose a color.'},{status:400}));await flush();
+  check(other.dataset.savedColor==='#fedcba' && otherLabel.style.color==='rgb(254, 220, 186)' &&
+   other.style.background==='rgb(254, 220, 186)','A refusal restores the previous color.');
   swatch.click();
-  saves[3].resolve({ok:true,json:async()=>({state:'saved'})});await flush();
+  saves[3].resolve(Response.json({state:'saved'}));await flush();
   check(popup.open && swatch.dataset.savedColor==='#abcdef' && swatch.isConnected,'success keeps a newly opened chooser intact');
   action('cancel').click();
   check(label().style.color==='rgb(171, 205, 239)','Cancel retains a color that saved while the chooser was open');
   swatch.click();picker.value='#234567';action('save').click();
   swatch.click();picker.value='#654321';action('save').click();
   check(saves.length===5 && !popup.open,'the same account queues another save without holding the dialog open');
-  saves[4].resolve({ok:true,json:async()=>({state:'saved'})});await flush();
+  saves[4].resolve(Response.json({state:'saved'}));await flush();
   check(saves.length===6 && swatch.dataset.savedColor==='#234567' && label().style.color==='rgb(101, 67, 33)',
    'the same account publishes in order and retains its latest preview');
   other.click();
-  saves[5].resolve({ok:false,json:async()=>({reason:'later save failed'})});await flush();
+  saves[5].resolve(Response.json({reason:'later save failed'},{status:400}));await flush();
   check(popup.open && swatch.dataset.savedColor==='#234567' && label().style.color==='rgb(35, 69, 103)' &&
    swatch.style.background==='rgb(35, 69, 103)','a queued failure restores the previous successful color');
   action('cancel').click();
   swatch.click();picker.value='#abcdef';action('save').click();calls=0;
-  saves[6].resolve({ok:true,json:async()=>({state:'saved'})});await flush();
+  saves[6].resolve(Response.json({state:'saved'}));await flush();
   check(swatch.dataset.savedColor==='#abcdef','success stores the chosen color before refresh');
   check(!popup.open && calls===1,'a successful save closes the popup and refreshes');
   const roles=[...document.querySelectorAll('[data-color-key="role.unit-director"]')];
@@ -9233,9 +9287,9 @@ window.fetch=async path=>{
   roles[0].click();pick('#405060');action('save').click();
   const roleForm=new URLSearchParams(saves[7].options.body);
   check(roleForm.get('key')==='role.unit-director' && roleForm.get('value')==='#405060','Save posts the role key');
-  saves[7].resolve({ok:false,json:async()=>({reason:'role save failed'})});await flush();
+  saves[7].resolve(Response.json({reason:'role save failed'},{status:400}));await flush();
   check(roles.every(button=>button.dataset.savedColor==='#d7af00' && button.style.background==='rgb(215, 175, 0)') &&
-   roleWords.every(word=>word.style.color==='rgb(215, 175, 0)') && line().textContent.includes('units: Not saved: role save failed'),
+   roleWords.every(word=>word.style.color==='rgb(215, 175, 0)') && line().textContent.includes('units: role save failed'),
    'a failed role save restores every units color and names the role');
   window.fetch=pageFetch;calls=0;
   timer().load();await flush();
