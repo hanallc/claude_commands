@@ -255,7 +255,7 @@ It uses the producer when available and the List producer otherwise.
 Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List producer.
 Mark read with words and Tell use the same recipient in the same box.
 A question stays Working while it waits for the reply.
-The saved recipient can answer from the List command.
+The saved recipient, the List producer and each agent that can get an order for the question can answer from the List command. The command refuses each other agent.
 
 A question of Nate with no answer sends two urgent orders. This applies to a question on a List item and a question on an open change. A question from New item goes along its route.
 
@@ -268,7 +268,7 @@ A question of Nate with no answer sends two urgent orders. This applies to a que
 - A question from New item goes on at once when its present agent is not available: the agent has no place on the route, or two checks find its session stopped. A session that natedev cannot check counts as live. An agent that left the staff has no place on the route.
 - When a question from New item goes on, the next agent gets one order. The order says why the question went on, and it has the full question and the answer command. The question never goes back to an agent that had it. If the present agent has no place on the route, the first agent of the route that did not have the question gets it.
 - After the second order, the item shows Late until the question has an answer. A question from New item shows Late when it goes on because of no answer, or when the wait of its present agent ends after an earlier agent was not available. It also shows Late when nate asked the only agent of the route and the wait after its order ends. A failed send does not delay the Late mark. A row on the List page reads the waiting question IDs from `waiting_question_ids` in its saved projection.
-- An answered question gets no order. A question on a List item gets no order when the item is closed or parked.
+- An answered or withdrawn question gets no order. A question on a List item gets no order when the item is closed or parked.
 - A question on a change gets no order when the change has a verdict or its List item is parked. Feedback on a change gets no order.
 - A change with no List item, or with an item that cannot be read, still gets both orders. The producer then comes from the producer map, else it is the List producer.
 - A fault in the change read does not stop the orders for List items.

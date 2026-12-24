@@ -7670,11 +7670,13 @@ def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
             or any(_native_question_late(_holders_path(receipts, item.id, identity)) for identity in from_new_item))
 
 
-def _question_owner(item: ListItem, question: question_record.Question, keeper: staff.StaffId) -> staff.StaffId:
-    recipient = question.recipient_id(keeper)
-    if recipient == keeper and not isinstance(item.owner, UnassignedOwner):
-        return item.owner
-    return recipient
+def _question_agents(item: ListItem, question: question_record.Question, keeper: staff.StaffId
+                     ) -> tuple[staff.StaffId, staff.StaffId]:
+    """Return the agents of the first and the second order for a List question. Each of them can answer it."""
+    owner = question.recipient_id(keeper)
+    if owner == keeper and not isinstance(item.owner, UnassignedOwner):
+        owner = item.owner
+    return owner, item.producer or keeper
 
 
 @dataclass(frozen=True)
@@ -7741,18 +7743,31 @@ def _timed_question(question: question_record.Question) -> question_record.Quest
 
 def due_question_reminders(store: record_store.NumberedRecords, moment: datetime, headers: QuestionHeaders | None = None
                            ) -> list[tuple[ListItem, question_record.Question, QuestionReminder]]:
-    """Return the orders that are due now for the List questions. A Closed or Parked item gets no order."""
+    """Return the orders that are due now for the List questions. A Closed or Parked item gets no order.
+
+    The questions field or the conversation holds an open question. The loaded item joins the two by question ID.
+    A question on a change has no local ID, so it is not here.
+    """
     receipts = _question_receipts(store.folder())
     due: list[tuple[ListItem, question_record.Question, QuestionReminder]] = []
     for identity, fields in (question_headers(store) if headers is None else headers).items():
-        if fields.get("state") == ItemState.CLOSED or "null" not in fields.get("questions", ""):
+        in_field, conversation_text = "null" in fields.get("questions", ""), fields.get("conversation", "")
+        if fields.get("state") == ItemState.CLOSED or not (in_field or '"local_question": "Q' in conversation_text):
             continue
         operation_deadline.check()
         try:
+            conversation = list_exchange.decode_conversation(conversation_text)
+            if not in_field and (conversation is None
+                                 or not any(message.local_question for message in conversation.waiting())):
+                continue
             item = list_records.load(store.owner, identity)
             if item.parked_until is not NoTimestamp.UNSET:
                 continue
-            due.extend((item, question, reminder) for question in item.questions if question.answer is None
+            # The questions field can still hold a question that the conversation cancelled.
+            cancelled = {message.local_question for message in conversation.messages
+                         if message.id in conversation.cancelled} if conversation is not None else set[str]()
+            due.extend((item, question, reminder) for question in item.questions
+                       if question.answer is None and question.question_id not in cancelled
                        for reminder in (_question_reminder_due(item.id, question, receipts, moment),)
                        if reminder is not None)
         except (ListError, ValueError, OSError) as error:
@@ -8126,8 +8141,9 @@ def _send_question_orders(orders: Iterable[QuestionOrder], receipts: Path, membe
 
 def _item_question_order(item: ListItem, waiting: question_record.Question, reminder: QuestionReminder,
                          keeper: staff.StaffId) -> QuestionOrder:
-    return QuestionOrder(item.id, f"List item {item.number}", waiting, reminder, _question_owner(item, waiting, keeper),
-                         item.producer or keeper, question_answer_command(keeper, item.id, waiting.question_id))
+    owner, producer = _question_agents(item, waiting, keeper)
+    return QuestionOrder(item.id, f"List item {item.number}", waiting, reminder, owner, producer,
+                         question_answer_command(keeper, item.id, waiting.question_id))
 
 
 def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
@@ -13569,9 +13585,9 @@ class ListQuestionStore:
         if question is None or question.answer is not None:
             raise ActionChanged("This item has no open question with that id.")
         answerer = self.answerer
-        allowed = (self.keeper, question.recipient_id(self.keeper))
+        allowed = (self.keeper, question.recipient_id(self.keeper), *_question_agents(current, question, self.keeper))
         if answerer is NoQuestionAnswerer.ABSENT or answerer.member.id not in (*allowed, answerer.list_keeper):
-            raise question_record.AnswerRefused("Only the question recipient or the List producer can answer.")
+            raise question_record.AnswerRefused("Only the question recipient, the item producer or the List producer can answer.")
         return answerer
 
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:

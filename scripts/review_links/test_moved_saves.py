@@ -27,7 +27,7 @@ from scripts.production.change_review_test_support import pictured_changes
 from scripts.production import producer_map
 from scripts.production import family_move, investigation, list_records, list_settings, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
-from scripts.production.list_exchange import ConversationAction, Nate
+from scripts.production.list_exchange import ConversationAction, Message, Nate
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
@@ -2047,6 +2047,43 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     self.assertEqual(self.question_is_late(identity, keeper), minutes >= late_at, minutes)
                 self.assertNotIn(runner.id, [agent for agents in expected.values() for agent in agents])
 
+    def test_a_list_question_gets_one_order_only_while_it_waits(self) -> None:
+        """The conversation holds the question. The questions field can hold it also."""
+        _, identity, keeper = self.moved_submission("Which width should the page use?")
+        store = list_records.item_store(keeper)
+        ask = the_list.save_message(keeper, identity, sender=Nate.USER, action=ConversationAction.ASK,
+                                    words="Which height?", request="height", recipient=keeper)
+        assert ask is not None and isinstance(ask.message.time, datetime)
+        moment = ask.message.time + timedelta(days=1)
+        asked = list_records.load(keeper, identity)
+        thread = asked.conversation
+        assert thread is not None
+        # The questions field keeps a question whose message has no request.
+        both = replace(thread, messages=tuple(replace(message, request="") if message.id == ask.message.id else message
+                                              for message in thread.messages))
+        reply = Message("message/reply", keeper, "The low one.", moment, ask.message.id, "reply", ConversationAction.REPLY)
+        one = [(identity, "Which height?", the_list.QuestionReminder.OWNER)]
+
+        def orders(headers: dict[str, dict[str, str]]) -> list[tuple[str, str, the_list.QuestionReminder]]:
+            return [(item.id, question.words, reminder)
+                    for item, question, reminder in the_list.due_question_reminders(store, moment, headers)]
+
+        for in_field, waiting in ((False, thread), (True, both)):
+            for name, item, expected in (
+                    ("waits", replace(asked, conversation=waiting), one),
+                    ("answered", replace(asked, conversation=waiting.append(reply)), []),
+                    ("withdrawn", replace(asked, conversation=replace(
+                        waiting, cancelled=waiting.cancelled | {ask.message.id})), []),
+                    ("parked", replace(asked, conversation=waiting, parked_until=moment + timedelta(days=1)), [])):
+                with self.subTest(name=name, in_field=in_field):
+                    with store.locked():
+                        the_list.save_item(store, item)
+                    headers = the_list.question_headers(store)
+                    self.assertEqual("null" in headers[identity].get("questions", ""), in_field)
+                    self.assertEqual(orders(headers), expected)
+                    headers[identity]["state"] = list_records.ItemState.CLOSED
+                    self.assertEqual(orders(headers), [])
+
     def check_two_questions_with_one_id(self, *, list_answer_first: bool) -> None:
         """Ask a List question that gets the ID of the New item question on the same item, and answer both."""
         _, identity, keeper = self.moved_submission("Which width should the page use?")
@@ -2061,10 +2098,12 @@ class MovedSaveTests(ReviewLinksServerFixture):
         assert ask is not None and isinstance(ask.message.time, datetime)
         self.assertEqual(ask.message.local_question, question_id)
         keys: list[str] = []
+        texts: list[str] = []
 
-        def record(_recipient: staff.StaffRow, _text: str, *, urgent: bool, once_key: str) -> None:
+        def record(_recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
             self.assertTrue(urgent)
             keys.append(once_key.split(":")[1])
+            texts.append(text)
 
         with (patch.object(the_list, "now", return_value=ask.message.time + timedelta(minutes=10)),
               patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
@@ -2073,6 +2112,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
             for _ in range(2):
                 the_list.remind_unanswered_questions(list_records.item_store(keeper), staff.snapshot())
         self.assertEqual(keys, [f"{identity}-{question_id}-owner", f"{identity}-{question_id}-route"])
+        self.assertTrue(texts[0].endswith("nate's question: Which height?"))
         agent = staff.snapshot().by_id(keeper)
         assert agent is not None
         if list_answer_first:
