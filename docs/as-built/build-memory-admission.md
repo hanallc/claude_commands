@@ -1681,6 +1681,7 @@ The first hash uses only the resolved absolute working folder.
 The second hash uses the given ID or name and the command program.
 The key has no process ID or time.
 The source alert sender claims and clears ledger entries outside the admission pass.
+The service sends a failed alert or clear again at the next source check (`source_check_seconds`).
 The alert shows the command, process, and parent program names.
 The alert shows the repository and folder. The sender reads the repository name if the request does not give it.
 The alert shows `Given: not resolved.` in place of a caller ID or name.
