@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -55,6 +56,7 @@ class RetireDiscardTests(RetireUnitFixture):
         self.assertIsNone(staff.by_id(self.unit_staff_id))
         self.assertFalse(self.worktree.exists())
         self.assertFalse(retirement_discard.second_name(self.worktree).exists())
+        self.assertFalse(retirement_discard.last_name(self.worktree).exists())
         self.assertEqual(git(self.checkout, "branch", "--list", "alpha-branch"), "")
         self.assertNotIn(self.unit_staff_id, staff.authority_snapshot().retirement_cleanup)
 
@@ -106,6 +108,7 @@ class RetireDiscardTests(RetireUnitFixture):
         self.assertEqual(self.saved(state, "work.txt"), "changed")
         self.assertEqual(self.saved(state, "new.txt"), "new")
         self.assertEqual(self.saved(state, ".unit.toml"), "ignored = true")
+        self.assertEqual(git(self.checkout, "for-each-ref", "--format=%(refname)", "refs/rescue"), self.ref(state))
         log = worktrees.discard_log().read_text(encoding="utf-8")
         self.assertIn(f"retired=alpha state={state} producer=boss ({self.producer_id}) copy={self.ref(state)}", log)
 
@@ -167,6 +170,43 @@ class RetireDiscardTests(RetireUnitFixture):
         with mock.patch.object(stop_resume, "stop", stop_and_write):
             state = self.state()
             self.check_late_change(state)
+
+    def test_ignored_files_written_after_the_first_copy_are_saved(self) -> None:
+        stop = self.stop_session
+
+        def stop_and_write(identity: str, *, deadline: float = 0) -> object:
+            _ = (self.worktree / ".unit.toml").write_text("late = true\n", encoding="utf-8")
+            return stop(identity, deadline=deadline)
+
+        state = self.state()
+        with mock.patch.object(stop_resume, "stop", stop_and_write):
+            code, output = self.retire("--discard", state)
+        self.assertEqual(code, 0, output)
+        self.assert_team_ended()
+        self.assertIn(f"{self.ref(state)}-2", output)
+        self.assertEqual(self.saved(f"{state}-2", ".unit.toml"), "late = true")
+
+    def test_a_stop_during_the_deletion_is_completed_by_the_next_run(self) -> None:
+        delete = shutil.rmtree
+        waiting = [True]
+
+        def stop_in_the_middle(path: Path, *, ignore_errors: bool = False) -> None:
+            if waiting and path == retirement_discard.last_name(self.worktree):
+                waiting.clear()
+                (path / ".git").unlink()
+                (path / "work.txt").unlink()
+                raise KeyboardInterrupt
+            delete(path, ignore_errors=ignore_errors)
+
+        state = self.state()
+        with mock.patch.object(shutil, "rmtree", stop_in_the_middle), self.assertRaises(KeyboardInterrupt):
+            _ = self.retire("--discard", state)
+        self.assertTrue(retirement_discard.last_name(self.worktree).exists())
+        code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn("alpha retired", output)
+        self.assert_team_ended()
+        self.assertEqual(self.saved(state, "work.txt"), "changed")
 
     def test_a_change_directly_before_the_move_returns_the_folder(self) -> None:
         self.before_command(("worktree", "move"), self.write_late)
@@ -248,7 +288,7 @@ class RetireDiscardTests(RetireUnitFixture):
         self.assertEqual(code, 0, output)
         self.assert_team_ended()
 
-    def test_files_that_git_cannot_delete_do_not_keep_the_retire_open(self) -> None:
+    def test_files_that_retire_cannot_delete_do_not_keep_the_retire_open(self) -> None:
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
             _ = exclude.write("/cache/\n")
         cache = self.worktree / "cache"
@@ -256,11 +296,11 @@ class RetireDiscardTests(RetireUnitFixture):
         _ = (cache / "file").write_text("ignored\n", encoding="utf-8")
         state = self.state()
         cache.chmod(0o500)
-        moved = retirement_discard.second_name(self.worktree)
-        self.addCleanup(lambda: (moved / "cache").chmod(0o700))
+        last = retirement_discard.last_name(self.worktree)
+        self.addCleanup(lambda: (last / "cache").chmod(0o700))
         code, output = self.retire("--discard", state)
         self.assertEqual(code, 0, output)
-        self.assertIn(f"Kept {moved}: Git could not delete all of its files.", output)
+        self.assertIn(f"Kept {last}: retire could not delete all of its files.", output)
         self.assertIn("alpha retired", output)
         self.assertEqual(git(self.checkout, "branch", "--list", "alpha-branch"), "")
         self.assertEqual(self.saved(state, "cache/file"), "ignored")

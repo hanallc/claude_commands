@@ -2484,7 +2484,7 @@ def save_discarded_files(unit: unit_retirement.RetiringUnit, saved: dict[str, ob
         return unit
     if retirement_discard.folder_state(unit.worktree) != unit.discard.state:
         raise retirement_discard.FolderChanged
-    approval = retirement_discard.save_files(unit, unit.discard, settings=settings)
+    approval = retirement_discard.save_files(unit, unit.discard, unit.worktree, settings=settings)
     saved.update(retirement_discard.journal_facts(approval))
     return replace(unit, discard=approval)
 

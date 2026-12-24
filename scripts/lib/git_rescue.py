@@ -312,19 +312,22 @@ def _rescue_descriptors(pass_fds: Sequence[int]) -> Generator[None]:
 
 
 def rescue(work_tree: Path | git_files.HeldGitCheckout, name: str, *, generated: Sequence[Path] = (),
-           retain_local_refs: bool = False, retain_head: bool = False, pass_fds: Sequence[int] = ()) -> RescueResult:
+           retain_local_refs: bool = False, retain_head: bool = False, earlier: str = "",
+           pass_fds: Sequence[int] = ()) -> RescueResult:
     """Retain the caller's maker descriptors through every rescue Git command.
 
-    Use retain_head when the caller also deletes the branch of a clean checkout."""
+    Use retain_head when the caller also deletes the branch of a clean checkout.
+    The result is the earlier copy when its files and parent commits are the same."""
     held = work_tree if isinstance(work_tree, git_files.HeldGitCheckout) else None
     with _rescue_descriptors(pass_fds), _rescue_checkout(held) as paths:
         location = paths.work_tree if paths is not None else work_tree
         assert isinstance(location, Path)
-        return _rescue(location, name, generated=generated, retain_local_refs=retain_local_refs, retain_head=retain_head)
+        return _rescue(location, name, generated=generated, retain_local_refs=retain_local_refs, retain_head=retain_head,
+                       earlier=earlier)
 
 
 def _rescue(work_tree: Path, name: str, *, generated: Sequence[Path] = (),
-           retain_local_refs: bool = False, retain_head: bool = False) -> RescueResult:
+           retain_local_refs: bool = False, retain_head: bool = False, earlier: str = "") -> RescueResult:
     """Retain work in the common object store without changing the checkout or its index."""
     work_tree = work_tree.absolute()
     command = ["git", "-C", str(work_tree), "rescue"]
@@ -348,6 +351,9 @@ def _rescue(work_tree: Path, name: str, *, generated: Sequence[Path] = (),
         base = f"refs/rescue/{name}"
         _ = _git(work_tree, "check-ref-format", base)
         saved = _build_rescue(work_tree, name, git_dir, excluded, nested_paths, tuple(refs.values()))
+        if earlier and (_oid(work_tree, "rev-parse", f"{earlier}^{{tree}}", f"{earlier}^@")
+                        == _oid(work_tree, "rev-parse", f"{saved.commit}^{{tree}}", f"{saved.commit}^@")):
+            return Saved(earlier, _oid(work_tree, "rev-parse", f"{earlier}^{{commit}}"))
         suffix = 1
         while True:
             ref = base if suffix == 1 else f"{base}-{suffix}"

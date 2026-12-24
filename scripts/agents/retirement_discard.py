@@ -3,6 +3,7 @@
 import os
 import re
 import shlex
+import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -58,7 +59,7 @@ def with_journal(unit: RetiringUnit, saved: Mapping[str, object], *, settings: c
             approval = DiscardApproval(state, producer, remote.local_machine())
         case _:
             return unit
-    if os.path.lexists(unit.worktree) or _registered(unit, second_name(unit.worktree), settings=settings):
+    if os.path.lexists(unit.worktree) or os.path.lexists(second_name(unit.worktree)):
         return unit if unit.discard is not None else replace(unit, discard=approval)
     found = unit_retirement.retirement_git(unit, "rev-parse", "--verify", "--quiet", f"{copy}^{{commit}}", settings=settings)
     # With no folder and no copy, the usual checks protect the commits of the branch.
@@ -76,16 +77,20 @@ def folder_state(folder: Path) -> str:
         raise OSError(error.stderr.strip()) from error
 
 
-def save_files(unit: RetiringUnit, approval: DiscardApproval, *, settings: conf.ConfigRead) -> DiscardApproval:
-    """Keep the files and the HEAD commit under a hidden ref. git_rescue reads the copy back."""
+def save_files(unit: RetiringUnit, approval: DiscardApproval, folder: Path, *, settings: conf.ConfigRead) -> DiscardApproval:
+    """Keep the files and the HEAD commit under a hidden ref. git_rescue reads the copy back.
+
+    An approval that has a copy gets a new one only when the content is different."""
     ignored = unit_retirement.retirement_run(
-        ["git", "-C", str(unit.worktree), "check-ignore", "--quiet", str(BUILD_OUTPUT)], settings=settings)
+        ["git", "-C", str(folder), "check-ignore", "--quiet", str(BUILD_OUTPUT)], settings=settings)
     try:
-        saved = git_rescue.rescue(unit.worktree, f"retired/{unit.name}/{approval.state}", retain_head=True,
+        saved = git_rescue.rescue(folder, f"retired/{unit.name}/{approval.state}", retain_head=True, earlier=approval.copy,
                                   generated=() if ignored.returncode else (BUILD_OUTPUT,))
     except git_rescue.RescueError as error:
         raise OSError(f"cannot save the files of {unit.name}: {error}") from error
     assert isinstance(saved, git_rescue.Saved)
+    if saved.ref == approval.copy:
+        return approval
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     worktrees.write_discard_line(
         f"{stamp} retired={unit.name} state={approval.state} producer={approval.producer} copy={saved.ref} commit={saved.commit}")
@@ -122,6 +127,11 @@ def second_name(folder: Path) -> Path:
     return folder.with_name(f"{folder.name}.retiring")
 
 
+def last_name(folder: Path) -> Path:
+    """Only a folder that passed the last comparison gets this name, so each run can delete it."""
+    return folder.with_name(f"{folder.name}.removing")
+
+
 def _move(unit: RetiringUnit, source: Path, target: Path, *, settings: conf.ConfigRead) -> None:
     # Git moves a folder into a target that exists.
     if os.path.lexists(target):
@@ -132,8 +142,6 @@ def _move(unit: RetiringUnit, source: Path, target: Path, *, settings: conf.Conf
 
 
 def _registered(unit: RetiringUnit, folder: Path, *, settings: conf.ConfigRead) -> bool:
-    if not os.path.lexists(folder):
-        return False
     result = unit_retirement.retirement_git(unit, "worktree", "list", "--porcelain", "-z", settings=settings)
     if result.returncode:
         raise OSError(unit_retirement.retirement_failure(result))
@@ -141,14 +149,25 @@ def _registered(unit: RetiringUnit, folder: Path, *, settings: conf.ConfigRead) 
     return folder.resolve() in listed
 
 
-def return_folder(unit: RetiringUnit, *, settings: conf.ConfigRead) -> None:
-    """Give the folder its name back after a removal that stopped."""
-    moved = second_name(unit.worktree)
+def _delete(unit: RetiringUnit, *, settings: conf.ConfigRead) -> None:
+    """End the Git worktree, then delete the files. A run that stops in between leaves work that the next run completes."""
+    moved, last = second_name(unit.worktree), last_name(unit.worktree)
     if _registered(unit, moved, settings=settings):
-        _move(unit, moved, unit.worktree, settings=settings)
+        result = unit_retirement.retirement_git(unit, "worktree", "remove", "--force", str(moved), settings=settings)
+        if result.returncode:
+            raise OSError(unit_retirement.retirement_failure(result))
+    shutil.rmtree(last, ignore_errors=True)
+    if os.path.lexists(last):
+        print(f"Kept {last}: retire could not delete all of its files.")
+
+
+def return_folder(unit: RetiringUnit, *, settings: conf.ConfigRead) -> None:
+    """After a removal that stopped, complete it, or give the folder its name back when the last comparison did not pass."""
+    moved = second_name(unit.worktree)
+    if os.path.lexists(last_name(unit.worktree)):
+        _delete(unit, settings=settings)
     elif os.path.lexists(moved):
-        # Git ended the worktree but could not delete each file. The hidden copy has the files.
-        print(f"Kept {moved}: Git could not delete all of its files.")
+        _move(unit, moved, unit.worktree, settings=settings)
 
 
 def remove_folder(unit: RetiringUnit, approval: DiscardApproval, *, own_shell: Callable[[int], bool],
@@ -157,16 +176,20 @@ def remove_folder(unit: RetiringUnit, approval: DiscardApproval, *, own_shell: C
 
     A program that uses the old path cannot write to the folder after the move.
     own_shell permits the idle shell of the unit's pane, which closes after the removal."""
-    moved = second_name(unit.worktree)
+    moved, last = second_name(unit.worktree), last_name(unit.worktree)
+    if os.path.lexists(last):
+        return [f"cannot remove {unit.worktree}: {last} exists"]
     _move(unit, unit.worktree, moved, settings=settings)
     try:
         if any(not own_shell(pid) for pid in unit_move.processes_inside(moved)):
             return [f"live processes remain in {unit.worktree}"]
+        # The sessions could write ignored files after the first copy.
+        _ = save_files(unit, approval, moved, settings=settings)
         if folder_state(moved) != approval.state:
             raise FolderChanged
-        result = unit_retirement.retirement_git(unit, "worktree", "remove", "--force", str(moved), settings=settings)
-        if result.returncode and _registered(unit, moved, settings=settings):
-            return [unit_retirement.retirement_failure(result)]
+        os.rename(moved, last)
+        _delete(unit, settings=settings)
         return []
     finally:
-        return_folder(unit, settings=settings)
+        if os.path.lexists(moved):
+            return_folder(unit, settings=settings)
