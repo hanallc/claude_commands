@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import change_review, list_records, list_settings, staff, update_registration
+from scripts.production import change_move, change_review, family_move, list_records, list_settings, staff, update_registration
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import change_page, family_routes, page_frame, review_items, review_page, send_hold, studio_page
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, retained_body
@@ -132,6 +132,12 @@ class FamilyRouteTests(ReviewLinksServerFixture):
         snapshot = review_page.build_snapshot(case.root)
         key = "page-owner/C1"
         self.assertEqual(snapshot.filed_item_url(case.root, key, include_done=True), "")
+        history = change_move.read(key, path, list_records.load(listed.keeper, listed.item.id),
+                                   change_review.review_routing((path,)).record)
+        change_move.save(listed.keeper, listed.item.id, history, datetime.now(UTC))
+        planned = family_move.PlannedRecord(key=key, path=str(path), digest="", item=listed.item.id,
+                                            open=False, group="history")
+        family_move.write_plan(family_move.Plan(Family.CHANGES, listed.keeper, (planned,)))
         list_settings.write_routes(folder, {Family.CHANGES: Route.MOVED})
         url = studio_page.PAGE_PATH + page_frame.list_item_fragment(listed.keeper, listed.item.number)
         self.assertEqual(snapshot.filed_item_url(case.root, key, include_done=True), url)
@@ -141,5 +147,7 @@ class FamilyRouteTests(ReviewLinksServerFixture):
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
             status, body = self.post(review_page.PAGE_PATH, case.body(key, "feedback", "Use blue."))
             self.assertEqual(status, 200, body)
-            self.assertEqual(cast(dict[str, str], json.loads(body))["studio_url"], url)
+            reply = cast(dict[str, object], json.loads(body))
+            self.assertEqual((reply["applied"], reply["reason"], reply["words_saved"]), (False, "This item is already Done.", True))
             sent.assert_called_once()
+            self.assertIn("Use blue.", cast(str, sent.call_args.args[2]))
