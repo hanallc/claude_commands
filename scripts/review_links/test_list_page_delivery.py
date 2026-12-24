@@ -1843,6 +1843,58 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 """, add_item=False, reduced_motion=True, markup=markup)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_a_failed_status_read_leaves_no_error_after_the_delivery(self) -> None:
+        item = self.add("Check the totals", number=1)
+        source = self.add("Read the linked item", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                self.browser_action_sequence("const linked=" + json.dumps(linked) + r""";
+ if(linked){
+  refreshMarkup=listSnapshot();
+  recordDetails(row).querySelector('[data-list-linked-card]').click();
+ }
+ const card=()=>linked ? document.querySelector('[data-list-linked-overlay] [data-list-item]') : row;
+ const field=()=>recordDetails(card())?.querySelector('[data-feedback-form] textarea[name="words"]');
+ await waitForAction(()=>card() && field());
+ field().value='Keep the first total.';field().dispatchEvent(new Event('input'));
+ submit('tell',field().form);
+ const fields={};
+ for(const name of ['keeper','id','request','token']) fields[name]=requests.at(-1).get(name);
+ const saved={kind:'tell',fields,preview:{words:'Keep the first total.',recipients:['sdlc']},delivery:'again'};
+ readback=()=>({complete:true,words_retries:[saved]});
+ finishPost({words_receipt:true,delivery:'check'});await flush();
+ const error=()=>document.body.innerText.includes('The saved words status is unavailable.');
+ for(const read of [1,2]){
+  await waitForAction(()=>wordsStatusRequests.length===read);
+  finishWordsStatus(null);await flush();
+  check(!error() && recordDetails(card()).innerText.includes('The sender has not confirmed delivery.'),
+   'The page reads the status again and shows no error for read '+read+'.');
+ }
+ submit('tell',field().form);
+ finishPost({words_receipt:true,words_delivery:'pending',delivery:'again'});
+ await waitForAction(()=>wordsStatusRequests.length===3);
+ finishWordsStatus(null);await flush();
+ check(!error(),'A saved Retry shows no error of its status read.');
+ submit('tell',field().form);
+ finishPost({reason:'The server refused the Retry.'});await flush();
+ check(card().innerText.includes('The server refused the Retry.'),'A refused Retry shows its error.');
+ readback=()=>({complete:true,words_retries:[]});
+ await waitForAction(()=>!field().value);
+ check(!error(),'The card shows no error after the delivery.');
+ if(linked) document.querySelector('[data-list-review-dialog]').close();
+ else row.querySelector('.list-toggle').click();
+ await flush();
+ check(!error(),'The List shows no error after the card closes.');
+ if(linked){
+  const first=document.querySelector('[data-list] [data-number="1"]');
+  first.querySelector('.list-toggle').click();
+  await waitForAction(()=>recordDetails(first).querySelector('[data-feedback-form]'));
+  check(!error(),'The item in the List shows no error.');
+ }
+""", add_item=False, reduced_motion=True, open_number=2 if linked else 1)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_shows_saved_actions_and_refreshes_until_delivery_ends(self) -> None:
         item = self.add("Own actions", number=1)
         self.check_studio_saved_actions(item)

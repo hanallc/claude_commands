@@ -3916,6 +3916,7 @@ Studio saves the recipients with the words.
 If someone leaves staff, Studio skips that send and shows the last known name when available.
 Send shows a pending message while delivery runs. A second press with the same words does not send them again.
 If the sender keeps the message, Studio shows "The sender has not confirmed delivery."
+If a read of the delivery status fails, Studio shows no error and reads the status again. Only a **Retry words** that the server did not take shows its error.
 After confirmation, the next refresh clears the matching draft and the message. A newer draft stays.
 Closed cards also offer **Retry words** for each undelivered message.
 The row or open card names the missing recipients of each failed send until delivery succeeds.
