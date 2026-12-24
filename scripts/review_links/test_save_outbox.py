@@ -76,6 +76,7 @@ class SaveOutboxTests(unittest.TestCase):
         self.without_storage = False
         self.pending_reads = 0
         self.refuse_pictures = False
+        self.refused = threading.Event()
         self.page_copies: list[dict[str, object]] = []
         self.copy_sent = threading.Event()
         self.image_reads = 0
@@ -196,6 +197,7 @@ class SaveOutboxTests(unittest.TestCase):
                     attempts.append((query["hold"][0], identity, body, self.headers.get("X-Picture-Too-Large", "")))
                     if case.refuse_pictures and len(case.posts) < 2:
                         self.reply('{"result":"refused"}', 403)
+                        case.refused.set()
                         return
                     if name == "screen & view.png" and not case.without_storage and not case.refuse_pictures:
                         if len(attempts) == 1:
@@ -479,6 +481,7 @@ window.fetch=(url,options)=>{
         self.refuse_pictures = True
         self.open_picture_sender()
         self.until("!document.querySelector('textarea').value && saveOutbox.active.size===1")
+        self.assertTrue(self.refused.wait(10))
         _ = self.browser.script("""
 void heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({words:'Later words.'}),
  headers:{'X-Action':'answer'},itemName:'L7',buttonName:'Answer'},null);
