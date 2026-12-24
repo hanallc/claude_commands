@@ -1896,7 +1896,8 @@ function awsPeriodEnd(period, start) {
 function awsSum(days) {
   const states = new Map();
   const runIds = new Set();
-  let cents = null, runs = 0;
+  const amounts = [];
+  let runs = 0;
   for (const day of days) {
     runs += day.runs;
     for (const run of day.runs_list ?? []) {
@@ -1905,14 +1906,13 @@ function awsSum(days) {
       runIds.add(run.id);
     }
     if (day.amount_usd == null) continue;
-    const amount = awsCents(day.amount_usd);
-    cents = (cents ?? 0) + amount;
-    const total = states.get(day.state) ?? {days:0, cents:0};
-    total.days++;
-    total.cents += amount;
-    states.set(day.state, total);
+    amounts.push(day.amount_usd);
+    if (!states.has(day.state)) states.set(day.state, []);
+    states.get(day.state).push(day.amount_usd);
   }
-  return {cents, runs, states};
+  // Add the exact amounts and round the sum, so a period agrees with its bill.
+  for (const [state, values] of states) states.set(state, {days:values.length, cents:awsBillCents(values)});
+  return {cents:amounts.length ? awsBillCents(amounts) : null, runs, states};
 }
 function awsPeriods(period, days, parent) {
   const groups = new Map();
@@ -1994,7 +1994,7 @@ function awsCostTiles(costs, monthTotal, tips) {
   const [first, last, before] = [start, end, yesterday].map(awsLocal);
   const change = before.zone === first.zone ? "" : " " + before.zone;
   const nextRead = costs.next_read_at != null && previous?.state === "estimate" ? " · " + awsNextRead(costs) : "";
-  const tileAmount = row => awsMoney(row?.amount_usd == null ? null : awsCents(row.amount_usd), row?.state === "estimate");
+  const tileAmount = row => awsMoney(row?.amount_usd == null ? null : awsBillCents([row.amount_usd]), row?.state === "estimate");
   const limit = (id, title, amount, used, reset) => {
     const cents = awsCents(amount);
     tips.set(id, awsLimitTip(title, cents, reset));
@@ -2005,7 +2005,7 @@ function awsCostTiles(costs, monthTotal, tips) {
   return `<div class="aws-totals">
     ${awsTile("Today so far", tileAmount(current),
       `${awsDayName(start)} · started ${first.day} ${first.clock} ${first.zone} · ends ${last.day} ${last.clock} ${last.zone}`,
-      current?.state, limit("day-limit", "Daily limit", costs.limits.day_usd, awsCents(current?.amount_usd ?? "0.00"), end))}
+      current?.state, limit("day-limit", "Daily limit", costs.limits.day_usd, awsBillCents([current?.amount_usd ?? "0.00"]), end))}
     ${awsTile("Yesterday", tileAmount(previous),
       `${awsDayName(yesterday)} · ${before.day} ${before.clock}${change} to ${first.day} ${first.clock} ${first.zone}${nextRead}`, previous?.state)}
     ${awsTile(AWS_MONTH.format(month) + " to date", awsAmount(monthTotal), monthNote, "",
@@ -2185,7 +2185,7 @@ function awsDayRuns(day, view, bill) {
   if (view.groupBy === "bill") return awsBillCategories(bill ? [bill] : [], view.openGroups, 0, awsSum([day]));
   if (day.state === "none") return '<p class="aws-note">no record</p>';
   const estimated = day.state === "estimate";
-  const amount = usd => awsMoney(usd == null ? null : awsCents(usd), estimated);
+  const total = awsMoney(day.amount_usd == null ? null : awsBillCents([day.amount_usd]), estimated);
   const hanaIdle = awsCents(day.hana?.idle_usd ?? (day.hana?.runs === 0 ? day.hana.cost_usd : "0.00"));
   const {groupBy, openGroups} = view;
   const units = awsDayHasUnits(day);
@@ -2201,7 +2201,7 @@ function awsDayRuns(day, view, bill) {
   const runCharge = ({name, cents, time}) => charge(name, awsMoney(cents, estimated), {time});
   if (groupBy === "none") {
     const extraRows = [...charges.map(runCharge),
-      charge(`Total · ${awsCount(day.runs)} runs`, amount(day.amount_usd), {total:true})];
+      charge(`Total · ${awsCount(day.runs)} runs`, total, {total:true})];
     return awsRunTable(day.runs_list, estimated, extraRows, units);
   }
 
@@ -2218,9 +2218,9 @@ function awsDayRuns(day, view, bill) {
         count && !group.idle ? awsMoney(group.cents / count, estimated, 3) : "—"]};
   });
   rows.push(...charges.map(({name, cents, time}) => ({values:[name, "—", time, awsMoney(cents, estimated), "—"]})));
-  const seconds = day.runs_list.reduce((total, run) => total + run.seconds, 0);
+  const seconds = day.runs_list.reduce((sum, run) => sum + run.seconds, 0);
   rows.push({total:true, values:["Total", day.runs ? awsCount(day.runs) : "—",
-    day.runs_list.length ? completedDuration(seconds) : "—", amount(day.amount_usd), ""]});
+    day.runs_list.length ? completedDuration(seconds) : "—", total, ""]});
   const groupLabel = roleLabel(groupBy, AWS_RUN_GROUPS[groupBy]);
   return `<div class="aws-scroll aws-group-scroll" tabindex="0" aria-label="Run groups" data-aws-focus="groups">
     ${awsTable([groupLabel, "Runs", "Run time", "Cost", "For one run"], rows, [1,2,3,4])}</div>`;
@@ -4009,11 +4009,12 @@ function awsBillChart(row, billDays) {
     const bill = billDays[day.day];
     if (!bill) continue;
     const key = awsIso(awsPeriodStart(unit, day.day));
-    const entry = totals.get(key) ?? {cents:0, provisional:false};
-    entry.cents += awsBillCents([bill.amount_usd]);
+    const entry = totals.get(key) ?? {amounts:[], provisional:false};
+    entry.amounts.push(bill.amount_usd);
     entry.provisional ||= bill.state === "billed";
     totals.set(key, entry);
   }
+  for (const entry of totals.values()) entry.cents = awsBillCents(entry.amounts);
   const amounts = [...totals.values()].map(entry => entry.cents);
   const largest = Math.max(...amounts);
   const top = Math.max(0, largest);
