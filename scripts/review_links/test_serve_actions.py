@@ -2249,7 +2249,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertIn("frame-src 'self'", headers["content-security-policy"])
         self.assertNotEqual(headers.get("x-frame-options"), "DENY")
         self.assertIn(b"<h1>Hana console</h1>", body)
-        self.assertIn(b'data-url="/console/review.html" data-title="Review"', body)
+        self.assertNotIn(b'data-page="review"', body)
         self.assertIn(b'href="?page=rebuilds" data-page="rebuilds"\ndata-url="/console/rebuilds.html"', body)
         self.assertTrue((self.root / change_page.CONSOLE_FOLDER / change_page.BROWSER_MANIFEST).is_file())
         for path in ("/console", "/console?page=questions"):
@@ -2693,7 +2693,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 (async()=>{
  await until(()=>stops().querySelector('[data-for-you-cards]').dataset.count==='0');
  check(stops().hidden && badge.hidden,'Zero actions give no group and no count.');
- check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
+ check(!document.querySelector('[data-page=review]'),'The navigation has no Review entry.');
 })();
 """)
             action = add_action("Restore GitHub access")

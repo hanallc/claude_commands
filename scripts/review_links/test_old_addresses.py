@@ -155,12 +155,13 @@ class OldAddressTests(ReviewLinksServerFixture):
                          (303, review_page.PAGE_PATH + "?" + urlencode({"item": change.key})))
 
     def assert_console_facts(self, browser: MarionetteFirefox, expected: list[object]) -> None:
-        """Read the page parameter, the open frame, its place, the Review entries and the error view."""
+        """Read the page parameter, the open frame, its type and search, the Review entries and the error view."""
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while (facts := browser.script("""
 const frame=document.querySelector('.frame-area iframe:not([hidden])');
+const place=new URLSearchParams(frame?.contentWindow.location.hash.slice(1));
 return [new URL(location.href).searchParams.get('page'),frame?.dataset.consolePage,
- frame?.contentWindow.location.hash,document.querySelectorAll('[data-page=review]').length,
+ place.get('type')||'',place.get('q')||'',document.querySelectorAll('[data-page=review]').length,
  document.querySelector('#page-unavailable')?.hidden,document.querySelector('#console-down')?.open];
 """, [])) != expected and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -176,12 +177,12 @@ return [new URL(location.href).searchParams.get('page'),frame?.dataset.consolePa
         _ = before.enter_context(patch.object(old_addresses, "wrapped_place", return_value=""))
         browser = shared_firefox()
         with browser.page(origin + "/console/?page=review", 1200, 800):
-            self.assert_console_facts(browser, ["review", "review", "", 1, True, False])
+            self.assert_console_facts(browser, ["review", "review", "", "", 1, True, False])
             before.close()
             list_settings.write_routes(list_records.folder(row.keeper), {family: Route.MOVED for family in Family})
             # The tab reads the news again when it gets the focus.
             _ = browser.script("dispatchEvent(new Event('focus'));", [])
-            self.assert_console_facts(browser, ["studio", "studio", "", 0, True, False])
+            self.assert_console_facts(browser, ["studio", "studio", "", "", 0, True, False])
             link = console_paths.console_place_url("review", review_page.PAGE_PATH + "?type=question#q=layout")
             _ = browser.script("""
 const page=document.querySelector('.frame-area iframe:not([hidden])').contentDocument;
@@ -190,7 +191,7 @@ link.href=arguments[0];link.target='_top';
 page.body.append(link);
 link.click();
 """, [link])
-            self.assert_console_facts(browser, ["studio", "studio", "#type=question&q=layout", 0, True, False])
+            self.assert_console_facts(browser, ["studio", "studio", "question", "layout", 0, True, False])
 
     def test_source_places_after_a_partial_move(self) -> None:
         case, _, row = self.filed_studio_team_question(changes=1)
