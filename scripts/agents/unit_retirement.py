@@ -23,6 +23,17 @@ from scripts.production.production_doc import Production
 
 
 @dataclass(frozen=True)
+class DiscardApproval:
+    """The yes of a producer for one exact state of a unit's folder."""
+    state: str
+    producer: str
+    # The machine where the producer ran the command.
+    machine: str
+    # The hidden ref that keeps the files. Empty before the save.
+    copy: str = ""
+
+
+@dataclass(frozen=True)
 class RetiringUnit:
     production: Production
     name: str
@@ -30,6 +41,7 @@ class RetiringUnit:
     branch: str
     staff_member: staff.StaffRow
     origin_check: merged_branch.TipState | origin_deletion.ProtectedRef | None = None
+    discard: DiscardApproval | None = None
 
 
 def retirement_run(argv: list[str], cwd: Path | None = None, *, settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> subprocess.CompletedProcess[str]:

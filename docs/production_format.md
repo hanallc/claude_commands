@@ -221,6 +221,13 @@ It completes the pending move without staging the working edits.
 
 Use `/agents retire NAME` to retire an active unit.
 Uncommitted work or an unmerged checkpoint can prevent retirement.
+The refusal then prints the state of the files and the command `agents retire NAME --discard STATE`.
+Only a producer can run that command. It is the producer's yes for exactly these files and this HEAD commit.
+Retire saves all files of the folder, also the ignored files, under `refs/rescue/retired/NAME/STATE` on the unit machine. It does not save the build output folder `target`.
+It pushes no copy. It prints the command that gets one file back.
+It compares the files again after the sessions stop, and a last time after it moves the folder to a second name.
+If a file changed, retire refuses, keeps the folder and prints the new state.
+If a step fails after the save, run `agents retire NAME` again. The same files need no second yes.
 Retire releases holds, reservations, and Mac claims.
 It removes the unit and worker rows before cleanup.
 The cleanup stops the sessions and closes their panes.

@@ -164,6 +164,28 @@ def _commit(work_tree: Path, tree: str, parents: Sequence[str], message: str) ->
     return _oid(work_tree, *arguments, data=(message + "\n").encode())
 
 
+def folder_state(work_tree: Path) -> str:
+    """Name the HEAD commit and the content of each file that Git does not ignore.
+
+    The checkout and its index stay unchanged. A repository inside the checkout is an error, because its changes do not show."""
+    work_tree = work_tree.absolute()
+    command = ("git", "-C", str(work_tree), "folder-state")
+    try:
+        if nested := _nested_repositories(work_tree, ()):
+            raise RescueError(command, f"another Git repository is inside: {', '.join(map(str, nested))}")
+        head = _oid(work_tree, "rev-parse", "HEAD")
+        with tempfile.TemporaryDirectory(prefix="state-", dir=git_files.at(work_tree).git_dir) as directory:
+            index = Path(directory) / "index"
+            # New entries have no "assume unchanged" flag, so Git reads each file.
+            _ = _git(work_tree, "update-index", "-z", "--index-info", data=_git(work_tree, "ls-files", "--stage", "-z").stdout,
+                     index=index)
+            _ = _git(work_tree, "add", "--all", index=index)
+            tree = _oid(work_tree, "write-tree", index=index)
+    except (OSError, ValueError) as error:
+        raise RescueError(command, str(error)) from error
+    return f"{head[:12]}-{tree[:12]}"
+
+
 def _index_entries(work_tree: Path, index: Path, entries: Sequence[tuple[str, str, bytes]]) -> None:
     data = b"".join(mode.encode() + b" " + commit.encode() + b"\t" + path + b"\0"
                     for mode, commit, path in entries)
@@ -288,17 +310,19 @@ def _rescue_descriptors(pass_fds: Sequence[int]) -> Generator[None]:
 
 
 def rescue(work_tree: Path | git_files.HeldGitCheckout, name: str, *, generated: Sequence[Path] = (),
-           retain_local_refs: bool = False, pass_fds: Sequence[int] = ()) -> RescueResult:
-    """Retain the caller's maker descriptors through every rescue Git command."""
+           retain_local_refs: bool = False, retain_head: bool = False, pass_fds: Sequence[int] = ()) -> RescueResult:
+    """Retain the caller's maker descriptors through every rescue Git command.
+
+    Use retain_head when the caller also deletes the branch of a clean checkout."""
     held = work_tree if isinstance(work_tree, git_files.HeldGitCheckout) else None
     with _rescue_descriptors(pass_fds), _rescue_checkout(held) as paths:
         location = paths.work_tree if paths is not None else work_tree
         assert isinstance(location, Path)
-        return _rescue(location, name, generated=generated, retain_local_refs=retain_local_refs)
+        return _rescue(location, name, generated=generated, retain_local_refs=retain_local_refs, retain_head=retain_head)
 
 
 def _rescue(work_tree: Path, name: str, *, generated: Sequence[Path] = (),
-           retain_local_refs: bool = False) -> RescueResult:
+           retain_local_refs: bool = False, retain_head: bool = False) -> RescueResult:
     """Retain work in the common object store without changing the checkout or its index."""
     work_tree = work_tree.absolute()
     command = ["git", "-C", str(work_tree), "rescue"]
@@ -316,7 +340,7 @@ def _rescue(work_tree: Path, name: str, *, generated: Sequence[Path] = (),
         flagged = any(entry[:1].islower() or entry[:1] == b"S"
                       for entry in _git(work_tree, "ls-files", "-v", "-z").stdout.split(b"\0") if entry)
         refs = _local_ref_tips(work_tree) if retain_local_refs else {}
-        if (not refs and not _status_has_source(work_tree, status, excluded) and not unheld and not operation and not nested_paths
+        if (not refs and not retain_head and not _status_has_source(work_tree, status, excluded) and not unheld and not operation and not nested_paths
                 and not flagged):
             return NothingToSave()
         base = f"refs/rescue/{name}"

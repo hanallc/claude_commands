@@ -504,6 +504,31 @@ class GitRescueTests(unittest.TestCase):
         self.assertEqual((self.slot / "untracked.txt").read_text(), "source work\n")
         self.assertEqual(self.git(self.source, "for-each-ref", "refs/rescue/"), "")
 
+    def test_the_folder_state_changes_with_each_file_that_git_does_not_ignore(self) -> None:
+        _ = self.git(self.slot, "update-index", "--assume-unchanged", "tracked.txt")
+        before = self.index_bytes()
+        states = [git_rescue.folder_state(self.slot)]
+        for name, text in (("tracked.txt", "changed\n"), ("new.txt", "new\n"), ("new.txt", "newer\n")):
+            _ = (self.slot / name).write_text(text)
+            states.append(git_rescue.folder_state(self.slot))
+        (self.slot / "tracked.txt").unlink()
+        states.append(git_rescue.folder_state(self.slot))
+        self.assertEqual(len(set(states)), len(states))
+        self.assertTrue(all(state.startswith(f"{self.base[:12]}-") for state in states))
+        (self.slot / "ignored").mkdir()
+        _ = (self.slot / "ignored/file").write_text("ignored\n")
+        self.assertEqual(git_rescue.folder_state(self.slot), states[-1])
+        self.assertEqual(self.index_bytes(), before)
+        _ = self.git(self.root, "init", "-q", str(self.slot / "inner"))
+        with self.assertRaisesRegex(git_rescue.RescueError, "another Git repository is inside: inner"):
+            _ = git_rescue.folder_state(self.slot)
+
+    def test_retain_head_saves_a_clean_checkout(self) -> None:
+        self.assertIsInstance(git_rescue.rescue(self.slot, "clean"), git_rescue.NothingToSave)
+        result = git_rescue.rescue(self.slot, "clean", retain_head=True)
+        assert isinstance(result, git_rescue.Saved)
+        self.assertEqual(self.git(self.source, "rev-parse", f"{result.ref}^1"), self.base)
+
 
 if __name__ == "__main__":
     _ = unittest.main()

@@ -1,0 +1,293 @@
+"""Test agents retire --discard: a hidden copy of the files, then the removal of exactly the approved files."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import final, override
+from unittest import mock
+
+from scripts.agents import retirement_discard, stop_resume, unit_retirement
+from scripts.agents.shutdown_cli_test_support import (
+    DIRECTOR, RetireUnitFixture, SEAT, git, setUpModule as setUpModule,
+)
+from scripts.lib import conf, git_rescue
+from scripts.lib.conf import UseConfiguredValue
+from scripts.production import staff, unit_move
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.worktree import worktrees
+
+PRODUCER = fixture_runtime_id("discard-producer")
+
+
+@final
+class RetireDiscardTests(RetireUnitFixture):
+    producer_id: str = ""
+    draft: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.producer_id = fixture_member("producer", name="boss", runtime_id=PRODUCER).id
+        self.enterContext(mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": PRODUCER, "CODEX_THREAD_ID": ""}))
+        _ = git(self.checkout, "push", "-q", "origin", "main")
+        self.draft = self.worktree / "work.txt"
+        _ = self.draft.write_text("changed\n", encoding="utf-8")
+        _ = (self.worktree / "new.txt").write_text("new\n", encoding="utf-8")
+
+    def state(self) -> str:
+        return git_rescue.folder_state(self.worktree)
+
+    def ref(self, state: str) -> str:
+        return f"refs/rescue/retired/alpha/{state}"
+
+    def saved(self, state: str, name: str) -> str:
+        return git(self.checkout, "show", f"{self.ref(state)}:{name}")
+
+    def assert_team_stays(self) -> None:
+        self.assertIsNotNone(staff.by_id(self.unit_staff_id))
+        self.assertTrue(self.worktree.is_dir())
+        self.assertEqual(self.stops(), [])
+
+    def assert_team_ended(self) -> None:
+        self.assertIsNone(staff.by_id(self.unit_staff_id))
+        self.assertFalse(self.worktree.exists())
+        self.assertFalse(retirement_discard.second_name(self.worktree).exists())
+        self.assertEqual(git(self.checkout, "branch", "--list", "alpha-branch"), "")
+        self.assertNotIn(self.unit_staff_id, staff.authority_snapshot().retirement_cleanup)
+
+    def before_command(self, words: tuple[str, ...], action: Callable[[], None]) -> None:
+        """Run one action directly before the first Git command that has these words."""
+        original = self.fake_run
+        waiting = [action]
+
+        def run(argv: list[str], cwd: Path | None = None, *,
+                settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> subprocess.CompletedProcess[str]:
+            if waiting and argv[0] == "git" and tuple(argv[3:3 + len(words)]) == words:
+                waiting.pop()()
+            return original(argv, cwd, settings=settings)
+
+        _ = self.enterContext(mock.patch.object(unit_retirement, "retirement_run", run))
+
+    def test_the_refusal_names_the_state_and_the_command_that_ends_the_team(self) -> None:
+        state = self.state()
+        code, output = self.retire()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.splitlines(), [
+            f"refused: uncommitted work in {self.worktree}: work.txt, new.txt",
+            f"State of these files: {state}",
+            "A producer can end the team and keep a hidden copy of the files:",
+            f"agents retire alpha --discard {state}",
+        ])
+        self.assert_team_stays()
+        self.assertEqual(git(self.checkout, "for-each-ref", "refs/rescue"), "")
+
+    def test_the_yes_of_a_producer_saves_the_files_and_ends_the_team(self) -> None:
+        _ = (self.worktree / ".unit.toml").write_text("ignored = true\n", encoding="utf-8")
+        state = self.state()
+        code, output = self.retire("--discard", state)
+        self.assertEqual(code, 0, output)
+        lines = output.splitlines()
+        self.assertRegex(lines[0], f"^Saved the files of alpha on [a-z]+: {re.escape(self.ref(state))}$")
+        self.assertEqual(lines[1], f"One file back: git -C {self.checkout} show {self.ref(state)}:<file> > <new file>"
+                         .replace(f"{Path.home()}/", "~/"))
+        self.assertEqual(lines[-1], "alpha retired")
+        self.assertNotIn("git push", output)
+        self.assert_team_ended()
+        self.assertEqual(self.saved(state, "work.txt"), "changed")
+        self.assertEqual(self.saved(state, "new.txt"), "new")
+        self.assertEqual(self.saved(state, ".unit.toml"), "ignored = true")
+        log = worktrees.discard_log().read_text(encoding="utf-8")
+        self.assertIn(f"retired=alpha state={state} producer=boss ({self.producer_id}) copy={self.ref(state)}", log)
+
+    def test_a_folder_with_only_new_files_is_saved_and_removed(self) -> None:
+        _ = git(self.worktree, "checkout", "--", "work.txt")
+        state = self.state()
+        code, output = self.retire("--discard", state)
+        self.assertEqual(code, 0, output)
+        self.assert_team_ended()
+        self.assertEqual(self.saved(state, "new.txt"), "new")
+
+    def test_a_change_before_the_save_refuses_and_names_the_new_state(self) -> None:
+        old = self.state()
+        _ = self.draft.write_text("later\n", encoding="utf-8")
+        new = self.state()
+        code, output = self.retire("--discard", old)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.splitlines(), [
+            f"refused: the files in {self.worktree} changed after the yes for {old}. Nothing was removed.",
+            "Changed files now: work.txt, new.txt",
+            f"State of these files: {new}",
+            "A producer can approve the new state:",
+            f"agents retire alpha --discard {new}",
+        ])
+        self.assert_team_stays()
+        self.assertEqual(git(self.checkout, "for-each-ref", "refs/rescue"), "")
+
+    def check_late_change(self, state: str) -> None:
+        """The folder stays after a late change, and the yes for the new state ends the team."""
+        code, output = self.retire("--discard", state)
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"refused: the files in {self.worktree} changed after the yes for {state}. Nothing was removed.", output)
+        self.assertNotIn("alpha retired", output)
+        self.assertEqual(self.draft.read_text(encoding="utf-8"), "late\n")
+        self.assertFalse(retirement_discard.second_name(self.worktree).exists())
+        new = self.state()
+        self.assertIn(f"agents retire alpha --discard {new}", output)
+        with self.subTest("the old yes is not good for the new files"):
+            code, output = self.retire(reference="alpha")
+            self.assertIn("changed after the yes", output)
+            self.assertTrue(self.draft.exists())
+        code, output = self.retire("--discard", new, reference="alpha")
+        self.assertEqual(code, 0, output)
+        self.assertIn("alpha retired", output)
+        self.assert_team_ended()
+        self.assertEqual(self.saved(state, "work.txt"), "changed")
+        self.assertEqual(self.saved(new, "work.txt"), "late")
+
+    def write_late(self) -> None:
+        _ = self.draft.write_text("late\n", encoding="utf-8")
+
+    def test_a_change_after_the_sessions_stop_keeps_the_folder(self) -> None:
+        stop = self.stop_session
+
+        def stop_and_write(identity: str, *, deadline: float = 0) -> object:
+            self.write_late()
+            return stop(identity, deadline=deadline)
+
+        with mock.patch.object(stop_resume, "stop", stop_and_write):
+            state = self.state()
+            self.check_late_change(state)
+
+    def test_a_change_directly_before_the_move_returns_the_folder(self) -> None:
+        self.before_command(("worktree", "move"), self.write_late)
+        self.check_late_change(self.state())
+
+    def test_a_program_in_the_moved_folder_returns_the_folder(self) -> None:
+        moved = retirement_discard.second_name(self.worktree)
+
+        def inside(folder: Path) -> list[int]:
+            return [4242] if folder == moved else []
+
+        state = self.state()
+        with mock.patch.object(unit_move, "processes_inside", inside):
+            code, output = self.retire("--discard", state)
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"live processes remain in {self.worktree}", output)
+        self.assertEqual(self.draft.read_text(encoding="utf-8"), "changed\n")
+        self.assertFalse(moved.exists())
+        code, output = self.retire(reference="alpha")
+        self.assertIn("alpha retired", output)
+        self.assert_team_ended()
+
+    def test_a_second_run_after_a_crash_needs_no_second_yes(self) -> None:
+        for words in (("worktree", "move"), ("worktree", "remove"), ("update-ref", "-d")):
+            with self.subTest(words=words):
+                case = self if words == ("worktree", "move") else RetireDiscardTests()
+                if case is not self:
+                    case.setUp()
+                    self.addCleanup(case.doCleanups)
+
+                def crash() -> None:
+                    raise KeyboardInterrupt
+
+                def stay(_unit: unit_retirement.RetiringUnit, *, settings: conf.ConfigRead) -> None:
+                    del settings
+
+                state = case.state()
+                case.before_command(words, crash)
+                with (mock.patch.object(retirement_discard, "return_folder", stay),
+                      case.assertRaises(KeyboardInterrupt)):
+                    _ = case.retire("--discard", state)
+                case.assertEqual(case.saved(state, "work.txt"), "changed")
+                code, output = case.retire(reference="alpha")
+                case.assertEqual(code, 0, output)
+                case.assertNotIn("Saved the files", output)
+                case.assertIn("alpha retired", output)
+                case.assert_team_ended()
+
+    def test_only_a_producer_can_use_the_option(self) -> None:
+        state = self.state()
+        for caller in (DIRECTOR, SEAT, ""):
+            with (self.subTest(caller=caller), mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller})):
+                code, output = self.retire("--discard", state)
+                self.assertNotEqual(code, 0)
+                self.assertIn("only a producer can use --discard", output)
+                self.assert_team_stays()
+        code, output = self.retire("--discard", "yes")
+        self.assertNotEqual(code, 0)
+        self.assertIn("is not a state", output)
+        self.assert_team_stays()
+
+    def commit_work(self) -> str:
+        _ = git(self.worktree, "add", "-A")
+        _ = git(self.worktree, "commit", "-q", "-m", "checkpoint(alpha): not merged")
+        return git(self.worktree, "rev-parse", "HEAD")
+
+    def test_a_head_commit_off_main_is_saved_with_its_history(self) -> None:
+        commit = self.commit_work()
+        state = self.state()
+        code, output = self.retire()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.splitlines()[0], f"refused: unmerged commits on alpha-branch: {commit}")
+        self.assertEqual(output.splitlines()[-1], f"agents retire alpha --discard {state}")
+        code, output = self.retire("--discard", state)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("git push", output)
+        self.assert_team_ended()
+        self.assertEqual(git(self.checkout, "merge-base", commit, self.ref(state)), commit)
+        self.assertEqual(self.saved(state, "work.txt"), "changed")
+
+    def test_a_commit_of_the_origin_branch_that_the_folder_does_not_have_still_refuses(self) -> None:
+        base = git(self.worktree, "rev-parse", "HEAD")
+        _ = git(self.worktree, "add", "work.txt")
+        other = git(self.worktree, "commit-tree", "-p", base, "-m", "Other work", git(self.worktree, "write-tree"))
+        _ = git(self.worktree, "reset", "-q")
+        _ = git(self.worktree, "push", "-q", "origin", f"{other}:refs/heads/alpha-branch")
+        code, output = self.retire("--discard", self.state())
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"refused: unmerged commits on alpha-branch: {other}", output)
+        self.assertNotIn("--discard", output)
+        self.assert_team_stays()
+
+    def test_a_folder_with_another_repository_is_refused(self) -> None:
+        _ = git(self.root, "init", "-q", str(self.worktree / "inner"))
+        code, output = self.retire()
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("--discard", output)
+        code, output = self.retire("--discard", "0" * 12 + "-" + "0" * 12)
+        self.assertEqual(code, 1, output)
+        self.assertIn("another Git repository is inside: inner", output)
+        self.assert_team_stays()
+
+    def test_a_failed_save_leaves_the_team_unchanged(self) -> None:
+        with mock.patch.object(git_rescue, "rescue", side_effect=git_rescue.RescueError(("git",), "disk is full")):
+            code, output = self.retire("--discard", self.state())
+        self.assertEqual(code, 1, output)
+        self.assertIn("disk is full", output)
+        self.assert_team_stays()
+
+    def test_a_team_on_the_other_machine_uses_the_same_command(self) -> None:
+        _ = self.move_to_other_machine()
+        state = self.state()
+        code, output = self.retire()
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"agents retire alpha --discard {state}", output)
+        code, output = self.retire("--discard", "0" * 12 + "-" + "0" * 12)
+        self.assertEqual(code, 1, output)
+        self.assertIn("changed after the yes", output)
+        self.assert_team_stays()
+        code, output = self.retire("--discard", state)
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"Saved the files of alpha on mac: {self.ref(state)}", output)
+        self.assertIn(f"One file back: ssh mac 'git -C {self.checkout} show {self.ref(state)}:<file>' > <new file>"
+                      .replace(f"{Path.home()}/", "~/"), output)
+        self.assertIn("alpha retired", output)
+        self.assert_team_ended()
+
+    def test_a_late_change_on_the_other_machine_takes_a_new_yes(self) -> None:
+        _ = self.move_to_other_machine()
+        self.before_command(("worktree", "move"), self.write_late)
+        self.check_late_change(self.state())
