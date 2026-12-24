@@ -2098,6 +2098,14 @@ def same_destination(row: LineItem, production: str, branch: str) -> bool:
     return row.get("branch") == branch and _same_unit(row.get("destination", ""), production)
 
 
+def queued_commits(production: str, branch: str) -> frozenset[str]:
+    """The commit of each row in the line for one destination and branch, also of a row that a group claims."""
+    items = read_items()
+    if isinstance(items, NoLine):
+        return frozenset()
+    return frozenset(commit for row in items if same_destination(row, production, branch) for commit in row["commits"])
+
+
 def open_order(items: list[LineItem], production: str, branch: str) -> LineItem | None:
     """The next order of a place: a bypass before Merge first, and an open claim before a row of the same kind."""
     first = None

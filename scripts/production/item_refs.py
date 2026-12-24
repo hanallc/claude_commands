@@ -194,3 +194,10 @@ def resolve_items(phase: str, messages: Sequence[str], subjects: Sequence[str], 
                 raise ItemConflict(f"{commit[:10]} names {', '.join(named)}, but --list-item is {list_item}; "
                                    + "send it again with one item")
     return inferred or ((list_item,) if list_item else ())
+
+
+def item_commits(item: str, commits: Sequence[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    """The (hash, subject, message) commits of one item: those that name it, else those that name no item, else all."""
+    named = [(commit, resolve_items("", [commit[2]], [commit[1]])) for commit in commits]
+    return ([commit for commit, items in named if item in items]
+            or [commit for commit, items in named if not items] or list(commits))

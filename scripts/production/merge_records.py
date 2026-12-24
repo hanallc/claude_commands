@@ -33,7 +33,7 @@ from scripts.production.delivery_store import NoVisibleChange as NoVisibleChange
 from scripts.production.delivery_store import load, planned as planned_records, record_path, records_for_merge, save
 from scripts.production.delivery_store import records as records
 from scripts.production.item_refs import phase_item as phase_item
-from scripts.production.item_refs import ItemConflict, explicit_work_items
+from scripts.production.item_refs import ItemConflict, explicit_work_items, item_commits
 from scripts.production.item_refs import resolve_items as resolve_items
 
 PUBLISHED = "origin/main"
@@ -96,17 +96,20 @@ def _main_inputs(repo: Path, merge: str) -> tuple[str, ...]:
     path = {line.split()[0] for line in lines}
     side = {parent for line in lines for parent in line.split()[1:]} - path - {merge}
     # Main can move to this merge by fast-forward, so a fast track can reach main only through it.
-    # Its own record names it, and so does the record of each other merge.
-    side.update(record.merge for record in records() if record.merge != merge and _resolves(repo, record.merge))
+    # Its own record names it, and so does the record of each other merge. A later merge holds this one, so it cuts nothing.
+    side.update(record.merge for record in records()
+                if record.merge != merge and record.merge not in path and _resolves(repo, record.merge))
     return tuple(sorted(side))
 
 
-def _commits(repo: Path, source: str, base: str, merge: str = "") -> list[tuple[str, str, str]]:
+def _commits(repo: Path, source: str, base: str, merge: str = "",
+             joined: Sequence[str] = ()) -> list[tuple[str, str, str]]:
     """The incoming commits as (hash, subject, message), oldest first, without work that main got on its own.
 
     A unit branch that merged a newer main carries that main's commits; they belong to other deliveries.
+    joined names other commits whose history belongs to other deliveries.
     """
-    excluded = (f"^{ref}" for ref in _main_inputs(repo, merge))
+    excluded = (f"^{ref}" for ref in (*_main_inputs(repo, merge), *joined))
     log = _git(repo, "log", "--reverse", "--no-merges", "--format=%x1e%H%x1f%s%x1f%B", source, f"^{base}", *excluded, "--")
     rows: list[tuple[str, str, str]] = []
     for entry in log.split("\x1e")[1:]:
@@ -208,6 +211,29 @@ def delivery_items(repo: Path, kind: DeliveryKind, source: str, base: str, *, ph
     return _require_listed(kind, source, items)
 
 
+def _named_by(subject: str, message: str) -> tuple[str, ...]:
+    """The List items that one commit names."""
+    return resolve_items("", [message], [subject])
+
+
+def own_items(repo: Path, source: str, base: str, items: Sequence[str], *, merge: str = "",
+              list_item: str | None = None, queued: Iterable[str] = ()) -> tuple[str, ...]:
+    """The saved items of a row that its own work names, for a delivery of source onto base.
+
+    The line saves the items of a row at add, when a joined commit can still be off main. A joined commit that
+    base has, or that has its own row in the line (queued), gives its items to its own delivery. The request
+    item always stays. When the own work names no saved item, every saved item stays.
+    """
+    if len(items) < 2:
+        return tuple(items)
+    source = _git(repo, "rev-parse", "--verify", f"{source}^{{commit}}").strip()
+    joined = tuple(commit for commit in dict.fromkeys(queued) if commit != source
+                   and _step("-C", str(repo), "merge-base", "--is-ancestor", commit, source).returncode == 0)
+    named = {item for _, subject, message in _commits(repo, source, base, merge, joined)
+             for item in _named_by(subject, message)}
+    return tuple(item for item in items if item in named or item == list_item) or tuple(items)
+
+
 @dataclass(frozen=True)
 class _Planned:
     records: tuple[DeliveryRecord, ...]
@@ -238,11 +264,15 @@ def _plan_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge
         return _Planned(tuple(kept.values()), incoming, ())
     _ = _require_listed(kind, source, missing)
     made = datetime.now(UTC).isoformat(timespec="seconds")
-    hidden = _no_visible(messages)
-    unsaved = tuple(DeliveryRecord(source, item, kind, merge, branch, tuple((sha, line) for sha, line, _ in incoming),
-                                   _review_lines(messages), _confirmed(source, item, hidden), made, str(repo.resolve()))
-                    for item in missing)
-    return _Planned((*kept.values(), *unsaved), incoming, unsaved)
+    all_hidden = _no_visible(messages) is not None
+    unsaved: list[DeliveryRecord] = []
+    for item in missing:
+        # The reason on the row of an item comes from the commits of that item.
+        own = [message for _, _, message in item_commits(item, incoming)]
+        hidden = _no_visible(own) if all_hidden else None
+        unsaved.append(DeliveryRecord(source, item, kind, merge, branch, tuple((sha, line) for sha, line, _ in incoming),
+                                      _review_lines(messages), _confirmed(source, item, hidden), made, str(repo.resolve())))
+    return _Planned((*kept.values(), *unsaved), incoming, tuple(unsaved))
 
 
 def record_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge: str, branch: str, *,
@@ -611,7 +641,7 @@ def _backfill_one(repo: Path, delivery: Delivery) -> Backfill:
     foreign: list[str] = []
     fast_tracks: list[str] = []
     for sha, subject, message in planned.incoming:
-        own = resolve_items("", [message], [subject])
+        own = _named_by(subject, message)
         if own and not items.intersection(own):
             foreign.append(sha)
         # A fast track is flagged inside another delivery; its own delivery is no surprise.

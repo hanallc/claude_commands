@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 from scripts.build_queue import admission_client, admission_protocol, admission_records, ci_cargo_front, placement
 from scripts.copies import copies
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
-from scripts.production import delivery_store, merge_bisect, merge_checkpoint
+from scripts.production import delivery_store, land_queue, merge_bisect, merge_checkpoint
 from scripts.berth import work_name
 from scripts.direct import phase_reservation, recorder_state
 from scripts.worktree import finished_worktrees, worktrees
@@ -905,6 +905,38 @@ class MergeCheckpointTests(CheckpointMergeFixture):
         request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
             line, "test", "example", "")._replace(items=("L6",))
         return request, merge_checkpoint.merge(request, save_delivery=False)
+
+    def test_the_merge_and_its_records_leave_out_the_items_of_a_joined_row(self) -> None:
+        """A joined commit with its own row in the line gives its items to that row, also after the row leaves the line."""
+        fixture_list_items(self.env, 5, 6)
+        commits: list[str] = []
+        for name, item in (("joined", "L5"), ("own", "L6")):
+            self.write(self.unit, f"src/{name}.txt", f"{name} work\n")
+            _ = self.git("add", f"src/{name}.txt", cwd=self.unit)
+            _ = self.git("commit", "-m", f"{name} work\n\nChange-Review-Item: {item}", cwd=self.unit, fixture_trailer=False)
+            commits.append(self.git("rev-parse", "HEAD", cwd=self.unit))
+        joined, commit = commits
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+        line = shlex.join(("alpha", "2", commit, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers the work.", "--list-item", "L6"))
+        with mock.patch.dict(os.environ, {**self.env, "GATE_STATE_DIR": str(self.root / "line")}, clear=True):
+            _ = self.git("fetch", "-q", "origin", "alpha-branch")
+            request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+                line, "test", "example", "")._replace(items=("L5", "L6"))
+            production = request.production
+            land_queue.line_path().parent.mkdir(parents=True, exist_ok=True)
+            _ = land_queue.line_path().write_text(json.dumps([
+                {"label": label, "batch": "", "commits": [row], "added": STARTED,
+                 "destination": production.name, "branch": production.merge_branch}
+                for label, row in (("joined row", joined), ("own row", commit))]))
+            head = merge_checkpoint.merge(request, save_delivery=False)
+            _ = land_queue.line_path().write_text("[]")
+            merge_checkpoint.record_resumed_merge(request, head)
+            records = delivery_store.records_for_merge(head)
+        message = self.git("show", "-s", "--format=%B", head)
+        self.assertIn("Change-Review-Item: L6", message)
+        self.assertNotIn("Change-Review-Item: L5", message)
+        self.assertEqual([record.item for record in records], ["L6"])
 
     def test_the_publication_records_the_items_that_its_group_saved(self) -> None:
         with mock.patch.dict(os.environ, self.env, clear=True):
