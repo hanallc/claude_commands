@@ -3899,8 +3899,9 @@ def render_closed_review_updates(root: Path, members: staff.StaffSnapshot, *,
     sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
     changes = review_page.read_linked_changes(root, {key for summary, _, _ in rows for key in summary.reviews},
                                              members, zone=user_zone(), sources=sources)
-    shown = [tuple(key for key in keys if key not in _linked_changes(summary.keeper, summary, changes).keys)
-             for summary, keys, _ in rows]
+    linked = [_linked_changes(summary.keeper, summary, changes).keys for summary, _, _ in rows]
+    shown = [tuple(key for key in keys if key not in changed)
+             for (_, keys, _), changed in zip(rows, linked, strict=True)]
     reviews_by_row = requested_review_rows(root, members, LinkedReviewRead.FROM_DISK,
                                           (review_page.ListReviewKeys(frozenset(), frozenset(keys)) for keys in shown),
                                           disk_cache=disk_cache, sources=sources)
