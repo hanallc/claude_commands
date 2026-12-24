@@ -1877,14 +1877,20 @@ window.fixtureRefreshList=async()=>{
  const thumb=(number,action)=>change(number).querySelector('[data-change-verdict="'+action+'"]');
  const heading=()=>document.querySelector('.list-changes>h3').textContent;
  const state=()=>row(1).dataset.state;
+ // Each condition has a name, so a timeout shows the ones that stayed false.
+ const readyAll=(conditions,label,pending)=>{
+  const open=()=>Object.keys(conditions).filter(name=>!conditions[name]());
+  return ready(()=>!open().length,()=>label+' without '+open().join(' and '),pending);
+ };
  const ready=async(condition,label,pending=window.fixturePendingChange)=>{
+  const words=()=>typeof label==='function' ? label() : label;
   // A verdict shows at the press, so a wait for the saved result starts after the change finishes.
   if(pending){
    await new Promise(resolve=>pending.addEventListener('fixture-change-finished',resolve,{once:true}));
-   if(!condition()) throw new Error('The change finished without '+label+'.');
+   if(!condition()) throw new Error('The change finished without '+words()+'.');
   }
   if(condition()) return;
-  await until(condition,new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000)));
+  await until(condition,new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+words()),8000)));
  };
  const press=(number,action,text)=>{
   const control=button(number,action);

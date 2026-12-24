@@ -2649,10 +2649,8 @@ class ReviewSnapshotCache:
         return record_store.stable_list_read(self._read_stores)
 
     def _read_stores(self) -> ReviewSnapshot:
-        try:
-            prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
-        except record_store.ReviewSourceRevisionChanged:
-            prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
+        prepared = record_store.read_again_after_change(
+            lambda: prepare_review_questions(self.root, question_queue=self.question_queue))
         return build_snapshot(self.root, prepared=prepared)
 
     def _rebuild(self, snapshot: ReviewSnapshot | SnapshotUnavailable, moved: Mapping[Path, FileStamp], *,
