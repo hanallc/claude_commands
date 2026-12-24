@@ -8541,8 +8541,8 @@ class StopResumeTests(unittest.TestCase):
                     continue
                 push.assert_not_called()
                 message.assert_called_once()
-                address, _sender, text = cast(tuple[str, str, str], message.call_args.args)
-                self.assertEqual(address, f"staff:{holder.id}")
+                address, sender, text = cast(tuple[str, str, str], message.call_args.args)
+                self.assertEqual((address, sender), (f"staff:{holder.id}", "accounts"))
                 self.assertIn("alpha did not start on claude3.", text)
                 self.assertEqual(empty.until in text, quota is empty)
 
@@ -8559,8 +8559,18 @@ class StopResumeTests(unittest.TestCase):
               redirect_stderr(io.StringIO()) as errors):
             self.assertFalse(stop_resume.send_restart_failure(identity, notice))
             self.assertTrue(stop_resume.send_restart_failure(identity, notice))
-        self.assertIn("alpha: could not send the test restart notice: refused", errors.getvalue())
+        self.assertIn("accounts: could not send the test session notice: refused", errors.getvalue())
         self.assertEqual(message.call_count, 2)
+        push.assert_not_called()
+
+    def test_a_removed_test_session_keeps_its_route_by_name(self) -> None:
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="first",
+                                                        session="i1716-gone", reference="i1716-gone")
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((duty_holder_fixture(staff.Duty.ACCOUNT_FAULTS),))),
+              patch.object(stop_resume, "_send_move_push") as push,
+              patch.object(unrouted_alert, "send_message") as message):
+            self.assertTrue(stop_resume.send_restart_failure("removed-session", notice))
+        message.assert_called_once()
         push.assert_not_called()
 
     def test_failed_restart_can_send_again_after_a_confirmed_stay(self) -> None:
@@ -11125,6 +11135,33 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(results, [stop_resume.ResumePending(session, "claude4", "fixture start failed")])
         self.assertEqual([request.member.reference for request in moves.pending_move_requests()], [session])
         send.assert_called_once()
+
+    def test_a_pending_move_of_a_test_session_tells_the_producer_and_not_the_phone(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.ACCOUNT_FAULTS)
+        kinds: tuple[tuple[staff.Kind, str], ...] = (("showrunner", "real"), ("test_showrunner", "i1716-trial"))
+        rows = tuple(staff.StaffRow(staff.StaffId(name), kind, name, staff.StaffRoot(), current_session=staff.StaffId(name))
+                     for kind, name in kinds)
+        record = staff.StaffSnapshot((*rows, holder))
+
+        def fail(identity: str, **_options: object) -> stop_resume.ResumeFailed:
+            return stop_resume.ResumeFailed(identity, "fixture start failed")
+
+        with (patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(staff, "snapshot", return_value=record),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "_stop", side_effect=stop_resume.NotRunning),
+              patch.object(stop_resume, "resume", side_effect=fail),
+              patch.object(stop_resume, "_send_move_push", return_value=True) as push,
+              patch.object(unrouted_alert, "send_message") as message):
+            _ = stop_resume.move_sessions([row.name for row in rows], "claude4", why="move")
+        alert = cast(RenderedPush, push.call_args.args[0])
+        push.assert_called_once()
+        self.assertIn(": real.", alert.message)
+        self.assertNotIn("i1716-trial", alert.message)
+        message.assert_called_once()
+        address, sender, text = cast(tuple[str, str, str], message.call_args.args)
+        self.assertEqual((address, sender), (f"staff:{holder.id}", "accounts"))
+        self.assertIn("did not finish their move to claude4: i1716-trial.", text)
 
     def test_a_move_by_hand_takes_a_busy_row_when_its_operation_ends(self) -> None:
         busy = staff.StaffId("busy")
