@@ -1870,9 +1870,29 @@ class ListPageTests(ListPageFixture):
  document.querySelector('#filter-show-needs-me').click();
  // The fixture has no action list. Keep the read failure out, so only the notice can show the section.
  Object.defineProperty(section.querySelector('[data-for-you-unavailable]'),'hidden',{get:()=>true,set(){}});
- for(const [answer,unconfirmed] of [['go',true],['no',false]]){
+ const until=async ready=>{
+  const deadline=performance.now()+8000;
+  while(!ready()){
+   if(performance.now()>=deadline) throw new Error('The rows did not refresh.');
+   await turn();
+  }
+ };
+ // Count the refreshes of the rows and the replies that the page read. The save outbox has no part in a status read.
+ let refreshes=0,reads=0;
+ const send=window.fetch,json=Response.prototype.json;
+ window.fetch=(path,options)=>{
+  if(path===section.dataset.stopsPath && options?.method!=='POST') refreshes++;
+  return send(path,options);
+ };
+ Response.prototype.json=function(){
+  const value=json.call(this),read=()=>{reads++;};
+  value.then(read,read);
+  return value;
+ };
+ const refresh=()=>dispatchEvent(new MessageEvent('message',{origin:location.origin,data:'for-you-completed'}));
+ for(const [answer,unconfirmed,end] of [['go',true,'other message'],['no',false,'delivered'],['no',false,'refused']]){
   const next=card.cloneNode(true);
-  next.dataset.action+='/'+answer;
+  next.dataset.action+='/'+answer+'/'+end;
   cards.replaceChildren(next);
   notice.hidden=true;
   next.querySelector('[data-go-box-form="'+answer+'"] button').click();
@@ -1889,6 +1909,43 @@ class ListPageTests(ListPageFixture):
   check(notice.checkVisibility() && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
   check(notice.textContent.includes('The server sends it again until it arrives.')===!unconfirmed,
    answer+' explains retries only for a failed send');
+  const failure=notice.textContent;
+  // A refresh reads the result again, because the server can deliver the answer later.
+  const press=JSON.stringify(saveOutbox.lastPress());
+  const readAgain=async result=>{
+   const count=requests.length;
+   await until(()=>{refresh();return requests.length>count;});
+   check(requests.length===count+1 && requests.at(-1).get('delivery-mode')==='status',answer+' only reads the result again');
+   check(JSON.stringify(saveOutbox.lastPress())===press,answer+' makes no press from a status read');
+   if(end==='other message' && result.words_delivery==='delivered') notice.textContent=other;
+   const before=reads;
+   finishPost(result);
+   await until(()=>reads>before);
+   await turn();
+   replies=results=0;
+  };
+  const other='Could not clear the request. Try again.';
+  await readAgain({words_delivery:'failed',send_failure:'The team did not receive No.'});
+  check(notice.checkVisibility() && notice.textContent===failure,answer+' keeps the failure before the delivery');
+  await readAgain(end==='refused' ? {status:400,reason:'This item is gone.'} : {words_delivery:'delivered'});
+  if(end==='delivered') check(notice.hidden && section.hidden,'A later delivery removes the failure');
+  else check(notice.checkVisibility() && notice.textContent===(end==='refused' ? failure : other),end+' keeps the text');
+  const count=requests.length,before=refreshes;
+  await until(()=>{refresh();return refreshes>before;});
+  check(requests.length===count,end+' ends the status reads');
+ }
+ for(const answer of ['go','no']){
+  const next=card.cloneNode(true);
+  next.dataset.action+='/'+answer+'/refused status';
+  cards.replaceChildren(next);
+  notice.hidden=true;
+  next.querySelector('[data-go-box-form="'+answer+'"] button').click();
+  finishPost({delivery:'check'});
+  await flush();
+  finishPost({status:400,reason:'The List token does not match this page.'});
+  await flush();
+  check(notice.checkVisibility() && notice.textContent.startsWith('The sender has not confirmed delivery.'),
+   answer+' reports a refused read of its result');
  }
 """.replace("ROW_MARKUP", json.dumps(row)), add_item=False)
 

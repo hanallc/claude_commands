@@ -13,9 +13,9 @@ import threading
 import time
 import unittest
 import unittest.mock as mock
+from collections.abc import Generator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from collections.abc import Mapping
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -3412,6 +3412,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertIsInstance(outcome, change_page.FailedDelivery)
         return item
 
+    def fail_message(self, item: list_records.ListItem, notice: list_records.PageFeedback) -> None:
+        """Save one more message for the item, and let its first send fail."""
+        saved = the_list.save_feedback(MORTY.id, item.id, notice)
+        with (patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            outcome = list_page.deliver_with_outcome(list_page.ListFeedbackDelivery(MORTY.id, item.id, saved.request))
+        self.assertIsInstance(outcome, change_page.FailedDelivery)
+
     def check_pending_retry(self, kind: str, label: str) -> None:
         """Fail one Retry, load the page during a second Retry, and check the texts from each press to the end."""
         pending, sent, missing = "Saved. Delivery is pending.", "Sent the saved words.", "Not sent to "
@@ -3467,6 +3475,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     _ = self.studio_evaluate(f"{retry}.click()")
                     self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
                     self.assertEqual(self.studio_evaluate("globalThis.bothTexts"), 0)
+                    # The row of a closed card also hides the old failure after a page load.
+                    self.open_studio_review_fixture(origin, show)
+                    self.studio_wait(f"{row}?.getClientRects().length && !{shows(json.dumps(missing))}")
+                    self.assertIs(self.studio_evaluate(f"recordIsOpen({row})"), False)
                     open_item(origin)
                     self.studio_wait(f"{shows(json.dumps(pending))} && !{shows(json.dumps(missing))} && !{retry}")
                     _ = self.studio_evaluate("watchTexts()")
@@ -3488,7 +3500,81 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.check_pending_retry("answer", "Retry answer delivery")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_retry_keeps_the_name_that_a_message_without_words_misses(self) -> None:
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            item = self.failed_words("works", "The menu shows the choice again.")
+            self.fail_message(item, list_records.PageFeedback(uuid4().hex, "Check the menu.", recipient=OWNER.id))
+            row = f"""document.querySelector('[data-number="{item.number}"]')"""
+            retry = f"recordDetails({row})?.querySelector('[data-action-words-retries] button')"
+            missing = f"document.body.innerText.includes({json.dumps(f'Not sent to {OWNER.name}.')})"
+            with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  self.studio_review_server() as origin):
+                self.open_studio_review_fixture(origin, "?show=closed")
+                self.studio_wait(f"Boolean({row}?.getClientRects().length)")
+                _ = self.studio_evaluate(f"recordIsOpen({row}) || {row}.querySelector('.list-toggle').click()")
+                self.studio_wait(f"Boolean({retry})")
+                self.assertIs(self.studio_evaluate(f"({retry}.click(),{missing})"), True)
+                self.studio_wait("document.body.innerText.includes('Sent the saved words.')")
+                self.assertIs(self.studio_evaluate(missing), True)
+
+    def test_a_preview_keeps_the_name_that_a_message_without_a_button_misses(self) -> None:
+        root = self.root / "reviews"
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            item = self.failed_words("works", "The menu shows the choice again.")
+            fields = {key: [value] for key, value in self.fields(item, "read").items()}
+            # A Retry button can send the first message. No button can send the second one.
+            for request, kept in ((uuid4().hex, None), (f"later-words-{uuid4().hex * 2}", (OWNER.name,))):
+                with self.subTest(request=request):
+                    self.fail_message(item, list_records.PageFeedback(
+                        request, "Check the menu.", action="action-words", recipient=OWNER.id, carries_action_words=True))
+                    previews = [retry["preview"] for retry in list_page.saved_words_retries(root, root, fields)]
+                    self.assertEqual([(preview.get("failed"), preview.get("still_missing")) for preview in previews],
+                                     [((OWNER.name,), kept)] * 2)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_page_load_during_a_retry_keeps_the_name_that_other_words_miss(self) -> None:
+        send: Future[None] = Future()
+        entered = threading.Event()
+
+        def hold(*_args: object, **_options: object) -> None:
+            entered.set()
+            send.result(TEST_HANG_GUARD_SECS)
+
+        script = list_page.SCRIPT.removesuffix("})();") + "Object.assign(window,{latestActionWordsChecks});})();"
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            item = self.failed_words("works", "The menu shows the choice again.")
+            self.fail_message(item, list_records.PageFeedback(
+                uuid4().hex, "Check the menu.", action="action-words", recipient=OWNER.id, carries_action_words=True))
+            row = f"""document.querySelector('[data-number="{item.number}"]')"""
+            retry = f"recordDetails({row})?.querySelector('[data-action-words-retries] button')"
+            missing = f"{row}.innerText.includes({json.dumps(f'Not sent to {OWNER.name}.')})"
+            with (patch.object(list_page, "SCRIPT", script), patch.object(change_page, "send_to_staff", side_effect=hold),
+                  self.studio_review_server() as origin):
+                try:
+                    self.open_studio_review_fixture(origin, "?show=closed")
+                    self.studio_wait(f"Boolean({row}?.getClientRects().length)")
+                    _ = self.studio_evaluate(f"recordIsOpen({row}) || {row}.querySelector('.list-toggle').click()")
+                    self.studio_wait(f"Boolean({retry})")
+                    _ = self.studio_evaluate(f"{retry}.click()")
+                    self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                    self.open_studio_review_fixture(origin, "?show=closed")
+                    self.studio_wait("latestActionWordsChecks.size")
+                    self.assertIs(self.studio_evaluate(f"recordIsOpen({row})"), False)
+                    self.assertIs(self.studio_evaluate(missing), True)
+                finally:
+                    send.set_result(None)
+                self.studio_wait("!latestActionWordsChecks.size")
+                self.assertIs(self.studio_evaluate(missing), True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_refresh_during_the_first_send_keeps_the_end_of_the_answer(self) -> None:
+        self.check_refresh_during_the_first_send(late_reply=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_first_reply_after_the_refresh_keeps_the_end_of_the_answer(self) -> None:
+        self.check_refresh_during_the_first_send(late_reply=True)
+
+    def check_refresh_during_the_first_send(self, *, late_reply: bool) -> None:
         item = self.add("Fix the menu", item_type=list_records.ItemType.BUG)
         _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id,
                              what="Check the totals.", why="The report needs a check.", config=False,
@@ -3498,6 +3584,18 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         entered = threading.Event()
         deliveries: list[str] = []
         read_retries = list_page.saved_words_retries
+        item_delivery = serve.ReviewLinksServer.item_delivery
+        saved, replied = threading.Event(), threading.Event()
+        if not late_reply:
+            replied.set()
+
+        @contextmanager
+        def delivery(server: serve.ReviewLinksServer, pending: bool,
+                     subject: serve.SendSubject | None = None) -> Generator[str]:
+            with item_delivery(server, pending, subject) as check:
+                saved.set()
+                self.assertTrue(replied.wait(TEST_HANG_GUARD_SECS))
+                yield check
 
         def hold(*_args: object, **_options: object) -> None:
             entered.set()
@@ -3514,11 +3612,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         field = f"{details}?.querySelector('[data-feedback-form] textarea[name=words]')"
         retry = f"{details}?.querySelector('[data-action-words-retries] button')"
         script = (list_page.SCRIPT.removesuffix("})();")
-                  + "Object.assign(window,{refresh,readingSavedWords,latestActionWordsChecks});})();")
+                  + "Object.assign(window,{refresh,readingSavedWords,latestActionWordsChecks,"
+                  + "readListDetail,restoreSavedWordsRetries});})();")
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}),
               patch.object(list_page, "SCRIPT", script),
               patch.object(change_page, "send_to_staff", side_effect=hold),
               patch.object(list_page, "saved_words_retries", side_effect=retries),
+              patch.object(serve.ReviewLinksServer, "item_delivery", delivery),
               self.studio_review_server() as origin):
             try:
                 self.open_studio_review_fixture(origin, "?show=all")
@@ -3528,6 +3628,18 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 _ = self.studio_evaluate(f"""Object.assign({field},{{value:'The menu shows the choice again.'}});
 {field}.dispatchEvent(new Event('input'));
 {details}.querySelector('[data-ask] button[value="Undo"]').click()""")
+                self.assertTrue(saved.wait(TEST_HANG_GUARD_SECS))
+                if late_reply:
+                    # The page reads the running send before the reply of its own press.
+                    _ = self.studio_evaluate(f"""(async()=>{{
+ const detail=document.createElement('template');
+ detail.innerHTML=await readListDetail({row}.dataset.key,'after the press');
+ await restoreSavedWordsRetries({row},detail.content.querySelector('[data-saved-words-retries]'));
+ [globalThis.restoredCheck]=latestActionWordsChecks.values();
+}})()""")
+                    self.assertIs(self.studio_evaluate("Boolean(restoredCheck)"), True)
+                    replied.set()
+                    self.studio_wait("latestActionWordsChecks.size && !new Set(latestActionWordsChecks.values()).has(restoredCheck)")
                 self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
                 _ = self.studio_evaluate("""(async()=>{
  const wait=()=>new Promise(resolve=>setTimeout(resolve,25));
@@ -3537,7 +3649,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.studio_wait(f"Boolean({field}) && !readingSavedWords.size")
                 self.assertTrue(any(deliveries), "The refresh did not read the running send.")
                 self.assertIs(self.studio_evaluate(f"Boolean({retry})"), False)
+                if late_reply:
+                    self.studio_wait(f"{details}.innerText.includes('Saved. Delivery is pending.')")
             finally:
+                replied.set()
                 send.set_result(None)
             self.studio_wait("!latestActionWordsChecks.size")
             self.studio_wait(f"{row}.innerText.includes('You answered Undo.') && !{field}.value && !{retry}")

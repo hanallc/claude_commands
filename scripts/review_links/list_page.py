@@ -1482,6 +1482,17 @@ def unconfirmed_list_words(item: list_records.ListItem) -> Iterable[tuple[str, l
             yield notice.request.removesuffix("-words"), notice
 
 
+def list_words_with_retry(item: list_records.ListItem
+                          ) -> Iterable[tuple[str, ListFormRequestPrefix, list_records.PageFeedback]]:
+    """Find the unconfirmed words that get a Retry button. A request that no List form made gets none."""
+    for request, notice in unconfirmed_list_words(item):
+        try:
+            prefix, _ = ListFormRequestPrefix.parse(request)
+        except question_record.AnswerRefused:
+            continue
+        yield request, prefix, notice
+
+
 def saved_words_retry_source(entry: ListRecord, secret: str) -> str:
     """Let the card find saved words without reading Go records for every row."""
     item = entry.item
@@ -5184,6 +5195,8 @@ class WordsRetryPreview(TypedDict):
     words: str
     recipients: tuple[str, ...]
     failed: NotRequired[tuple[str, ...]]
+    still_missing: NotRequired[tuple[str, ...]]
+    """The failed people that a message without a Retry button also misses. A Retry keeps their names."""
 
 
 class GoWordsRetryPreview(WordsRetryPreview):
@@ -5207,7 +5220,7 @@ def words_preview_members() -> staff.StaffSnapshot:
 
 
 def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
-                       members: staff.StaffSnapshot, missing: Mapping[staff.StaffId, str]) -> WordsRetryPreview:
+                       members: staff.StaffSnapshot, item: list_records.ListItem) -> WordsRetryPreview:
     words = notice.words.partition(new_item_dialog.ACTION_WORDS_HEADING)[2]
     if notice.action == "action-words" and not words:
         words = notice.form_words
@@ -5222,8 +5235,17 @@ def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
                        for recipient in notice.remaining_recipients(keeper))
     preview = WordsRetryPreview(words=words, recipients=recipients)
     if missed := notice.failed_recipients:
-        preview["failed"] = tuple(recipient_name(person, members, names.get(person, staff.NAME_UNAVAILABLE))
-                                  for person in missed if person in missing)
+        notices = the_list.feedback_requests(item)
+        missing = notice_failures(notices.values())
+        failed = {person: recipient_name(person, members, names.get(person, staff.NAME_UNAVAILABLE))
+                  for person in missed if person in missing}
+        preview["failed"] = tuple(failed.values())
+        # Find the names that stay after the words of each Retry button arrive.
+        arrived = {other.request: replace(other, confirmed_recipients=other.confirmed_recipients + other.failed_recipients,
+                                          failed_recipients=()) for _, _, other in list_words_with_retry(item)}
+        still_missing = notice_failures({**notices, **arrived}.values())
+        if kept := tuple(name for person, name in failed.items() if person in still_missing):
+            preview["still_missing"] = kept
     return preview
 
 
@@ -5359,7 +5381,7 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]],
                         sends: Mapping[str, str] | None = None) -> SavedWordsRetries:
     """Return signed retries for the saved words on one List item.
 
-    `sends` has the delivery key of each send that runs now, by its request.
+    `sends` has the delivery key of each send that runs now, by its request. None means that the caller knows no running send.
     """
     sends = sends or {}
     if not {"keeper", "id", "request", "token"} <= fields.keys() or any(len(values) != 1 for values in fields.values()):
@@ -5372,17 +5394,13 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]],
     lost: list[str] = []
     complete = True
     missing = notice_failures(the_list.feedback_requests(item).values())
-    for request, notice in unconfirmed_list_words(item):
-        try:
-            prefix, _ = ListFormRequestPrefix.parse(request)
-        except question_record.AnswerRefused:
-            continue
+    for request, prefix, notice in list_words_with_retry(item):
         token = signed_token(secret, keeper, identity, prefix.format())
         kind = "priority" if isinstance(notice.priority, list_records.PriorityWordsRequest) else "list"
         if notice.typed_words and notice.action == "tell":
             kind = "tell"
         retry = SavedWordsRetry(kind=kind, fields=dict(keeper=keeper, id=identity, request=request, token=token),
-                                preview=list_words_preview(keeper, notice, members, missing))
+                                preview=list_words_preview(keeper, notice, members, item))
         if request in sends:
             retry["delivery"] = sends[request]
         retries.append(retry)
@@ -6192,7 +6210,9 @@ def forward_to_producer(producer: staff.StaffId, text: str, key: str, members: s
             if failure.recipient in left else failure for failure in failures], ()
 
 
-def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
+def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool = False,
+                         wait: bool = False) -> change_page.DeliveryOutcome:
+    """Send a saved notice. With `wait`, a call for one notice that another thread sends returns after that send ends."""
     if isinstance(submission, PlanApprovalDelivery):
         first: change_page.DeliveryOutcome = change_page.DeliveryConfirmed()
         for notice in submission.notices:
@@ -6304,7 +6324,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
 
     the_list.deliver_feedback(delivery.keeper, delivery.identity, delivery.request, send, retry_words=retry_words,
-                              wait=unrouted_alert.retry_requested())
+                              wait=wait or unrouted_alert.retry_requested())
     if not attempted:
         item = list_records.load(delivery.keeper, delivery.identity)
         feedback = the_list.feedback_requests(item).get(delivery.request)
@@ -6463,7 +6483,8 @@ NO_NOT_RECEIVED = "The team did not receive No."
 def deliver_go_no(closed: GoNo) -> str:
     """Tell the team of a Go request that nate pressed No, so that it drops the step."""
     keeper, item, ask = closed
-    result = deliver_with_outcome(ListFeedbackDelivery(keeper, item.id, ask.ask_id + "-no"))
+    # The timer can have this send already. The page must not read the record before that send ends.
+    result = deliver_with_outcome(ListFeedbackDelivery(keeper, item.id, ask.ask_id + "-no"), wait=True)
     if isinstance(result, change_page.FailedDelivery):
         print(f"review-links List No {item.id}: not sent to the team", file=sys.stderr)
         return NO_NOT_RECEIVED
@@ -8990,11 +9011,13 @@ function placeChoiceFailure(row,message){
   target.append(copy);
  }
 }
+// These people get their last missing message when the words of this record arrive.
+const reachedPeople=record=>(record?.failed ?? []).filter(name=>!record.preview?.still_missing?.includes(name));
 // A person leaves "Not sent to" while the page sends the words again.
 function missingPeople(row){
  const missing=new Set(JSON.parse(row.querySelector('[data-choice-failure]')?.dataset.missing ?? '[]'));
  const records=[...(unresolvedActionWords.get(row.dataset.key)?.values() ?? [])].filter(record=>!record.go);
- for(const {sending,failed} of records) if(sending) for(const name of failed ?? []) missing.delete(name);
+ for(const record of records) if(record.sending) for(const name of reachedPeople(record)) missing.delete(name);
  for(const {sending,failed} of records) if(!sending) for(const name of failed ?? []) missing.add(name);
  return [...missing];
 }
@@ -9562,6 +9585,7 @@ function loadClosedRows(){
    else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem && !rowHasWords(existing)) existing.replaceWith(row);
   }
   closedPending=pendingClosedRows(list);closedRowsLoaded=true;
+  for(const row of table.querySelectorAll('[data-closed-row]')) void followRunningSend(row);
   if(closedPending.length || rows.content.querySelector('[data-closed-rows-pending]')){
    closedRowsRetry=setTimeout(()=>{
     closedRowsRetry=null;
@@ -9678,6 +9702,7 @@ async function readStudioBatches(){
      item.loaded=row;
      if(answerNotices.has(key)) placeAnswerNotice(key);
      pendingStudioRows.delete(key);
+     void followRunningSend(row);
      if(key===tableView.linkedItem) linked=true;
      if(tableView.opened.has(key)) opened=true;
     }
@@ -13469,7 +13494,8 @@ function followTell(item,key,identity,reads=0){
   followTell(item,key,identity,reads+1);
  },[500,1000,2000,5000,10000][reads] ?? 15000);
 }
-async function restoreSavedWordsRetries(item,source,retry,view=tableView){
+const listCardIsOpen=key=>[tableView.openItem,activeListCard()?.item].some(item=>item?.dataset.key===key);
+async function restoreSavedWordsRetries(item,source,retry,view=tableView,runningOnly=false){
  const key=item.dataset.key;
  if(readingSavedWords.has(key) || (!retry && (!source || source.hasAttribute('data-loaded')))) return;
  if(!source && retry.go) return;
@@ -13498,6 +13524,7 @@ async function restoreSavedWordsRetries(item,source,retry,view=tableView){
    // This page made the send and waits for its result already.
    if(delivery && latestActionWordsChecks.has(key+'\n'+identity)) continue;
    if(delivery) running.push([identity,delivery]);
+   else if(runningOnly && !retries.some(retry=>retry.delivery) && !listCardIsOpen(key)) continue;
    if(go && (delivery || preview.failed?.length))
     answerNotice(item,delivery ? '' : goMissing(preview),true,fields.ask,true);
    if(existing){
@@ -13549,6 +13576,22 @@ async function restoreSavedWordsRetries(item,source,retry,view=tableView){
  }catch(_){}finally{
   readingSavedWords.delete(key);
  }
+}
+// A send can still run after a page load. The row of a closed card then waits for the result of that send.
+const sendsRead=new Set();
+async function followRunningSend(row){
+ const key=row.dataset.key;
+ if(sendsRead.has(key) || !row.querySelector('[data-choice-failure]') &&
+  !Object.values(JSON.parse(row.dataset.answerFailures ?? '{}')).some(Boolean)) return;
+ sendsRead.add(key);
+ try{
+  const detail=document.createElement('template');
+  detail.innerHTML=await readStudioDetail(actionPath+'?'+new URLSearchParams({item:key,detail:'1'}));
+  // An open card reads the saved delivery itself.
+  if(listCardIsOpen(key)) return;
+  await restoreSavedWordsRetries(rowIn(content,key) ?? row,detail.content.querySelector('[data-saved-words-retries]'),undefined,tableView,true);
+  placeMissingPeople(rowIn(content,key) ?? row);
+ }catch(_){sendsRead.delete(key);}
 }
 // The words of a lost Go, and unsent words that no field can take, go to the item's producer. They never count as a Go.
 async function sendLostGoWords(item,pressed=false){
@@ -13650,7 +13693,8 @@ async function checkGoWords(){
 }
 const goMissing=({what,failed})=>what+' Not sent to '+failed.join(', ')+'.';
 async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,view=tableView,confirmed,
- typedTell=false,sending=retry || typedTell,priority=data.get('action')==='top'}={}){
+ typedTell=false,sending=false,priority=data.get('action')==='top'}={}){
+ sending||=retry || typedTell;
  const key=item.dataset.key,identity=go ? goWordsId(data) : data.get('request'),ask=go ? data.get('ask') : identity;
  readingSavedWords.get(key)?.add(identity);
  if(go) keepGoWords(data);
@@ -13736,7 +13780,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   records.set(identity,{data,path:go ? path : actionPath,go,priority,preview,confirmed,typedTell,failed,unknown,absent:neverSaved,
    saved:Boolean(previous?.saved || check || result.words_receipt)});
  }else if(priority || result.words_receipt || !error){
-  if(!go && result.words_delivery==='delivered') dropMissingPeople(key,checking?.failed);
+  if(!go && result.words_delivery==='delivered') dropMissingPeople(key,reachedPeople(checking));
   records.delete(identity);
  }
  if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
@@ -16135,6 +16179,7 @@ void loadListCounts();
 // A new batch can move the end marker before the browser reports its position.
 if(!pendingStudioRows.size) watchClosedRowsEnd();
 loadClosedRowsWhenShown();
+for(const row of content.querySelectorAll('[data-list-item]')) void followRunningSend(row);
 ''' + studio_page.org_script(pill_text("state")) + '''})();''')
 
 

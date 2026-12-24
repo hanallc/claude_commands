@@ -1260,6 +1260,11 @@ window.reloadRetries=async row=>{
  check(reads===1 && lostPosts().length===4,'Read the status again when the record is back.');
  check(recordDetails(current).querySelector('[data-action-words-retries] button')?.textContent==='Retry answer delivery',
   'Let nate send the answer again when the record is back.');
+ recordDetails(current).querySelector('[data-action-words-retries] button').click();
+ check(recordDetails(current).innerText.includes('Saved. Delivery is pending.') &&
+  !recordDetails(current).querySelector('[data-action-words-retries] button'),'Show the pending text after the refused send of the words.');
+ finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ check(recordDetails(current).innerText.includes('Sent the saved words.'),'Show the end of the Retry.');
  readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(current);
  const [keeper,id]=current.dataset.key.split('/');

@@ -3831,7 +3831,8 @@ If the producer left the staff too, the failure stays visible. An alert goes pas
 The sender records missing recipients in each saved request.
 The row and the open card show “Not sent to <names>.” for missing recipients.
 During a Retry, the open card shows “Saved. Delivery is pending.” in place of this line and the button, and the row hides this line.
-After a page load during the send, the row keeps the line until the item opens.
+After a page load during the send, the page reads the saved delivery for each row that shows a failed send. The row then hides this line, also when the item stays closed.
+If another message did not reach the same person, the line stays for that person until that message arrives or its own Retry runs.
 When the send ends with a confirmation, “Sent the saved words.” comes. When the send fails, “Not sent to <names>.” and the button come back.
 A later log entry keeps this line. A message that the sender keeps for later delivery shows an unconfirmed status.
 Exhausted tries alert the item owner's showrunner.
@@ -3992,10 +3993,15 @@ The same write saves a pending notice with the request ID `<ask id>-no`.
 The server tells the team to drop the step. If the request has no team, the server tells the target.
 The row names the missing recipient until delivery. The timer retries the notice with the original key.
 After a failed Go or No delivery, Stops now explains that the server retries until delivery.
+Each refresh of the rows reads the result again and removes this text after the delivery. Another message in that place stays.
+If the server refuses this read with a 400, the text stays and the reads stop.
+If the timer sends the No at the same time, the page waits for that send.
 If delivery fails, the server alerts the item owner’s showrunner unless that showrunner was the failed recipient.
 The server answers a Go, a No and an answer to a choice after the save and before the send, so a slow send gives no failure.
 The answer has a delivery key. The page then asks for the result with `delivery-mode=status` and this key.
 While the send runs, the server replies `pending` before the time limit of the page ends, and the page asks again.
+If the server refuses this request for a press without words, the page shows “The sender has not confirmed delivery.”
+For a press with words, it shows the reason of the server.
 A page that loads during the send shows the saved action and does not offer it again.
 `go_ledger.GoSend` marks a Go or an answer to a choice from its save to the end of its send, also for a Retry.
 While the mark exists, the row does not show “The sender has not confirmed delivery.”, and the card does not offer **Retry Go delivery** or **Retry answer delivery**.
@@ -4095,11 +4101,12 @@ The line uses the colors of the Done state.
 The server answers **Retry Go delivery** and **Retry words** before the send. The page asks for the result with the new delivery key.
 During the send, the open card shows “Saved. Delivery is pending.” in place of “Not sent to <names>.” and the button.
 The server keeps the delivery key of each running send in its memory, by its item and request or ask (`ReviewLinksServer.item_sends`).
-When the item opens during the send, the page gets this key with the saved delivery. It shows the pending text and waits for the result.
+After a page load during the send, the page gets this key with the saved delivery. It waits for the result, and the open card shows the pending text.
 A send that the List timer starts, and the first send of **Make top priority**, have no such key.
+A held List action other than Tell also has no such key when the server sends it again. A Tell with words, a Go and an answer have one.
 The retry shows the ask's **What** text beside the saved words and recipients.
 An open or closed card lists both answer words and List feedback that still need delivery.
-The page reads the Go ledger for a closed item when you open its card.
+The page reads the Go ledger for a closed item when you open its card, or when its row shows a failed send after a page load.
 When the item opens after a reload, the page reads the saved delivery and shows the retry button.
 It also sends to any recipient whose original send failed.
 The retry preserves the closed ask and the next-step notice state for each accepted send.
@@ -6159,6 +6166,7 @@ A List stop does not delay these settings or commands.
 The server checks the address, page token and size before it stores a held request.
 The server checks the signature of a List action, a Go or a No before it stores the request.
 A repeat of this stored request applies after the secret file changes. It proves the store with the replay proof.
+The first run of a stored request that does not wait for an earlier save also uses the result of this check.
 If the server cannot read the signature key, it stores the request without this mark and checks the signature in each repeat.
 The server applies the action only if the signature is correct.
 If the check of a repeat fails, the request stays open in `.review-link-holds/<hold ID>.json` with its words, and the producer gets the alert.
