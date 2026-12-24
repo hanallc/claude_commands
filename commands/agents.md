@@ -49,6 +49,7 @@ Use the `agents` program.
   The present `cargo-courier` does not have this command yet, so Claude is "not ready".
   For Codex, it proves the holder, its family and its live process. It does not prove a listener.
   It prints one line for each family, and the repair command when there is one. It exits 0 only when both families pass.
+  If the staff record is not valid, for example with two holders of one duty, it prints only that fault and exits 2.
 - Run `agents reboot [--dry-run]` from a terminal outside Herdr. See Reboot below.
 - `agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]`: restore saved rows or restart local live rows with `--all`.
 - Use `agents restart-one STAFF_ID --why REASON` to restart one idle local agent in its current pane.

@@ -24,6 +24,7 @@ COURIER_INDEX_PAUSE_SECONDS = 60
 # The time without a new notice process after the start of one.
 NOTICE_PAUSE_SECONDS = 600
 FAULT_STATE = "staff.index.fault.json"
+NOTICE_PROGRAM = "courier_index_notice.py"
 NOTICE_LOG = "staff.index.notice.log"
 NOTICE_FAILURES = 2
 
@@ -146,7 +147,8 @@ def _start_notice(record: Path, fault: IndexFault) -> None:
         # A retained stderr pipe would make captured CLI callers wait for the send.
         with record.with_name(NOTICE_LOG).open("a", encoding="utf-8") as errors:
             _ = subprocess.Popen(
-                [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve()),
+                # An import of the notice program would make an import cycle with the staff writer.
+                [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve().with_name(NOTICE_PROGRAM)),
                  f"courier-index:{fault.first_at}", message],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
             )
@@ -154,21 +156,5 @@ def _start_notice(record: Path, fault: IndexFault) -> None:
         print(f"staff: no notice about the cargo-courier index: {_one_line(error)}", file=sys.stderr)
 
 
-def send_notice(key: str, message: str) -> None:
-    """Send the notice to the holder of message-owner-notices one time for each key.
-
-    Only send.py accepts a key, so the notice does not go through cargo-courier, which refuses the old index.
-    """
-    from scripts.production import duty_alert, staff
-    from scripts.production.unrouted_alert import send_message
-
-    recipient = duty_alert.recipient(staff.Duty.MESSAGE_OWNER_NOTICES)
-    send_message(recipient.address, Path(__file__).stem, recipient.message(message), key=key)
-
-
 def _one_line(error: Exception) -> str:
     return " ".join(str(error).split())
-
-
-if __name__ == "__main__":
-    send_notice(*sys.argv[1:])

@@ -456,4 +456,4 @@ class CourierIndexRecipientTests(StaffTestCase):
                               capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual((done.returncode, done.stderr, refused.exists()), (0, "", False))
         self.assertEqual(json.loads(sender.with_name("sent.json").read_text()), [
-            "--to", f"staff:{holder.id}", "--from", "courier_index", "--key", key, "--once-per-key", message])
+            "--to", f"staff:{holder.id}", "--from", "courier_index_notice", "--key", key, "--once-per-key", message])

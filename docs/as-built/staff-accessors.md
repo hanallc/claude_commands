@@ -48,7 +48,7 @@ A transaction with no change runs it also, so the next staff call repairs a stop
 If the program is absent and there is no index, nothing runs. If there is an index, an absent program is a failure. A private record (`STAFF_FILE`) gets no index.
 A failure prints one line to stderr and keeps the staff write. `cargo-courier` refuses the old index as stale.
 `staff.index.fault.json` beside the record keeps the failures in sequence. A good build removes the file. If the removal fails, the writer prints one line and counts no failure.
-From the second failure in sequence, the writer starts a process that sends a notice to the holder of `message-owner-notices`.
+From the second failure in sequence, the writer starts `courier_index_notice.py`, which sends a notice to the holder of `message-owner-notices`.
 The time of the first failure is the key of the notice. `send.py` accepts one notice for each key, so the holder gets one until a build is good.
 A failure 600 s or more after the last start starts the process again. Thus a send that failed is tried again at most 6 times an hour. Errors of the send go to `staff.index.notice.log`.
 A build has a limit of 5 s. After a build reached the limit, staff writes do not start the program for 60 s. The index stays old until the first staff call after that time.
@@ -523,7 +523,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/change_routing.py` | read | duty_holder and resolve_member_reference select the document fallback. authority_snapshot checks if an alert is necessary. |
 | `scripts/production/codex_hard_stop.py` | read | runtime_id identifies a Claude process's session to protect it during a move. |
 | `scripts/production/completion_receipt.py` | read | native_id |
-| `scripts/production/courier_index.py` | read | `Duty.MESSAGE_OWNER_NOTICES`; duty_alert.recipient gives the receiver of the notice for a failed index build |
+| `scripts/production/courier_index_notice.py` | read | `Duty.MESSAGE_OWNER_NOTICES`; duty_alert.recipient gives the receiver of the notice for a failed index build |
 | `scripts/production/delegate.py` | read | `snapshot` and `by_current_session` identify the producer and target. `qualified_name` and `worktree_host` check the name and machine. |
 | `scripts/production/delivery_state.py` | read | staff.json path |
 | `scripts/production/demote_showrunner.py` | write | authority_snapshot, by_id, change_director, cli_result, initial_snapshot, move, operation, restore_profile_directors, snapshot |

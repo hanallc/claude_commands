@@ -87,10 +87,7 @@ def _result_text(duty: staff.Duty, result: Proof | Fault) -> str:
 def _holder_proof(record: staff.StaffSnapshot, duty: staff.Duty) -> Proof | Fault:
     """Check the holder, its family, its live process and, for Claude, its listener."""
     move = staff.duty_move_command(duty)
-    try:
-        holder = staff.duty_holder(record, duty)
-    except staff.StaffRefused as error:
-        return Fault(str(error))
+    holder = staff.duty_holder(record, duty)
     if isinstance(holder, staff.NoDutyHolder):
         for row in record.rows:
             if duty in row.duties and isinstance(row.worktree, staff.RemovedWorktree):

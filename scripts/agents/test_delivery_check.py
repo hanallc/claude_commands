@@ -117,10 +117,12 @@ class DeliveryCheckTests(StaffTestCase):
         self.assert_claude_fault(f"No staff row holds {CLAUDE}. Run: agents duty move {CLAUDE} --to STAFF")
 
     def test_two_holders(self) -> None:
+        """The staff reader refuses the full record, so no family gets a line."""
         self.change_record(f'"{CODEX}"', f'"{CODEX}", "{CLAUDE}"')
-        code, lines = self.check()
-        self.assertEqual((code, lines[1]), (1, CODEX_PASS))
-        self.assertRegex(lines[0], f"^Claude: not ready. {CLAUDE}: several current staff rows hold the duty: ")
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(shutdown.main(["delivery", "check"]), 2)
+        self.assertEqual(output.getvalue(), "")
+        self.assertRegex(errors.getvalue(), f"^shutdown: {CLAUDE}: several current staff rows hold the duty: ")
 
     def test_a_holder_without_the_family_of_the_duty(self) -> None:
         home = str(self.root / ".claude3")
@@ -135,7 +137,9 @@ class DeliveryCheckTests(StaffTestCase):
         self.assert_claude_fault(f"claude-unit has exited. Run: agents resume {self.claude}")
 
     def test_a_holder_with_a_removed_worktree(self) -> None:
-        _ = staff.set_worktree(self.claude, staff.RemovedWorktree("natedev", self.root / "gone"), expected=staff.WorktreeUnfilled())
+        # The staff writer refuses to remove the worktree of a holder, so only the record can have this state.
+        self.change_record(f'"id": "{self.claude}"', f'"id": "{self.claude}", "worktree": '
+                           + f'{{"machine": "natedev", "path": "{self.root / "gone"}", "state": "removed"}}')
         self.assert_claude_fault(f"The worktree of claude-unit is removed. Run: agents duty move {CLAUDE} --to STAFF")
 
     def test_a_session_without_a_proved_live_process(self) -> None:
