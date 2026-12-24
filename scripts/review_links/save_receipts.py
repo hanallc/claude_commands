@@ -90,7 +90,7 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
             try:
                 stored = cast(send_hold.PendingFile, json.loads((root / send_hold.HOLD_FOLDER / f"{request_id}.json").read_text()))
                 if "due" in stored:
-                    since = stored.get("received", stored["due"])
+                    since = stored.get("first_stored", stored.get("received", stored["due"]))
             except FileNotFoundError:
                 pass
         return decide(root, route.path, fields, key, request_id, fields.get("failure_attempt", attempt), since).receipt
@@ -102,7 +102,7 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
                 pending = cast(send_hold.PendingFile, json.loads(hold_path.read_text()))
             except FileNotFoundError:
                 return NotDone()
-            due = pending["due"]
+            due = pending.get("first_stored", pending["due"])
         header = review_page.SAVE_ATTEMPT_HEADER.lower()
         attempt = next((value for name, value in headers.items() if name.lower() == header), send_hold.action_id(request_id))
         return browser_receipt(root, fields, due, attempt)

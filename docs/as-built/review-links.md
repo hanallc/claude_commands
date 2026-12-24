@@ -6184,6 +6184,14 @@ The sweep removes a confirmation mark or an Undo mark after 30 days from its cre
 The sweep keeps each file that the server cannot read, and a refusal beside such a file.
 The file can be the only copy of a press, so only a POST with the same request ID replaces it. That POST has the complete press.
 The action possibly ran before the damage, so the server checks its receipt first and gives no Undo time for that POST.
+Only for such a POST, the server reads the save log for the request ID. The log then decides what the server does:
+
+- Stored: the receipt check uses the first stored time. If it finds no receipt, the action runs.
+- Applied or kept: the action does not run again. If the check finds no receipt, the server writes a confirmation mark.
+- Undone: the server writes an Undo mark, and the action does not run.
+- Refused, or no line: the receipt check uses the time of the new POST. If it finds no receipt, the action runs.
+
+If the server cannot read the log, the POST gets HTTP 503 and the damaged file stays. The browser tries again.
 If a page closes before its POST arrives, its early release writes a `closing` mark only when no file is there.
 The producer gets one alert for a damaged file. See “Receipts for held saves”.
 

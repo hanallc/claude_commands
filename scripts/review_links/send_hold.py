@@ -98,6 +98,10 @@ class PendingFile(TypedDict):
     body: str
     due: float
     received: NotRequired[float]
+    # The save log supplies these two fields when a POST replaces a damaged file.
+    # Only the receipt check reads the first store. The order and the alerts use this POST.
+    first_stored: NotRequired[float]
+    log_result: NotRequired[Literal["applied", "kept by rule 3"]]
     # The end of the last List stop, or of a failed alert. The time limit starts again there.
     approval_since: NotRequired[float]
     approval_alert: NotRequired[str]
@@ -744,10 +748,22 @@ class Holds:
                 existing = self._active.get(hold_id) or self._existing(hold_id)
                 if isinstance(existing, NoHold):
                     if existing is NoHold.DAMAGED:
+                        try:
+                            last = save_log.last_records(self.root, (hold_id,))[hold_id]
+                            if last.result == "undone":
+                                self._write(hold_id, {"state": "undone", "digest": digest, "undone_at": time.time()})
+                                return {"hold": hold_id, "seconds": 0}
+                        except OSError as error:
+                            # Without the log, the server cannot know if the action ran. The browser tries again.
+                            raise StoreError(str(error)) from error
                         # The action possibly ran. Check its receipt at once, and give no Undo time.
                         saved["state"] = "applying"
                         saved["due"] = time.time()
                         seconds = 0
+                        if last.stored:
+                            saved["first_stored"] = last.stored
+                        if last.result == "applied" or last.result == "kept by rule 3":
+                            saved["log_result"] = last.result
                     break
                 if existing["state"] == "joined":
                     return self._held_fields(existing["hold"])
@@ -1209,6 +1225,13 @@ class Holds:
                     response = HeldResponse(receipt.status, "application/json; charset=utf-8",
                                             json.dumps(receipt.response).encode(), kept=receipt.kept)
                     self._record_replay(hold_id, response)
+                    return True
+                if isinstance(receipt, NotDone) and "log_result" in saved:
+                    # The run ended before the damage. The page reports success without details.
+                    response = HeldResponse(200, "application/json; charset=utf-8", b'{"hold_state": "confirmed"}',
+                                            kept=saved["log_result"] == "kept by rule 3")
+                    self._record_replay(hold_id, response)
+                    self.confirm(hold_id)
                     return True
                 # NotDone starts the action. Partly completes only its missing steps with the same ID.
             else:

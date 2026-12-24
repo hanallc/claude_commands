@@ -653,6 +653,40 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 self.assertEqual(save_receipts.check(path, {}, body, key), Done({"answer": ""}))
                 direct.result = send_hold.HeldResponse(200, "application/json", b'{"answer":""}')
 
+    def test_a_change_press_runs_one_time_after_damage_to_its_file(self) -> None:
+        for outcome in ("validate", "question", "feedback"):
+            # The server can stop after the action and before the line of its result.
+            for logged in (False, True):
+                with self.subTest(outcome=outcome, logged=logged):
+                    self.check_a_damaged_change_press(outcome, logged=logged)
+
+    def check_a_damaged_change_press(self, outcome: str, *, logged: bool) -> None:
+        case = self.review_fixture(changes=1)
+        path = f"/{change_page.CONSOLE_FOLDER}/changes.html"
+        body = case.body("page-owner/C1", outcome, "Check the layout.").encode()
+        runs: list[bytes] = []
+
+        def apply(_path: str, _headers: object, form: bytes) -> send_hold.HeldResponse:
+            runs.append(form)
+            if len(runs) == 1:
+                _ = review_page.submit(case.root, form.decode(), case.status)
+            return send_hold.HeldResponse(200, "application/json", b'{"answer": ""}')
+
+        with patch.dict(os.environ, REVIEW_LINKS_ROOT=str(case.root)), redirect_stderr(StringIO()):
+            holds = serve.StudioSendHolds(case.root / send_hold.HOLD_FOLDER, apply)
+            self.addCleanup(holds.stop_if_idle)
+            key = send_hold.new_hold_id()
+            for _ in range(2):
+                _ = holds.hold(path, {}, body, 0, request_id=key, immediate=True)
+                result = holds.result(key, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(result, send_hold.HeldResponse)
+                self.assertEqual((result.status, cast(object, json.loads(result.body))), (200, {"answer": ""}))
+                self.assertEqual(runs, [body])
+                _ = (case.root / send_hold.HOLD_FOLDER / f"{key}.json").write_text("not json")
+                if not logged:
+                    log = case.root / save_log.FILE
+                    _ = log.write_text(log.read_text().splitlines(keepends=True)[0])
+
     def test_zero_undo_stores_the_request_before_the_action(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         keeper = self.configure_list_keeper()
