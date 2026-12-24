@@ -884,6 +884,9 @@ class MovesBoardTests(unittest.TestCase):
             ("Another operation held this row.", moves.MoveFailureKind.OTHER, "Another task held its row."),
             ("Fixture holder.", moves.MoveFailureKind.ROW_HELD, "Another task held its row."),
             ("Fixture end.", moves.MoveFailureKind.MOVE_ENDED, "The move ended before it reached this row."),
+            ("Fixture pause.", moves.MoveFailureKind.WORKER_PAUSED, "The worker is paused."),
+            ("Fixture change.", moves.MoveFailureKind.PROGRAM_CHANGE_OPEN, "Its change between Claude and Codex did not finish."),
+            ("Fixture usage.", moves.MoveFailureKind.NO_USAGE, "The account has no usage left."),
             ("No saved session was found.", "fixture future kind", ""),
         )
         for index, (reason, kind, _) in enumerate(cases):

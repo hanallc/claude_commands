@@ -7929,6 +7929,10 @@ def start_console_retry(batch_id: str, reference: str) -> ConsoleRetryStarted | 
                     return ConsoleRetryRefused(reason)
             raise
         return ConsoleRetryStarted()
+    if member.kind is moves.MoveMemberKind.STAFF and accounts.pane_move_worker(reference, target) is not None:
+        _ = _detach(["console-move-worker", batch_id, reference, target, "--why", _MOVE_RETRY_REASON], "move",
+                    program=Path(accounts.__file__), initiator=moves.MoveInitiator.CONSOLE)
+        return ConsoleRetryStarted()
     token = _console_retry.set(batch_id)
     try:
         _ = _detach(_retry_batch_arguments(reference, target), "move", initiator=moves.MoveInitiator.CONSOLE)

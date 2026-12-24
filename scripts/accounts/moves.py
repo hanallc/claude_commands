@@ -1646,6 +1646,10 @@ class MoveInitiator(Enum):
     HAND = "terminal"
 
 
+# A workers move keeps who started it as its reason, also in a detached process.
+WORKERS_MOVE_BY_CONSOLE = f"nate: {MoveInitiator.CONSOLE.value}"
+WORKERS_MOVE_BY_QUEUE = "nate: queued workers move"
+
 GROUP_MOVE_BUSY_REASON = "Another move is in progress. Try again when it ends."
 
 
@@ -1692,6 +1696,9 @@ class MoveFailureKind(Enum):
     ROW_HELD = "row held"
     MOVE_ENDED = "move ended"
     USER_STOP = "Stopped by nate"
+    WORKER_PAUSED = "worker paused"
+    PROGRAM_CHANGE_OPEN = "program change open"
+    NO_USAGE = "no usage"
     OTHER = "other"
 
 
@@ -3029,6 +3036,13 @@ def finish_move_progress(record: TrackedMove) -> None:
     write_move_progress(replace(record, ended=record.updated))
 
 
+def remove_move_progress(batch_id: str) -> None:
+    """Remove the record of a move that found nothing to move."""
+    path = _progress_path(batch_id)
+    with file_lock.exclusive(path.parent / ".lock"):
+        path.unlink(missing_ok=True)
+
+
 def finish_stopped_group_batch(record: TrackedMove, stop: GroupStopRequest) -> None:
     write_move_progress(stopped_group_batch_result(record, stop))
 
@@ -3314,9 +3328,14 @@ _SETTLED_LATER = frozenset({MoveFailureKind.ROW_HELD, MoveFailureKind.MOVE_ENDED
 
 
 def _unfinished_row(row: MoveMemberProgress) -> bool:
-    """The move did not finish this staff row: a held row, or a move process that ended first."""
-    return (row.kind is MoveMemberKind.STAFF and isinstance(row.state, MemberMoveFailed)
-            and row.state.failure_kind in _SETTLED_LATER)
+    """The move did not finish this staff row: a held row, or a move process that ended first.
+
+    No live session read finds a Codex account, so each Codex row that did not move is also unfinished.
+    """
+    state = row.state
+    return (row.kind is MoveMemberKind.STAFF and isinstance(state, MemberMoveFailed)
+            and (state.failure_kind in _SETTLED_LATER
+                 or not state.stopped and isinstance(state.target, str) and state.target.startswith("codex")))
 
 
 def _move_staff() -> dict[str, staff.StaffRow]:

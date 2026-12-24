@@ -603,6 +603,14 @@ The move refuses when another process runs the switch, the worker is paused or e
 The refusal names the reason and the command that finishes the switch. No command finishes the switch of a paused or exited worker, so its refusal names none.
 `agents move <worker> <account>` moves a worker with an open switch or a Codex target through the same worker move (`accounts._move_pane_worker`).
 For a Codex worker, the account must be the workers role. The command refuses a Claude worker with a Codex target and no open switch, and names `agents set-model`.
+A group move of workers and a move of one worker each write one progress record of the group `workers` (`accounts._WorkerMoveProgress`).
+The Moves window shows each of its workers, as it shows the members of other group moves.
+A worker with nothing to move is not in the record. A move with nothing to move leaves no record.
+A Codex session of the group keeps the record of its own session move.
+A refusal carries its `MoveFailureKind`. The kinds `worker paused`, `program change open` and `no usage` occur only for workers. `accounts_page.move_failure_text` gives the words of each kind.
+A worker whose new session did not start shows the account that it still runs on.
+Retry of a worker starts `accounts.py console-move-worker`, which runs the move of one worker. Its record names the first move in `retry_of`.
+For a Claude worker with a Claude target and no open switch, Retry and `agents move` use the session move.
 The group record stays confirmed and saves each member that did not move, with its reason, in `unmoved`. `accounts.py --detail` prints them as `not moved: <name> (<reason>)`.
 Both direct preview and execution refuse a Codex target that differs from the workers role.
 The refusal says `workers role is <role>; run accounts.py swap workers <codexN> to select it`.

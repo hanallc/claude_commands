@@ -2042,6 +2042,12 @@ def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "", *,
             return "The move ended before it reached this row." + (" Try again." if retry else "")
         case moves.MoveFailureKind.USER_STOP:
             return moves.USER_STOP_REASON + "."
+        case moves.MoveFailureKind.WORKER_PAUSED:
+            return "The worker is paused."
+        case moves.MoveFailureKind.PROGRAM_CHANGE_OPEN:
+            return "Its change between Claude and Codex did not finish."
+        case moves.MoveFailureKind.NO_USAGE:
+            return "The account has no usage left."
         case moves.MoveFailureKind.OTHER:
             return "The retry did not start. Try again." if retry else ""
 
