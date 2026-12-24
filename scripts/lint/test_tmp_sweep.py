@@ -807,7 +807,7 @@ class OwnerEndTests(TmpSweepCase):
                 folder = write(self.tmp / f"backup-{hours}" / "wip.patch").parent
                 self.now = time.time() + hours * 3600
                 result = self.sweep()
-                logged = tmp_sweep.record(result, False, self.now)
+                logged = tmp_sweep.record(result, self.now, tmp_sweep.NOT_ENDED)
                 if hours < 7 * 24:
                     self.assertTrue(folder.exists())
                     self.assertIn(str(folder), logged["kept_paths"][
@@ -2239,15 +2239,28 @@ class LogTests(TmpSweepCase):
         # Whole seconds keep the boundary exact after the ISO timestamp round trip.
         now = float(int(self.now))
         cutoff = now - tmp_sweep.LOG_KEEP_SECONDS
-        records = [{"at": datetime.fromtimestamp(at, UTC).isoformat(), "marker": marker}
+        records = [{"started": datetime.fromtimestamp(at, UTC).isoformat(), "marker": marker}
                    for at, marker in ((cutoff - 1, "expired"), (cutoff, "boundary"), (now - 60, "recent"))]
         path = write(self.state / tmp_sweep.LOG_NAME,
                      "".join(json.dumps(record) + "\n" for record in records))
-        current = tmp_sweep.record(tmp_sweep.Sweep(), False, now)
+        current = tmp_sweep.record(tmp_sweep.Sweep(), now, tmp_sweep.NOT_ENDED)
 
-        tmp_sweep.append_log(path, current, now)
+        tmp_sweep.save_record(path, current, now)
 
         self.assertEqual(self.log(), [*records[1:], current])
+
+    def test_a_run_replaces_only_its_own_record(self) -> None:
+        path = self.state / tmp_sweep.LOG_NAME
+        mine = tmp_sweep.record(tmp_sweep.Sweep(), self.now, tmp_sweep.NOT_ENDED)
+        other = tmp_sweep.record(tmp_sweep.Sweep(), self.now, tmp_sweep.NOT_ENDED)
+        other["pid"] += 1
+        tmp_sweep.save_record(path, mine, self.now)
+        tmp_sweep.save_record(path, other, self.now)
+        ended = tmp_sweep.record(tmp_sweep.Sweep(), self.now, "2026-12-25T03:20:00-05:00")
+
+        tmp_sweep.save_record(path, ended, self.now)
+
+        self.assertEqual(self.log(), [other, ended])
 
     def log_settings(self, sample: int, max_mib: int) -> conf.ConfigRead:
         return conf.read(write(self.state / "log-settings.conf",
@@ -2259,7 +2272,7 @@ class LogTests(TmpSweepCase):
             result.keep(f"/tmp/claude/busy-{number}", tmp_sweep.IN_USE)
         result.keep("/tmp/claude/fresh", tmp_sweep.RECENT)
 
-        entry = tmp_sweep.record(result, False, self.now, lint_settings=self.log_settings(2, 1))
+        entry = tmp_sweep.record(result, self.now, tmp_sweep.NOT_ENDED, lint_settings=self.log_settings(2, 1))
 
         self.assertEqual(entry["kept"], {tmp_sweep.IN_USE: 5, tmp_sweep.RECENT: 1})
         self.assertEqual(entry["kept_paths"], {tmp_sweep.IN_USE: ["/tmp/claude/busy-0", "/tmp/claude/busy-1"]})
@@ -2267,19 +2280,19 @@ class LogTests(TmpSweepCase):
     def test_log_drops_the_oldest_lines_beyond_its_size_and_keeps_the_new_line(self) -> None:
         now = float(int(self.now))
         filler = "x" * (400 << 10)
-        records = [{"at": datetime.fromtimestamp(now - 60 * (4 - index), UTC).isoformat(), "marker": index, "filler": filler}
+        records = [{"started": datetime.fromtimestamp(now - 60 * (4 - index), UTC).isoformat(), "marker": index, "filler": filler}
                    for index in range(4)]
         path = write(self.state / tmp_sweep.LOG_NAME, "".join(json.dumps(record) + "\n" for record in records))
         settings = self.log_settings(20, 1)
-        current = tmp_sweep.record(tmp_sweep.Sweep(), False, now, lint_settings=settings)
+        current = tmp_sweep.record(tmp_sweep.Sweep(), now, tmp_sweep.NOT_ENDED, lint_settings=settings)
 
-        tmp_sweep.append_log(path, current, now, lint_settings=settings)
+        tmp_sweep.save_record(path, current, now, lint_settings=settings)
 
         self.assertEqual(self.log(), [*records[2:], current])
         self.assertLessEqual(path.stat().st_size, 1 << 20)
-        big = tmp_sweep.RunRecord(at=current["at"], dry_run=False, review_gib=0.0, review=[], failed=[],
-                                  kept={tmp_sweep.IN_USE: 1}, kept_paths={tmp_sweep.IN_USE: [filler * 4]})
-        tmp_sweep.append_log(path, big, now, lint_settings=settings)
+        large = tmp_sweep.Sweep(kept={tmp_sweep.IN_USE: [filler * 4]})
+        big = tmp_sweep.record(large, now + 1, tmp_sweep.NOT_ENDED, lint_settings=settings)
+        tmp_sweep.save_record(path, big, now, lint_settings=settings)
         self.assertEqual(self.log(), [big])
 
     def test_each_run_publishes_the_paths_for_review(self) -> None:
@@ -2289,10 +2302,54 @@ class LogTests(TmpSweepCase):
         fake_process(self.proc, 10, cwd=str(write(self.tmp / "busy" / "a").parent))
         status, output = self.run_once()
         self.assertEqual(status, 0)
-        self.assertIn(f"tmp sweep: review {idle}", output)
         self.assertEqual(set(self.plan.rows), {idle})
         self.assert_reviewed(idle)
-        self.assertFalse((self.state / tmp_sweep.LOG_NAME).exists())
+        self.assertNotIn(str(idle), output)
+        [row] = self.plan.rows.values()
+        self.assertIn(f"tmp sweep: listed 1: {row.reason}", output)
+        [entry] = self.log()
+        self.assertNotEqual(entry["ended"], tmp_sweep.NOT_ENDED)
+        self.assertEqual((entry["rows"], entry["rows_by_reason"], entry["total_bytes"]), (1, {row.reason: 1}, row.size))
+        self.assertIn(f"removal list: {entry['removal_list']}", output)
+        self.assertEqual((entry["failed"], entry["faults"]), ([], []))
+
+    def test_the_summary_shows_a_run_that_did_not_end(self) -> None:
+        def stop(*_arguments: object, **_options: object) -> tmp_sweep.Sweep:
+            [entry] = self.log()
+            self.assertEqual((entry["ended"], entry["failed"]), (tmp_sweep.NOT_ENDED, []))
+            raise RuntimeError("the scan\nstopped")
+
+        with (mock.patch.object(tmp_sweep, "sweep", side_effect=stop),
+              self.assertRaisesRegex(RuntimeError, "stopped")):
+            _ = self.run_once()
+
+        [entry] = self.log()
+        self.assertEqual(entry["ended"], tmp_sweep.NOT_ENDED)
+        self.assertEqual(entry["failed"], [{"path": "temporary sweep", "error": "RuntimeError: the scan\nstopped"}])
+
+    def test_the_summary_holds_each_failure_and_fault_of_its_run_only(self) -> None:
+        def fail(*_arguments: object, **_options: object) -> tmp_sweep.Sweep:
+            tmp_sweep.report_fault("worker one: unknown: no process record")
+            raise OSError("the scratch root cannot be read")
+
+        with mock.patch.object(tmp_sweep, "sweep", side_effect=fail):
+            status, _ = self.run_once()
+        self.assertEqual(status, 1)
+        self.now += 1
+        status, _ = self.run_once()
+        self.assertEqual(status, 0)
+
+        failed, clean = self.log()
+        self.assertNotEqual(failed["ended"], tmp_sweep.NOT_ENDED)
+        self.assertEqual(failed["failed"], [{"path": "temporary sweep", "error": "the scratch root cannot be read"}])
+        self.assertEqual(failed["faults"], ["worker one: unknown: no process record"])
+        self.assertEqual((clean["failed"], clean["faults"]), ([], []))
+
+    def test_a_summary_that_cannot_be_saved_fails_the_run(self) -> None:
+        with mock.patch.object(tmp_sweep, "save_record", side_effect=OSError("no space")):
+            status, output = self.run_once()
+        self.assertEqual(status, 1)
+        self.assertIn("removal list: ", output)
 
     def test_due_failure_and_not_due_skip_have_distinct_assessments(self) -> None:
         self.now: float = time.time() + 8 * DAY
@@ -3328,7 +3385,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         result = self.sweep()
         self.assertEqual((repo / "file").read_text(), "unsaved edit\n")
         self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
-        self.assertIn(str(repo.parent), tmp_sweep.record(result, False, self.now)["kept_paths"][tmp_sweep.UNSAVED_WORK])
+        self.assertIn(str(repo.parent), tmp_sweep.record(result, self.now, tmp_sweep.NOT_ENDED)["kept_paths"][tmp_sweep.UNSAVED_WORK])
 
     def test_untracked_file_and_unpublished_commit_keep_clean_or_dirty_clones(self) -> None:
         for kind in ("untracked", "commit", "detached"):
@@ -3577,7 +3634,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         self.assertIn(f"keep {folder}: {tmp_sweep.WORKER_USES}", output)
         result = self.sweep()
         self.assertTrue(folder.exists())
-        self.assertIn(str(folder), tmp_sweep.record(result, False, self.now)["kept_paths"][tmp_sweep.WORKER_USES])
+        self.assertIn(str(folder), tmp_sweep.record(result, self.now, tmp_sweep.NOT_ENDED)["kept_paths"][tmp_sweep.WORKER_USES])
         self.pane_world.foreground.clear()
         write_text_atomic(run / "detached_runs" / "run.json", json.dumps({"status": "finished"}))
         _ = self.sweep()

@@ -2681,6 +2681,13 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   Only the whole scratch folder of an ended session gets the `scratch` kind.
   Removal requires `scratch-removal-proof.json` and nate's approval of `scratch folders of ended sessions`.
   The sweep only lists `dataclass-code` rows and temporary rows without a removal kind.
+  Each run saves its summary as one line in `~/.local/state/lint-sweep/tmp-sweep.jsonl` (`LOG_NAME`, List 5699).
+  The line holds the start and end time, the removal list, the rows for each reason, the total size and the kept entries for each reason.
+  `failed` holds each error in full; an error gives exit 1. `faults` holds each record or folder that the run could not judge and kept.
+  The run writes the line at its start with `ended` as `not ended`, and replaces it at its end. A run that stopped early stays `not ended`.
+  A line stays 7 days (`LOG_KEEP_SECONDS`).
+  The output holds one count for each reason, the errors and the summary. It names no listed path, because the system journal dropped lines of the long output.
+  The removal list holds the paths. A dry run prints each path and saves no summary.
   Run `tmp_sweep.py [--dry-run]` to start an assessment now.
   Run `tmp_sweep.py --plan <new-plan.json>` to save each candidate with `keep` or `remove` and a reason.
   The diagnostic plan requires end evidence from ended workers, an expired scratch task, or a stopped Verify run.
