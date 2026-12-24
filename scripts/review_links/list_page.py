@@ -10984,8 +10984,8 @@ function bindStudioQuestion(item,card,form,view){
    tableView.applyAction();
    return ()=>{stops.ask(key);preview?.hide();};
   }});
-  tableView.startAction(resultItem,{questionKey});
-  let saved=false,failure='';
+  const submission=tableView.startAction(resultItem,{questionKey});
+  let saved=false;
   startListSave();
   showNotice('');
   if(asks){
@@ -10996,10 +10996,10 @@ function bindStudioQuestion(item,card,form,view){
    focusAfterAsk(key);
   }
   const refuse=async reason=>{
-   const message=failure=reason;
-   tableView.showActionResult(resultItem,undefined,'Item '+item.dataset.number,{kind:'failure',message,questionKey});
+   // A failed question shows above the rows, because the item is closed.
+   tableView.showActionResult(resultItem,asks ? submission : undefined,'Item '+item.dataset.number,{kind:'failure',message:reason,questionKey});
    if(view!==tableView && !asks){
-    showNotice(message);
+    showNotice(reason);
     await refreshRefusedListOverlay(item,view,{questionKey});
    }
   };
@@ -11039,7 +11039,7 @@ function bindStudioQuestion(item,card,form,view){
      }else if(!saved && (asks || form.isConnected)){setCardSubmitting(form,false);form.syncSendLabels();}
      view.applyAction();
     });
-    if(asks) void stops.askEnded(key,saved,failure);
+    if(asks) void stops.askEnded(key,saved);
     refreshAfterListSave(saved);
    },
   });
@@ -12305,7 +12305,7 @@ function bindFeedbackForm(form,view=tableView){
    let refreshQuestionUpdate=false,linkedAnswerChanged=false;
    let refreshRefusal=false;
    let refreshListToken=false;
-   let repairDelivered=false,pendingRepairDelivery,askFailure='';
+   let repairDelivered=false,pendingRepairDelivery;
    const clearsUnread=action==='read' || usesWords && (!asksQuestion || item.dataset.questionItem===undefined);
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
    const unparking=action==='unpark';
@@ -12785,7 +12785,6 @@ function bindFeedbackForm(form,view=tableView){
     refreshListToken=refused && error.message===listTokenRefusal;
     // An undone send saved nothing, so the item returns to its state before Send and keeps the words.
     const undone=error instanceof SendUndone;
-    if(!undone) askFailure=error.message;
     const unknownRead=questionRead && !saved && !refused && !undone;
     if(!latestRequest()){
      if(unknownRead) reportReadFailure(error);
@@ -12885,7 +12884,10 @@ function bindFeedbackForm(form,view=tableView){
        if(!unknownRead){
         const reason=refused ? unsentListWords(error.message,refusedWords) : error.message;
         const message=undone ? error.message : prefix+reason;
-        view.showActionResult(item,submission,label,{kind:undone ? 'undone' : 'failure',message});
+        // A question closed its item. Without a row, the reason shows above the rows.
+        const [resultView,resultSubmission]=asksQuestion && view!==tableView ?
+         [tableView,tableView.startAction(item,{redraw:false})] : [view,submission];
+        resultView.showActionResult(item,resultSubmission,label,{kind:undone ? 'undone' : 'failure',message});
        }
       }
      }
@@ -12896,7 +12898,7 @@ function bindFeedbackForm(form,view=tableView){
    }
    finally{
     if(hold.restore()) view.applyAction();
-    if(asksQuestion) void stops.askEnded(key,saved && !notApplied,askFailure);
+    if(asksQuestion) void stops.askEnded(key,saved && !notApplied);
     const submitted=drafts.get(key);
     if(submitted?.stamp===stampAtSubmit){
      if(action==='schedule' && submitted.schedule) delete submitted.schedule.requestId;
@@ -14718,6 +14720,8 @@ function placeAskBox(){
 function askForm(detail,question){
  const asks=form=>form?.querySelector('button[value="question"]') ? form : null;
  const card=question ? detail.querySelector('[data-studio-question-card="'+CSS.escape(question)+'"]') : null;
+ // The card of the question has its own form. Wait for it.
+ if(card?.dataset.loaded==='loading') return null;
  return asks(card?.querySelector('[data-review-form]')) ?? asks(detail.querySelector('[data-feedback-form]')) ??
   asks([...detail.querySelectorAll('[data-studio-question-card] [data-review-form]')].find(asks));
 }

@@ -1517,7 +1517,7 @@ window.reloadRetries=async row=>{
  window.place=NUMBER===1 ? ()=>row(1).querySelector('.wait-item') :
   ()=>document.querySelector('[data-stops-now] article:has([data-go-box-form])');
  window.askLink=()=>[...place()?.querySelectorAll('a') ?? []].find(link=>link.textContent==='Ask a question');
- window.askWords=()=>dialog.querySelector('textarea:is([name=words],[name=feedback])');
+ window.askWords=()=>document.querySelector('[data-list-review-dialog]').querySelector('textarea:is([name=words],[name=feedback])');
  window.boxReady=()=>dialog.open && shown(askWords()) && document.activeElement===askWords() &&
   document.querySelector('#list-review-title').offsetHeight>1;
  window.undoButton=()=>document.querySelector('[data-send-undo] button');
@@ -1530,6 +1530,14 @@ window.reloadRetries=async row=>{
  check(!dialog.open,'The press closes the box.');
  check(!shown(place()),'The press takes the row away.');
  check(needsMeCount()===START-1,'The press changes the count: '+needsMeCount());
+"""
+        refuse_next_save = r"""
+ const send=window.fetch;
+ window.fetch=(url,options)=>{
+  if(options?.method!=='POST') return send(url,options);
+  window.fetch=send;
+  return Promise.resolve(Response.json({reason:'Disk full.'},{status:400}));
+ };
 """
         # A read that started before the answer can still run. Ask again until the answer shows.
         refresh = r"""
@@ -1568,6 +1576,11 @@ window.reloadRetries=async row=>{
                     self.studio_wait(f"shown(place()) && needsMeCount()==={start} && !document.querySelector('[data-send-undo]')")
                     self.assertEqual(list_records.load(MORTY.id, item.id).questions, ())
                     _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+                    self.studio_review_check(open_box)
+                    self.studio_wait("boxReady() && askWords().value==='Which totals?'")
+                    self.studio_review_check(refuse_next_save + leaves.replace("START", str(start)))
+                    self.studio_wait(f"shown(place()) && needsMeCount()==={start} && document.body.innerText.includes('Disk full.')")
+                    self.assertEqual(self.studio_evaluate("[document.body.innerText.split('Disk full.').length-1,shown(askWords()),document.sendActive()]"), [1, False, False])
                     self.studio_review_check(open_box)
                     self.studio_wait("boxReady() && askWords().value==='Which totals?'")
                     self.studio_review_check(leaves.replace("START", str(start)))

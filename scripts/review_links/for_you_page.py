@@ -436,7 +436,7 @@ REFUSAL_STYLE = '''
 .refusal-context p+p{margin-top:8px}
 .refusal-answers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-block:24px}
 .refusal-answers p{margin-top:8px}
-.refusal-card :is(.refusal-answers button,.refusal-tools>button,.refusal-tools [data-later-toggle],.refusal-link){
+.refusal-card :is(.refusal-answers button,.refusal-tools>button,.refusal-tools [data-later-toggle]){
  box-sizing:border-box;font:inherit;min-height:44px;
  margin:0;padding:8px 12px;border:1px solid color-mix(in srgb,var(--ink) 50%,var(--card));
  border-radius:9px;background:transparent;color:var(--ink)}
@@ -448,7 +448,6 @@ REFUSAL_STYLE = '''
 .refusal-card .refusal-command{margin:0}
 .refusal-command summary{width:max-content;min-height:44px;align-content:center;cursor:pointer;font-weight:600}
 .refusal-tools{display:flex;gap:8px;position:absolute;inset:12px 0 auto auto}
-.refusal-card .refusal-link{display:inline-flex;align-items:center;text-decoration:none}
 .refusal-code{margin-top:8px;padding:12px;border:1px solid var(--line);border-radius:6px;background:var(--bg)}
 .refusal-tool{margin-bottom:4px;color:var(--ink-3);font-size:13px}
 .refusal-code .code-block{margin:0}
@@ -888,12 +887,10 @@ function createStopsNow({section,openItem,itemKey,itemRoot,dialog,seconds,change
   /** Take the rows of an item away while nate sends a question about it. */
   ask(key){
    asked.set(key,'sending');
-   for(const card of cards.querySelectorAll('[data-list-key]'))
-    if(itemKey(card.dataset.listKey)===key) card.querySelector('[data-ask-failure]')?.remove();
    drawCards();
   },
   /** Bring the rows back, or keep them away until a read has the saved question. */
-  async askEnded(key,saved,failure=''){
+  async askEnded(key,saved){
    if(!asked.has(key)) return;
    const shown=[...cards.querySelectorAll('[data-list-key]')].some(card=>itemKey(card.dataset.listKey)===key);
    if(saved && shown){
@@ -904,13 +901,6 @@ function createStopsNow({section,openItem,itemKey,itemRoot,dialog,seconds,change
     return;
    }
    asked.delete(key);
-   if(failure) for(const card of cards.querySelectorAll('[data-list-key]')){
-    if(itemKey(card.dataset.listKey)!==key) continue;
-    const line=document.createElement('p');
-    line.dataset.askFailure='';line.className='for-you-notice';line.setAttribute('role','alert');
-    line.textContent=failure;
-    card.querySelector('.stop-main').append(line);
-   }
    drawCards();
   },
  };

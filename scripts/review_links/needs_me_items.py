@@ -32,19 +32,6 @@ class AgentQuestion(NamedTuple):
     question: list_exchange.FiledExchange
 
 
-def mark_time(item: list_records.ListItem) -> datetime | list_records.NoTimestamp:
-    """Find the start of the current mark. Later edits to other marks keep that start."""
-    start: datetime | list_records.NoTimestamp = list_records.NoTimestamp.UNSET
-    marked = False
-    for event in item.log:
-        if isinstance(event.what, list_records.FieldChange) and "marks" in event.what.fields:
-            active = list_records.ItemMark.NEEDS_ME in event.what.fields["marks"]
-            if active and not marked:
-                start = event.time
-            marked = active
-    return start
-
-
 ANSWER = StopKind("Your answer", "answer")
 
 
@@ -58,7 +45,7 @@ def decisions(keeper: staff.StaffId, item: list_records.ListItem,
         try:
             item = list_records.load(keeper, item.id)
         except (OSError, ValueError):
-            return [MissingQuestionText(mark_time(item))]
+            return [MissingQuestionText(the_list.mark_time(item))]
     waits: list[WaitingDecision] = []
     questions: set[str] = set()
     for ask in the_list.needs_me_asks(item, names.members):
@@ -74,8 +61,8 @@ def decisions(keeper: staff.StaffId, item: list_records.ListItem,
                 questions.add(exchange.question.strip())
     sentence = the_list.separate_needs_me_sentence(item, names.members)
     if list_records.ItemMark.NEEDS_ME in item.marks and sentence and sentence not in questions:
-        waits.append(YourAnswer(sentence, mark_time(item)))
-    return waits or [MissingQuestionText(mark_time(item))]
+        waits.append(YourAnswer(sentence, the_list.mark_time(item)))
+    return waits or [MissingQuestionText(the_list.mark_time(item))]
 
 
 def below_title(words: str, title: str) -> str:

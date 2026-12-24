@@ -2133,8 +2133,8 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
     if item.conversation is not None:
         fields["conversation_origin"] = item.conversation.origin
         fields["conversation_turn"] = item.conversation.turn
-    if _question_of_nate_waits(fields):
-        fields[_TEAM_TURN] = json.dumps(nate_waits_for_team(item))
+    if (team_turn := nate_waits_for_team(item)) or _question_of_nate_waits(fields):
+        fields[_TEAM_TURN] = json.dumps(team_turn)
     return fields
 
 
@@ -12589,22 +12589,25 @@ def _marked_for_nate(item: ListItem) -> bool:
         item.conversation is None or item.question_kind is NoQuestionItem.ORDINARY)
 
 
-def _mark_request_time(item: ListItem) -> Timestamp:
-    """Find the latest start of the Needs me mark or of its sentence."""
-    latest: Timestamp = NoTimestamp.UNSET
+def mark_time(item: ListItem) -> Timestamp:
+    """Find the start of the current Needs me mark. Later edits to other marks keep that start."""
+    start: Timestamp = NoTimestamp.UNSET
     marked = False
     for event in item.log:
-        if not isinstance(event.what, FieldChange):
-            continue
-        fields = event.what.fields
-        if "marks" in fields:
-            active = ItemMark.NEEDS_ME in fields["marks"]
+        if isinstance(event.what, FieldChange) and "marks" in event.what.fields:
+            active = ItemMark.NEEDS_ME in event.what.fields["marks"]
             if active and not marked:
-                latest = event.time
+                start = event.time
             marked = active
-        if fields.get("needs_me_sentence"):
-            latest = event.time
-    return latest
+    return start
+
+
+def _mark_request_time(item: ListItem) -> Timestamp:
+    """Find the latest start of the Needs me mark or of its sentence."""
+    times = [event.time for event in item.log
+             if isinstance(event.what, FieldChange) and event.what.fields.get("needs_me_sentence")]
+    start = mark_time(item)
+    return max((moment for moment in (start, *times) if isinstance(moment, datetime)), default=start)
 
 
 def nate_waits_for_team(item: ListItem) -> bool:
