@@ -12,6 +12,11 @@ from typing import final
 from unittest import mock
 
 from scripts.style import style_admin
+from scripts.style.style_reader_test_support import python_reader
+
+
+def setUpModule() -> None:
+    _ = unittest.enterModuleContext(python_reader())
 
 
 @final
