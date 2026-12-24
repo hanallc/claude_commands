@@ -3,18 +3,27 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Literal
 
 from scripts.lib import cancellation, conf
-from scripts.production.item_words import ItemMark, ItemState, ItemType
+from scripts.production.item_words import ItemMark, ItemState, ItemType, WorkStep
 
-type Section = Literal["states", "marks", "types"]
-type Member = ItemState | ItemMark | ItemType
+
+class Button(StrEnum):
+    WORK_ON_NOW = "Work on now"
+    ADD_TO_QUEUE = "Add to queue"
+
+
+type Section = Literal["states", "marks", "types", "steps", "buttons"]
+type Member = ItemState | ItemMark | ItemType | WorkStep | Button
 _SECTIONS: Mapping[Section, tuple[Member, ...]] = {
     "states": tuple(ItemState),
     "marks": tuple(ItemMark),
     "types": tuple(ItemType),
+    "steps": tuple(WorkStep),
+    "buttons": tuple(Button),
 }
 
 
@@ -30,12 +39,22 @@ class Definition:
             return self.shown("states", member.name.lower())
         if isinstance(member, ItemMark):
             return self.shown("marks", member.name.lower())
+        if isinstance(member, WorkStep):
+            return self.shown("steps", member.value)
+        if isinstance(member, Button):
+            return self.shown("buttons", member.name.lower())
         return self.shown("types", member.name.lower())
 
 
-# Standalone helpers and the base browser script use the saved words without a file read.
+def _fixed_word(member: Member) -> str:
+    if isinstance(member, WorkStep):
+        return "Working" if member is WorkStep.TASK_WORKING else member.value.capitalize()
+    return member.value
+
+
+# Standalone helpers and the base browser script use the repository words without a file read.
 FIXED = Definition(MappingProxyType({
-    (section, member.name.lower()): member.value
+    (section, member.name.lower()): _fixed_word(member)
     for section, members in _SECTIONS.items() for member in members
 }))
 

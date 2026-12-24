@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import pickle
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -14,13 +15,13 @@ import unittest
 from weakref import WeakSet
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from threading import Event
-from contextlib import AbstractContextManager, redirect_stderr
+from contextlib import AbstractContextManager, closing, redirect_stderr
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from time import monotonic
-from typing import TypedDict, cast
+from typing import BinaryIO, TypedDict, cast
 from unittest.mock import patch
 
 from scripts.lib.transcript_test_support import compressed_copy
@@ -34,17 +35,73 @@ from scripts.shot_report.episodes import (
 from scripts.shot_report.transcripts import (
     AttemptCountInferredFromImages, AvailableTimingSource, ExactAttemptCountFromOrderedCaptures, ExactOrderedCaptureAttempts,
     FailedCapture, HanaShotDurationUnavailable, MeasuredHanaShotDuration, NamedCaptureView, NO_SCAN_CACHE, PersistentScanCache,
-    ProjectAttribution, RememberedScript, SelectedCaptureTarget, SuccessfulCapture, ToolCall, TranscriptScan, TranscriptToolEvent,
+    ProjectAttribution, ReadableScriptText, RememberedScript, SelectedCaptureTarget, SuccessfulCapture, ToolCall, TranscriptScan, TranscriptToolEvent,
     parsed_tool_event_category, scan_calls,
 )
 from scripts.shot_report.transcripts import _classify, _claude_encoded, _parse_lines, _remember, _shell_classification  # pyright: ignore[reportPrivateUsage]
-from scripts.shot_report.transcripts import CachedScanEvidence, ScanIndex, _restore, _writer  # pyright: ignore[reportPrivateUsage]
+from scripts.shot_report.transcripts import CachedScanEvidence, CachedTranscriptEvidence, ScanIndex, _RecordWriter, _restore, _signature, _writer  # pyright: ignore[reportPrivateUsage]
+
+
+class _Stop(BaseException):
+    """Stop a scan as a kill does."""
+
+
+def _saved_texts(record: Path) -> dict[str, str]:
+    with closing(sqlite3.connect(record.with_suffix(".events"))) as db:
+        rows = cast(list[tuple[bytes, bytes]], db.execute("SELECT path,content FROM scripts").fetchall())
+    return {path.decode("utf-8", "surrogatepass"): content.decode("utf-8", "surrogatepass") for path, content in rows}
+
+
+def _old_state(record: Path) -> CachedTranscriptEvidence:
+    """Put the script texts back in the state, as older versions saved them."""
+    entry = _restore(record)
+    texts = _saved_texts(record)
+    for path, script in entry.progress.remembered_scripts.items():
+        fields = cast(dict[str, object], vars(script))
+        del fields["text"]
+        fields["content"] = texts[path]
+    return entry
+
+
+def _saved_record(cache: PersistentScanCache, path: Path) -> Path:
+    index = cast(ScanIndex, pickle.loads(cache.path.read_bytes()))
+    return cache.path.with_name(cache.path.name + ".records") / index.files[str(path)].record
+
+
+def _save_old_state(cache: PersistentScanCache, path: Path) -> None:
+    record = _saved_record(cache, path)
+    _ = record.write_bytes(pickle.dumps(_old_state(record), protocol=5))
+    with closing(sqlite3.connect(record.with_suffix(".events"))) as db:
+        _ = db.execute("DROP TABLE scripts")
+    index = cast(ScanIndex, pickle.loads(cache.path.read_bytes()))
+    index.files[str(path)] = replace(index.files[str(path)], signature=_signature(record))
+    _ = cache.path.write_bytes(pickle.dumps(index))
+
+
+def _scan_stops() -> dict[str, AbstractContextManager[object]]:
+    flush = _RecordWriter.flush
+
+    def stop_after_flush(writer: _RecordWriter) -> None:
+        flush(writer)
+        raise _Stop
+
+    def stop_in_state(_entry: object, target: BinaryIO, protocol: int) -> None:
+        _ = target.write(bytes([128, protocol]))
+        raise _Stop
+
+    return {
+        "before the table write": patch.object(_RecordWriter, "save_scripts", side_effect=_Stop),
+        "in the table write": patch.object(_RecordWriter, "flush", side_effect=_Stop),
+        "after the table write": patch.object(_RecordWriter, "flush", stop_after_flush),
+        "in the state write": patch.object(pickle, "dump", stop_in_state),
+        "after the state write": patch.object(transcripts, "_save_cache", side_effect=_Stop),
+    }
 
 
 def _legacy_cache(cache: PersistentScanCache) -> CachedScanEvidence:
     index = cast(ScanIndex, pickle.loads(cache.path.read_bytes()))
     directory = cache.path.with_name(cache.path.name + ".records")
-    files = {name: replace(_restore(directory / item.record), device=item.device, inode=item.inode,
+    files = {name: replace(_old_state(directory / item.record), device=item.device, inode=item.inode,
                            observed_size=item.observed_size, modified_ns=item.modified_ns, cursor=item.cursor)
              for name, item in index.files.items()}
     for name, entry in files.items():
@@ -718,6 +775,96 @@ class TranscriptTest(unittest.TestCase):
                 self.assertEqual((repaired.bytes_read, again.bytes_read), (path.stat().st_size, 0))
                 self.assertEqual(repaired.tool_events, expected.tool_events)
                 self.assertEqual(again, expected)
+
+    def _assert_append_matches_full_scan(self, root: Path, path: Path, cache: PersistentScanCache) -> None:
+        actual = scan_calls(path.parent, root / "codex", cache=cache)
+        full = scan_calls(path.parent, root / "codex")
+        self.assertEqual(actual, full)
+        self.assertEqual(actual.tool_events, full.tool_events)
+        self.assertEqual(split_episodes(actual, 300, tool_events=actual.tool_events),
+                         split_episodes(full, 300, tool_events=full.tool_events))
+
+    def test_script_texts_survive_a_stop_at_each_write(self) -> None:
+        cwd = "/fictional/studio"
+        # A second use of this edit on its own result adds one more line.
+        edit: dict[str, object] = {"file_path": "shot.sh", "old_string": "grim", "new_string": "grim /tmp/more.png\ngrim"}
+        for form in ("old", "new"):
+            for name, stop in (("no stop", None), *_scan_stops().items()):
+                with self.subTest(form=form, stop=name), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    path = root / "claude" / "session.jsonl"
+                    _claude_tools(path, [
+                        ("Write", {"file_path": "shot.sh", "content": "grim /tmp/first.png\n"}, False),
+                        ("Write", {"file_path": "keep.sh", "content": "grim /tmp/keep.png # keep text\n"}, False),
+                        ("Edit", edit, False),
+                        ("Bash", {"command": "bash shot.sh"}, False),
+                    ], cwd)
+                    rows = path.read_text().splitlines(keepends=True)
+                    _ = path.write_text("".join(rows[:4]))
+                    cache = PersistentScanCache(root / "scan.pickle")
+                    _ = scan_calls(path.parent, root / "codex", cache=cache)
+                    if form == "old":
+                        _save_old_state(cache, path)
+                        self.assertIn(b"# keep text", _saved_record(cache, path).read_bytes())
+                    with path.open("a") as target:
+                        _ = target.write("".join(rows[4:]))
+                    if stop is not None:
+                        with stop, self.assertRaises(_Stop):
+                            _ = scan_calls(path.parent, root / "codex", cache=cache)
+                    self._assert_append_matches_full_scan(root, path, cache)
+                    record = _saved_record(cache, path)
+                    self.assertEqual(_saved_texts(record), {
+                        cwd + "/shot.sh": "grim /tmp/more.png\ngrim /tmp/first.png\n",
+                        cwd + "/keep.sh": "grim /tmp/keep.png # keep text\n",
+                    })
+                    self.assertNotIn(b"# keep text", record.read_bytes())
+                    self.assertEqual(scan_calls(path.parent, root / "codex", cache=cache).bytes_read, 0)
+
+    def test_script_text_is_read_on_use_and_written_on_change(self) -> None:
+        script, first = "/fictional/studio/shot.sh", "grim /tmp/first.png\n"
+        # Half of a surrogate pair is valid in transcript JSON.
+        changed = "grim /tmp/second.png\necho " + chr(0xD83D) + "\n"
+        cases: list[tuple[str, dict[str, object], list[str], int, dict[str, str]]] = [
+            ("Bash", {"command": "ls"}, [], 0, {script: first}),
+            ("Bash", {"command": "bash shot.sh"}, [script], 0, {script: first}),
+            ("Write", {"file_path": "shot.sh", "content": first}, [script], 0, {script: first}),
+            ("Write", {"file_path": "shot.sh", "content": changed}, [script], 1, {script: changed}),
+            ("Bash", {"command": "bash shot.sh"}, [script], 0, {script: changed}),
+            ("Bash", {"command": "rm shot.sh"}, [], 1, {}),
+        ]
+        read, save = ReadableScriptText.read, _RecordWriter.save_scripts
+        reads: list[str] = []
+        writes: list[int] = []
+
+        def track_read(text: ReadableScriptText) -> str:
+            reads.append(text.path)
+            return read(text)
+
+        def track_save(writer: _RecordWriter, scripts: dict[str, RememberedScript]) -> None:
+            before = writer.db.total_changes
+            save(writer, scripts)
+            writes.append(writer.db.total_changes - before)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "claude" / "session.jsonl"
+            _claude_tools(path, [("Write", {"file_path": "shot.sh", "content": first}, False),
+                                 *((name, value, False) for name, value, _, _, _ in cases)], "/fictional/studio")
+            rows = path.read_text().splitlines(keepends=True)
+            _ = path.write_text("".join(rows[:2]))
+            cache = PersistentScanCache(root / "scan.pickle")
+            _ = scan_calls(path.parent, root / "codex", cache=cache)
+            for number, (name, value, expected_reads, expected_writes, texts) in enumerate(cases, 1):
+                with self.subTest(number=number, name=name, value=value):
+                    with path.open("a") as target:
+                        _ = target.write("".join(rows[number * 2:number * 2 + 2]))
+                    reads.clear()
+                    writes.clear()
+                    with (patch.object(ReadableScriptText, "read", track_read),
+                          patch.object(_RecordWriter, "save_scripts", track_save)):
+                        self._assert_append_matches_full_scan(root, path, cache)
+                    self.assertEqual((reads, writes), (expected_reads, [expected_writes]))
+                    self.assertEqual(_saved_texts(_saved_record(cache, path)), texts)
 
     def test_second_scan_waits_for_store_lock(self) -> None:
         with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as pool:
