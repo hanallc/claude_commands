@@ -976,8 +976,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
               new_item_notice_log(self.root, morty.id) as log, redirect_stdout(output), redirect_stderr(errors)):
             arguments = [kind, unit.name, words, "--session", "another-session"]
             # A manual retry needs both a lost reply and an unreadable receipt.
+            saves = self.server.studio_cache.readers.saves
             with patch.object(review_submissions, "filed_list_submission", side_effect=OSError("Receipt unavailable.")):
                 code = new_item.main(arguments)
+            self.assertEqual(self.server.studio_cache.readers.saves, saves, "The command must name itself as an agent.")
             self.finish_new_item_posts()
             if fail_retry:
                 self.assertEqual(code, new_item.Outcome.FAILED, errors.getvalue())

@@ -158,22 +158,21 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertFalse(cache.current(page))
 
             fresh = replace(snapshot, list_detail_records=details)
-            notify = Mock()
-            watch = Mock(spec=studio_cache.SourceWatch, notify=notify)
-            reviews.on_review_publication = cache.wake_worker
-            with patch.object(cache, "watch", watch), patch.object(reviews, "_rebuild", return_value=fresh):
+            wake = Mock()
+            reviews.on_review_publication = wake
+            with patch.object(reviews, "_rebuild", return_value=fresh):
                 reviews.start()
                 reviews.invalidate()
                 reviews.synchronize()
                 self.assertIs(reviews.get(), fresh)
                 self.assertEqual(fresh.version, snapshot.version)
-                notify.assert_called()
+                wake.assert_called()
 
     def test_studio_worker_checks_kept_pages_after_review_checks_the_save(self) -> None:
         class StudioWorker(studio_cache.StudioPageCache):
             @override
-            def _warm_once(self, *, check_clock: bool = True) -> None:
-                super()._warm_once(check_clock=check_clock)
+            def _warm_once(self) -> None:
+                super()._warm_once()
                 passed.set()
 
         for row in ("unchanged", "changed", "refresh", "failure", "start", "stopped", "replay", "uninitialized"):
@@ -194,7 +193,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     return renders[-1]
 
                 compare = Mock(wraps=self.server.studio_inputs)
-                studio = StudioWorker(render, self.server.studio_inputs, interval=10, warm_inputs=compare,
+                studio = StudioWorker(render, compare, interval=10,
                                       defer_comparison=reviews.defer_studio_comparison)
                 _ = stack.callback(studio.close)
                 reviews.readers.studio = studio.readers.studio
@@ -206,7 +205,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     renders.clear()
                 if row == "replay":
                     reader.last_read -= 600
-                    reader.last_build = -math.inf
                     reviews.readers.review.last_read -= 600
                 with studio.record_save() if row == "replay" else studio.saving():
                     if row != "uninitialized":
@@ -235,7 +233,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 if row == "replay":
                     self.assertFalse(reviews.readers.review.active())
                     self.assertFalse(reader.active())
-                    self.assertEqual(reader.idle_delay(), 0)
+                compare.reset_mock()
+                # The save woke the worker before its start. A second pass for that wake could end the next wait early.
+                reader.ready.clear()
                 studio.start()
                 self.assertTrue(passed.wait(1))
                 if row in ("start", "stopped", "replay", "uninitialized"):
@@ -257,7 +257,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertIs(reviews.linked_records(), list_page.LinkedReviewRead.FROM_DISK)
                 else:
                     self.assertIs(reviews.linked_records(), reviews.retained().records)
-                compare.assert_called_once_with()
+                # The check reads the inputs, and a render reads them again.
+                self.assertEqual(compare.call_count, 1 if row == "unchanged" else 2)
                 self.assertEqual(renders, [] if row == "unchanged" else [b"saved"])
                 self.assertEqual(studio.read("").body, record.read_bytes())
 

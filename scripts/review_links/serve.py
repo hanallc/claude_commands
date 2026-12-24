@@ -28,7 +28,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import threading
 from collections.abc import Callable, Generator, Mapping
@@ -66,7 +65,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.production.development_roles import is_test_kind
 from scripts.list_stop import admission as list_admission
-from scripts.review_links import stop_view
+from scripts.review_links import capture_profile, stop_view
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
@@ -433,23 +432,34 @@ def page_screenshot(firefox: str, render_url: str, capture: new_item_dialog.Live
     """Render the live snapshot at its original viewport size."""
     request = capture.request
     limit = new_item_dialog.read_stored_image_byte_limit()
-    with tempfile.TemporaryDirectory(prefix="console-capture-") as folder:
-        profile = Path(folder)
-        output = profile / "page.png"
-        theme = int(request.dark)
-        _ = (profile / "user.js").write_text(
-            f'user_pref("ui.systemUsesDarkTheme", {theme});\n'
-            + 'user_pref("layout.css.devPixelsPerPx", "1.0");\n'
-            + 'user_pref("ui.prefersReducedMotion", 1);\n'
-            + 'user_pref("network.proxy.type", 0);\n', encoding="utf-8")
-        run_process_group([firefox, "--headless", "--no-remote", "--profile", folder,
+    settings = (f'user_pref("ui.systemUsesDarkTheme", {int(request.dark)});\n'
+                + 'user_pref("layout.css.devPixelsPerPx", "1.0");\n'
+                + 'user_pref("ui.prefersReducedMotion", 1);\n'
+                + 'user_pref("network.proxy.type", 0);\n')
+    capture_profile.remove_left_profiles()
+    with capture_profile.capture_profile(settings) as profile:
+        output = profile.folder / "page.png"
+        run_process_group([firefox, "--headless", "--no-remote", "--profile", str(profile.folder),
                            "--window-size", f"{request.width},{request.height}", "--screenshot", str(output), render_url],
-                          timeout=15).check_returncode()
+                          timeout=15, pass_fds=(profile.lock,)).check_returncode()
         with output.open("rb") as stream:
             image = stream.read(limit + 1)
     if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > limit:
         raise OSError("Firefox did not return a PNG within the attachment limit.")
     return image
+
+
+def page_capture_failure(error: OSError | subprocess.SubprocessError) -> str:
+    """Name why a picture failed. The error text of a command holds the page address, so do not use it."""
+    match error:
+        case subprocess.TimeoutExpired():
+            return f"Firefox did not finish in {error.timeout:g} s"
+        case subprocess.CalledProcessError():
+            return f"Firefox ended with status {error.returncode}"
+        case OSError():
+            return error.strerror or " ".join(str(error).splitlines())
+        case _:
+            return type(error).__name__
 
 
 PAGE_CAPTURE_TTL_SECONDS = 600
@@ -2981,17 +2991,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if request_id:
             cast(ReviewLinksServer, self.server).start_image_request(request_id)
         # News, scheduled logs and the state of kept Go words use POST for reads.
-        read = route.path in (CONSOLE_NEWS_PATH, scheduled_runs.LOG_PATH, go_ledger.GO_WORDS_PATH)
+        # An agent files an item, but no page load of nate waits for it.
+        no_save = (route.path in (CONSOLE_NEWS_PATH, scheduled_runs.LOG_PATH, go_ledger.GO_WORDS_PATH)
+                   or self.headers.get(send_hold.AGENT_HEADER) == "1")
         cache = cast(ReviewLinksServer, self.server).studio_cache
         replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
-        save = nullcontext() if read else cache.record_save() if replay else cache.saving()
+        save = nullcontext() if no_save else cache.record_save() if replay else cache.saving()
         try:
             with save:
-                self._save_reply_pending = not read
+                self._save_reply_pending = not no_save
                 self._post_route(route)
         finally:
             self._save_reply_pending = False
-            if not read and not replay:
+            if not no_save and not replay:
                 cast(ReviewLinksServer, self.server).review_cache.wake_for_check()
             if request_id:
                 cast(ReviewLinksServer, self.server).finish_image_request(request_id)
@@ -7658,14 +7670,6 @@ class StaffSnapshotAttempt:
     result: staff.StaffSnapshot | staff.ReadStaffAuthority
 
 
-@dataclass(frozen=True)
-class StudioWatchStaff:
-    """Keep the local staff read from the last Studio watch pass."""
-    path: Path
-    stamp: record_store.FileStamp
-    members: staff.StaffSnapshot
-
-
 class StudioSendHolds(send_hold.Holds):
     """Share active holds for picture deletes and Sequence unlinks."""
 
@@ -8042,7 +8046,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.branch_deletions_lock: threading.Lock = threading.Lock()
         self._staff_snapshot_lock: threading.Lock = threading.Lock()
         self._staff_snapshot: StaffSnapshotAttempt | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
-        self._studio_watch_staff: StudioWatchStaff | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
         defer_moves = False
         if mode is ServerMode.LIVE:
             list_admission.prepare()
@@ -8080,7 +8083,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.closed_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache(self.review_cache.question_queue)
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
-            warm_inputs=self.studio_watch_inputs, normalize_query=list_page.studio_cache_query,
+            normalize_query=list_page.studio_cache_query,
             defer_comparison=self.review_cache.defer_studio_comparison,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
         self.linked_review_reads: linked_review_reads.LinkedReviewReads = linked_review_reads.LinkedReviewReads(
@@ -8197,11 +8200,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.source_watcher = studio_cache.SourceWatcher.open()
             if isinstance(self.source_watcher, studio_cache.SourceWatcher):
                 self.review_cache.watch = self.source_watcher.subscribe()
-                self.studio_cache.watch = self.source_watcher.subscribe()
-                self.studio_cache.input_paths = (
-                    conf.path("review_links"), conf.path("user_zone"), self.store_folder / settings_page.THEME_FILE,
-                    *((staff.record_path(),) if staff.is_owner() else ()),
-                )
         self.review_cache.start()
         self.studio_cache.start()
         try:
@@ -8591,31 +8589,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def studio_inputs(self) -> studio_cache.StudioInputs:
         with self.staff_read_scope():
-            return self.studio_inputs_for(staff.snapshot())
-
-    def studio_inputs_for(self, members: staff.StaffSnapshot) -> studio_cache.StudioInputs:
-        unlinks = self.send_holds.sequence_unlinks()
-        held_ids = tuple(sorted(hold.hold for holds in unlinks.values() for hold in holds))
-        records = self.list_review_records()
-        publication = records if isinstance(records, review_page.ReviewCardRecords) else None
-        return studio_cache.StudioInputs(members, user_zone(), repr((publication is not None, held_ids, record_store.list_view())),
-                                         settings_page.theme(self.store_folder), publication, held_unlinks=unlinks)
-
-    def studio_watch_inputs(self) -> studio_cache.StudioInputs:
-        """Check the local staff stamp before reading staff for the Studio worker."""
-        if not staff.is_owner():
-            return self.studio_inputs()
-        path = staff.record_path()
-        try:
-            stamp = record_store.file_stamp(path)
-        except OSError:
-            return self.studio_inputs()
-        if stamp == record_store.MISSING_STAMP:
-            return self.studio_inputs()
-        kept = self._studio_watch_staff
-        if not isinstance(kept, StudioWatchStaff) or (path, stamp) != (kept.path, kept.stamp):
-            kept = self._studio_watch_staff = StudioWatchStaff(path, stamp, staff.snapshot())
-        return self.studio_inputs_for(kept.members)
+            unlinks = self.send_holds.sequence_unlinks()
+            held_ids = tuple(sorted(hold.hold for holds in unlinks.values() for hold in holds))
+            records = self.list_review_records()
+            publication = records if isinstance(records, review_page.ReviewCardRecords) else None
+            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), repr((held_ids, record_store.list_view())),
+                                             settings_page.theme(self.store_folder), publication is not None, publication,
+                                             held_unlinks=unlinks)
 
     def list_review_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache
@@ -8790,6 +8770,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def capture_page(self, key: str, firefox: str, base: str, capture: new_item_dialog.LivePageCapture) -> None:
         image: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
         render_query = f"token={secrets.token_urlsafe(24)}"
+        started = time.monotonic()
         try:
             if self._stopping.is_set():
                 return
@@ -8799,8 +8780,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
             render_url = urljoin(base, f"{PAGE_CAPTURE_RENDER_PATH}?{render_query}")
             png = page_screenshot(firefox, render_url, capture)
             image = new_item_dialog.PageScreenshot(png, new_item_dialog.PageViewport(request.width, request.height, request.dark))
-        except (OSError, subprocess.SubprocessError):
-            pass
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"review-links page capture: no picture after {time.monotonic() - started:.1f} s: "
+                  + page_capture_failure(error), file=sys.stderr)
         except conf.Unusable as error:
             print(f"review-links page capture: {error}", file=sys.stderr)
         finally:
