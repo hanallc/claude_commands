@@ -35,7 +35,7 @@ The director profile comes from `/default_models unit`.
 Forward `--profile FAMILY:MODEL:EFFORT` for a new test unit under a test showrunner.
 Use `--account ACCOUNT` for the selected numbered workers account when the profile uses Codex.
 Retry the same command if profile publication is pending.
-For a stopped unit, use `agents resume <name>`. A new start refuses.
+A stopped unit keeps its conversation, on Claude and on Codex. Use `agents resume <name>`. A new start refuses.
 Use `--resume` with `--cwd` to restore a stopped conversation.
 For a trust refusal, show its `Run:` command.
 The user runs that command on the launch account before a retry.

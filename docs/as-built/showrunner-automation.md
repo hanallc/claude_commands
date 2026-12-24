@@ -2084,7 +2084,8 @@ Copied pane marks do not select rows.
   The [configuration lifetime](agent-registry.md#configuration-lifetimes) keeps settings consistent across helper processes.
   Tests use private `MODELS_CONFIG_FILE`, `CODEX_CONFIG_FILE`, `CODEX_MODELS_CACHE_FILE`, and `CODEX_CATALOG_SYNC_STATE_FILE` paths.
 
-- A start of a stopped unit that has a conversation refuses before it opens a session. The refusal names `agents resume UNIT`.
+- A new start of a stopped Claude or Codex unit that keeps its conversation refuses before it changes a record or opens a session.
+  The refusal reads "UNIT is stopped and keeps its conversation. Run agents resume UNIT."
 - A re-run of `add_unit.py` must name its original mode; the mode comes from the commit subject, then the configured plan, then the stub.
 
 - `merge_checkpoint.py` accepts a Merge tests command only with status zero.

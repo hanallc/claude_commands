@@ -891,6 +891,14 @@ class AddUnitAccountsTests(AddUnitTestCase):
             if claude_row is not None:
                 self.assertEqual(first_owner.id, claude_row.id)
             running = False
+            if live:
+                # A new start of the stopped unit refuses before it saves an intent or opens a session.
+                roster = self.staff.staff_file.read_bytes()
+                again = self.cli(*command)
+                self.assertEqual((again.returncode, again.stderr), (
+                    2, f"add_unit: {name} is stopped and keeps its conversation. Run agents resume {name}.\n"))
+                self.assertEqual((len(attempts), intent_file.exists()), (1 + repeats, False))
+                self.assertEqual(self.staff.staff_file.read_bytes(), roster)
             # The role of the live unit names only Claude now. The conversation keeps its program.
             if repeats:
                 # An intent of the finished start does not bind this resume to its settings.

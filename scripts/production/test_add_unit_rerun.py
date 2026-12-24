@@ -410,7 +410,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             kept = self.cli("alpha", "docs/plans/given.md")
         launch.assert_not_called()
         self.assertEqual((kept.returncode, kept.stderr), (
-            2, "add_unit: alpha: native session conflicts with retained staff identity. Run agents resume alpha.\n"))
+            2, "add_unit: alpha is stopped and keeps its conversation. Run agents resume alpha.\n"))
         with patch.dict(os.environ, self.env):
             self.assertEqual(unit_membership(self.production_name, "alpha"), first)
         transcript.unlink()

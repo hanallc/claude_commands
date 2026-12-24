@@ -740,11 +740,17 @@ def _has_no_conversation(row: staff.StaffRow) -> bool:
 
 
 def require_no_stopped_conversation(production: Production, unit: str, record: staff.StaffSnapshot) -> None:
-    """Refuse a new Claude session for a stopped unit. Its staff row keeps the earlier conversation."""
+    """Refuse a new session for a stopped unit. Its staff row keeps the earlier conversation."""
     row = _unit_member(production, unit, record, "")
-    if (row is not None and isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)
-            and has_conversation(row.current_session)):
-        raise Refusal(f"{unit}: native session conflicts with retained staff identity. Run {shlex.join(['agents', 'resume', unit])}.")
+    if row is None:
+        return
+    if models_registry.conversation_family(row) == "codex":
+        stopped = isinstance(herdr.read_conversation(row.current_session, "codex"), herdr.StoppedConversation)
+    else:
+        stopped = (isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)
+                   and has_conversation(row.current_session))
+    if stopped:
+        raise Refusal(f"{unit} is stopped and keeps its conversation. Run {shlex.join(['agents', 'resume', unit])}.")
 
 
 def replace_start_session(row: staff.StaffRow, native: staff.StaffId, family: member_launch.Family, home: Path) -> staff.StaffRow:
@@ -3559,9 +3565,11 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                 request = replace(request, session=request.session._replace(handoff=ResumeStoppedSession()))
 
                 ready = preflight(request, unit_account, record=identity_record, director=ready.director)
-            if (isinstance(request.session, NewSession) and isinstance(unit_account, accounts.NamedAccount) and kept is None
-                    and not isinstance(ready.plan_transition, BriefToPlanTransition)
-                    and not isinstance(_pending_launch(request), LivePendingOpening)):
+            # A saved Codex start continues in recover_codex_unit.
+            continues = (bool(read_opening(request.opening)) if isinstance(unit_account, accounts.CodexWorkersAccount)
+                         else kept is not None or isinstance(_pending_launch(request), LivePendingOpening))
+            if (isinstance(request.session, NewSession) and not continues
+                    and not isinstance(ready.plan_transition, BriefToPlanTransition)):
                 require_no_stopped_conversation(production, unit, identity_record)
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
             if isinstance(source_cast, UnitCast) and source_cast.saved:
