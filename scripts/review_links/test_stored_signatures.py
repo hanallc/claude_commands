@@ -15,8 +15,8 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import (
-    change_browser, change_page, go_ledger, list_page, receipt_alert, send_hold, serve, studio_page,
-    unapplied_saves,
+    change_browser, change_page, go_ledger, list_page, receipt_alert, save_receipts, send_hold, serve,
+    studio_page, unapplied_saves,
 )
 from scripts.review_links.review_links_test_support import (
     ReviewLinksServerFixture, capture_sender, setUpModule as setUpModule,
@@ -83,7 +83,9 @@ class StoredSignatureTests(ReviewLinksServerFixture):
                 hold = self.press(go_ledger.GO_PATH, body)
                 self.write_secret("{")
             status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{hold}")
+            receipt = save_receipts.check(go_ledger.GO_PATH, {}, body.encode(), hold)
         self.assertEqual(status, 200, result)
+        self.assertIsInstance(receipt, send_hold.Done)
         self.write_secret(secret)
         self.assertIsInstance(list_page.unsent_go_note(self.root, self.root, body), unapplied_saves.Note)
 
