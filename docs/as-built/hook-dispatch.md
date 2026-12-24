@@ -47,6 +47,14 @@ follow a `cd` or `pushd` that the text fixes; for the Python proof, a folder cha
 does not fix counts as a move into a projects folder. It also denies a move or removal of a folder that
 holds a conversation file. Reads and memory files stay allowed. The check reads command
 text, so a script that builds the path at run time gets past it.
+A `>` inside a quoted word before a conversation file also counts as a redirection, because a program can run that word
+as code. Only a known reader is excepted (`is_reader`): `grep`, `rg`, `jq`, and `python -c` code that only reads, also behind
+`env -C`. Such code imports only `READER_MODULES`, opens files only in a literal read mode, and starts no program
+(`python_only_reads`). An unknown program or module keeps the refusal.
+Known limits: the full text of `eval`, `ssh` and a shell behind `timeout`, `xargs` or `env -C` is not read as shell code,
+and `echo x >| <conversation file>` passes.
+The refusal names `send.py received NAME HH:MM` to print a read message again. It names no `cp`: Claude Code
+shows a permission prompt for a copy from a projects folder.
 The same hook also denies a write to a memory file (`~/.claude*/projects/*/memory`) by a unit director,
 a worker (List 3192) or a showrunner (List 5689). It reads the staff row of the session only when the payload names a memory folder.
 The memory check runs the same Write, Edit, Bash and `apply_patch` checks with a memory path counted as a
