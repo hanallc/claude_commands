@@ -41,11 +41,12 @@ from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
 from scripts.statusline import counts_row
-from scripts.production import investigation, list_workflows, next_item, obsolete_records
+from scripts.production import investigation, list_workflows, next_item, obsolete_records, proposal_issue
 from scripts.production import family_move, list_exchange, list_records, list_settings, record_store, staff, the_list, update_registration
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, list_page, moved_saves, new_item_dialog, page_frame
 from scripts.review_links import review_items, review_link, review_page, save_receipts, send_hold, serve, studio_page
+from scripts.style import style_proposals
 
 CODE = Path(__file__).resolve().parents[2]
 APPROVED = SEALED / "work/approved.json"
@@ -1137,6 +1138,18 @@ def investigation_place(plan: family_move.Plan) -> tuple[str, ...]:
     raise ValueError("The sealed copy has no queued investigation.")
 
 
+def open_approved_decisions() -> tuple[tuple[str, ...], ...]:
+    """The approved style decisions that give tickets, by owner and creation date, from the store that is in use."""
+    folder = Path.home() / "rust/hanadocs/issues"
+    return tuple((member.id, *decision) for member in staff.snapshot().rows if member.kind in ("showrunner", "producer")
+                 for decision in sorted(
+                     (issue.value("date_created"), issue.path.name, issue.value("style_rule"), issue.value("style_crate"),
+                      issue.value("style_rule_blob"), issue.value("unit"))
+                     for issue in proposal_issue.proposal_store_issues(folder, owner=member.id)
+                     if issue.value("status") == "open" and style_proposals.is_decision(issue)
+                     and isinstance(proposal_issue.decision_answer(issue), proposal_issue.ApprovedDecision)))
+
+
 @dataclass(frozen=True)
 class MovedQueueView:
     """What nate sees of a family: the /next answers, the status line, the Review page and the For you count."""
@@ -1206,6 +1219,7 @@ def main() -> int:
     except family_move.MoveFault as error:
         print(f"FAIL before the first write: {error}", file=sys.stderr)
         return 1
+    decisions = open_approved_decisions() if family is Family.PROPOSALS else ()
     queue_view = MovedQueueView.read(family) if family in (Family.PROPOSALS, Family.EFFICIENCY) else None
     new = {row["key"] for row in plan.records if row["item"] == "new"}
     states: dict[str, list_records.ItemState] = {}
@@ -1364,6 +1378,10 @@ def main() -> int:
             proof.check("The status line gives the same counts", queue_view.status_line == after_move.status_line, 0)
         proof.check("Each active card is hidden, and its item is on the List",
                     not after_move.visible and after_move.hidden == queue_view.hidden + len(queue_view.visible) > 0, 0)
+    if family is Family.PROPOSALS:
+        after = open_approved_decisions()
+        print(f"Open approved style decisions: {len(decisions)} before the move, {len(after)} after the release.")
+        proof.check("The same approved style decisions stay open in the same order", bool(decisions) and after == decisions, 0)
     moved_parent = list_records.load(plan.keeper, claim.parent)
     check_released(family, proof)
     if trial is not None:

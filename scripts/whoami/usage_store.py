@@ -121,6 +121,7 @@ class LabelWindow(TypedDict):
 class LabelUsage(TypedDict, total=False):
     five_hour: LabelWindow
     weekly: LabelWindow
+    weekly_fable: LabelWindow
 
 
 @dataclass(frozen=True)
@@ -585,6 +586,8 @@ def by_label(stored: dict[str, StoredUsage], logins: dict[str, str]) -> dict[str
             entry["five_hour"] = five_hour
         if "weekly" in usage and (weekly := _label_window(usage["weekly"])) is not None:
             entry["weekly"] = weekly
+        if "weekly_fable" in usage and (fable := _label_window(usage["weekly_fable"])) is not None:
+            entry["weekly_fable"] = fable
         if entry:
             labelled[canonical_label(label)] = entry
     return labelled
