@@ -9,9 +9,12 @@
 #   ERRORS  the descriptor of the standard error of the command.
 # At the end this shell replaces itself with the finish step, which releases the copy.
 
+# A trap ends the wait below at once. Bash ignores INT in a background child, and the start step undoes that.
+stopped=""
+trap 'stopped=1' INT
 # Bash reads a file in parts. One function keeps a change of this file away from a wait that runs.
 build_copy_wait() {
-    local python=$1 file=$2 errors=$3 stopped="" child status
+    local python=$1 file=$2 errors=$3 child status
     local load='import os, sys
 file = int(sys.argv.pop(1))
 exec(compile(os.pread(file, os.fstat(file).st_size, 0), "build_copy_wait.py", "exec"))'
@@ -21,8 +24,6 @@ exec(compile(os.pread(file, os.fstat(file).st_size, 0), "build_copy_wait.py", "e
     # A window size change must not change LINES and COLUMNS of the environment.
     shopt -u checkwinsize
     shopt -s execfail
-    # A trap ends the wait below at once. Bash ignores INT in a background child, and the start step undoes that.
-    trap 'stopped=1' INT
     # Without <&0 a background child reads /dev/null.
     "$python" -P -c "$load" "$file" start "$@" <&0 2>&"$errors" &
     child=$!

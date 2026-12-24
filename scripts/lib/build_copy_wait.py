@@ -58,6 +58,7 @@ class WaitState(TypedDict):
     descriptors: list[int]
     held: list[int]
     release: SavedRelease
+    publication_names: list[tuple[str, str]]
     references: list[SavedReference]
 
 
@@ -132,6 +133,7 @@ def wait_in_shell(command: Sequence[str], *, environment: Mapping[str, str], des
     `environment` holds the values that the command gets in addition to the present environment.
     `descriptors` are the locks that the command gets. `held` are the locks that stay for the wait.
     """
+    from scripts.lib import build_folders
     from scripts.lib.descendants import adopt_descendants
     from scripts.lib.relaunch_command import WAIT_OPTION
     from scripts.lib.shell_environment import saved_shell_names
@@ -149,6 +151,8 @@ def wait_in_shell(command: Sequence[str], *, environment: Mapping[str, str], des
         "release": {"path": str(release.path), "root": str(release.root), "descriptor": release.descriptor,
                     "device": release.device, "inode": release.inode, "repository": release.repository,
                     "machine": release.machine, "commit": release.commit},
+        "publication_names": [(str(name.root), str(name.path))
+                              for name in build_folders.checkout_publication_names(release.path)],
         "references": [reference.saved() for reference in references],
     }
     with ExitStack() as opened:
@@ -160,7 +164,9 @@ def wait_in_shell(command: Sequence[str], *, environment: Mapping[str, str], des
             os.set_inheritable(descriptor, True)
         _ = sys.stdout.flush()
         os.execvpe("bash", ["bash", WAIT_OPTION, str(WAIT_SCRIPT), sys.executable, str(file), str(errors), "--", *command],
-                   {**os.environ, WAIT_STATE: json.dumps(state)})
+                   # Python selects its checkout by this entry. A start with -c would select the present directory.
+                   {**os.environ, "VERIFY_PY_ENTRY": str(Path(__file__).with_name("build_copies.py")),
+                    WAIT_STATE: json.dumps(state)})
 
 
 def start(state: WaitState, command: Sequence[str]) -> Never:
@@ -170,6 +176,7 @@ def start(state: WaitState, command: Sequence[str]) -> Never:
     if sys.platform == "darwin":
         os.setsid()
     restore_shell_names(state["shell_names"])
+    _ = os.environ.pop("VERIFY_PY_ENTRY", None)
     os.environ.update(state["environment"])
     os.chdir(state["release"]["path"])
     keep_descriptors(frozenset(state["descriptors"]))
@@ -181,6 +188,15 @@ def start(state: WaitState, command: Sequence[str]) -> Never:
         os.execvp(command[0], [*command])
     except OSError as error:
         raise OSError(error.errno, error.strerror, command[0]) from error
+
+
+def remove_publication_locks(names: Sequence[tuple[str, str]]) -> None:
+    """Remove the unused lock files of the names that this run held; a hold removes them at its end."""
+    from scripts.lib import build_folders
+
+    with suppress(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+            [build_folders.PublicationName(Path(root), Path(path)) for root, path in names]):
+        pass
 
 
 def finish(state: WaitState, status: int, child: int) -> int:
@@ -199,6 +215,7 @@ def finish(state: WaitState, status: int, child: int) -> int:
             _ = steps.callback(remove_take_reference, TakeReference(
                 Path(entry["repository"]), Path(entry["toplevel"]), Path(entry["git_dir"]), Path(entry["common_dir"]),
                 entry["device"], entry["inode"], entry["name"]))
+        _ = steps.callback(remove_publication_locks, state["publication_names"])
         for descriptor in state["held"]:
             if descriptor != release.descriptor:
                 _ = steps.callback(os.close, descriptor)

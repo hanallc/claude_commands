@@ -2903,6 +2903,7 @@ print(json.dumps({'descendant': child.pid, 'group': os.getpgrp(), 'held': held})
         takes = (("copy", take_copy, BlockingIOError, "assigned copy 1 is unavailable"),
                  ("source", take_source, build_folders.BuildFolderClaimHeld, "claim lock is held"),
                  ("publication name", take_publication_name, build_folders.PublicationNameHeld, "name is held"))
+        locks = folder_publication.publication_state((build_folders.build_root(),)) / "prefixes"
         # The command closes its locks, so only the waiter can refuse a take.
         with self.waiting_run("import os, sys; os.closerange(3, 1024); print('ready', flush=True); sys.stdin.read()",
                               source=source) as process:
@@ -2910,9 +2911,11 @@ print(json.dumps({'descendant': child.pid, 'group': os.getpgrp(), 'held': held})
                 with self.subTest(take=name), self.assertRaisesRegex(refusal, reason), take():
                     self.fail(f"a second program took the {name} during the wait")
             self.assertEqual((self.lease(path)["pid"], self.lease(path)["released"]), (process.pid, False))
+            self.assertNotEqual(list(locks.glob("*.lock")), [])
             _, errors = process.communicate("", timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((process.returncode, errors), (0, ""))
         self.assertTrue(self.lease(path)["released"])
+        self.assertEqual(list(locks.glob("*.lock")), [])
         for name, take, _, _ in takes:
             with self.subTest(take_after=name), take():
                 pass
@@ -3023,8 +3026,31 @@ print(json.dumps({'input': sys.stdin.read(), 'environment': dict(os.environ), 's
             self.assertEqual((process.returncode, errors), (0, ""))
         self.assertEqual(self.git(self.source, *reference), "")
 
-    def test_a_revert_of_the_waiter_files_does_not_break_a_run_that_waits(self) -> None:
+    def test_a_run_uses_the_code_of_its_own_checkout_from_another_checkout(self) -> None:
         self.record_run_caller()
+        scripts = Path(__file__).resolve().parents[1]
+        other = self.root / "other"
+        (other / "scripts/lib").mkdir(parents=True)
+        for name in ("lib/py", "lib/package_root.py", "lib/python_startup"):
+            (other / "scripts" / name).symlink_to(scripts / name)
+        _ = (other / "scripts/lib/build_folders.py").write_text("raise ImportError('another checkout')\n")
+        # The test guard starts a file with -c, so name the entry as scripts/lib/py does.
+        environment = {**os.environ, "VERIFY_PY_ENTRY": str(scripts / "lib/build_copies.py")}
+        _ = environment.pop("PYTHONPATH", None)
+        result = subprocess.run([sys.executable, str(scripts / "lib/build_copies.py"), *self.run_arguments(),
+                                 sys.executable, "-I", "-c",
+                                 "import os, sys; sys.exit(7 if 'VERIFY_PY_ENTRY' not in os.environ else 8)"],
+                                cwd=other, env=environment, capture_output=True, text=True,
+                                timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((result.returncode, result.stderr), (7, ""))
+        self.assertTrue(self.lease(build_folders.copy_path("widget", "queue", 1))["released"])
+
+    def test_the_removal_of_the_waiter_files_does_not_break_a_run_that_waits(self) -> None:
+        # A revert removes these files. The end of the run uses only older functions of the other files.
+        self.record_run_caller()
+        source, commit = self.clone_source()
+        with self.take_queue_copy():
+            pass
         scripts = Path(__file__).resolve().parents[1]
         tree = self.root / "tree"
         (tree / "scripts/lib").mkdir(parents=True)
@@ -3040,12 +3066,13 @@ print(json.dumps({'input': sys.stdin.read(), 'environment': dict(os.environ), 's
                 copied.symlink_to(entry)
         path = build_folders.copy_path("widget", "queue", 1)
         with self.waiting_run("import sys; print('ready', flush=True); sys.stdin.read(); sys.exit(7)",
-                              tree=tree) as process:
+                              source=source, commit=commit, tree=tree) as process:
             for name in waiter:
                 (tree / "scripts/lib" / name).unlink()
             _, errors = process.communicate("", timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((process.returncode, errors), (7, ""))
         self.assertTrue(self.lease(path)["released"])
+        self.assertEqual(self.git(self.source, "for-each-ref", "refs/build-copies/"), "")
 
     @unittest.skipUnless(sys.platform == "linux", "the test adopts the orphaned Git process")
     def test_git_keeps_the_copy_locked_after_its_caller_dies(self) -> None:
