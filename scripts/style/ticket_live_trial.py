@@ -14,6 +14,7 @@ import json
 from mmap import mmap
 import os
 from pathlib import Path
+import pwd
 import re
 import select
 import shutil
@@ -282,35 +283,51 @@ def write_fixture(writer: str, following: str, repo: Path) -> list[str]:
 
     os.environ["STYLE_TEST_TICKET_SOURCE"] = writer
     with closing(ledger.Ledger(repo, DATABASE.resolve())) as first:
-        assert (first._ticket_writer is not None) == (writer == "rust")  # pyright: ignore[reportPrivateUsage]
+        active = first._ticket_writer is not None  # pyright: ignore[reportPrivateUsage]
+        assert active == (writer == "rust"), (writer, active)
         first.ticket_assign("2125", "main")
     os.environ["STYLE_TEST_TICKET_SOURCE"] = following
     with closing(ledger.Ledger(repo, DATABASE.resolve())) as second:
-        assert (second._ticket_writer is not None) == (following == "rust")  # pyright: ignore[reportPrivateUsage]
+        active = second._ticket_writer is not None  # pyright: ignore[reportPrivateUsage]
+        assert active == (following == "rust"), (following, active)
         base = second.ticket_base("2125")
         second.record_berth_claim("2125", "01900000-0000-7000-8000-000000000001", repo)
-        assert second.ticket_get("2125")["state"] == "assigned"
-    return ["assigned", base]
+        assigned = second.ticket_get("2125")
+        assert assigned["state"] == "assigned", assigned
+    tree = repo.parent / "sample-style-names"
+    plan = tree / "docs/style-production/units/names-unit.md"
+    header = plan.read_text()
+    try:
+        return ["assigned", base, *selection("names", tree, plan, "crates/alpha/src/lib.rs")]
+    finally:
+        _ = plan.write_text(header)
 
 
 @contextmanager
 def fixture() -> Generator[Path]:
     from scripts.style.ledger_test_support import ticket_owner_id
-    from scripts.style.test_style_ledger_tickets import StyleLedgerTicketsTests as Case
+    from scripts.style.style_plan_test_support import StylePlanFixture as Case
 
     Case.setUpClass()
-    case = Case("test_ticket_writer_claims")
+    case = Case("runTest")
     try:
         case.setUp()
-        case._use_reader_protocol()  # pyright: ignore[reportPrivateUsage]
+        # Rust requires an existing capture root outside the temporary directory.
+        (case.root / "build").mkdir(exist_ok=True)
+        temporary = case.root / "temporary"
+        temporary.mkdir(exist_ok=True)
+        os.environ["TMPDIR"] = str(temporary)
+        rule = case.rule("claims")
+        case.sync()
         with closing(case.ledger()) as seed:
-            seed.set_tip(case.initial_tip, "main")
-            for index in range(3):
-                seed.ticket_add(str(2125 + index), ticket_owner_id("read"), "read", "names", "crates/alpha",
-                                [case.sources[index]], [case.rule("claims")])
+            for ticket, path in zip(TICKETS, (case.sources[0], case.sources[1], case.sources[0]), strict=True):
+                seed.ticket_add(ticket, ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
         with closing(sqlite3.connect(seed.database)) as src, closing(sqlite3.connect(DATABASE)) as dst:
             src.backup(dst)
             wal(dst)
+        # Use the same pinned database for the planner and the direct writer calls.
+        os.environ["STYLE_LEDGER_STATE_DIR"] = str(DATABASE.resolve().parent.parent)
+        (DATABASE.parent.parent / case.repo.name).symlink_to(DATABASE.parent.resolve())
         yield case.repo
     finally:
         case.tearDown()
@@ -385,85 +402,106 @@ def release(writer: str, following: str) -> list[str]:
     sys.addaudithook(observe)
     os.environ["STYLE_TEST_TICKET_SOURCE"] = writer
     with ledger.open_ledger(TREE.resolve()) as first:
-        assert (first._ticket_writer is not None) == (writer == "rust")  # pyright: ignore[reportPrivateUsage]
+        active = first._ticket_writer is not None  # pyright: ignore[reportPrivateUsage]
+        assert active == (writer == "rust"), (writer, active)
         for ticket, expected in (("2127", "assigned"), ("2126", "checkpointed")):
             try:
-                _ = first.release_held_reservation(ticket)
+                unexpected = first.release_held_reservation(ticket)
             except ledger.LedgerError as error:
-                assert expected in str(error)
+                assert expected in str(error), (ticket, error)
                 records.append(str(error))
             else:
-                raise AssertionError(f"Released {expected} ticket")
+                raise AssertionError(f"Released {expected} ticket {ticket}: {unexpected!r}")
         held = first.release_held_reservation("2125")
-        assert held and not held.still_held
+        assert held and not held.still_held, held
         records.append(repr(held))
     os.environ["STYLE_TEST_TICKET_SOURCE"] = following
     with ledger.open_ledger(TREE.resolve()) as second:
-        assert (second._ticket_writer is not None) == (following == "rust")  # pyright: ignore[reportPrivateUsage]
+        active = second._ticket_writer is not None  # pyright: ignore[reportPrivateUsage]
+        assert active == (following == "rust"), (following, active)
         for ticket in TICKETS:
             releases = second.release_merged_reservations(ticket)
-            assert len(releases) == int(ticket == "2125")
-            assert all(not item.still_held for item in releases)
+            assert len(releases) == int(ticket == "2125"), (ticket, releases)
+            assert all(not item.still_held for item in releases), (ticket, releases)
             records.append(repr(releases))
-    assert calls.count(("cargo-berth", "release")) == 1 and sum(name == "py" for name, _ in calls) == 1
+    assert calls.count(("cargo-berth", "release")) == 1 and sum(name == "py" for name, _ in calls) == 1, calls
     records.append(repr(calls))
     return records
 
 
-def selection() -> list[str]:
+def selection(unit: str, tree: Path, phase_file: Path, overlap: str) -> list[str]:
+    from scripts.production.proposal_issue import staff_reference
     from scripts.style import style_plan as plan
 
+    owner = str(staff_reference(unit, "unit").id)
+    branch = git(tree, "symbolic-ref", "HEAD")
     with closing(sqlite3.connect(DATABASE)) as db, db:
-        claims = db.execute("select ticket,released from ticket_berth_claims where ticket in ('2125','2126','2127') order by ticket")
-        assert list(claims) == [("2125", 1), ("2126", 0), ("2127", 0)]
-        owner, files = cast(tuple[str, str], db.execute("select unit,files from tickets where id='2127'").fetchone())
-        assert db.execute("select 1 from held_findings where state='filed'").fetchone()
+        tip, style = cast(tuple[str, str], db.execute("select tip,style_branch from sync where id=1").fetchone())
+        if unit == UNIT:
+            claims = db.execute("select ticket,released from ticket_berth_claims where ticket in ('2125','2126','2127') "
+                                + "order by ticket").fetchall()
+            assert claims == [("2125", 1), ("2126", 0), ("2127", 0)], claims
+            filed = cast(tuple[int] | None, db.execute("select 1 from held_findings where state='filed'").fetchone())
+            assert filed, "The trial copy contains no filed finding"
+            assert style == "refs/heads/cargo-liner-merges-integration", style
+            _ = git(REPO, "branch", "-f", "main", tip)
+            _ = git(REPO, "switch", "main")
+            _ = git(INTEGRATION, "switch", "-C", style.removeprefix("refs/heads/"), tip)
+            _ = git(tree, "switch", "-C", unit, tip)
+        # Withdrawal precedes the pipeline check. Do not reuse old rule pins or finding links.
         _ = db.execute("update tickets set state='dropped' where unit=? and state in ('queued','assigned','checkpointed') "
                        + "and id not in ('2126','2127')", (owner,))
+        _ = db.execute("update held_findings set build_ticket='' where build_ticket in ('2126','2127') and state='filed'")
         _ = db.execute("delete from ticket_predecessors where ticket in ('2126','2127') or predecessor in ('2126','2127')")
         _ = db.execute("insert into ticket_predecessors values ('2127','2126')")
-        overlap = cast(list[str], json.loads(files))[0]
-        for ticket in ("2126", "2127"):
-            item = db.execute("select base,plan from tickets left join ticket_reservations on ticket=id where id=?", (ticket,))
-            base, saved = cast(tuple[str, str | None], item.fetchone())
-            assert base
-            data: dict[str, object] = json.loads(saved) if saved else dict(
-                base=base, paths=[], moves=[], names=[], attributes=False, roots=[])
-            paths = cast(list[list[str]], data["paths"])
-            if all(path != overlap for path, _ in paths):
-                paths.append([overlap, "source"])
+        # Both tickets start at the same tree. Only the shared source path matters.
+        saved = json.dumps(dict(base=tip, paths=[[overlap, "source"]], moves=[], names=[], attributes=False, roots=[]))
+        for ticket, state, checkpoint in (("2126", "checkpointed", tip), ("2127", "assigned", "")):
+            _ = db.execute("update tickets set unit=?,state=?,branch=?,base=?,checkpoint=?,files=?,rule_blobs='{}',"
+                           + "finding_ids='[]' where id=?", (owner, state, branch, tip, checkpoint, json.dumps([overlap]), ticket))
             _ = db.execute("insert into ticket_reservations values (?,?) on conflict(ticket) do update set plan=excluded.plan",
-                           (ticket, json.dumps(data)))
-        tip, branch = cast(tuple[str, str], db.execute("select tip,style_branch from sync where id=1").fetchone())
-    _ = git(REPO, "branch", "-f", "main", tip)
-    _ = git(REPO, "switch", "main")
-    assert branch == "refs/heads/cargo-liner-merges-integration"
-    _ = git(INTEGRATION, "switch", "-C", branch.removeprefix("refs/heads/"), tip)
-    waiting = plan.next_phase(UNIT, PLAN.resolve(), TREE.resolve())
-    assert isinstance(waiting, plan.WaitingForMerge) and "overlap:" in waiting.reason and overlap in waiting.reason
+                           (ticket, saved))
+    if unit != UNIT and os.environ["STYLE_TEST_TICKET_SOURCE"] == "python":
+        # A saved branch that the private clone lacks stops the check before it compares paths.
+        with closing(sqlite3.connect(DATABASE)) as db, db:
+            _ = db.execute("update tickets set branch='refs/heads/missing' where id='2127'")
+        refused = plan.next_phase(unit, phase_file.resolve(), tree.resolve())
+        assert isinstance(refused, plan.WaitingForMerge) and "refs/heads/missing" in refused.reason, refused
+        print("Missing branch", refused, flush=True)
+        with closing(sqlite3.connect(DATABASE)) as db, db:
+            _ = db.execute("update tickets set branch=? where id='2127'", (branch,))
+    waiting = plan.next_phase(unit, phase_file.resolve(), tree.resolve())
+    assert isinstance(waiting, plan.WaitingForMerge) and "overlap:" in waiting.reason and overlap in waiting.reason, waiting
     with closing(sqlite3.connect(DATABASE)) as db, db:
         for ticket, state in (("2126", "merged"), ("2127", "dropped")):
             _ = db.execute("update tickets set state=?,reservation_session_dir='',reservation_phase='' where id=?", (state, ticket))
-        _ = db.execute("update ticket_berth_claims set released=1 where ticket in ('2126','2127')")
+        _ = db.execute("update ticket_berth_claims set released=1 where ticket in ('2125','2126','2127')")
         _ = db.execute("delete from ticket_predecessors where ticket='2127'")
         before = {key for key, in cast(list[tuple[str]], db.execute("select id from tickets").fetchall())}
-        assert not db.execute("select 1 from tickets where unit=? and state in ('queued','assigned','checkpointed')", (owner,)).fetchone()
-    _ = git(TREE, "switch", "-C", UNIT, tip)
+        opened = db.execute("select id,state from tickets where unit=? and state in ('queued','assigned','checkpointed')",
+                            (owner,)).fetchall()
+        assert not opened, opened
+    if unit == UNIT:
+        # Supply fresh work in the private catalog even if the copied ledger covers every existing rule.
+        rule = Path("rust/nate_style/rust/ticket-trial.md")
+        with rule.open("x") as stream:
+            _ = stream.write("---\ntier: C\nfamily: names\ninput_scope: file\n---\n# Read the source.\n")
     records = [repr(waiting)]
     selected = ""
     for expected in (plan.PhaseWritten, plan.Resumed):
-        result = plan.next_phase(UNIT, PLAN.resolve(), TREE.resolve())
-        assert isinstance(result, expected)
+        result = plan.next_phase(unit, phase_file.resolve(), tree.resolve())
+        assert isinstance(result, expected), (expected.__name__, result)
         if not selected:
             selected = result.ticket_id
-            assert selected not in before
-        assert result.ticket_id == selected and selected in PLAN.read_text() and "### Phase " in PLAN.read_text()
+            assert selected not in before, result
+        text = phase_file.read_text()
+        assert result.ticket_id == selected and selected in text and "### Phase " in text, (result, selected, text)
         with closing(sqlite3.connect(DATABASE)) as db:
-            fields = cast(tuple[str, str, str], db.execute(
+            fields = cast(tuple[str, str, str] | None, db.execute(
                 "select rules,files,plan from tickets join ticket_reservations on ticket=id where id=? and state='assigned' and unit=?",
                 (selected, owner)).fetchone())
-            assert all(json.loads(field) for field in fields)
-            records.extend([repr(result), *fields, PLAN.read_text()])
+            assert fields and all(json.loads(field) for field in fields), (result, fields)
+            records.extend([repr(result), *fields, text])
     return records
 
 
@@ -523,7 +561,7 @@ def live_pass(writer: str, following: str) -> None:
                       GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_EMAIL="fixture@example.invalid")
     setup_claims()
     with patch.object(style_ledger, "_now", return_value=Path("stamp").read_text()):
-        records = release(writer, following) + selection()
+        records = release(writer, following) + selection(UNIT, TREE, PLAN, "crates/cargo-port/src/main.rs")
     _ = Path("answers").write_text(json.dumps(records))
 
 
@@ -553,7 +591,8 @@ def digest(path: Path) -> str:
 
 
 def passes(repo: Path | None) -> None:
-    published = Path.home() / ".local/state/build-publication"
+    # The test fixture changes HOME, but the sandbox mounts publication under the account home.
+    published = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/build-publication"
     assert published.resolve() == Path.cwd() / "publication"
     _ = Path("stamp").write_text(time.strftime("%Y-%m-%dT%H:%M:%S.000000+00:00", time.gmtime()))
     original = baseline()
