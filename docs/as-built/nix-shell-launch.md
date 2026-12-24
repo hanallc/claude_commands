@@ -96,7 +96,7 @@ Launchers use `resolve_program` to find the absolute path before calling `exec`.
 | `accounts/accounts.py` | `exec` calls `launch_shell_environment(cwd)`. The helper restores the caller's `HOME`. On a shell refusal, it prints `accounts: anomaly: <reason>` and starts with the caller's environment. |
 | `cli_agent/cli_agent.sh` | Claude and Codex launches use `exec` in the caller's directory. Codex gets the selected account after the shell loads. |
 | `notify/review.py` | Loads the current directory's env before the Claude reviewer starts; refusal returns an unreviewed result. |
-| `hana_shot/hana_shot.py` | A launch uses `exec` in the Hana folder when that folder has `.envrc` and `direnv` is installed. It passes on the caller's numbered copy lock. |
+| `hana_shot/hana_shot.py` | A launch uses `exec` in the Hana folder when that folder has `.envrc` and `direnv` is installed. It passes on the caller's numbered copy lock only when that lock holds the Hana folder. |
 | `make_a_worktree/direnv_allow.sh` | Thin, silent-on-success `ensure` call; failure retains the helper's stderr and exit status. `commands/make_a_worktree.md` requires stopping on failure. |
 
 `herdr agent start --help` and the herdr adoption documentation specify that
