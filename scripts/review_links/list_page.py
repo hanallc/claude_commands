@@ -6040,10 +6040,11 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
         elif answer:
             raise question_record.AnswerRefused("Only a choice takes an answer.")
         previous = saved.go_id if saved else ""
-        if previous and (previous == go_id or words or answer):
+        if previous:
+            # A press after a reload has another request ID, so the words alone show that it repeats the Go.
             entry = go_ledger.read(ledger, previous)
-            if words and entry.get("feedback") != words:
-                raise the_list.ActionChanged("Retry with the words saved for this ask.")
+            if (words or not answer) and entry.get("feedback", "") != words:
+                raise the_list.ActionChanged("Retry with the words saved for this ask." if words else "This ask is no longer open.")
         else:
             members = staff.snapshot()
             ask = next((ask for ask in the_list.answerable_asks(item, members) if ask.ask_id == ask_id), None)

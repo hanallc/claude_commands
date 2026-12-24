@@ -437,8 +437,18 @@ class ReceiptTests(ListPageFixture):
         go_id, _ = list_page.save_go(root, root, body, "localhost", go_id=send_hold.action_id(key))
         self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, body.encode(), key), Partly("owner-message"))
         self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, body.encode(), send_hold.new_hold_id()), NotDone())
-        with self.assertRaises(ValueError):
-            _ = list_page.save_go(root, root, body, "localhost", go_id=uuid4().hex)
+        self.assertEqual(list_page.save_go(root, root, body, "localhost", go_id=uuid4().hex)[0], go_id)
+        with self.assertRaisesRegex(the_list.ActionChanged, "Retry with the words saved"):
+            _ = list_page.save_go(root, root, body + "&words=Wait+for+the+tests", "localhost", go_id=uuid4().hex)
+        with self.assertRaisesRegex(the_list.ActionChanged, "no longer open"):
+            _ = list_page.save_go_no(root, body)
+        old = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Push",
+                               why="The push needs Go.", config=False, requester=MORTY.id, source="morty")
+        the_list.withdraw_ask(MORTY.id, item.id, old.ask_id, "Done elsewhere.", caller=MORTY)
+        token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(old.ask_id))
+        with self.assertRaisesRegex(the_list.ActionChanged, "no longer open"):
+            _ = list_page.save_go(root, root, urlencode(dict(id=item.id, keeper=str(MORTY.id), ask=old.ask_id, token=token,
+                                                             page=list_page.PAGE_PATH)), "localhost", go_id=uuid4().hex)
         with (patch.object(change_page, "send_message") as send,
               patch.object(the_list, "give_go", wraps=the_list.give_go) as answer):
             again, _ = list_page.save_go(root, root, body, "localhost", go_id=go_id)
