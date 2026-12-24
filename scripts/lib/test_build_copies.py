@@ -42,6 +42,7 @@ from scripts.lint import sweep
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 from scripts.lint import tmp_sweep
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
@@ -2856,6 +2857,195 @@ print(json.dumps({'descendant': child.pid, 'group': os.getpgrp(), 'held': held})
             send_process_group(int(report["group"]), 0)
         with self.take_queue_copy() as reused:
             self.assertEqual(reused.path, build_folders.copy_path("widget", "queue", 1))
+
+    @contextmanager
+    def waiting_run(self, program: str, *arguments: str, source: Path | None = None, commit: str | None = None,
+                    tree: Path | None = None) -> Generator[subprocess.Popen[str]]:
+        """Run `program` in a copy until it prints one line, then give the process that waits for it."""
+        checkout = Path(__file__).resolve().parents[2] if tree is None else tree
+        options = list(self.run_arguments())
+        if source is not None:
+            options[options.index("--source") + 1] = str(source)
+        if commit is not None:
+            options[options.index("--commit") + 1] = commit
+        process = subprocess.Popen([sys.executable, "-m", "scripts.lib.build_copies", *options,
+                                    sys.executable, "-c", program, *arguments], cwd=checkout, text=True,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   start_new_session=True, env={**os.environ, "PYTHONPATH": str(checkout)})
+        assert process.stdout is not None
+        try:
+            if process.stdout.readline() == "":
+                self.fail(process.communicate(timeout=TEST_HANG_GUARD_SECS)[1])
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+            _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+
+    def test_the_wait_of_a_run_refuses_a_take_of_its_copy_its_source_and_its_publication_name(self) -> None:
+        self.record_run_caller()
+        temporary = self.make_temporary()
+        source = temporary / "repository"
+        _ = self.git(self.source, "clone", "--", str(self.source), str(source))
+        _ = self.git(source, "remote", "set-url", "origin", "git@example.invalid:group/widget.git")
+        path = build_folders.copy_path("widget", "queue", 1)
+
+        def take_copy() -> AbstractContextManager[object]:
+            return build_copies.take_copy(source, self.base, showrunner="builds", unit="queue", work="second",
+                                          purpose="test", selection=build_copies.ExactCopyRequest(1))
+
+        def take_source() -> AbstractContextManager[object]:
+            return build_folders.build_folder_claim_lock(temporary, build_folders.build_root(), exclusive=True)
+
+        def take_publication_name() -> AbstractContextManager[object]:
+            return build_folders.hold_publication_names(build_folders.publication_names((path,)))
+
+        takes = (("copy", take_copy, BlockingIOError, "assigned copy 1 is unavailable"),
+                 ("source", take_source, build_folders.BuildFolderClaimHeld, "claim lock is held"),
+                 ("publication name", take_publication_name, build_folders.PublicationNameHeld, "name is held"))
+        # The command closes its locks, so only the waiter can refuse a take.
+        with self.waiting_run("import os, sys; os.closerange(3, 1024); print('ready', flush=True); sys.stdin.read()",
+                              source=source) as process:
+            for name, take, refusal, reason in takes:
+                with self.subTest(take=name), self.assertRaisesRegex(refusal, reason), take():
+                    self.fail(f"a second program took the {name} during the wait")
+            self.assertEqual((self.lease(path)["pid"], self.lease(path)["released"]), (process.pid, False))
+            _, errors = process.communicate("", timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual((process.returncode, errors), (0, ""))
+        self.assertTrue(self.lease(path)["released"])
+        for name, take, _, _ in takes:
+            with self.subTest(take_after=name), take():
+                pass
+
+    @unittest.skipUnless(sys.platform == "linux", "the memory sample reads /proc")
+    def test_the_wait_of_a_run_keeps_to_the_wait_memory_limit(self) -> None:
+        self.record_run_caller()
+        with self.waiting_run("import sys; print('ready', flush=True); sys.stdin.read()") as process:
+            with sampled(process.pid) as peak:
+                _ = threading.Event().wait(0.1)
+            assert_waiter_memory(self, peak, "build_copies.py run")
+            self.assertEqual(peak.programs, {"bash"})
+
+    def test_ctrl_c_ends_the_command_and_its_programs_and_releases_the_copy(self) -> None:
+        self.record_run_caller()
+        # Each program ignores INT and TERM. The second one also leaves the group on Linux.
+        program = """import signal, subprocess, sys
+for number in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(number, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'],
+                         start_new_session=sys.platform == 'linux',
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print('ready', flush=True)
+with open(sys.argv[1], 'w') as output:
+    output.write(f'{child.pid}\\n')
+    output.flush()
+    signal.pause()
+"""
+        record = self.root / "child"
+        os.mkfifo(record)
+        with self.waiting_run(program, str(record)) as process:
+            with record.open() as reader:
+                child = int(reader.readline())
+                send_process_group(process.pid, signal.SIGINT)
+                _, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual((process.returncode, errors), (130, ""))
+                self.assertEqual(reader.read(), "", "the command still runs")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+        path = build_folders.copy_path("widget", "queue", 1)
+        self.assertTrue(self.lease(path)["released"])
+        self.assertEqual(build_folders.build_folder_state(path), "free")
+
+    def test_a_terminated_wait_leaves_the_copy_locked_until_the_command_ends(self) -> None:
+        self.record_run_caller()
+        path = build_folders.copy_path("widget", "queue", 1)
+        with self.waiting_run("import sys; print('ready', flush=True); sys.stdin.read()") as process:
+            process.terminate()
+            self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGTERM)
+            self.assertEqual(build_folders.build_folder_state(path), "held")
+            _ = process.communicate("", timeout=TEST_HANG_GUARD_SECS)
+        self.assertFalse(self.lease(path)["released"])
+        self.assertEqual(build_folders.build_folder_state(path), "free")
+
+    def test_run_gives_the_exit_code_of_a_signal_and_reports_an_absent_command(self) -> None:
+        self.record_run_caller()
+        path = build_folders.copy_path("widget", "queue", 1)
+        for command, code, errors in (
+                (("sh", "-c", "kill -KILL $$"), 128 + signal.SIGKILL, ""),
+                (("no-such-program",), 1, "copies: [Errno 2] No such file or directory: 'no-such-program'\n")):
+            with self.subTest(command=command):
+                result = self.command(*self.run_arguments(), *command)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (code, "", errors))
+                self.assertTrue(self.lease(path)["released"])
+
+    def test_run_gives_the_command_the_input_environment_and_signals_of_its_caller(self) -> None:
+        self.record_run_caller()
+        probe = """import json, os, signal, sys
+signals = {number.name: signal.getsignal(number) == signal.SIG_IGN
+           for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM)}
+print(json.dumps({'input': sys.stdin.read(), 'environment': dict(os.environ), 'signals': signals, 'folder': os.getcwd()}))
+"""
+        shell_start = self.root / "shell-start"
+        _ = shell_start.write_text("echo changed\nexit 9\n")
+        checkout = Path(__file__).resolve().parents[2]
+        given = {**os.environ, "PYTHONPATH": str(checkout), "SHLVL": "7", "_": "/fixture/caller", "IFS": ":",
+                 "BASH_ENV": str(shell_start), "BASH_FUNC_wait%%": "() { echo changed; }"}
+        _ = given.pop("OLDPWD", None)
+        result = subprocess.run([sys.executable, "-m", "scripts.lib.build_copies", *self.run_arguments(),
+                                 sys.executable, "-I", "-c", probe], cwd=checkout, env=given, input="two\nlines\n",
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        report = cast(dict[str, object], json.loads(result.stdout))
+        path = build_folders.copy_path("widget", "queue", 1)
+        self.assertEqual((report["input"], report["folder"]), ("two\nlines\n", str(path)))
+        self.assertEqual(report["signals"], dict.fromkeys(("SIGINT", "SIGQUIT", "SIGHUP", "SIGTERM"), False))
+        environment = cast(dict[str, str], report["environment"])
+        lock = environment["BUILD_FOLDER_LOCK_FD"]
+        added = {"CARGO_TARGET_DIR": str(path / "target"), "CARGO_BUILD_BUILD_DIR": str(path / "target"),
+                 build_folders.NUMBERED_COPY_LOCK_ENV: lock, "BUILD_FOLDER": str(path), "BUILD_FOLDER_LOCK_FD": lock,
+                 build_folders.COPY_KEEP_ENV: str(build_folders.copy_keep_file(path))}
+        expected = {**given, **added}
+        # The start of Python itself selects PYTHONPATH, and a Mac adds names with two underscores.
+        self.assertEqual({name: (expected.get(name), environment.get(name)) for name in {*expected, *environment}
+                          if expected.get(name) != environment.get(name)
+                          and name != "PYTHONPATH" and not name.startswith("__")}, {})
+
+    def test_run_keeps_the_private_ref_of_an_imported_commit_until_the_end(self) -> None:
+        self.record_run_caller()
+        source, commit = self.clone_source()
+        with self.take_queue_copy():
+            pass
+        reference = ("for-each-ref", "--format=%(objectname)", "refs/build-copies/")
+        with self.waiting_run("import sys; print('ready', flush=True); sys.stdin.read()",
+                              source=source, commit=commit) as process:
+            self.assertEqual(self.git(self.source, *reference), commit)
+            _, errors = process.communicate("", timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual((process.returncode, errors), (0, ""))
+        self.assertEqual(self.git(self.source, *reference), "")
+
+    def test_a_revert_of_the_waiter_files_does_not_break_a_run_that_waits(self) -> None:
+        self.record_run_caller()
+        scripts = Path(__file__).resolve().parents[1]
+        tree = self.root / "tree"
+        (tree / "scripts/lib").mkdir(parents=True)
+        for entry in scripts.iterdir():
+            if entry.name != "lib":
+                (tree / "scripts" / entry.name).symlink_to(entry)
+        waiter = ("build_copy_wait.py", "build_copy_wait.sh", "shell_environment.py")
+        for entry in (scripts / "lib").iterdir():
+            copied = tree / "scripts/lib" / entry.name
+            if entry.name in waiter:
+                _ = shutil.copy(entry, copied)
+            else:
+                copied.symlink_to(entry)
+        path = build_folders.copy_path("widget", "queue", 1)
+        with self.waiting_run("import sys; print('ready', flush=True); sys.stdin.read(); sys.exit(7)",
+                              tree=tree) as process:
+            for name in waiter:
+                (tree / "scripts/lib" / name).unlink()
+            _, errors = process.communicate("", timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual((process.returncode, errors), (7, ""))
+        self.assertTrue(self.lease(path)["released"])
 
     @unittest.skipUnless(sys.platform == "linux", "the test adopts the orphaned Git process")
     def test_git_keeps_the_copy_locked_after_its_caller_dies(self) -> None:
