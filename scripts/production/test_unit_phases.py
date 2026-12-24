@@ -998,7 +998,7 @@ class UnitPhasesTests(unittest.TestCase):
                         self.assertIn(f"**style** — {bucket}", rendered)
                         self.assertIn("working 1" if bucket == "working" else "waiting on other work 1", rendered.splitlines()[0])
                         state = (f"Needs build memory in use by {label}" if resource == "memory"
-                                 else f"Waits for a build slot used by {label}") if label else (
+                                 else f"Waits for the Cargo token used by {label}") if label else (
                                      "Waits for memory admission; holder not recorded" if resource == "memory"
                                      else "Waits for build queue; holder not recorded")
                         self.assertIn(("Now", "Check delivery (work)", state + "; since 17:58"), detail_rows(rendered, "style"))
@@ -1182,7 +1182,7 @@ class UnitPhasesTests(unittest.TestCase):
                  "Needs build memory in use by builder; since 17:58"),
                 ("slot", "build queue", {"state": "NamedHolder", "resource_kind": "slot", "resource": "build",
                           "holder": {"state": "UnitHolder", "unit": "builder"}},
-                 "Waits for a build slot used by builder; since 17:58"),
+                 "Waits for the Cargo token used by builder; since 17:58"),
                 ("lock", "review lock", {"state": "NamedHolder", "resource_kind": "lock", "resource": "review",
                           "holder": {"state": "UnitHolder", "unit": "builder"}},
                  "Waits for review lock, in use by builder; since 17:58"),
