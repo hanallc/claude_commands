@@ -1,12 +1,6 @@
 """Delete an origin branch only at its expected commit."""
 from __future__ import annotations
 
-try:
-    with open(__file__[:__file__.rfind("/") + 1] + "package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
-except FileNotFoundError:
-    pass
-
-import argparse
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
@@ -15,7 +9,6 @@ from pathlib import Path
 import re
 import signal
 import subprocess
-import sys
 from uuid import uuid4
 
 from scripts.lib import cancellation, git_merge_tree, merged_branch, process_group
@@ -192,35 +185,3 @@ def _delete(repository: Path, destination: str, ref: str, expected: str, timeout
         return Kept(detail, RetentionCause.GIT_FAILURE)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return Kept(str(error), RetentionCause.GIT_FAILURE)
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("repository", type=Path)
-    _ = parser.add_argument("destination")
-    _ = parser.add_argument("ref")
-    _ = parser.add_argument("expected")
-    _ = parser.add_argument("--expected-push-url", default="")
-    class Arguments(argparse.Namespace):
-        repository: Path = Path()
-        destination: str = ""
-        ref: str = ""
-        expected: str = ""
-        expected_push_url: str = ""
-
-    args = parser.parse_args(namespace=Arguments())
-    result = delete(args.repository, args.destination, args.ref, args.expected,
-                    expected_push_url=args.expected_push_url)
-    if isinstance(result, Kept):
-        failed = result.cause is RetentionCause.GIT_FAILURE
-        print(f"Kept origin ref {args.ref}: {result.reason}", file=sys.stderr if failed else sys.stdout)
-        return int(failed)
-    if isinstance(result, Deleted):
-        print(f"Deleted origin ref {args.ref}.")
-    else:
-        print(f"Origin ref {args.ref} is absent.")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

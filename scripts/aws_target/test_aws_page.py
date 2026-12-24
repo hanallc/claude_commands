@@ -15,6 +15,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 from typing import BinaryIO, Literal, cast, override
 import unittest
@@ -23,7 +24,7 @@ from unittest import mock
 from scripts.alerts import aws_reads
 from scripts.aws_target import (
     aws_page, aws_target, cloud_gate, config as aws_config, console_help, ledger, ledger_test_support, machines,
-    quota_requests, run_cost, spot_table, teardown,
+    plan_identity, quota_requests, run_cost, spot_table, teardown,
 )
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.test_machines import machine_entries
@@ -125,6 +126,29 @@ class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
             with self.subTest(reading=reading):
                 columns = aws_page.quota_request_columns(reading, applied, 0)
                 self.assertEqual(columns.get('detail'), f'Quota request history read failed: {cause}.')
+
+    def test_a_key_that_does_not_open_is_not_shown_as_an_aws_refusal(self) -> None:
+        applied = aws_page.AppliedQuotaUnavailable.NOT_MEASURED
+        shown = 'natedev could not open the key for AWS.'
+        for outcome in (
+            OSError('fixture private diagnostic'),
+            subprocess.TimeoutExpired('gpg', 10),
+            subprocess.CompletedProcess[bytes](['gpg'], 2, b'', b'fixture private diagnostic'),
+        ):
+            with self.subTest(outcome=outcome):
+                with (mock.patch.object(subprocess, 'run', side_effect=(outcome,)),
+                      self.assertRaises(plan_identity.PlanIdentityRefused) as refused):
+                    _ = plan_identity.decrypt_credential(b'fixture')
+                reading = quota_requests.QuotaRequestsNotMeasured(str(refused.exception))
+                columns = aws_page.quota_request_columns(reading, applied, 0)
+                self.assertEqual((columns.get('detail'), columns.get('note')), (shown, shown))
+                failure = aws_page.quota_history_failure(reading)
+                assert failure is not None
+                self.assertEqual(failure.notice_detail(), 'natedev could not open the key for AWS')
+        denied = aws_page.quota_request_columns(quota_requests.QuotaRequestReadFailed('AccessDeniedException'), applied, 0)
+        refusal = ('Quota request history read failed: missing permission '
+                   + '(servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota).')
+        self.assertEqual((denied.get('detail'), denied.get('note')), (refusal, refusal))
 
     def test_future_quota_request_dates_have_unknown_age(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
@@ -415,6 +439,27 @@ class AwsImageStorageTests(PageCostFixture):
     def read_storage(self, now: int, api: AwsCli) -> aws_page.ImageStorageData:
         return aws_page.image_storage(self.state, now, ('us-east-2', 'us-west-2', 'eu-west-1'),
                                       conf.read(self.settings), api)
+
+    def test_at_most_two_regions_are_read_at_once(self) -> None:
+        now, api, _ = self.fixture_images()
+        open_reads: list[str] = []
+        most = 0
+        third_read = threading.Event()
+
+        def read(_api: AwsCli, scope: aws_page.ImageScope, *, tag: str, now: int) -> aws_page.RegionalImageRead:
+            nonlocal most
+            self.assertTrue(tag)
+            open_reads.append(scope.region)
+            most = max(most, len(open_reads))
+            if len(open_reads) > 2:
+                third_read.set()
+            _ = third_read.wait(0.2)
+            open_reads.remove(scope.region)
+            return {'region': scope.region, 'read_at': now, 'images': [], 'error': ''}
+
+        with mock.patch.object(aws_page, '_read_image_region', side_effect=read):
+            _ = self.read_storage(now, api)
+        self.assertLessEqual(most, 2)
 
     def test_publisher_reads_image_copies_and_uses_recorded_snapshot_prices(self) -> None:
         now, api, calls = self.fixture_images(failing_regions=set())

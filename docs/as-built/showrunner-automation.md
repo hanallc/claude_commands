@@ -50,6 +50,10 @@ Commits that neither branch contains can prevent retirement.
 The recorder's only added `Project started` line does not count as uncommitted work.
 Retire removes the unit and worker records before it stops sessions and cleans up the checkout.
 It releases build holds, berth reservations, and Mac claims.
+For each reservation that stays open, it prints the ID, the reason of cargo-berth, and the machine and command that end it after the merge.
+The command is `cargo-berth resolve` in the main checkout. With an unknown target branch, retire prints no command.
+An unreadable board gives one line. A rerun prints the lines again. Neither case stops the retire.
+A repository without cargo-berth prints nothing.
 It reports cleanup failures and preserved work after staff removal.
 Conversation files stay on disk for search.
 
@@ -134,7 +138,7 @@ The command skips completed steps.
 6. Record `added <unit> (<mode>), worktree <path>` in the log.
    The command prints `<unit> started: herdr session attach <name>`.
 
-- **`--code-mode`** starts the unit in Code Mode. The launch sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, passes `-n <name>` with no `--remote-control`, and skips the wait for `/remote-control is active`. The staff row records `code_mode`, so `agents restart` and `restart.py` leave the unit alone. Without the option, the launch does not change.
+- **`--code-mode`** starts the unit in Code Mode. The launch sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, passes `-n <name> --remote-control <name>`, and waits for `/remote-control is active`. The staff row records `code_mode`, so each restart keeps Code Mode and Remote Control. Without the option, a new Claude session uses the `unit` row of `[code_mode]` in `config/models.conf`. A new showrunner uses the `showrunner` row.
  A new unit takes its test status from the parent showrunner.
  The launcher uses the configured units account for a live unit and the saved test route for a test unit.
  Resumes use the pane launch's account when available and the configured units account otherwise.
@@ -186,6 +190,8 @@ Its `conf_value` uses shell builtins for valid integer and text settings and cal
 
 `/tune` saves one user-approved setting through `scripts/lib/tune.py`.
 It validates the requested value and preserves the line's comments and spacing.
+In a file with sections, `<section>.<key>` selects the row. The key alone selects it only when one section has the key.
+`conf.full_name` gives the one name that the live writes, the waiting list, the save orders and the commit use.
 Tune accepts a hex value such as `#af875f`.
 It refuses a `#` after whitespace and refuses outer whitespace.
 `scripts/lib/live_settings.py` writes the value live on natedev before any Git step.
@@ -751,9 +757,10 @@ The [launch receipt contract](build-followups-fn-length-hook.md#production-launc
   Without local destinations, the command pushes `<tip>:refs/heads/main`.
   It ignores the Mac destination.
 
-- `wrap [--close-out-done "<exact item>"]…`: a running doc is held first (`children: held`) while a child showrunner staff row has a live showrunner (**Nested showrunners**, phase 6), except a `**Kind:** style` child, which stays attached (`refuse_running_children -> RunningStyleChildren`); each `## Close-out` item must be passed back verbatim, else held; then the verdicts, clean and merged unit worktrees, push, `promote-main`, cargo-berth reservation release (`retire_reservations` reads `berth_board.read_board` and releases each reservation the unit worktree holds; `BoardUnavailable` prints `retire: skipped — board unavailable (<reason>)`), worktree and branch removal (local and origin), `notifier.sh remove showrunner-<staff id>`, the `children` step (`detach_style_children` detaches each running style child and tells it `<showrunner name> wrapped, so you are a root now: …`), the `tree` step (phase 6), the `tidy` step, the `phase-notes` step (`phase_table.py archive`, reporting `archived N phase note(s)` or `no phase notes to archive`; a failure exits 2 with the doc still `running`, so a rerun repeats it), status `wrapped`, a doc kept in a `productions/` folder moved to `archive/<repository>/<showrunner name>/` beside it, commit `production(<name>): wrapped` and push, and a final `| Area | Result |` table. A doc already `wrapped` (a failed final push) resumes at the doc commit and push. The staff row supplies the archived document path for a repeated command.
-  Unit retirement requests normal release for all Berth reservations of the checkout and checks the corresponding phase records.
-  An unavailable board or a release error stops retirement before checkout removal. An unconfigured repository needs no release.
+- `wrap [--close-out-done "<exact item>"]…`: a running doc is held first (`children: held`) while a child showrunner staff row has a live showrunner (**Nested showrunners**, phase 6), except a `**Kind:** style` child, which stays attached (`refuse_running_children -> RunningStyleChildren`); each `## Close-out` item must be passed back verbatim, else held; then the verdicts, clean and merged unit worktrees, push, `promote-main`, cargo-berth reservation release (`retire_reservations` reads `berth_board.read_board` and releases each reservation the unit worktree holds; `BoardUnavailable` stops the wrap with `retire: failed — board unavailable (<reason>)`), worktree and branch removal (local and origin), `notifier.sh remove showrunner-<staff id>`, the `children` step (`detach_style_children` detaches each running style child and tells it `<showrunner name> wrapped, so you are a root now: …`), the `tree` step (phase 6), the `tidy` step, the `phase-notes` step (`phase_table.py archive`, reporting `archived N phase note(s)` or `no phase notes to archive`; a failure exits 2 with the doc still `running`, so a rerun repeats it), status `wrapped`, a doc kept in a `productions/` folder moved to `archive/<repository>/<showrunner name>/` beside it, commit `production(<name>): wrapped` and push, and a final `| Area | Result |` table. A doc already `wrapped` (a failed final push) resumes at the doc commit and push. The staff row supplies the archived document path for a repeated command.
+  Before it removes a unit checkout, wrap requests normal release for all Berth reservations of the checkout and checks the corresponding phase records.
+  An unavailable board or a reservation that stays open stops the wrap before checkout removal. The line names the reservation and the reason.
+  An unconfigured repository needs no release.
 
 - Before `wrap` promotes, it checks the local tip and the tip at each origin URL against the integration tip.
   After promotion, it checks these tips against main on origin before retiring the unit worktree.
@@ -1123,16 +1130,21 @@ The command resolves the caller's staff row from its current session.
 A caller without a staff row receives one refusal line.
 Units, showrunners, producers, and workers can own records.
 
-Records use `<SHOWRUNNER_STATE_DIR>/<owner staff id>/investigations/I<n>.md`.
-The default root is `~/.local/state/showrunner`.
-Each owner has its own number sequence.
-A file lock protects number selection and state changes.
-Number selection uses existing record filenames, including invalid records, so filing preserves their contents.
-Atomic replacement keeps each record complete.
+The investigation route selects the record and the number that `investigation.py file` prints.
+The default root for `SHOWRUNNER_STATE_DIR` is `~/.local/state/showrunner`.
 
-Frontmatter stores the id, fixed owner id, title, state, and filed, answered, and read times.
-The body contains the question and an `## Answer` section.
-A question length field preserves text that contains an Answer heading.
+- With `source`, the command prints `I<n>`. All owners share the investigation number sequence.
+  The record path is `<SHOWRUNNER_STATE_DIR>/<owner staff id>/investigations/I<n>.md`.
+  A file lock protects number selection and state changes.
+  Number selection preserves existing files, including invalid records.
+  Atomic replacement keeps each record complete.
+  The header stores the ID, fixed owner ID, title, state, and filing, answer and read times.
+  The body contains the question and an `## Answer` section.
+  A question length field preserves text that contains an Answer heading.
+- With `moved`, the command prints `L<n>`. The List item holds the investigation.
+  Its report key is `investigation/<owner staff id>/L<n>`.
+  The command uses only the List number sequence.
+
 The states are `open`, `answer ready` and `read`.
 Review maps them to Waiting, For you and Done.
 Ask question returns an answered investigation to Waiting and preserves its previous answer in the log.
@@ -1144,9 +1156,9 @@ An exact repeat of an answer-ready or read operation changes nothing.
 Other state changes receive one refusal line.
 
 1. File an investigation with `investigation.py file --title "<one line>" --question "<full question>" --waiting-why "<reason>"`.
-2. Save its answer with `investigation.py answer --id I<n> --text "<answer>"`.
+2. For an `I<n>` record, save its answer with `investigation.py answer --id I<n> --text "<answer>"`.
    The Console text check runs before the answer is saved. The review log records any model outage.
-3. Mark its answer read with `investigation.py read --id I<n>`.
+3. For an `I<n>` record, mark its answer read with `investigation.py read --id I<n>`.
 4. List waiting investigations with `investigation.py list`.
 5. Include read investigations with `investigation.py list --all`.
 6. Remove an entry from Review with `investigation.py remove --id I<n>`. Use `--owner <staff ID>` for an entry that a descendant owns.
@@ -1215,8 +1227,10 @@ New answers mark the navigation entry until the user visits the page.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
-  A filing with a stable key can receive one model refusal.
-  For List fields and `/new_item`, a fixed-rule refusal is that one refusal and also gives the model findings.
+  A filing with a stable key can receive one refusal by the model.
+  A fixed-rule refusal is that one refusal and also gives the model findings. The next draft that keeps the fixed rules passes.
+  A limit that the filing command checks itself, such as a title limit, counts in the same way.
+  The save of an answer of nate is different: it is never refused, so a fixed-rule finding goes directly to the rewrite.
   The sentence count reads a quoted text as one word, so a "?" inside the quote ends no sentence.
   Fixed rules apply on every retry.
   A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
@@ -1859,8 +1873,14 @@ It compares unwrapped text with unwrapped text when it checks for changes or ver
 The watcher leaves the pane alone if the owner or prompt is uncertain.
 A password, passphrase, or token input field in or after the dialog prevents the watcher from pressing a key.
 The watcher saves the skip reason and time. It writes the reason to stderr.
+It logs each new decision on a prompt one time in `~/.local/state/notifier/stall-watch/fire.log`, which stays after the prompt ends.
+The decisions are `Escape sent`, `not refused: <reason>`, `refused` and `no refusal notice: <result>`.
+A logged reason holds no command text. It names the last line of the prompt when the watcher cannot read that line.
 It saves a screen excerpt only if the screen shows a verified permission dialog.
 The watcher accepts wrapped choice text below its numbered choice.
+It reads the last line of a prompt as key hints between `·` marks, such as `tab to amend · esc to cancel`.
+One hint must cancel or confirm. The order, the capitals, the other hints, a cut hint and a wrapped line do not matter.
+Text below that line means that the pane shows no prompt.
 The watcher records Escape against the dialog and tool call.
 It sends the notice only after the dialog clears and the transcript proves refusal before execution.
 Codex can expose an approval request ID in its event stream.
@@ -1899,7 +1919,8 @@ The watcher treats those prompts as ordinary permission prompts when it cannot i
 Quoted text in a grep pattern, a message, or a quoted heredoc does not match a listed prefix.
 After `prompt_alert_seconds` plus `prompt_grace_seconds`, it verifies the pane and compares the displayed command with the pending call.
 It recognizes the `Bash command`, `Bash command (unsandboxed)` and `Run command` layouts.
-It uses the pane's text style to separate the description from the command.
+If two dotted rules enclose the command, it compares the text between them without spaces and line breaks.
+Otherwise it uses the pane's text style to separate the description from the command.
 It excludes the ask-rule explanation and the auto mode countdown from the command comparison.
 It saves a pending attempt before it presses Escape.
 It logs the latest skip reason and time in the attempt and writes the reason to stderr.

@@ -27,7 +27,7 @@ from scripts.production import development_roles, production_log, staff, unit_lo
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import pane_reader, herdr
-from scripts.agents import member_launch, pane_record, producer_creation, remote
+from scripts.agents import code_mode, member_launch, pane_record, producer_creation, remote
 from scripts.lib import autocompact, build_folders, codex_models_cache, conf, git_exclude, land_main, main_publish, models_registry, registry_rows
 from scripts.worktree import worktree_records, worktrees
 
@@ -159,6 +159,8 @@ class UnitCast(NamedTuple):
     path: Path
     saved: dict[str, object]
     home: Path
+    terminal: str
+    close_source: Callable[[str], None]
 
 
 type LaunchSource = OrdinaryLaunch | UnitCast
@@ -1660,8 +1662,7 @@ def codex_opening_receipt(transcript: herdr.SessionTranscript, text: str, at: da
 def require_claude_director(request: UnitLaunch, transcript: herdr.SessionTranscript,
                             settings: models_registry.LaunchSettings) -> None:
     """Require the Claude bridge and native profile before publishing the owner."""
-    bridge = (isinstance(request.code_mode, staff.NoCodeMode)
-              and isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch))
+    bridge = isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch)
     prove_claude_director(transcript, settings, request.timeout, bridge=bridge)
 
 
@@ -1890,9 +1891,14 @@ def launch_session(
     else:
         environment.update(named_account_environment(selected.dir))
     if owner is None:
-        owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
+        record = staff.initial_snapshot()
+        owner = record.by_id(staff.StaffId(request.unit_id))
+        if owner is None and isinstance(request.session, ResumedSession) and not test_role:
+            owner = record.by_current_session(request.session.session_id)
     configured = (intent.launch() if isinstance(intent, member_launch.UnitLaunchIntent) else
-                  member_launch.configured_launch(owner.id) if owner is not None and development_roles.base_kind(owner.kind) == "unit"
+                  member_launch.configured_launch(
+                      owner.id, resume_family="claude" if isinstance(request.session, ResumedSession) else "assigned")
+                  if owner is not None and development_roles.base_kind(owner.kind) == "unit"
                   else member_launch.director_launch("unit", test_role=test_role))
     if model and model != configured.model:
         print(f"{request.identity.unit}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
@@ -1909,12 +1915,11 @@ def launch_session(
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
     if isinstance(request.code_mode, staff.CodeMode):
-        # Code Mode has no remote control, so the session keeps only its name.
-        environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1"
-    elif (isinstance(intent, member_launch.NoUnitLaunchIntent)
-          or isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch)):
-        arguments.extend(["--remote-control", session_name])
-    arguments.extend(["-n", session_name, "--settings", '{"disableAgentView": true}'])
+        environment = code_mode.launch_environment(request.code_mode, environment)
+        code_mode.ensure_launch(environment)
+    remote_control = (isinstance(intent, member_launch.NoUnitLaunchIntent)
+                      or isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch))
+    arguments.extend([*code_mode.launch_form(request.code_mode, session_name, remote_control=remote_control), "--settings", '{"disableAgentView": true}'])
     timeout_ms = int(request.timeout * 1000)
     pending = request.opening
     pending.parent.mkdir(parents=True, exist_ok=True)
@@ -2116,6 +2121,7 @@ def _finish_cast(request: UnitLaunchConfiguration, source: UnitCast) -> int:
     request.opening.unlink(missing_ok=True)
     record(request)
     _clear_unit_intent(request.production, request.unit_id)
+    source.close_source(pane)
     source.path.unlink()
     print(f"Unit {request.unit_id} under {request.production.name}, tab {request.unit_id}, pane {pane}")
     print(f"Same conversation {request.session.session_id}, folder {request.session_cwd}, worktree {request.worktree}")
@@ -3008,7 +3014,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
     _ = parser.add_argument("--config-dir", default="", help=argparse.SUPPRESS)
     _ = parser.add_argument("--cwd")
     _ = parser.add_argument("--code-mode", action="store_true",
-                            help="start in Code Mode, with no remote control; restarts leave the unit alone")
+                            help="start in Code Mode with Remote Control; each restart keeps both")
     args = parser.parse_args(argv)
     casting = isinstance(source_cast, UnitCast)
     explicit_plan = cast(Path | None, args.plan)
@@ -3233,7 +3239,8 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                     "identity": native, "folder": str(launch.session_cwd), "showrunner": production.name,
                     "unit": unit, "unit_type": launch.unit_type, "plan": str(explicit_plan or ""),
                     "kind": source_cast.settings.kind, "model": model, "effort": effort,
-                    "tab": source_cast.tab, "pane": source_cast.pane, "home": str(source_cast.home),
+                    "tab": source_cast.tab, "pane": source_cast.pane, "terminal": source_cast.terminal,
+                    "home": str(source_cast.home),
                     "account": source_cast.account, "intent_id": intent_id})
                 _ = source_cast.save_profile(cast_edit)
             if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
@@ -3310,6 +3317,13 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                 _clear_unit_intent(request.production, request.unit_id)
                 print(f"{request.unit_id} started: {attach_hint(request)}")
                 return 0
+            if isinstance(request.session, NewSession) and isinstance(request.code_mode, staff.NoCodeMode):
+                configuration = ready.director.configuration
+                if isinstance(configuration, models_registry.FreshLaunchConfiguration):
+                    configuration = models_registry.optional_launch_snapshot()
+                    ready = ready._replace(director=ready.director._replace(configuration=configuration))
+                request = replace(request, code_mode=code_mode.start_mode("unit", configuration))
+                ready = ready._replace(launch=request)
             pending = _pending_launch(request)
             if isinstance(pending, DeadPendingOpening):
                 fields = read_opening(pending.record) if isinstance(source_cast, UnitCast) else {}
@@ -3395,7 +3409,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                     _clear_unit_intent(request.production, request.unit_id)
                 print(f"attached {handoff.session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0
-            if isinstance(intent, member_launch.NoUnitLaunchIntent) and isinstance(request.code_mode, staff.NoCodeMode):
+            if isinstance(intent, member_launch.NoUnitLaunchIntent):
                 _ = wait_for_remote_control(request)
             record(request)
             if isinstance(intent, member_launch.UnitLaunchIntent):

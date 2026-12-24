@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import change_review, item_changes, list_records, list_settings, new_records
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, delivery_state, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
@@ -127,6 +127,10 @@ def _read_times(log: Iterable[ReviewLog]) -> Iterator[datetime]:
     return (event.time for event in log
             if event.who == Nate.USER and (event.words == "read"
                 or event.words.startswith(("Marked read", "Later until ", "feedback sent:", "read: "))))
+
+
+def nate_read(answered: datetime | TimeNotRecorded, log: Iterable[ReviewLog]) -> bool:
+    return _read_state(answered, _read_times(log)) is AnswerRead.READ
 
 
 def _same_prompt(first: str, second: str) -> bool:
@@ -416,7 +420,9 @@ class ExchangeVerifier:
         self.report = (source.source.record if not native and isinstance(source.source, review_items.InvestigationSource)
                        else None)
         self.legacy_bug = (self.report is not None and self.report.kind is investigation.InvestigationKind.BUG
-                           and not self.report.belongs_on_list)
+                           and (not self.report.belongs_on_list or (
+                               self.report.id.startswith("I") and self.report.purpose is investigation.InvestigationPurpose.INVESTIGATE
+                               and list_settings.is_moved(list_settings.Family.INVESTIGATIONS))))
         native_pairs = source.item.get("followups", []) if native else []
         self.prompts = _question_prompts(log)
         self.windows = _reply_windows(log, self.prompts)
@@ -1036,8 +1042,9 @@ class ExchangeVerifier:
         slot = self.slot
         history = self.history
         read_times = tuple(_read_times(log))
-        acknowledged = item.state is review_items.ReviewState.DONE
         record = self.report
+        acknowledged = item.state is review_items.ReviewState.DONE and not (
+            record is not None and record.answered_on_item and not record.read)
         if record is not None and record.read:
             read_times += (review_items.moment(record.read, zone),)
         legacy_bug = self.legacy_bug
@@ -2109,7 +2116,7 @@ def move_question_wait(root: Path, item: review_items.ReviewItem, members: staff
                 previous = list_records.load(keeper, f"L{target.number}")
                 if any(exchange.source_key == origin.source_key for exchange in previous.filed_exchanges):
                     return investigation.NoListDestination.ABSENT
-                if reports := list_records.item_reports(previous):
+                if reports := the_list.question_reports(previous):
                     if not any(report.kind is list_records.ReportKind.QUESTION and report.evidence_key == current.key
                                for report in reports):
                         return investigation.NoListDestination.ABSENT
@@ -2712,6 +2719,20 @@ def file_saved_picture(root: Path, identity: str) -> None:
         _file_live(partial(_reload_picture, root, identity, user_zone()), staff.snapshot(), f"image/{identity}")
 
 
+def _change_handoff(item: list_records.ListItem, key: str, source: review_items.ChangeSource) -> bool:
+    """A publication alone does not transfer a fault or validation."""
+    cells = item_changes.cells(item, key)
+    if not cells:
+        return False
+    validation = source.slots.validation
+    if not isinstance(validation, delivery_state.NoDelivery):
+        details = cast(new_records.ChangeDetails, item.record_details[key])
+        saved = details.get("validation")
+        return (the_list.has_report(item, list_records.ReportKind.VALIDATION, key) and saved is not None
+                and saved.get("attempt") == validation.attempt)
+    return change_review.current_verdict(cells).kind is change_review.ChangeVerdictKind.NOT_WORKS
+
+
 def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.ReviewHandoffRow],
                   handoff: review_items.FiledReviewExchange | review_items.NoFiledReviewExchange,
                   sources: list[Path] | None, *, zone: ZoneInfo,
@@ -2750,10 +2771,21 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
                 return shown
         return absent
 
+    if new_records.list_path(review_items.source_path(item)) or (
+            isinstance(source, review_items.ProposalSource) and source.record.value("record_key")):
+        # A moved record is its List item. Its history has no move event.
+        return next((entry.destination for entry in candidates
+                     if any(report.evidence_key == item.key for report in list_records.item_reports(entry.item))), absent)
     marker = next((event.words for event in reversed(item.log) if review_items.list_move_event(event)), "")
     ledger_proposal = isinstance(source, review_items.ProposalLedgerSource)
     if not marker and not ledger_proposal:
         return absent
+    exact = list_settings.is_moved(list_settings.Family.CHANGES, sources=sources)
+    if isinstance(source, review_items.ChangeSource) and exact:
+        matches = the_list.unique_destinations(
+            entry.destination for entry in candidates if marker == f"moved to List item {entry.item.number}"
+            and _change_handoff(entry.item, item.key, source))
+        return matches[0] if len(matches) == 1 else absent
     expected: tuple[list_records.ReportKind, ...]
     match item.type:
         case review_items.ReviewType.QUESTION | review_items.ReviewType.RESPONSE:
@@ -2775,7 +2807,7 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
     matches = the_list.unique_destinations(
         list_destination.ListDestination(entry.keeper, entry.item.number)
         for entry in candidates if (ledger_proposal or marker == f"moved to List item {entry.item.number}")
-        and any(report.kind in expected and (not entry.item.later_reports or item.key in (
+        and any(report.kind in expected and (not exact and not entry.item.later_reports or item.key in (
             report.evidence_key, report.original_evidence_key, report.submission_scope))
                 for report in list_records.item_reports(entry.item)))
     return matches[0] if len(matches) == 1 else absent
@@ -3062,10 +3094,11 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
                     if the_list.destination_key(destination) in keyless_paths:
                         continue
                     origin = item.native_question
-                    if origin is list_records.NoQuestionItem.ORDINARY and not list_records.item_reports(item):
+                    if origin is list_records.NoQuestionItem.ORDINARY and not the_list.question_reports(item):
                         origin = _resolved_question_origin(destination, links, inventory.question_records,
                                                            list_records.native_question_origins(item.filed_exchanges))
-                    if the_list.project_question_migration(item, submission_question=origin) != item:
+                    model = list_settings.read_model(list_records.folder(entry.keeper))
+                    if the_list.project_question_migration(item, model=model, submission_question=origin) != item:
                         try:
                             the_list.migrate_question_item(entry.keeper, item.id, origin)
                         except (OSError, ValueError) as error:

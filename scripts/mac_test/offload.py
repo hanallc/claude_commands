@@ -58,7 +58,7 @@ else:
 from scripts.lib import cancellation, process_group
 from scripts.lib import process_start as process_identity
 from scripts.mac_test.abandoned_sessions import removal_script
-from scripts.mac_test import fix_return
+from scripts.mac_test import fix_return, named_paths
 from scripts.mac_test.fix_return import FIX_NOT_RUN, FixResult
 from scripts.build_hold import override_guard
 from scripts.lib import copy_record
@@ -136,7 +136,7 @@ class TreeCopyFailed:
 
 
 def read_tree_key(directory: Path) -> TreeKey:
-    key = treekey.read_tree_key(str(directory))
+    key = treekey.read_source_key(directory)
     return UnavailableTreeKey(key.reason) if isinstance(key, treekey.KeyUnread) else KnownTreeKey(key)
 
 
@@ -1125,6 +1125,7 @@ class OffloadRequest:
     admission: UnclaimedMacRun | MacClaimFromWait = UnclaimedMacRun()
     environment: tuple[tuple[str, str], ...] = ()
     fetch: FetchFolder | NoFetch = NO_FETCH
+    named: named_paths.NamedPaths = named_paths.NO_NAMED_PATHS
     repository_scope: copy_record.RepositoryScope = copy_record.ALL_REPOSITORIES
     kind: str = ""
     placement: DirectOffloadRequest | AssignedOffloadRequest = DirectOffloadRequest()
@@ -1134,6 +1135,11 @@ class OffloadRequest:
     @property
     def source_root(self) -> Path:
         return self.source.root if isinstance(self.source, StagedDocSnapshot) else self.repo_root
+
+    @property
+    def returns_files(self) -> bool:
+        """The run copies files from the Mac before the cleanup."""
+        return isinstance(self.fetch, FetchFolder) or bool(self.named.paths)
 
 
 @dataclass(frozen=True)
@@ -3158,7 +3164,7 @@ def mac_cleanup_seconds(config: OffloadConfig | eligibility.SshProbeSettings) ->
 
 def after_verdict_seconds(config: OffloadConfig, request: OffloadRequest) -> float:
     """The leftover cleanup time, plus the trim time when the run trims its mirror after the verdict."""
-    trims = not isinstance(request.fetch, FetchFolder) and not uses_target_dir(request.nextest_words)
+    trims = not request.returns_files and not uses_target_dir(request.nextest_words)
     return config.leftover_timeout_s + (mac_cleanup_seconds(config) if trims else 0.0)
 
 
@@ -3362,7 +3368,8 @@ def copy_tree(
                 eligibility.configured_ssh_target(request.target or "mac").platform)
             arguments = copies.remote_rsync(
                 request.source_root, mirror, exclude_path, ssh_options(config.connection),
-                receiver_setup="" if mac else receiver_setup, protect_fixed_recovery=fixed, refusal_key=refusal_key)
+                receiver_setup="" if mac else receiver_setup, protect_fixed_recovery=fixed, refusal_key=refusal_key,
+                added_folder=request.named.stage / named_paths.FOLDER if request.named.paths else None)
             if mac:
                 arguments = mac_floor_rsync(mirror.path, arguments, fence_setup=receiver_setup)
             result = controller.capture_copy(arguments)
@@ -3521,7 +3528,7 @@ def remote_test_command(
                      if history_key and history_key != store.UNKNOWN_IDENTITY else "")
     target = remote_home_path(f"{folder}/target")
     custom_target = uses_target_dir(words)
-    if isinstance(request.fetch, FetchFolder):
+    if request.returns_files:
         cleanup_command = "echo mac_cleanup=kept"
     else:
         cleanup_command = remote_cleanup_command(config, request, repository)
@@ -3547,7 +3554,9 @@ def remote_test_command(
             '    sys.exit(f"mac_test: {error}")',
         ))
         preparation.append(f'"$HOME/.claude/scripts/lib/py" -c {shlex.join([program, request.fetch.value])}')
-    environment = "".join(f"{name}={shlex.quote(value)} " for name, value in request.environment)
+    environment = "".join(
+        f"{name}={remote_home_path(f'{folder}/{place}') if (place := request.named.mac_place(value)) else shlex.quote(value)} "
+        for name, value in request.environment)
     run_id = f"BUILDLOG_RUN={shlex.quote(request.run_id)} " if request.run_id else ""
     clear_environment = clear_environment + " && " if clear_environment else ""
     mac_placement = ""
@@ -3624,19 +3633,32 @@ def fetch_word(result: FetchResult) -> str:
     return "not_run"
 
 
+def missing_fetch_reason(folder: str, result: FetchMissing | FetchTooLarge | FetchFailed | FetchNotRun) -> str:
+    if isinstance(result, FetchMissing):
+        return f"{folder} is missing on the Mac"
+    if isinstance(result, FetchTooLarge):
+        return f"{folder} is {result.kib} KiB, over the {result.limit_mib:g} MiB limit"
+    if isinstance(result, FetchFailed):
+        return result.reason
+    return "the Mac run did not report a test status"
+
+
 def report_fetch(folder: FetchFolder, result: FetchResult) -> None:
     if isinstance(result, Fetched):
         print(f"mac_test: fetched {folder.value} from the Mac to {result.path} ({result.kib} KiB)")
         return
-    if isinstance(result, FetchMissing):
-        reason = f"{folder.value} is missing on the Mac"
-    elif isinstance(result, FetchTooLarge):
-        reason = f"{folder.value} is {result.kib} KiB, over the {result.limit_mib:g} MiB limit"
-    elif isinstance(result, FetchFailed):
-        reason = result.reason
-    else:
-        reason = "the Mac run did not report a test status"
-    print(f"mac_test: nothing fetched: {reason}")
+    print(f"mac_test: nothing fetched: {missing_fetch_reason(folder.value, result)}")
+
+
+def return_named_paths(named: named_paths.NamedPaths, result: FetchResult) -> None:
+    """Put the files of the Mac test into the named paths. A failure keeps the test result."""
+    if not isinstance(result, Fetched):
+        named_paths.report_not_returned(named, missing_fetch_reason("the result", result))
+        return
+    try:
+        named_paths.bring_back(named, result.path)
+    except OSError as error:
+        print(f"mac_test: the copy of the Mac files stays in {result.path}: {error}", flush=True)
 
 
 def fetch_size_command(repository: KnownRepository, target: str, slot: int, folder: FetchFolder) -> str:
@@ -3733,8 +3755,10 @@ def fetch_into_folder(controller: ProcessController, config: OffloadConfig, requ
         if measured is None:
             return FetchFailed("the Mac folder size was not usable")
         kib = int(measured.group(1))
-        if kib > config.fetch_limit_mib * 1024:
-            return FetchTooLarge(kib, config.fetch_limit_mib)
+        # The sent files of a named path come back too, so its limit applies to the new content.
+        limit_mib = config.fetch_limit_mib + (request.named.sent_mib if folder.value == named_paths.FOLDER else 0)
+        if kib > limit_mib * 1024:
+            return FetchTooLarge(kib, limit_mib)
         session_move.require_parent_path(fetched.resolve(strict=True), parent)
         os.mkdir(partial.name, dir_fd=parent)
         observed = os.stat(partial.name, dir_fd=parent, follow_symlinks=False)
@@ -4597,7 +4621,7 @@ def claimed_run(
     fixed_folder = isinstance(offload_fixed_folder.get(), HeldOffloadFolder)
     fence_setup = (dispatch_fence_setup(identity, request.target, controller.claim_scope_key)
                    if fixed_folder and isinstance(identity, claim_state.ClaimIdentity) else "")
-    post_fetch_cleanup = isinstance(request.fetch, FetchFolder)
+    post_fetch_cleanup = request.returns_files
     post_fetch_started = False
 
     def check_leftovers_for_run(settings: OffloadConfig, *, observe: bool = False) -> folder_record.LeftoverCheckResult:
@@ -4839,14 +4863,20 @@ def claimed_run(
             fetch_fence = dispatch_fence_setup(identity, request.target, controller.claim_scope_key)
         if fetch_fence:
             fetch_fence += INHERIT_DISPATCH_FENCE
+        can_fetch = (isinstance(controller.mac_restart, MacRestartNotConfirmed) and not setup_failed
+                     and not controller.mac_verdict_probe_refused)
         fetched = (fetch_folder(controller, config, request, repository, fence_setup=fetch_fence)
-                   if isinstance(controller.mac_restart, MacRestartNotConfirmed) and not setup_failed
-                   and not controller.mac_verdict_probe_refused
-                   and isinstance(request.fetch, FetchFolder) else FetchNotRun())
-        if (isinstance(fetched, FetchFailed) and fixed_folder
+                   if can_fetch and isinstance(request.fetch, FetchFolder) else FetchNotRun())
+        named_request = replace(request, fetch=FetchFolder(named_paths.FOLDER), call_id=f"{request.call_id}.named")
+        named_result = (fetch_folder(controller, config, named_request, repository, fence_setup=fetch_fence)
+                        if can_fetch and request.named.paths else FetchNotRun())
+        if request.named.paths and not setup_failed:
+            return_named_paths(request.named, named_result)
+        failed_fetch = fetched if isinstance(fetched, FetchFailed) else named_result
+        if (isinstance(failed_fetch, FetchFailed) and fixed_folder
                 and isinstance(controller.mac_attempt_boot, claim_state.MacAttemptBoot)):
             answer = reconnect_after_mac_verdict(controller, config, request.target,
-                                                 allow_same_boot=isinstance(fetched, FetchDestinationOccupied))
+                                                 allow_same_boot=isinstance(failed_fetch, FetchDestinationOccupied))
             if isinstance(answer, MacAttemptRestarted):
                 remember_mac_restart(controller, answer)
                 recovered_pending = True
@@ -4856,8 +4886,10 @@ def claimed_run(
             verdict = f"mac_exit={remote_status.status}"
             report = [native_verdict.prefix + verdict, verdict] if native_verdict is not None else [verdict]
             status_command = shlex.join(["printf", "%s\\n", *report])
+            named_folder = f"{remote_mirror(repository, request.target, request.slot)}/{named_paths.FOLDER}"
+            named_cleanup = f"rm -rf -- {remote_home_path(named_folder)}; " if isinstance(named_result, Fetched) else ""
             cleanup_command = copies.remote_use_command(
-                mirror, status_command + "; " + remote_cleanup_command(config, request, repository))
+                mirror, status_command + "; " + named_cleanup + remote_cleanup_command(config, request, repository))
             # This launch can refuse or lose its reply after the tests have ended.
             post_fetch_started = True
             controller.keep_mirror_observation()
@@ -5048,6 +5080,11 @@ def run_offload(
             except copies.BusyRemoteMirror:
                 write_mirror_busy(config, repository.name, request.target)
                 return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
+            if request.verb == "nextest" and not request.copy:
+                # Before the claim: a stop during this copy leaves nothing on the Mac.
+                request = replace(request, named=admission_leases.enter_context(named_paths.hold(
+                    request.environment, request.repo_root, eligibility.state_directory(request.target) / "fetched",
+                    config)))
             result = leased_offload(controller, config, request, repository, started, admission_leases,
                                     mac_repository=mac_repository, retire_wait=retire_wait,
                                     cleanup_takeover=cleanup_takeover)

@@ -7,13 +7,15 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, redirect_stdout
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
+import math
 import os
 from pathlib import Path
+import select
 import signal
 import shlex
 import subprocess
@@ -93,6 +95,16 @@ class UnmeasuredProbe:
 
 class QueuePlaceRefused(Exception):
     """The program cannot acquire or keep its queue place."""
+
+
+class ProgramStillRuns(Exception):
+    """The program did not end after SIGKILL.
+
+    The end of a place prints it and keeps the program's status. The queue then counts the scope as unowned memory.
+    """
+
+
+StopTiming = admission_records.MemoryConfig | wire.RunnerExecutionTiming
 
 
 def no_hold_wait() -> None:
@@ -237,7 +249,7 @@ def cleanup_queue_place_folders() -> None:
             pass
 
 
-def cleanup_program_starts(configuration: admission_records.MemoryConfig | wire.RunnerExecutionTiming) -> None:
+def cleanup_program_starts(configuration: StopTiming) -> None:
     """Stop recorded programs whose exact holders have ended."""
     directory = program_starts()
     if not directory.exists():
@@ -253,45 +265,93 @@ def cleanup_program_starts(configuration: admission_records.MemoryConfig | wire.
             continue
         if admission_records.process_start_time(record.holder.pid) == record.holder.start_time:
             continue
-        deadline = time.monotonic() + configuration.program_stop_seconds
-        if record.scope:
-            stop_scope(Path(record.scope), deadline, configuration.program_sample_seconds)
-        else:
-            start = admission_records.process_start_time(record.program.pid)
-            if start is None or start == record.program.start_time:
-                tree = ProgramTree(record.program.pid)
-                tree.observed[record.program.pid] = record.program.start_time
-                while members := tree.live_members(set()):
-                    number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
-                    for pid, identity in members.items():
-                        try:
-                            if admission_records.process_start_time(pid) == identity:
-                                os.kill(pid, number)
-                        except ProcessLookupError:
-                            pass
-                    time.sleep(configuration.program_sample_seconds)
-        path.unlink(missing_ok=True)
+        try:
+            if record.scope:
+                stop_scope(Path(record.scope), configuration)
+            else:
+                start = admission_records.process_start_time(record.program.pid)
+                if start is None or start == record.program.start_time:
+                    tree = ProgramTree(record.program.pid)
+                    tree.observed[record.program.pid] = record.program.start_time
+                    stop_members(lambda: tree.live_members(set()), signal_tree, configuration)
+            path.unlink(missing_ok=True)
+        except ProgramStillRuns as error:
+            # The record stays, so the next start tries again.
+            print(f"queue place: {error}", file=sys.stderr)
 
 
-def stop_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
+def stop_members[Members: Collection[int]](live: Callable[[], Members],
+                                          send: Callable[[Members, signal.Signals], None], timing: StopTiming) -> None:
+    """Send SIGTERM until program_stop_seconds, then SIGKILL for the same time, until no member is live."""
+    kill_at = time.monotonic() + timing.program_stop_seconds
+    refuse_at = math.inf
+    while members := live():
+        now = time.monotonic()
+        if now < kill_at:
+            send(members, signal.SIGTERM)
+            time.sleep(min(timing.program_sample_seconds, max(0, kill_at - time.monotonic())))
+            continue
+        if now >= refuse_at:
+            raise ProgramStillRuns(f"processes {sorted(members)} still run {timing.program_stop_seconds:g} s after SIGKILL")
+        send(members, signal.SIGKILL)
+        refuse_at = min(refuse_at, now + timing.program_stop_seconds)
+        time.sleep(timing.program_sample_seconds)
+
+
+def signal_processes(pids: Collection[int], number: signal.Signals) -> None:
+    for pid in pids:
+        with suppress(ProcessLookupError):
+            os.kill(pid, number)
+
+
+def signal_tree(members: Mapping[int, str], number: signal.Signals) -> None:
+    """Signal each member that still has its observed start time."""
+    signal_processes([pid for pid, start in members.items() if admission_records.process_start_time(pid) == start],
+                     number)
+
+
+def stop_scope(scope: Path, timing: StopTiming) -> None:
     """Stop scope members until the scope is empty."""
-    while members := memory_admit.scope_members(scope):
-        number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
-        killed_scope = False
+    def send(members: set[int], number: signal.Signals) -> None:
         if number == signal.SIGKILL:
-            try:
+            with suppress(FileNotFoundError):
                 _ = (scope / "cgroup.kill").write_text("1\n")
-                killed_scope = True
-            except FileNotFoundError:
-                pass
-        if not killed_scope:
-            for pid in members:
-                try:
-                    os.kill(pid, number)
-                except ProcessLookupError:
-                    pass
-        time.sleep(min(sample_seconds, max(0, deadline - time.monotonic()))
-                   if number == signal.SIGTERM else sample_seconds)
+                return
+        signal_processes(members, number)
+
+    stop_members(lambda: memory_admit.scope_members(scope), send, timing)
+
+
+def stop_scoped_program(sidecar: Path, leader: Callable[[], set[int]], timing: StopTiming) -> None:
+    """Stop the scope of the program, or its leader when the leader has not published a scope."""
+    if not sidecar.read_text().strip():
+        # The leader publishes its scope before it starts the program.
+        stop_members(leader, signal_processes, timing)
+    if scope := sidecar.read_text().strip():
+        stop_scope(Path(scope), timing)
+
+
+def wait_for_leader(leader: Callable[[], set[int]], timing: StopTiming) -> None:
+    """Reap the leader. It can leave its scope before its exit completes."""
+    for pid in leader():
+        descriptor = os.pidfd_open(pid)
+        try:
+            exited = select.poll()
+            exited.register(descriptor, select.POLLIN)
+            if not exited.poll(math.ceil(timing.program_stop_seconds * 1000)):
+                raise ProgramStillRuns(f"process {pid} still runs outside its stopped scope")
+        finally:
+            os.close(descriptor)
+        _ = leader()
+
+
+def running_child(child: int) -> set[int]:
+    """Name the child of this process while it runs, and reap it after its end."""
+    try:
+        ended, _ = os.waitpid(child, os.WNOHANG)
+    except ChildProcessError:
+        return set()  # Bash has the status of a program that it saw end.
+    return set() if ended else {child}
 
 
 def program_members(tree: ProgramTree, sidecar: Path) -> dict[int, str]:
@@ -315,7 +375,7 @@ class QueuePlace:
     status: int = 1
     program: ProgramNotStarted | StartedProgram = field(default_factory=ProgramNotStarted, init=False)
     on_started: Callable[[], None] = no_hold_wait
-    configuration: admission_records.MemoryConfig | wire.RunnerExecutionTiming = field(kw_only=True, repr=False)
+    configuration: StopTiming = field(kw_only=True, repr=False)
     purpose: ProgramPurpose = field(default=ProgramPurpose.BATCH, kw_only=True)
     arguments: tuple[str, ...] = field(default=(), kw_only=True)
     reservation: HeldReservation | UnreservedProgram = field(default_factory=UnreservedProgram, kw_only=True)
@@ -393,6 +453,7 @@ class QueuePlace:
         state = {"record": str(record), "sidecar": str(self.sidecar), "peak_file": str(self.path.with_suffix(".max")),
                  "wave_file": str(self.path.with_suffix(".wave")),
                  "sample_seconds": str(self.configuration.program_sample_seconds),
+                 "stop_seconds": str(math.ceil(self.configuration.program_stop_seconds)),
                  "wave_seconds": str(int(self.configuration.peak_wave_seconds))}
         lines = [f"command=({shlex.join(program)})", *(f"{key}={shlex.quote(text)}" for key, text in state.items())]
         _ = (folder / SHELL_WAIT_STATE).write_text("\n".join(lines) + "\n")
@@ -459,9 +520,16 @@ class QueuePlace:
             self.program = StartedProgram(process, stopped, sampler, tracking, record)
             if isinstance(sampler, threading.Thread):
                 cancellation.start_masked_thread(sampler)
+            stop_at = math.inf
             while not record.exists():
                 if process.poll() is not None and not record.exists():
                     raise QueuePlaceRefused("the program exited before it published its ownership")
+                if stop_at == math.inf and cancellation.stop_is_pending():
+                    stop_at = time.monotonic() + self.configuration.program_stop_seconds
+                if time.monotonic() >= stop_at:
+                    # The blocked signal can end this holder when the block ends, so stop the program first.
+                    self.finish(failed=True)
+                    raise QueuePlaceRefused("a stop came before the program published its ownership")
                 time.sleep(self.configuration.program_sample_seconds)
             self.on_started()
         return process
@@ -506,37 +574,33 @@ class QueuePlace:
                 reap_exited_children()
             return status
 
+        def leader() -> set[int]:
+            return {process.pid} if poll_program() is None else set()
+
         try:
             completed = poll_program()
-            config = self.configuration
-            deadline = time.monotonic() + config.program_stop_seconds
-            if isinstance(program.tracking, ScopedProgram):
-                stop_scope(Path(self.sidecar.read_text().strip()), deadline, config.program_sample_seconds)
-            else:
-                members = program_members(program.tracking, self.sidecar)
-                while members:
-                    number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
-                    for pid, start in members.items():
-                        try:
-                            if admission_records.process_start_time(pid) == start:
-                                os.kill(pid, number)
-                        except ProcessLookupError:
-                            pass
-                    _ = poll_program()
-                    time.sleep(min(config.program_sample_seconds,
-                                   max(0, deadline - time.monotonic())) if number == signal.SIGTERM
-                               else config.program_sample_seconds)
-                    members = program_members(program.tracking, self.sidecar)
-            _ = process.wait()
-            if self.purpose == ProgramPurpose.RUNNER:
-                reap_exited_children()
             if completed is not None and not failed:
                 self.status = completed
+            config = self.configuration
+            if isinstance(tracking := program.tracking, ScopedProgram):
+                stop_scoped_program(self.sidecar, leader, config)
+            else:
+                def live() -> dict[int, str]:
+                    _ = poll_program()
+                    return program_members(tracking, self.sidecar)
+
+                stop_members(live, signal_tree, config)
+            wait_for_leader(leader, config)
+            if self.purpose == ProgramPurpose.RUNNER:
+                reap_exited_children()
             program.record.unlink(missing_ok=True)
+        except ProgramStillRuns as error:
+            # The status and a stop in flight stay. The record stays, so a later start tries again.
+            print(f"queue place: {error}", file=sys.stderr)
         finally:
             program.stopped.set()
             if isinstance(program.sampler, threading.Thread) and program.sampler.ident is not None:
-                program.sampler.join()
+                program.sampler.join(self.configuration.program_stop_seconds)
 
 
 @dataclass(frozen=True)
@@ -1139,7 +1203,7 @@ WITHDRAW_USAGE = "usage: queue_place.py withdraw <run id>; the run id is pid:sta
 
 
 def withdraw(argv: list[str]) -> int:
-    """Remove one waiting run of the caller's unit from the line (List 590)."""
+    """Remove a waiting run or a kept place of the caller's unit."""
     run = admission_client.parse_run_identity(argv[0]) if len(argv) == 1 else wire.NO_RUN
     if isinstance(run, wire.NoRun):
         print(WITHDRAW_USAGE, file=sys.stderr)
@@ -1186,15 +1250,14 @@ def shell_wait_end(argv: Sequence[str]) -> int:
                  (line.partition("=") for line in (folder / SHELL_WAIT_STATE).read_text().splitlines())
                  if key in ("record", "sidecar")}
         with cancellation.defer_cleanup_signals():
-            scope = Path(state["sidecar"]).read_text().strip()
-            if scope:
-                stop_scope(Path(scope), time.monotonic() + config.program_stop_seconds, config.program_sample_seconds)
-            if child:
-                try:
-                    _ = os.waitpid(child, 0)
-                except ChildProcessError:
-                    pass  # Bash has the status of a program that it saw end.
+            def leader() -> set[int]:
+                return running_child(child) if child else set()
+
+            stop_scoped_program(Path(state["sidecar"]), leader, config)
+            wait_for_leader(leader, config)
             Path(state["record"]).unlink(missing_ok=True)
+    except ProgramStillRuns as error:
+        print(f"queue place: {error}", file=sys.stderr)
     except (OSError, ValueError, KeyError, IndexError, conf.Unusable) as error:
         print(f"queue place: {error}", file=sys.stderr)
         status = 1

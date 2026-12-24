@@ -880,15 +880,19 @@ SCRIPT = latest_save.SCRIPT + r'''
   }
  }
 
+ // The saves of this page go one at a time. A newer choice replaces a waiting one of the same setting.
  function save(key,value,control,stored,show,fields,afterSave) {
   if (!edits.has(key)) {
-   const edit = {control};
+   const edit = {control,press:0};
    const choose = pageLatestSave({
     saved:stored, show, failed:error => notice(edit.control,error.message),
     async send(next) {
-     const request = pending.then(() => requestSettingSave({page:'machines',...fields(next,stored)}));
+     const press = ++edit.press;
+     const request = pending.then(() => press === edit.press
+      ? requestSettingSave({page:'machines',...fields(next,stored)}) : {result:{replaced:true}});
      pending = request.catch(() => {});
      const {response,result} = await request;
+     if (result.replaced) return result;
      if (typeof result.live_value === 'string') {
       stored = result.live_value;
       choose.saved(stored);

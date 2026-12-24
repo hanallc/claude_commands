@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import fcntl
+import io
 import json
 import os
 import sqlite3
@@ -14,14 +15,14 @@ import tempfile
 import time
 import unittest
 from collections.abc import Generator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
 from scripts.build_hold.override_guard import SharedStateRefused
-from scripts.buildlog import index
+from scripts.buildlog import cli, index, port_lint
 from scripts.buildlog.cgroup_test_support import CPU, GIB, ZRAM_READING, slice_reading
 from scripts.buildlog import parse
 from scripts.buildlog import store
@@ -30,7 +31,7 @@ from scripts.buildlog import record as recorder
 from scripts.buildlog import step_outputs
 from scripts.lib import test_hang_guard
 from scripts.lib import conf
-from scripts.test_times import gate_record
+from scripts.test_times import gate_record, show
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint import sweep
 from scripts.test_times.gate_record_test_support import gate_run
@@ -930,7 +931,252 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.update(), 1)
         self.assertEqual(self.ids(), ["first"])
 
-    def test_reindex_removes_current_index_sidecars_before_rebuilding(self) -> None:
+    @contextmanager
+    def natedev_during_a_rebuild(self) -> Generator[None]:
+        """The readers of natedev find a changed schema with no index of its own."""
+        alternate = {"fixture_rows": ([("src", "TEXT", "source")], "", "fixture")}
+        with (mock.patch.object(store, "host_name", return_value="natedev"),
+              mock.patch.object(store, "DEFAULT_ROOT_DISPLAY", str(self.root)),
+              mock.patch.object(cli, "run_in_user_zone"), mock.patch.dict(index.TABLES, alternate)):
+            yield
+
+    def index_files(self) -> set[str]:
+        # A read-only reader leaves the write-ahead log files beside the index.
+        return {path.name for path in self.root.glob(f"{index.INDEX_PREFIX}*")
+                if not path.name.endswith(index.INDEX_SIDECAR_SUFFIXES)}
+
+    def query_steps(self) -> tuple[int, str, str]:
+        printed, noted = io.StringIO(), io.StringIO()
+        with redirect_stdout(printed), redirect_stderr(noted):
+            status = cli.main(["query", "--json", "SELECT id FROM steps ORDER BY id"])
+        return status, printed.getvalue(), noted.getvalue()
+
+    def test_natedev_readers_use_the_older_index_and_build_none(self) -> None:
+        _ = configure_cleanup(self, self.root)
+        self.write(self.host_file, step("kept"), {**gate_run(), "kind": "gate_run", "v": 1, "id": "gate"})
+        self.assertEqual(index.update(), 2)
+        older = index.index_path()
+        self.write(self.host_file, step("kept"), {**gate_run(), "kind": "gate_run", "v": 1, "id": "gate"}, step("new"))
+        with self.natedev_during_a_rebuild():
+            files = self.index_files()
+            self.assertEqual(index.read_path_in(self.root), older)
+            status, printed, noted = self.query_steps()
+            self.assertEqual((status, json.loads(printed)), (0, [{"id": "kept"}]))
+            self.assertRegex(noted, r"\AThe new index is not ready\. These rows are from \d{4}-\d\d-\d\d \d\d:\d\d\.\n")
+            with index.gate_history_reader() as connection:
+                self.assertEqual(connection.execute("SELECT id FROM gate_runs").fetchall(), [("gate",)])
+            with closing(show.open_report_index()) as connection:
+                self.assertEqual(connection.execute("SELECT id FROM gate_runs").fetchall(), [("gate",)])
+            with redirect_stderr(io.StringIO()):
+                self.assertIsNone(port_lint.find_reusable("clippy", "natedev", "/absent", "key", "rustc"))
+            show.refresh_trend_index()
+            self.assertEqual(self.index_files(), files)
+            # The hourly service builds the index. The next reader uses it and updates it.
+            self.assertEqual(index.update(), 3)
+            self.assertFalse(older.exists())
+            self.write(self.host_file, step("kept"), {**gate_run(), "kind": "gate_run", "v": 1, "id": "gate"},
+                       step("new"), step("newest"))
+            status, printed, noted = self.query_steps()
+            self.assertEqual((status, json.loads(printed)), (0, [{"id": "kept"}, {"id": "new"}, {"id": "newest"}]))
+            self.assertNotIn("not ready", noted)
+
+    def test_natedev_readers_say_that_no_index_is_ready(self) -> None:
+        self.write(self.host_file, step("kept"))
+        refusal = "The build log index is not ready. The hourly service makes it.\n"
+        with self.natedev_during_a_rebuild():
+            self.assertEqual(self.query_steps(), (1, "", f"buildlog: {refusal}"))
+            noted = io.StringIO()
+            with redirect_stderr(noted):
+                self.assertEqual(show.main(["trend"]), 1)
+            self.assertEqual(noted.getvalue(), f"test times unavailable: {refusal}")
+            self.assertIsNone(port_lint.find_reusable("clippy", "natedev", "/absent", "key", "rustc"))
+            with index.gate_history_reader() as connection:
+                self.assertEqual(connection.execute("SELECT id FROM gate_runs").fetchall(), [])
+            self.assertEqual(self.index_files(), set())
+
+    def test_a_reader_builds_a_missing_index_of_another_machine_or_of_a_test_root(self) -> None:
+        self.write(self.host_file, step("kept"))
+        for host, live in (("fixture-mac", self.root), ("natedev", self.root / "live")):
+            with (self.subTest(host=host), mock.patch.object(store, "host_name", return_value=host),
+                  mock.patch.object(store, "DEFAULT_ROOT_DISPLAY", str(live))):
+                self.assertTrue(index.refresh())
+                self.assertEqual(self.ids(), ["kept"])
+                index.remove_index(index.index_path())
+
+    def test_a_report_says_that_the_index_is_not_ready_when_an_older_index_lacks_its_table(self) -> None:
+        self.write(self.host_file, step("kept"))
+        self.assertEqual(index.update(), 1)
+        lines = io.StringIO()
+        with self.natedev_during_a_rebuild(), redirect_stderr(lines):
+            with self.assertRaises(index.IndexNotReady), index.report_reader() as connection:
+                connection.execute("SELECT * FROM fixture_rows").close()
+        with self.assertRaisesRegex(sqlite3.OperationalError, "no such table: fixture_rows"), index.report_reader() as connection:
+            connection.execute("SELECT * FROM fixture_rows").close()
+
+    def test_a_reader_opens_the_new_index_when_it_replaces_the_older_one_before_the_open(self) -> None:
+        self.write(self.host_file, step("kept"))
+        self.assertEqual(index.update(), 1)
+        with mock.patch.object(index, "read_path_in", side_effect=[self.root / "removed.sqlite", index.index_path()]):
+            self.assertEqual(self.ids(), ["kept"])
+
+    def test_a_natedev_reader_builds_no_index_when_it_is_removed_before_the_lock(self) -> None:
+        self.write(self.host_file, step("kept"))
+        self.assertEqual(index.update(), 1)
+        current = index.index_path()
+        real_lock = index.update_lock_in
+
+        @contextmanager
+        def lock_after_the_removal(root: Path) -> Generator[None]:
+            with real_lock(root):
+                index.remove_index(current)
+                yield
+
+        with (mock.patch.object(store, "host_name", return_value="natedev"),
+              mock.patch.object(store, "DEFAULT_ROOT_DISPLAY", str(self.root)),
+              mock.patch.object(index, "update_lock_in", lock_after_the_removal),
+              self.assertRaises(index.IndexNotReady)):
+            _ = index.refresh()
+        self.assertFalse(current.exists())
+
+    def test_a_build_needs_no_more_disk_than_the_finished_index(self) -> None:
+        other = self.host_file.with_name("2026-11.jsonl")
+        self.write(self.host_file, *(step(f"first-{number}", worktree="x" * 4096) for number in range(300)))
+        self.write(other, *(step(f"second-{number}", worktree="x" * 4096) for number in range(300)))
+        current, staging, _ = self.staging_paths()
+        largest = 0
+        open_for_update = index.open_for_update
+
+        def used(_statement: str) -> None:
+            nonlocal largest
+            largest = max(largest, sum(path.stat().st_size for path in self.root.glob(f"{staging.name}*")))
+
+        def observed(path: Path, *, staging: bool = False) -> sqlite3.Connection:
+            connection = open_for_update(path, staging=staging)
+            if staging:
+                connection.execute("PRAGMA cache_size = 10").close()
+                connection.set_trace_callback(used)
+            return connection
+
+        with mock.patch.object(index, "open_for_update", observed):
+            self.assertEqual(index.build_missing_in(self.root, current), 600)
+        self.assertGreater(largest, 0)
+        self.assertLessEqual(largest, current.stat().st_size * 1.05)
+        with closing(sqlite3.connect(current)) as connection:
+            self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+    def test_the_next_update_replaces_the_file_of_a_killed_build(self) -> None:
+        _ = configure_cleanup(self, self.root)
+        self.write(self.host_file, step("kept"))
+        self.assertEqual(index.update(), 1)
+        older = index.index_path()
+        with self.natedev_during_a_rebuild():
+            _, staging, left = self.staging_paths()
+            # One build of this schema and one of a schema between the two stopped. A third schema has a live build.
+            stopped, live = (self.root / f"{index.INDEX_PREFIX}-{digit * 64}{index.INDEX_SUFFIX}{index.STAGING_SUFFIX}"
+                             for digit in "ab")
+            for path in (*left, stopped, live):
+                _ = path.write_bytes(b"part of an index")
+            live_lock = os.open(live.with_name(live.name.removesuffix(index.STAGING_SUFFIX) + index.BUILD_LOCK_SUFFIX),
+                                os.O_RDWR | os.O_CREAT, 0o644)
+            self.addCleanup(os.close, live_lock)
+            fcntl.flock(live_lock, fcntl.LOCK_EX)
+            self.assertEqual(index.read_path_in(self.root), older)
+            self.assertEqual(index.build_missing_in(self.root, index.index_path()), 1)
+            self.assertEqual((stopped.exists(), live.exists()), (False, True))
+            self.assertEqual(index.update(), 0)
+            self.assertEqual(self.ids(), ["kept"])
+            self.assertEqual({path.name for path in self.root.glob(f"{staging.name}*")}, set())
+            self.assertFalse(older.exists())
+
+    def test_two_updates_build_a_missing_index_one_time(self) -> None:
+        self.write(self.host_file, step("kept"))
+        current, _, left = self.staging_paths()
+        lock = os.open(left[0], os.O_RDWR | os.O_CREAT, 0o644)
+        self.addCleanup(os.close, lock)
+        flock = fcntl.flock
+        waited = False
+
+        def first_build_ends(descriptor: int, operation: int) -> None:
+            nonlocal waited
+            if not waited and operation == fcntl.LOCK_EX:
+                with self.assertRaises(BlockingIOError):
+                    flock(descriptor, operation | fcntl.LOCK_NB)
+                waited = True
+                # The first build completes while the second one waits for its lock.
+                with closing(index.open_for_update(current)):
+                    pass
+                flock(lock, fcntl.LOCK_UN)
+            flock(descriptor, operation)
+
+        flock(lock, fcntl.LOCK_EX)
+        with mock.patch.object(fcntl, "flock", first_build_ends):
+            self.assertEqual(index.build_missing_in(self.root, current), 0)
+        self.assertTrue(waited)
+
+    def test_a_reindex_that_waited_for_a_build_holds_the_lock_file_that_updates_see(self) -> None:
+        """A build that ends removes its lock file. A lock on the removed file stops no other build."""
+        self.write(self.host_file, step("kept"))
+        self.assertEqual(index.update(), 1)
+        _, staging, left = self.staging_paths()
+        first = os.open(left[0], os.O_RDWR | os.O_CREAT, 0o644)
+        self.addCleanup(os.close, first)
+        flock = fcntl.flock
+        read_file = index.read_file
+        waited = False
+        during: list[bool] = []
+
+        def first_build_ends(descriptor: int, operation: int) -> None:
+            nonlocal waited
+            if not waited and operation == fcntl.LOCK_EX:
+                waited = True
+                left[0].unlink()
+                flock(first, fcntl.LOCK_UN)
+            flock(descriptor, operation)
+
+        def read_while_locked(connection: sqlite3.Connection, path: Path, src: str,
+                              known: tuple[int, str] | None, touched_calls: set[str],
+                              verified_read_sets: index.VerifiedReadSets) -> int:
+            if known is None:
+                other = os.open(left[0], os.O_RDWR | os.O_CREAT, 0o644)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(other)
+                during.append(staging.exists())
+            return read_file(connection, path, src, known, touched_calls, verified_read_sets)
+
+        flock(first, fcntl.LOCK_EX)
+        with (mock.patch.object(fcntl, "flock", first_build_ends),
+              mock.patch.object(index, "read_file", side_effect=read_while_locked)):
+            self.assertEqual(index.reindex(), 1)
+        self.assertEqual((waited, during), (True, [True]))
+        self.assertEqual(self.ids(), ["kept"])
+
+    def test_a_reader_selects_again_when_a_reindex_replaces_the_file_before_its_first_read(self) -> None:
+        self.write(self.host_file, step("first"))
+        self.assertEqual(index.update(), 1)
+        store.append_line(self.host_file, step("second"))
+        connect = sqlite3.connect
+        replaced = False
+
+        def connect_before_a_reindex(database: str, *, uri: bool = False, timeout: float = 5.0) -> sqlite3.Connection:
+            nonlocal replaced
+            connection = connect(database, uri=uri, timeout=timeout)
+            if not replaced:
+                replaced = True
+                with mock.patch.object(sqlite3, "connect", connect):
+                    self.assertEqual(index.reindex(), 2)
+            return connection
+
+        with mock.patch.object(sqlite3, "connect", connect_before_a_reindex):
+            connection = index.open_selected(lambda: index.read_path_in(self.root))
+        with closing(connection):
+            rows = cast(list[tuple[str]], connection.execute("SELECT id FROM steps ORDER BY id").fetchall())
+        self.assertEqual((replaced, rows), (True, [("first",), ("second",)]))
+
+    def test_reindex_removes_the_old_sidecars_before_the_new_index_opens(self) -> None:
         _ = configure_cleanup(self, self.root)
         self.write(self.host_file, step("retained"))
         self.assertEqual(index.update(), 1)
@@ -940,15 +1186,87 @@ class IndexTests(unittest.TestCase):
             _ = path.write_bytes(b"stale sidecar")
         open_for_update = index.open_for_update
 
-        def open_after_cleanup(path: Path) -> sqlite3.Connection:
-            for sidecar in sidecars:
-                self.assertFalse(sidecar.exists(), sidecar.name)
-            return open_for_update(path)
+        def open_after_cleanup(path: Path, *, staging: bool = False) -> sqlite3.Connection:
+            # The build leaves the current index alone; the new one opens after the old sidecars are gone.
+            if path == current:
+                for sidecar in sidecars:
+                    self.assertFalse(sidecar.exists(), sidecar.name)
+            return open_for_update(path, staging=staging)
 
         with mock.patch.object(index, "open_for_update", side_effect=open_after_cleanup):
             self.assertEqual(index.reindex(), 1)
         self.assertEqual(self.ids(), ["retained"])
         self.assertEqual(index.update(), 0)
+
+    def test_reindex_keeps_the_current_index_for_readers_and_updates_until_the_new_one_is_complete(self) -> None:
+        """List 6134: a reindex left the readers with no index for about 20 minutes."""
+        _ = configure_cleanup(self, self.root)
+        self.write(self.host_file, step("first"))
+        self.assertEqual(index.update(), 1)
+        current = index.index_path()
+        staging = current.with_name(current.name + index.STAGING_SUFFIX)
+        old_file = current.stat().st_ino
+        read_file = index.read_file
+        during: list[list[object]] = []
+
+        def read_with_an_update(connection: sqlite3.Connection, path: Path, src: str,
+                                known: tuple[int, str] | None, touched_calls: set[str],
+                                verified_read_sets: index.VerifiedReadSets) -> int:
+            lines = read_file(connection, path, src, known, touched_calls, verified_read_sets)
+            if known is None and not during:
+                during.append(self.ids())
+                store.append_line(self.host_file, step("second"))
+                self.assertEqual(index.update(), 1)
+                during.append(self.ids())
+                self.assertTrue(staging.exists())
+                self.assertEqual(current.stat().st_ino, old_file)
+            return lines
+
+        with mock.patch.object(index, "read_file", side_effect=read_with_an_update):
+            self.assertEqual(index.reindex(), 2)
+        self.assertEqual(during, [["first"], ["first", "second"]])
+        self.assertNotEqual(current.stat().st_ino, old_file)
+        self.assertFalse(staging.exists())
+        self.assertEqual(self.ids(), ["first", "second"])
+        self.assertEqual(index.update(), 0)
+
+    def test_a_waiting_update_reads_after_a_reindex_failed_past_the_replacement(self) -> None:
+        self.write(self.host_file, step("first"))
+        self.assertEqual(index.update(), 1)
+        # An update asks for the lines before "second" and waits for the lock from here to the end of the reindex.
+        requested = index.read_counts_in(self.root).started
+        read_file = index.read_file
+        updated = False
+
+        def fail_after_the_replacement(connection: sqlite3.Connection, path: Path, src: str,
+                                       known: tuple[int, str] | None, touched_calls: set[str],
+                                       verified_read_sets: index.VerifiedReadSets) -> int:
+            nonlocal updated
+            if known is not None and updated:
+                raise OSError("disk")
+            lines = read_file(connection, path, src, known, touched_calls, verified_read_sets)
+            if known is None:
+                store.append_line(self.host_file, step("second"))
+                self.assertEqual(index.update(), 1)
+                updated = True
+            return lines
+
+        with (mock.patch.object(index, "read_file", side_effect=fail_after_the_replacement),
+              self.assertRaisesRegex(OSError, "disk")):
+            _ = index.reindex()
+        with index.update_lock_in(self.root):
+            self.assertEqual(index._update_present_in(self.root, requested), 1)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(self.ids(), ["first", "second"])
+
+    def test_a_failed_reindex_keeps_the_current_index(self) -> None:
+        self.write(self.host_file, step("kept"))
+        self.assertEqual(index.update(), 1)
+        current = index.index_path()
+        old_file = current.stat().st_ino
+        with mock.patch.object(index, "read_file", side_effect=OSError("disk")), self.assertRaisesRegex(OSError, "disk"):
+            _ = index.reindex()
+        self.assertEqual((current.stat().st_ino, self.ids()), (old_file, ["kept"]))
+        self.assertFalse(current.with_name(current.name + index.STAGING_SUFFIX).exists())
 
     def test_missing_tables_rebuild_records_before_the_saved_offsets(self) -> None:
         self.write(self.host_file, step("retained"), call("retained-call"))

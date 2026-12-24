@@ -181,13 +181,13 @@ def switch_value(value: str) -> str:
     return value
 
 
-def target_switches(config: conf.ConfigRead, targets: tuple[str, ...] = LANE_TARGETS) -> dict[str, TargetSwitch]:
+def target_switches(config: conf.ConfigRead, names: Iterable[str] = LANE_TARGETS) -> dict[str, TargetSwitch]:
     """Read the live switches for the target columns."""
     entries = config.settings
     if not isinstance(entries, dict):
         return {}
     switches: dict[str, TargetSwitch] = {}
-    for target in targets:
+    for target in names:
         key = f"enabled.{target}"
         if key not in entries and config.effective_key(key) not in entries:
             continue
@@ -213,7 +213,13 @@ def lane_table_settings(config: conf.ConfigRead) -> LaneTableSettings:
         live = config.origin(key, str)
         if isinstance(live, conf.UsableLiveValue) and live.value.isascii() and live.value.isdecimal():
             quotas.setdefault(target, {})[HANA_GPU_TESTS if gpu_tests else repository] = live.value
-    return LaneTableSettings(lane_settings(config), target_switches(config), quotas)
+    # Waiting rows also need switches for targets outside the lane table.
+    try:
+        registered = target_config.machine_names(config)
+    except target_config.ConfigError:
+        registered = ()
+    names = dict.fromkeys((*LANE_TARGETS, *registered))
+    return LaneTableSettings(lane_settings(config), target_switches(config, names), quotas)
 
 
 def editable_lane_count(value: str) -> str:

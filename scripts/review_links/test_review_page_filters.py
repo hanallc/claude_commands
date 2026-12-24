@@ -1058,7 +1058,7 @@ window.clearInterval=()=>{};
 window.refreshRequests=[];
 const showPages=PAGES;
 window.fetch=async(url,options)=>{
- if(options?.method==='POST') return {headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:true})};
+ if(options?.method==='POST') return Response.json({answer:'saved',words_saved:true});
  window.refreshRequests.push(url);
  const show=new URL(url,location.href).searchParams.get('show') || 'open';
  return {ok:true,text:async()=>showPages[show]};
@@ -1341,6 +1341,7 @@ window.fetch=async(url,options)=>{
    filterControl.ownerId(selectedOwner())===questionOwner && selectedOwner().textContent==='page-owner 0';
   const question=document.querySelector('[data-type="question"]');question.querySelector('.list-toggle').click();await readyReviewCard(question);
   const form=recordDetails(question).querySelector('[data-review-form]');form.elements.feedback.value='Use this layout.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   const saved=nextSaveRefresh();form.querySelector('[value="answer"]').click();await saved;
   check(hasEmptyOwnerSelection() && !question.isConnected && count('all').textContent==='0',
     'A save removes the completed question from the Owner and Show counts.');
@@ -1373,7 +1374,7 @@ const nativeFetch=fetch,nativeTimeout=setTimeout;
 window.setInterval=()=>0;window.clearInterval=()=>{};
 const showPages=PAGES;
 window.fetch=async(url,options)=>{
- if(options?.method==='POST'){window.didSave=true;return {headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:true})};}
+ if(options?.method==='POST'){window.didSave=true;return Response.json({answer:'saved',words_saved:true});}
  const show=new URL(url,location.href).searchParams.get('show') || 'open';
  const page=new DOMParser().parseFromString(showPages[show],'text/html');
  if(window.didSave){const payload=page.querySelector('[data-review-index]'),entries=JSON.parse(payload.textContent);
@@ -1463,6 +1464,7 @@ window.fetch=async(url,options)=>{
   const row=document.querySelector('[data-list-item][data-type="question"]');
   row.querySelector('.list-toggle').click();await readyReviewCard(row);
   const form=recordDetails(row).querySelector('form');form.elements.feedback.value='Use the first layout.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   const saved=nextSaveRefresh();
   form.requestSubmit(form.querySelector('[value="answer"]'));await saved;
   check(counts('[data-filter-row="show"] [data-filter-value]')==='0|0|0','A save removes the completed entry from all Show counts.');
@@ -1526,7 +1528,8 @@ window.fetch=async(url,options)=>{
  let releaseRefresh;
  const refreshResponse=new Promise(resolve=>{releaseRefresh=resolve;});
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && options.body.get('row')===answered && options.body.get('outcome')==='question')
+  const fields=options?.method==='POST' && new URLSearchParams(options.body);
+  if(fields && fields.get('row')===answered && fields.get('outcome')==='question')
    return Promise.resolve(Response.json(SAVED_RESPONSE));
   const params=new URL(url,location.href).searchParams;
   if(params.has('version') && !params.has('body')) return refreshResponse;
@@ -1551,6 +1554,7 @@ window.fetch=async(url,options)=>{
    observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
   });
   form.elements.feedback.value='Can the compact layout show all controls?';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="question"]'));
   if(!form.dataset.sending) throw new Error('The Question follow-up did not start.');
   await saved;
@@ -1723,7 +1727,8 @@ window.fetch=async(url,options)=>{
  };
  const fetchPage=window.fetch;
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && options.body.get('row')===question && options.body.get('outcome')==='answer')
+  const fields=options?.method==='POST' && new URLSearchParams(options.body);
+  if(fields && fields.get('row')===question && fields.get('outcome')==='answer')
    return Promise.resolve(Response.json({answer:'Use wide cards.',words_saved:true,state:'Done'}));
   const params=new URL(url,location.href).searchParams;
   if(params.has('version') && !params.has('body'))

@@ -635,7 +635,7 @@ window.refreshChoice=snapshot=>{
   button.focus();button.click();finishPost(reply);await flush();await flush();
  };
  const cardUndo=recordDetails(row).querySelector(undo);
- await press(cardUndo,{status:503,reason:'Offline.'});
+ await press(cardUndo,{status:400,reason:'Offline.'});
  check(document.activeElement===cardUndo,'Restore card Undo.');
  const snapshot=listSnapshot();
  const next=new DOMParser().parseFromString(snapshot,'text/html');
@@ -645,10 +645,10 @@ window.refreshChoice=snapshot=>{
  row.querySelector('[data-wait-title]').click();await flush();
  const wide=row.querySelector('.wait-item '+undo);
  const second=row.querySelectorAll('.wait-item '+undo)[1];
- await press(second,{status:503,reason:'Second offline.'});
+ await press(second,{status:400,reason:'Second offline.'});
  check(second.closest('.wait-item').innerText.includes('Second offline.') &&
   !wide.closest('.wait-item').innerText.includes('Second offline.'),'Name the second question only.');
- await press(wide,{status:503,reason:'Offline.'});
+ await press(wide,{status:400,reason:'Offline.'});
  check(document.activeElement===wide,'Restore row Undo.');
  const changed='This question changed. Your answer was not sent.';
  refreshMarkup=studioFixtureMarkup(next.documentElement);
@@ -975,7 +975,9 @@ window.reloadRetries=async row=>{
         go_ledger.remove(root, second_receipt)
         with redirect_stderr(io.StringIO()) as errors:
             gone = list_page.saved_words_retries(root, root, signed_fields)
-        self.assertEqual((gone.complete, gone.lost, gone.retries, errors.getvalue()), (True, (second.ask_id,), partial.retries, ""))
+            self.assertEqual(list_page.saved_words_retries(root, root, signed_fields), gone)
+        self.assertEqual((gone.complete, gone.lost, gone.retries), (True, (second.ask_id,), partial.retries))
+        self.assertRegex(errors.getvalue(), rf"\Areview-links List Go {second_receipt}: .*No such file or directory.*\n\Z")
         _ = the_list.close(MORTY.id, closed.id, "The report is complete.", source=MORTY.name)
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
               self.studio_review_server() as origin):
@@ -1059,7 +1061,8 @@ window.reloadRetries=async row=>{
   let sent;
   window.fetch=(path,options)=>{
    if(options?.method!=='POST') return send(path,options);
-   check(path===form.action,'Wrong approval path.');
+   if(String(path).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+   check(new URL(path,location.href).href===form.action,'Wrong approval path.');
    sent=send('/accounts',options);
    return sent;
   };
@@ -1188,6 +1191,9 @@ window.reloadRetries=async row=>{
  check(!usable(first) && !usable(copy),'The saved approval stays unavailable.');
  row.querySelector('[data-wait-title]').click();await flush();
  check(recordDetails(row).querySelector('textarea[name=words]').value==='Keep this draft.','Keep the closed draft.');
+ // A row with unsent words stays in each filter.
+ const kept=recordDetails(row).querySelector('textarea[name=words]');
+ kept.value='';kept.dispatchEvent(new Event('input'));
  row.querySelector('[data-wait-title]').click();await flush();
  last.click();show('parked');
  finishPost({reason:'Choice expired.'});await flush();

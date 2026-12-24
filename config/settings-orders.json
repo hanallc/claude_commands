@@ -25,7 +25,8 @@
     "agent_swap_share_percent": 74,
     "head_stall_alert_minutes": 9,
     "max_runs.natedev.claude_commands": 52,
-    "max_runs.natedev.hana": 51
+    "max_runs.natedev.hana": 51,
+    "replace_after_fail.time_limit_minutes": 5851
   },
   "build_folders": {
     "removal.mode": 136,
@@ -96,6 +97,8 @@
     "probe_timeout_s": 26
   },
   "models": {
+    "code_mode.showrunner": 5853,
+    "code_mode.unit": 5852,
     "producer.iris": 5850
   },
   "producer_map": {

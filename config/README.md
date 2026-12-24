@@ -263,6 +263,8 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
+Set `unit` or `showrunner` to `true` in `[code_mode]` to start each new Claude session of the role in Code Mode.
+Each start and restart in Code Mode also turns Remote Control on. A resume keeps the mode of the session.
 Use the same key in `[compact_windows]` for a Claude window or in `[service_tiers]` for a Codex tier.
 Use `unit.east/duplicate` for a namesake unit. Encode the parent and unit name separately.
 A named row inherits the role default when the named row is absent.

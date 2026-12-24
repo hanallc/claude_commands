@@ -29,9 +29,10 @@ class MachineNameRefused:
     reason: str
 
 
-def workstations() -> tuple[Workstation, ...]:
-    """Read the workstations of machines.conf in their configured order."""
-    configured = conf.read("machines")
+def workstations(configured: conf.ConfigRead | None = None) -> tuple[Workstation, ...]:
+    """Read the workstations of machines.conf, or of configured, in their configured order."""
+    if configured is None:
+        configured = conf.read("machines")
     return tuple(Workstation(alias, configured.text(f"{alias}.platform"), configured.words(f"{alias}.hosts"))
                  for alias in configured.words("aliases"))
 

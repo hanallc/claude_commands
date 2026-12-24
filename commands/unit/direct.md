@@ -164,7 +164,10 @@ Restore reads the role and active pass from the recorder, then reruns the saved 
 It reads the transcript before input and never submits the same dispatch twice.
 An account move resumes an open or stopped worker on the new account in its same pane and closes no pane.
 An idle worker's next assign opens its conversation on the current role account.
-A closed worker with no active dispatch has nothing to move. A worker that changes family opens a new pane.
+A closed worker with no active dispatch has nothing to move.
+`agents set-model workers MODEL EFFORT --member <worker>` changes a running worker between Claude and Codex.
+The worker keeps its staff ID, its pane and its open pass. The new session gets the saved task again.
+A worker with no open pass changes its program at its next assign.
 An unknown worker supplies no stopped proof. Inspect its named pane.
 Unrelated proved moves can continue.
 A completed restore or move rerun prints `unchanged` and exits 0 without a restart notice.
@@ -277,6 +280,7 @@ The closed list:
   Put the exact command in backticks in an answer that asks Nate to run it.
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
+  Put reads for different questions in separate commands.
   Record each auto-mode refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   It opens the root cause case and sends no push: the user gets nothing while work continues.
   If you have no showrunner and a refusal stops work, file the For you question.
@@ -402,11 +406,8 @@ only to complete a report.
   The sender restores a parked worker for delivery.
 - A detached `verify.sh` run uses the same record and command: `verify.sh`
   detaches through `detached_runs.py` and handles TERM to stop its step.
-- For a run in the memory queue, cancel its owning run as above. The queue
-  drops dead callers on its next read. It has no separate cancel command;
-  `memory_admit.py release` only releases a reservation. A clean queue cancel
-  and one command for all run kinds are not built yet; report any run you
-  cannot cancel.
+- Change the tests of a waiting run with `--replace <run id>` on `copies.py run` or `verify.sh`.
+- Remove a waiting run or a kept place with `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/queue_place.py withdraw <run id>`.
 </WorkerRuns>
 
 <WorkerLaunchFailure>
@@ -622,9 +623,12 @@ With an open run, the script prints the folder of that run. It also
 records the open run in the director's staff row.
 Run `end_session.sh` through <RunSummary/> or single-mode completion for every exit.
 
-When the plan header carries a `> **Issues:**` line, mark each issue it names
-as being built:
-`~/.claude/scripts/lib/py ~/.claude/scripts/production/proposal_issue.py start <issue>`.
+Read each path on the plan’s `> **Issues:**` line.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/proposal_issue.py start <issue>` for each path.
+The command sets the active stage for ordinary issues and proposals on the `source` route.
+For a proposal on the `moved` route, use the original path or the List path.
+The command reports the current List state and keeps it unchanged.
+
 </PrepareSession>
 
 <ComposeWorkOrder>

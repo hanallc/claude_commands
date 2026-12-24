@@ -490,6 +490,35 @@ class StoredReadingTests(unittest.TestCase):
     def weekly(self, left: float, at: int, resets_at: int | None) -> dict[str, object]:
         return {"weekly": {"left": left, "resets_at": resets_at, "at": at}}
 
+    def fable_line(self, reading: dict[str, object], model: str = "Fable 5.2", *, account: str = "claude 7",
+                   colors: Path | str = "") -> str:
+        payload = {**self.live, "model": {"display_name": model}, "effort": {"level": "high"},
+                   "context_window": ContextWindow(total_input_tokens=12_640, context_window_size=100_000)}
+        path = self.labels({"claude7": {"weekly_fable": reading}})
+        return status_lines(payload, labels=path, account=account, colors=colors)[1]
+
+    def test_a_fable_session_shows_its_fable_percent_after_the_effort(self) -> None:
+        colors = fixture_colors(self.directory / "statusline.conf")
+        for left, shown, color in ((87, "87.0", 92), (100, "100.0", 92), (5.25, "5.3", 93), (0, "0.0", 91)):
+            with self.subTest(left=left):
+                line = self.fable_line({"left": left, "resets_at": self.reset, "at": self.now - 60}, colors=colors)
+                self.assertIn(f"claude7 | Fable 5.2 high \x1b[{color}m{shown}%\x1b[0m | \x1b[92m12,640\x1b[0m | weekly ",
+                              line)
+
+    def test_the_fable_percent_stands_until_its_window_resets(self) -> None:
+        old = self.now - 5 * 3600
+        for resets_at, shown in ((self.reset, " 87.0%"), (None, " 87.0%"), (self.now - 1, "")):
+            with self.subTest(resets_at=resets_at):
+                self.assertTrue(self.fable_line({"left": 87, "resets_at": resets_at, "at": old}).startswith(
+                    f"claude7 | Fable 5.2 high{shown} | 12,640 | "))
+
+    def test_no_fable_percent_without_a_valid_reading_a_fable_model_or_the_account(self) -> None:
+        reading: dict[str, object] = {"left": 87, "resets_at": self.reset, "at": self.now}
+        self.assertTrue(self.fable_line({}).startswith("claude7 | Fable 5.2 high | 12,640 | "))
+        self.assertTrue(self.fable_line({**reading, "left": 187}).startswith("claude7 | Fable 5.2 high | 12,640 | "))
+        self.assertTrue(self.fable_line(reading, "Opus 5.6").startswith("claude7 | Opus 5.6 high | 12,640 | "))
+        self.assertTrue(self.fable_line(reading, account="claude1").startswith("claude1 | Fable 5.2 high | 12,640 | "))
+
     def test_a_fresh_reading_for_the_label_replaces_the_response_figure(self) -> None:
         path = self.labels({"claude1": self.weekly(2.0, self.now - 120, self.reset)})
         self.assertEqual(

@@ -249,11 +249,14 @@ DAYS_PROBE = r"""<script>
   const slider=pageSettingControls.connectSlider(days);
   const send=root.querySelector('[data-setting-go]'),confirm=root.querySelector('[data-setting-save]');
   const summary=root.querySelector('[data-setting-summary]');
-  let posted;
+  let posted,reading,finish;
+  const pending=new Promise(resolve=>reading=resolve);
   window.fetch=(path,options)=>{
+   if(String(path).startsWith('/send-hold/')) return new Promise(resolve=>{finish=resolve;reading();});
    if(!options?.method) return Promise.resolve({ok:true,json:async()=>({token:'fixture-token'})});
    posted=new URLSearchParams(options.body);
-   return Promise.resolve({ok:true,json:async()=>({state:'saved',live_value:posted.get('value')})});
+   check(!new Headers(options.headers).has('X-Undo-Hold'),'The setting requests no Undo.');
+   return Promise.resolve(Response.json({hold:'a'.repeat(24),seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
   };
   pageSettingControls.connectGo(root,slider,null,()=>({
    summary:'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.'
@@ -263,6 +266,10 @@ DAYS_PROBE = r"""<script>
   check(summary.textContent==='Change from 7 to 30 days.','Go without an Amount box shows the given summary.');
   const saved=new Promise(resolve=>root.addEventListener('setting-saved',resolve,{once:true}));
   confirm.click();
+  await pending;
+  check(Number(slider.value)===30 && slider.live===30,'The setting waits with the chosen value.');
+  check(!/Undo|Not saved/.test(document.body.innerText),'The setting shows no Undo or error.');
+  finish(Response.json({state:'saved',live_value:posted.get('value')},{headers:{'X-Send-Hold-Outcome':'result'}}));
   await saved;
   check(posted.get('value')==='30' && slider.live===30,'Confirm saves the days and moves the live mark.');
   check(!send.disabled && !slider.input.disabled,'Success restores the controls.');
@@ -463,6 +470,7 @@ class SettingControlsTests(unittest.TestCase):
         go_days = setting_controls.go_button("days-go", "Go", page="settings", key="github_unlock_days")
         markup = page_frame.template(
             '<!doctype html><html lang="en"><head><meta charset="utf-8"><style>' + console_theme.TOKENS
-            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + days + go_days + DAYS_PROBE + '</body></html>',
+            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + days + go_days
+            + '<script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + DAYS_PROBE + '</body></html>',
             "AWS Machines", "aws_machines")
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])

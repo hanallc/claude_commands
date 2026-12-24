@@ -19,6 +19,19 @@ from scripts.style.style_reader_test_support import python_reader
 def setUpModule() -> None:
     _ = unittest.enterModuleContext(python_reader())
 
+# The new name `fresh` is a local of another function: the rename of `old` to `fresh` is accepted.
+LOCALS_IN_OTHER_FUNCTIONS = (
+    "fn g() { let fresh = 2; }", "fn g(fresh: usize) { consume(fresh); }",
+    "fn g() { let fresh = 2; consume(fresh); } fn h() { let fresh = 3; }")
+# The new name is not a proved local of another function: the rename is refused.
+OTHER_USES_OF_THE_NEW_NAME = (
+    "fn fresh() {}", "static fresh: usize = 2;", "type fresh = usize;", "mod fresh {}",
+    "use x::fresh;", "macro_rules! fresh { () => {} }", "macro_rules! m { () => { let fresh = 2; } }",
+    "fn g() { let r#fresh = 2; }", "fn g() { consume(fresh); let fresh = 2; }",
+    "fn g() { let fresh = 2; capture!(fresh); }", "fn g() { let fresh = 2; data.fresh(); }",
+    "fn g() { let fresh = 2; let x: fresh = value; }", "fn g() { let fresh = 2; fn h() { use_it(fresh); } }",
+    "fn g() { let fresh = 2; } static fresh: usize = 1;", "fn g() { let fresh = 2;")
+
 
 def files(sources: dict[str, str]) -> FileReader:
     def read(path: str) -> bytes | Folder | MissingFile:
@@ -926,8 +939,7 @@ class BindingRenameTests(unittest.TestCase):
             self.assertFalse(proof.explained)
 
     def test_local_names_in_other_functions_allow_a_complete_rename(self) -> None:
-        for header in ("fn g() { let fresh = 2; }", "fn g(fresh: usize) { consume(fresh); }",
-                       "fn g() { let fresh = 2; consume(fresh); } fn h() { let fresh = 3; }"):
+        for header in LOCALS_IN_OTHER_FUNCTIONS:
             with self.subTest(header=header):
                 source = header + "\nfn f() {\n let old = 1;\n let _ = old + 1;\n}\n"
                 rename = BindingRename(3, source.splitlines()[2], "old", "fresh")
@@ -937,12 +949,7 @@ class BindingRenameTests(unittest.TestCase):
                 self.assertTrue(proof.explained)
 
     def test_only_proven_locals_in_other_functions_can_share_the_name(self) -> None:
-        for header in ("fn fresh() {}", "static fresh: usize = 2;", "type fresh = usize;", "mod fresh {}",
-                       "use x::fresh;", "macro_rules! fresh { () => {} }", "macro_rules! m { () => { let fresh = 2; } }",
-                       "fn g() { let r#fresh = 2; }", "fn g() { consume(fresh); let fresh = 2; }",
-                       "fn g() { let fresh = 2; capture!(fresh); }", "fn g() { let fresh = 2; data.fresh(); }",
-                       "fn g() { let fresh = 2; let x: fresh = value; }", "fn g() { let fresh = 2; fn h() { use_it(fresh); } }",
-                       "fn g() { let fresh = 2; } static fresh: usize = 1;", "fn g() { let fresh = 2;"):
+        for header in OTHER_USES_OF_THE_NEW_NAME:
             with self.subTest(header=header):
                 source = header + "\nfn f() {\n let old = 1;\n consume(old);\n}\n"
                 rename = BindingRename(3, source.splitlines()[2], "old", "fresh")

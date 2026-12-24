@@ -383,6 +383,8 @@ global.requestSettingSave = fields => {
   listeners.get('change')({target:input});
  };
  edit('5');
+ await new Promise(setImmediate);
+ edit('7');
  edit('6');
  await new Promise(setImmediate);
  assert.deepEqual(calls,[{page:'machines',key:sharedKey,value:'5',shown_value:'0'}]);

@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import NamedTuple, TypeVar, cast
 
 from scripts.list_stop.admission import admitted
-from scripts.production import change_review
+from scripts.production import change_review, item_changes
 from scripts.production.store_owner import document_id
 from scripts.production import staff
 from scripts.production.production_doc import Refusal
@@ -150,10 +150,11 @@ def show(kind: str, order: str, production: Path | None, below: bool = False) ->
     return f"{kinds[name]}\n{shown.item}"
 
 
+@item_changes.session
 def show_change(value: str, production: str) -> str:
     """The change row with this ID, as /next shows a change; a row with a verdict, or on no list, is one line."""
     try:
-        target = change_review.resolve_row(value, production=production)
+        target = change_review.show_target(value, production)
         row = next((row for row in change_review.review_rows(target.path) if row["#"] == target.row), None)
         if row is None:
             return "The change is not on a review list."
@@ -179,6 +180,8 @@ def move_to_end(kind: str, production: Path | None, below: bool = False, *, key:
     key = key or urgency.pinned(queue.name)
     if not key or key not in present:
         raise NextError(f"no {kind} that /next showed is waiting; show one first")
+    if kind == CHANGE and item_changes.native(key) and not item_changes.moved():
+        raise NextError(f"{key} is a List change. The queue command cannot move it.")
     urgency.move_to_end(queue.name, key, datetime.now(user_zone()).replace(tzinfo=None))
     if kind == CHANGE:
         heading = present[key].partition("\n")[0]

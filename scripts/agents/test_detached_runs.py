@@ -2606,6 +2606,44 @@ elif sys.argv[1] == 'over':
             self.assertEqual(detached_runs.unit_gate_activity(self.unit.id),
                              detached_runs.GateActivity(finished_at=finished))
 
+    def empty_record(self, pid: int) -> Path:
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        runs.mkdir(exist_ok=True)
+        path = runs / f"20261118T055853-{pid}-30a2.json"
+        _ = path.write_text("{}")
+        path.with_suffix(".record.lock").touch()
+        return path
+
+    @unittest.skipUnless(sys.platform == "linux", "the proof reads the process table")
+    def test_an_empty_record_of_an_ended_start_does_not_block(self) -> None:
+        # List 5699: the start ended after it made the record, so no run exists.
+        with patch.object(detached_run_process, "supervisor_records", return_value={}):
+            path = self.empty_record(DEAD_PID)
+            self.assertIs(detached_runs.run_execution_blocker(self.session), unit_runs.NoRunExecutionBlocker.IDLE)
+            path.unlink()
+            path = self.empty_record(os.getpid())
+            os.utime(path, (0, 0))
+            self.assertIs(detached_runs.run_execution_blocker(self.session), unit_runs.NoRunExecutionBlocker.IDLE)
+
+    @unittest.skipUnless(sys.platform == "linux", "the proof reads the process table")
+    def test_an_empty_record_blocks_without_proof_that_its_start_ended(self) -> None:
+        def blocked(supervisors: object) -> None:
+            with patch.object(detached_run_process, "supervisor_records", return_value=supervisors):
+                self.assertIsInstance(detached_runs.run_execution_blocker(self.session), unit_runs.RunExecutionBlocker)
+
+        path = self.empty_record(os.getpid())
+        blocked({})
+        path.unlink()
+        path = self.empty_record(DEAD_PID)
+        blocked({path.resolve(): frozenset({DEAD_PID})})
+        blocked(detached_run_process.ProcessTableUnavailable())
+        with detached_runs.record_lock(path):
+            blocked({})
+        with patch.object(process_start, "process_start", return_value=process_start.Unreadable("fixture")):
+            blocked({})
+        _ = path.write_text('{"status": "unknown"}')
+        blocked({})
+
     def test_live_run_index_keeps_a_slice_after_its_supervisor_exits(self) -> None:
         path, cgroups, events = self.record_populated_slice()
         saved_slice = worker_lifecycle.read_json_object(path)["command_slice"]
@@ -2851,6 +2889,19 @@ elif sys.argv[1] == 'over':
             supervisor.return_value = False
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
             self.assertEqual(worker_lifecycle.read_json_object(path).get("status"), "finished")
+
+    def test_the_stop_of_a_command_that_is_gone_ends_at_once(self) -> None:
+        command = subprocess.Popen(["true"])
+        identity = process_start.process_start(command.pid)
+        self.assertEqual(command.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+        assert isinstance(identity, (process_start.Started, process_start.Zombie))
+        path = self.record(["true"])
+        self.update_record(path, command_pid=command.pid, command_group=command.pid, command_started=identity.start)
+        retried = AssertionError("the stop tried again for a command that is gone")
+        with patch.object(time, "sleep", side_effect=retried):
+            self.assertEqual(detached_runs.main(["stop-waiter-command", str(path)]), 0)
+        # The command can also end between TERM and KILL.
+        self.assertEqual(detached_runs.main(["escalate-stop", str(path), str(command.pid)]), 0)
 
     def test_explicit_group_stop_finishes_with_its_saved_status_and_reason(self) -> None:
         path = self.record(["fixture command"])

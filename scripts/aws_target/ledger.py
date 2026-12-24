@@ -35,6 +35,7 @@ from weakref import finalize
 from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast, overload, override
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target.aws_cli import GateAwsCliCall as GateAwsCliCall
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib import atomic_file, conf, process_start
@@ -871,14 +872,6 @@ GATE_ATTEMPT_STARTED_FIELD = 'attempt_started_at'
 # The named local steps of the attempt before its box starts (List 781).
 GATE_LOCAL_STEPS_FIELD = 'local_steps'
 GATE_COST_LEDGER_LOCKS_FIELD = 'cost_ledger_locks'
-
-
-@dataclass(frozen=True)
-class GateAwsCliCall:
-    service: str
-    operation: str
-    started_at: float
-    ended_at: float
 
 
 @dataclass(frozen=True)
@@ -3889,7 +3882,7 @@ class _SpendingHistory:
     epoch: str
     account_revision: str
     account: LedgerEvidence | None = None
-    selection: tuple[int, frozenset[int], int, frozenset[str]] | None = None
+    selection: tuple[int, frozenset[int], int, tuple[tuple[int, int], ...], frozenset[str]] | None = None
     ended: tuple[_GateStartBooking, ...] = ()
 
 
@@ -4262,11 +4255,12 @@ class _GateBookingHistory:
         while start + 86400 <= day_start and datetime.fromtimestamp(start, UTC).date().isoformat() in bills:
             start += 86400
         amounts = {(row.period_start, row.period_end): row.actual_usd for row in bills.values()}
-        start = min(start, min((row.period_start for row in reconciliations
-                               if _allowance_floor_exceeds_bill(row, amounts)), default=start))
+        # A floor above its bill needs the boxes of its own period only, not each box since that period.
+        floor_periods = tuple(sorted({(row.period_start, row.period_end) for row in reconciliations
+                                      if row.period_start < start and _allowance_floor_exceeds_bill(row, amounts)}))
 
         open_numbers = frozenset(row.number for row in record.bookings)
-        selection = record.last_booking_number, open_numbers, start, frozenset(trials)
+        selection = record.last_booking_number, open_numbers, start, floor_periods, frozenset(trials)
         if saved is not None and saved.selection == selection:
             return saved.ended
         with self._reader() as db:
@@ -4275,6 +4269,9 @@ class _GateBookingHistory:
             self._require_coverage(db, record, open_numbers)
             selected = self._spending_bookings(db, record, open_numbers, 'outcome = ? AND usage_end >= ?',
                                                ('terminated', start))
+            for left, right in floor_periods:
+                selected.update(self._spending_bookings(db, record, open_numbers,
+                    'outcome = ? AND usage_end >= ? AND usage_start < ?', ('terminated', left, right)))
             for trial in trials:
                 selected.update(self._spending_bookings(db, record, open_numbers,
                     "json_extract(reservation, '$.trial.trial_id') = ?", (trial,)))
@@ -5362,7 +5359,10 @@ class CostLedger:
         state.gate_reservations = [booking.reservation]
         if not update(state):
             return
-        numbered = sorted((*record.bookings, *history.read(record)), key=lambda row: row.number)
+        priced_at = max(now, record.as_of)
+        spending = history.for_spending(record, read_settings(settings_path), priced_at, self.read_bills(),
+                                        set(_gate_trials(row.reservation for row in record.bookings)), state.reconciliations)
+        numbered = sorted((*record.bookings, *spending), key=lambda row: row.number)
         _read_hana_exclusions(state, self.directory)
         ended = history.closed_booking(record.epoch, booking)
         if ended is None:
@@ -5384,7 +5384,7 @@ class CostLedger:
                                    for row in numbered]
         del numbered
         updated = replace(record, revision=record.revision + 1, spending_inputs=inputs.spending_revision,
-                          as_of=max(now, record.as_of),
+                          as_of=priced_at,
                           bookings=tuple(row for row in record.bookings if row.number != booking.number),
                           quota_refusals=tuple(state.gate_quota_refusals))
         if version is None:
@@ -8974,6 +8974,12 @@ class _GateSpendingCache(local):
 
 
 _gate_spending_cache = _GateSpendingCache()
+
+
+def forget_spending_reads() -> None:
+    """Drop the kept ledger and journal reads. The next spending check reads them again."""
+    global _gate_spending_cache
+    _gate_spending_cache = _GateSpendingCache()
 
 
 @dataclass(frozen=True)

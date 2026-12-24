@@ -212,7 +212,7 @@ from scripts.production.list_destination import ListDestination
 from scripts.production.land_queue import BatchStopped as BatchStopped, BlockingCause as BlockingCause, FiledBlockingItem
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, process_stop, scratch, ssh_connect
-from scripts.lib import waiting_rows
+from scripts.lib import unit_runs, waiting_rows
 from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.main_sync import IN_PROGRESS
 from scripts.production.showrunners import owner_for
@@ -968,6 +968,10 @@ def _finished_member_units(production: Production, name: str, record: staff.Staf
         return _RequestUnits(RetiredUnit.named(unit_names.name(name)), (), StaffParentIsDestination())
 
 
+class _ProductionFault(Refusal):
+    """The production document or its merge policy is not valid. The change is not the cause."""
+
+
 def request_from(args: argparse.Namespace, *, finished: bool = False,
                  claim: land_queue.UrgentExecution | None = None) -> MergeRequest:
     mode = claim.kind if claim else land_queue.MergeKind.USUAL
@@ -975,12 +979,15 @@ def request_from(args: argparse.Namespace, *, finished: bool = False,
     if tests_after_merge(args) != (mode in (land_queue.MergeKind.BYPASS, land_queue.MergeKind.FIX)):
         raise Refusal("--tests-after-merge needs a matching open claim")
     record = staff.snapshot()
-    production = read_production(cast(str, args.production), record)
+    try:
+        production = read_production(cast(str, args.production), record)
+        policy = read_merge_policy(production, daily_limit_scope(cast(str, getattr(args, "daily_limit_words", ""))),
+                                   bypass=mode == land_queue.MergeKind.BYPASS)
+    except Refusal as error:
+        raise _ProductionFault(str(error)) from error
     name = cast(str, args.unit)
     read_units = _finished_member_units if finished else _staff_units
     unit, units, parent_production = read_units(production, name, record, cast(str, args.hash))
-    policy = read_merge_policy(production, daily_limit_scope(cast(str, getattr(args, "daily_limit_words", ""))),
-                               bypass=mode == land_queue.MergeKind.BYPASS)
     if cast(bool, args.cancel_prior) and isinstance(policy.push, GitPush):
         raise Refusal("--cancel-prior applies only to Push: validate_and_push")
     if cast(bool, args.shrink) and cast(bool, args.as_built):
@@ -1804,7 +1811,22 @@ class NoBatchGateRun(NamedTuple):
 NO_BATCH_GATE_RUN = NoBatchGateRun()
 
 
-def _checkpoint_work(request: MergeRequest, owner: staff.StaffRow) -> phase_reservation.CheckpointWork | None:
+def _report_run_folders(work: phase_reservation.CheckpointWork, commit: str, folders: tuple[Path, ...]) -> None:
+    """Say that the release can miss the reservation, because the history names no single run folder."""
+    reservations: list[str] = []
+    for folder in folders:
+        with suppress(OSError, ValueError, recorder_snapshot.OldRecorderState):
+            reservations.append(phase_reservation.recorded_reservation(
+                phase_reservation.phase_directory(folder, work.phase)))
+    found = ("folders with this run: " + ", ".join(map(str, folders)) if folders
+             else "no run root and no unit folder holds this run")
+    checkpoint_gate.report("record", "warning", f"phase {work.phase}, checkpoint {commit[:7]}: reservation "
+                           + (", ".join(sorted(set(filter(None, reservations)))) or "unknown")
+                           + f" can stay active; searched {work.run}; {found}")
+
+
+def _checkpoint_work(request: MergeRequest, owner: staff.StaffRow, *,
+                     report_folders: bool = False) -> phase_reservation.CheckpointWork | None:
     from scripts.direct import plan_history
 
     checkout = request.production.checkout
@@ -1819,7 +1841,7 @@ def _checkpoint_work(request: MergeRequest, owner: staff.StaffRow) -> phase_rese
                       if isinstance(plan_history.read_run_history(path), plan_history.IncompleteRunHistory)]
         location = ", ".join(incomplete) or str(history)
         raise phase_reservation.StateRefused(f"{location}: {unreadable} unreadable checkpoint records for lookup of {commit}")
-    matches: set[phase_reservation.CheckpointWork] = set()
+    matches: dict[phase_reservation.CheckpointWork, tuple[Path, ...]] = {}
     for event in events:
         if event.get("phase_id") != request.phase or event.get("checkpoint_commit") != commit:
             continue
@@ -1833,13 +1855,18 @@ def _checkpoint_work(request: MergeRequest, owner: staff.StaffRow) -> phase_rese
             continue
         if not isinstance(run, str) or not Path(run).is_absolute() or not isinstance(instance, str):
             raise phase_reservation.StateRefused(f"{history}: checkpoint {commit} has an invalid phase record")
-        matches.add(phase_reservation.CheckpointWork(Path(run), request.phase, instance))
+        folders = unit_runs.present_runs(Path(run), run_id if isinstance(run_id := event.get("run_id"), str) else "")
+        folder = folders[0] if len(folders) == 1 else Path(run)
+        matches[phase_reservation.CheckpointWork(folder, request.phase, instance)] = folders
     if len(matches) > 1:
         if (any(phase_reservation.checkpoint_has_berth_record(owner, work) for work in matches)
                 or phase_reservation.retained_checkpoint_key(owner, request.phase)):
             raise phase_reservation.StateRefused(f"{history}: more than one phase instance recorded checkpoint {commit}")
         return None
-    return next(iter(matches), None)
+    work = next(iter(matches), None)
+    if report_folders and work is not None and len(matches[work]) != 1:
+        _report_run_folders(work, commit, matches[work])
+    return work
 
 
 def _checkpoint_work_name(request: MergeRequest) -> str:
@@ -3114,7 +3141,7 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, 
              if request.staff_record is not None else None)
     if owner is not None and (is_test_kind(owner.kind) or isinstance(request.kind, CodeCheckpoint)):
         try:
-            work = _checkpoint_work(request, owner)
+            work = _checkpoint_work(request, owner, report_folders=True)
             _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head,
                                                            work=work, repository=request.production.checkout)
         except (OSError, ValueError) as error:
@@ -7169,7 +7196,7 @@ def main() -> int:
                 if urgent is not None:
                     urgent.check_target(request.production.name, request.production.merge_branch)
             except (Refusal, land_queue.Refusal, staff.StaffRefused) as error:
-                if urgent is not None:
+                if urgent is not None and not isinstance(error, _ProductionFault):
                     urgent.refuse(str(error))
                 raise
             owners = [f"{request.unit.name} {request.phase}"]
@@ -7190,7 +7217,8 @@ def main() -> int:
         return 1
     except (Refusal, land_queue.Refusal, staff.StaffRefused, OSError, ValueError) as error:
         checkpoint_gate.report("input", "failed", str(error))
-        print(f"send {cast(str, args.unit)}: correct the checkpoint input and resend it")
+        print("the change keeps its claim; send nothing" if urgent_claim and isinstance(error, _ProductionFault) else
+              f"send {cast(str, args.unit)}: correct the checkpoint input and resend it")
         return 1
 
 

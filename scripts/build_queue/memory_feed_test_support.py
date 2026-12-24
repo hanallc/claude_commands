@@ -252,7 +252,7 @@ class MemoryFeedFixture(unittest.TestCase):
         proc = self.root / "proc"
         proc.mkdir()
         _ = (proc / "meminfo").write_text("SwapTotal: 8388608 kB\nSwapFree: 8388608 kB\n")
-        _ = (self.root / "buildlog.conf").write_text("# whole: 1..\ntop_cost_recent_days=3\n")
+        _ = write_config_fixture(self.root / "buildlog.conf", "top_cost_recent_days=3\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(self.root),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
@@ -1090,9 +1090,12 @@ process.stdout.write(JSON.stringify({
                                  else placement.AllowedHost())
             destination = placement.PlacementDestination("mac", "mac", "mac", step_scope)
             candidate = placement.CandidateEligibility(destination, eligibility_state)
+            local = placement.PlacementDestination("local", "natedev", "natedev", step_scope)
+            candidates = (candidate,) if mac_only else (
+                placement.CandidateEligibility(local, placement.AllowedHost()), candidate)
             eligible = ("mac",) if mac_only else ("natedev", "mac")
             placed = rows if recorded_scope else rows[:1]
-            rows = tuple(replace(row, placement_candidates=(candidate,), placement_targets=eligible)
+            rows = tuple(replace(row, placement_candidates=candidates, placement_targets=eligible)
                          for row in placed) + rows[len(placed):]
         reading = replace(reading, view=replace(reading.view, waiting=rows))
         hold = targets.Held("fixture owner", "fixture hold", datetime.fromtimestamp(reading.explanation.now - 60, UTC),

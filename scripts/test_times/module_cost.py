@@ -128,7 +128,7 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
     # Each module gets its folder under the gate's test-runs parent, as in a gate. A session caller's TMPDIR is a protected root.
     with build_folders.tool_folder("module-cost", gate_suite_parent(tree, CHECKOUT_TEST_RUNS)) as temporary:
         root = Path(temporary)
-        environment = test_module_environment(root, dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        environment = test_module_environment(root, {"CONF_DIR": str(tree / "config"), **os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         report = root / "times.json"
         environment["TEST_TIMES_OUT"] = str(report)
         _ = environment.pop("PYTHONPYCACHEPREFIX", None)
