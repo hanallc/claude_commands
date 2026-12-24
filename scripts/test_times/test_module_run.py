@@ -698,7 +698,28 @@ config.write_text("expired")
         for path in (str(live), os.fsencode(live), str(root / "other/../protected/console.conf")):
             with self.subTest(path=path), self.assertRaisesRegex(AssertionError, f"read live configuration at {live}"):
                 guard("open", (path, "r", os.O_RDONLY))
-        self.assertEqual((root / "violations").read_text(), f"read live configuration at {live}\n")
+        self.assertRegex((root / "violations").read_text(), f"^read live configuration at {live}; set CONF_DIR to [^\n]+\n$")
+
+    def test_a_run_by_hand_reads_the_settings_of_the_checkout(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        folder = root / "fixture"
+        folder.mkdir()
+        _ = (folder / "test_fixture.py").write_text(textwrap.dedent("""
+            import unittest
+            from scripts.lib import conf
+
+            class Fixture(unittest.TestCase):
+                def test_settings(self):
+                    self.assertGreater(conf.read("test_times").whole("direct_test.time_limit_seconds"), 0)
+                    print("settings:", conf.directory())
+            """), encoding="utf-8")
+        environment = direct_test_fixture_environment(root)
+        _ = environment.pop("CONF_DIR", None)
+        environment["PYTHONPATH"] = str(folder)
+        result = subprocess.run([str(RUNNER.parents[1] / "lib/py"), str(RUNNER), str(folder), "test_fixture.py"], cwd=root,
+                                env=environment, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"settings: {RUNNER.parents[2] / 'config'}", result.stdout)
 
     def test_runner_rejects_a_caught_read_in_a_python_child(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

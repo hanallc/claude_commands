@@ -2229,6 +2229,9 @@ The gate reads that record as a tripwire and fails the module without a rerun.
 For directory entry changes, the guard resolves symlinks in the parent path.
 For file content writes, it also resolves the final symlink.
 For a read, the guard compares the path as the program gives it and resolves no symlink.
+The error for a read says to set `CONF_DIR` or to give the test its own settings.
+A run of `module_run.py` by hand with no `CONF_DIR` reads the settings of the checkout that holds the runner.
+If that checkout is the live folder, the guard refuses the read. Run the test from a worktree.
 On an AWS test machine, the live folder is a link to the settings of the tested checkout, so a resolved path cannot show a live read.
 
 The guard covers Python file operations that emit audit events. Non-Python programs, such as shell scripts, run outside the guard.

@@ -848,6 +848,8 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
         if not os.path.isfile(startup_hook):
             return
         attempt = f"{operation} live configuration at {path}"
+        if operation == "read":
+            attempt += "; set CONF_DIR to the config folder of a checkout, or give the test its own settings"
         if not reported:
             try:
                 with open(violation_log, "a", encoding="utf-8", errors="backslashreplace") as log:
@@ -1737,6 +1739,10 @@ if __name__ == "__main__":
     if len(sys.argv) < 3:
         print("usage: module_run.py <start_dir> <pattern> [<class>.<test> ...]", file=sys.stderr)
         sys.exit(2)
+    # A run by hand reads the settings of this checkout, as a gate run does.
+    checkout_settings = Path(__file__).resolve().parents[2] / "config"
+    if checkout_settings.is_dir():
+        _ = os.environ.setdefault("CONF_DIR", str(checkout_settings))
     with ExitStack() as runner_cleanup:
         from scripts.lib import build_folders
 
