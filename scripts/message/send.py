@@ -148,7 +148,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping
+from collections.abc import Callable, Container, Generator, Iterable, Mapping, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
@@ -7989,6 +7989,15 @@ def _relay_sender_row(stamp: SenderStamp, membership: staff.StaffSnapshot | None
     return member
 
 
+def _shared_relay_account(groups: Container[str]) -> accounts.ClaudeLaunchAccount | accounts.LegacyHomeLaunch:
+    """Use the showrunners account. A long run can hold an account that its team left (List 6204)."""
+    from scripts.accounts import accounts
+
+    if "showrunners" in groups:
+        return accounts.account_for_group_launch("showrunner", resume=False)
+    return _staff_relay_fallback()
+
+
 def _staff_relay_fallback() -> accounts.ClaudeLaunchAccount | accounts.LegacyHomeLaunch:
     from scripts.accounts import accounts
 
@@ -8006,12 +8015,12 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
         membership = staff.StaffSnapshot(())
     member = _relay_sender_row(message.relay_sender_stamp or message.stamp, membership)
     if isinstance(member, NoStaffSender):
-        if os.environ.get("CLAUDE_CONFIG_DIR"):
-            return accounts.account_for_unscoped_launch(os.environ)
         with role_map.stored_role_map():
-            if "showrunners" not in accounts.read_role_map().groups:
+            try:
+                groups = accounts.read_role_map().groups
+            except accounts.AccountsError:
                 return _staff_relay_fallback()
-            return accounts.account_for_group_launch("showrunner", resume=False)
+            return _shared_relay_account(groups)
 
     reading = accounts.read_role_map(fresh=True)
     if not isinstance(reading.provenance, role_map.CurrentRoleMap):
@@ -8025,9 +8034,7 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
         if role == "worker":
             route = reading.workers_claude
             if not isinstance(route, role_map.NamedWorkersClaudeAccount) or datetime.now(timezone.utc) >= route.until:
-                if not os.environ.get("CLAUDE_CONFIG_DIR") and "showrunners" in reading.groups:
-                    return accounts.account_for_group_launch("showrunner", resume=False)
-                return _staff_relay_fallback()
+                return _shared_relay_account(reading.groups)
             selected = accounts.claude_workers_account(route.label)
         else:
             group: role_map.ClaudeGroup = ("units" if role == "unit" else "producers" if role == "producer" else "showrunners")
