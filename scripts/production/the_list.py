@@ -264,7 +264,7 @@ GO_UNDO_WINDOW = timedelta(seconds=10)
 
 LIST_POST_MAX_BYTES = 100_000
 _IMAGE_ANSWER_NEXT_STEP = "act on nate's answer to picture "
-feedback_claims: set[tuple[Path, str]] = set()
+feedback_claims: dict[tuple[Path, str], threading.Event] = {}
 feedback_claims_lock = threading.Lock()
 
 
@@ -13039,14 +13039,22 @@ def notice_replaced(item: ListItem, notice: PageFeedback) -> bool:
 
 
 def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
-                     send: Callable[[ListItem, PageFeedback], PageFeedback], *, retry_words: bool = False) -> None:
-    """Claim one request in this process and release the List lock before sending."""
+                     send: Callable[[ListItem, PageFeedback], PageFeedback], *, retry_words: bool = False,
+                     wait: bool = False) -> None:
+    """Claim one request in this process and release the List lock before sending.
+
+    With `wait`, a second call returns after the running send saved its result.
+    """
     store = item_store(keeper)
     claim = store.path(identity), request
     with feedback_claims_lock:
-        if claim in feedback_claims:
-            return
-        feedback_claims.add(claim)
+        running = feedback_claims.get(claim)
+        if running is None:
+            feedback_claims[claim] = threading.Event()
+    if running is not None:
+        if wait:
+            _ = running.wait()
+        return
     try:
         with store.locked():
             item = list_records.load(keeper, identity)
@@ -13092,7 +13100,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             _save(store, replace(current, updated=moment, log=log))
     finally:
         with feedback_claims_lock:
-            feedback_claims.remove(claim)
+            feedback_claims.pop(claim).set()
 
 
 def feedback_notice_time(item: ListItem) -> Timestamp:
