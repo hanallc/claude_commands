@@ -218,8 +218,7 @@ The collapsed desktop rail keeps the icon and badge.
 The phone header link opens the Studio at `#show=needs-me`.
 A `?page=for-you` link opens Needs me and keeps the saved locations of other pages.
 Links to individual action and rebuild cards open Needs me.
-Without a card key, a Review link with `type=for-you` opens Review with Type All and the requested state.
-The default state is Open.
+Without a card key, a Review link with `type=for-you` opens Studio with the Needs me filter.
 The Needs me rows that stop work now show each open action.
 Copy writes the command to the clipboard and leaves the action open.
 Unavailable sources names each source once and shows “At least one record could not be read.”

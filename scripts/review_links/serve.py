@@ -2585,6 +2585,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 print(f"review-links old address: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The server cannot open this link.</p>", "Review"))
                 return None
+            if place := old_addresses.wrapped_place(route.path, route.query):
+                self.redirect(place)
+                return None
         if route.path == f"/{change_page.CONSOLE_FOLDER}/":
             fields = parse_qs(route.query)
             saved_link = ""
@@ -7145,6 +7148,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 identity = opened[0]
                 if identity == "list" and "list" not in identities and "studio" in identities:
                     identity = "studio"
+                # An open console can still show the removed Review entry. The reply gives it the new menu.
+                if identity == "review" and identity not in identities:
+                    identity = ""
                 # Rebuilds has no navigation entry, so its request uses an empty name.
                 if identity and identity != "settings" and identity not in identities:
                     raise ValueError("name one console page or none")

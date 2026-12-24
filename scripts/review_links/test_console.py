@@ -87,7 +87,9 @@ class OldConsoleAddressTests(ReviewLinksServerFixture):
         selected = wrapper("review", "/console/review.html?show=all#" + urlencode({"jump": key}))
         untyped = wrapper("review", "/console/review.html#q=layout")
         list_settings.write_routes(folder, {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
-        self.assertEqual(self.request(untyped, headers=headers).status, 200)
+        # With one moved family, a link without a type opens the full Review page.
+        reply = self.request(untyped, headers=headers)
+        self.assertEqual((reply.status, reply.headers.get("location")), (303, "/console/review.html#q=layout"))
         reply = self.request(selected, headers=headers)
         self.assertEqual((reply.status, reply.headers.get("location")),
                          (303, wrapper("studio", studio + "#show=all&" + urlencode({"item": row.key}))))
@@ -101,6 +103,8 @@ class OldConsoleAddressTests(ReviewLinksServerFixture):
             (wrapper("investigations", "/console/investigations.html?sort=Owner&dir=desc"),
              studio + "#type=investigation&sort=Owner&dir=desc"),
             (wrapper("changes", "/console/changes.html?state=working"), studio + "#show=working"),
+            ("/console/?page=review", studio),
+            (wrapper("review", "/console/review.html?type=for-you"), studio + "#show=needs-me"),
             (wrapper("review", "/console/review.html#" + urlencode({"filter-key": key})),
              studio + "#" + urlencode({"key": row.key})),
         ):
@@ -136,8 +140,6 @@ class ConsoleTests(unittest.TestCase):
             + "page.images.url=python:scripts.review_links.images:page_url\n"
             + "page.studio.label=Studio\npage.studio.icon=clapperboard\npage.studio.title=The Studio\n"
             + "page.studio.url=python:scripts.review_links.studio_page:page_url\n"
-            + "page.review.label=Review\npage.review.icon=inbox\npage.review.title=Review\n"
-            + "page.review.url=python:scripts.review_links.review_page:page_url\n"
             + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
         configuration = self.configuration / "console.conf"
         _ = configuration.write_text(re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M))
@@ -472,23 +474,22 @@ window.fetch=(url,options)=>{
         markup = ConsoleMarkup()
         markup.feed(source)
         self.assertEqual(markup.pages, ["accounts", "alerts", "aws", "aws_machines", "builds", "disks", "images",
-                                        "placement_disk", "review", "studio", "workflow", "settings"])
+                                        "placement_disk", "studio", "workflow", "settings"])
         self.assertEqual(markup.sources, [])
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 28)
-        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 12)
-        self.assertEqual(source.count('<span class="new-mark" hidden>'), 11)
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 26)
+        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 11)
+        self.assertEqual(source.count('<span class="new-mark" hidden>'), 10)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
         self.assertIn('data-news="/console/news"', source)
         self.assertIn("showNews();\n    loadNews();\n    if (navigate && phone.matches) collapse(true);", source)
         self.assertIn("const value = fresh.has(entry.dataset.page) && (!entry.hasAttribute('aria-current') || entry.dataset.page === unsaved);", source)
         self.assertIn("function refresh() { loadRebuilds(); loadNews(); badges.refresh(); }", source)
         base = f"/{change_page.CONSOLE_FOLDER}"
-        changes = f"{base}/review.html"
-        self.assertIn(f'data-url="{changes}" data-title="Review"', source)
+        self.assertNotIn(f"{base}/review.html", source)
         self.assertNotIn('data-page="questions"', source)
         self.assertNotIn('data-page="investigations"', source)
         self.assertIn('data-url="/console/studio.html" data-title="The Studio"', source)
-        self.assertIn('data-page="review"', source)
+        self.assertNotIn('data-page="review"', source)
         self.assertIn(f'data-url="{base}/{change_page.REBUILDS_NAME}" data-title="Rebuilds needed" hidden>', source)
         retry = conf.read("review_links").number("frame_retry_seconds")
         self.assertIn(f'data-frame-retry-seconds="{retry}"', source)
@@ -537,7 +538,9 @@ window.fetch=(url,options)=>{
         path = Path(__file__).resolve().parents[2] / "config" / "console.conf"
         settings = conf.read(path).values()
         pages = {key.split(".")[1] for key in settings if key.startswith("page.") and key.endswith(".url")}
-        self.assertEqual(pages | {"list", "rebuilds", "settings"}, page_frame.OWNER_PAGES)
+        self.assertNotIn("review", pages)
+        # Old Review documents still send to the Review owner.
+        self.assertEqual(pages | {"list", "rebuilds", "review", "settings"}, page_frame.OWNER_PAGES)
         for page in page_frame.OWNER_PAGES:
             with self.subTest(page=page):
                 self.assertRegex(settings[f"page.{page}.owner"], r"^[a-f0-9-]{36}$")
@@ -1180,7 +1183,7 @@ addEventListener('load',async()=>{
         with patch.object(memory_feed, "page_url", side_effect=FileNotFoundError("fixture page absent"), create=True):
             pages = console.read_pages()
         self.assertEqual([page.identity for page in pages], ["accounts", "alerts", "aws", "aws_machines", "builds",
-                                                             "disks", "images", "placement_disk", "review", "studio"])
+                                                             "disks", "images", "placement_disk", "studio"])
         self.assertIsInstance(pages[6].destination, console.AvailablePage)
         self.assertIsInstance(pages[4].destination, console.UnavailablePage)
         markup = ConsoleMarkup()
@@ -1188,7 +1191,7 @@ addEventListener('load',async()=>{
         self.assertEqual(source.count(page_frame.BUTTON_STATES), 1)
         markup.feed(source)
         self.assertEqual(markup.pages, ["accounts", "alerts", "aws", "aws_machines", "builds", "disks", "images",
-                                        "placement_disk", "review", "studio", "settings"])
+                                        "placement_disk", "studio", "settings"])
         self.assertIn('data-page="rebuilds"\ndata-url="" data-title', source)
         self.assertIn('aria-label="Builds — Not available"', source)
         self.assertNotIn("fixture page absent", source)
@@ -1201,7 +1204,7 @@ addEventListener('load',async()=>{
         _ = configuration.write_text(source)
         pages = console.read_pages()
         self.assertEqual([page.identity for page in pages], ["accounts", "alerts", "aws", "aws_machines", "builds",
-                                                             "disks", "images", "placement_disk", "review", "studio"])
+                                                             "disks", "images", "placement_disk", "studio"])
         self.assertIsInstance(pages[4].destination, console.UnavailablePage)
         self.assertIsInstance(pages[-2].destination, console.AvailablePage)
         self.assertIn('aria-label="Builds — Not available"', console.render(pages, console.read_rebuilds()).decode())
@@ -1536,7 +1539,7 @@ def assert_for_you_navigation(case: unittest.TestCase, width: int) -> None:
     'Exercise the real shell with controlled reads and timers.'
     settings = Path(__file__).resolve().parents[2] / "config"
     pages = (console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page")),
-             console.ConsolePage("review", "Review", "inbox", "Review", console.AvailablePage("/console/review.html")),
+             console.ConsolePage("images", "Images", "image", "Images", console.AvailablePage("/console/images.html")),
              console.ConsolePage("accounts", "Accounts", "users", "Accounts", console.AvailablePage("/accounts")))
     with patch.dict(os.environ, {"CONF_DIR": str(settings)}):
         source = console.render(pages, console.UnavailablePage()).decode()
@@ -1578,7 +1581,6 @@ try{
  check(!badge.hidden && badge.textContent==='6','The Studio entry shows the Studio count.');
  check(!header?.hidden && header?.querySelector('b').textContent==='6','The header control shows the same count.');
  check(Boolean(header?.getBoundingClientRect().width)===(innerWidth<=680),'Only the phone displays the header control.');
- check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
  if(innerWidth<=680) document.getElementById('mobile-nav-toggle').click();
  check(badge.getBoundingClientRect().width>0,'The count is visible in the navigation.');
  mode='failed';dispatchEvent(new Event('focus'));await flush();
@@ -1603,7 +1605,7 @@ try{
  check(badge.hidden,'A Studio row change reads the count again.');
  mode='good';dispatchEvent(new Event('focus'));await flush();
  if(innerWidth<=680 && header){
-  document.querySelector('[data-page=review]').click();
+  document.querySelector('[data-page=images]').click();
   await flush();
   header.click();
   const url=new URL(location.href);
@@ -1626,24 +1628,6 @@ try{
   accountsQuota={level:'none',name:''};
   dispatchEvent(new Event('focus'));await flush();
   check(badge.hidden,'the next count read removes the last alert');
-  const fixture=document.createElement('iframe');
-  fixture.style.cssText='position:fixed;left:0;top:0;width:716px;height:800px;border:0';
-  const bookmark='/console/?page=investigations&at.investigations='+
-   encodeURIComponent('/console/investigations.html?show=all&sort=Age&dir=asc'+
-    '#state=open&showrunner=builds&q=shard&sort=Owner&dir=desc');
-  fixture.src=bookmark;
-  await new Promise(resolve=>{fixture.addEventListener('load',resolve,{once:true});document.body.append(fixture);});
-  const layout=fixture.contentDocument;
-  const opened=new URL(fixture.contentWindow.location.href);
-  const reviewFrame=layout.querySelector('iframe[title="Review"]');
-  const filters=new URLSearchParams(new URL(reviewFrame.src).hash.slice(1));
-  check(opened.searchParams.get('page')==='review' && filters.get('type')==='investigations' &&
-   filters.get('show')==='all' && filters.get('source-owner')==='builds' && filters.get('q')==='shard',
-   'the legacy Console bookmark opens the combined filter and preserves its filters');
-  check(filters.get('sort')==='Owner' && filters.get('dir')==='desc',
-   'The legacy tab uses the sort and direction from the fragment.');
-  fixture.remove();
-
   const listLoaded=()=>new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const loaded=listLoaded();
   frame.src='/page?filter=mine&restart=1#q=auto';
@@ -1683,8 +1667,6 @@ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.end_headers()
             if self.path == '/complete':
                 _ = complete.wait(35)
-            elif self.path.startswith('/console/?page=investigations'):
-                _ = self.wfile.write(layout.encode())
             elif self.path.startswith('/?'):
                 _ = self.wfile.write(page)
             elif self.path.startswith('/page?'):
