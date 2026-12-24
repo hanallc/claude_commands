@@ -319,17 +319,24 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         with patch.object(herdr, "open_split", side_effect=open_split):
             yield splits
 
-    def submit_account(self, row: staff.StaffRow, account: str, request: str) -> dict[str, object]:
-        """Submit only an account for a worker without a task, as the page does."""
+    def post_account(self, row: staff.StaffRow, account: str, request: str,
+                     action: dict[str, object]) -> tuple[dict[str, object], object]:
+        """Post only an account for a worker, as the page does. Give the reply for the worker and the preview id."""
         ready = accounts.PickReason(account, accounts.NoWindow(), accounts.NoWindow(), "ready")
         move = {"scope": {"group": "workers", "member": row.id}, "target": {"account": account}, "request_id": request}
         with patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(account, (ready,))):
-            preview = console.accounts_move(console.accounts_move_request({**move, "action": "preview"}))
-            [shown] = cast(list[dict[str, object]], preview["members"])
-            self.assertEqual((shown["eligible"], shown["change_start"]), (True, console.ChangeStart.NEXT_TASK), shown)
-            reply = console.accounts_move(console.accounts_move_request(
-                {**move, "action": "submit", "preview_id": preview["preview_id"]}))
-        [saved] = cast(list[dict[str, object]], reply["members"])
+            reply = console.accounts_move(console.accounts_move_request({**move, **action}))
+        [member] = cast(list[dict[str, object]], reply["members"])
+        return member, reply.get("preview_id")
+
+    def preview_account(self, row: staff.StaffRow, account: str, request: str) -> dict[str, object]:
+        """Preview an account for a worker without a task. Give the submit action for that preview."""
+        shown, preview_id = self.post_account(row, account, request, {"action": "preview"})
+        self.assertEqual((shown["eligible"], shown["change_start"]), (True, console.ChangeStart.NEXT_TASK), shown)
+        return {"action": "submit", "preview_id": preview_id}
+
+    def submit_account(self, row: staff.StaffRow, account: str, request: str) -> dict[str, object]:
+        saved, _ = self.post_account(row, account, request, self.preview_account(row, account, request))
         return saved
 
     def save_account(self, row: staff.StaffRow, account: str, request: str) -> None:
@@ -387,19 +394,40 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assert_account_saved(row, "claude2")
         self.assertEqual(splits, [])
 
+    def assign_task(self, row: staff.StaffRow) -> None:
+        """Open the pane of the worker and give it a task."""
+        with patch.object(herdr, "launch_prepared_agent", side_effect=self.fixture.world.launch):
+            opened = worker_panes.start_or_resume(self.fixture.owner.id, staff.WorkerName.parse(row.name), "impl")
+        self.assertIsInstance(opened, worker_panes.OpenWorker, opened)
+        self.fixture.dispatch(self.current(row))
+
+    def test_an_account_save_gives_the_reason_until_the_pane_shows_the_saved_model(self) -> None:
+        row = self.worker("claude", open_task=False)
+        world = self.fixture.world
+        with self.connected(row), ExitStack() as different_model:
+            self.close_pane(row)
+
+            def assign() -> None:
+                self.assign_task(row)
+                _ = different_model.enter_context(patch.object(world, "command_footer", return_value=("Opus 4.8 high",)))
+
+            submit = self.preview_account(row, "claude2", "different-model")
+            with self.after_admission(assign):
+                pending, _ = self.post_account(row, "claude2", "different-model", submit)
+            self.assertEqual(pending["state"], "pending", pending)
+            self.assertIn("the live profile does not match", str(pending["reason"]))
+            self.assertIs(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
+            different_model.close()
+            proved, _ = self.post_account(row, "claude2", "different-model", submit)
+        self.assertEqual((proved["state"], proved["reason"]), ("proved", ""), proved)
+        self.assertEqual((world.stops, len(world.requests)), ([], 1))
+
     def test_an_account_save_leaves_a_worker_that_got_a_task_during_the_save(self) -> None:
         row = self.worker("claude", open_task=False)
         world = self.fixture.world
-
-        def assign() -> None:
-            with patch.object(herdr, "launch_prepared_agent", side_effect=world.launch):
-                opened = worker_panes.start_or_resume(self.fixture.owner.id, staff.WorkerName.parse(row.name), "impl")
-            self.assertIsInstance(opened, worker_panes.OpenWorker, opened)
-            self.fixture.dispatch(self.current(row))
-
         with self.connected(row):
             self.close_pane(row)
-            with self.after_admission(assign):
+            with self.after_admission(lambda: self.assign_task(row)):
                 saved = self.submit_account(row, "claude2", "assigned")
         self.assertEqual((saved["state"], saved["reason"]), ("proved", ""), saved)
         self.assertEqual((world.stops, len(world.requests)), ([], 1))

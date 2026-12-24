@@ -3169,6 +3169,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
               patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("claude2", (choice,))),
               patch.object(unit_lookup, "observed_session_labels", side_effect=observed_pane),
               patch.object(codex_daemon, "read_daemons", return_value=[]),
+              patch.object(restart, "claude_account_model", return_value="claude-opus-4-8"),
               patch.object(accounts, "move_profile_account", side_effect=move)):
             preview = accounts.preview_move(scope, target, request)
             self.assertTrue(preview["eligible"], preview)

@@ -1195,8 +1195,12 @@ unit.director=flex
                     with (patch.object(set_model, "_account_process_home", return_value=destination.dir),
                           patch.object(stop_resume, "move_sessions", return_value=[moved]),
                           patch.object(pane_moves, "move_worker", return_value=moved),
-                          patch.object(set_model, "_account_pane_profile", return_value=preview["actual_profile"])):
+                          patch.object(set_model, "verify_live_pane_profile") as verified):
                         result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=account, pilot=True)
+                    verified.assert_called_once()
+                    self.assertEqual(verified.call_args.args[1:],
+                                     ("w1:p1", row.current_session, set_model.settings_from_profile(preview["profile"])))
+                    self.assertEqual(result.report.get("observed_profile"), preview["profile"])
                     self.assertEqual((result.exit_code, result.report.get("observed_account")), (0, "claude2"), result)
                     self.assertEqual(self.registry.read_bytes(), before)
                     request = uuid4().hex
