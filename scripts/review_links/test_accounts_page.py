@@ -42,9 +42,11 @@ from scripts.agents import code_mode, remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
+from scripts.hooks import prompt_steps
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import use_default_code_mode
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
 from scripts.review_links import (
@@ -644,7 +646,7 @@ class MovesBoardTests(unittest.TestCase):
         prompt = f'<cross-session-message from="uds:/fixture" from-name="shutdown">\n{stamped}\n</cross-session-message>'
         hook = import_module("scripts.hooks.user-prompt-submit-conversation-pause")
         payload = json.dumps({"session_id": session, "prompt": prompt})
-        with (patch("sys.stdin", StringIO(payload)), patch.object(hook, "_record_activity"),
+        with (patch("sys.stdin", StringIO(payload)), patch.object(prompt_steps, "record_activity"),
               patch("scripts.hooks.conversation_pause.session_staff", return_value=staff.StaffSnapshot(()))):
             cast(Callable[[], None], getattr(hook, "main"))()
         saved = moves.read_tracked_move(record.progress.batch_id)
@@ -4150,14 +4152,18 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
             identity = staff.native_id(f"00000000-0000-0000-0000-{index:012d}")
             return staff.StaffRow(identity, kind, name, staff.StaffRoot(), current_session=identity)
 
+        use_default_code_mode()
         configured = replace(member(1, "staff-mode", "unit"), code_mode=staff.CodeMode())
         launched = member(2, "launch-mode", "showrunner")
-        standard = member(3, "standard-mode", "unit")
+        ordinary = member(3, "ordinary-mode", "unit")
+        marked = replace(member(5, "marked-ordinary-mode", "unit"), code_mode=staff.CodeMode())
+        for row in (ordinary, marked):
+            self.assertIsInstance(code_mode.role_mode(row), staff.CodeMode)
         paused = replace(member(4, "paused-mode", "unit"), code_mode=staff.CodeMode(),
                          paused=staff.Paused("now", "user", "fixture"))
         live = [sessions.SessionRecord(pid=pid, sessionId=row.current_session, name=row.name,
                                       messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="idle")
-                for pid, row in enumerate((configured, launched, standard), 100)]
+                for pid, row in enumerate((configured, launched, ordinary, marked), 100)]
         root = self.review_root.parent
         directory = root / ".claude1"
         scan = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_observed_role_sessions"))
@@ -4168,13 +4174,13 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(sessions, "running_sessions", return_value=live),
               patch.object(pane_launch, "record_directory", return_value=root / "launches"),
               patch.object(staff, "local_snapshot",
-                           return_value=staff.StaffSnapshot((configured, launched, standard, paused))),
+                           return_value=staff.StaffSnapshot((configured, launched, ordinary, marked, paused))),
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts, "_local_codex_processes", return_value={}),
               patch.object(accounts, "account_dir", return_value=directory),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
               patch.object(pane_reader, "process_environment",
-                           side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
+                           side_effect=[{code_mode.CODE_MODE_ENV: "1"}, {code_mode.CODE_MODE_ENV: "1"}, {}, {}]),
               patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown()),
               patch.object(transcripts, "open_transcript", side_effect=AssertionError("status opened a transcript")),
               patch.object(transcripts, "transcript_paths", side_effect=AssertionError("status searched transcripts")),
@@ -4190,6 +4196,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 row = roles.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
                 last_cell = row.rsplit('<td class="right">', 1)[1]
                 self.assertRegex(last_cell, rf"(?:^|>){expected}(?:</span>|</td>)")
+        self.assertIn("1 in code mode (staff-mode)", roles)
         self.assertIn("1 not running: 1 paused (paused-mode)", roles)
 
     def test_code_mode_count_names_sessions_in_the_not_running_tooltip_form(self) -> None:
@@ -7521,20 +7528,20 @@ window.fetch=async(path,options)=>{
    'A new window shows the current default, not the target of an open move.');
   field('[data-move-cancel]').click();
   receipts=[];
-  previewFields={actual_account:'codex2',next_task:[]};
+  previewFields={actual_account:'codex2'};
   await open('impl');
   field('[name=target][value=codex2]').click();await flush();
   check(!hint().includes('all four'),'An account that does not change needs no note.');
   field('[data-move-cancel]').click();
-  previewFields={actual_account:'codex1',next_task:['gomez/fix','kim/impl']};
+  previewFields={actual_account:'codex1'};
   await open('impl');
   check(field('#move-title').textContent==='Move workers · implement' &&
    field('[data-move-current]').textContent.startsWith('Current · codex1 · '),'Worker roles use the workers account.');
   field('[name=target][value=codex2]').click();await flush();
   check(names()==='gomez/impl' && requests.at(-1).scope.role==='impl' && requests.at(-1).target.profile==='codex:sol:high',
    'Worker names come from the preview.');
-  check(hint()==='Save sets workers · implement to gpt-6.2-sol · high and restarts 1 session on codex2 now. The account changes for all four worker rows. gomez/fix and kim/impl change at their next task.',
-   'Say that the account of all workers changes, and which workers change later.');
+  check(hint()==='Save sets workers · implement to gpt-6.2-sol · high and restarts 1 session on codex2 now. The account changes for all four worker rows.',
+   'Say that the account of all workers changes.');
   field('[data-move-cancel]').click();
   roles.find(role=>role.role==='fix').profile='claude:opus:high';
   await refreshMoves();await open('fix');

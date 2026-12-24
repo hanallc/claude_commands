@@ -83,7 +83,7 @@ The record must be in the `detached_runs` folder of that staff row's open run. A
 A failed read refuses only that request; the service keeps serving.
 A unit that needs one machine sends a normal message to its producer. The producer runs `allow-machine`. The next run of that unit goes to that machine.
 The rule checks the permission at each send. The assignment of the run takes it, so a run that waits keeps the permission free until it starts.
-The first run that the permission pins keeps the pin past `--until` while it waits, for example for a busy Mac. Its assignment then takes the permission.
+The first run that the permission pins keeps the pin past `--until` while it waits, for example for a busy Mac. A closed machine can end the pin of a gate or a hand command (List 2754, below). Its assignment then takes the permission.
 A run or step that is in line at the grant does not take the permission. Only a run that starts after the grant takes it (L2602 part b).
 When the queue cannot read a step's configuration and refuses it, the refusal also names a permission of the caller that does not cover the run, and the reason.
 A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (List 2602).
@@ -95,14 +95,15 @@ A holder keeps one unused permission for each machine, so a unit can hold a Mac 
 A second permission for the same holder and machine is refused while a live run holds the first.
 A second permission for the same name keeps the pin of a run that the first one pinned and that still waits, so that run takes the new permission (L3116).
 A second permission for another name in the unit, for example for one worker, takes no pin. The run that waits keeps its own permission, and the new permission is for the next run of the named worker (List 6007).
-While a pinned run lives and waits, the permission belongs to that run only, before and after the end time. No other run of the unit gets it. When the pinned run ends without a place before the end time, the next run gets the permission.
+While a run lives and waits with its pin, the permission belongs to that run only, before and after the end time. No other run of the unit gets it. When the pinned run ends without a place before the end time, the next run gets the permission.
 A run holds one permission. A new run takes the waiting permissions in grant order.
 The assignment of the next request of that holder that the rule lets through takes the permission. A refused request does not take it.
 Later steps of the same run keep the permission until the run ends.
 A step outside a run (for example `mac_queue_run.py --kind install`) binds the permission to its one runner process (pid and start time). A busy-Mac retry of that process keeps the pin. A new process of the same session finds no permission, and the permission ends when the runner ends.
 A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
-The queue does not pin a gate or a hand command to a machine that is off or has 0 lanes for it at its first send. The run goes where it goes with no permission, and the permission stays for the next run that fits (List 2754).
-A verify step keeps its pin, because `verify.sh` reads the same permission. A run that already waits with a pin keeps it.
+The queue does not pin a gate or a hand command to a machine that is off or has 0 lanes for it. The run goes where it goes with no permission, and the permission stays for the next run that fits (List 2754).
+When the machine closes while such a run waits with a pin, the queue removes the pin at the run's next request. The run keeps its place in the line, and it gets no pin again. When no other machine can take the run, it keeps the pin. A run that already has an assignment on the machine keeps it.
+A verify step keeps its pin, because `verify.sh` reads the same permission.
 An unused permission ends at its `--until` time.
 A natedev permission whose words name a reservation (reserve, hold, blocked, claim, busy, showrunner, ruling) is refused. To keep tests off the Mac, use `/build:mac block <why> hours N` (user, 2026-10-18).
 A machine reservation of the pinned run that fails after the `--until` time ends the permission. The run's next request gets the one-line refusal, so the run stops, and the producer gets one notice.
@@ -310,10 +311,11 @@ See [build-memory-admission.md](build-memory-admission.md) for the keep list, en
   No run variable returns `NoRunNamed`.
   An unmatched run or an unreadable staff snapshot returns `RunNotInStaff`.
   `owning_session() -> OwningSession(session_id) | NoOwningSession` uses this result before the shell session.
-  A `RunOwner` supplies its session; otherwise, `owning_session` uses `CLAUDE_CODE_SESSION_ID`.
+  A `RunOwner` supplies its session. Otherwise, `staff.lead_identity` selects the shell session.
+  It uses `CODEX_THREAD_ID` only if a producer, showrunner or unit owns that thread. Every other caller keeps `CLAUDE_CODE_SESSION_ID`.
   Without either session, `owning_session` returns `NoOwningSession`.
   `scripts.build_hold.owning_session` defines both functions, both session types and the three run results.
-  It imports no repository module at load; `run_resolution` imports `staff` only when a run variable is set.
+  It imports no repository module at load; `run_resolution` imports `staff` only when a run variable is set, and `owning_session` only when `CODEX_THREAD_ID` is set.
   So a session lookup does not load `build_hold`.
   All callers import the functions and types from this module.
   `placement.SubmittingSession` uses their union directly.
@@ -378,7 +380,7 @@ It saves no pass because a saved pass describes this machine.
 
 - `route_test` runs after the per-call wait files and cleanup trap exist, and before the per-call `wait-local` and the cargo token. It reads the `eligible` table and records an excluded Mac at once (`BUILDLOG_MAC=declined`, and its reason in `BUILDLOG_MAC_REASON` and `BUILDLOG_LOCAL_REASON` unless a natedev pin was given), also when `offload.py` is never called. It then visits the eligible targets in config order:
   - natedev: `check_routing_hold` (`register-local`). Exit 0 sends the test to natedev. Exit 10 or 12 goes on to the next target, so a filtered test can still pass on the Mac when natedev's hold state cannot be read.
-  - an `ssh` target: `try_mac_test <settings>` runs `offload.py run --settings <path>`. A pass or failure ends the call with the target's status. A pass on the Mac prints `verify.sh: PASS on the Mac (macOS), so nothing ran on natedev.` and records `passed_full` or `passed_filter` with `host=mac`. A pass on a Linux target prints `verify.sh: PASS on <target> (Linux).` and saves its pass record with `host=<target>`. A temporary decline or a lost run keeps the target on the retry list. Permanent exclusions (`no_tests`, `off`, `repo`, `linux_only`, `local_flag`) stop retries for that target.
+  - an `ssh` target: `try_mac_test <settings>` runs `offload.py run --settings <path>`. A pass or failure ends the call with the target's status. A pass on the Mac prints `verify.sh: PASS on the Mac (macOS), so nothing ran on natedev.` and records `passed_full` or `passed_filter` with `host=mac`. A temporary decline or a lost run keeps the target on the retry list. Permanent exclusions (`no_tests`, `off`, `repo`, `linux_only`, `local_flag`) stop retries for that target.
 - With a retry list and a held natedev, the call waits for either machine. Each pass checks the hold with `check_routing_hold` (`register-local`), waits through `local_release_wait.py` for up to `BUILD_TARGETS_POLL_S` (15 s), then checks each Mac retry. A hold release wakes the wait early. A free Mac is tried before the next hold check. Only `busy` and `blocked` are passed as `--last-decline`.
 - `remember_mac_retry` and `mac_retry_hook` apply one rule to routing and local waits. After `busy` or `blocked`, the next normal poll may try a free Mac. After any other temporary result, including `lost` or `runner`, the call waits 180 s from that attempt's end before another try. The deadline uses a monotonic clock and resets after each such result. One stderr line explains this delay per call. The deadline never delays a local step that can start.
 - Leaving for the Mac (`run_local_test`): `MAC_LEAVE_SETTINGS` keeps an eligible Mac after every temporary result. `LINT_QUEUE_LEAVE_HOOK` checks the retry deadline, then `mac_test.py free-now --settings <path>`. `build_hold_wait_local` passes the same command to `wait-local`. A hold that starts during the memory wait can still send the call to a free Mac. Status 75 means that the local step left its wait before starting, with no memory reservation. The call tries the Mac again. A pass or failure ends the call; another temporary result keeps the hook; a permanent exclusion removes it. `try_mac_test` restores the caller's signal traps.

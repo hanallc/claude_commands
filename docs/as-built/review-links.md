@@ -1413,12 +1413,18 @@ The toast fades during the Undo time for every send.
 If the reply includes a List number, the same toast shows the number and any owner and producer names.
 The receipt starts a new fade at full opacity. Each line adds three seconds to the fade.
 The server sends the notice even if it cannot read the receipt.
-**Undo** reopens the dialog with the same type, recipient, words, images and page capture.
+The server already has the Send during the Undo time.
+**Undo** in this time files nothing. It reopens the dialog with the same type, recipient, words, images and page capture.
+After this time, the page says "Too late to undo", and the server files the item.
 A Send that the server does not confirm goes again by itself with the same draft ID. The server saves one item for each draft ID.
 The first wait is 1 s. Each next wait is twice as long, up to `new_item.max_resend_wait_seconds` in `config/review_links.conf`.
 The page also sends again at once when the network returns or when the user returns to the page.
-The window opens again with the words after the first failure. It shows **Sending…** and no error.
-**Close** hides the window, and the page continues to send. **Cancel** ends the sends and clears the draft.
+If the server cannot write the item, it keeps the Send and tries again. The window stays closed.
+If the page loses the server or its result, the window opens again with the words. It shows **Sending…** and no error.
+**Close** hides the window, and the page continues to send. The server files one item.
+**Cancel** ends the sends of the page and clears its draft. It does not tell the server.
+If the server already has the Send, it still files the item and sends the message.
+If the user writes the item again after **Cancel** and presses **Send**, there can be two items.
 After a reload, the page sends each stored draft again without the window.
 Only the first Send of a draft offers **Undo**, unless the reply to that Send was lost.
 A refusal of the fields opens the window with its reason, and the user can edit the draft.
@@ -2940,8 +2946,41 @@ A segment wraps within a word only if the segment exceeds the available width.
 The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
-The State column shows the saved state of each item. A Paused mark replaces the Working pill.
+The State column shows the saved state except for an approved, open Plan in the new model.
+For that Plan, the member states determine the state and the Needs me mark.
+The count of closed items appears below the pills. A Paused mark replaces the Working pill.
+With the new model, only the List row shows the current step beside the Working pill.
+The State cell omits the step when its word matches Working.
+When another pill replaces Working, the browser removes the step label and keeps the word on the row.
+When Working returns, the browser draws the label from the current word.
+A refresh can update the step in a linked item without replacing its open details.
 State sorting and search use the displayed state for paused work.
+
+With the new model, an open Plan shows **Work on now** and **Add to queue** for a readable document that needs approval.
+The page compares the document revision with the last `PlanApproved` event and saves the exact text for the action.
+The labels come from `workflow.conf`. A label change keeps the action value.
+During approval, the page disables both Plan buttons. **Close item** and the text box stay available.
+The status shows the button label followed by “runs.” The Plan stays open and the text box keeps the draft.
+This status has its own element, so a message for Tell, Close or Park stays visible beside it.
+After a press without an answer, the page sends the same request again. No second press is necessary.
+An open press returns HTTP 202 with `{"outcome": "pending"}` to the hold service.
+A pass that gives this reply sends no notice. The pass that completes the press sends them. The hold service retries until the press and the producer notice save both complete.
+The preview reports `plan_pending` after the approval returns a pending reply.
+The browser then releases the save count once so that the List can refresh.
+The status, disabled Plan buttons and draft survive a refresh. Tell and Undo preserve the status and disabled Plan buttons.
+The final refresh shows the results and clears the status.
+Automatic refreshes keep the Plan open in the current filter until nate closes it or changes the filter.
+The Plan row version includes the file stamps of the document and the latest press, and the revision and Parked state of each item that the panel lists.
+The server reads the press on each detail load, including a reload after a restart.
+
+The Items table follows Description. When the press completes, the Result column names the button and the local completion time with its zone.
+Each item shows its saved result, including its queue rank and unfinished predecessors at completion when applicable.
+If the queue rank is unknown, the page shows the configured word for the present state of the item.
+An item that cannot start shows the reason. An item that already has the requested state shows **No change**.
+Each existing item has a link and a state pill, even when it belongs to another Plan.
+A missing item shows its saved title without a link or a state pill.
+The action reply keeps `plan_count`. The server draws the results in the detail.
+
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
@@ -4284,6 +4323,7 @@ Each action posts the signed List action body with one of the actions `queue-bot
 `queue-move` puts the item before the row that the words name. Empty words put it after the last row with a grip.
 With the new model, nate can drag a Queued item to any place in the owner's queue, across List folders.
 Before a drag or **Bottom of queue**, the server appends missing Queued items to the saved order by item number.
+It leaves out Plans and Questions, because they have no place in the queue.
 This keeps the order that the page shows until the move.
 **Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
@@ -5018,9 +5058,18 @@ scripts/lib/py scripts/review_links/change_page.py
 
 The page finds list paths through `change_review.lists_directory()` and the existing filename prefix.
 Each GET reads each list once through `change_review.review_snapshot`.
-The snapshot, pending-row reader, and saved-answer reader use one table reader.
-This reader checks each table row against its header's cell count.
-It refuses a malformed row instead of silently losing cells.
+With the changes route at `source`, the reader checks each row against the table header.
+With the route at `moved`, the page reads each change from its List item.
+A table row without a matching item supplies history only.
+The page keeps the full key of a native change.
+The page uses the list name and local number for an older change.
+The writer locks the item and saves the fields and events that the action changes.
+A batch saves all edits for one item together.
+Delivery files keep the recipients, attempts and receipts for retries.
+The item identifies the current validation attempt.
+A completed validation keeps its attempt, feedback and recipients.
+A batch continues the other reports and validation updates if one report fails.
+The page uses `feedback_ids` in the change details to identify feedback.
 The browser receives every waiting row in that response.
 It shows one row at a time.
 The page resolves production documents from the update timers, staff records, and the list's production references.
@@ -5727,6 +5776,7 @@ Each held request stays pending until the release, also after a server restart, 
 A page read that stops at the 300 s limit does not cancel the request.
 In a List stop, the New item command reads until the result is final.
 With no List stop, the command does not wait for a held save. It ends after `page_request_timeout_seconds` and says that the server has the item and repeats the save.
+The text also tells the caller to run the same command again later to read the List number.
 The command gives that text only when the server gave a hold for this request.
 If the server gives no answer, the command says that the result is not known and that a second run is safe.
 The command keeps its draft in both cases. A second run sends the same request ID, so it files the item only one time.
@@ -5935,8 +5985,11 @@ Pause and Resume use zero delay after the operator check. The page reads progres
 Recovery checks the affected staff tree before it starts the command again.
 A List stop does not delay these settings or commands.
 The server checks the address, page token and size before it stores a held request.
-If the server cannot read the signature key, it stores the List request and retries until it can check the signature.
+The server checks the signature of a List action, a Go or a No before it stores the request.
+A repeat of this stored request applies after the secret file changes. It proves the store with the replay proof.
+If the server cannot read the signature key, it stores the request without this mark and checks the signature in each repeat.
 The server applies the action only if the signature is correct.
+If the check of a repeat fails, the request stays open in `.review-link-holds/<hold ID>.json` with its words, and the producer gets the alert.
 It syncs the file and its folder before it answers 202.
 If the request write fails, the server answers 503 with the code `console_down`.
 The server keeps the first request if another request uses the same ID with different words.
@@ -5961,7 +6014,11 @@ The handler uses the signed request ID when the form supplies one.
 For an action that needs 32 hexadecimal digits, the server adds leading zeros to the 24-digit hold ID.
 The server applies requests in due time order for each item, picture, owner queue, producer priority and setting.
 The server retries failed reads and List admission. It reports incomplete requests on stderr and keeps their files.
-A failed attempt delays later requests for the same item or shared value. The server tries again after `save.retry_seconds` in `config/review_links.conf` (5 seconds).
+A failed attempt usually delays later requests for the same item or shared value.
+The server retries after `save.retry_seconds` in `config/review_links.conf` (5 seconds).
+An approval keeps its place until it returns a pending reply.
+Between attempts, it then lets later requests for the same item or shared value proceed.
+A later approval can replace the open press. The server runs only one save at a time for each shared value.
 The server stores new requests during shutdown. The next process applies them.
 
 A read keeps the result. A page can confirm receipt with `POST /send-hold/<id>/confirm`.
@@ -6049,7 +6106,17 @@ The server keeps the old question file intact.
 New staff questions, refusals and page questions use List paths.
 The outstanding list reserves a source name before it allocates the List path.
 
-An old address of a withdrawn change opens the item in the Item column of its row. With no item, it shows the stored change.
+After the move, the plan identifies each old change, including hana/A1 through A9 and hana/D1 through D4.
+If the plan file is missing after the move, the server keeps the form in the hold log and retries the save.
+A new request from an old form follows the current `reviews` link, even when the plan has no item for the key.
+If several items hold the link, the server prefers an item outside Closed, then the latest opening, then the highest number.
+Without a current link, the server uses the item in the plan.
+A withdrawn row without a planned item stays in the table for reading only.
+Without a current link or a planned item, the server files a Question with the words, button and link.
+The receipt check and the save share one List scan.
+After a transfer, a retry returns the link to the item that holds the original request.
+The server completes a pending delivery once and skips a message it already sent.
+
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.
 It still checks the current item state and action requirements.
@@ -6062,6 +6129,11 @@ An undo needs the console host and origin, as other POST requests do.
 `sweep_snapshots(root: Path, now: float) -> int` deletes expired snapshot folders and returns the number deleted.
 The server runs it before the bind and after each `snapshot_sweep_seconds` interval.
 That interval starts at one hour.
+
+On both routes, `sweep_change_images` keeps pictures from pending rows and reviewed rows with an Item.
+It also keeps each picture that a List item names in `record_details[key]["image"]`.
+If the sweep cannot read the List root or any item, it logs the error and deletes no change picture.
+It removes other change pictures after `change_image_unclaimed_days`.
 
 - `snapshot_retention_seconds` sets the expiration age and starts at seven days.
   Each publish resets the folder modification time.

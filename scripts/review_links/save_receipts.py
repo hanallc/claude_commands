@@ -16,7 +16,9 @@ from scripts.build_queue import admission_state, admission_wire, kill_action, li
 from scripts.buildlog import store
 from scripts.for_you.action import ActionNotFound, ActionStore
 from scripts.lib import autocompact, conf, live_settings, models_registry, user_zone
-from scripts.production import change_review, list_exchange, list_records, pause_tree, producer_map, queue_order, staff, the_list, update_registration
+from scripts.production import (
+    change_review, item_changes, list_exchange, list_records, pause_tree, producer_map, queue_order, staff, the_list, update_registration,
+)
 from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger,
     image_store, images, list_page, list_question_delivery, moved_saves, new_item, new_item_dialog, org_chart, pause_actions, question_record,
@@ -80,7 +82,7 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
         owner, filename, _ = for_you.refusal_close_parts(fields["card"])
         key = f"question/{owner}/{filename}"
     if (route.path in (*serve.CARD_SAVE_PATHS, for_you_page.CLEAR_PATH)
-            or re.fullmatch(change_browser.FOLDER + r"/changes\.html", route.path)) and moved_saves.is_moved(key):
+            or re.fullmatch(change_browser.FOLDER + r"/changes\.html", route.path)) and serve.moved_card(key):
         header = review_page.SAVE_ATTEMPT_HEADER.lower()
         attempt = next((value for name, value in headers.items() if name.lower() == header), send_hold.action_id(request_id))
         since = 0.0
@@ -146,12 +148,19 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     return NotDone()
 
 
+@item_changes.session
 def decide(root: Path, path: str, fields: dict[str, str], key: str, request: str,
            attempt: str, since: float) -> moved_saves.Decision:
     """Finish an earlier write before selecting the ordinary action or a message."""
     action = moved_saves.Action
-    row = moved_saves.destination(key)
-    ordinary = False
+    change = review_items.change_key(key)
+    change_path = item_changes.path_for(change_review.lists_directory(), key) if change else None
+    if change_path:
+        index = item_changes.index()
+        row = index.items[index.holders[key]]
+    else:
+        row = moved_saves.destination(key)
+    ordinary = change_path is not None
     prior: Receipt = NotDone()
     if path == for_you_page.CLEAR_PATH:
         owner, filename, episode = for_you.refusal_close_parts(fields["card"])
@@ -164,7 +173,7 @@ def decide(root: Path, path: str, fields: dict[str, str], key: str, request: str
                     for event in review_events.decode(record.item.get("review_log", ""))):
                 prior = Done({})
     else:
-        if path in serve.CARD_SAVE_PATHS:
+        if path in serve.CARD_SAVE_PATHS and not change_path:
             prior = _review(root, attempt)
             if fields.get("outcome") == "later" and fields.get("studio_item") and fields.get("request"):
                 keeper, identity = fields["studio_item"].split("/")
@@ -176,7 +185,11 @@ def decide(root: Path, path: str, fields: dict[str, str], key: str, request: str
                 conversation = _conversation_item(root, row, attempt)
                 if isinstance(conversation, Partly) or isinstance(prior, NotDone):
                     prior = conversation
-        elif since or key.startswith(("question/", "submission/question/")):
+        if change_path and isinstance(row, list_records.ScannedListRow) and isinstance(prior, NotDone):
+            prior = change_receipt(root, row, change_path, key, request, fields)
+            if path in serve.CARD_SAVE_PATHS and isinstance(prior, Done):
+                prior = Done({"outcome": "saved", "words_saved": bool(fields.get("feedback", "").strip())})
+        elif (since or key.startswith(("question/", "submission/question/"))) and not change and path not in serve.CARD_SAVE_PATHS:
             prior = browser_receipt(root, fields, since, attempt)
         if (key.startswith(("question/", "submission/question/"))
                 and isinstance(row, list_records.ScannedListRow) and row.item.question_registration):
@@ -224,6 +237,35 @@ def _message_receipt(root: Path, row: list_records.ScannedListRow | moved_saves.
         url = moved_saves.studio_url(row)
     return Done({"outcome": "saved", "answer": "Saved", "words_saved": bool(words.strip()),
                  "studio_url": url, "detail_closed": True})
+
+
+def change_receipt(root: Path, holder: list_records.ScannedListRow, path: Path, key: str, request: str,
+                   fields: Mapping[str, str]) -> Receipt:
+    """Identify a browser save by the original request on this change."""
+    cells = item_changes.cells(holder.item, key)
+    event = next((entry for entry in review_events.decode(cells.get("Review log", ""))
+                  if request and entry.feedback_request_id in (
+                      request, change_review.LIST_VERDICT_MARK + request,
+                      change_review.LIST_VERDICT_MARK + "list-" + request)), None)
+    if event is None:
+        asked = (_question(root, holder.keeper, holder.item, list_question_delivery.work_request(key, request))
+                 if request else NotDone())
+        return Done({"answer": ""}) if isinstance(asked, Done) else asked
+    row = cells["#"]
+    page = change_page.ReviewPage(path, path.parent, (row,), "")
+    status = change_page.DeliveryStatus(root)
+    if event.words.startswith("feedback: "):
+        feedback = change_page.feedback_row(key, request)
+        saved = status.metadata_page(change_page.ReviewPage(root / ".review-action-feedback", root, (feedback,), ""))
+        if isinstance(saved, change_page.ReviewMessagePage) and not saved.delivery_confirmed():
+            return Partly("owner-message")
+    slots = status.slots(page, row)
+    if any(intent.attempt in (request, "list-" + request) for intent in slots.intents()) or (
+            isinstance(slots.question, change_page.OpenQuestion) and slots.question.question_id == request
+            and isinstance(slots.question.delivery, change_page.DeliveryIntent)):
+        return Partly("owner-message")
+    answer = event.words if fields.get("outcome") in ("works", "not works") else ""
+    return Done({"answer": answer})
 
 
 def browser_receipt(root: Path, fields: dict[str, str], due: float, request: str) -> Receipt:

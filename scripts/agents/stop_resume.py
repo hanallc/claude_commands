@@ -29,11 +29,11 @@ from contextvars import ContextVar, copy_context
 from io import StringIO, TextIOWrapper
 from importlib import import_module
 from hashlib import sha256
-from functools import cache, cached_property, partial
+from functools import cache, cached_property, partial, wraps
 from threading import Event, Lock, RLock, Thread
 from time import monotonic
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, Never, Protocol, cast, final, overload, override
+from typing import TYPE_CHECKING, Concatenate, Literal, Never, Protocol, cast, final, overload, override
 from uuid import uuid4
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -55,12 +55,13 @@ from scripts.message import session_records, session_send
 from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, remote, shutdown_failures, shutdown_record, worker_lifecycle
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents.profile_switch_journal import (
-    NoSourcePane, NoSourceSettings,
+    NoSourceSettings,
     NoProfileRollbackFence as NoProfileRollbackFence,
     ProfileSwitchJournal as ProfileSwitchJournal,
     ProfileSwitchStep as ProfileSwitchStep,
     legacy_destination_owner, saved_switch_pane, settings_from_profile,
 )
+from scripts.agents.profile_switch_pane import NoSourcePane, ProfileSwitchPane
 from scripts.herdr import launch_records, pane_launch
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
@@ -88,7 +89,7 @@ from scripts.agents.stop_results import shutdown_state_root
 
 if TYPE_CHECKING:
     from scripts.agents.shutdown_failures import RestartFailureNotice
-    from scripts.agents.restart import ProfileSwitchLaunch, ProfileSwitchPane, ProfileWorkState, StopReadArguments, StopTargetArguments
+    from scripts.agents.restart import ProfileSwitchLaunch, ProfileWorkState, StopReadArguments, StopTargetArguments
     from scripts.herdr import worker_panes
     from scripts.notify.push_texts import RenderedPush
     from scripts.production import unit_lookup, worker
@@ -144,8 +145,6 @@ class RecordedDirectorOpening(code_mode.PendingDirectorOpening):
 
 
 def pending_director_opening(row: StaffRow) -> code_mode.PendingDirectorOpening | code_mode.DirectorOpeningDelivery:
-    if not isinstance(row.code_mode, staff.CodeMode):
-        return code_mode.DirectorOpeningDelivery.COMPLETE
     path = _director_opening_path(row)
     try:
         fields = pane_reader.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), str(path))
@@ -204,8 +203,9 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
     """Bind the new session before sending its role opening."""
     if base_kind(row.kind) == "unit":
         opening = _unit_takeover_opening(row, record, folder)
-    elif base_kind(row.kind) == "showrunner" and isinstance(row.doc, staff.LiveDoc):
-        opening = f"/showrunner:produce {row.doc.path} resume"
+    elif base_kind(row.kind) == "showrunner":
+        opening = (f"/showrunner:produce {row.doc.path} resume" if isinstance(row.doc, staff.LiveDoc) else
+                   f"You are the {row.name} showrunner. Read ~/.claude/commands/showrunner/produce.md.")
     else:
         raise ValueError(f"{row.name}: the staff row has no director opening")
     run = str(row.run.path) if isinstance(row.run, staff.OpenRun) else "none"
@@ -1063,7 +1063,7 @@ _RESUME_PROCESS_UNPROVED = ResumeProcessUnproved()
 class MoveResume:
     source_account: str
     process: sessions.LiveSessionProcess | ResumeProcessUnproved = _RESUME_PROCESS_UNPROVED
-    checked_pending_takeover: bool = False
+    checked_takeover: bool = False
     defer_worker_restore: bool = False
     group_claim: moves.MemberMoveClaim | moves.NoAdmittedMemberMove = moves.NoAdmittedMemberMove.NONE
     attempt: MoveStopAttempt | None = None
@@ -1823,6 +1823,22 @@ def _recover_deferred_profile_switch(row: StaffRow, previous_operation: str, req
     previous_path.unlink(missing_ok=True)
 
 
+def _with_task_lock[**P, R](function: Callable[Concatenate[StaffRow, P], R]
+                            ) -> Callable[Concatenate[StaffRow, P], R | ProfileSwitchPending]:
+    """Keep the dispatch and the end-of-turn hook of a worker out of its switch."""
+    @wraps(function)
+    def locked(row: StaffRow, *args: P.args, **kwargs: P.kwargs) -> R | ProfileSwitchPending:
+        from scripts.agents import worker_switch
+        from scripts.herdr import worker_panes
+
+        with worker_switch.task_lock(row) as lock:
+            if isinstance(lock, worker_panes.Kept):
+                return ProfileSwitchPending(f"{row.name}: {lock.blocker}")
+            return function(row, *args, **kwargs)
+    return locked
+
+
+@_with_task_lock
 def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_registry.LaunchSettings, account: str,
                    operation: str, revision: str, original: models_registry.LaunchSettings, *,
                    publish_profile: Callable[[], object], verify_profile: Callable[[], None],
@@ -1965,6 +1981,7 @@ def _keep_source_queue(journal: ProfileSwitchJournal) -> ProfileSwitchJournal | 
     return replace(journal, queued=())
 
 
+@_with_task_lock
 def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_registry.LaunchSettings, account: str,
                         operation: str, revision: str, original: models_registry.LaunchSettings, *,
                         publish_profile: Callable[[], object], verify_profile: Callable[[], None],
@@ -1999,7 +2016,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
         if is_test_kind(row.kind):
             _ = moves.test_member_account(group, requested=account)
         launch = restart.prepare_profile_switch(row, record, settings, account, operation, configuration=configuration,
-                                                mode=journal.source_mode)
+                                                mode=restart.destination_code_mode(row, journal.source_mode))
         if journal.needs_preflight and not preflight_checked:
             preflight_profile_switch((row.id,))
         if journal.step is ProfileSwitchStep.ADMITTED:
@@ -2011,7 +2028,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             if not isinstance(source.ownership, staff.RecordedOwnership):
                 observed = herdr.read_conversation(source.current_session, before)
                 stopped_source = (isinstance(observed, herdr.StoppedConversation) and row.kind in staff.LIVE_SWITCH_KINDS
-                                  and (isinstance(source.paused, staff.Paused) or source.kind == "producer"))
+                                  and (isinstance(source.paused, staff.Paused) or source.kind in ("producer", "worker")))
                 if not stopped_source and (not isinstance(observed, herdr.LiveConversation) or observed.kind != before):
                     return ProfileSwitchPending("the current owner has no native proof")
         # A refused admission leaves the row in its old form.
@@ -2107,16 +2124,13 @@ def _reserve_profile_destination(launch: ProfileSwitchLaunch, client: herdr.Herd
     marked = replace(launch, title=f"{launch.title} {journal.launch_marker}")
     saved_pane = None if opening else restart.find_open_profile_switch_pane(client, marked.title)
     if saved_pane is None:
-        pane = restart.profile_switch_pane(marked, client)
-        saved_pane = restart.ProfileSwitchPane(client.session, pane, client.command_terminal(pane))
+        saved_pane = restart.open_profile_switch_pane(marked, client, journal.source_pane)
     journal = replace(journal, pane=saved_pane.pane, terminal_id=saved_pane.terminal)
     journal.save(path)
     return journal
 
 
 def _profile_source_pane(source: StaffRow, record: StaffSnapshot) -> ProfileSwitchPane | NoSourcePane:
-    from scripts.agents.restart import ProfileSwitchPane
-
     try:
         client = herdr.Herdr(herdr.shared_session())
         panes = client.listed("pane")
@@ -2137,8 +2151,6 @@ def _profile_source_pane(source: StaffRow, record: StaffSnapshot) -> ProfileSwit
 
 def _finish_profile_panes(journal: ProfileSwitchJournal) -> None:
     """Name the current pane and close only the previous terminals."""
-    from scripts.agents.restart import ProfileSwitchPane
-
     member = journal.source.id
     try:
         client = herdr.Herdr(herdr.shared_session())
@@ -2182,12 +2194,13 @@ def _finish_profile_panes(journal: ProfileSwitchJournal) -> None:
             print(f"anomaly: {member}: cannot finish cleanup of {target.pane}: {error}", file=sys.stderr)
 
 
+@_with_task_lock
 def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow, original: models_registry.LaunchSettings,
                           operation: str, path: Path, journal: ProfileSwitchJournal, claim: moves.MemberMoveClaim,
                           launch: ProfileSwitchLaunch, work: ProfileWorkState, restore_profile: Callable[[], None], *,
                           retain_claim: bool) -> ProfileSwitchResult:
     """Start the destination after export and confirm its continuation."""
-    from scripts.agents import restart
+    from scripts.agents import restart, worker_switch
     from scripts.direct import phase_reservation
     from scripts.production import worker_admission
 
@@ -2216,6 +2229,8 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
             return ProfileSwitchPending("the member owner changed before destination start")
         if moves.read_member_move_claims(row.id).admitted != claim:
             return ProfileSwitchPending("the profile move claim changed before destination start")
+        if fenced_generation and base_kind(row.kind) == "worker":
+            worker_switch.settle_finished_task(current, Path(work["run"]), staff.authority_snapshot())
         client = herdr.Herdr(herdr.shared_session())
         journal = _reserve_profile_destination(launch, client, path, journal)
 
@@ -2375,8 +2390,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     if not journal.rollback_pane:
         reserved = restart.find_open_profile_switch_pane(client, launch.title)
         if reserved is None:
-            pane = restart.profile_switch_pane(launch, client)
-            reserved = restart.ProfileSwitchPane(client.session, pane, client.command_terminal(pane))
+            reserved = restart.open_profile_switch_pane(launch, client, journal.source_pane)
         journal = replace(journal, rollback_pane=reserved.pane, rollback_owner=expected,
                           rollback_herdr_session=reserved.session, rollback_terminal=reserved.terminal)
         journal.save(path)
@@ -3991,7 +4005,9 @@ def _open_profile_move(row: StaffRow, entry: pane_record.PaneLaunch | None) -> O
         configured = member_launch.configured_launch(row.id)
         settings = settings_from_profile(member["profile"], configured.service_tier)
         if isinstance(claimed, NoOpenProfileMove):
-            if (member["status"] != "scheduled" or profile_switch_is_terminal(row, operation)
+            from scripts.agents import worker_switch
+
+            if (worker_switch.saves_setting_only(row, staff.authority_snapshot()) or member["status"] != "scheduled" or profile_switch_is_terminal(row, operation)
                     or configured.account.tool != settings.kind or _producer_current_kind(row, entry) == settings.kind):
                 return NoOpenProfileMove.CURRENT
             request = moves.MemberMoveRequest(operation, member["revision"], configured.account.label,
@@ -4008,6 +4024,18 @@ def _open_profile_move(row: StaffRow, entry: pane_record.PaneLaunch | None) -> O
                                partial(replace_model_row, key, published, previous),
                                pin_account=bool(saved.request_target()[1].account), submission=saved)
     return NoOpenProfileMove.CURRENT
+
+
+def resume_worker_program(row: StaffRow, record: StaffSnapshot,
+                          hold: worker_panes.WorkerLockHold) -> ResumeResult | NoOpenProfileMove:
+    """Finish the saved program change of a stopped worker that has an open task."""
+    from scripts.agents import worker_switch
+
+    move = _open_profile_move(row, None)
+    if isinstance(move, NoOpenProfileMove):
+        return move
+    with worker_switch.use_task_lock(hold):
+        return _resume_profile_switch(row, record, move, to="", began=monotonic())
 
 
 def _open_producer_switch(row: StaffRow) -> moves.MemberMoveRequest | NoOpenProfileMove:
@@ -4154,13 +4182,9 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
     with moves.time_step(moves.MoveStep.RESUME_SETUP):
         identity = row.current_session
         switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
-        if (isinstance(_move_resume.get(), ResumeOutsideMove) and kind == "claude"
-                and isinstance(row.code_mode, staff.CodeMode) and not pending):
+        if kind == "claude" and not pending:
             home = pane_launch.config_home(entry, record=record) if entry is not None else row.home
-            reading = code_mode.switch_for(row, home)
-            if isinstance(reading, code_mode.TranscriptUnavailable):
-                return ResumeFailed(identity, " ".join(reading.reason.splitlines()))
-            switch = reading
+            switch = code_mode.switch_for(row, home)
         replacing = isinstance(switch, code_mode.CodeModeSwitch) or pending
         if entry is not None and not replacing and not _enrolled_showrunner_worker(row, record):
             return ResumeInPane.CURRENT
@@ -4175,7 +4199,7 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
         start_row = partial(start_row, opening=herdr.OpeningPrompt(notice))
     if isinstance(switch, code_mode.CodeModeSwitch):
         start_row = partial(start_row, source_switch=switch)
-    if pending and isinstance(move, MoveResume):
+    if replacing and isinstance(move, MoveResume):
         takeover_mode = (restart.PendingTakeoverMode.LIVE_REPLACEMENT_ONLY if same_pane_continuation
                          else restart.PendingTakeoverMode.ACCOUNT_MOVE)
         start_row = partial(start_row, success_report=restart.RestartSuccessReport.CALLER, takeover_mode=takeover_mode)
@@ -4185,7 +4209,7 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
                          worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
     else:
         pane = start_row(row, record, client, target_account=to)
-    if replacing or (isinstance(row.code_mode, staff.CodeMode) and isinstance(move, MoveResume)):
+    if replacing:
         current = staff.by_id(row.id)
         if current is None:
             return ResumeFailed(identity, f"{row.name}: the new session binding is unavailable")
@@ -4193,7 +4217,7 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
     result = running_on_account(identity, pane, kind=kind)
     if isinstance(result, ClaudeUp):
         if isinstance(move, MoveResume):
-            move.checked_pending_takeover = pending
+            move.checked_takeover = replacing
         return replace(result, elapsed_seconds=monotonic() - began, start_state=ClaudeStartState.STARTED)
     return ResumeFailed(identity, "session did not start") if isinstance(result, sessions.SessionNotLive) else result
 
@@ -5457,7 +5481,7 @@ def _resume_move(identity: str, target: str, requester: str, why: str, began: fl
             except Exception as error:
                 result = ResumeFailed(identity, str(error))
             if isinstance(result, ClaudeUp):
-                if move.checked_pending_takeover and result.account != target:
+                if move.checked_takeover and result.account != target:
                     reason = (f"The director session {result.session_id} runs on {result.account}. "
                               + f"The requested account is {target}.")
                     return MoveTargetNotReached(identity, reason, result.account)
@@ -6376,7 +6400,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             try:
                 if isinstance(batch.intent, moves.SelectedGroupMove) and isinstance(batch.progress, MoveBatchProgress):
                     accounts.register_group_batch(batch.intent.group, batch.progress.record.progress)
-                caller = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+                caller = staff.lead_identity(record=record)
                 caller_row = record.by_current_session(caller) if caller else None
                 caller_selected = any(member.reference == caller or (caller_row is not None and member.reference == caller_row.id)
                                       for member in members.values())
@@ -7042,10 +7066,10 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                 _write_move_progress(batch, session, results[session])
                 continue
             locks[session] = row
-        caller = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        caller = staff.lead_identity()
         force_child = _detached_moves.get()
         if (batch.user_command or batch.transfer_held) and held and (
-                force_child or any(row.identity == caller for row in (*locks.values(), *held.values()))):
+                force_child or caller and any(row.identity == caller for row in (*locks.values(), *held.values()))):
             chosen = {session: row.identity for session, row in locks.items()}
             chosen.update((session, row.identity) for session, row in held.items())
             handoff(chosen, target)
@@ -8173,7 +8197,8 @@ def main(argv: list[str] | None = None) -> int:
             retry.error("native_session must not be empty")
         return _pending_move_command(command, cast(str, args.id), native_session or "")
     # Even a directly invoked batch must not hand itself off a second time.
-    _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+    for caller in _CALLER_IDS:
+        _ = os.environ.pop(caller, None)
     if cast(str, args.command) == "stay":
         identity = cast(str, args.session)
         account = cast(str, args.account)

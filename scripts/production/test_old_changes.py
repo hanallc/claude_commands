@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from scripts.production import change_review, list_destination, list_records, old_changes, producer_names, staff, the_list
+from scripts.production import change_review, list_destination, list_records, list_settings, old_changes, producer_names, staff, the_list
 from scripts.review_links import list_page
 
 
@@ -168,6 +168,20 @@ class PlannedTest(unittest.TestCase):
 
 
 class WriteRowsTest(unittest.TestCase):
+    def test_moved_command_leaves_the_table(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            table = root / f"{change_review.PREFIX}sdlc.md"
+            _ = table.write_text("Original table.")
+            list_settings.write_routes(root, {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+            with (mock.patch.object(staff, "list_keeper_id", return_value=staff.StaffId("keeper")),
+                  mock.patch.object(list_records, "folder", return_value=root),
+                  mock.patch.object(change_review, "lists_directory", return_value=root)):
+                for write in (False, True):
+                    report = old_changes.run(root, old_changes.ListNames({}, "sdlc"), write=write, examples=1)
+                    self.assertEqual(report, ["Changes are on the List now, so this command wrote nothing."])
+                    self.assertEqual(table.read_text(), "Original table.")
+
     def test_the_rehearsal_writes_closed_rows_to_the_copy_only(self) -> None:
         with tempfile.TemporaryDirectory() as lists, tempfile.TemporaryDirectory() as copies:
             path = Path(lists) / f"{change_review.PREFIX}sdlc.md"

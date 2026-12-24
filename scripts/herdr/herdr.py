@@ -600,8 +600,8 @@ class TranscriptCursor:
             if accept_queue and queued_prompt(row, self.transcript.session_id, text):
                 return PromptSubmitted(at)
             if row.get("type") == "user" and not row.get("isMeta", False):
-                recorded = _turn_text(row)
-                matches = text == recorded if exact else _prompt_matches(text, recorded)
+                recorded = turn_text(row)
+                matches = text == recorded if exact else prompt_matches(text, recorded)
                 if matches:
                     return PromptSubmitted(at)
         return PromptNotSubmitted("no matching non-meta user turn after launch")
@@ -617,7 +617,7 @@ class TranscriptCursor:
             return 0
         rejected = re.compile(rf"Unknown command: {re.escape(command)}(?![\w:-])")
         return sum(1 for _, row in self.read_turns()
-                   if row.get("type") == "system" and rejected.match(_turn_text(row)))
+                   if row.get("type") == "system" and rejected.match(turn_text(row)))
 
 
 def _add_transcript_cursors(readers: dict[str, TranscriptCursor], reference: TranscriptCursor, ids: Iterable[str]) -> None:
@@ -630,7 +630,7 @@ def _slash_command(text: str) -> str:
     return text.split(maxsplit=1)[0] if text.startswith("/") and len(text) > 1 else ""
 
 
-def _turn_text(row: dict[str, object]) -> str:
+def turn_text(row: dict[str, object]) -> str:
     message = row.get("message", row)
     if not isinstance(message, dict):
         return ""
@@ -649,7 +649,7 @@ def _turn_text(row: dict[str, object]) -> str:
     return ""
 
 
-def _prompt_matches(text: str, recorded_text: str) -> bool:
+def prompt_matches(text: str, recorded_text: str) -> bool:
     if text in recorded_text:
         return True
     if text.startswith("/"):
@@ -6443,6 +6443,19 @@ def launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane |
         return launched
 
 
+def open_split(client: Herdr, destination: SplitPane, directory: Path, environment: dict[str, str]) -> str:
+    """Open an empty shell beside another pane."""
+    if not 0 < destination.ratio < 1 or destination.direction not in {"right", "down"}:
+        print(f"herdr {client.session}: split direction or ratio adjusted to backend limits", file=sys.stderr)
+    options = ["pane", "split", destination.of_pane, "--direction",
+               destination.direction if destination.direction in {"right", "down"} else "right",
+               "--ratio", str(min(0.99, max(0.01, destination.ratio))), "--cwd", str(directory), "--no-focus"]
+    for key, value in _pane_environment(environment).items():
+        options.extend(["--env", f"{key}={value}"])
+    split = pane_reader.json_object(client.result(*options).get("pane"), "herdr split pane")
+    return pane_reader.json_text(split.get("pane_id"), "herdr split pane id")
+
+
 def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane | ExistingPane, prepared: PreparedAgentEnvironment,
                            kind: str, agent_arguments: list[str], opening: OpeningPrompt | NoOpeningPrompt,
                            timeout_ms: int, *, agent: str, reported_unknown: str,
@@ -6541,15 +6554,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 open_tab(name, destination.space, destination.title, str(prepared.directory), prepared.env,
                          **member_argument))
     elif isinstance(destination, SplitPane):
-        if not 0 < destination.ratio < 1 or destination.direction not in {"right", "down"}:
-            print(f"herdr {name}: split direction or ratio adjusted to backend limits", file=sys.stderr)
-        options = ["pane", "split", destination.of_pane, "--direction",
-                   destination.direction if destination.direction in {"right", "down"} else "right",
-                   "--ratio", str(min(0.99, max(0.01, destination.ratio))), "--cwd", str(prepared.directory), "--no-focus"]
-        for key, value in _pane_environment(prepared.env).items():
-            options.extend(["--env", f"{key}={value}"])
-        result = client.result(*options)
-        pane = pane_reader.json_text(pane_reader.json_object(result.get("pane"), "herdr split pane").get("pane_id"), "herdr split pane id")
+        pane = open_split(client, destination, prepared.directory, prepared.env)
     elif isinstance(destination, (ProfileSwitchPaneLaunch, ScopedRestartPane)):
         pane, terminal = destination.pane, destination.terminal
     else:

@@ -68,7 +68,7 @@ from scripts.build_queue import approved_moves, cloud_progress, limits_view, pla
 from scripts.build_targets import build_targets, gate_targets, targets
 from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
-from scripts.build_queue import admission_alerts, aws_bill_categories
+from scripts.build_queue import aws_bill_categories
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
@@ -733,7 +733,10 @@ def hana_command_machine_kind(constraints: placement.PlacementConstraints) -> Aw
 
 class RunningMachineFields(TypedDict):
     machine_name: NotRequired[str]
+    machine_place: NotRequired[str]
     machine_kind: NotRequired[AwsMachineKind]
+    # The AWS region from the launch record or the run's report.
+    aws_region: NotRequired[str]
     launch: NotRequired[RunningLaunch]
     spot_price: NotRequired[RunningSpotPrice]
     trial_wait: NotRequired[RunningTrialWait]
@@ -755,8 +758,6 @@ class RowQueueNotes(CallNotes):
     approved_move: NotRequired[ApprovedMoveNote]
     ci_label: NotRequired[str]
     runs_on: NotRequired[str]
-    # The AWS region of a run on an AWS machine, as the box reported it.
-    aws_region: NotRequired[str]
     because: NotRequired[str]
     mac_text: NotRequired[str]
     targets: NotRequired[list[str]]
@@ -784,6 +785,19 @@ class PageOwnerLabels(TypedDict):
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
 EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
+
+
+def local_machine_places(registry: conf.ConfigRead) -> dict[str, str]:
+    """Read the places to show for local machines in the Running table."""
+    places: dict[str, str] = {}
+    for target in (LOCAL_TARGET, MAC_TARGET):
+        try:
+            place = registry.value(f"place.{target}", str, default="", allow_blank=True)
+        except conf.Unusable:
+            continue
+        if place:
+            places[target] = place
+    return places
 
 
 @dataclass(frozen=True)
@@ -1236,6 +1250,7 @@ class RunningAwsPrices:
         fields: RunningMachineFields = {"machine_name": size} if size else {}
         if not region:
             return fields
+        fields["aws_region"] = region
         fields["launch"] = self.launch_timing(region, instance, launch.get("launched_at"))
         rate = self.zone_prices(directory).get((region, size, zone))
         if rate is not None:
@@ -2533,6 +2548,8 @@ def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, 
     """The Now line of the hover: the real state of the group and its cause (nate via the producer, Dec 12, List 2696)."""
     if running:
         return _merge_run_words(view)
+    if land_queue.killed(group.group_id):
+        return land_queue.KILLED_WORDS
     if group.hold is not None:
         return f"held, because {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
     if (stop := line.stops.get(group.group_id)) is not None:
@@ -2613,20 +2630,20 @@ class _LandMatch(Enum):
 type _LandGroups = dict[tuple[int, str], MergeGroup | _LandMatch]
 
 
-def _process_land_group(processes: Mapping[int, gate.ProcessIdentity], lands: _LandGroups,
-                        pid: int, start: str) -> MergeGroup | _LandMatch:
+def _process_land(processes: Mapping[int, gate.ProcessIdentity], lands: _LandGroups,
+                  pid: int, start: str) -> tuple[int, str] | None:
+    """Find the merge run at or above the process."""
     process = processes.get(pid)
     if process is None or (start and process.start != start):
-        return _LandMatch.NO_RECORD
+        return None
     seen: set[int] = set()
     while process is not None and pid not in seen:
-        match = lands.get((pid, process.start), _LandMatch.NO_RECORD)
-        if match is not _LandMatch.NO_RECORD:
-            return match
+        if (pid, process.start) in lands:
+            return pid, process.start
         seen.add(pid)
         pid = process.parent
         process = processes.get(pid)
-    return _LandMatch.NO_RECORD
+    return None
 
 
 def _land_queue_views(merge_archive: MergeArchive, members: FeedStaff) -> tuple[_LandGroups, list[WaitRow], dict[str, _MergeOutcomes]]:
@@ -5681,39 +5698,61 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
 
     processes: dict[int, gate.ProcessIdentity] | None = None
     land_groups, land_waits, finished_merge_groups = _land_queue_views(merge_archive or MergeArchive(), members)
-    has_running_group = any(not isinstance(group, _LandMatch) for group in land_groups.values())
 
     @lru_cache(maxsize=None)
-    def merge_fields(pid: int | admission_records.PidNotRecorded, start: str = "") -> _MergeGroupFields:
+    def merge_run(pid: int | admission_records.PidNotRecorded, start: str = "") -> tuple[int, str] | None:
         nonlocal processes
-        if not isinstance(pid, int) or not has_running_group:
-            return {}
+        if not isinstance(pid, int) or not land_groups:
+            return None
         if processes is None:
             try:
                 processes = gate.process_table(PROC)
             except OSError:
                 processes = {}
-        view = _process_land_group(processes, land_groups, pid, start)
-        return {} if isinstance(view, _LandMatch) else {"merge_group": view}
+        return _process_land(processes, land_groups, pid, start)
+
+    def merge_fields(pid: int | admission_records.PidNotRecorded, start: str = "") -> _MergeGroupFields:
+        land = merge_run(pid, start)
+        if land is None or isinstance(view := land_groups[land], _LandMatch):
+            return {}
+        return {"merge_group": view}
+
+    def step_process(step: admission_records.RunningStep | admission_records.WaitingStep,
+                     ) -> tuple[int | admission_records.PidNotRecorded, str]:
+        if isinstance(step, admission_records.RunningStep) and isinstance(step.owner_run, LiveBuildRun):
+            return step.owner_run.pid, step.owner_run.start_time
+        if isinstance(step.run, LiveBuildRun):
+            return step.run.pid, step.run.start_time
+        return step.pid, process_starts.get(step.pid, "") if isinstance(step.pid, int) else ""
 
     def step_merge_fields(step: admission_records.RunningStep | admission_records.WaitingStep) -> _MergeGroupFields:
-        if isinstance(step, admission_records.RunningStep) and isinstance(step.owner_run, LiveBuildRun):
-            return merge_fields(step.owner_run.pid, step.owner_run.start_time)
-        if isinstance(step.run, LiveBuildRun):
-            return merge_fields(step.run.pid, step.run.start_time)
-        return merge_fields(step.pid, process_starts.get(step.pid, "") if isinstance(step.pid, int) else "")
+        return merge_fields(*step_process(step))
+
+    def merge_kill_reference(pid: int | admission_records.PidNotRecorded, start: str) -> str:
+        """Each part of a merge test has the one Kill of its merge run."""
+        land = merge_run(pid, start)
+        return kill_action.MergeTestCandidate(*land, held_id="").reference if land is not None else ""
+
+    def shared_kill_reference(step: admission_records.RunningStep) -> str:
+        """The Kill of the merge test or of the GitHub run that owns the row."""
+        if reference := merge_kill_reference(*step_process(step)):
+            return reference
+        run = kill_action.ci_candidate(step)
+        return run.reference if isinstance(run, kill_action.CiRunCandidate) else ""
 
     def running_kill_reference(run: kill_action.KillCandidate, step: admission_records.RunningStep) -> str:
         nonlocal processes
-        if not isinstance(step.verify, admission_records.VerifyCall):
-            return run.reference
+        verify = isinstance(step.verify, admission_records.VerifyCall)
         try:
             if processes is None:
                 processes = gate.process_table(PROC)
-            target = kill_action.queued_target(run, members.members, processes)
+            target = (kill_action.queued_target if verify else kill_action.copies_command_target)(
+                run, members.members, processes)
         except (OSError, ValueError):
             return ""
-        return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
+        if isinstance(target, kill_action.NoStopRoute):
+            return "" if verify else run.reference
+        return target.candidate.reference
 
     def verify_owner_kill_reference(run: LiveBuildRun, session: str) -> str:
         """Use the Verify owner when the step has no local holder."""
@@ -5897,18 +5936,21 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             step_rows[cpu_key] = walk[-1]
         if running is not None:
             stop_candidate = kill_action.candidate(*running, machine, ci=bool(ci_label))
-            if (isinstance(stop_candidate, kill_action.KillCandidate)
+            if reference := shared_kill_reference(running[0]):
+                walk[-1]["kill_ref"] = reference
+            elif (isinstance(stop_candidate, kill_action.KillCandidate)
                     and (reference := running_kill_reference(stop_candidate, running[0]))):
                 walk[-1]["kill_ref"] = reference
             # A test run on natedev stops through its copies.py run, as on AWS (List 1010 row c).
             elif reference := gate_kill_reference(running[0]):
                 walk[-1]["kill_ref"] = reference
-        elif (isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot)
-              and isinstance(held.identity, admission_records.EndedStepFacts)
-              and isinstance(held.identity.staff_id, str)
-              and (reference := verify_owner_kill_reference(
-                  held.run, kill_action.staff_session(members.members, held.identity.staff_id)))):
-            walk[-1]["kill_ref"] = reference
+        elif isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot):
+            reference = merge_kill_reference(held.run.pid, held.run.start_time)
+            if not reference and isinstance(held.identity, admission_records.EndedStepFacts) and isinstance(held.identity.staff_id, str):
+                reference = verify_owner_kill_reference(
+                    held.run, kill_action.staff_session(members.members, held.identity.staff_id))
+            if reference:
+                walk[-1]["kill_ref"] = reference
         if step is None:
             held_run_rows[hold.memory.owner] = walk[-1]
         if program_memory is not None:
@@ -6070,7 +6112,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["assignment_target"] = step.assignment_target or step.assignment_host
                 if remote_row["machine"] == "hana-gpu" or remote_row["assignment_target"] == "hana-gpu":
                     remote_row = {**remote_row, **aws_prices.gpu(step, zone)}
-            if reference := gate_kill_reference(step) or remote_verify_kill_reference(step):
+            if reference := (shared_kill_reference(step) or gate_kill_reference(step)
+                             or remote_verify_kill_reference(step)):
                 remote_row["kill_ref"] = reference
             if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
                     or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
@@ -6343,8 +6386,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    source_folder=source.folder if source is not None else "",
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
-            if (placed is not None and not kill_action.mac_ci(build)
-                    and (reference := remote_verify_kill_reference(placed))):
+            ci_run = kill_action.mac_ci_candidate(build)
+            if isinstance(ci_run, kill_action.CiRunCandidate):
+                mac_row["kill_ref"] = ci_run.reference
+            elif (placed is not None and not kill_action.mac_ci(build)
+                    and (reference := shared_kill_reference(placed) or remote_verify_kill_reference(placed))):
                 mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
             if placed is not None:
@@ -6454,6 +6500,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 cloud_row: CloudRunRow = {**values, "started_at": cloud.started_at or cloud.since,
                                   "run_folder": RunFolderNotReported(),
                                   **aws_prices.legacy(cloud, owner_arguments if isinstance(owner_arguments, list) else ())}
+                if isinstance(cloud.progress, cloud_progress.CloudProgress) and cloud.progress.region:
+                    _ = cloud_row.setdefault("aws_region", cloud.progress.region)
                 work_rows.append(cloud_row)
         work_rows.sort(key=lambda row: row["started_at"])
     visible_waits = limits_view.visible_waits(model, {place: row["name"] for place, row in waiters.items()},
@@ -6511,11 +6559,15 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     providers = gate_targets.caller_gate_registry(registry)
     scalers = {target.name for target in providers if isinstance(target, target_config.ScalerTarget)}
     scalers.add(placement.SCALER_GATE_REASON_LABEL)
+    places = local_machine_places(registry)
+    guests = {target.name for target in providers if target_config.is_gate_guest(target)}
     for running_row in work_rows:
         if "key" not in running_row:
             running_row["key"] = step_key(running_row)
         if shown_in_running_table(running_row):
             host_label = running_row.get("machine") or LOCAL_TARGET
+            if place := places.get(MAC_TARGET if host_label in guests else host_label):
+                running_row["machine_place"] = place
             if (running_row.get("kind") == "cloud" or running_row.get("scaler_run")
                     or any(name in scalers or is_box_target(name)
                            for name in (host_label, running_row.get("assignment_target") or ""))):
@@ -6638,24 +6690,6 @@ def notify_unplaced_mac_runs(reading: queue_view.MacBuildReading, notified: set[
         notified.update((run.pid, run.started_at) for run in new_runs)
 
 
-def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
-    """Report each Mac script without a named source through the shared ledger."""
-    if reading.error:
-        return
-    for build in reading.builds:
-        script = build.script_source
-        if script is None:
-            continue
-        source = admission_alerts.SourceLocation(build.repository, build.folder)
-        command = admission_alerts.source_command_text(build.command)
-        process = f"{build.pid} {admission_alerts.source_observed_program(build.command)}"
-        parent = f"{script.parent_pid} {admission_alerts.source_observed_program(script.parent_command)}"
-        message = admission_alerts.source_refusal_message(source, observed_at=reading.read_at, machine="mac",
-            command=command, process=process, parent=parent)
-        admission_alerts.start_source_refusal_alert(
-            admission_state.SourceAlert(source.alert_key("", script.program), message))
-
-
 def refresh_aws_costs(instant: int, previous: aws_costs.AwsCosts | None) -> aws_costs.AwsCosts:
     try:
         return aws_bill_categories.read_report(instant)
@@ -6669,7 +6703,6 @@ def check_mac_builds(notified: set[tuple[int, float]]) -> None:
     queue_view.refresh_mac_builds()
     mac_reading = queue_view.read_mac_builds()
     notify_unplaced_mac_runs(mac_reading, notified)
-    notify_mac_script_sources(mac_reading)
 
 
 def wait_for_viewer(configuration: FeedConfiguration) -> None:

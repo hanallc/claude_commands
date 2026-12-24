@@ -372,6 +372,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         super().__init__(methodName)
         self.save_alerts: list[str] = []
         self.review_posts: HandlerCalls = HandlerCalls()
+        self.change_posts: HandlerCalls = HandlerCalls()
         self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
         self.go_posts: HandlerCalls = HandlerCalls()
@@ -389,6 +390,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         """Finish each write that can reach the state folders, so none reaches the live folders after the test."""
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
         self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
+        self.assertTrue(self.change_posts.wait_until_none_run(), "A POST of a change or question page did not finish.")
         self.assertTrue(self.list_posts.wait_until_none_run(), "A List POST did not finish.")
         self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
         self.assertTrue(self.go_posts.wait_until_none_run(), "A Go POST did not finish.")
@@ -500,6 +502,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         # Handler threads and held sends can outlive the test body. They finish before the state folders are restored.
         self.addCleanup(self.finish_background_writes)
         review_posts = self.review_posts
+        change_posts = self.change_posts
         list_posts = self.list_posts
         new_item_posts = self.new_item_posts
         go_posts = self.go_posts
@@ -538,6 +541,12 @@ class ReviewLinksServerFixture(unittest.TestCase):
                                hold_admission: bool = False) -> None:
                 with review_posts.running():
                     super().review_refusal(status, reason, error, fields, attempt, hold_id, hold_admission=hold_admission)
+
+            @override
+            def browser_answer(self, browser: change_browser.ReviewBrowser) -> None:
+                # The handler sends the message after its reply.
+                with change_posts.running():
+                    super().browser_answer(browser)
 
             @override
             def list_post(self, received: bytes | None = None) -> None:
@@ -2303,8 +2312,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
             connection.request("POST", path, body, {**sent, **(headers or {})})
             response = connection.getresponse()
             content = response.read()
-            if review_post and wait_for_delivery:
-                self.assertTrue(self.review_posts.wait_until_none_run())
+            if wait_for_delivery:
+                posts = self.review_posts if review_post else self.change_posts
+                self.assertTrue(posts.wait_until_none_run())
             return response.status, content
         finally:
             connection.close()
@@ -3147,6 +3157,8 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
               patch.object(serve, "builds_operator", return_value=True),
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(time, "time", return_value=1000) as clock):
             if read_before_expiry:
                 self.assertEqual(json.loads(self.request(kill_action.PATH).body)["results"], [saved])

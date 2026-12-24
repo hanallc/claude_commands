@@ -951,8 +951,8 @@ class MacActivityShellTests(unittest.TestCase):
             self.assertTrue(mac_test.mac_activity_script().startswith(marker))
             observation = offload.leftover_check_script(HANA, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=root)
             self.assertTrue(observation.startswith(marker))
-        self.assertEqual(selector.call_args_list, [mock.call(HANA, "mac", 1, mirror_root=None),
-            mock.call(offload_folder_record.ALL_MIRRORS), mock.call(HANA, "mac", 1, mirror_root=root)])
+        self.assertEqual(selector.call_args_list, [mock.call(HANA, "mac", mirror_root=None),
+            mock.call(offload_folder_record.ALL_MIRRORS), mock.call(HANA, "mac", mirror_root=root)])
 
     def run_selector(
         self, shell: list[str], scope: offload_folder_record.MirrorScope, responses: dict[str, tuple[int, str]],

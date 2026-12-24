@@ -9,6 +9,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from scripts.agents.profile_switch_pane import NoSourcePane, ProfileSwitchPane
 from scripts.herdr import pane_reader, herdr
 from scripts.lib import models_registry
 from scripts.lib.atomic_file import write_text_atomic
@@ -19,7 +20,6 @@ from scripts.production.staff import StaffRow
 
 if TYPE_CHECKING:
     from scripts.accounts.moves import PreviewProfile
-    from scripts.agents.restart import ProfileSwitchPane
     from scripts.message.switch_queue import QueuedInput
 
 
@@ -33,10 +33,6 @@ class ProfileSwitchStep(Enum):
     WORK_CONFIRMED = "work confirmed"
     ROLLBACK_RESERVED = "rollback reserved"
     ROLLED_BACK = "rolled back"
-
-
-class NoSourcePane(Enum):
-    UNSAVED = "unsaved"
 
 
 class NoSourceSettings(Enum):
@@ -110,8 +106,6 @@ class ProfileSwitchJournal:
             raise ValueError("unsupported profile switch journal version")
         source_pane: ProfileSwitchPane | NoSourcePane = NoSourcePane.UNSAVED
         if "source_pane" in fields:
-            from scripts.agents.restart import ProfileSwitchPane
-
             location = pane_reader.json_object(fields["source_pane"], "profile switch source pane")
             source_pane = ProfileSwitchPane(pane_reader.json_text(location.get("session"), "source session"),
                                             pane_reader.json_text(location.get("pane"), "source pane"),
@@ -186,13 +180,11 @@ def legacy_destination_owner(journal: ProfileSwitchJournal, current: StaffRow, f
 
 def saved_switch_pane(journal: ProfileSwitchJournal, current: StaffRow, family: staff.NativeFamily, *,
                       legacy_client: herdr.Herdr | None = None) -> ProfileSwitchPane:
-    from scripts.agents import restart
-
     if journal.version and journal.pane and journal.herdr_session and journal.terminal_id:
-        return restart.ProfileSwitchPane(journal.herdr_session, journal.pane, journal.terminal_id)
+        return ProfileSwitchPane(journal.herdr_session, journal.pane, journal.terminal_id)
     if (journal.version or legacy_client is None or not journal.pane
             or not legacy_destination_owner(journal, current, family)):
         raise ValueError("the switch has no proved destination pane")
-    pane = restart.ProfileSwitchPane(legacy_client.session, journal.pane, legacy_client.command_terminal(journal.pane))
+    pane = ProfileSwitchPane(legacy_client.session, journal.pane, legacy_client.command_terminal(journal.pane))
     _ = pane.observe(legacy_client, family, native=journal.destination)
     return pane

@@ -785,6 +785,16 @@ class NewItemTests(ServerFixture):
         self.assertEqual(HeldConnection.requests, [("POST", review_page.NEW_ITEM_PATH), ("GET", held), ("GET", held)])
         self.assertIn("waits for the result", shown.getvalue())
 
+    def test_the_mac_forwards_a_codex_filer_as_a_codex_thread(self) -> None:
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "mac-thread", "CLAUDE_CODE_SESSION_ID": ""}),
+              mock.patch.object(new_item, "_filing_words", return_value=new_item_dialog.FilingWords.FILER),
+              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess(
+                  [], 0, "", "")) as ssh, redirect_stdout(io.StringIO())):
+            self.assertEqual(new_item.main(["bug", "models", "Fix the chart.", "Today."]), 0)
+        forwarded = shlex.split(cast(str, ssh.call_args.args[0]))
+        self.assertEqual(forwarded[:3], ["env", "CODEX_THREAD_ID=mac-thread", "CLAUDE_CODE_SESSION_ID="])
+
     def test_a_held_post_with_no_later_answer_has_an_unknown_result(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
         ids: list[object] = []
@@ -881,7 +891,7 @@ class NewItemTests(ServerFixture):
         local.assert_called_once_with(session)
         authority.assert_not_called()
         self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
-            "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
+            "env", f"CODEX_THREAD_ID={session}", "CLAUDE_CODE_SESSION_ID=",
             "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
 
     def test_mac_forwards_an_unnamed_live_caller_without_an_extra_process(self) -> None:
@@ -906,7 +916,7 @@ class NewItemTests(ServerFixture):
         authority.assert_not_called()
         self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("Remote output.\n", "Remote diagnostic.\n"))
         self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
-            "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
+            "env", f"CODEX_THREAD_ID={session}", "CLAUDE_CODE_SESSION_ID=",
             "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
 
     def test_mac_codex_caller_without_pane_metadata_forwards_the_recorded_owner(self) -> None:
@@ -2410,6 +2420,7 @@ function storedRecipient(id) {
                                 self.assertEqual(new_item.main(arguments), new_item.Outcome.FAILED, errors.getvalue())
                                 server.finish_new_item_posts()
                             self.assertIn(new_item.SAVE_REPEATS, errors.getvalue())
+                            self.assertIn("Run the same command again later to read the List number", errors.getvalue())
                             self.assertTrue(draft.is_file())
                             self.assertEqual(len(the_list.records(morty.id)), number - 1)
                             hold, = server.server.send_holds.open_saves()

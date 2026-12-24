@@ -96,6 +96,7 @@ class PaneMoveFixture(Protocol):
     closed: list[tuple[str, str]]
     launches: list[herdr.ExistingPane | herdr.SplitPane]
     requests: list[tuple[str, list[str], dict[str, str]]]
+    agent_names: list[str]
     stops: list[str]
     outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted
     process_root: Path
@@ -1450,6 +1451,39 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(observed.native_account_problems, ())
         self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), before)
 
+    def test_stopped_members_count_on_the_account_of_their_own_program(self) -> None:
+        from scripts.herdr import pane_launch
+        from scripts.production import session_staff
+
+        for label in ("claude1", "claude2"):
+            self.login_directory(label, label + "@example.invalid")
+        machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
+        codex_home, claude_home = self.home / ".codex1", self.home / ".claude2"
+        runner = replace(fixture_member("showrunner", name="fixture-runner"), home=staff.SessionHome(codex_home))
+        unit = replace(fixture_member("unit", name="fixture-stopped", parent=runner.id), home=staff.SessionHome(codex_home))
+        producer = replace(fixture_member("producer", name="fixture-codex-producer"), home=staff.SessionHome(codex_home))
+        claude = replace(fixture_member("producer", name="fixture-claude-producer"), home=staff.SessionHome(claude_home))
+        membership = staff.StaffSnapshot((unit, runner, producer, claude))
+        read_sessions = cast(Callable[[accounts.GroupAccounts], accounts.LocalRoleSessions],
+                             getattr(accounts, "_read_local_role_sessions"))
+        for default in ("claude:opus:high", "codex:gpt-test:high"):
+            registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"roles": {"producer": default}})
+            with (self.subTest(producer_default=default),
+                  patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
+                  patch.object(staff, "local_snapshot", return_value=membership),
+                  patch.object(sessions, "running_sessions", return_value=[]),
+                  patch.object(pane_launch, "record_directory", return_value=self.root / "private-launches"),
+                  patch.object(session_staff, "pane_parents", return_value=()),
+                  patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+                  patch.object(accounts, "_session_counts_machine", return_value=machine),
+                  patch.object(accounts, "_local_codex_processes", return_value={})):
+                observed = read_sessions({"units": "claude1", "showrunners": "claude1", "producers": "claude1"})
+                self.assertEqual(observed.counts, {
+                    (codex_home, "units"): {unit.current_session: "exited"},
+                    (codex_home, "showrunners"): {runner.current_session: "exited"},
+                    (codex_home, "producers"): {producer.current_session: "exited"},
+                    (accounts.account_dir("claude1"), "producers"): {claude.current_session: "exited"}})
+
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_board_and_group_move_share_staff_membership_and_the_live_process_account(self) -> None:
         from scripts.herdr import pane_launch
@@ -1545,7 +1579,7 @@ class AccountsTests(unittest.TestCase):
                 document = cast(accounts.StatusDocument, json.loads(accounts.render_status_json(reading)))
                 rows = {row["label"]: row for row in document["accounts"]}
                 board_role = "producers" if kind == "producer" else group
-                visible_roles = [] if kind == "producer" and family == "codex" else [board_role]
+                visible_roles = [board_role, "producers"] if missing_settings == "live" else [board_role]
                 self.assertEqual(rows["claude4"]["roles"], visible_roles)
                 if state == "paused":
                     self.assertEqual(rows["claude4"]["role_counts"], [{"busy": 0, "paused": 1, "exited": 0, "idle": 0, "total": 1}])
@@ -3797,12 +3831,14 @@ class AccountsTests(unittest.TestCase):
     def test_a_helper_session_keeps_the_folder_of_its_caller(self) -> None:
         self.login_directory("claude2", "main@example.invalid")
         program = str(self.home / ".local/bin/claude")
-        with (session_folder.helper_launch(os.environ) as helper, patch.dict(os.environ, helper, clear=True),
+        with (session_folder.helper_launch(os.environ) as helper,
+              patch.dict(os.environ, {**helper, "CLAUDE_CODE_TMPDIR": helper["TMPDIR"]}, clear=True),
               patch.object(session_folder, "prepare_launch") as claim, patch.object(os, "execvpe") as launch):
             self.assertEqual(self.run_cli("exec", "--probe", "claude2", "-p", "hello"), (0, "", ""))
         claim.assert_not_called()
         self.assertEqual(launch.call_args.args[:2], (program, [program, "-p", "hello"]))
-        self.assertEqual(cast(dict[str, str], launch.call_args.args[2])["TMPDIR"], helper["TMPDIR"])
+        environment = cast(dict[str, str], launch.call_args.args[2])
+        self.assertEqual((environment["TMPDIR"], environment["CLAUDE_CODE_TMPDIR"]), (helper["TMPDIR"], helper["TMPDIR"]))
 
     def test_program_resolver_rejects_missing_and_non_executable_installs(self) -> None:
         program = self.home / ".local/bin/claude"
@@ -9082,6 +9118,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             timeout=120, capture_output=True)
         environment = cast(dict[str, str], probe.call_args.kwargs["env"])
         self.assertEqual(environment[session_folder.HELPER_ENV], "1")
+        self.assertEqual(environment["CLAUDE_CODE_TMPDIR"], environment["TMPDIR"])
         self.assertFalse(Path(environment["TMPDIR"]).exists())
         self.live_reads.assert_called_once_with(accounts.account_dir("claude2"))
         self.assertEqual(usage_store.latest_read_outcome(usage_store.load()["idle@example.invalid"]),
@@ -9214,7 +9251,9 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         usage_store.save([agent_accounts.Report("Claude", email=login,
             usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], now)
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                [], 1, b"Login expired. Please run /login.\n", b"private detail")) as probe:
+                [], 1, b"Failed to authenticate: this login reached its time limit and cannot be renewed. "
+                + b"Run `claude auth login` to sign in again, or use `claude setup-token` and set "
+                + b"CLAUDE_CODE_OAUTH_TOKEN for unattended jobs\n", b"private detail")) as probe:
             lines = refusal_watch.renew_expired_logins(now, False)
         probe.assert_called_once()
         self.assertEqual(lines, ["claude2 login renewal failed: login expired"])

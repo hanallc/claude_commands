@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 from collections.abc import Callable
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -29,7 +30,7 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import list_exchange, list_records, list_settings, queue_order, staff, the_list, unrouted_alert, update_registration
+from scripts.production import change_move, change_review, list_exchange, list_records, list_settings, queue_order, staff, the_list, unrouted_alert, update_registration
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, private_publication_peer
 from scripts.rebuild import need
 from scripts.review_links import (
@@ -174,6 +175,37 @@ class ReceiptTests(ListPageFixture):
                         refusal=refusal, prepare=prepare, pending=pending)
         self.assertEqual(save_receipts.check(list_page.PAGE_PATH, {}, urlencode(fields).encode(), ""), result)
         return result
+
+    def test_moved_browser_receipt_uses_the_request(self) -> None:
+        item, page, status = self.linked_change_records()
+        page = replace(page, rows=("C1",))
+        words = "Which layout?"
+        key = "sdlc/C1"
+        request = send_hold.new_hold_id()
+        with patch.object(change_review, "_commit"):
+            change_review.record_review_log(page.review_list, "C1", "question: " + words, page.production,
+                                            feedback_request_id=request)
+        original = page.review_list.read_bytes()
+        history = change_move.read(key, page.review_list, item, staff.snapshot())
+        change_move.save(MORTY.id, item.id, history, NOW)
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        path = f"/{change_page.CONSOLE_FOLDER}/changes.html"
+        fields = {"row": key, "outcome": "question", "feedback": words}
+
+        def receipt(identity: str) -> save_receipts.Receipt:
+            return save_receipts.decide(status.root, path, fields, key, identity, "", 1.0).receipt
+
+        with status.locked():
+            _ = status.ask_locked(page, "C1", status.slots(page, "C1"), words, (OWNER.id,), "question",
+                                  question_id=request)
+        self.assertEqual(receipt(request), Partly("owner-message"))
+        self.assertIsInstance(receipt(send_hold.new_hold_id()), NotDone)
+        self.assertTrue(status.answer_question(page, "C1", request, "Desktop."))
+        self.assertEqual(receipt(request), Done({"answer": ""}))
+        saved = list_records.load(MORTY.id, item.id)
+        pair, = saved.filed_exchanges
+        self.assertEqual(pair.question, words)
+        self.assertEqual(page.review_list.read_bytes(), original)
 
     def test_recovery_requires_the_saved_typed_words_flag_after_an_alert(self) -> None:
         root = self.root / "reviews"
@@ -580,6 +612,8 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                                                "test, worker", "test", "worker")
         actions = kill_action.KillActions(root, lambda _: {run.reference: target})
         with (patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(kill_action, "live_gate_targets", return_value={}),
               patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideProcessSurvived(17))):
             offers, _ = actions.options(15)
@@ -1058,6 +1092,24 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         item = list_records.load(row.keeper, row.item.id)
         notice, = [entry.what for entry in item.log if isinstance(entry.what, list_records.PageFeedback)]
         self.assertEqual((notice.request, notice.state), (request, "sent"))
+
+    def test_expiry_ignores_a_temporary_receipt_that_goes_away_during_the_check(self) -> None:
+        attempts = serve.ReviewSaveAttempts(self.root / "expiry-attempts")
+        old = attempts.folder / "ab" / "old.tmp"
+        gone = attempts.folder / "ab" / "gone.tmp"
+        gone.parent.mkdir(parents=True)
+        for path in (old, gone):
+            _ = path.write_text("part")
+        status = Path.stat
+
+        def remove_then_stat(file: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if file == gone:
+                file.unlink(missing_ok=True)
+            return status(file, follow_symlinks=follow_symlinks)
+
+        with patch.object(Path, "stat", remove_then_stat):
+            attempts.expire(time.time() + 60, self.root / "expiry-holds")
+        self.assertEqual(list(attempts.folder.glob("??/*")), [])
 
     def test_review_validate(self) -> None:
         for outcome in ("validate", "feedback", "works", "not works"):

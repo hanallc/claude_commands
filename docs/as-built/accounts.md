@@ -21,7 +21,7 @@ This document describes the implementation and its constraints.
 | `scripts/accounts/login_sittings.py` | Scheduled and safety reminders from stored Claude login end dates. |
 | `scripts/accounts/refusals.py` | Provider refusals and the freshness of usage readings. |
 | `scripts/accounts/moves.py` | Move outcomes, waits, assignment routing, and replay evidence. |
-| `scripts/accounts/unit_watchdog.py` | Recovery on the units group account from fresh session liveness. |
+| `scripts/accounts/unit_watchdog.py` | Recovery on the configured account of the unit's program, Claude or Codex, from fresh session liveness. |
 | `scripts/accounts/outage_alerts.py` | Durable alert claims for retained record-driven restart paths. |
 | `scripts/whoami/agent_accounts.py` | Account identity, Codex homes, worker selection, and credit policy. |
 | `scripts/whoami/note_file.py` | Numbered account notes and the shared notes-folder resolver. |
@@ -355,6 +355,16 @@ A new worker, unit, or child showrunner uses its parent's kind to select the liv
 `accounts.py test-accounts submit` saves the test route. It refuses a Claude account that a live group uses, and an account of a live member pin.
 The Codex test account can be the account of the live workers.
 A saved unit launch checks the unit's kind, or its parent's kind before admission.
+A repeat of an interrupted start of a live unit or showrunner never refuses because a role or an account setting changed.
+If the start has a conversation or a process, the repeat continues it with the saved program, model and account.
+This repeat needs no `--resume`. It also accepts `--resume` with the conversation of that start.
+A Claude pane receives the saved model and account in a temporary file. The file ends with that start.
+If the start has no conversation and no process, the repeat drops it, prints one line, and uses the current role and account.
+The search for a conversation reads the folder of each Claude account.
+The repeat closes the pane of a dropped Codex start only if the pane has the saved terminal. Otherwise, it prints the pane and leaves it open.
+A new start also takes the staff row of a stopped Claude start that made no conversation.
+An unknown process read refuses, because a second copy of a conversation can start.
+A test member keeps the strict check of its saved profile and account.
 Explicit account or directory arguments must agree with that selection.
 A checked unit recovery can use its source account when the selected destination cannot launch.
 The recovery records that fallback reason.
@@ -463,6 +473,10 @@ It ends when the group selection succeeds or the session move accepts its member
 Each member checks its own process and saves the recovery receipt before SIGTERM.
 A shared signal fence permits concurrent member signals.
 Stop Move closes the fence while it saves the stop request.
+An admitted move holds a claim file for its member.
+While the move runs, `moves.keep_member_move_claim_fresh` updates the file time at one third of `move.admitted_claim_lease_seconds` (600 seconds).
+The claim is fresh until its file time plus that lease. A move that ends without a release leaves a claim that expires.
+Recovery waits for a fresh claim and can continue after the claim expires.
 A member that has received SIGTERM resumes on the admitted destination.
 For an active Claude unit, the thread proves the destination process and account, then releases the row before it sends the resume message.
 Claude moves with a resume message allow up to 90 seconds for submission.
@@ -1290,8 +1304,8 @@ The busy, idle, and total columns show counts for each role.
 A warning icon after the total names the paused and exited sessions of the role.
 The code mode column follows total.
 It counts live local sessions in Code Mode for each role and for all roles in the total row.
-`scripts/agents/code_mode.py` uses `resume_mode()` to read the staff setting, launch environment, or transcript.
-The page gives the reader the live process environment when available.
+The count shows the real mode of each conversation: `code_mode.live_mode()` reads the environment of its live process, or its launch record when that read fails.
+The staff mark and the role setting give the mode of the next start, so they add no session to the count.
 Focus or hover on a nonzero count to see the names in the same tooltip style as the warning icon.
 `StatusRow.named_sessions_by_role` gives the name, activity, and code mode status of each local session of a role.
 It is filled only for local sessions, and only when the read uses `include_models=True`.
@@ -1840,7 +1854,9 @@ The workers then do not follow a later move of the showrunners.
 The window then says that the account changes for all four rows, and it names every worker in work on that program.
 That list includes workers with their own profile and Codex producers. They keep their profile.
 Without an account change, only the workers of that role restart.
-A worker in work on the other program changes at its next task. The window names it.
+A worker of the role with an open task on the other program changes its program now and keeps that task.
+It uses the [program change of a worker](shutdown-and-restart.md#program-change-of-a-worker). The window names it.
+A worker with no open task changes at its next task.
 A Codex producer uses the workers account. A different Codex account in the producer window applies only to the sessions that restart.
 Units and showrunners accept only Claude models.
 

@@ -28,7 +28,9 @@ A switch with a new model keeps the old entry for the other family.
 Use the same keys in `[compact_windows]` for Claude and in `[service_tiers]` for Codex.
 The resolver checks the named row, then the role default.
 `[code_mode]` has one row for `unit` and one row for `showrunner`, with the value `true` or `false`.
-`code_mode.start_mode()` reads it when `add_unit.py` or `add_showrunner.py` starts a new Claude session.
+Code Mode is the default: a missing row gives Code Mode, and only `false` turns it off.
+`code_mode.role_setting()` reads it at each new start, restart, resume and account move of a unit or showrunner on Claude.
+A cast, a promote and a demote keep the mode of their conversation.
 For a worker, it checks the staff ID, the kind, then the worker default.
 The worker kinds are implement, test, fix, and review.
 With no tier row, Codex uses its native setting.
@@ -66,8 +68,8 @@ showrunner=283800
 unit=283800
 
 [code_mode]
-unit=false
-showrunner=false
+unit=true
+showrunner=true
 
 [service_tiers]
 worker.test=flex
@@ -148,32 +150,62 @@ A successful push with failed local reconciliation reports both facts.
 Catalog publication adds models and efforts and advances family targets.
 It never deletes catalog rows or moves family targets backwards.
 
+### Profile owners and conditional edits
+
+`registry_rows.encode_component` encodes one name for a role key.
+It keeps ASCII letters, digits, `-` and `_`. It writes each other UTF-8 byte as uppercase `%HH`.
+`decode_component` refuses a malformed or noncanonical name. `parse_role_key` refuses an unknown role or setting.
+
+A `ProfileOwner` names the target of a profile read or edit.
+
+| Owner | Target |
+| --- | --- |
+| `RoleDefaultOwner` | The default row of a role |
+| `AdHocProfileOwner` | A named designer or reviewer |
+| `EnrolledProfileOwner` | A staff member, with its staff ID and parent |
+| `ProspectiveUnitOwner` | A unit that has no staff row yet, with its parent and launch intent |
+
+`resolve_profile_owner(role, selector, record)` finds the owner in the staff record.
+`prospective_unit_owner` supplies the owner before a unit's first start.
+`resolve_owned_profile(owner, snapshot)` reads the settings of that owner.
+A live unit reads `unit.<parent>/<name>` first, then `unit.<name>` when the name is unique, then `unit`.
+
+`prepare_profile_edit` saves the expected rows and owner with the change.
+`apply_profile_edit` checks them again under the registry lock. A changed row or owner refuses the edit.
+`prepare_group_profile_edit` and `apply_group_profile_edit` check the expected rows in the same way for role defaults.
+
 ### Pilot profile rows
 
 A test unit can start with its own profile: `add_unit.py --production <test parent> <unit> --profile <family:model:effort> --account <number>`.
-Only a test unit under a test parent can publish a pilot row (`models_registry.publish_pilot_profile`). A live unit or parent is refused.
-A unique unit name uses the bare key `unit.<name>` (`models_registry.py:872-879`).
+Only a prospective unit under a test parent can publish a pilot row. `models_registry.publish_pilot_profile` refuses a live parent.
+The first start requires an absent override. A unique unit name uses the key `unit.<name>`.
+A test unit that shares its name with a live unit gets a separate test key, so the live unit never reads the pilot row.
 The start saves a launch intent with the rows it expects. Publication replays the row only when those rows still match, then commits only `config/models.conf` to main.
 The start fills `profile_commit` in the launch intent from the publication receipt (`add_unit.read_pilot_approval`). While a merge holds main, publication is pending, and the same start command is run again.
 `add_unit.py --pilot-assignment reserve|worker-result|acknowledge` ties one parent task to one worker dispatch. The parent accepts the result only when the parent assignment ID and the dispatch ID match. The receipts stay inside the test unit checkout.
 Retire of the test unit removes its row from main (`config(models): remove retired test model rows`).
 
-Live proof, 2026-12-17 (List item L2399, item 1716 Phase 7):
+The default editors refuse Codex for the `unit` and `showrunner` roles (`set_model._refuse_codex_production`, `models_config.sh`).
 
-| Fact | Value |
-| --- | --- |
-| Pilot unit | `i1716-p7-codex`, staff `01a2837f-421d-7b62-8708-d61f273ce60c`, Codex `gpt-6.3-astra` xhigh, account codex1 |
-| Control unit | `i1716-p7-claude`, staff `ec7ba396-f182-45ae-b6ff-9ed8743b61e9`, no profile (Claude `unit` default) |
-| Merge unit | `i1716-p7-merge`, staff `2a3b6baa-9106-4fd7-b15c-16c12a6c02c8`, idle |
-| Worker | `i1716-p7-codex-review`, staff `01a28386-f9ea-79b1-b36b-bf49c30125c6` |
-| Test showrunner and producer | `i1716-pilot-showrunner` (`082c4575-3e0e-441a-bfe8-c216af1bca46`), `i1716-pilot-producer` (`1ef4167e-9eb8-4dbe-b758-e6bf8c2060ef`) |
-| Publication commit | `71976ecec6d2fc6b5937705f5fe4a0605d71131e`: adds only `unit.i1716-p7-codex=codex:astra:xhigh` |
-| Removal commit | `507803d4e5db29edeb9c3978cb3ea34a483b29a0`: deletes only that row, made by the pilot retire |
-| Assignment | `i1716-p7-a1`, dispatch `c33dbc7e-db98-4800-b01e-1644effbb7a6`, correct result, parent acknowledge exit 0 |
-| Settings lists | The resolved settings of every role were equal before the publication and after it, except the pilot key (1930 rows each) |
-| Retire | All test rows retired; staff has no test row; main has no `i1716` row |
+### Codex start of a unit or showrunner
 
-The List Go (L2399 A2) was closed in the tab, a final state, so `the_list.py go-result` does not apply. The result is recorded on L2399.
+A Codex conversation has no session ID until its first turn.
+`add_unit.launch_codex_director` starts a showrunner and `add_unit.launch_codex_unit` starts a unit.
+Both use the same steps for a new conversation:
+
+1. `codex_director_arguments` adds a short first turn (`worker_first_turn_text` in `config/direct.conf`) and a launch marker to the start command.
+2. `complete_codex_first_turn` waits for that process to report its conversation. The marker proves that the process belongs to this start.
+3. `verify_codex_director` checks the pane, account home, folder and model settings.
+4. The staff row gets the session ID.
+5. The opening prompt goes to the verified pane, and the native transcript confirms it.
+
+A resume has no first turn. The start refuses a pane that resumed another session.
+`claude_to_codex.sync.command_for_family` gives the opening command in the form of the family.
+
+The unit start saves its pane claim before Codex starts. A repeated start continues from that claim.
+A test showrunner start saves its claim in `pending-codex/<document hash>.json` under `SHOWRUNNER_STATE_DIR`.
+`add_showrunner.recover_pending_codex` continues that start when the caller, session, account home and profile match.
+It deletes the claim when the pane is gone or shows only a shell. It refuses a pane whose terminal changed.
 
 ### Configuration lifetimes
 
@@ -183,9 +215,12 @@ The resolver checks `MODELS_CONFIG_FILE`, then `CONF_DIR/models.conf`, then `~/.
 Bash passes a set `MODELS_CONFIG_FILE` explicitly, even when the shell variable is not exported.
 An explicit caller argument wins over that shell variable.
 
-`LaunchModelConfiguration(path, text, rows)` lasts for one launch or assignment operation.
-`RegistryEditBase(path, text, rows)` lasts for one editor operation.
-Each type contains the selected path, exact source text, and parsed `RegistryRow` values from one read.
+`LaunchModelConfiguration` lasts for one launch or assignment operation.
+`RegistryEditBase` lasts for one editor operation.
+Both extend `ConfigurationSources(path, text, rows, cli, frozen_catalog)`.
+It contains the selected path, exact source text, and parsed `RegistryRow` values from one read.
+`cli` holds the path and text of `cli.conf`, or `UncapturedCliConfiguration`. `revision` identifies both texts.
+`preview_snapshot()` returns `ReadOnlyProfileSnapshot`, an edit base for previews. It uses the saved catalog and starts no synchronization.
 The parser retains empty sections and row order. The exact text retains comments and editor formatting.
 `configuration_shell` emits safely quoted section, key, and value arrays.
 Bash readers compare parsed keys. They do not parse registry rows again.
@@ -194,6 +229,9 @@ Editor transformations use their base text and parsed values from the same gener
 Each configuration's `environment(mapping)` shares that snapshot with the operation's helper processes.
 `MODELS_LAUNCH_CONFIGURATION` carries the launch snapshot.
 `MODELS_REGISTRY_EDIT_BASE` carries the editor snapshot.
+`operation_environment.decode_model_configuration` is the one Python decoder of the encoded snapshot.
+It accepts a snapshot with or without the CLI text, and the two-part form `[path, text]`.
+Another form fails with `invalid model configuration; start a new operation`.
 Neither variable is a persistent cache.
 Implementation, review, allocation, and thread creation share one configuration within an operation.
 Reusing an existing worker needs no allocation snapshot read.
@@ -242,7 +280,7 @@ Tests set a temporary `HOME` and `MODELS_CONFIG_PUBLISH=0`, and build a fixture 
 
 Operation snapshots reach helpers, but they never reach an agent or an app-server.
 `models_registry.OPERATION_ENVIRONMENT` names both variables once for Python callers.
-`models_registry.agent_environment` removes them from a supplied environment.
+`models_registry.agent_environment` removes them and `STAFF_OPERATION_FD` from a supplied environment.
 `staff.child_environment` applies this filter and removes staff lock proofs and copied staff identity.
 Python agent and app-server starts use this filtered environment.
 
@@ -439,12 +477,12 @@ The next designer or reviewer job uses the selected profile.
 An active job keeps its launch profile.
 
 `agents set-model ROLE MODEL [EFFORT] --member NAME [--account ACCOUNT]` moves one member at once.
-A live producer, showrunner or unit director can move between Claude and Codex through the [program change](shutdown-and-restart.md#program-change).
+A live producer, showrunner, unit director or worker can move between Claude and Codex through the [program change](shutdown-and-restart.md#program-change).
 Until the Codex pilot ends, a live unit or showrunner cannot move to Codex.
-A live worker keeps its program. Only test members can schedule a move.
+A worker keeps its open task. A worker with no open task changes at its next task.
+Only a role or a test member can schedule a move.
 Without `--account`, the member uses the account of its role. For Codex, this is the workers account.
-`--member NAME --remove-override` gives the member the role default. If the default has the other program, a producer, showrunner or unit director moves to it.
-A live worker takes the role model for its current program.
+`--member NAME --remove-override` gives the member the role default. If the default has the other program, the member moves to it.
 
 `--dry-run` prints a preview without changes.
 With `--remove-override`, it also says when a new conversation starts.
@@ -500,7 +538,8 @@ The command prints `100 percent` only after the default save and all required pa
 | `agent_exec.sh`, `cli_agent.sh` | Resolve task values before removing the operation snapshot. |
 | `unit_effort.py` | Shares one editor base through its command. |
 | `progress_history.py` | Reads the [configuration digest](unit-progress-history.md#configuration-digest) without publication. |
-| `add_unit.py` | Resolves `production.director` and requires Claude. |
+| `add_unit.py` | Resolves the own profile of the unit, then the role default. The role selects the program only for a new unit. An enrolled unit and a pending start keep their program. If the role has no model for that program, an enrolled unit keeps the settings of its pending start or its saved launch. |
+| `add_showrunner.py` | Resolves the own profile of the showrunner, then the role default. The role selects the program for a new conversation. A resumed conversation and a pending Codex start keep their program. If the role has no model for that program, the saved launch supplies the settings of a resumed conversation. |
 | `worker_panes.launch_policy`, `assign.pane_policy` | Call `launch_settings`. Each catches `OSError` and `ValueError` and refuses the invalid role configuration. |
 
 [Long-lived workers](long-lived-workers.md) owns worker launch, handoff, and recovery behavior.

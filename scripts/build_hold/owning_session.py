@@ -58,5 +58,10 @@ def owning_session(environment: Mapping[str, str] = os.environ) -> OwningSession
     resolution = run_resolution(environment)
     if isinstance(resolution, RunOwner):
         return OwningSession(resolution.session_id)
-    session_id = environment.get("CLAUDE_CODE_SESSION_ID", "")
+    if environment.get("CODEX_THREAD_ID"):
+        from scripts.production import staff
+
+        session_id = staff.lead_identity(environment)
+    else:
+        session_id = environment.get("CLAUDE_CODE_SESSION_ID", "")
     return OwningSession(session_id) if session_id else NoOwningSession()

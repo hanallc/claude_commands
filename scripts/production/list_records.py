@@ -28,7 +28,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_exchange, new_records
 from scripts.production import delivery_state, record_store, repeat_rule, staff
-from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType
+from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType, WorkStep as WorkStep
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 from scripts.production.list_destination import ListDestination
@@ -72,18 +72,6 @@ class ReportKind(StrEnum):
 
 OFFERED_TYPES = tuple(kind for kind in ItemType if kind not in (ItemType.PLAN, ItemType.SCHEDULED))
 OFFERED_MARKS = tuple(mark for mark in ItemMark if mark is not ItemMark.WAITING_ON_QUESTION)
-
-
-class WorkStep(StrEnum):
-    DESIGN = "design"
-    WRITING = "writing"
-    REVIEWING = "reviewing"
-    TESTING = "testing"
-    MERGING = "merging"
-    PROVING = "proving"
-    INVESTIGATING = "investigating"
-    REPORTING = "reporting"
-    TASK_WORKING = "task_working"
 
 
 class NoStep(Enum):
@@ -3118,6 +3106,32 @@ def held_list_items() -> Generator[None]:
         _held_items.reset(token)
 
 
+_kept_items: dict[str, _HeldItem] = {}
+_kept_items_lock = threading.Lock()
+
+
+def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, ScannedListRow]:
+    """Read the full List. Keep its items in this process for the next full read.
+
+    A page build and each press read the full List, and the detail cache keeps only a part of it. Threads that
+    read at the same time wait for one read of the files. Each read still looks at each file, and a read of one
+    item uses the kept item too.
+    """
+    if _held_items.get() is not None:
+        return read()
+    with _kept_items_lock:
+        token = _held_items.set(_kept_items)
+        try:
+            rows = read()
+        finally:
+            _held_items.reset(token)
+        if len(_kept_items) > len(rows):
+            present = {id(row.item) for row in rows.values()}
+            for path in [path for path, held in _kept_items.items() if id(held.item) not in present]:
+                del _kept_items[path]
+        return rows
+
+
 def _held_item(held: Mapping[str, _HeldItem], path: str, zone: ZoneInfo | None) -> ListItem | None:
     """The held item, or None when the scan did not read it or its file or the user zone changed."""
     if (saved := held.get(path)) is not None and saved.zone == zone and saved.stamp == _file_stamp(path):
@@ -3174,7 +3188,7 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
     """Decode a saved item again only when its text or the user zone changed."""
     path = store.path(identity)
     held = _held_items.get()
-    if held is not None and (saved := _held_item(held, str(path), zone)) is not None:
+    if (saved := _held_item(_kept_items if held is None else held, str(path), zone)) is not None:
         if sources is not None:
             sources.append(path)
         return saved
@@ -3695,6 +3709,11 @@ def own_page_entry(entry: ItemChange) -> bool:
                                              or _is_feedback(entry) or is_page_request_receipt(entry))
 
 
+def is_change_history(entry: ItemChange) -> bool:
+    """Tell if the entry belongs to a change on the item. It reads or ends nothing on the item itself."""
+    return entry.source == "change move" or any(name == "change" for name, _ in entry.extra_keys)
+
+
 def ask_or_park_change(log: tuple[ItemChange, ...], index: int) -> bool:
     change = log[index]
     event = change.what
@@ -3724,7 +3743,7 @@ def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Ge
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
-        if isinstance(content, FormatEvent):
+        if isinstance(content, FormatEvent) or is_change_history(change):
             continue
         if question and isinstance(content, MarkedReadKeepingUpdates):
             yield from _kept_question_changes(item.log, content.first_unseen, index)
@@ -3762,7 +3781,7 @@ def _question_reply_changes(log: Iterable[ItemChange], legacy_marks: frozenset[U
                             answered: tuple[datetime, ...]) -> Iterator[ItemChange]:
     read_times = list(answered)
     for change in log:
-        if change.source == IMAGE_ANSWER_SOURCE:
+        if change.source == IMAGE_ANSWER_SOURCE or is_change_history(change):
             continue
         content = change.what
         if (isinstance(content, MarkedRead) or content == "Marked read"

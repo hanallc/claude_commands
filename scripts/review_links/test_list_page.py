@@ -3020,6 +3020,11 @@ addEventListener('load',async()=>{
             self.assertEqual(results[0], results[1])
             self.assertIs(results[0].item_type, list_records.ItemType.PLAN)
             self.assertEqual(results[0].record_details, study.record_details)
+        # The page counts the state of an approved Plan. The history of the study stays in its detail.
+        _ = the_list.record_plan_approval(MORTY.id, study.id, list_records.PlanApproved("a" * 64, "Add to queue"))
+        detail = self.render_sequence_detail(list_records.load(MORTY.id, study.id))
+        self.assertIn("Check the position.", detail)
+        self.assertIn("Use the top button.", detail)
         other = list_records.load(MORTY.id, other.id)
         self.assertIn('value="add-to-queue"', self.render_sequence_detail(other))
         queue = urlencode(self.fields(other, "add-to-queue"))
@@ -5780,6 +5785,31 @@ window.fetch=()=>new Promise(resolve=>{
             _ = the_list.close(MORTY.id, item.id, "Done.", source="nate")
         pending = change_review.review_snapshot(page.review_list).pending
         self.assertEqual([(row["#"], row[change_review.ITEM]) for row in pending], [("C1", other.id)])
+
+    def test_change_picture_sweep_needs_the_whole_list(self) -> None:
+        root = self.root / "reviews"
+        kept, unused = registered_fixture_image(root), registered_fixture_image(root)
+        for image in (kept, unused):
+            os.utime(root / image_store.CHANGE_FOLDER / image, (1, 1))
+        item = self.add("Check the picture")
+        store = list_records.item_store(MORTY.id)
+        fields, body = store.read(item.id)
+        fields["record_details"] = json.dumps({"sdlc/C1": {"image": kept}})
+        store.write(item.id, fields, body)
+        broken = store.path(self.add("Read the second item").id)
+        original = broken.read_bytes()
+        for fault, state in (("missing root", self.root / "missing"), ("broken item", self.root / "state")):
+            with self.subTest(fault=fault), patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state)}):
+                if fault == "broken item":
+                    _ = broken.write_text("Incomplete item")
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(serve.sweep_change_images(root, NOW.timestamp()), 0)
+                self.assertIn("review-links sweep:", errors.getvalue())
+                self.assertTrue(image_store.change_image(root, unused))
+        _ = broken.write_bytes(original)
+        self.assertEqual(serve.sweep_change_images(root, NOW.timestamp()), 1)
+        self.assertTrue(image_store.change_image(root, kept))
+        self.assertFalse(image_store.change_image(root, unused))
 
     def test_question_withdrawal_leaves_linked_changes_without_verdicts(self) -> None:
         item, page, _ = self.linked_change_records(self.studio_team_question())

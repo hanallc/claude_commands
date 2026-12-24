@@ -13,6 +13,9 @@ every message follows are /message (~/.claude/commands/message.md).
   send.py ack KEY       later sends with KEY are skipped
   send.py reopen KEY    forget KEY, including its review failure and repeat window
   send.py pending [NAME]  print and clear what is kept for this session, or for NAME's
+  send.py received NAME HH:MM
+                          print again a message that this session read, by its sender
+                          and its Sent time
   send.py drain-sockets   deliver recent stuck socket replies; archive files at least 24 h old
   send.py deliver-kept STAFF_ID
                           send the messages kept after a busy conversation lock;
@@ -208,7 +211,7 @@ from scripts.message import rca  # noqa: E402
 from scripts.message import repeat_guard  # noqa: E402
 from scripts.notify import silence  # noqa: E402
 from scripts.notify.push_reference import PushIdentity
-from scripts.lib.user_zone import user_zone  # noqa: E402
+from scripts.lib.user_zone import shown_time, user_zone  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionRefused, ActionRequired, ActionUnstated,
                          UserAction, NoActionRequired, action_conflicts, named_places, notification_message,
@@ -1791,7 +1794,8 @@ def write_key_states(states: KeyStates) -> None:
 
 
 def read_key_states(*, require_readable: bool = False) -> KeyStates:
-    return cast(KeyStates, review_hold.read_message_keys(_notice_keys.get() or STATE, require_readable=require_readable))
+    return cast(KeyStates, review_hold.read_message_keys(_notice_keys.get() or STATE, require_readable=require_readable,
+                                                         state=STATE))
 
 
 @contextmanager
@@ -9703,8 +9707,29 @@ def submit_peer_copy(options: Options) -> Result:
         return result
 
 
+def report_damaged_keys() -> None:
+    """Tell the reader of the message notices which key changes a writer could not read."""
+    for directory in (STATE, STATE / "notice-recovery"):
+        path = directory / review_hold.DAMAGED_KEYS
+        if not path.exists():
+            continue
+        try:
+            receipt = text_hash(path.read_bytes().hex())
+            saved = path.with_name(f"{path.name}.{receipt}")
+            _ = save_failed_message("message keys", "send.py",
+                                    f"Send could not read some message key changes and moved them to {saved}. "
+                                    + "A message with one of these keys can arrive twice or not at all.",
+                                    "Check the damaged message keys.", receipt, print_archive=False)
+            _ = review_hold.request_kept_delivery(PENDING_READER)
+            _ = path.rename(saved)
+        except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
+            # The next send tries again. The receipt permits one notice.
+            repeat_guard.warn(f"damaged message keys: {path}: {error}")
+
+
 def send(options: Options) -> Result:
     review_hold.prepare_message_keys(STATE, now())
+    report_damaged_keys()
     if options.kept_entry is None and (any((STATE / "unresolved-replies").glob("*.jsonl"))
                                        or any((STATE / "socket-reply-queues").glob("*.jsonl"))):
         review_hold.start_reply_timer_check()
@@ -13068,8 +13093,40 @@ def queue_result_staff_error(entry: QueuedMessage, error: staff.StaffUnreadable)
         record_once(notice_key)
 
 
+@dataclass
+class KeptTry:
+    """One try to deliver the messages of a mailbox."""
+    failed: bool = False
+    reason: str = "The try ended before a send."
+    entries: list[QueuedMessage] = field(default_factory=list)
+
+    def busy(self, reason: str) -> None:
+        self.failed, self.reason = True, reason
+
+
+@contextmanager
+def log_kept_try(identity: staff.StaffId) -> Generator[KeptTry]:
+    """Give the log the reason and the duration of each try without a delivery."""
+    started = time.monotonic()
+    tried = KeptTry()
+    try:
+        yield tried
+    except BaseException as error:
+        tried.busy(f"{type(error).__name__}: {error}")
+        raise
+    finally:
+        if tried.failed:
+            review_hold.log_failed_try(identity, " ".join(tried.reason.split()), time.monotonic() - started,
+                                       [item["kept_id"] for item in tried.entries if "kept_id" in item])
+
+
 def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
     """Only one drain can claim this mailbox. Ordinary sends never need its lock."""
+    with log_kept_try(identity) as tried:
+        return _deliver_kept(identity, tried)
+
+
+def _deliver_kept(identity: staff.StaffId, tried: KeptTry) -> int | KeptBatchRetry:
     review_hold.prepare_message_keys(STATE, now())
     try:
         member = kept_member(identity)
@@ -13082,6 +13139,7 @@ def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
         raise
     with ExitStack() as turns:
         if not turns.enter_context(kept_turn(kept_owner(member))):
+            tried.busy("Another delivery holds the mailbox.")
             return 0
         if isinstance(member, staff.StaffRow):
             row = member
@@ -13096,21 +13154,26 @@ def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
             review_hold.mark_native_waiter(lock_id, identity)
         if isinstance(member, ConversationRecipient) and row is not None:
             if not turns.enter_context(kept_turn(staff_queue_key(row.id))):
+                tried.busy("Another delivery holds the staff mailbox.")
                 review_hold.mark_kept(identity)
                 return EXIT["failed"]
         with review_hold.try_pause_lock(lock_id) as available:
             if available:
                 review_hold.clear_kept_mark(identity)
                 if isinstance(current_director_hold(lock_id), review_hold.DirectorPauseHold):
+                    tried.busy("The recipient is paused.")
                     return EXIT["failed"] if lock_id != identity else 0
         if not available:
+            tried.busy("The conversation lock is busy.")
             review_hold.mark_kept(identity)
             _ = check_kept_notices(member)
             return EXIT["failed"] if lock_id != identity else 0
         with ExitStack() as delivery:
             paths, entries, receipt = claim_kept(member, delivery=delivery)
             retrying_resume = bool(entries and entries[0].get("resume_failure") and entries[0].get("result_director_accepted"))
-            code = deliver_kept_group(member, paths, entries, receipt)
+            tried.entries = entries
+            code = deliver_kept_group(member, paths, entries, receipt, tried)
+            tried.failed = bool(code)
             schedule = _mailbox_retries.get()
             if schedule and schedule.owner == kept_owner(member):
                 schedule.due.difference_update(required_kept_id(item) for item in entries)
@@ -13157,7 +13220,7 @@ def select_kept_store(owner: str, mixed: bool, delivery: ExitStack) -> tuple[boo
     def read(use_recovery: bool) -> KeyStates:
         if use_recovery:
             directory.mkdir(mode=0o700, exist_ok=True)
-            return cast(KeyStates, review_hold.read_message_keys(directory, require_readable=True))
+            return cast(KeyStates, review_hold.read_message_keys(directory, require_readable=True, state=STATE))
         return read_key_states(require_readable=True)
 
     try:
@@ -14047,7 +14110,8 @@ def save_kept_arrival(entry: QueuedMessage | None, result: Result) -> None:
             states.setdefault(receipt, {"last": {}})["arrival"] = codex_daemon.encode_arrival(result.arrival)
 
 
-def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[QueuedMessage], receipt: str) -> int:
+def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[QueuedMessage], receipt: str,
+                       tried: KeptTry | None = None) -> int:
     if not entries:
         return 0
     keys = [kept_attempt_key(item) for item in entries]
@@ -14176,6 +14240,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 _ = archive_failed_message(entry["to"], entry["from"], entry["text"],
                                            "The delay notice needs a reader.", key, context=entry.get("result_context", OrdinaryMessage.ORDINARY))
                 record_once(key)
+    if tried is not None:
+        tried.reason = f"{result.outcome}: {result.detail}"
     accepted = result.outcome in ("sent", "kept", "queued") or (
         result.outcome == "skipped" and is_once_accepted_skip(result.detail))
     event = "kept" if initial is not None and result.outcome in ("kept", "queued") else "delivered"
@@ -15847,8 +15913,10 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         except (OSError, ValueError) as error:
                             return Result("pending", f"pause continuation: {error}")
                     if isinstance(pause_hold.stage, review_hold.AwaitingContinuation):
+                        from scripts.lib import models_registry
+
                         queue_owner = (CodexQueueOwner(str(director.current_session))
-                                       if isinstance(staff.backend(director), staff.CodexBackend)
+                                       if models_registry.conversation_family(director) == "codex"
                                        else f"session:{director.current_session}")
                         _ = _pending(queue_owner, transfer=PauseQueueTransfer(director, pause_hold))
                     text = f"{text}\n\n{pause_hold.continuation_notice()}"
@@ -16725,21 +16793,34 @@ class ScannedRelease:
 ReleaseGroups = dict[str, list[Callable[[], None]]]
 
 
+@contextmanager
+def release_turn(owner: str, until: float) -> Generator[bool]:
+    """A worker past its lifetime can still release this recipient. Wait until it finishes."""
+    while True:
+        with delivery_turn(Message(owner, "", "", "", "release-turn", sent_header="")) as acquired:
+            if acquired or time.monotonic() >= until:
+                yield acquired
+                return
+        time.sleep(file_lock.LOCK_RETRY_SECONDS)
+
+
 def run_release_groups(groups: ReleaseGroups, *, wake: int | None = None,
-                       collect: Callable[[], ReleaseGroups] | None = None, expires: float = math.inf) -> None:
+                       collect: Callable[[], ReleaseGroups] | None = None, expires: float = math.inf,
+                       retire: Callable[[], None] | None = None) -> None:
     """Give each recipient one ordered list and preserve the caller's operation deadline."""
     if not groups:
         return
     with ThreadPoolExecutor(max_workers=1) as reader:
         token = _absence_cycle.set(AbsenceCycle(reader))
         try:
-            _run_release_groups(groups, wake, collect, expires)
+            _run_release_groups(groups, wake, collect, expires, retire)
         finally:
             _absence_cycle.reset(token)
 
 
 def _run_release_groups(groups: ReleaseGroups, wake: int | None,
-                        collect: Callable[[], ReleaseGroups] | None, expires: float) -> None:
+                        collect: Callable[[], ReleaseGroups] | None, expires: float,
+                        retire: Callable[[], None] | None) -> None:
     until = worker_lifecycle.effective_deadline()
 
     def release(tasks: list[Callable[[], None]]) -> None:
@@ -16756,6 +16837,11 @@ def _run_release_groups(groups: ReleaseGroups, wake: int | None,
             for job in jobs:
                 job.result()
         return
+
+    def release_owned(owner: str, tasks: list[Callable[[], None]]) -> None:
+        with release_turn(owner, expires) as acquired:
+            # Without the turn, a request stays on disk for the next worker. A scanned task has no request.
+            release([task for task in tasks if acquired or isinstance(task, ScannedRelease)])
 
     # Keep requests for busy recipients on disk. Read them again when their turn ends.
     active: dict[str, Future[None]] = {}
@@ -16776,11 +16862,16 @@ def _run_release_groups(groups: ReleaseGroups, wake: int | None,
                         if isinstance(task, ScannedRelease):
                             saved[task.key] = task
                     continue
-                job = pool.submit(copy_context().run, release, tasks)
+                job = pool.submit(copy_context().run, release_owned, owner, tasks)
                 active[owner] = job
                 job.add_done_callback(notify)
             groups = {}
-            ready, _, _ = select.select([wake, reader.fileno()] if time.monotonic() < expires else [reader.fileno()], [], [])
+            remaining = expires - time.monotonic()
+            if retire is not None and remaining <= 0 and not all(job.done() for job in active.values()):
+                retire()
+                retire = None
+            ready, _, _ = select.select([wake, reader.fileno()] if remaining > 0 else [reader.fileno()], [], [],
+                                        remaining if 0 < remaining < math.inf else None)
             if reader.fileno() in ready:
                 _ = reader.recv(65536)
                 for owner, job in tuple(active.items()):
@@ -17061,6 +17152,68 @@ def transcript_peer(text: str, owner: str) -> Message | None:
                    delivery_id=tag, kept_batch_text=bool(receipt and not delivery))
 
 
+GROUP_ENTRY = re.compile(r"^(?=\d+\. [^\n]*\n   Sent: )", re.MULTILINE)
+
+
+def received_messages(session: str, sender: str, at: str) -> list[str]:
+    """Find each message that the session read from this sender at this Sent time. A group gives only its entry.
+
+    The Sent time has no date. The first line of each result gives the time of the transcript line.
+    """
+    name = re.compile(rf"(?<![\w-]){re.escape(sender)}(?![\w-])", re.IGNORECASE)
+    sent = re.compile(rf"^\s*Sent: {re.escape(at)}\b", re.MULTILINE)
+    found: dict[str, str] = {}
+    for source in unread_sources(session):
+        for line in transcripts.transcript_lines(source):
+            if b"cross-session-message" not in line or f"Sent: {at}".encode() not in line:
+                continue
+            fields = transcripts.transcript_fields(line) or {}
+            match fields:
+                case {"type": "attachment", "attachment": {"type": "queued_command", "prompt": object() as content}}:
+                    pass
+                case {"type": "user", "message": {"content": object() as content}}:
+                    pass
+                case _:
+                    continue
+            read_at = ""
+            with suppress(ValueError):
+                read_at = shown_time(datetime.fromisoformat(as_str(fields.get("timestamp"))), labeled=True)
+            texts = ([content] if isinstance(content, str) else
+                     [as_str(as_dict(block).get("text")) for block in as_list(content)])
+            for text in texts:
+                envelope = transcript_relay_envelope(text)
+                if not envelope:
+                    continue
+                body = envelope[1].strip()
+                entries = GROUP_ENTRY.split(body)[1:]
+                if not entries:
+                    header = PEER_HEADER.match(body)
+                    entries = [body] if header and name.search(header[3] or "") else []
+                else:
+                    entries = [entry.strip() for entry in entries if name.search(entry.partition("\n")[0])]
+                for entry in filter(sent.search, entries):
+                    found[entry] = found.get(entry) or read_at
+    return [f"Read: {read_at}\n{entry}" if read_at else entry for entry, read_at in found.items()]
+
+
+def print_received(sender: str, at: str) -> int:
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    if not session:
+        usage_error("received runs inside a Claude session")
+    if not re.fullmatch(r"\d\d:\d\d", at):
+        usage_error("usage: send.py received NAME HH:MM")
+    try:
+        messages = received_messages(session, sender, at)
+    except (OSError, ValueError) as error:
+        print(f"send.py: received: {error}", file=sys.stderr)
+        return EXIT["failed"]
+    if not messages:
+        print(f"This session read no message from {sender} with the Sent time {at}.")
+        return EXIT["failed"]
+    print("\n\n---\n\n".join(messages))
+    return 0
+
+
 class MissingPreviousTranscript(FileNotFoundError):
     """The search covered every Claude account."""
 
@@ -17166,6 +17319,9 @@ class UnreadScan:
     enqueued: dict[str, str] = field(default_factory=dict)
     received: list[str] = field(default_factory=list)
     damage: list[str] = field(default_factory=list)
+    times: dict[str, str] = field(default_factory=dict)
+    # The time of the last record that the scan read.
+    at: str = ""
 
     def lines(self, source: Path) -> Generator[bytes]:
         stream = (transcripts.transcript_lines(source, offset=self.offset) if self.offset
@@ -17186,7 +17342,7 @@ class UnreadScan:
 
 
 def unread_peers(previous: str, current: str, owner: str, damage: list[str], checkpoint: Path, *,
-                 live: bool = False) -> list[Message]:
+                 live: bool = False, restarted: datetime | None = None) -> list[Message]:
     """Only evidence for the same message can confirm receipt."""
     scans: dict[str, UnreadScan] = {}
     try:
@@ -17197,29 +17353,75 @@ def unread_peers(previous: str, current: str, owner: str, damage: list[str], che
             enqueued = as_dict(record.get("enqueued"))
             received = as_list(record.get("received"))
             damaged = as_list(record.get("damage"))
+            times = as_dict(record.get("times"))
             if (type(offset) is not int or offset < 0 or type(number) is not int or number < 0
                     or not isinstance(record.get("enqueued"), dict)
                     or not isinstance(record.get("received"), list) or not isinstance(record.get("damage"), list)
-                    or not all(isinstance(text, str) for text in (*enqueued.values(), *received, *damaged))):
+                    or not all(isinstance(text, str)
+                               for text in (*enqueued.values(), *received, *damaged, *times.values()))):
                 raise ValueError("Invalid scan position")
             scans[key] = UnreadScan(offset, number, cast(dict[str, str], enqueued),
-                                    cast(list[str], received), cast(list[str], damaged))
+                                    cast(list[str], received), cast(list[str], damaged), cast(dict[str, str], times),
+                                    as_str(record.get("at")))
     except FileNotFoundError:
         pass
     except (ValueError, TypeError):
         scans.clear()
     try:
-        return scan_unread_peers(previous, current, owner, damage, scans, live=live)
+        return scan_unread_peers(previous, current, owner, damage, scans, live=live, restarted=restarted)
     except TimeoutError:
         write_atomic(checkpoint, json.dumps({key: asdict(scan) for key, scan in scans.items()}), new_file_mode=0o600)
         raise
 
 
+UNREAD_NOTE = "The previous session did not read this message"
+
+
+def _with_unread_note(message: Message, at: str) -> Message:
+    """An old order must not look new. The Sent line has no date."""
+    if message.text.startswith(UNREAD_NOTE):
+        return message
+    day = ""
+    with suppress(ValueError):
+        day = f" of {shown_time(datetime.fromisoformat(at), labeled=True)}"
+    note = f"{UNREAD_NOTE}{day}. Check that it still applies before you act."
+    return replace(message, text=f"{note}\n{message.text}")
+
+
+def _recovered_until_path(owner: str) -> Path:
+    return queue_path(owner).with_suffix(".recovered")
+
+
+def recovered_until(owner: str, session: str) -> str:
+    """The last restart of this session whose lost messages are in the mailbox."""
+    try:
+        saved = as_dict(loads(_recovered_until_path(owner).read_text()))
+        at = as_str(saved.get("until"))
+        return _transcript_time(datetime.fromisoformat(at)) if at and saved.get("session") == session else ""
+    except (OSError, ValueError):
+        # A new search of the full transcript can only repeat a message.
+        return ""
+
+
+def save_recovered_until(owner: str, session: str, restarted: datetime) -> None:
+    until = _transcript_time(restarted)
+    if until > recovered_until(owner, session):
+        write_atomic(_recovered_until_path(owner), json.dumps({"session": session, "until": until}))
+
+
+def _transcript_time(at: datetime) -> str:
+    return at.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str],
-                      scans: dict[str, UnreadScan], *, live: bool = False) -> list[Message]:
+                      scans: dict[str, UnreadScan], *, live: bool = False,
+                      restarted: datetime | None = None) -> list[Message]:
+    """Skip messages that an earlier recovery saved, and messages that the process of `restarted` holds."""
     pending: dict[str, Message] = {}
     received: set[str] = set()
-    for session in (previous, current):
+    since = recovered_until(owner, previous)
+    end = _transcript_time(restarted) if restarted else ""
+    for session in dict.fromkeys((previous, current)):
         operation_deadline.check()
         sources = unread_sources(session)
         if session == previous and not sources:
@@ -17238,17 +17440,20 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
                 if row is None:
                     detail = f"{source}:{scan.number + 1}: skipped a damaged transcript record."
                     print(detail, file=sys.stderr)
-                    if session == previous and possible_peer_enqueue(line):
+                    if session == previous and scan.at >= since and possible_peer_enqueue(line):
                         if line.endswith(b"\n"):
                             scan.damage.append(detail)
                         elif not live:
                             # The next scan reads an incomplete final record again.
                             damage.append(detail)
                     continue
+                at = scan.at = as_str(row.get("timestamp")) or scan.at
                 match row:
                     case {"type": "queue-operation", "operation": "enqueue", "content": str(item)}:
-                        if session == previous and (message := transcript_peer(item, owner)):
+                        if (session == previous and at >= since and (not end or at < end)
+                                and (message := transcript_peer(item, owner))):
                             scan.enqueued[message.delivery_id] = item
+                            scan.times[message.delivery_id] = at
                         continue
                     case {"type": "queue-operation", "operation": "remove" | "popAll", "content": content}:
                         pass
@@ -17267,7 +17472,7 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
             received.update(scan.received)
             for tag, item in scan.enqueued.items():
                 if message := transcript_peer(item, owner):
-                    pending[tag] = message
+                    pending[tag] = _with_unread_note(message, scan.times.get(tag, ""))
         if not pending.keys() - received:
             return []
     return [message for tag, message in pending.items() if tag not in received]
@@ -17278,7 +17483,7 @@ class InvalidUnreadRequest(ValueError):
 
 
 def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[str], checkpoint: Path, *,
-                live: bool = False) -> None:
+                live: bool = False, restarted: datetime | None = None) -> None:
     membership = staff.authority_snapshot()
     if membership.completeness is staff.StaffCompleteness.INCOMPLETE:
         raise staff.StaffUnreadable("The staff authority snapshot is incomplete.")
@@ -17286,7 +17491,7 @@ def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[s
     if member is None:
         raise InvalidUnreadRequest(f"Cannot find the current session for {identity}")
     owner = staff_queue_key(identity)
-    messages = unread_peers(previous, member.current_session, owner, damage, checkpoint, live=live)
+    messages = unread_peers(previous, member.current_session, owner, damage, checkpoint, live=live, restarted=restarted)
     if not messages:
         return
     path = queue_path(owner)
@@ -17381,6 +17586,18 @@ def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], 
             return True
         case ["--damage", str(detail)]:
             damage.append(detail)
+            return True
+        case ["--restarted", str(at)]:
+            try:
+                restarted = datetime.fromisoformat(at)
+            except ValueError as error:
+                raise InvalidUnreadRequest(str(error)) from error
+            try:
+                keep_unread(identity, previous, damage, checkpoint, live=True, restarted=restarted)
+            except MissingPreviousTranscript as error:
+                raise InvalidUnreadRequest(str(error)) from error
+            # The stopped process can write no more messages.
+            save_recovered_until(staff_queue_key(identity), previous, restarted)
             return True
         case ["--after-exit", str(detail)]:
             damage.append(detail)
@@ -17593,27 +17810,33 @@ def next_kept_notice(notices: dict[staff.StaffId, float], *, until: float = math
     return min(notices.values(), default=None)
 
 
-def hand_over_release_worker(descriptor: int, *, startup: tuple[str, ...] = ()) -> None:
+RELEASE_WORKER = (sys.executable, str(Path(__file__).resolve()), "release-worker")
+
+
+def hand_over_release_worker(descriptor: int, *startup: str) -> None:
     """Pass the locked inbox to a fresh worker. The last open descriptor owns the lock."""
     from scripts.lib import process_stop
 
-    command = [sys.executable, str(Path(__file__).resolve()), "release-worker"]
+    parent, child = socket.socketpair()
+    with parent, child:
+        _ = subprocess.Popen([*process_stop.own_scope_prefix(), *RELEASE_WORKER, "confirm", *startup], stdin=descriptor,
+                             stdout=child.fileno(), stderr=subprocess.DEVNULL, start_new_session=True)
+        child.close()
+        parent.settimeout(5)
+        if parent.recv(1) != b"R":
+            raise OSError("The successor did not confirm the inbox lock.")
+        # A late successor cannot start after the parent has closed the socket.
+        parent.sendall(b"G")
+
+
+def replace_release_worker(descriptor: int, *startup: str) -> None:
+    """End this worker. Continue in place if the host cannot create another process."""
     try:
-        parent, child = socket.socketpair()
-        with parent, child:
-            _ = subprocess.Popen([*process_stop.own_scope_prefix(), *command, "confirm", *startup], stdin=descriptor,
-                                 stdout=child.fileno(), stderr=subprocess.DEVNULL, start_new_session=True)
-            child.close()
-            parent.settimeout(5)
-            if parent.recv(1) != b"R":
-                raise OSError("The successor did not confirm the inbox lock.")
-            # A late successor cannot start after the parent has closed the socket.
-            parent.sendall(b"G")
+        hand_over_release_worker(descriptor, *startup)
     except OSError as error:
-        # Replace this worker in place if the host cannot create another process.
         log_release_wait("release worker", None, str(error), None)
         _ = os.dup2(descriptor, 0)
-        os.execv(sys.executable, [*command[:2], *startup] if startup else command)
+        os.execv(sys.executable, [*RELEASE_WORKER[:2], *startup] if startup else [*RELEASE_WORKER])
 
 
 def confirm_release_owner() -> bool:
@@ -17648,6 +17871,17 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
         if not inherited and recovery is None:
             notices = release_waiting_batches(retries, respect_deadlines=True, collect_into=groups)
         updates: list[set[staff.StaffId]] = []
+        retired = False
+
+        def retire() -> None:
+            # New requests must not wait for the deliveries that still run.
+            nonlocal retired
+            log_release_wait("release worker", None, "The successor starts. This worker finishes its deliveries.", None)
+            try:
+                hand_over_release_worker(descriptor)
+                retired = True
+            except OSError as error:
+                log_release_wait("release worker", None, str(error), None)
 
         def collect() -> ReleaseGroups:
             incoming: ReleaseGroups = {}
@@ -17661,7 +17895,13 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
                 deferred = {path: retry for path, retry in deferred.items() if retry.deadline > time.monotonic()}
                 for owner, tasks in collect().items():
                     groups.setdefault(owner, []).extend(tasks)
-                run_release_groups(groups, wake=wake.fileno(), collect=collect, expires=until)
+                # A finisher cannot replace itself with a successor process.
+                run_release_groups(groups, wake=wake.fileno(), collect=collect, expires=until,
+                                   retire=retire if recovery is None else None)
+                if retired:
+                    for identity in retries:
+                        _ = review_hold.start_kept_delivery(identity, timer=True)
+                    return 0
                 groups = {}
                 for update in updates:
                     for identity in update:
@@ -17705,7 +17945,7 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
                     for identity in retries:
                         path, payload = review_hold.release_request([*review_hold.kept_command(identity), "timer"])
                         write_atomic(path, payload)
-                    hand_over_release_worker(descriptor)
+                    replace_release_worker(descriptor)
                     return 0
             else:
                 timeout = idle_seconds if due is None else max(0.0, due - now().timestamp())
@@ -17740,7 +17980,7 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
                     continue
                 if remaining > 0:
                     log_release_wait("release worker", None, "The worker reached its lifetime.", None)
-                hand_over_release_worker(descriptor)
+                replace_release_worker(descriptor)
                 return 0
 
 
@@ -17853,7 +18093,7 @@ def release_entry(argv: list[str]) -> int:
             fcntl.flock(0, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if argv[0] == "release-worker":
                 if argv[1:2] == ["start"]:
-                    hand_over_release_worker(0, startup=tuple(argv[2:]))
+                    replace_release_worker(0, *argv[2:])
                     return 0
                 if argv[1:2] == ["confirm"] and not confirm_release_owner():
                     return 1
@@ -18024,8 +18264,10 @@ def main(argv: list[str]) -> int:
                 _ = pending(named[0] if named else None, emit=True)
             except ValueError as error:
                 usage_error(str(error))
-        case ["ack" | "reopen" | "pending" | "clear-check" | "drain-sockets", *_]:
-            usage_error(f"usage: send.py {argv[0]}" + {"pending": " [NAME]", "clear-check": "",
+        case ["received", sender, at]:
+            return print_received(sender, at)
+        case ["ack" | "reopen" | "pending" | "received" | "clear-check" | "drain-sockets", *_]:
+            usage_error(f"usage: send.py {argv[0]}" + {"pending": " [NAME]", "received": " NAME HH:MM", "clear-check": "",
                          "drain-sockets": ""}.get(argv[0], " KEY"))
         case _:
             options = parse(argv)

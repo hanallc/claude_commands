@@ -2953,7 +2953,7 @@ window.fixtureRefreshList=async()=>{
 
         def save(request_root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
                  review_records: list_page.ImmediateReviewRecords, include_detail: bool, accepted_hold: bool,
-                 top_priority: list_page.TopPriority) -> tuple[list_page.ListActionSubmission, list_page.SavedActionState | None]:
+                 token_checked: bool, top_priority: list_page.TopPriority) -> tuple[list_page.ListActionSubmission, list_page.SavedActionState | None]:
             fields = parse_qs(body, keep_blank_values=True)
             if fields["action"] == ["not works"]:
                 posted.append(fields)
@@ -2961,7 +2961,8 @@ window.fixtureRefreshList=async()=>{
                     save_failed.set()
                     raise OSError("The List is temporarily unavailable.")
             return save_action(request_root, body, status, review_records=review_records,
-                               include_detail=include_detail, accepted_hold=accepted_hold, top_priority=top_priority)
+                               include_detail=include_detail, accepted_hold=accepted_hold, token_checked=token_checked,
+                               top_priority=top_priority)
 
         def send(recipient: staff.StaffId, _sender: str, message: str, *,
                  key: str, **_options: bool) -> change_page.DeliveryOutcome:

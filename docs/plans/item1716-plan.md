@@ -441,7 +441,7 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 records 
 
 ### Phase 9 — Write the pilot launch code  · status: done
 
-The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
+The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). `docs/as-built/agent-registry.md` describes the result. The code was on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
 
 ### Phase 10 — Build the Accounts move form  · status: todo
 

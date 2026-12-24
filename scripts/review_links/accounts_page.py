@@ -4593,12 +4593,6 @@ function profileWhen(){
 }
 
 function sessionCount(count){return count+(count===1 ? ' session' : ' sessions');}
-// A worker in work on the other program keeps that program until its next task.
-function nextTaskText(names){
- if(!names.length) return '';
- const all=names.length===1 ? names[0] : names.slice(0,-1).join(', ')+' and '+names.at(-1);
- return ' '+all+(names.length===1 ? ' changes at its next task.' : ' change at their next task.');
-}
 function describePilotMove(preview){
  const {members,target}=preview, destination=members[0];
  const eligible=members.filter(member=>member.eligible).length;
@@ -4623,7 +4617,7 @@ function describePilotMove(preview){
  else if(pilotEntry.liveRole) moveHint.textContent='Save sets '+name+' to '+profileDisplay(target.profile).slice(1).join(' · ')+
   (rows.length ? ' and restarts '+sessionCount(rows.length) : '')+' on '+account+timing+'.'+
   (pilotEntry.role.group==='workers' && preview.actual_account!==undefined && account!==preview.actual_account ?
-   ' The account changes for all four worker rows.' : '')+nextTaskText(preview.next_task ?? []);
+   ' The account changes for all four worker rows.' : '');
  else if(account && !target.profile) moveHint.textContent='Save moves '+subject+' to '+account+' now.';
  else{
   const action=target.remove_override ? 'Save removes the override for '+name+' and uses ' :
@@ -4713,7 +4707,7 @@ async function previewMove(){
     byte=>byte.toString(16).padStart(2,'0')).join('');
    const result=await moveEndpoint.preview_move({scope,target,request_id});
    preview={key,scope,target,request_id,preview_id:result.preview_id,members:result.members,
-    actual_account:result.actual_account,next_task:result.next_task ?? []};
+    actual_account:result.actual_account};
   }
   if(sequence!==movePreviewRequest) return;
   moveDraft=preview;

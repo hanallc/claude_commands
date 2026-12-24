@@ -654,6 +654,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
               mock.patch.object(staff, "local_by_current_session", return_value=self.staff_rows[session]),
               mock.patch.object(escalate, "typed"),
               mock.patch.object(conversation_pause, "is_showrunner_or_unit_director", return_value=False),
+              mock.patch.object(staff, "recover_after_restart"),
               mock.patch.object(review_hold, "_start_release") as launch,
               # The real activity program outlives the hook and writes in the folder that the test removes.
               mock.patch.object(os, "posix_spawnp") as activity,
