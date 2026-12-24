@@ -134,7 +134,7 @@ class PageCaptureLogTests(ReviewLinksServerFixture):
         cases: list[tuple[OSError | subprocess.SubprocessError, str]] = [
             (subprocess.TimeoutExpired(command, 15), "Firefox did not finish in 15 s"),
             (subprocess.CalledProcessError(3, command), "Firefox ended with status 3"),
-            (OSError(errno.ENOSPC, "No space left on device", "/dev/shm/secret"), "No space left on device"),
+            (OSError(errno.ENOSPC, "No space left on device", "/memory/secret"), "No space left on device"),
             (OSError("Firefox did not return a PNG within the attachment limit."),
              "Firefox did not return a PNG within the attachment limit."),
         ]
