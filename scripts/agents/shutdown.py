@@ -679,11 +679,14 @@ def _resume_worker(row: staff.StaffRow, options: CommandLine) -> int:
         return _resume_on(row, machine, options)
     from scripts.production import worker
 
-    if isinstance(row.paused, staff.Paused) or isinstance(row.exited, staff.Exited):
-        # A paused worker gets no task, and an exited one gets no new owner. End both before the worker starts.
-        _ = staff.resume(str(row.id))
-    code = worker.restore(parent.id, only=frozenset({row.id}))
+    # The restore checks no-worker mode and the holds. Then it ends the pause or the exit, and starts the worker.
+    code = worker.restore(parent.id, only=frozenset({row.id}), worker_hold=worker.WorkerHold.END)
     if code == worker.ExitCode.OK:
+        current = staff.initial_snapshot().by_id(row.id)
+        if ((isinstance(row.paused, staff.Paused) or isinstance(row.exited, staff.Exited)) and current is not None
+                and (current.paused, current.exited) == (row.paused, row.exited)):
+            # The worker needed no start, so its pause or its exit is still there.
+            _ = staff.resume(str(row.id))
         print(f"{row.name}: restored under {parent.name}")
     return int(code)
 

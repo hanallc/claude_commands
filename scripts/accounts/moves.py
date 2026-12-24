@@ -1405,6 +1405,11 @@ def _write_profile_submission(saved: ProfileSubmission) -> None:
     write_text_atomic(_profile_submission_path(saved.request_id), json.dumps(fields), new_file_mode=0o600)
 
 
+def profile_submission_is_running(saved: ProfileSubmission) -> bool:
+    """Check for a live process that applies this submission."""
+    return not saved.result and saved.owner is not None and _claim_owner_is_live(saved.owner)
+
+
 @contextmanager
 def claim_profile_submission(request_id: str, inputs: str, preview_id: str, preview: str, *, operation_id: str = "",
                              digest: bool = False, admission: AbstractContextManager[None] | None = None
@@ -1421,7 +1426,7 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
             saved = ProfileSubmission(request_id, inputs, preview_id, operation_id or uuid4().hex, preview,
                                       registry=str(registry.absolute()), pilot=is_profile_pilot_registry(registry))
         if not saved.result:
-            if saved.owner is not None and _claim_owner_is_live(saved.owner):
+            if profile_submission_is_running(saved):
                 raise ValueError("the profile move request is in progress")
             saved = replace(saved, owner=own_claim_owner())
             _write_profile_submission(saved)

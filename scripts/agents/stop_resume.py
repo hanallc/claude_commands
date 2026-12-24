@@ -81,7 +81,7 @@ from scripts.agents.stop_results import (
     StopUnproved as StopUnproved, IdleRestartBusy,
     ClaudeUp as ClaudeUp, ClaudeStartState, ResumePending as ResumePending, MoveHandedOff as MoveHandedOff, ResumeFailed as ResumeFailed,
     SessionNotFound as SessionNotFound, MoveResult as MoveResult, claude_up_line as claude_up_line,
-    ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
+    ProgramChangeStart, ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
 )
 from scripts.message import sessions
 
@@ -2320,6 +2320,11 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
         return ProfileSwitchPending(str(error))
 
 
+def _account_label(family: staff.NativeFamily, home: Path) -> str:
+    """Name the account of a home folder for its program."""
+    return accounts.claude_config_label(home) if family == "claude" else accounts.codex_home_label(home)
+
+
 def _recover_profile_source(record: StaffSnapshot, original: models_registry.LaunchSettings, failed_family: staff.NativeFamily,
                             operation: str, path: Path, journal: ProfileSwitchJournal, claim: moves.MemberMoveClaim,
                             restore_profile: Callable[[], None], *, retain_claim: bool,
@@ -2331,8 +2336,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     source = journal.source
     if not isinstance(source.home, staff.SessionHome):
         return ProfileSwitchPending("the original account is unproved")
-    label = (accounts.claude_config_label(source.home.path) if original.kind == "claude"
-             else accounts.codex_home_label(source.home.path))
+    label = _account_label(original.kind, source.home.path)
     home = source.home
     if is_test_kind(source.kind):
         group = role_map.member_account_role(moves.member_group(source), original.kind)
@@ -4032,9 +4036,26 @@ def _open_profile_move(row: StaffRow, entry: pane_record.PaneLaunch | None) -> O
     return NoOpenProfileMove.CURRENT
 
 
+def worker_change_start(row: StaffRow) -> ProgramChangeStart | ResumeFailed | NoOpenProfileMove:
+    """Read what a resume of the saved program change starts. The model row can still name the old program."""
+    move = _open_profile_move(row, None)
+    if isinstance(move, NoOpenProfileMove) or isinstance(move.settings, SourceProgram):
+        return NoOpenProfileMove.CURRENT
+    journal = ProfileSwitchJournal.read(_profile_switch_path(move.request.operation, row.id), row)
+    if isinstance(move.submission, moves.ProfileSubmission) and moves.profile_submission_is_running(move.submission):
+        # A group move keeps the claim of a finished worker until the group ends.
+        return NoOpenProfileMove.CURRENT if journal.terminal else ResumeFailed(
+            str(row.current_session), f"the profile move request is in progress. Run `agents resume {row.name}` after it ends")
+    home = journal.source.home
+    if (journal.step in (ProfileSwitchStep.ROLLBACK_RESERVED, ProfileSwitchStep.ROLLED_BACK)
+            and isinstance(home, staff.SessionHome)):
+        return ProgramChangeStart(move.original.kind, _account_label(move.original.kind, home.path))
+    return ProgramChangeStart(move.settings.kind, move.request.account)
+
+
 def resume_worker_program(row: StaffRow, record: StaffSnapshot,
                           hold: worker_panes.WorkerLockHold) -> ResumeResult | NoOpenProfileMove:
-    """Finish the saved program change of a stopped worker that has an open task."""
+    """Start or finish the saved program change of a worker."""
     from scripts.agents import worker_switch
 
     move = _open_profile_move(row, None)
@@ -4206,8 +4227,7 @@ def _resume_source_program(row: StaffRow, record: StaffSnapshot, move: OpenProfi
         return ResumeFailed(str(row.current_session), result.reason)
     journal = ProfileSwitchJournal.read(_profile_switch_path(move.request.operation, row.id), row)
     home = result.member.home
-    account = ("" if not isinstance(home, staff.SessionHome) else accounts.claude_config_label(home.path)
-               if move.original.kind == "claude" else accounts.codex_home_label(home.path))
+    account = _account_label(move.original.kind, home.path) if isinstance(home, staff.SessionHome) else ""
     source_pane = "" if isinstance(journal.source_pane, NoSourcePane) else journal.source_pane.pane
     return ClaudeUp(str(result.member.current_session), journal.rollback_pane or source_pane, account, monotonic() - began,
                     start_state=ClaudeStartState.STARTED if journal.rollback_pane else ClaudeStartState.ALREADY_RUNNING)

@@ -889,6 +889,45 @@ class WorkerCommandTests(unittest.TestCase):
         close.assert_not_called()
         submit.assert_not_called()
 
+    @contextmanager
+    def stopped_start(self, row: staff.StaffRow) -> Generator[list[staff.Paused | staff.Active]]:
+        """Stop each worker start, and save the pause that the worker has at that time."""
+        pauses: list[staff.Paused | staff.Active] = []
+
+        def start(*_arguments: object, **_options: object) -> None:
+            pauses.append(self.pause_of(row))
+            raise OSError("Fixture stop.")
+
+        with patch.object(worker_panes, "start_or_resume", side_effect=start):
+            yield pauses
+
+    @staticmethod
+    def pause_of(row: staff.StaffRow) -> staff.Paused | staff.Active:
+        current = staff.by_id(row.id)
+        assert current is not None
+        return current.paused
+
+    def test_a_restore_ends_the_pause_of_an_idle_worker_after_the_checks_and_before_the_start(self) -> None:
+        from scripts.agents import shutdown_record
+        from scripts.whoami import quota_state
+
+        row = self.opened().row
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        shutdown_record.save([str(row.id)])
+        pause = staff.Paused("now", "user", "Fixture pause.")
+        _ = staff.set_hold(row.id, pause)
+
+        def restore() -> worker.ExitCode:
+            return worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=worker.RestoreReport(),
+                                  worker_hold=worker.WorkerHold.END)
+
+        with self.stopped_start(row) as pauses:
+            with patch.object(quota_state, "no_worker_mode", return_value=True):
+                self.assertIs(restore(), worker.ExitCode.REFUSED)
+            self.assertEqual((pauses, self.pause_of(row)), ([], pause))
+            self.assertIs(restore(), worker.ExitCode.UNCERTAIN)
+        self.assertEqual(pauses, [staff.Active()])
+
     def test_restart_restore_waits_for_the_name_and_dispatch_locks(self) -> None:
         opened = self.opened()
         row = opened.row
@@ -4570,7 +4609,8 @@ class WorkerCommandTests(unittest.TestCase):
     def test_stopped_run_restores_the_worker_after_park_close(self) -> None:
         self.check_stopped_parked_worker(prior_done=False, close_pending=True)
 
-    def test_run_result_does_not_start_a_parked_worker_on_an_account_without_quota(self) -> None:
+    def parked_worker(self) -> staff.StaffRow:
+        """Park a Codex worker that waits for a detached run."""
         self.agent.finish_after = 1
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         pane, _ = self.agent.submitted[-1]
@@ -4583,7 +4623,28 @@ class WorkerCommandTests(unittest.TestCase):
             self.agent.complete(pane)
             self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
         self.assertNotIn(pane, self.fixture.world.locations)
-        parent = self.fixture.parent.id
+        return row
+
+    def test_a_restore_ends_the_pause_of_a_parked_worker_after_the_checks_and_before_the_start(self) -> None:
+        from scripts.whoami import quota_state
+
+        row, parent = self.parked_worker(), self.fixture.parent.id
+        pause = staff.Paused("now", "user", "Fixture pause.")
+        _ = staff.set_hold(row.id, pause)
+        request = worker.ParkedRestoreRequest(frozenset({row.id}), worker_panes.ConfiguredWorkerAccount.CURRENT,
+                                              {}, herdr.CodexLaunchRead.CURRENT, worker_hold=worker.WorkerHold.END)
+        with (worker_panes.worker_lock(parent, staff.WorkerName.parse(row.name)) as hold,
+              self.stopped_start(row) as pauses):
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            with patch.object(quota_state, "no_worker_mode", return_value=True):
+                self.assertIsInstance(worker.restore_parked_worker(row, parent, hold, request=request), worker.ParkedStartRefused)
+            self.assertEqual((pauses, self.pause_of(row)), ([], pause))
+            with self.assertRaisesRegex(OSError, "Fixture stop."):
+                _ = worker.restore_parked_worker(row, parent, hold, request=request)
+        self.assertEqual(pauses, [staff.Active()])
+
+    def test_run_result_does_not_start_a_parked_worker_on_an_account_without_quota(self) -> None:
+        row, parent = self.parked_worker(), self.fixture.parent.id
         empty = accounts.ExhaustedAccount("codex2", datetime.now(timezone.utc) + timedelta(days=2))
         request = worker.ParkedRestoreRequest(frozenset({row.id}), worker_panes.ConfiguredWorkerAccount.CURRENT,
                                               {}, herdr.CodexLaunchRead.CURRENT)

@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from scripts.whoami import note_file
 
@@ -99,6 +99,13 @@ class ResumePending:
     session_id: str
     account: str
     reason: str
+
+
+@dataclass(frozen=True)
+class ProgramChangeStart:
+    """The program and the account that a resume of an open program change starts."""
+    family: Literal["claude", "codex"]
+    account: str
 
 
 ResumeResult = ClaudeUp | ResumeFailed | SessionNotFound
