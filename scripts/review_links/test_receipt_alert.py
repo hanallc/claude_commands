@@ -9,16 +9,17 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import redirect_stderr
 from dataclasses import replace
+from datetime import UTC, datetime
 from functools import partial
 from io import StringIO
 from pathlib import Path
 from typing import Literal, cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 from uuid import uuid4
 
 from scripts.build_queue import kill_action
-from scripts.lib import conf
+from scripts.lib import conf, user_zone
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send
@@ -26,8 +27,8 @@ from scripts.message.send_result import HandoffWait
 from scripts.production import change_review, list_records, staff, the_list
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    change_page, console_tune, images, new_item_dialog, page_frame, receipt_alert,
-    review_actions, review_items, review_page, review_submissions, send_hold, serve,
+    change_page, console_tune, images, new_item_dialog, page_frame, picture_saves, receipt_alert,
+    review_actions, review_items, review_page, review_submissions, save_log, send_hold, serve,
 )
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, setUpModule as setUpModule
 from scripts.review_links.test_send_hold import Replays
@@ -322,6 +323,220 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                     alert.assert_called_once_with(keeper.id, change_page.SENDER, text, purpose="alert",
                                                   key=change_page.review_delivery_key(source, item.id, key, purpose="approval"))
 
+    def picture_holds(self, folder: Path) -> send_hold.Holds:
+        holds = send_hold.Holds(folder, Replays(), picture_receipt=partial(picture_saves.batch, self.root))
+        self.addCleanup(holds.stop_if_idle)
+        return holds
+
+    def apply_with_pictures(self, holds: send_hold.Holds, keeper: staff.StaffRow, item: str) -> str:
+        """Apply the words of a save that has two pictures. Return the hold ID."""
+        key = send_hold.new_hold_id()
+        body = urlencode({"action": "tell", "keeper": keeper.id, "id": item, "words": WORDS}).encode()
+        with holds.direct(page_frame.LIST_PAGE_PATH, {send_hold.PICTURES_HEADER: "2"}, body, key) as save:
+            assert isinstance(save, send_hold.DirectSave)
+            save.result = send_hold.HeldResponse(200, "application/json", b"{}")
+        return key
+
+    def test_a_missing_picture_gives_one_alert_after_the_limit(self) -> None:
+        set_alert_hour()
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "The title", owner=keeper.id, source="nate", changes={"producer": keeper.id})
+        for case in ("released", "confirmed", "old confirmed", "restart", "stop", "complete"):
+            with (self.subTest(case=case), patch.object(time, "time", return_value=START) as clock,
+                  patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
+                folder = self.root / f"pictures {case}"
+                holds = self.picture_holds(folder)
+                key = self.apply_with_pictures(holds, keeper, item.id)
+                file = folder / f"{key}.json"
+                start = START
+                holds.record_picture(key, "1", {"result": "stored"})
+                # A late confirmation does not start the time again.
+                clock.return_value = START + 1800
+                if case != "released":
+                    holds.confirm(key)
+                if case == "complete":
+                    holds.record_picture(key, "2", {"result": "unreadable"})
+                if case == "old confirmed":
+                    # A file from an earlier server has only the time of the confirmation.
+                    saved = cast(send_hold.ConfirmedFile, json.loads(file.read_text()))
+                    assert "pictures" in saved
+                    del saved["pictures"]["alert"]
+                    _ = file.write_text(json.dumps(saved))
+                    start += 1800
+                if case in ("old confirmed", "restart"):
+                    self.assertTrue(holds.stop_if_idle())
+                    holds = self.picture_holds(folder)
+                    holds.recover()
+                if case == "stop":
+                    receipt_alert.check_saves(holds, stopped=True)
+                    start += 7200
+                    clock.return_value = start
+                    receipt_alert.check_saves(holds, stopped=True)
+                    receipt_alert.check_saves(holds, stopped=False)
+                clock.return_value = start + 3599
+                receipt_alert.check_saves(holds, stopped=False)
+                alert.assert_not_called()
+                clock.return_value = start + 3600
+                receipt_alert.check_saves(holds, stopped=False)
+                receipt_alert.check_saves(holds, stopped=False)
+                if case == "released":
+                    holds.confirm(key)
+                self.assertTrue(holds.stop_if_idle())
+                restarted = self.picture_holds(folder)
+                restarted.recover()
+                clock.return_value = start + 7200
+                receipt_alert.check_saves(restarted, stopped=False)
+                if case == "complete":
+                    alert.assert_not_called()
+                    continue
+                text = (f"A picture of a save did not arrive\nItem: {item.id} The title\nPictures that arrived: 1 of 2\n"
+                        + "Last error: The browser has not sent each picture.\nThe words are saved.")
+                alert.assert_called_once_with(
+                    keeper.id, change_page.SENDER, text, purpose="alert",
+                    key=change_page.review_delivery_key(self.root, "", key, purpose="picture"))
+                self.assertEqual(restarted.pictures(key)["results"], {"1": {"result": "stored"}})
+
+    def test_one_fault_does_not_stop_the_other_picture_alerts(self) -> None:
+        set_alert_hour()
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "The title", owner=keeper.id, source="nate", changes={"producer": keeper.id})
+        holds = self.picture_holds(self.root / "pictures")
+        errors = StringIO()
+        with (patch.object(time, "time", return_value=START) as clock, redirect_stderr(errors),
+              patch.object(receipt_alert, "send_to_staff") as alert):
+            for _ in range(2):
+                _ = self.apply_with_pictures(holds, keeper, item.id)
+            clock.return_value = START + 3600
+            # A temporary read fault does not select another recipient.
+            with patch.object(list_records, "load", side_effect=PermissionError("The item is not readable.")):
+                receipt_alert.check_saves(holds, stopped=False)
+            alert.assert_not_called()
+            alert.side_effect = (OSError("The sender is not available."), change_page.DeliveryConfirmed())
+            receipt_alert.check_saves(holds, stopped=False)
+            self.assertEqual(alert.call_count, 2)
+            alert.side_effect = None
+            alert.return_value = change_page.DeliveryConfirmed()
+            receipt_alert.check_saves(holds, stopped=False)
+            self.assertEqual(alert.call_count, 3)
+            self.assertEqual(alert.call_args_list[0], alert.call_args_list[2])
+            self.assertEqual({call.args[0] for call in alert.call_args_list}, {keeper.id})
+        self.assertIn("The sender is not available.", errors.getvalue())
+
+    def damaged_press(self, folder: Path, target: save_log.Target, content: str = "{damaged") -> tuple[send_hold.Holds, Path]:
+        """Start a server that finds one damaged press of this item, stored at START."""
+        file = folder / send_hold.HOLD_FOLDER / f"{send_hold.new_hold_id()}.json"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        _ = file.write_text(content)
+        os.utime(file, (START, START))
+        if target.item:
+            save_log.record(folder, file.stem, target, "stored", START)
+        holds = send_hold.Holds(file.parent, Replays(), check=lambda path, headers, body, key: send_hold.NotDone())
+        self.addCleanup(holds.stop_if_idle)
+        holds.recover()
+        return holds, file
+
+    def test_a_damaged_press_gives_one_alert_after_the_limit(self) -> None:
+        set_alert_hour()
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "The title", owner=keeper.id, source="nate", changes={"producer": keeper.id})
+        holder = replace(keeper, id=staff.StaffId("alert-holder"), name="holder", duties=(staff.Duty.UNROUTED_ALERTS,))
+        body = urlencode({"action": "tell", "keeper": keeper.id, "id": item.id, "words": WORDS}).encode()
+        for case in ("known", "studio", "incomplete", "missing item", "unknown", "stop", "new POST"):
+            with (self.subTest(case=case), patch.object(time, "time", return_value=START) as clock,
+                  staff.supplied_snapshot(staff.StaffSnapshot((keeper, holder))), redirect_stderr(StringIO()),
+                  patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
+                number = {"studio": f"{keeper.id}/{item.id}", "missing item": "L999", "unknown": ""}.get(case, item.id)
+                content = '{"state": "pending", "body": "d29yZHM="}' if case == "incomplete" else "{damaged"
+                root = self.root / f"damaged {case}"
+                holds, file = self.damaged_press(root, save_log.Target(number, "tell"), content)
+                start = START
+                if case == "stop":
+                    receipt_alert.check_saves(holds, stopped=True)
+                    start += 7200
+                    clock.return_value = start
+                    receipt_alert.check_saves(holds, stopped=True)
+                    receipt_alert.check_saves(holds, stopped=False)
+                clock.return_value = start + 3599
+                receipt_alert.check_saves(holds, stopped=False)
+                alert.assert_not_called()
+                if case == "new POST":
+                    _ = holds.hold(page_frame.LIST_PAGE_PATH, {}, body, 86400, request_id=file.stem)
+                    self.assertIsInstance(holds.result(file.stem, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
+                clock.return_value = start + 3600
+                receipt_alert.check_saves(holds, stopped=False)
+                receipt_alert.check_saves(holds, stopped=False)
+                if case == "new POST":
+                    alert.assert_not_called()
+                    self.assertEqual(holds.damaged_files(), {})
+                    continue
+                # A restart and the removal of old files keep the mark of the alert.
+                self.assertTrue(holds.stop_if_idle())
+                clock.return_value = start + 3 * send_hold.result_keep_seconds()
+                restarted = send_hold.Holds(file.parent, Replays())
+                self.addCleanup(restarted.stop_if_idle)
+                restarted.recover()
+                receipt_alert.check_saves(restarted, stopped=False)
+                written = user_zone.shown_time(datetime.fromtimestamp(START, UTC), labeled=True)
+                action, state = ("tell", "stored") if number else ("unknown", "none")
+                text = (f"The server cannot read a stored press\nItem: {number or 'none'}\nAction: {action}\n"
+                        + f"Last record in the save log: {state}\nFile time: {written}\nFile: {file}\n"
+                        + "Last error: The file of the press is damaged.\n"
+                        + "Read the words in the file. If the item does not have this press, apply it for nate.\n"
+                        + "The browser of nate can send the press again.\n"
+                        + "Do not apply it if the last record is applied, confirmed, refused, undone or kept by rule 3.")
+                alert.assert_called_once_with(
+                    holder.id if case in ("missing item", "unknown") else keeper.id, change_page.SENDER, text, purpose="alert",
+                    key=change_page.review_delivery_key(file, "", file.stem, purpose="damaged"))
+                self.assertEqual(file.read_text(), content)
+                marks = root / f"{send_hold.HOLD_FOLDER}-damaged.json"
+                self.assertIn(file.name, marks.read_text())
+                file.unlink()
+                restarted.expire()
+                self.assertEqual(cast(object, json.loads(marks.read_text())), {})
+
+    def test_one_fault_does_not_stop_the_other_damaged_press_alerts(self) -> None:
+        set_alert_hour()
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "The title", owner=keeper.id, source="nate", changes={"producer": keeper.id})
+        target = save_log.Target(item.id, "tell")
+        errors = StringIO()
+        with (patch.object(time, "time", return_value=START) as clock, redirect_stderr(errors),
+              patch.object(save_log, "last_records", wraps=save_log.last_records) as read_log,
+              patch.object(receipt_alert, "send_to_staff") as alert):
+            _ = self.damaged_press(self.root / "damaged", target)
+            holds, _ = self.damaged_press(self.root / "damaged", target)
+            receipt_alert.check_saves(holds, stopped=False)
+            read_log.assert_not_called()
+            clock.return_value = START + 3600
+            alert.side_effect = (OSError("The sender is not available."), change_page.DeliveryConfirmed(),
+                                 change_page.DeliveryConfirmed())
+            for _ in range(3):
+                receipt_alert.check_saves(holds, stopped=False)
+            self.assertEqual(alert.call_count, 3)
+            self.assertEqual(alert.call_args_list[0], alert.call_args_list[2])
+            # The first pass has two late files, the second pass has one and the third pass has none.
+            self.assertEqual(read_log.call_count, 2)
+        self.assertIn("The sender is not available.", errors.getvalue())
+
+    def test_a_missing_picture_or_a_damaged_press_starts_the_alert_check(self) -> None:
+        idle = Mock(is_alive=Mock(return_value=False))
+        damaged: dict[Path, send_hold.StoredAlert] = {self.root / "press.json": {"since": START}}
+        cases: tuple[tuple[dict[str, float], dict[Path, send_hold.StoredAlert]], ...] = (
+            ({}, {}), ({send_hold.new_hold_id(): START}, {}), ({}, damaged))
+        for waits, files in cases:
+            with (self.subTest(waits=bool(waits), files=bool(files)), patch.object(self.server, "watch_disks", False),
+                  patch.object(self.server, "next_code_check", 0.0),
+                  patch.object(self.server, "next_list_projection_check", float("inf")),
+                  patch.object(self.server, "next_tailscale_check", float("inf")),
+                  patch.object(serve, "loaded_module_stamps", return_value={}),
+                  patch.object(self.server, "review_words_recovery", None),
+                  patch.object(self.server.send_holds, "picture_waits", return_value=waits),
+                  patch.object(self.server.send_holds, "damaged_files", return_value=files),
+                  patch.object(self.server, "recovery_thread", return_value=idle),
+                  patch.object(self.server, "start_recovery_thread", return_value=idle) as start):
+                serve.ReviewLinksServer.service_actions(self.server)
+                self.assertEqual("Review words recovery" in [call.args[0] for call in start.call_args_list], bool(waits or files))
+
     def test_each_open_save_gives_one_alert_to_staff(self) -> None:
         set_alert_hour()
         keeper = self.configure_list_keeper()
@@ -435,7 +650,7 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                 alert.assert_called_once()
 
     def open_alerts(self, keeper: staff.StaffRow) -> tuple[Callable[[], None], ...]:
-        """Start one open save, one held change message and one held Review message."""
+        """Start one open save, one held change message, one held Review message and one save without its pictures."""
         holds = send_hold.Holds(self.root / "holds", Replays())
         self.addCleanup(holds.stop_if_idle)
         _ = holds.hold(serve.QUEUE_MOVE_PATH, {}, b"{}", 86400)
@@ -456,6 +671,12 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                                                                   lambda notice: "saved", status, revision="")
             change_page.deliver(delivery, status)
             checks.append(partial(receipt_alert.check_messages, status))
+        item = the_list.add(keeper.id, "The title", owner=keeper.id, source="nate", changes={"producer": keeper.id})
+        pictures = self.picture_holds(self.root / "pictures")
+        _ = self.apply_with_pictures(pictures, keeper, item.id)
+        checks.append(partial(receipt_alert.check_saves, pictures, stopped=False))
+        damaged, _ = self.damaged_press(self.root / "damaged", save_log.Target(item.id, "tell"))
+        checks.append(partial(receipt_alert.check_saves, damaged, stopped=False))
         return tuple(checks)
 
     def test_a_final_send_failure_goes_to_the_duty_holder_and_then_waits(self) -> None:
