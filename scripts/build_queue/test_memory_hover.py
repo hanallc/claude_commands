@@ -4152,7 +4152,9 @@ document.querySelector('#result').textContent = JSON.stringify(results);
                 day = aws_bill_categories.category_day(bill)
                 self.assertEqual(day["categories"][0]["amount_usd"], raw)
                 self.assertEqual(day["amount_usd"], raw)
-                self.assertEqual(aws_bill_categories.history_amount(usd), daily)
+                shown = self.page_expression("awsAmount(awsSum([data]))",
+                                             {"state": "final", "runs": 0, "amount_usd": aws_bill_categories.history_amount(usd)}, walk=True)
+                self.assertEqual(shown, "$" + daily)
                 result = self.page_expression("""(() => {
                   const measure = n => {
                     const [group] = awsBillGroups(Array(n).fill(data.bill));
@@ -4161,6 +4163,29 @@ document.querySelector('#result').textContent = JSON.stringify(results);
                   return [measure(1), measure(data.count)];
                 })()""", {"bill": day, "count": count}, walk=True)
                 self.assertEqual(result, [[int(Decimal(daily) * 100)] * 2, [period, period]])
+
+    def test_aws_bill_bars_history_and_total_agree_when_rounded_days_do_not(self) -> None:
+        from decimal import Decimal
+        from scripts.build_queue import aws_bill_categories
+
+        days: list[dict[str, object]] = []
+        bills: dict[str, dict[str, object]] = {}
+        for date in ("2026-11-03", "2026-11-02", "2026-11-01"):
+            # Three rounded days add up to $3.00. The exact sum is 3.012.
+            bills[date] = {"state": "final", "amount_usd": "1.004", "categories": [
+                {"name": "Disks", "detail": "charge", "amount_usd": "1.004",
+                 "parts": [{"name": "EBS:Disk", "location": "us-east-1", "amount_usd": "1.004"}]}]}
+            days.append({"day": date, "state": "final", "runs": 0, "amount_usd": aws_bill_categories.history_amount(Decimal("1.004"))})
+        shown = cast(list[str], self.page_expression("""["month","year"].flatMap(period => {
+          const [row] = awsPeriods(period, data.days);
+          return [awsAmount(row), awsPeriodDetail(row, data.bills, awsNewPeriodView())];
+        })""", {"days": days, "bills": bills}, walk=True, history=True))
+        month, month_detail, year, year_detail = shown
+        self.assertEqual((month, year), ("$3.01", "$3.01"))
+        for detail in (month_detail, year_detail):
+            self.assertIn('Total</td><td class="num">$3.01', detail)
+        self.assertIn("2026-11-02 · $1.00", month_detail)
+        self.assertIn("November 2026 · $3.01", year_detail)
 
     def test_aws_bill_total_is_the_row_sum_and_the_estimate_has_its_own_line(self) -> None:
         low, day, month = cast(list[str], self.page_expression("""(() => {

@@ -56,6 +56,10 @@ def _no_job_start() -> records.NoJobStart:
     return records.NO_JOB_START
 
 
+def _no_github_run() -> records.GitHubRunNotRecorded:
+    return records.GITHUB_RUN_NOT_RECORDED
+
+
 class AdmissionUnavailable(RuntimeError):
     """A bounded queue query has no answer."""
 
@@ -317,6 +321,8 @@ class ServiceEstimateRequest(CallerCode):
     route: target_config.StepRoute = field(default_factory=lambda: records.DIRECT_CARGO, kw_only=True)
     # An older client sends no job start, and the service reads that as NoJobStart.
     job_start: records.CiJobStart = field(default_factory=_no_job_start, kw_only=True)
+    # An older client sends no GitHub run, and the service reads that as GitHubRunNotRecorded.
+    github_run: records.CiGitHubRun = field(default_factory=_no_github_run, kw_only=True)
     item: ItemRecord | None = field(default=None, kw_only=True)
 
 
