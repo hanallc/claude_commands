@@ -41,6 +41,7 @@ from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 from scripts.lint import sweep
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.process_group import send_process_group
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 from scripts.lint import tmp_sweep
@@ -2860,7 +2861,7 @@ print(json.dumps({'descendant': child.pid, 'group': os.getpgrp(), 'held': held})
 
     @contextmanager
     def waiting_run(self, program: str, *arguments: str, source: Path | None = None, commit: str | None = None,
-                    tree: Path | None = None) -> Generator[subprocess.Popen[str]]:
+                    tree: Path | None = None) -> Generator[ManagedProcess[str]]:
         """Run `program` in a copy until it prints one line, then give the process that waits for it."""
         checkout = Path(__file__).resolve().parents[2] if tree is None else tree
         options = list(self.run_arguments())
@@ -2868,19 +2869,13 @@ print(json.dumps({'descendant': child.pid, 'group': os.getpgrp(), 'held': held})
             options[options.index("--source") + 1] = str(source)
         if commit is not None:
             options[options.index("--commit") + 1] = commit
-        process = subprocess.Popen([sys.executable, "-m", "scripts.lib.build_copies", *options,
-                                    sys.executable, "-c", program, *arguments], cwd=checkout, text=True,
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   start_new_session=True, env={**os.environ, "PYTHONPATH": str(checkout)})
-        assert process.stdout is not None
-        try:
+        with launch([sys.executable, "-m", "scripts.lib.build_copies", *options, sys.executable, "-c", program, *arguments],
+                    cwd=checkout, env={**os.environ, "PYTHONPATH": str(checkout)}, text=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            assert process.stdout is not None
             if process.stdout.readline() == "":
                 self.fail(process.communicate(timeout=TEST_HANG_GUARD_SECS)[1])
             yield process
-        finally:
-            if process.poll() is None:
-                process.kill()
-            _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def test_the_wait_of_a_run_refuses_a_take_of_its_copy_its_source_and_its_publication_name(self) -> None:
         self.record_run_caller()
@@ -2912,7 +2907,7 @@ print(json.dumps({'descendant': child.pid, 'group': os.getpgrp(), 'held': held})
                     self.fail(f"a second program took the {name} during the wait")
             self.assertEqual((self.lease(path)["pid"], self.lease(path)["released"]), (process.pid, False))
             self.assertNotEqual(list(locks.glob("*.lock")), [])
-            _, errors = process.communicate("", timeout=TEST_HANG_GUARD_SECS)
+            _, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((process.returncode, errors), (0, ""))
         self.assertTrue(self.lease(path)["released"])
         self.assertEqual(list(locks.glob("*.lock")), [])
@@ -2949,7 +2944,7 @@ with open(sys.argv[1], 'w') as output:
         with self.waiting_run(program, str(record)) as process:
             with record.open() as reader:
                 child = int(reader.readline())
-                send_process_group(process.pid, signal.SIGINT)
+                process.send_group_signal(signal.SIGINT)
                 _, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual((process.returncode, errors), (130, ""))
                 self.assertEqual(reader.read(), "", "the command still runs")
@@ -2966,7 +2961,7 @@ with open(sys.argv[1], 'w') as output:
             process.terminate()
             self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGTERM)
             self.assertEqual(build_folders.build_folder_state(path), "held")
-            _ = process.communicate("", timeout=TEST_HANG_GUARD_SECS)
+            _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertFalse(self.lease(path)["released"])
         self.assertEqual(build_folders.build_folder_state(path), "free")
 
@@ -3022,7 +3017,7 @@ print(json.dumps({'input': sys.stdin.read(), 'environment': dict(os.environ), 's
         with self.waiting_run("import sys; print('ready', flush=True); sys.stdin.read()",
                               source=source, commit=commit) as process:
             self.assertEqual(self.git(self.source, *reference), commit)
-            _, errors = process.communicate("", timeout=TEST_HANG_GUARD_SECS)
+            _, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((process.returncode, errors), (0, ""))
         self.assertEqual(self.git(self.source, *reference), "")
 
@@ -3069,7 +3064,7 @@ print(json.dumps({'input': sys.stdin.read(), 'environment': dict(os.environ), 's
                               source=source, commit=commit, tree=tree) as process:
             for name in waiter:
                 (tree / "scripts/lib" / name).unlink()
-            _, errors = process.communicate("", timeout=TEST_HANG_GUARD_SECS)
+            _, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((process.returncode, errors), (7, ""))
         self.assertTrue(self.lease(path)["released"])
         self.assertEqual(self.git(self.source, "for-each-ref", "refs/build-copies/"), "")
