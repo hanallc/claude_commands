@@ -452,10 +452,14 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/production/test_gate_default_placement.py", "MEMORY_ROOT = '" + memory + "'"),
             # List 2673: the scratch sweep lists idle hand folders in the memory root.
             ("scripts/lint/tmp_sweep.py", 'MEMORY_ROOT = "' + memory + '"'),
+            # List 6116: a page picture keeps its short-lived Firefox profile in the memory root.
+            ("scripts/review_links/capture_profile.py", 'MEMORY_ROOT = Path("' + memory + '")'),
             # List 6148: a Mac run can return files to the memory root, but not to a device path.
             ("scripts/mac_test/named_paths.py",
              'return any(path.is_relative_to(root) for root in ("/dev", "/proc", "/sys")) and not path.is_relative_to("'
              + memory + '")'),
+            # List 780: a fixture finds each use of a left-out file by its access time, which this folder records.
+            ("scripts/lib/helper_tree_test_support.py", 'TRAP_ROOT = Path("' + memory + '")'),
         }
         # bob, List 542 choice c: the AWS gate box keeps its suites in memory until nate answers.
         aws_box = {

@@ -18,6 +18,7 @@ class TokenUsageJson(TypedDict, total=False):
 
 class TokenInfoJson(TypedDict, total=False):
     last_token_usage: TokenUsageJson
+    model_context_window: int | None
 
 
 class RolloutItemJson(TypedDict, total=False):

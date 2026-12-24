@@ -35,6 +35,7 @@ from weakref import finalize
 from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast, overload, override
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target.aws_cli import GateAwsCliCall as GateAwsCliCall
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib import atomic_file, conf, process_start
@@ -871,14 +872,6 @@ GATE_ATTEMPT_STARTED_FIELD = 'attempt_started_at'
 # The named local steps of the attempt before its box starts (List 781).
 GATE_LOCAL_STEPS_FIELD = 'local_steps'
 GATE_COST_LEDGER_LOCKS_FIELD = 'cost_ledger_locks'
-
-
-@dataclass(frozen=True)
-class GateAwsCliCall:
-    service: str
-    operation: str
-    started_at: float
-    ended_at: float
 
 
 @dataclass(frozen=True)
@@ -4596,7 +4589,7 @@ def send_limit_event(event: LimitEvent) -> bool:
     result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--once-per-key", "--text",
                              notice, urgent=False), capture_output=True, text=True, timeout=event.timeout_s, check=False)
-    delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+    delivered = send_result.handed_over(result.returncode, result.stdout, accept_skipped=True)
     if not delivered:
         outcome = send_result.send_outcome(result.returncode, result.stdout)
         delivered = (isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "queued"

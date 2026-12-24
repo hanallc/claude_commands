@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import IO, Literal, Protocol, cast, final, override
@@ -39,7 +40,7 @@ from scripts.list_stop import admission
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import atomic_file, conf, file_lock, main_publish, operation_deadline
+from scripts.lib import atomic_file, conf, file_lock, operation_deadline, ssh_command
 from scripts.lib.garbage_test_support import loop_objects
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
@@ -3160,19 +3161,19 @@ the_list.fire_scheduled(timedelta(minutes=2))
         run_key = "fixture run"
         receipt = subprocess.CompletedProcess(["ssh"], 0, f"confirmed {item.id}\n", "")
         with (patch.object(remote, "local_machine", return_value="mac"),
-              patch.object(sys, "platform", "darwin"),
-              patch.object(main_publish, "ssh", return_value=receipt) as ssh):
+              patch.object(staff, "is_owner", return_value=False),
+              patch.object(ssh_command, "run_command", return_value=receipt) as ssh):
             the_list.fire_scheduled(UPKEEP_INTERVAL)
             self.assertEqual(attempted.read_text(), "")
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(self.command("confirm", "--id", item.id, "--run", run_key),
                              (0, f"confirmed {item.id}\n", ""))
-            args = cast(tuple[str, ...], ssh.call_args.args)
-            self.assertEqual(shlex.split(args[0]), ["CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={MORTY.current_session}",
+            ssh.assert_called_once()
+            command, limit = cast(tuple[list[str], float], ssh.call_args.args)
+            self.assertEqual((command[0], command[-2], limit), (os.environ.get("ZONE_SSH") or "ssh", "natedev", 45))
+            self.assertEqual(shlex.split(command[-1]), ["cd", "/", "&&", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={MORTY.current_session}",
                              "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/production/the_list.py",
                              "confirm", "--id", item.id, "--run", run_key])
-            ssh.assert_called_once_with(args[0], ssh_program=os.environ.get("ZONE_SSH") or "ssh", host="natedev",
-                                        time_limit=main_publish.CommandTimeLimit(45))
 
     def test_repeat_series_limit_uses_the_live_setting(self) -> None:
         start = "2026-11-30T17:00:00Z"
@@ -3945,6 +3946,46 @@ the_list.fire_scheduled(timedelta(minutes=2))
             code, _, errors = self.command(*add, "--title", "Show the date", "--next-step", "Check the date.")
             self.assertEqual(code, 1)
             self.assertIn("Name the check.", errors)
+
+    def test_a_second_item_with_the_same_next_step_keeps_the_refusal_of_the_first(self) -> None:
+        """List 2237: two items with the same settings and next step are not one item, so each gets one refusal at most."""
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id, "--next-step", "You do nothing.")
+        first = (*add, "--title", "Make the page fast", "--latest-status")
+        second = (*add, "--title", "Remove the token row", "--latest-status", "The row shows a token.")
+        four = "The row is gone. The alert is gone. The token stays. The page is fast."
+        for name, refuse_second in (("saved at once", False), ("refused by a fixed rule", True)):
+            with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}),
+                  patch.object(review, "review_question", return_value=refused)):
+                code, _, errors = self.command(*first, "The page is slow.")
+                self.assertEqual(code, 1)
+                self.assertIn("latest_status: Revise the list field draft. Name the check.", errors)
+                if refuse_second:
+                    code, _, errors = self.command(*second, "--done-when", four)
+                    self.assertEqual(code, 1)
+                    self.assertIn("point-at-most-three-sentences", errors)
+                    self.assertNotIn("Name the check.", errors)
+                code, _, errors = self.command(*second, "--done-when", "The row is gone.")
+                self.assertEqual((code, errors), (0, ""))
+                code, out, errors = self.command(*first, "The page opens after 9 seconds.")
+                self.assertEqual((code, errors), (0, ""))
+                self.assertEqual(list_records.load(MORTY.id, out.strip()).latest_status, "The page opens after 9 seconds.")
+                # Both refusals are used, so a third item gets its own review.
+                code, _, errors = self.command(*add, "--title", "Show the date")
+                self.assertEqual(code, 1)
+                self.assertIn("Name the check.", errors)
+
+    def test_a_new_title_with_the_same_status_is_an_edit(self) -> None:
+        """List 2237: a corrected call can change the title and the settings."""
+        same = ("add", "--source", "nate", "--owner", RUNNER.id, "--latest-status", "The page opens after 9 seconds.")
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused)):
+            code, _, errors = self.command(*same, "--item-type", "Bug", "--title", "Fast page")
+            self.assertEqual(code, 1)
+            self.assertIn("title: Revise the list field draft. Name the check.", errors)
+            code, _, errors = self.command(*same, "--item-type", "Task", "--title", "Make the page fast")
+            self.assertEqual((code, errors), (0, ""))
 
     def test_items_of_two_units_do_not_share_a_refusal(self) -> None:
         """List 2474: a new item of another unit gets its own review and keeps the refusal of the first item."""
@@ -6480,6 +6521,104 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(go_ledger.check(ledger, go_id, OWNER.id), {"ok": False, "text": "this Go was already used."})
         self.assertEqual(list_records.load(MORTY.id, item.id).asks[0].status, list_records.GoRunning(START, go_id))
 
+    def started_go(self, details: list_records.GoRequestDetails | list_records.NoGoDetails, ledger: Path
+                   ) -> tuple[list_records.ListItem, str]:
+        """Give one Go and use its check."""
+        with patch.object(the_list, "now", return_value=START):
+            item = self.add()
+            ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge.",
+                                   why="It needs nate.", config=False, requester=MORTY.id, source="morty", details=details)
+            go_id = go_ledger.record(ledger, ask=ask, item=f"{MORTY.id}/{item.id}", recipients=(OWNER.id,),
+                                     client="192.0.2.2", page="page", moment=START)["go_id"]
+            _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, go_id, source="nate")
+        if details is list_records.NoGoDetails.LEGACY:  # An older record does not track the request.
+            path = ledger / go_ledger.LEDGER_FOLDER / f"{go_id}.json"
+            fields = cast(dict[str, object], json.loads(path.read_text()))
+            self.assertIs(fields.pop("tracks_request"), True)
+            _ = path.write_text(json.dumps(fields))
+        self.assertTrue(go_ledger.check(ledger, go_id, OWNER.id)["ok"])
+        self.assertTrue(go_ledger.read(ledger, go_id)["used"])
+        self.assertIs(list_records.load(MORTY.id, item.id).asks[0].state,
+                      list_records.GoState.GIVEN if details is list_records.NoGoDetails.LEGACY else list_records.GoState.RUNNING)
+        return the_list.mark_read(MORTY.id, item.id, source="morty"), go_id
+
+    def test_a_go_that_did_not_start_returns_for_one_more_check(self) -> None:
+        ledger = self.root / "reviews"
+        _ = self.enterContext(patch.object(the_list, "now", return_value=START + timedelta(seconds=10)))
+        for details in (list_records.GoRequestDetails(RUNNER.id, "The merge waits."), list_records.NoGoDetails.LEGACY):
+            with self.subTest(details=details):
+                item, go_id = self.started_go(details, ledger)
+                give_back = partial(go_ledger.give_back, ledger, MORTY.id, item.id, "A1")
+                for person in (RUNNER, OTHER):  # RUNNER is the team, not the target.
+                    self.assertEqual(give_back(reason="The session stopped.", caller=person),
+                                     {"ok": False, "text": f"only {OWNER.name}, the target of this Go, can return it"})
+                self.assertFalse(give_back(reason="two\nlines", caller=OWNER)["ok"])
+                self.assertTrue(go_ledger.read(ledger, go_id)["used"])
+                self.assertEqual(list_records.load(MORTY.id, item.id), item)
+                for _ in range(2):  # The second command repeats a return whose answer was lost.
+                    self.assertEqual(give_back(reason="The session stopped.", caller=OWNER), {"ok": True, "text": "given"})
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual((saved.asks[0].status, saved.unread_since),
+                                 (list_records.AskGiven(START, go_id), item.unread_since))
+                self.assertEqual([change.what for change in saved.log[len(item.log):]],
+                                 [list_records.GoReturned(saved.asks[0], "The session stopped.")])
+                self.assertEqual(go_ledger.check(ledger, go_id, OWNER.id), {"ok": True, "text": "Merge."})
+                self.assertEqual(go_ledger.check(ledger, go_id, OWNER.id), {"ok": False, "text": "this Go was already used."})
+
+    def test_a_stop_during_a_go_return_keeps_the_go_and_permits_no_second_use(self) -> None:
+        ledger = self.root / "reviews"
+        _ = self.enterContext(patch.object(the_list, "now", return_value=START + timedelta(seconds=10)))
+        item, go_id = self.started_go(list_records.GoRequestDetails(RUNNER.id, "The merge waits."), ledger)
+        give_back = partial(go_ledger.give_back, ledger, MORTY.id, item.id, "A1", reason="The session stopped.", caller=OWNER)
+        with patch.object(the_list, "return_go", side_effect=OSError("stopped")), self.assertRaisesRegex(OSError, "stopped"):
+            _ = give_back()
+        self.assertFalse(go_ledger.read(ledger, go_id)["used"])
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+        self.assertEqual(go_ledger.check(ledger, go_id, OWNER.id), {"ok": False, "text": "this Go was already used."})
+        self.assertEqual(give_back(), {"ok": True, "text": "given"})
+        self.assertTrue(go_ledger.check(ledger, go_id, OWNER.id)["ok"])
+
+    def test_only_a_running_go_returns(self) -> None:
+        ledger = self.root / "reviews"
+        _ = self.enterContext(patch.object(the_list, "now", return_value=START + timedelta(seconds=10)))
+        for state in the_list.GoResultState:
+            item, go_id = self.started_go(list_records.GoRequestDetails(RUNNER.id, "The merge waits."), ledger)
+            _ = the_list.save_go_result(MORTY.id, item.id, "A1", state=state, result="Saved.", caller=OWNER)
+            self.assertEqual(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="Again.", caller=OWNER),
+                             {"ok": False, "text": f"A1 is {state}; only a running Go can wait for its start again"})
+            self.assertTrue(go_ledger.read(ledger, go_id)["used"])
+        for close in (partial(the_list.close_go_no, source="nate"), partial(the_list.close_go_in_tab, caller=OWNER),
+                      partial(the_list.withdraw_ask, reason="The step can wait.", caller=MORTY), None):
+            item = self.add()
+            ask = self.open_go_request(item)
+            if close is not None:
+                _ = close(MORTY.id, item.id, ask.ask_id)
+            before = list_records.load(MORTY.id, item.id)
+            self.assertFalse(go_ledger.give_back(ledger, MORTY.id, item.id, ask.ask_id, reason="Again.", caller=OWNER)["ok"])
+            self.assertEqual(list_records.load(MORTY.id, item.id), before)
+
+        for details in (list_records.NoGoDetails.APPROVAL, list_records.ChoiceDetails(("Keep", "Undo"), "We continue.")):
+            item = self.add()
+            choice = isinstance(details, list_records.ChoiceDetails)
+            ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE if choice else list_records.AskKind.APPROVAL,
+                                   target=OWNER.id, what="Which view?", why="It has two.", config=False,
+                                   requester=MORTY.id, source="morty", details=details)
+            self.assertIsInstance(ask, list_records.AskOpened if choice else list_records.Ask)
+            _ = the_list.give_go(MORTY.id, item.id, "A1", "d" * 32, source="nate", answer="Keep" if choice else "")
+            before = list_records.load(MORTY.id, item.id)
+            self.assertFalse(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="Again.", caller=OWNER)["ok"])
+            self.assertEqual(list_records.load(MORTY.id, item.id), before)
+
+    def test_a_returned_go_does_not_keep_the_item_unread_after_a_later_go(self) -> None:
+        ledger = self.root / "reviews"
+        _ = self.enterContext(patch.object(the_list, "now", return_value=START + timedelta(seconds=10)))
+        item, _ = self.started_go(list_records.GoRequestDetails(RUNNER.id, "The merge waits."), ledger)
+        self.assertTrue(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="The session stopped.", caller=OWNER)["ok"])
+        ask = self.open_go_request(item)
+        self.assertIsInstance(list_records.load(MORTY.id, item.id).unread_since, datetime)
+        given = the_list.give_go(MORTY.id, item.id, ask.ask_id, "e" * 32, source="nate").item
+        self.assertNotIsInstance(given.unread_since, datetime)
+
     def test_go_result_cli_saves_done_and_refused_once(self) -> None:
         for outcome in (list_records.GoDone, list_records.GoRefused):
             with self.subTest(state=outcome.state):
@@ -7587,16 +7726,41 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                list_records.ItemDependency(before.number, the_list.AFTER_CONDITION)),
             })
 
-        ready, waiting = follower(delivered), follower(working)
-        plan = the_list.make_plan(MORTY.id, source.id, (ready.number, waiting.number), "convert")
-        for member, before, marks in ((ready, delivered, list_records.NO_ITEM_MARKS), (waiting, working, blocked)):
+        ready, held, waiting = follower(delivered), follower(delivered), follower(working)
+        ready = the_list.update(MORTY.id, ready.id, {"marks": list_records.NO_ITEM_MARKS}, source="runner")
+        active: list[list_records.ListItem] = []
+        for kind in (ItemType.BUG, ItemType.QUESTION):
+            active.append(self.add("Check the draft", changes={
+                "item_type": kind, "state": ItemState.WORKING, "marks": blocked,
+                "blocked_by": (list_records.ItemDependency(source.number, the_list.AFTER_CONDITION),),
+            }))
+        moment = START + timedelta(hours=1)
+        with patch.object(the_list, "now", return_value=moment):
+            numbers = tuple(item.number for item in (ready, held, waiting, *active))
+            plan = the_list.make_plan(MORTY.id, source.id, numbers, "convert")
+        for member, expected in zip(active, (ItemState.QUEUED, ItemState.WORKING), strict=True):
+            with self.subTest(kind=member.item_type):
+                saved = list_records.load(MORTY.id, member.id)
+                self.assertEqual((saved.state, saved.marks, saved.blocked_by), (expected, list_records.NO_ITEM_MARKS, ()))
+                self.assertEqual(saved.state_entered, moment if expected is ItemState.QUEUED else member.state_entered)
+                change, removal = saved.log[len(member.log):]
+                fields: list_records.LogFields = {"marks": list_records.NO_ITEM_MARKS}
+                if expected is ItemState.QUEUED:
+                    fields["state"] = expected
+                self.assertEqual((change.time, change.what), (moment, list_records.FieldChange("Updated", fields)))
+                self.assertIsInstance(removal.what, str)
+                self.assertIn(f"After item {source.number}", str(removal.what))
+        for member, before, marks in ((ready, delivered, list_records.NO_ITEM_MARKS),
+                                      (held, delivered, list_records.NO_ITEM_MARKS), (waiting, working, blocked)):
             with self.subTest(before=before.state):
                 saved = list_records.load(MORTY.id, member.id)
                 self.assertEqual(saved.part_of, plan.number)
                 self.assertIs(saved.state, ItemState.QUEUED)
                 self.assertEqual(saved.marks, marks)
                 self.assertEqual(saved.blocked_by, (list_records.ItemDependency(before.number, the_list.AFTER_CONDITION),))
-                self.assertEqual(saved.log[:-1], member.log)
+                changes = (list_records.ItemChange(moment, list_records.FieldChange("Updated", {"marks": marks}),
+                                                   saved.log[-1].source),) if marks != member.marks else ()
+                self.assertEqual(saved.log[:-1], (*member.log, *changes))
                 note = saved.log[-1].what
                 assert isinstance(note, str)
                 self.assertIn("removed", note.lower())
@@ -9215,16 +9379,25 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("not-fixed", "--id", identity, "--words", words, "--reason", "Again.",
                                       "--source", "morty"), (1, "", f"the_list: {the_list.NOT_FIXED_STATES}\n"))
 
-        for index, eta in enumerate((list_records.EtaStatus.NOT_ASKED, list_records.EtaStatus.PENDING,
-                                     list_records.EtaStatus.DELIVERED, START)):
-            with self.subTest(action="Studio Not fixed", eta=eta):
+        cases = ((list_records.EtaStatus.NOT_ASKED, words), (list_records.EtaStatus.PENDING, words),
+                 (list_records.EtaStatus.DELIVERED, words), (START, words),
+                 (list_records.EtaStatus.DELIVERED, "Cannot scroll. ".ljust(12000, "x")))
+        for index, (eta, feedback) in enumerate(cases):
+            with self.subTest(action="Studio Not fixed", eta=eta, length=len(feedback)):
                 delivered = the_list.update(MORTY.id, identity, {"state": list_records.ItemState.DELIVERED,
                                             "next_step": "Scroll the List page.", "eta": eta}, source="morty")
-                saved = the_list.check_report(MORTY.id, identity, list_records.ReportVerdict.NOT_FIXED, words,
+                saved = the_list.check_report(MORTY.id, identity, list_records.ReportVerdict.NOT_FIXED, feedback,
                                               request=f"not-fixed-{index}", revision=delivered.repair_revision)
                 expected = START if eta is START else list_records.EtaStatus.NO_ETA_YET
                 self.assertEqual((saved.state, saved.eta), (list_records.ItemState.WORKING, expected))
-                self.assertEqual(list_records.load(MORTY.id, identity).eta, expected)
+                current = list_records.load(MORTY.id, identity)
+                self.assertEqual(current.eta, expected)
+                request = f"not-fixed-{index}"
+                self.assertEqual(the_list.feedback_requests(current)[request].words, feedback)
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+                    list_page.deliver(list_page.RepairFeedbackDelivery(MORTY.id, identity, request))
+                messages = [call.args[2] for call in sent.call_args_list if call.args[0] == MORTY.id]
+                self.assertEqual(messages, [f"Studio: Not fixed for item {current.number}\n{feedback}"])
 
     def test_park_until_delivered_through_the_cli(self) -> None:
         item = self.add(changes={"state": list_records.ItemState.WORKING})
@@ -9830,6 +10003,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn(list_records.ItemMark.BLOCKED, held.marks)
         self.assertEqual(held.next_step, words)
 
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        target = self.add(changes={"item_type": ItemType.BUG})
+        for extra in ("", words):
+            with self.subTest(extra=extra):
+                item = self.add(changes={"item_type": ItemType.BUG, "state": ItemState.WORKING})
+                linked = the_list.wait_after(MORTY.id, item.id, (target.number,), extra, source="runner")
+                self.assertEqual(list_records.load(MORTY.id, item.id), linked)
+                self.assertEqual(the_list.after_numbers(linked), (target.number,))
+                self.assertIs(linked.state, ItemState.QUEUED)
+                self.assertEqual(list_records.ItemMark.BLOCKED in linked.marks, bool(extra))
+                self.assertEqual(linked.next_step, extra)
+
     def test_queue_row_end_by_state_owner_and_origin(self) -> None:
         state = list_records.ItemState
         for end in the_list.QueueRowEnd:
@@ -10115,6 +10300,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = the_list.close(MORTY.id, fresh.id, "Not needed.", source="nate")
         with self.assertRaisesRegex(list_records.ListError, "reopen the Closed item"):
             _ = the_list.queue_item(MORTY.id, fresh.id, top=False, source="runner")
+
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for kind in (ItemType.TASK, ItemType.QUESTION):
+            with self.subTest(kind=kind):
+                item = the_list.add(MORTY.id, "Check the draft", owner=RUNNER.id, source="nate",
+                                    changes={"item_type": kind, "state": ItemState.QUEUED}, from_unit_queue=True)
+                reason = f"Work on now and Add to queue are unavailable for {item.id} with this type or model."
+                with self.assertRaises(the_list.ActionChanged) as error:
+                    _ = the_list.work_on_now(MORTY.id, item.id, uuid4().hex)
+                self.assertEqual(str(error.exception), reason)
+                self.assertEqual(list_records.load(MORTY.id, item.id), item)
 
     def test_a_showrunner_session_queues_and_starts_its_items(self) -> None:
         item = self.add()

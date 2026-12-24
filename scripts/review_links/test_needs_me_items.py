@@ -359,6 +359,7 @@ class NeedsMeItemsTests(ListPageFixture):
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
             list_page.deliver(list_page.ListFeedbackDelivery(MORTY.id, item.id, notice.request))
         self.assertCountEqual([call.args[0] for call in sent.call_args_list], [MORTY.id, OWNER.id])
+        self.assertTrue(all(words in cast(str, call.args[2]) for call in sent.call_args_list))
 
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         for number, typed in enumerate(("", words), 11):
@@ -382,6 +383,7 @@ class NeedsMeItemsTests(ListPageFixture):
             with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
                 list_page.deliver(delivery)
             self.assertCountEqual([call.args[0] for call in sent.call_args_list], [MORTY.id, OTHER.id, OWNER.id])
+            self.assertTrue(all(words in cast(str, call.args[2]) for call in sent.call_args_list))
         later = self.add("Late choice", number=15)
         delivery = list_page.submit(root, urlencode(self.fields(later, "tell", words=words)))
         _ = self.choice(15)
@@ -389,6 +391,12 @@ class NeedsMeItemsTests(ListPageFixture):
             list_page.deliver(delivery)
         self.assertEqual([call.args[0] for call in sent.call_args_list], [MORTY.id])
         self.assertNotIn("withdraw-ask", cast(str, sent.call_args.args[2]))
+
+        def refuse_owner(person: staff.StaffId, *_args: object, **_options: object) -> change_page.DeliveryConfirmed:
+            if person == OWNER.id:
+                raise RuntimeError("The session refused the message.")
+            return change_page.DeliveryConfirmed()
+
         for number, close in ((16, "remove"), (18, "works")):
             with self.subTest(close=close):
                 bug = self.add("Close the report", number=number, owner=OTHER.id, item_type=list_records.ItemType.BUG)
@@ -408,12 +416,10 @@ class NeedsMeItemsTests(ListPageFixture):
                 _ = self.choice(retry_item.number, requester=MORTY)
                 fields = self.fields(list_records.load(MORTY.id, retry_item.id), close, words=words)
                 closing = list_page.submit(root, urlencode(fields))
-                self.write_members(MORTY, OTHER, DWIGHT)
                 with (patch.object(change_page, "alert_delivery_failures"),
-                      patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
+                      patch.object(change_page, "send_to_staff", side_effect=refuse_owner)):
                     self.assertIsInstance(list_page.deliver_with_outcome(closing), change_page.FailedDelivery)
                 self.assertIn(f"Not sent to {OWNER.name}.", list_page.render_closed_rows(root).decode())
-                self.write_members(MORTY, OWNER, OTHER, DWIGHT)
                 retries = list_page.saved_words_retries(root, root, {key: [value] for key, value in fields.items()})
                 self.assertEqual([record["preview"]["words"] for record in retries], [words])
                 with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
@@ -421,17 +427,18 @@ class NeedsMeItemsTests(ListPageFixture):
                 self.assertEqual([call.args[0] for call in sent.call_args_list if words in call.args[2]], [OWNER.id])
                 self.assertNotIn(f"Not sent to {OWNER.name}.", list_page.render_closed_rows(root).decode())
         delivery = list_page.submit(root, urlencode(self.fields(later, "tell", words="Check again.")))
-        self.write_members(MORTY, OTHER, DWIGHT)
         with (patch.object(change_page, "alert_delivery_failures") as alert,
-              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+              patch.object(change_page, "send_to_staff", side_effect=refuse_owner) as sent):
             outcome = list_page.deliver_with_outcome(delivery)
             assert isinstance(outcome, change_page.FailedDelivery)
             self.assertEqual(outcome.last_error, OWNER.name)
-            self.assertEqual([call.args[0] for call in sent.call_args_list], [MORTY.id])
+            self.assertCountEqual([call.args[0] for call in sent.call_args_list], [MORTY.id, OWNER.id])
             self.assertEqual(alert.call_args.kwargs["recipients"], (MORTY.id,))
+        # The producer gets the words of nate when the owner left the staff.
+        self.write_members(MORTY, OTHER, DWIGHT)
         with patch.object(change_page, "alert_delivery_failures") as alert:
             messages = self.page_action_messages(list_records.load(MORTY.id, item.id), "not works", words=words)
-            self.assertEqual(alert.call_args.kwargs["recipients"], (MORTY.id,))
+            alert.assert_not_called()
         self.assertEqual([pair[0] for pair in messages], [MORTY.id])
 
     def test_typed_words_retry_preserves_the_delivery_key(self) -> None:
@@ -618,7 +625,7 @@ class NeedsMeItemsTests(ListPageFixture):
         for subject in ("price", "count", "tax", "discount"):
             _ = self.choice(1, f"Check the {subject}?")
         from scripts.review_links import serve
-        held = serve.held_delivery_result(change_page.DeliveryUnconfirmed(held=True))
+        held = serve.words_delivery_result(change_page.DeliveryUnconfirmed(held=True))
         script = list_page.SCRIPT.removesuffix("})();") + r"""
 window.refreshAnswers=()=>refresh();
 window.openChoice=key=>showListCard(key,'Review totals',{restore:()=>{}});
@@ -635,7 +642,7 @@ window.refreshChoice=snapshot=>{
   button.focus();button.click();finishPost(reply);await flush();await flush();
  };
  const cardUndo=recordDetails(row).querySelector(undo);
- await press(cardUndo,{status:503,reason:'Offline.'});
+ await press(cardUndo,{status:400,reason:'Offline.'});
  check(document.activeElement===cardUndo,'Restore card Undo.');
  const snapshot=listSnapshot();
  const next=new DOMParser().parseFromString(snapshot,'text/html');
@@ -645,10 +652,10 @@ window.refreshChoice=snapshot=>{
  row.querySelector('[data-wait-title]').click();await flush();
  const wide=row.querySelector('.wait-item '+undo);
  const second=row.querySelectorAll('.wait-item '+undo)[1];
- await press(second,{status:503,reason:'Second offline.'});
+ await press(second,{status:400,reason:'Second offline.'});
  check(second.closest('.wait-item').innerText.includes('Second offline.') &&
   !wide.closest('.wait-item').innerText.includes('Second offline.'),'Name the second question only.');
- await press(wide,{status:503,reason:'Offline.'});
+ await press(wide,{status:400,reason:'Offline.'});
  check(document.activeElement===wide,'Restore row Undo.');
  const changed='This question changed. Your answer was not sent.';
  refreshMarkup=studioFixtureMarkup(next.documentElement);
@@ -678,12 +685,21 @@ window.refreshChoice=snapshot=>{
  await press(dialog.querySelector('[data-ask="A6"] '+undo),{reason:'Later refusal.'});
  acceptEarlier({saved_answer:'Undo'});await flush();await flush();
  check(dialog.innerText.includes('Later refusal.') && !dialog.innerText.includes('You answered Undo.'),'Keep the later failure.');
- await press(dialog.querySelector('[data-ask="A7"] '+undo),HELD_RESULT);
+ await press(dialog.querySelector('[data-ask="A7"] '+undo),{delivery:'held'});
+ check(requests.at(-1).get('delivery')==='held' && requests.at(-1).get('delivery-mode')==='status' &&
+  !dialog.innerText.includes('The sender has not confirmed delivery.'),'Ask for the result without a notice during the send.');
+ finishPost(HELD_RESULT);await flush();await flush();
  check(dialog.innerText.includes('The sender has not confirmed delivery.') &&
   !dialog.innerText.includes('Not sent: The sender has not confirmed delivery.'),'Show a held delivery without a failure prefix.');
- await press(dialog.querySelector('[data-ask="A3"] button'),{send_failure:'Offline.'});
+ await press(dialog.querySelector('[data-ask="A3"] button'),{delivery:'choice'});
+ finishPost({words_receipt:true,words_delivery:'failed',send_failure:'Offline.'});await flush();await flush();
  check(dialog.innerText.includes('Not sent: Offline.'),'Show delivery failure in dialog.');
  draft().value='Keep these words';draft().dispatchEvent(new Event('input'));
+ const keptWords=()=>Object.keys(localStorage).filter(name=>name.startsWith('studio-go-words/') && name.includes('/A6\n')).length;
+ dialog.querySelector('[data-ask="A6"] '+undo).click();
+ check(keptWords()===1,'Keep the words in the browser from the press.');
+ finishPost({reason:'Refused.'});await flush();await flush();
+ check(keptWords()===0,'A refused answer keeps its words in the field only.');
  await press(dialog.querySelector('[data-ask="A6"] '+undo),{saved_answer:'Undo',words_receipt:true,delivery:'card'});
  check(!dialog.innerText.includes('You answered Undo.'),'Do not show success before delivery.');
  finishPost({words_receipt:true,send_failure:'Offline.'});await flush();await flush();
@@ -728,6 +744,317 @@ window.refreshChoice=snapshot=>{
             facts, _ = list_page.project_studio_row(MORTY.id, item, "no notice")
         self.assertEqual(facts["feedback"], ("", "", ""))
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the Go words of a closed card.")
+    def test_browser_sends_the_lost_go_words_of_closed_cards(self) -> None:
+        for number in (1, 2):
+            _ = self.add(f"Report {number}", number=number)
+        script = list_page.SCRIPT.removesuffix("})();") + """
+window.refreshList=refresh;
+window.checkGo=(item,data,options={})=>checkActionWords(item,null,data,{path:goPath,go:true,...options});
+window.loadPage=()=>{unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();};
+window.restoreFailures=restoreAnswerFailures;
+})();"""
+        with patch.object(list_page, "SCRIPT", script):
+            self.browser_action_sequence("""
+ const second=document.querySelector('[data-number="2"]');
+ const saved=()=>Object.keys(localStorage).filter(name=>name.startsWith('studio-go-words/'));
+ for(const name of saved()) localStorage.removeItem(name);
+ const goWords=item=>{const [keeper,id]=item.dataset.key.split('/');
+  return new URLSearchParams({keeper,id,ask:'A1',token:'signed',page:'',words:'Keep the total of '+id+'.'});};
+ const lostPosts=()=>requests.filter(request=>request.get('delivery-mode')==='lost');
+ const reads=[];
+ let states;
+ goWordsState=(fields,index,asked)=>{
+  if(!index) reads.push(asked.map(each=>each.get('id')));
+  check(fields.get('words')==='Keep the total of '+fields.get('id')+'.','The status request holds the words.');
+  return states[fields.get('id')];
+ };
+ row.querySelector('.list-toggle').click();await flush();
+ refreshMarkup=listSnapshot();
+ await refreshList();await flush();
+ check(reads.length===0,'No Go words need a status request.');
+ for(const item of [row,second]){
+  void checkGo(item,goWords(item),{check:'sent'});finishPost({words_receipt:true,words_delivery:'unconfirmed'});await flush();
+ }
+ check(saved().length===2,'Keep the Go words in the browser.');
+ states={L1:'waiting',L2:'waiting'};
+ await refreshList();await flush();
+ check(JSON.stringify(reads)==='[["L1","L2"]]','One request reads both Go: '+JSON.stringify(reads));
+ check(!lostPosts().length,'A waiting Go is not lost.');
+ loadPage();
+ states.L2='lost';
+ await refreshList();await flush();
+ check(reads.length===2 && lostPosts().length===1 && lostPosts()[0].get('words')==='Keep the total of L2.',
+  'After a page load, a refresh sends the lost words of a closed card.');
+ await repeatPost();
+ check(saved().length===2 && lostPosts().length===2 && lostPosts()[1].get('words')==='Keep the total of L2.',
+  'The page keeps the words and sends them again.');
+ await refreshList();await flush();
+ check(JSON.stringify(reads.at(-1))==='["L1"]' && lostPosts().length===2,'A refresh does not send the words a second time.');
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
+ check(saved().length===1 && saved()[0].includes('/L1/A1\\n'),'Forget the words that the server has.');
+ void checkGo(row,goWords(row),{retry:true});finishPost({words_receipt:true,words_delivery:'lost'});await flush();
+ check(lostPosts().length===3 && lostPosts()[2].get('id')==='L1','A retry of a lost Go sends its words to the producer.');
+ finishPost({reason:'Try later.'});await flush();
+ check(document.body.innerText.includes('Not sent: Try later.'),'Show the refused retry.');
+ loadPage();
+ states.L1='delivered';
+ await refreshList();await flush();
+ check(!saved().length,'Forget the delivered words.');
+ // The status request of an unknown Go gets no answer.
+ void checkGo(second,goWords(second),{unknown:true});await flush();
+ states.L2='lost';
+ await refreshList();await flush();
+ check(lostPosts().length===4 && lostPosts()[3].get('id')==='L2','Send the lost words of a Go whose result is unknown.');
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
+ check(!saved().length,'Forget the words of the unknown Go.');
+ for(const item of [row,second]){
+  void checkGo(item,goWords(item),{unknown:true});await flush();
+ }
+ loadPage();
+ states={L1:'unsaved',L2:'unsaved'};
+ const shown=number=>document.querySelector('tbody[data-number="'+number+'"]');
+ shown(1).querySelector('.list-toggle').click();await flush();await flush();
+ check(recordIsOpen(shown(1)) && !recordIsOpen(shown(2)),'Open the first card only.');
+ await refreshList();await flush();
+ check(!document.body.innerText.includes('Not sent: '),'Another tab can still send the Go.');
+ await refreshList();await flush();
+ check(document.body.innerText.split('Not sent: The Go could not be saved. Try again.').length===3,'Name both unsaved Go.');
+ const field=number=>recordDetails(shown(number)).querySelector('[data-feedback-form] textarea[name="words"]');
+ check(field(1).value==='Keep the total of L1.','Return the words to the open card.');
+ check(saved().length===1 && saved()[0].includes('/L2/A1\\n'),'Keep the words of the closed card in the browser.');
+ shown(2).querySelector('.list-toggle').click();await flush();await flush();
+ check(field(2).value==='Keep the total of L2.',
+  'Return the words when the card opens.');
+ check(!saved().length && !document.querySelector('[data-words-retry]'),'The words field has the words.');
+ check(document.body.innerText.includes('Not sent: '),'The reason stays while the words wait in the field.');
+ for(const number of [1,2]) shown(number).dataset.answerFailures=JSON.stringify({A1:''});
+ restoreFailures([shown(1),shown(2)]);
+ check(!document.body.innerText.includes('Not sent: ') && field(2).value==='Keep the total of L2.','The text ends after the next saved Go.');
+ const count=reads.length;
+ await refreshList();await flush();
+ check(reads.length===count,'A page with no Go words sends no status request.');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the Go words that the server does not have.")
+    def test_browser_keeps_go_words_until_the_server_has_them(self) -> None:
+        for number in (1, 2):
+            _ = self.add(f"Report {number}", number=number)
+        script = list_page.SCRIPT.removesuffix("})();") + """
+window.refreshList=refresh;
+window.checkGo=(item,data,options={})=>checkActionWords(item,null,data,{path:goPath,go:true,...options});
+window.loadPage=()=>{
+ document.querySelectorAll('.go-failure').forEach(line=>line.remove());
+ unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();
+};
+window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
+})();"""
+        with patch.object(list_page, "SCRIPT", script):
+            self.browser_action_sequence(r"""
+ const second=()=>document.querySelector('tbody[data-number="2"]');
+ const kept=()=>Object.keys(localStorage).filter(name=>name.startsWith('studio-go-words/'))
+  .map(name=>new URLSearchParams(localStorage.getItem(name)).get('words')).sort().join('|');
+ for(const name of Object.keys(localStorage)) localStorage.removeItem(name);
+ const goWords=(item,words,answer,ask='A1')=>{const [keeper,id]=item.dataset.key.split('/');
+  return new URLSearchParams({keeper,id,ask,token:'signed',page:'',words,...(answer ? {answer} : {})});};
+ const lostPosts=()=>requests.filter(request=>request.get('delivery-mode')==='lost' && request.get('words')==='Refused words.');
+ const page=()=>document.body.innerText;
+ const read=async(times=1)=>{for(let turn=0;turn<times;turn++){await refreshList();await flush();}};
+ const load=async()=>{loadPage();await read(2);};
+ let states={};
+ goWordsState=fields=>states[fields.get('words')];
+ row.querySelector('.list-toggle').click();await flush();
+ refreshMarkup=listSnapshot();
+
+ keepWords(goWords(second(),'First words.'));keepWords(goWords(second(),'Other words.'));
+ states={'First words.':'other','Other words.':'delivered'};
+ await load();
+ check(kept()==='First words.','Remove only the words that the server has: '+kept());
+ check(page().includes('Not sent: Your words are not in the saved Go.'),'Name the words that are not in the saved Go.');
+ states={'First words.':'delivered'};
+ await read();
+ check(!kept() && !page().includes('Not sent: '),'Remove the words and the notice when the server has them.');
+
+ let confirmed=0;
+ void checkGo(second(),goWords(second(),'Offline words.'),{unknown:true,confirmed:()=>confirmed++});
+ states={'Offline words.':'stored'};
+ await read();
+ check(page().includes('Saved. Delivery is pending.') && !confirmed,'A held status request does not hide the stored Go.');
+ states={'Offline words.':'delivered'};
+ await read();
+ check(!kept() && confirmed===1 && !page().includes('Delivery is pending.'),'The applied Go clears the field.');
+ finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ check(!kept() && !page().includes('Not sent: '),'The late status changes nothing.');
+
+ void checkGo(second(),goWords(second(),'Gone words.'),{unknown:true,confirmed:()=>confirmed++});
+ finishPost({words_receipt:true,words_delivery:'lost'});await flush();
+ confirmed=0;
+ await repeatPost();
+ check(!confirmed && kept()==='Gone words.' && !page().includes('Not sent: '),'The field keeps the words until the server has them.');
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
+ check(!kept() && confirmed===1,'The server has the lost words.');
+
+ keepWords(goWords(second(),'Stored words.'));keepWords(goWords(second(),'Second words.','','A2'));
+ states={'Stored words.':'unsaved','Second words.':'unsaved'};
+ const unsaved=()=>page().split('Not sent: The Go could not be saved. Try again.').length-1;
+ await load();
+ check(unsaved()===2,'Name each unsaved Go.');
+ states['Stored words.']='stored';
+ await read();
+ check(unsaved()===1 && page().includes('Saved. Delivery is pending.'),'Each ask shows its own state.');
+ states={'Second words.':'delivered','Stored words.':'stored'};
+ await read();
+ await read();
+ check(kept()==='Stored words.' && page().includes('Saved. Delivery is pending.') && !page().includes('could not be saved'),
+  'The server holds the Go of a List stop.');
+ await load();
+ check(kept()==='Stored words.' && !page().includes('could not be saved'),'A page load keeps the stored state.');
+ second().querySelector('.list-toggle').click();await flush();await flush();
+ const retry=()=>recordDetails(second()).querySelector('[data-words-retry]');
+ check(retry()?.innerText.includes('Stored words.') && !retry().querySelector('button'),'A stored Go has no retry button.');
+ states={'Stored words.':'waiting'};
+ await read();
+ check(retry()?.querySelector('button')?.textContent==='Retry Go delivery','A saved Go has a retry button.');
+ states={'Stored words.':'delivered'};
+ await read();
+ check(!kept() && !retry() && !page().includes('Delivery is pending.'),'The applied Go removes its words and its notice.');
+
+ const field=()=>recordDetails(second()).querySelector('[data-feedback-form] textarea[name="words"]');
+ keepWords(goWords(second(),'Refused words.'));
+ states={'Refused words.':'lost'};
+ loadPage();await read();
+ check(lostPosts().length===1,'Send the words of a lost Go.');
+ finishPost({reason:'Only a choice takes an answer.'});await flush();await flush();
+ check(kept()==='Refused words.','Keep the refused words.');
+ await read(3);
+ check(lostPosts().length===1,'A refused send does not repeat.');
+ check(field().value==='Refused words.' && page().includes('Not sent: Only a choice takes an answer.'),
+  'Return the refused words with the reason of the server.');
+ field().value='';field().dispatchEvent(new Event('input'));
+
+ keepWords(goWords(second(),'Undo words.','Undo'));
+ goItemClosed=()=>true;
+ second().dataset.state='Closed';recordDetails(second()).querySelector('[data-feedback-form]').remove();
+ refreshMarkup=listSnapshot();
+ states={'Undo words.':'other'};
+ const unsent=()=>requests.filter(request=>request.get('delivery-mode')==='unsent').map(request=>request.get('words')).sort().join('|');
+ await load();
+ check(unsent()==='Undo words.' && kept()==='Undo words.','A closed item sends its words to the producer: '+unsent());
+ finishPost({reason:'Refused.'});await flush();await flush();
+ await read();
+ check(kept()==='Undo words.' && page().includes('Not sent: Your words are not in the saved answer. You wrote: “Undo words.”'),
+  'A refused send shows the words.');
+ second().dataset.answerFailures=JSON.stringify({A1:''});restoreFailures([second()]);
+ check(page().includes('You wrote: “Undo words.”'),'A row update keeps the notice.');
+ check(!document.querySelector('[data-action-words-retries] button'),'No retry without a saved answer.');
+ states={'Undo words.':'stored'};
+ await read();
+ check(kept()==='Undo words.' && page().includes('Saved. Delivery is pending.') && !page().includes('You wrote: '),
+  'The server has the refused words after all.');
+ states={'Undo words.':'delivered'};
+ await read();
+ check(!kept() && unsent()==='Undo words.' && !page().includes('Delivery is pending.'),'The text ends when the server has the words.');
+
+ keepWords(goWords(second(),'Old words.'));keepWords(goWords(second(),'New words.'));
+ states={'Old words.':'unsaved','New words.':'unsaved'};
+ await load();
+ finishPost({reason:'Refused.'});await flush();await flush();
+ finishPost({reason:'Refused.'});await flush();await flush();
+ await read(2);
+ check(unsent()==='New words.|Old words.|Undo words.' && kept()==='New words.|Old words.','A refused send does not repeat: '+unsent());
+ check(page().includes('Not sent: The Go could not be saved. Try again. You wrote: “Old words.” and “New words.”') ||
+  page().includes('Not sent: The Go could not be saved. Try again. You wrote: “New words.” and “Old words.”'),'Show both texts of one ask.');
+ await load();
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
+ check(!kept() && !page().includes('Not sent: '),'Both texts end when the server has them: '+kept());
+
+ // An item that waits for an answer can have no words field.
+ goItemClosed=()=>false;
+ const waiting=document.querySelector('tbody[data-number="1"]');
+ const composer=recordDetails(waiting).querySelector('[data-feedback-form] textarea[name="words"]');
+ composer.replaceWith(Object.assign(document.createElement('input'),{type:'hidden',name:'words'}));
+ refreshMarkup=listSnapshot();
+ keepWords(goWords(waiting,'Question words.'));
+ states={'Question words.':'unsaved'};
+ await load();
+ check(unsent().includes('Question words.'),'A card without a words field sends the words.');
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
+ check(!kept(),'The server has the words of the card without a field.');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the Go words of an open item.")
+    def test_browser_keeps_the_go_words_of_an_open_item_without_its_row(self) -> None:
+        for number in (1, 2):
+            _ = self.add(f"Report {number}", number=number)
+        script = list_page.SCRIPT.removesuffix("})();") + """
+window.readWords=checkGoWords;window.keepWords=keepGoWords;window.pendingRows=pendingStudioRows;
+window.loadWords=()=>{unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();};
+window.openDialogCard=item=>{activeDialogCard=item && {kind:'list',item};};
+window.placeNotice=placeAnswerNotice;
+})();"""
+        with patch.object(list_page, "SCRIPT", script):
+            self.browser_action_sequence(r"""
+ const second=document.querySelector('tbody[data-number="2"]'),{key}=second.dataset,[keeper,id]=key.split('/');
+ const kept=()=>Object.keys(localStorage).filter(name=>name.startsWith('studio-go-words/')).length;
+ for(const name of Object.keys(localStorage)) localStorage.removeItem(name);
+ const unsent=()=>requests.filter(request=>request.get('delivery-mode')==='unsent').length;
+ const page=()=>document.body.innerText;
+ const read=async()=>{for(let turn=0;turn<2;turn++){await readWords();await flush();}};
+ const start=async words=>{
+  keepWords(new URLSearchParams({keeper,id,ask:'A1',token:'signed',page:'',words}));
+  loadWords();await read();
+ };
+ const field=()=>recordDetails(second).querySelector('[data-feedback-form] textarea[name="words"]');
+ goWordsState=()=>'unsaved';
+ const toggle=async()=>{second.querySelector('.list-toggle').click();await flush();await flush();};
+ const clear=()=>{field().value='';field().dispatchEvent(new Event('input'));};
+ const place=document.createComment('');
+ const returnRow=()=>{place.replaceWith(second);placeNotice(key);};
+
+ second.replaceWith(place);
+ await start('Absent words.');
+ check(!unsent() && kept()===1,'An absent row does not send the words.');
+ check(page().includes('You wrote: “Absent words.” (item 2)'),'The notice shows the words without a row.');
+ returnRow();
+ check(page().includes('Not sent: The Go could not be saved. Try again.'),'The row shows the unsent words when it loads.');
+ await toggle();
+ check(field().value==='Absent words.' && !kept() && !unsent(),'The words return to the field.');
+ clear();await toggle();
+
+ second.replaceWith(place);
+ pendingRows.set(key,{dataset:{...second.dataset},position:0,anchor:place});
+ await start('Pending words.');
+ check(!unsent() && kept()===1,'A pending row does not send the words.');
+ pendingRows.delete(key);returnRow();
+ await toggle();await read();
+ check(field().value==='Pending words.' && !unsent(),'The pending row gets the words.');
+ clear();
+
+ second.replaceWith(place);openDialogCard(second);
+ await start('Card words.');
+ check(!unsent(),'An open card with a words field keeps the words without its row.');
+ openDialogCard(null);returnRow();
+ await read();
+ check(field().value==='Card words.' && !unsent(),'The card gets the words.');
+ clear();
+
+ const detail=recordDetails(second),body=[...detail.childNodes];
+ detail.innerHTML='<div data-list-item-content>The card of the closed item.</div>';
+ goItemClosed=()=>true;
+ await start('Closed words.');
+ check(unsent()===1,'A closed item sends the words.');
+ finishPost({reason:'Refused.'});await flush();await flush();
+ await read();
+ check(page().includes('You wrote: “Closed words.”'),'The refused send shows the words.');
+ goItemClosed=()=>false;
+ await read();
+ check(unsent()===1 && kept()===1,'An old card body of the closed item does not send the words again.');
+ detail.replaceChildren(...body);
+ await read();
+ check(unsent()===1 && field().value==='Closed words.' && !kept(),'The item is open again, so its words return to the field.');
+""", add_item=False, reduced_motion=True)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the retry label.")
     def test_choice_retry_after_reload(self) -> None:
         root = self.root / "reviews"
@@ -764,8 +1091,16 @@ window.reloadRetries=async row=>{
  check(recordDetails(row).querySelectorAll('[data-words-retry]').length===2,'Keep the answer and the action.');
  readback=()=>({complete:true,words_retries:[],lost:[answers[0].fields.ask]});
  await reloadRetries(row);
- check(recordDetails(row).querySelector('[data-words-retry]')?.innerText.includes('Check the date too.'),
-  'Keep the words of a Go whose record is gone.');
+ const lostPosts=()=>requests.filter(request=>request.get('delivery-mode')==='lost');
+ check(lostPosts().length===1 && lostPosts()[0].get('words')==='Check the date too.' && lostPosts()[0].get('answer')==='Undo',
+  'Send the words of a Go whose record is gone.');
+ await repeatPost();
+ check(lostPosts().length===2,'The page sends the words again.');
+ finishPost({state:'saved',kept:true,applied:false});await flush();
+ check(!recordDetails(row).querySelector('[data-words-retry]'),'Remove the words that the server has.');
+ check(!recordDetails(row).innerText.includes('Not sent to '),'Remove the failure of the words that the server has.');
+ readback=()=>({complete:true,words_retries:answers});
+ await reloadRetries(row);
  readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(row);
  check(!recordDetails(row).querySelector('[data-words-retry]'),'Remove both confirmed retries.');
@@ -774,7 +1109,11 @@ window.reloadRetries=async row=>{
  const retry=recordDetails(row).querySelector('[data-action-words-retries] button');
  check(retry?.textContent==='Retry answer delivery','Retry label: '+retry?.textContent);
  check(recordDetails(row).innerText.includes('Check the totals. Not sent to '),'Restore the failed answer on reload.');
- retry.click();finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ retry.click();finishPost({words_receipt:true,words_delivery:'pending',delivery:'again'});await flush();
+ for(const words_delivery of ['pending','delivered']){
+  check(requests.at(-1).get('delivery')==='again' && requests.at(-1).get('delivery-mode')==='status','Ask for the result of the retry.');
+  finishPost({words_receipt:true,words_delivery});await flush();
+ }
  check(!recordDetails(row).innerText.includes('Not sent to '),'Remove the confirmed failure.');
  const field=recordDetails(row).querySelector('[data-feedback-form]').elements.words;
  const edit=value=>{field.value=value;field.dispatchEvent(new Event('input'));};
@@ -906,8 +1245,16 @@ window.reloadRetries=async row=>{
  reads=0;
  for(let turn=0;turn<2;turn++){await refreshRetries();await flush();}
  check(reads===0,'Read a lost Go record only once.');
- check(recordDetails(current).querySelector('[data-words-retry]')?.innerText.includes('Check the date too.'),
-  'Keep the lost words after a refresh.');
+ check(lostPosts().length===3,'One send of the lost words runs at a time.');
+ await repeatPost();
+ await refreshRetries();await flush();
+ check(lostPosts().length===4,'A refresh does not send the words a second time.');
+ readback=()=>{reads++;return {complete:true,words_retries:answers};};
+ finishPost({reason:'The server has the record of this Go.'});await flush();
+ await refreshRetries();await flush();
+ check(reads===1 && lostPosts().length===4,'Read the status again when the record is back.');
+ check(recordDetails(current).querySelector('[data-action-words-retries] button')?.textContent==='Retry answer delivery',
+  'Let nate send the answer again when the record is back.');
  readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(current);
  const [keeper,id]=current.dataset.key.split('/');
@@ -1061,7 +1408,8 @@ window.reloadRetries=async row=>{
   let sent;
   window.fetch=(path,options)=>{
    if(options?.method!=='POST') return send(path,options);
-   check(path===form.action,'Wrong approval path.');
+   if(String(path).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+   check(new URL(path,location.href).href===form.action,'Wrong approval path.');
    sent=send('/accounts',options);
    return sent;
   };
@@ -1190,6 +1538,9 @@ window.reloadRetries=async row=>{
  check(!usable(first) && !usable(copy),'The saved approval stays unavailable.');
  row.querySelector('[data-wait-title]').click();await flush();
  check(recordDetails(row).querySelector('textarea[name=words]').value==='Keep this draft.','Keep the closed draft.');
+ // A row with unsent words stays in each filter.
+ const kept=recordDetails(row).querySelector('textarea[name=words]');
+ kept.value='';kept.dispatchEvent(new Event('input'));
  row.querySelector('[data-wait-title]').click();await flush();
  last.click();show('parked');
  finishPost({reason:'Choice expired.'});await flush();
@@ -1214,7 +1565,8 @@ window.reloadRetries=async row=>{
  next.querySelector('[data-number="2"]').remove();
  refreshMarkup=studioFixtureMarkup(next.documentElement);
  second.querySelector('.wait-item button[type=submit]').click();
- finishPost({detail_unavailable:true,send_failure:'Agent offline.'});await flush();
+ finishPost({detail_unavailable:true,delivery:'second'});await flush();
+ finishPost({words_receipt:true,words_delivery:'failed',send_failure:'Agent offline.'});await flush();
  check(failuresAbove().some(line=>line.innerText==='Not sent: Agent offline. (item 2)'),'Keep a saved approval failure.');
  check(second.hidden && !visible(second.querySelector('.list-toggle')),'A saved approval without detail leaves Needs me.');
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));

@@ -359,8 +359,9 @@ Each registered Codex home must trust the shared `hooks.json` handlers.
 
 The installer reports the `turn-end` handler as trusted.
 The shared Stop hook needs no worker launch option.
-Private Codex accounts install and trust the additional `role-stop` handler with `install --private-continuing-home PATH`.
-The private handler applies director pause and continuation rules. The shared `turn-end` handler records worker completion.
+The `role-stop` handler applies the pause and continuation rules of a director. The shared `turn-end` handler records worker completion.
+In a live home, `role-stop` acts only for a live unit or a live showrunner.
+A private Codex home gets the form without this check, with `install --private-continuing-home PATH`.
 Every Codex session runs the handler at each turn end. A non-worker turn exits as ignored and adds one line to `~/.local/state/herdr/turn-end-ignored.jsonl`.
 A Codex process that started before the Stop hook was installed (2026-11-09 08:27 EST) runs no Stop hook. Measured: such a process finished turns after that time and added no line.
 Close that worker's pane. Its next assign starts a new process that has the hook.
@@ -430,6 +431,9 @@ For a new slot, it first checks membership under the parent/name lock.
 Admission and publication use the same fixed staff reference.
 
 ### Family handoff and retry
+
+This section describes a family change at an assignment.
+For a change of a running worker, see [Program change of a worker](shutdown-and-restart.md#program-change-of-a-worker).
 
 `switch_worker` extracts source context, releases the source, creates the destination and publishes its native identity.
 Both families use this sequence.

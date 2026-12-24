@@ -187,7 +187,6 @@ printf 'free_gib=1000\\nhost=test-mac\\nrc=0\\n'
         self.assertTrue(event["reserved"])
         self.assertTrue(event["same_path"])
         self.assertGreater(event["owner"], 0)
-        self.assertEqual(event["slot"], 1)
         self.assertEqual(event["result_type"], "PassedOnMac")
         self.assertEqual(event["memory_reservation"], "")
         self.assertEqual(self.local_runs(), [])

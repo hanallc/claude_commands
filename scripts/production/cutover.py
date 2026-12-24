@@ -24,6 +24,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.list_copy import manifest
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.list_stop import ListStop, list_stop, saved_stop
+from scripts.mac_test import mac_transport
 from scripts.production import cutover_plan, list_records, list_settings, owner_work, record_store, staff, the_list
 from scripts.production.cutover_plan import ChangeReason, PlannedChange
 from scripts.production.list_records import ItemState, ListItem, UnassignedOwner
@@ -121,12 +122,16 @@ def local_facts(machine: str) -> MachineFacts:
 
 
 def _mac(command: str) -> str:
-    result = ssh_command.run(command, host="mac", ssh_program="ssh")
+    """Run the command on the Mac. SSH to the Mac ends with 0 also after a failure, so the Mac prints the exit code."""
+    result = mac_transport.run_mac_command(
+        (), command, lambda argv: ssh_command.run(argv[-1], host="mac", ssh_program="ssh"), final_marker=True)
     if isinstance(result, str):
         raise RuntimeError(result)
-    if result.returncode:
-        raise RuntimeError(f"Mac command failed. {result.stderr.strip()}")
-    return result.stdout
+    if isinstance(result, mac_transport.MacCommandUnconfirmed):
+        raise RuntimeError(f"The Mac gave no exit code. {result.stderr.strip()}".strip())
+    if result.status:
+        raise RuntimeError(f"Mac command failed with exit code {result.status}. {result.stderr.strip()}".strip())
+    return result.output
 
 
 class LivePrograms:
@@ -211,6 +216,15 @@ class Report:
         for reason in ChangeReason:
             count = sum(reason in change.reasons for change in self.changes)
             lines.append(f"- {reason.name} | {count}")
+        lines.extend(["", "## Items that lose Blocked"])
+        items = sorted((change.before for change in self.changes if ChangeReason.LINK_MARK in change.reasons),
+                       key=lambda item: item.number)
+        for item in items:
+            step = " ".join(item.next_step.split()) or "None."
+            links = ", ".join(map(str, the_list.after_numbers(item)))
+            lines.append(f"- Item {item.number} | {item.title} | After: {links} | Next step: {step}")
+        if not items:
+            lines.append("None.")
         lines.extend(["", "The save writes no files outside the List stores."])
         lines.extend(["", "## Faults", *([f"- {fault}" for fault in self.faults] or ["None."]), "", "## Programs"])
         lines.extend(_show_facts(self.facts))

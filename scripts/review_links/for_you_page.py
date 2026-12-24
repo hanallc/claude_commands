@@ -544,20 +544,39 @@ function goDeliveryNotice(result,message){
  return goDeliveryFailed(result) ?
   'Not sent: '+message : message;
 }
-async function sendGoAnswer(path,data,hide,restore,notice){
+// The server answers after the save and before the send. Report only a send that fails.
+async function followGoDelivery(path,data,check,notice,itemName,buttonName){
+ const body=new URLSearchParams(data);
+ body.set('delivery-mode','status');
+ body.set('delivery',check);
+ try{
+  let result;
+  do{
+   const response=await heldFetch(path,{method:'POST',body,keepalive:false,allowUndo:false,itemName,buttonName,
+    requestTimeoutSeconds:listRequestSeconds()});
+   if(!response.ok) return;
+   result=await response.json();
+  }while(result.words_delivery==='pending');
+  if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure),goDeliveryFailed(result));
+ }catch{
+  // The server continues the send and gives the alert when it fails.
+ }
+}
+async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName,onRequestId){
  hide();
  let response,result;
  try{
-  response=await heldFetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'go'},
-   repeatable:true,requestTimeoutSeconds:listRequestSeconds()});
+  response=await heldFetch(path,{method:'POST',body:data,allowUndo:false,itemName,buttonName,onRequestId,
+   requestTimeoutSeconds:listRequestSeconds()});
   result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  }catch(error){
-  restore(error.message || String(error),response?.status<500);
+  // The server can still hold a send whose result it does not find, so a 404 proves no refusal.
+  restore(error.message || String(error),Boolean(response && !response.ok && response.status<500 && response.status!==404));
   return;
  }
   if(result.applied===false) notice('Your '+result.action+' was not applied. '+result.reason);
-  else if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure),goDeliveryFailed(result));
+  else if(result.delivery && !result.words_receipt) void followGoDelivery(path,data,result.delivery,notice,itemName,buttonName);
  return result;
 }
 '''
@@ -685,13 +704,15 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
   try{
    const response=await heldFetch(section.dataset.clearPath,{
     method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken ?? '',card:id}),
-    requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
+    itemName:title,buttonName:button.textContent.trim(),requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
    },null);
    if(!response.ok){
     const reply=await response.json().catch(()=>null);
     throw new Error(reply?.reason || (closing ? 'The close failed.' : 'The clear failed.'));
    }
-   if(closing) showMovedItem(await response.json());
+   const reply=await response.json().catch(()=>null);
+   if(reply?.applied===false) return;
+   if(closing) showMovedItem(reply);
    cleared.add(id);
    void refresh();
   }catch(error){
@@ -720,7 +741,8 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
   drawCards();
   let saved=false;
   try{
-   const response=await fetch(cardPath+'?'+query,{cache:'no-store',signal:AbortSignal.timeout(pageRequestSeconds()*1000)});
+   const signal=()=>AbortSignal.timeout(pageRequestSeconds()*1000);
+   const response=await readReviewPage(cardPath+'?'+query,{cache:'no-store',signal:signal()},signal);
    if(!response.ok) throw new Error('This question is no longer available.');
    const template=document.createElement('template');
    template.innerHTML=await response.text();
@@ -732,9 +754,10 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    const receiver=sendReceiver(choice);
    if(receiver!==undefined) data.set('receiver',receiver ?? '');
    const answer=await heldFetch(cardPath,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'studio-answer'},
-    requestTimeoutSeconds:pageRequestSeconds()},null);
+    itemName:card.querySelector('h2').textContent,buttonName:button.textContent.trim(),requestTimeoutSeconds:pageRequestSeconds()},null);
    const result=await answer.json().catch(()=>null);
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
+   if(result?.applied===false){void refresh();return;}
    if(!result?.words_saved) throw new Error('Could not confirm that the answer saved.');
    saved=true;
    showMovedItem(result);
@@ -788,7 +811,10 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    failure.setAttribute('role','alert');
    card.querySelector('.stop-main').append(failure);
    report(failure,'Not sent: '+reason);
-  },(message,failed)=>report(notice,failed ? message+' The server sends it again until it arrives.' : message));
+  },(message,failed)=>{
+   report(notice,failed ? message+' The server sends it again until it arrives.' : message);
+   drawCards();
+  },card.querySelector('h2').textContent,form.querySelector('button').textContent);
   pending.delete(key);
   if(result && result.applied!==false){
    cleared.add(key);

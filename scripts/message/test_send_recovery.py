@@ -442,6 +442,7 @@ class SendTests(SendFixture):
         main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
         payload = {"session_id": "resumed", "source": "resume"}
         with (mock.patch("sys.stdin", io.StringIO(json.dumps(payload))),
+              mock.patch.object(staff, "recover_after_restart"),
               mock.patch.object(review_hold, "_start_release") as launch):
             main()
         launch.assert_called_once()

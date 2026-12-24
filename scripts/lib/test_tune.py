@@ -15,7 +15,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.lib import conf, live_settings, mac_wake, main_publish, main_push_lock, models_registry, tune, waiting_rows
+from scripts.lib import conf, live_settings, mac_wake, main_publish, main_push_lock, models_registry, ssh_command, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import PublicationTestCase, pending_rows
 from scripts.production import change_review, promotion, staff
@@ -1123,7 +1123,7 @@ class TuneTests(PublicationTestCase):
         for value in ("#af875f", "part#fragment"):
             with self.subTest(value=value), mock.patch.dict(os.environ, repo.env, clear=True), \
                     mock.patch("platform.system", return_value="Darwin"), \
-                    mock.patch.object(main_publish, "forward", return_value=0) as forward:
+                    mock.patch.object(ssh_command, "forward", return_value=0) as forward:
                 arguments = ["statusline", "account.claude1", value, "--why", "Chosen color", "--user-words", "Save"]
                 self.assertEqual(tune.main(arguments), 0)
                 forward.assert_called_once_with("lib/tune.py", [*arguments, "--changed-by", tune.AT_A_TERMINAL], label="tune",

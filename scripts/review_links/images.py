@@ -194,7 +194,12 @@ def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRe
         if saved["answer"] is None:
             target = change_page.image_question_target(images_root(status.root) / record["id"] / image_store.RECORD, record)
             _ = pending.setdefault(saved["question_id"], target.saved(question_record.read(saved)))
-    shown = _with_questions(record, questions)
+    shown: image_store.ImageRecord = _with_questions(record, questions)
+    if pictures := record.get("question_pictures"):
+        # The receipt matches the original words. Add the lines only to the question on the page.
+        shown = {**shown, "questions": [
+            {**row, "words": "\n".join((row["words"], *pictures.get(row["question_id"], {}).values()))}
+            for row in shown.get("questions", [])]}
     if not pending:
         return ImageReview(shown)
     with status.locked():
@@ -447,6 +452,18 @@ def _owner_reference(token: str, record: image_store.ImageRecord) -> str:
     return _owner_reference_signature(token, record["id"], reference) + "." + reference
 
 
+def sign_form_again(fields: Mapping[str, str], local: str, owner: Callable[[], str]) -> dict[str, str]:
+    """Sign a picture form of this machine for the owner machine. Give nothing for a wrong token."""
+    identity = fields["image"]
+    if not secrets.compare_digest(fields["token"].encode(), request_token(local, identity).encode()):
+        return {}
+    signed = {"token": request_token(owner(), identity)}
+    signature, _, reference = fields.get("owner_reference", "").partition(".")
+    if secrets.compare_digest(signature.encode(), _owner_reference_signature(local, identity, reference).encode()):
+        signed["owner_reference"] = _owner_reference_signature(owner(), identity, reference) + "." + reference
+    return signed
+
+
 def _read_owner_reference(token: str, identity: str, signed: str) -> image_store.ImageAnswers:
     signature, _, reference = signed.partition(".")
     if not secrets.compare_digest(signature.encode(), _owner_reference_signature(token, identity, reference).encode()):
@@ -566,9 +583,9 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
                  question_receiver: page_frame.SendReceiver = page_frame.SendWithoutName.UNAVAILABLE,
                  routes: str = "", question: bool = True, owner_reference: str = "", question_round: str = "") -> str:
     closing_buttons = ''.join(
-        page_frame.send_button(label, receiver, f'type="submit" name="action" value="{action}"')
+        page_frame.send_button(label, receiver, f'type="submit" name="action" value="{action}"' + (' disabled' if action == "feedback" else ""))
         for action, label in (("approved", "Approved"), ("feedback", "Send Feedback")))
-    returning_buttons = (page_frame.send_button("Ask question", question_receiver, 'type="submit" name="action" value="question"')
+    returning_buttons = (page_frame.send_button("Ask question", question_receiver, 'type="submit" name="action" value="question" disabled')
                          if question else "")
     question_data = f' data-question-round="{question_round}"' if question_round and question_round != round_id else ""
     return (f'<form method="post" data-image-form{question_data} data-owner-reference="{html.escape(owner_reference, quote=True)}">'
@@ -1602,6 +1619,45 @@ def save_answer(root: Path, identity: str, answer: str, feedback: str, round_id:
                             claim if isinstance(claim, file_lock.ExclusiveLock) else None)
 
 
+def saved_question_id(root: Path, identity: str, words: str) -> str:
+    """Recover the question when a restart supplies only the words receipt."""
+    record = image_store.read_record(images_root(root) / identity)
+    if "list_item" in record:
+        item = list_records.load(_linked_image_keeper(record, record["list_item"]), record["list_item"])
+        record = _with_questions(record, _picture_questions(record, item))
+    for row in reversed(record.get("questions", [])):
+        if row["words"] == words:
+            return row["question_id"]
+    raise ValueError("The image has no matching question.")
+
+
+def attach_question_picture(root: Path, identity: str, question: str, key: str, line: str) -> staff.StaffId:
+    directory = images_root(root)
+    with file_lock.exclusive(directory / LOCK):
+        record = image_store.read_record(directory / identity)
+        lines = record.setdefault("question_pictures", {}).setdefault(question, {})
+        if key not in lines:
+            lines[key] = line
+            image_store.write_record(directory / identity, record)
+        return staff.StaffId(record["owner"])
+
+
+def attach_answer_picture(root: Path, identity: str, key: str, line: str) -> tuple[staff.StaffId, ...]:
+    """Add the line to the answer. Return each recipient that already got the answer without it."""
+    directory = images_root(root)
+    lock = _answer_receipt(directory, identity, key).with_suffix(".lock")
+    with file_lock.exclusive(lock), file_lock.exclusive(directory / LOCK):
+        answers = image_store.read_answers(directory, identity)
+        attempt = answers["attempts"][key]
+        sent = attempt.setdefault("picture_recipients", {})
+        if line not in sent:
+            attempt["message"] += "\n" + line
+            sent[line] = [recipient for recipient in attempt["recipients"] if recipient in attempt["confirmed"]
+                          or attempt.get("pending") or recipient in attempt.get("waits", {})]
+            image_store.write_answers(directory, answers)
+        return tuple(staff.StaffId(recipient) for recipient in sent[line])
+
+
 def deliver_saved_answer(saved: SavedImageAnswer) -> None:
     """Send the saved answer after the response leaves the handler."""
     try:
@@ -1886,7 +1942,8 @@ background:none;cursor:pointer;opacity:.6}
 </style>"""
 
 SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT
-          + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT) + r"""(() => {
+          + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT
+          + page_frame.SENT_WORDS_SCRIPT) + r"""(() => {
 const answerPending = """ + json.dumps(ANSWER_PENDING) + r""";
 const waitWords = """ + json.dumps(dict(WAIT_WORDS)) + r""";
 const empty = document.querySelector('[data-empty]');
@@ -1985,7 +2042,7 @@ function feedbackReceipt(result) {
 function feedbackWaits(result) {
   return (result?.waits || []).map(({recipient, wait}) => recipient + ' ' + waitWords[wait]).join('\n');
 }
-const pictureStates = new Map();
+const pictureStates = new Map(), sentWords = [];
 const forms = root => [...root.querySelectorAll('form[data-image-form]')];
 const imageId = form => form.elements.image.value;
 const formStatus = form => form.querySelector('[data-image-status]');
@@ -1996,10 +2053,15 @@ function pictureState(image) {
   return pictureStates.get(image);
 }
 try {
-  for (const [image, {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference, error}] of
+  for (const [image, {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference, error, requestId}] of
        JSON.parse(sessionStorage.getItem(draftStorageKey) || '[]')) {
+    const draft = {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference};
+    if (requestId) {
+      sentWords.push([image, {...draft, requestId}]);
+      continue;
+    }
     const state = pictureState(image);
-    state.draft = {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference};
+    state.draft = draft;
     state.draftError = typeof error === 'string' ? error : '';
   }
 } catch { /* The browser may block storage. */ }
@@ -2011,7 +2073,7 @@ function keepDraft(draft) {
   return draft && (draft.words.trim() || draft.retryAction || draft.questionRequest);
 }
 function saveDrafts() {
-  const drafts = [];
+  const drafts = [...sentWords];
   for (const [image, {draft, draftError}] of pictureStates) {
     if (keepDraft(draft)) drafts.push([image, {...draft, error: draftError}]);
   }
@@ -2098,20 +2160,25 @@ function restoreForms(root, previous = []) {
   }
   const previousEdits = new Map(previous.filter(form => !cardSubmitBlocked(form))
                                         .map(form => [imageId(form), form]));
+  const answerConfirmed = ({words, token, retryAction, retryRound}) => {
+    let digest;
+    return confirmed[token]?.some(([action, round, sent]) => retryAction === action &&
+      (retryRound ?? null) === round && (digest ??= draftWordsDigest(words.trim())) === sent);
+  };
   let cleared = false;
+  for (const entry of [...sentWords]) {
+    if (!answerConfirmed(entry[1])) continue;
+    sentWords.splice(sentWords.indexOf(entry), 1);
+    cleared = true;
+  }
   for (const [image, state] of pictureStates) {
     if (state.answer) continue;
     const previousForm = previousEdits.get(image);
     const unresolved = previousForm && document.hasUnresolvedImagePaste?.(previousForm.elements.feedback);
-    if (state.draft && !unresolved) {
-      const {words, token, retryAction, retryRound} = state.draft;
-      let digest;
-      if (confirmed[token]?.some(([action, round, sent]) => retryAction === action &&
-        (retryRound ?? null) === round && (digest ??= draftWordsDigest(words.trim())) === sent)) {
-        state.draft = null;
-        state.draftError = '';
-        cleared = true;
-      }
+    if (state.draft && !unresolved && answerConfirmed(state.draft)) {
+      state.draft = null;
+      state.draftError = '';
+      cleared = true;
     }
     const draft = state.draft;
     let form = editable.get(image);
@@ -2155,7 +2222,9 @@ function restoreForms(root, previous = []) {
 }
 function setPictureSubmitting(image, submitting) {
   for (const form of forms(list)) {
-    if (imageId(form) === image) setCardSubmitting(form, submitting);
+    if (imageId(form) !== image) continue;
+    setCardSubmitting(form, submitting);
+    if (!submitting) syncAnswerRoutes(form, pictureState(image).draft);
   }
 }
 function clearDraft(state, form) {
@@ -2164,10 +2233,25 @@ function clearDraft(state, form) {
   if (form) form.elements.feedback.value = '';
   saveDrafts();
 }
+function returnDraft(image, sent, message) {
+  const state = pictureState(image), latest = state.draft?.words ? state.draft : null;
+  const {words, token, round, title, ownerReference, questionRequest} = sent;
+  state.draft = latest ? {...latest, words: latest.words + '\n\n' + words, questionRequest: undefined}
+    : {words, token, round, title, ownerReference, questionRequest};
+  state.draftError = message;
+  state.revision++;
+  const form = forms(list).find(form => imageId(form) === image);
+  if (!form) return void pageRefresh.refresh(true);
+  form.elements.feedback.value = state.draft.words;
+  syncAnswerRoutes(form, state.draft);
+  showActionFailure(formStatus(form), message);
+}
 function syncAnswerRoutes(form, draft) {
+  const words = form.elements.feedback.value.trim();
+  for (const button of form.querySelectorAll('button[value="feedback"],button[value="question"]'))
+    button.disabled = Boolean(form.dataset.sending) || !words;
   const [current, ...saved] = form.querySelectorAll('[data-image-answer-route]');
   if (!current) return;
-  const words = form.elements.feedback.value.trim();
   let digest;
   for (const button of form.querySelectorAll('button[value="feedback"],button[value="approved"]')) {
     const round = (draft?.retryAction === button.value ? draft.retryRound : undefined)
@@ -2250,16 +2334,32 @@ function stopVideo(video) {
   video.starting = false;
   video.pause();
 }
+function videoStatus(video) {
+  return fetch(video.src, {headers: {Range: 'bytes=0-0'}, cache: 'no-store', signal: pageRequestSignal()})
+    .then(reply => reply.status, () => 0);
+}
+const videoSent = status => status === 200 || status === 206;
+function showVideo(video, shown) {
+  const player = video.parentElement;
+  video.hidden = player.querySelector('.video-bar').hidden = !shown;
+  player.querySelector('p').hidden = shown;
+}
+// The text stays until the server sends the file.
+async function showReturnedVideo(video) {
+  if (!videoSent(await videoStatus(video)) || !video.missing || !video.isConnected) return;
+  video.missing = false;
+  video.reloadedAt = undefined;
+  showVideo(video, true);
+  video.load();
+}
 async function videoFailed(video) {
   const {error} = video;
   let missing = false;
   if (error.code !== MediaError.MEDIA_ERR_DECODE) {
     // Code 4 is an unknown format or a failed request. The status and a second load show which one.
-    const status = error.code !== MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED ? 0 :
-      await fetch(video.src, {headers: {Range: 'bytes=0-0'}, cache: 'no-store', signal: pageRequestSignal()})
-        .then(reply => reply.status, () => 0);
+    const status = error.code !== MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED ? 0 : await videoStatus(video);
     if (video.error !== error || !video.isConnected) return;
-    const sent = status === 200 || status === 206;
+    const sent = videoSent(status);
     missing = status === 404 || status === 416;
     if (!sent && !missing) return stopVideo(video);
     if (sent && video.reloadedAt === undefined) {
@@ -2272,9 +2372,7 @@ async function videoFailed(video) {
   }
   stopVideo(video);
   video.missing = missing;
-  const player = video.parentElement;
-  video.hidden = player.querySelector('.video-bar').hidden = true;
-  player.querySelector('p').hidden = false;
+  showVideo(video, false);
 }
 function bindVideo(player) {
   const video = player.querySelector('video'), button = player.querySelector('button');
@@ -2341,12 +2439,12 @@ function bindVideo(player) {
   };
 }
 // Both lists must stay connected during moveBefore. A file URL includes the picture id.
-// A player with a missing file or a failed first load gives its place to the new player, which loads the file again.
+// A player with a failed first load gives its place to the new player, which loads the file again.
 function replaceImages(fresh) {
   const players = new Map();
   for (const video of list.querySelectorAll('.video-slot video')) {
     const empty = !video.starting && video.error && !video.readyState && !video.currentTime;
-    if (video.hidden ? !video.missing : !empty) players.set(video.src, video);
+    if (video.hidden || !empty) players.set(video.src, video);
   }
   const moves = [];
   for (const slot of fresh.querySelectorAll('.video-slot')) {
@@ -2376,6 +2474,7 @@ function replaceImages(fresh) {
       mark.before(slot);
     }
     mark.remove();
+    if (video.missing) showReturnedVideo(video);
   }
   list.remove();
 }
@@ -2456,16 +2555,25 @@ async function submit(event) {
   const draftOnly = staying && submitted !== card;
   // The item leaves at the press and the save runs after it (docs/console_pages.md).
   const showSent = () => submitted?.removeAttribute('data-send-held');
-  if (draftOnly) {
-    submitted.setAttribute('data-send-held', '');
-    apply();
-  } else hold.hide();
+  const onStored = stored => {
+    if (!stored) return;
+    if (draftOnly) {
+      submitted.setAttribute('data-send-held', '');
+      apply();
+    } else hold.hide();
+  };
   let postFailed = false, retryable = true, checkingSend = true;
   let answerId;
   try {
     const response = await hold.post(location.pathname, {
-      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(),
-      onRequestId: id => { if (!question) answerId = id; },
+      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored,
+      itemName: draft.title || card.querySelector('h2')?.textContent.trim() || image,
+      buttonName: (event.submitter?.querySelector('span') ?? event.submitter)?.textContent.trim() || action || 'Delete',
+      onRequestId: id => {
+        if (!question) answerId = id;
+        draft.requestId = id;
+        saveDrafts();
+      },
       filedReceipt: question ? undefined : feedbackReceipt,
     }, question ? sendReceiver(event.submitter) : undefined);
     checkingSend = false;
@@ -2519,11 +2627,11 @@ async function submit(event) {
       state.answerGeneration = serverGeneration;
       hold.hide();
     } else {
+      delete state.draft?.requestId;
       showSent();
       hold.restore();
     }
-    const message = undone ? error.message
-      : checkingSend ? saveTimeoutWords(error) || error.message : pageSaveLine(error);
+    const message = undone || checkingSend ? error.message : pageSaveLine(error);
     state.draftError = message;
     if (!checkingSend && (!retryable || undone) && !question && state.revision === revision) {
       state.draft.retryAction = undone ? retryAction : undefined;
@@ -2553,7 +2661,7 @@ async function submit(event) {
     });
   }
 }
-const sending = () => list.querySelector('[data-paste-sending]') || [...pictureStates.values()].some(state => state.active);
+const sending = () => [...pictureStates.values()].some(state => state.active);
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const own = ++refreshRequest;
   const linked = linkedRequest();
@@ -2666,6 +2774,11 @@ bind(list);
 // An image link opens its image at once.
 apply();
 openLinkedImage();
+followSentWords(sentWords, ([image, sent], message) => {
+  if (message === null) void pageRefresh.refresh(true);
+  else returnDraft(image, sent, message);
+  saveDrafts();
+});
 })();"""
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
@@ -2776,4 +2889,4 @@ def main(arguments: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], main))

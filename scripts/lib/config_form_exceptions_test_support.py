@@ -250,6 +250,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/buildlog/repository.py", "LINT_COPY_ALLOCATION_BYTES",
         "Set the fixed size of a lint copy allocation id.",
     ),
+    ExternalLiteral(
+        "scripts/direct/phase_reservation.py", "CHECK_REQUEST_BYTES",
+        "cargo-berth refuses a request above 16 KiB; the scopes of one check stay below that.",
+    ),
     InternalLiteral(
         "scripts/hooks/context_usage.py", "ANCESTOR_LIMIT",
         "Limit the search for the nearest Claude process to six processes.",
@@ -317,6 +321,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/production/the_list.py", "LIST_POST_MAX_BYTES",
         "Bound a List page request; the CLI keeps each saved description editable within it.",
+    ),
+    InternalLiteral(
+        "scripts/review_links/capture_profile.py", "MEMORY_FREE_BYTES",
+        "Leave memory for the 12 MB Firefox profiles of the pictures that run at the same time.",
     ),
     InternalLiteral(
         "scripts/review_links/form_nonce.py", "NONCE_BYTES",

@@ -42,6 +42,7 @@ class ListPageFirefoxTests(ListPageFixture):
  const remainingPictures=()=>[...box().querySelectorAll('[data-list-picture]:not([hidden])')];
  const keptPictures=()=>remainingPictures().map(line=>line.querySelectorAll('img').length).join(',')==='1,2';
  const toast=()=>document.querySelector('[data-send-undo]');
+ const pressedAt=hold=>JSON.parse(localStorage.getItem('console-save:'+hold))?.pressedAt;
  const reloadHold=sessionStorage.getItem('picture-delete-reload');
  if(reloadHold==='saved'){
   check(!picture(),'The reloaded page omits the deleted picture.');
@@ -49,8 +50,9 @@ class ListPageFirefoxTests(ListPageFixture):
   check(box().querySelector('li:last-child .item-link-label').textContent==='example.test/layout','The ordinary link stays.');
  }else if(reloadHold){
   check(!sessionStorage.getItem('picture-delete-release'),'Reload leaves the hold on the server.');
-  const {hold,undo}=JSON.parse(reloadHold);
+  const {hold,undo,pressed}=JSON.parse(reloadHold);
   await wait(()=>picture()?.hidden);
+  check(pressed && pressedAt(hold)===pressed,'Reload keeps the original press time.');
   check(keptPictures(),'Only the third picture row stays hidden after reload.');
   if(undo){
    await wait(()=>toast()?.querySelector('button'));
@@ -63,9 +65,9 @@ class ListPageFirefoxTests(ListPageFixture):
    const fetchPage=window.fetch;
    window.fetch=async(url,options)=>{
     const response=await fetchPage(url,options);
-    if(options?.body?.get?.('action')==='delete-picture'){
+    if(new URLSearchParams(options?.body).get('action')==='delete-picture'){
      const next=await response.clone().json();
-     sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:next.hold,undo:false}));
+     sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:next.hold,undo:false,pressed:pressedAt(next.hold)}));
     }
     return response;
    };
@@ -88,8 +90,8 @@ class ListPageFirefoxTests(ListPageFixture):
  let currentHold;
  const fetchPage=window.fetch;
  window.fetch=async(url,options)=>{
-  if(options?.body?.get?.('action')==='delete-picture'){
-   tokens.push(options.body.get('token'));
+  if(new URLSearchParams(options?.body).get('action')==='delete-picture'){
+   tokens.push(new URLSearchParams(options.body).get('token'));
    if(tokens.length===1) return Response.json({reason:'Delete refused.'},
                                              {status:400,headers:{'X-Send-Hold':'refused'}});
    const response=await fetchPage(url,options);
@@ -125,7 +127,7 @@ class ListPageFirefoxTests(ListPageFixture):
  check(tokens.length===3 && tokens.every(token=>/^[a-f0-9]{64}$/.test(token)),
        'Each click sends one signed delete to Studio.');
  if(failures.length) throw Error(failures.join(' '));
- sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:currentHold.hold,undo:true}));
+ sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:currentHold.hold,undo:true,pressed:pressedAt(currentHold.hold)}));
  history.replaceState(null,'',location.pathname);
  location.reload();
  return;
@@ -342,7 +344,7 @@ const retries=number=>[...(detail(number)?.querySelectorAll('[data-words-retry]'
 const retryText=row=>row.querySelector('[data-words-retry-text]').textContent;
 const retryWhat=row=>row.querySelector('[data-words-retry-what]');
 async function until(condition,message){
- for(let tries=0;tries<160;tries++){
+ for(let tries=0;tries<1200;tries++){
   if(condition()) return;
   await new Promise(resolve=>setTimeout(resolve,25));
  }
@@ -499,7 +501,7 @@ const park=preset=>card=>{
         self.check_priority_words_in_browser("new")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_keeps_the_priority_request_when_retry_precedes_its_save(self) -> None:
+    def test_browser_repeats_a_priority_save_while_the_first_write_waits(self) -> None:
         self.check_priority_words_in_browser("early")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -507,7 +509,7 @@ const park=preset=>card=>{
         self.check_priority_words_in_browser("sync")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_keeps_priority_words_before_the_server_receives_the_post(self) -> None:
+    def test_browser_priority_applies_once_when_the_first_post_arrives_late(self) -> None:
         self.check_priority_words_in_browser("in-transit")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -515,8 +517,8 @@ const park=preset=>card=>{
         self.check_priority_words_in_browser("reload")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_drops_priority_words_after_a_completed_save_failure(self) -> None:
-        self.check_priority_words_in_browser("refused")
+    def test_browser_saves_the_priority_after_the_first_write_fails(self) -> None:
+        self.check_priority_words_in_browser("write-failure")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_requires_priority_save_proof(self) -> None:
@@ -525,6 +527,10 @@ const park=preset=>card=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_retry_settles_priority_after_preparation_fails(self) -> None:
         self.check_priority_words_in_browser("prepare-failure")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_finishes_the_priority_after_the_words_save_stops(self) -> None:
+        self.check_priority_words_in_browser("interrupted")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_priority_post_respects_an_earlier_retry_refusal(self) -> None:

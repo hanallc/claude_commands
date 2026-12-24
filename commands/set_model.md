@@ -16,18 +16,21 @@ The command reports each session that it cannot update.
 
 Use `--member NAME` to select one member, or a named test profile for design or review.
 Select a namesake unit by staff ID or `SHOWRUNNER/UNIT`.
-A producer, showrunner or unit director can change between Claude and Codex. A live worker keeps its program.
+A producer, showrunner, unit director or running worker can change between Claude and Codex.
 Until the Codex pilot ends, a live unit or showrunner cannot move to Codex.
+A worker keeps its staff ID and its open task. A worker with no open task gets the new program at its next task.
 Add `--account ACCOUNT` to move the member to that account. Without it, the account of its role applies.
 On `pending`, run the same command again.
 Use `agents set-model units --member STAFF_ID --remove-override` to remove an override. The member then takes the role default and its program.
 
 Add `--dry-run` to preview a change without saving it.
-Without `--member`, use `--account` with `--dry-run` to check the account in a group preview, or with the `--request-id` and `--preview-id` of a saved move.
+Without `--member`, `--account ACCOUNT` saves the role default, selects the account for the role and restarts each live session that uses the default.
+Until the Codex pilot ends, this form refuses a Codex model for units and showrunners.
+Add `--dry-run` to see the sessions that restart. For workers, the account changes for all worker roles.
 `--request-id` identifies the request.
 Use the same request ID with `--preview-id` to submit or retry a model change.
 Use `agents move` to change only the account.
 
 ```sh
-agents set-model units sol high --account codex2 --request-id R --dry-run
+agents set-model producers sol high --account codex2 --dry-run
 ```

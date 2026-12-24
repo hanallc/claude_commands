@@ -21,6 +21,7 @@ from unittest import mock
 from scripts.lib import file_lock
 from scripts.production import staff
 from scripts.agents import worker_lifecycle
+from scripts.mac_test.mac_ssh_test_support import answer, hidden_exit_codes
 from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_member, fixture_runtime_id
 
 
@@ -170,8 +171,9 @@ class StaffOperationTests(StaffTestCase):
             _ = staff.end_live_switch(recorded)
         self.assertEqual(staff.by_id(source.id), fenced)
         worker = fixture_member("worker", name="live-worker", parent=source.id)
+        document_worker = staff.set_worker_role(worker.id, staff.KnownWorkerRole("astra-reviewer"))
         with self.assertRaisesRegex(staff.StaffRefused, "outside the profile switch"):
-            _ = staff.record_switch_source(worker, "claude", "natedev", started_at=at)
+            _ = staff.record_switch_source(document_worker, "claude", "natedev", started_at=at)
 
     def test_no_session_takes_a_fenced_live_owner(self) -> None:
         start = staff.NativeOwnerStart("claude", "natedev", datetime.now(timezone.utc))
@@ -372,6 +374,48 @@ raise SystemExit(staff.cli_result(write))
               worker_lifecycle.operation_deadline(timeout=0.1)):
             with self.assertRaises(worker_lifecycle.OperationDeadlineExpired):
                 _ = staff.snapshot()
+
+    def test_remote_error_on_the_mac_behind_an_ssh_exit_of_zero_keeps_its_exception_type(self) -> None:
+        forward = cast(Callable[..., object], vars(staff)["_remote"])
+        cases = ((answer(2, stderr="StaffRefused: owner changed\n"), staff.StaffRefused, "^owner changed$"),
+                 (answer(2, stderr="StaffAbsent: gone\n"), staff.StaffAbsent, "^gone$"),
+                 (answer(1, stderr="staff member not found: missing\n"), staff.StaffNotFound, "missing"),
+                 (answer(1, stderr="the program failed\n"), staff.StaffUnreadable, "^the program failed$"),
+                 (subprocess.CompletedProcess(["ssh"], 0, "true\n", ""), staff.StaffUnreachable, "^mac not reached$"),
+                 (subprocess.CompletedProcess(["ssh"], 255, "", "link lost\n"), staff.StaffUnreachable, "^mac not reached$"))
+        for result, kind, reason in cases:
+            with self.subTest(kind=kind, output=result.stdout), mock.patch.object(subprocess, "run", return_value=result):
+                with self.assertRaisesRegex(kind, reason) as raised:
+                    _ = forward(["show"], machine="mac")
+                self.assertIs(type(raised.exception), kind)
+        with mock.patch.object(subprocess, "run", return_value=answer(0, "true\n")):
+            self.assertIs(forward(["show"], machine="mac"), True)
+
+    def check_switch_step(self, action: str, step: Callable[[], staff.StaffRow], row: staff.StaffRow) -> None:
+        """Run one step from the Mac against each reply of an SSH that ends with 0."""
+        with (mock.patch.object(staff, "is_owner", return_value=False), hidden_exit_codes(),
+              mock.patch.object(subprocess, "run") as ssh):
+            ssh.return_value = answer(0, json.dumps(row.to_json()))
+            self.assertEqual(step(), row)
+            work = cast(list[str], ssh.call_args.args[0])[-1]
+            self.assertIn(f"staff.py owner-write {action} --json", work)
+            ssh.return_value = answer(2, stderr="StaffRefused: owner changed\n")
+            with self.assertRaisesRegex(staff.StaffRefused, "^owner changed$"):
+                _ = step()
+            ssh.return_value = subprocess.CompletedProcess(["ssh"], 0, json.dumps(row.to_json()), "")
+            with self.assertRaises(staff.StaffUnreachable):
+                _ = step()
+
+    def test_record_switch_on_the_other_machine_reports_the_printed_exit_code(self) -> None:
+        source = self.live_member("unit")
+        recorded = replace(source, ownership=staff.RecordedOwnership(1, "claude", "natedev"))
+        self.check_switch_step("record-switch", lambda: staff.record_switch_source(
+            source, "claude", "natedev", started_at=datetime.now(timezone.utc)), recorded)
+
+    def test_end_switch_on_the_other_machine_reports_the_printed_exit_code(self) -> None:
+        source = self.live_member("unit")
+        published = replace(source, ownership=staff.RecordedOwnership(2, "codex", "natedev"))
+        self.check_switch_step("end-switch", lambda: staff.end_live_switch(published), source)
 
     def test_remote_limit_refreshes_and_an_operation_deadline_only_shortens_it(self) -> None:
         _ = self.tree()

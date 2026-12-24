@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -12,6 +13,14 @@ from scripts.aws_target import paid_calls
 
 
 COST_EXPLORER_READ = ('ce', 'get-cost-and-usage')
+
+
+@dataclass(frozen=True)
+class GateAwsCliCall:
+    service: str
+    operation: str
+    started_at: float
+    ended_at: float
 
 
 class AwsExecutor(Protocol):

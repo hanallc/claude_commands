@@ -59,8 +59,23 @@ from scripts.production.development_roles import (
 if TYPE_CHECKING:
     from scripts.lib import lock_holder
     import argparse
+    import subprocess
 
 PAUSE_MESSAGE_KINDS: tuple[BaseKind, ...] = ("unit", "showrunner", "producer")
+
+
+class MailboxOwner(StrEnum):
+    """The program that saves and delivers the mail for `staff:<id>` of one row."""
+
+    SEND_PY = "send.py"
+    CARGO_COURIER = "cargo-courier"
+
+
+@dataclass(frozen=True)
+class UnknownMailboxOwner:
+    """The row names an owner that this copy does not know. No sender can use the row."""
+
+    value: object
 
 
 class Duty(StrEnum):
@@ -205,6 +220,18 @@ def _valid_id(value: str) -> bool:
 def caller_identity() -> str:
     """Read the caller's exported session identity."""
     return os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+
+
+def lead_identity(environment: Mapping[str, str] = os.environ, record: StaffSnapshot | None = None) -> str:
+    """Use the Codex thread of a producer, showrunner or unit. Every other caller keeps its Claude session."""
+    if thread := environment.get("CODEX_THREAD_ID", ""):
+        try:
+            row = (local_snapshot() if record is None else record).by_current_session(thread)
+        except StaffUnreadable:
+            row = None
+        if row is not None and base_kind(row.kind) in ("producer", "showrunner", "unit"):
+            return thread
+    return environment.get("CLAUDE_CODE_SESSION_ID", "")
 
 
 def runtime_id(pid: int | None = None) -> str:
@@ -744,8 +771,10 @@ class LegacyOwnership:
     """The member uses its existing route."""
 
 
-# These live rows hold a recorded owner only during a profile switch.
-LIVE_SWITCH_KINDS: tuple[Kind, ...] = ("producer", "showrunner", "unit")
+# These live rows hold a recorded owner during a profile switch.
+# A live producer, showrunner or unit also keeps its recorded owner after a start on Codex.
+# A switch ends with LegacyOwnership. After it, `member_family` reads the program from the account home.
+LIVE_SWITCH_KINDS: tuple[Kind, ...] = ("producer", "showrunner", "unit", "worker")
 
 
 OWNERSHIP_FIELDS = ("owner_generation", "family", "host", "owner_fence")
@@ -997,6 +1026,14 @@ class StaffRow:
         return self.is_live_document_worker or self.kind == "test_worker" and isinstance(self.job_binding, DocumentJobBinding)
 
     @property
+    def mailbox_owner(self) -> MailboxOwner | UnknownMailboxOwner:
+        """Read the optional `mailbox` field. A row without the field keeps its mail with send.py."""
+        if "mailbox" not in self.unknown_fields:
+            return MailboxOwner.SEND_PY
+        value = self.unknown_fields["mailbox"]
+        return MailboxOwner.CARGO_COURIER if value == MailboxOwner.CARGO_COURIER else UnknownMailboxOwner(value)
+
+    @property
     def current_and_former_names(self) -> tuple[str, ...]:
         return (self.name, *self.former_names)
 
@@ -1139,7 +1176,7 @@ class StaffRow:
         deliveries: dict[str, datetime | UndatedDeliveryReceipt] = {}
         settlements: dict[str, datetime] = {}
         pending_deliveries: dict[str, PendingDelivery] = {}
-        if is_test_kind(kind) or kind in LIVE_SWITCH_KINDS:
+        if is_test_kind(kind) or (kind in LIVE_SWITCH_KINDS and "job_binding" not in fields):
             ownership = _read_ownership(fields)
             if isinstance(ownership, RecordedOwnership):
                 known_fields.update(OWNERSHIP_FIELDS)
@@ -1878,6 +1915,29 @@ def is_owner() -> bool:
     from scripts.agents import remote
 
     return remote.is_staff_host()
+
+
+def record_command(script: str, argv: list[str], local: Callable[[list[str]], int]) -> int:
+    """Run a record command on the staff owner before the local handler takes any locks."""
+    if is_owner():
+        return local(argv)
+    from scripts.lib import ssh_command
+    path = Path(script)
+    return ssh_command.forward(f"{path.parent.name}/{path.name}", argv, record=True,
+                               label=path.stem, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+
+
+def owner_path(path: Path) -> str:
+    """Write a path of the home folder so that natedev finds its own copy. The command there expands it."""
+    home = Path.home()
+    return f"~/{path.relative_to(home).as_posix()}" if path.is_relative_to(home) else str(path)
+
+
+def owner_read(script: str, argv: list[str]) -> subprocess.CompletedProcess[str]:
+    """Ask natedev for a fact that the Mac cannot see. Raise ssh_command.OwnerSilent without an answer."""
+    from scripts.lib import ssh_command
+    path = Path(script)
+    return ssh_command.read(f"{path.parent.name}/{path.name}", argv, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
 
 
 def child_environment(environment: Mapping[str, str]) -> dict[str, str]:
@@ -2830,7 +2890,7 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
     import shlex
     import subprocess
     from scripts.agents import worker_lifecycle
-    from scripts.lib import ssh_text
+    from scripts.lib import peer_reach, ssh_text
 
     if arguments[:2] == ["ensure", "worker"] or arguments[0] in ("update-current-session", "ensure-worker"):
         arguments = [*arguments, "--row-write"]
@@ -2838,13 +2898,12 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         arguments = [*arguments, "--worker-row"]
     timeout = _wait_seconds("remote_seconds")
     removes_retired_unit = arguments[0] == "remove-retired-unit"
-    command = ["ssh", "-o", "BatchMode=yes", machine,
-               "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py "
-               + shlex.join([*arguments, "--json"])]
+    work = "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py " + shlex.join([*arguments, "--json"])
     try:
-        done = subprocess.run(command, stdin=subprocess.DEVNULL if input_text is None else None,
-                              input=input_text, capture_output=True,
-                              text=True, timeout=timeout, check=False)
+        done = peer_reach.confirmed_process(
+            machine, ("ssh", "-o", "BatchMode=yes", machine), work,
+            lambda argv: subprocess.run(argv, stdin=subprocess.DEVNULL if input_text is None else None,
+                                        input=input_text, capture_output=True, text=True, timeout=timeout, check=False))
     except UnicodeError as error:
         if removes_retired_unit:
             raise RetiredUnitRemovalUnconfirmed() from error
@@ -3027,6 +3086,19 @@ def local_snapshot() -> StaffSnapshot:
     return _load()
 
 
+def local_recipient(target: str) -> StaffRow | UnresolvedStaffName:
+    """Find the row for a staff address, staff ID, path or unique name in this machine's record.
+
+    A `session:`, `codex:`, `uds:` or `worker:` address names another mailbox and no row.
+    """
+    record = local_snapshot()
+    kind, separator, identity = target.partition(":")
+    if separator:
+        row = record.by_id(StaffId(identity)) if kind == "staff" else None
+        return row if row is not None else UnresolvedStaffName.UNLISTED
+    return record.by_path(target) or record.resolve_member_reference(target)
+
+
 def wait_for_writes() -> None:
     """Read the local record after pending staff transactions finish."""
     from scripts.agents import worker_lifecycle
@@ -3187,6 +3259,14 @@ def _copy_to_mac(*, detached: bool = True) -> None:
     """Send the latest default record under one lock, outside the writing process."""
     import subprocess
     from scripts.agents import remote
+    from scripts.lib import peer_reach
+
+    def send(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        sent = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              check=False)
+        if sent.returncode in (124, 137):
+            raise OSError(f"ssh timed out after {seconds:g} s")
+        return sent
 
     try:
         if "STAFF_FILE" in os.environ or remote.local_machine() != OWNER_MACHINE:
@@ -3215,14 +3295,12 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$
 mv -f "$temporary" "$directory/staff.json"
 '''
         seconds = remote.STANDARD_TIME_LIMIT["seconds"]
+        machine = remote.other_machine()
         # The holder keeps the lock if the copier exits before SSH.
-        result = subprocess.run([
+        result = peer_reach.confirmed_process(machine, (
             "flock", str(path.with_name("mac-copy.lock")), "sh", "-c",
-            'exec timeout -s KILL "$1" ssh -o BatchMode=yes "$2" "$3" < "$4"',
-            "sh", str(seconds), remote.other_machine(), command, str(path),
-        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
-        if result.returncode in (124, 137):
-            raise OSError(f"ssh timed out after {seconds:g} s")
+            'exec timeout -s KILL "$1" ssh -o BatchMode=yes "$3" "$4" < "$2"', "sh", str(seconds), str(path), machine,
+        ), command, send)
         if result.returncode:
             reason = " ".join(result.stderr.split()) or f"ssh exited {result.returncode}"
             raise OSError(reason)
@@ -3303,14 +3381,14 @@ def _require_unreserved_identities(rows: list[StaffRow], cleanup: Mapping[StaffI
 _NO_KEYS: frozenset[str] = frozenset()
 
 
-def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
+def _request_unread(identity: StaffId, previous: StaffId, host: str, restarted: str = "") -> None:
     try:
         from scripts.agents import remote
 
         if not host:
             print(f"The previous host is unknown for {identity}. Check local transcripts.", file=sys.stderr)
         if not host or same_worktree_host(host, remote.local_machine()):
-            _pause_storage().request_unread_delivery(identity, previous)
+            _pause_storage().request_unread_delivery(identity, previous, restarted=restarted)
         else:
             # The authority must keep a request if SSH loses the reply.
             _pause_storage().request_unread_delivery(identity, previous, worktree_host(host))
@@ -3324,6 +3402,13 @@ def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
         except (Exception, SystemExit) as failure:
             print(f"Cannot request unread messages for {identity} from {previous}: {error}. "
                   + f"Cannot complete the notice: {failure}", file=sys.stderr)
+
+
+def recover_after_restart(row: StaffRow) -> None:
+    """The stopped process lost the messages that waited in its queue. The session stays the same."""
+    from scripts.agents import remote
+
+    _request_unread(row.id, row.current_session, remote.local_machine(), datetime.now(timezone.utc).isoformat())
 
 
 def forward_unread(identity: StaffId, previous: StaffId, host: str) -> None:
@@ -3523,6 +3608,9 @@ class _PublicationReservation(Protocol):
     def operation(self) -> UUID: ...
 
     @property
+    def purpose(self) -> str: ...
+
+    @property
     def protected_names(self) -> tuple[_PublicationName, ...]: ...
 
 
@@ -3539,6 +3627,7 @@ class _PublicationFiles(Protocol):
                             destination_is_managed: bool = True) -> _PublicationReservation: ...
     def pending_publication(self, purpose: str, names: tuple[_PublicationName, ...], /, *,
                             operation: UUID | None = None) -> _PublicationReservation | None: ...
+    def held_publications(self) -> tuple[_PublicationReservation, ...]: ...
     def settle_publication(self, reservation: _PublicationReservation, /) -> None: ...
     def publication_proof(self, operation: UUID, purpose: str, destination: _PublicationName,
                           names: tuple[_PublicationName, ...], /, *,
@@ -3658,6 +3747,20 @@ def _recover_committed_location(purpose: str, pending: _PublicationReservation |
         return result
 
 
+def _settle_finished_publications(files: _PublicationFiles, purpose: str) -> None:
+    """Remove the journals of interrupted changes that the staff authority finished. The same change resumes its own."""
+    others = [pending for pending in files.held_publications() if pending.purpose != purpose]
+    if not others:
+        return
+    record = authority_snapshot()
+    if record.completeness is StaffCompleteness.INCOMPLETE:
+        raise StaffUnreadable("the staff authority snapshot is incomplete")
+    for pending in others:
+        receipt = record.publication_receipts.get(pending.operation)
+        if receipt is not None and receipt.purpose == pending.purpose:
+            files.settle_publication(pending)
+
+
 def _cancel_publication(publication: StaffPublication) -> None:
     _staff_transaction(lambda rows, pending, cleanup, proofs: None, publication=publication,
                        publication_outcome=PublicationOutcome.CANCELLED, report_unchanged=False)
@@ -3720,6 +3823,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
         if names != _names_for_paths(files, paths):
             raise StaffRefused("the managed output changed during staff publication")
         destination_name, managed = _destination_name(files, destination.path)
+        _settle_finished_publications(files, purpose)
         operation = uuid4()
         reservation = files.reserve_publication(operation, purpose, names, destination_name,
                                                  destination_is_managed=managed)
@@ -4742,11 +4846,15 @@ def _check_switch_version(row: StaffRow, expected: StaffRow) -> None:
         raise StaffRefused(f"{row.id}: owner changed")
 
 
-def _switch_ownership(row: StaffRow) -> RecordedOwnership:
+def _refuse_outside_switch(row: StaffRow) -> None:
     if (row.kind not in (*TEST_KINDS, *LIVE_SWITCH_KINDS)
-            or (row.kind == "test_worker" and isinstance(row.role, KnownWorkerRole)
+            or (base_kind(row.kind) == "worker" and isinstance(row.role, KnownWorkerRole)
                 and row.role.value in ("astra-designer", "astra-reviewer"))):
         raise StaffRefused(f"{row.id}: the member is outside the profile switch")
+
+
+def _switch_ownership(row: StaffRow) -> RecordedOwnership:
+    _refuse_outside_switch(row)
     if not isinstance(row.ownership, RecordedOwnership):
         raise StaffRefused(f"{row.id}: the switch source has no native owner proof")
     return row.ownership
@@ -4756,8 +4864,7 @@ def record_switch_source(expected: StaffRow, family: NativeFamily, host: str, *,
     """Record the proved owner of the current session before its fence."""
     if is_test_kind(expected.kind):
         return publish_owner(expected, expected.current_session, family, host, started_at=started_at)
-    if expected.kind not in LIVE_SWITCH_KINDS:
-        raise StaffRefused(f"{expected.id}: the member is outside the profile switch")
+    _refuse_outside_switch(expected)
     if not host or host != host.strip() or started_at.utcoffset() is None:
         raise StaffRefused(f"{expected.id}: incomplete native owner proof")
     owner = expected.ownership if isinstance(expected.ownership, RecordedOwnership) else RecordedOwnership(1, family, host)
@@ -5074,11 +5181,14 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
     owner = row.ownership
     if isinstance(owner, LegacyOwnership):
         return replace(row, current_session=native_session)
-    if row.kind in LIVE_SWITCH_KINDS:
+    if row.kind in LIVE_SWITCH_KINDS and not row.is_document_worker:
         if native_session == row.current_session:
             return row
         if owner.fenced:
             raise StaffRefused(f"{row.id}: owner transfer is fenced")
+        if isinstance(start, NativeOwnerStart) and _records_start_owner(row.kind, start.family):
+            return replace(row, current_session=native_session,
+                           ownership=RecordedOwnership(owner.generation + 1, start.family, start.host))
         # The recorded proof names the previous session only.
         return replace(row, current_session=native_session, ownership=LegacyOwnership())
     if (native_session == row.current_session and (not isinstance(start, NativeOwnerStart)
@@ -5097,18 +5207,23 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
     return _with_owner_receipt(changed, start.family, start.host, start.started_at) if base_kind(row.kind) == "producer" else changed
 
 
+def _records_start_owner(kind: Kind, family: NativeFamily) -> bool:
+    """Tell whether a start records its owner. A live worker, or a live row that starts on Claude, records none."""
+    return is_test_kind(kind) or (kind in ("producer", "showrunner", "unit") and family == "codex")
+
+
 def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFamily, host: str, *,
                   started_at: datetime, unit_process: UnitProcess | None = None) -> StaffRow:
     """Publish the proved native owner only if the expected version still holds."""
-    if not is_test_kind(expected.kind):
+    if not _records_start_owner(expected.kind, family):
         return expected
     _ = native_id(native_session)
     if not host or host != host.strip() or started_at.utcoffset() is None:
         raise StaffRefused(f"{expected.id}: incomplete native owner proof")
     before_replace = None
     if unit_process is not None:
-        if expected.kind != "test_unit" or family != "codex" or not isinstance(expected.worktree, PresentWorktree):
-            raise StaffRefused("unit process proof requires a Codex test unit with a present worktree")
+        if base_kind(expected.kind) != "unit" or family != "codex" or not isinstance(expected.worktree, PresentWorktree):
+            raise StaffRefused("unit process proof requires a Codex unit with a present worktree")
         if not same_worktree_host(host, expected.worktree.machine):
             raise StaffRefused("the Codex owner host differs from the worktree host")
     if not is_owner():
@@ -5122,7 +5237,7 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
             _check_unit_owner(row, expected)
             if row.worktree != expected.worktree:
                 raise StaffRefused(f"{row.id}: worktree changed")
-        elif not is_test_kind(row.kind):
+        elif not _records_start_owner(row.kind, family):
             return row
         else:
             _check_owner_version(row, expected)
@@ -5146,7 +5261,7 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
                               exited=Active())
         if base_kind(row.kind) == "producer":
             changed = _with_owner_receipt(changed, family, host, started_at)
-        elif unit_process is not None:
+        elif unit_process is not None and is_test_kind(row.kind):
             receipt = OwnerReceipt(row.id, native_session, family, host, started_at, unit_process)
             if receipt not in row.owner_receipts:
                 changed = replace(changed, owner_receipts=(*row.owner_receipts, receipt))
@@ -6565,7 +6680,8 @@ class _PauseFiles(Protocol):
 
 
 class _PauseStorage(Protocol):
-    def request_unread_delivery(self, identity: StaffId, previous: StaffId, host: str = "") -> None: ...
+    def request_unread_delivery(self, identity: StaffId, previous: StaffId, host: str = "",
+                                restarted: str = "") -> None: ...
     PauseFiles: Callable[[StaffId, str], _PauseFiles]
     def pause_lock(self, identity: StaffId) -> AbstractContextManager[None]: ...
     def message_state_directory(self) -> Path: ...

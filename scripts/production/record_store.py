@@ -260,6 +260,14 @@ class ReviewSourceRevisionChanged(OSError):
     """A prepared source changed before Review could publish it."""
 
 
+def read_again_after_change[T](read: Callable[[], T]) -> T:
+    """Read one more time when a source changes during the read."""
+    try:
+        return read()
+    except ReviewSourceRevisionChanged:
+        return read()
+
+
 def file_stamp(path: Path) -> FileStamp:
     """Stamp a file without its access time."""
     try:
@@ -1283,6 +1291,22 @@ def list_root() -> Path:
     return state_root() if memo is None else memo.root
 
 
+_item_writes = 0
+_item_writes_lock = Lock()
+
+
+def count_item_write() -> None:
+    """Tell each open read of the List that this process changed the file of an item."""
+    global _item_writes
+    with _item_writes_lock:
+        _item_writes += 1
+
+
+def item_writes() -> int:
+    """Count the List items that this process wrote. A different count makes an earlier read of the List old."""
+    return _item_writes
+
+
 def view_store_path(path: Path) -> Path:
     """Map native Review folders to the copy. External document folders stay in place."""
     backup = list_view().backup
@@ -2062,7 +2086,11 @@ class NumberedRecords:
             header += "\n" + "\n".join(issues.question_push_fields(fields["question_registration"], fields["state"]))
         write_text = create_record_text if new_record else write_text_atomic
         target = self.path(identity) if path is None else path
-        write_text(live_list_folder(target) if self.collection == "list" else target, f"---\n{header}\n---\n\n{body}")
+        try:
+            write_text(live_list_folder(target) if self.collection == "list" else target, f"---\n{header}\n---\n\n{body}")
+        finally:
+            if self.collection == "list":
+                count_item_write()
 
     def records[T](self, load: Callable[[str], T], *, sources: list[Path] | None = None,
                    states: tuple[str, ...] = ()) -> list[T]:

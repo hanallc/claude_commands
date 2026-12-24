@@ -592,7 +592,7 @@ class ImagesTests(ImagesFixture):
         self.assertIn("await motion.removeCard(card, apply);", source)
         self.assertIn("const undone = error instanceof SendUndone;", source)
         self.assertIn("showActionFailure(status, message);", source)
-        self.assertIn("saveTimeoutWords(error) || error.message", source)
+        self.assertIn("pageSaveLine(error)", source)
         self.assertIn("new FormData(form, event.submitter)", source)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -682,6 +682,7 @@ class ImagesTests(ImagesFixture):
   const previous = list();
   const form = previous.querySelector('form');
   form.elements.feedback.value = words;
+  form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
   form.requestSubmit(form.querySelector(`button[value="${action}"]`));
   for (let step = 0; step < 100 && list() === previous; step++) await wait(20);
   check(list() !== previous, action + ' refreshes the cards after the POST');
@@ -694,7 +695,7 @@ class ImagesTests(ImagesFixture):
  }
  const restored = list().querySelector('form');
  check(restored.elements.feedback.value === 'Please retry.', 'failed feedback keeps its draft');
- check(restored.querySelector('[data-image-status]').textContent.startsWith('Not saved: The owner is unavailable.'),
+ check(restored.querySelector('[data-image-status]').textContent.startsWith('The owner is unavailable.'),
        'failed feedback keeps its status');
  const fetchPage = window.fetch.bind(window);
  let failedRefresh = false, holdNextRefresh = false, oldRefreshReady = false, oldRefreshReleased = false;
@@ -716,13 +717,14 @@ class ImagesTests(ImagesFixture):
  const submitFeedback = words => {
   const form = list().querySelector('form');
   form.elements.feedback.value = words;
+  form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
   form.requestSubmit(form.querySelector('button[value="feedback"]'));
  };
  submitFeedback('Retry after refresh fails.');
  for (let step = 0; step < 100 && !failedRefresh; step++) await wait(20);
  check(failedRefresh, 'the refresh after refused feedback fails');
  check(restored.elements.feedback.value === 'Retry after refresh fails.', 'both failures keep the draft');
- check(restored.querySelector('[data-image-status]').textContent.startsWith('Not saved: The owner is unavailable.'),
+ check(restored.querySelector('[data-image-status]').textContent.startsWith('The owner is unavailable.'),
        'both failures keep the POST error');
  holdNextRefresh = true;
  submitFeedback('Keep until next feedback.');
@@ -811,7 +813,7 @@ class ImagesTests(ImagesFixture):
                     self.send_response(204)
                     self.end_headers()
                     return
-                if probe_complete.is_set():
+                if self.path.endswith("/confirm") or probe_complete.is_set():
                     # The shared Firefox closes the tab after the checks; the page then sends its held feedback.
                     self.send_response(204)
                     self.end_headers()
@@ -829,7 +831,7 @@ class ImagesTests(ImagesFixture):
                 refused = words in ("Please retry.", "Retry after refresh fails.", "Keep until next feedback.")
                 if words == "Routine feedback.":
                     fixture.submit(payload)
-                self.send_response(503 if refused else 200)
+                self.send_response(400 if refused else 200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 receipt = ({"reason": "The owner is unavailable.", "code": send_hold.StoreError.code} if refused
@@ -842,7 +844,7 @@ class ImagesTests(ImagesFixture):
 
         self.run_firefox(BrowserProbe, probe_complete, release=probe_complete.set)
         self.assertEqual(results, [[]], "The browser must complete every check without a failure.")
-        self.assertIn("failed", reports, "A failed feedback save sends its fault report (List 587).")
+        self.assertEqual(reports, [], "A refusal shows its reason without a second report.")
         self.assertEqual(len(gets), 12, "Load, update, reload, update, one refresh per POST, and the later update.")
         self.assertEqual([(post["action"], post["feedback"]) for post in posts], [
             (["approved"], [""]), (["feedback"], ["Too dark."]),
@@ -899,8 +901,9 @@ class ImagesTests(ImagesFixture):
  };
  window.fetch = async (path, options = {}) => {
   if (String(path).endsWith('/undo')) return Response.json({outcome: 'undone'});
+  if (String(path).endsWith('/confirm')) return Response.json({});
   if (String(path).startsWith('/send-hold/'))
-   return Response.json({reason: 'The image send failed.'}, {status: 503});
+   return Response.json({reason: 'The image send failed.'}, {status: 400, headers: {'X-Send-Hold-Outcome':'result'}});
   if (options.method !== 'POST') return new Promise(() => {});
   posts.push(new URLSearchParams(options.body));
   return Response.json({hold: 'a'.repeat(24), seconds: 30}, {status: 202, headers: {'X-Send-Hold': 'held'}});
@@ -910,6 +913,7 @@ class ImagesTests(ImagesFixture):
   const status = form.querySelector('[data-image-status]');
   const group = () => document.querySelector('[data-image-groups] a[href="#' + card.id + '"]');
   form.elements.feedback.value = 'Too dark.';
+  form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
   const view = host.defaultView;
   check(view.innerWidth === 390 && view.matchMedia('(prefers-color-scheme: dark)').matches,
         'The browser uses the phone width and dark theme.');
@@ -943,7 +947,7 @@ class ImagesTests(ImagesFixture):
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(() => host.querySelector('[data-send-undo] button'), 'The next Undo toast did not show.');
   host.querySelector('[data-send-undo]').getAnimations()[0].finish();
-  await until(() => status.textContent.startsWith('Not saved: The image send failed.'), 'The card did not show the failure.');
+  await until(() => status.textContent.startsWith('The image send failed.'), 'The card did not show the failure.');
   check(card.getClientRects().length && group() && form.elements.feedback.value === 'Too dark.',
         'A failed send restores the card, its group and its words.');
  } catch (error) {
@@ -1019,9 +1023,14 @@ class ImagesTests(ImagesFixture):
  const staleRead=Promise.withResolvers(),releaseRead=Promise.withResolvers();
  let posts=0,reads=0,request='';
  window.fetch=async(path,options={})=>{
+  if(path.endsWith('/confirm')) return Response.json({});
   if(options.method==='POST'){
    posts++;
-   request=options.headers.get('X-Undo-Request');
+   if(posts>1){
+    if(request!==new Headers(options.headers).get('X-Undo-Request')) failures.push('The retry changed the request ID.');
+    return Response.json({reason:'Missing',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+   }
+   request=new Headers(options.headers).get('X-Undo-Request');
    options.signal.throwIfAborted();
    return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));
   }
@@ -1035,14 +1044,16 @@ class ImagesTests(ImagesFixture):
  };
  try{
   list().dataset.requestTimeoutSeconds='0.05';
-  card().querySelector('textarea').value='Keep these words.';
+  const field=card().querySelector('textarea');
+  field.value='Keep these words.';
+  field.dispatchEvent(new Event('input',{bubbles:true}));
   approval().click();
   await staleRead.promise;
   await frames();
   if(card()?.getClientRects().length || approval()?.disabled===false)
    failures.push('A snapshot made before approval admission shows or enables the card.');
   approval()?.click();
-  if(posts!==1) failures.push('The old snapshot allows a second approval.');
+  if(posts!==2) failures.push('Only the original and its retry can send.');
   document.dispatchEvent(new Event('visibilitychange'));
   await releaseRead.promise;
   await frames();
@@ -1078,16 +1089,26 @@ class ImagesTests(ImagesFixture):
   observer.observe(previous.parentElement,{childList:true});
  });
  const checking=Promise.withResolvers(),snapshot=Promise.withResolvers();
- let reads=0,posts=0,request='';
+ const cardVisible=()=>list().querySelector('article').getClientRects().length;
+ let reads=0,posts=0,results=0,request='';
  window.fetch=async(path,options={})=>{
+  if(path.endsWith('/confirm')) return Response.json({});
   if(String(path).startsWith('/send-hold/')){
+   if(++results===2){
+    check(!cardVisible() && document.querySelector('[value=approved]').disabled,'Keep the card hidden until the result arrives.');
+    return Response.json({reason:'Returned',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+   }
    const {signal}=options;
    signal.throwIfAborted();
    return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
   }
   if(options.method==='POST'){
    posts++;
-   request=options.headers.get('X-Undo-Request');
+   if(posts===2){
+    check(new Headers(options.headers).get('X-Undo-Request')===request,'A missing hold keeps its request ID.');
+    return Response.json({reason:'Returned',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+   }
+   request=new Headers(options.headers).get('X-Undo-Request');
    return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
   reads++;
@@ -1098,6 +1119,7 @@ class ImagesTests(ImagesFixture):
   const first=list(),card=first.querySelector('article'),form=card.querySelector('form');
   first.dataset.requestTimeoutSeconds='0.05';
   form.elements.feedback.value='Keep my words.';
+  form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
   const approval=form.querySelector('[value="approved"]');
   approval.click();
   const end=performance.now()+8000;
@@ -1110,7 +1132,7 @@ class ImagesTests(ImagesFixture):
   if(card.getClientRects().length || !approval.disabled)
    throw new Error('The timeout shows or enables the old card while the snapshot is pending.');
   approval.click();
-  check(posts===1,'The old button cannot start a second send.');
+  check(posts===2 && results===2,'Only the missing hold repeats the POST.');
   const during=changed(first);
   snapshot.resolve(new Response(HELD_PAGE));
   await during;
@@ -1244,10 +1266,10 @@ class ImagesTests(ImagesFixture):
             + '<button data-send-receiver="shot-owner" aria-label="Approved, shot-owner"'
             + ' type="submit" name="action" value="approved">Approved</button>'
             + '<button data-send-receiver="shot-owner" aria-label="Send Feedback, shot-owner"'
-            + ' type="submit" name="action" value="feedback">Send Feedback</button>'
+            + ' type="submit" name="action" value="feedback" disabled>Send Feedback</button>'
             + '</div></div><div class="review-action-group"><span>The item returns to you</span><div>'
             + '<button data-send-receiver="shot-owner" aria-label="Ask question, shot-owner"'
-            + ' type="submit" name="action" value="question">Ask question</button></div></div></div>'
+            + ' type="submit" name="action" value="question" disabled>Ask question</button></div></div></div>'
             + '<span role="status" data-image-status hidden></span></form></article>'))
         with patch.dict(os.environ, {"USER_ZONE": "Europe/Berlin"}):
             self.assertIn(">Nov 15, 2026, 04:09<", images.card(record, "token", staff.snapshot(), 3))
@@ -1378,6 +1400,8 @@ class ImagesTests(ImagesFixture):
             ("go state changed", {"action": "Go state changed",
                                   "ask": {**given, "state": "done", "result": words, "result_at": stamp}},
              list_records.GoStateChanged(replace(cleaned_ask, status=list_records.GoDone(moment, "go-1", cleaned, moment)))),
+            ("go returned", {"action": "Go returned", "ask": given, "reason": words},
+             list_records.GoReturned(replace(cleaned_ask, status=accepted), cleaned)),
             ("go not delivered", {"action": "Go not delivered", "ask": given, "recipient": producer.id},
              list_records.GoNotDelivered(replace(cleaned_ask, status=accepted), producer.id)),
             ("change verdict", {"note": "Does not work (multiline) for change: " + json.dumps("First line.\n" + words),
@@ -1954,7 +1978,7 @@ window.fetch = async (url, options) => {
       posts.push(options.body.toString());
       if (posts.length === 1) {
         await new Promise(resolve => { release = resolve; });
-        return new Response(JSON.stringify({reason:'The producer is offline.', code:'console_down'}), {status:503});
+        return new Response(JSON.stringify({reason:'The producer is offline.'}), {status:400});
       }
       return new Response(JSON.stringify({state:'done', notice:'This picture was removed.'}));
     }
@@ -1978,6 +2002,7 @@ window.fetch = async (url, options) => {
  const words = 'Keep the width.\nUse a darker border.';
  try {
    form().elements.feedback.value = words;
+   form().elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
    form().querySelector('[value=feedback]').click();
    await until('The first send starts.', () => release);
    check(!form()?.getClientRects().length, 'The card leaves at the press, before the send is confirmed.');
@@ -2106,11 +2131,11 @@ if (sessionStorage.getItem('probe-phase')) document.querySelector('#image-SECOND
    for (let step = 0; step < 80 && !error()?.includes('offline'); step++) {
      await new Promise(resolve => setTimeout(resolve, 25));
    }
-   check(error()?.startsWith('Not saved: The owner is offline.'), 'The failed submission shows the error.');
+   check(error()?.startsWith('The owner is offline.'), 'The failed submission shows the error.');
    sessionStorage.setItem('draft-probe', JSON.stringify(failures));
    location.reload();
  } else {
-   check(error()?.startsWith('Not saved: The owner is offline.'), 'The reload restores the error from the failed submission.');
+   check(error()?.startsWith('The owner is offline.'), 'The reload restores the error from the failed submission.');
    await fetch('/results', {method:'POST',body:JSON.stringify([...JSON.parse(phase), ...failures])});
  }
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
@@ -2119,8 +2144,7 @@ if (sessionStorage.getItem('probe-phase')) document.querySelector('#image-SECOND
         self.assertIn(b'Earlier questions', ordinary.split(b'</article>', 1)[0])
         page = images.render(self.status, linked_image=saved["id"]).replace(b"<head>", b"<head>" + seed)
         self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe.encode() + b"</body>"),
-                                               post_page=lambda _: (
-                                                   503, b'{"reason":"The owner is offline.","code":"console_down"}')), [[]])
+                                               post_page=lambda _: (400, b'{"reason":"The owner is offline."}')), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
     def test_grouped_feedback_keeps_the_older_saved_words_when_refresh_fails(self) -> None:
@@ -2186,28 +2210,40 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    bubbles:true, cancelable:true, submitter:button
  }));
  const first = form('FIRST'), second = form('SECOND');
+ const controls = ['feedback', 'question'].map(action => first.querySelector('button[value=' + action + ']'));
+ check(controls.every(button => button.disabled), 'Empty words disable both sends.');
+ first.elements.feedback.value = '   ';
+ first.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ check(controls.every(button => button.disabled), 'Spaces disable both sends.');
  first.elements.feedback.value = 'Keep the title.';
+ first.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ check(controls.every(button => !button.disabled), 'Words enable both sends.');
  second.elements.feedback.value = 'Use a darker border.';
+ second.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  window.fetch = (url, options) => {
    if (url !== location.pathname) return realFetch(url, options);
    if (options?.method !== 'POST') return Promise.resolve(new Response(FRESH));
-   return new Promise(resolve => posts.push({body: options.body, resolve}));
+   return new Promise(resolve => posts.push({body: new URLSearchParams(options.body), resolve}));
  };
  submit(first.querySelector('button[value=feedback]'));
  check([...first.querySelectorAll('button')].every(button => button.disabled), 'The picture controls are disabled.');
  submit(first.querySelector('button[value=approved]'));
+ const saved = Object.keys(localStorage).filter(key => key.startsWith('console-save:'))
+   .map(key => JSON.parse(localStorage[key]));
+ check(saved.some(entry => entry.item.includes('First picture') && entry.button === 'Send Feedback'),
+       'The save identifies the picture and the button.');
  check(posts.length === 1, 'The picture accepts one submit at a time.');
  submit(second.querySelector('button[value=feedback]'));
  check(posts.length === 2, 'Another picture can submit.');
  for (const [index, post] of posts.entries()) {
-   post.resolve(new Response(JSON.stringify({reason:'Fixture failure ' + index, code:'console_down'}), {status:503}));
+   post.resolve(new Response(JSON.stringify({reason:'Fixture failure ' + index}), {status:400}));
  }
  for (let step = 0; step < 80 && first.isConnected; step++) {
    await new Promise(resolve => setTimeout(resolve, 25));
  }
- check(form('FIRST').querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure 0'),
+ check(form('FIRST').querySelector('[data-image-status]').textContent.startsWith('Fixture failure 0'),
        'The first card keeps its error.');
- check(form('SECOND').querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure 1'),
+ check(form('SECOND').querySelector('[data-image-status]').textContent.startsWith('Fixture failure 1'),
        'The second card keeps its error.');
  check(form('FIRST').elements.feedback.value === 'Keep the title.', 'The first card keeps its draft.');
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
@@ -2233,19 +2269,20 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  };
  for (const [action, id] of Object.entries(IDS)) {
    form(id).elements.feedback.value = 'Keep the title.';
+   form(id).elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
    const button = form(id).querySelector('button[value=' + action + ']');
    button.form.dispatchEvent(new SubmitEvent('submit', {bubbles:true, cancelable:true, submitter:button}));
    check(!shown(id), 'The ' + action + ' card leaves at the press.');
  }
  check(posts.length === 3, 'Each press sends its answer.');
- for (const resolve of posts) resolve(new Response(JSON.stringify({reason:'Fixture failure', code:'console_down'}), {status:503}));
+ for (const resolve of posts) resolve(new Response(JSON.stringify({reason:'Fixture failure'}), {status:400}));
  for (let step = 0; step < 80 && !Object.values(IDS).every(shown); step++) {
    await new Promise(resolve => setTimeout(resolve, 25));
  }
  for (const [action, id] of Object.entries(IDS)) {
    check(shown(id), 'The ' + action + ' card returns after the failure.');
    check(form(id).elements.feedback.value === 'Keep the title.', 'The ' + action + ' card keeps its words.');
-   check(form(id).querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure'),
+   check(form(id).querySelector('[data-image-status]').textContent.startsWith('Fixture failure'),
          'The ' + action + ' card shows the failure.');
  }
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
@@ -2443,6 +2480,39 @@ class ImageQuestionTests(ImagesFixture):
                 self.assertIn(record['id']+':Q1', images.waiting_images(console.NewsRequest(self.root)))
                 self.assertEqual(console.news(self.root, pages, 'changes'), ('images',))
                 self.assertEqual(console.news(self.root, pages, 'images'), ())
+
+    def test_late_picture_line_keeps_the_feedback_receipt(self) -> None:
+        record = self.register()
+        body = self.feedback_body(record, "Keep the gate.")
+        self.submit(body)
+        directory = images.images_root(self.root)
+        key, = image_store.read_answers(directory, record["id"])["attempts"]
+        line = "Picture 1 (gate.png) The browser could not read the picture."
+        for _ in range(2):
+            self.assertEqual(images.attach_answer_picture(self.root, record["id"], key, line), (self.owner_id(),))
+        self.submit(body)
+        answer, = image_store.read_answers(directory, record["id"])["attempts"].values()
+        self.assertEqual(answer["message"].splitlines().count(line), 1)
+        self.assertIn("Keep the gate.", answer["message"])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_late_picture_goes_to_each_recipient_that_has_the_words(self) -> None:
+        _keeper, producer, item = self.list_item()
+        record = images.register(self.shot, "Picture for the item", self.owner_id(), "Phase console-images", list_item=item.id)
+        self.submit(self.feedback_body(record, "Keep the gate."))
+        directory = images.images_root(self.root)
+        answers = image_store.read_answers(directory, record["id"])
+        (key, attempt), = answers["attempts"].items()
+        self.assertEqual(attempt["recipients"], [self.owner_id(), producer.id])
+        for confirmed in ([self.owner_id(), producer.id], [self.owner_id()], []):
+            with self.subTest(confirmed=confirmed):
+                attempt["confirmed"] = list(confirmed)
+                image_store.write_answers(directory, answers)
+                line = f"Picture {len(confirmed) + 1} (gate.png) /gate.png"
+                for _ in range(2):
+                    self.assertEqual(images.attach_answer_picture(self.root, record["id"], key, line), tuple(confirmed))
+                message = image_store.read_answers(directory, record["id"])["attempts"][key]["message"]
+                self.assertEqual(message.splitlines().count(line), 1)
 
     def test_repeated_feedback_preserves_a_new_answer_without_resending(self) -> None:
         record = self.register()
@@ -3068,10 +3138,9 @@ async (find, whenPageShows, check) => {
  const count = () => document.querySelector('.group-count')?.textContent;
  const form = card().querySelector('form');
  check(count() === '2', 'The owner count includes both images.');
- form.requestSubmit(ask());
- check(form.querySelector('[data-image-status]').textContent === 'Enter a question first.',
-       'An empty question gives its reason.');
+ check(ask().disabled, 'An empty question cannot be sent.');
  form.elements.feedback.value = 'Which check passed?';
+ form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  form.requestSubmit(ask());
  check(form.isConnected, 'The card stays until the request saves.');
  await whenPageShows('the card removed', () => !card());
@@ -3087,10 +3156,11 @@ async (find, whenPageShows, check) => {
  check(!question.includes('waiting for an answer'), 'The returned card clears the waiting line.');
  check(card().querySelector('img') !== null, 'The image returns with the answer.');
  check(!card().querySelector('[data-question] [role="status"]'), 'The answer has no delivery notice.');
- const actions = [...card().querySelectorAll('button[name="action"]:enabled')].map(button => button.value);
+ const actions = [...card().querySelectorAll('button[name="action"]')].map(button => button.value);
  check(actions.join() === 'approved,feedback,question', 'All three answer buttons return.');
  check(count() === '2', 'The owner count includes the returned card.');
  card().querySelector('form').elements.feedback.value = 'Which check failed?';
+ card().querySelector('form').elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  card().querySelector('form').requestSubmit(ask());
  await whenPageShows('the card removed again', () => !card());
  check((await postFixture('/fixture-failure')).ok, 'The fixture records the delivery failure.');
@@ -3100,6 +3170,7 @@ async (find, whenPageShows, check) => {
  check(card().querySelector('[data-question="Q2"] [role="status"]').textContent ===
        'Question not delivered.', 'The card shows the delivery failure.');
  card().querySelector('form').elements.feedback.value = 'Which check failed?';
+ card().querySelector('form').elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  card().querySelector('form').requestSubmit(ask());
  await whenPageShows('the card removed after resend', () => !card());
  check((await postFixture('/fixture-resend')).ok, 'The fixture records the successful resend.');
@@ -3177,11 +3248,9 @@ async (find, whenPageShows, check) => {
  const first = form();
  const submit = () => form().requestSubmit(form().querySelector('button[value="question"]'));
  first.elements.feedback.value = 'Which check failed?';
+ first.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  submit();
- await whenPageShows('the reply', () => form()?.dataset.questionRound && form() !== first);
- check(form().elements.feedback.value === 'Which check failed?', 'Keep the draft.');
- submit();
- await whenPageShows('the retry', () => !form());
+ await whenPageShows('the removed card', () => !form());
 }'''
         keeper, _, item = self.list_item()
         picture = images.register(self.shot, 'Question fixture', self.owner_id(), 'Phase console-images', list_item=item.id)
@@ -3193,8 +3262,7 @@ async (find, whenPageShows, check) => {
         with patch.object(self, "register", return_value=picture):
             requests = self.run_question_browser(self.question_probe(probe), after_save=reply)
         self.assertEqual(len(requests), 2)
-        self.assertNotEqual(requests[0]["feedback_round"], requests[1]["feedback_round"])
-        self.assertEqual(requests[0]["question_request"], requests[1]["question_request"])
+        self.assertEqual(requests[0], requests[1])
         self.assertEqual(len(list_records.load(keeper.id, item.id).questions), 1)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
@@ -3203,6 +3271,7 @@ async (find, whenPageShows, check) => {
 async (find, whenPageShows, check) => {
  const form = find('Question fixture').querySelector('form');
  form.elements.feedback.value = 'Was the gate checked?';
+ form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  form.requestSubmit(form.querySelector('button[value="question"]'));
  await whenPageShows('the card removed', () => !find('Question fixture'));
  check(form.querySelector('[data-image-status]').textContent === '', 'The form had no error.');
@@ -3210,7 +3279,8 @@ async (find, whenPageShows, check) => {
 }'''
         requests = self.run_question_browser(self.question_probe(probe), response_body=b'{"state":')
         self.assertEqual([(request['action'], request['feedback']) for request in requests],
-                         [(['question'], ['Was the gate checked?'])])
+                         [(['question'], ['Was the gate checked?'])] * 2)
+        self.assertEqual(requests[0], requests[1])
         self.assertEqual(len(self.sent), 1)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
@@ -3222,6 +3292,7 @@ async (find, whenPageShows, check, controlRefresh) => {
  const other = find('Feedback fixture');
  const question = find('Question fixture').querySelector('form');
  question.elements.feedback.value = 'Is this ready?';
+ question.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  question.requestSubmit(question.querySelector('button[value="question"]'));
  await whenPageShows('the refreshed list without the asked card', () => !other.isConnected && !find('Question fixture'));
  const draft = () => find('Feedback fixture').querySelector('textarea');
@@ -3261,6 +3332,7 @@ async (find, whenPageShows, check) => {
  const form = card().querySelector('form');
  const button = form.querySelector('button[value="question"]');
  form.elements.feedback.value = 'Is this ready?';
+ form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  const body = new URLSearchParams(new FormData(form, button));
  form.requestSubmit(button);
  await whenPageShows('the card removed', () => !card());
@@ -3286,6 +3358,7 @@ async (find, whenPageShows, check, controlRefresh) => {
  const form = card().querySelector('form');
  const status = () => document.querySelector('[data-page-status]').dataset.state;
  form.elements.feedback.value = 'Is this ready?';
+ form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  form.requestSubmit(form.querySelector('button[value="question"]'));
  await whenPageShows('the first refresh error', () => status() === 'Failed');
  check(!card(), 'The refresh failure does not return a saved card.');
@@ -3490,14 +3563,17 @@ async (find, whenPageShows, check) => {
                     result = images.submit(root, payload, delivery_status)
                     if isinstance(result, change_page.MessageDelivery):
                         delivery = result
-                        body = response_body
                         is_first_delivery = len(requests) == 1
+                        if is_first_delivery:
+                            body = response_body
                         if is_first_delivery and after_save is not None:
                             after_save()
                             self.send_error(503, "Lost the save result.")
                             return
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
+                # The page reads the complete reply before the delivery ends.
+                self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 try:
                     _ = self.wfile.write(body)
@@ -4000,6 +4076,17 @@ class ImageSequenceTests(ImagesFixture):
         self.assertEqual(results, [[]], "The browser must complete every check without a failure.")
 
 
+WHEN_IMAGE = r"""function whenImage(test) {
+ return new Promise(resolve => {
+  const check = () => { if (test()) { observer.disconnect(); resolve(); } };
+  const observer = new MutationObserver(check);
+  observer.observe(document.body, {subtree:true, childList:true, attributes:true});
+  check();
+ });
+}
+"""
+
+
 VIDEO_PROBE = """
  const video = document.querySelector('video'), player = video.parentElement;
  const button = player.querySelector('button'), bar = player.querySelector('input');
@@ -4182,20 +4269,30 @@ class ImagesServerTests(ImagesFixture):
  return document.querySelector('video') === fresh;
 })()"""), True, "A player with loaded data stays.")
         self.assertEqual(run("""(async () => {
- const {fresh, refresh, loaded} = probe, original = window.fetch;
+ const {fresh, once, refresh} = probe, original = window.fetch;
  const shown = new Promise(resolve => new MutationObserver((_, observer) => {
    observer.disconnect(); resolve();
  }).observe(fresh.parentElement.querySelector('p'), {attributes:true}));
- window.fetch = async () => new Response(null, {status:404});
+ window.fetch = (url, options) => url === fresh.src ? Promise.resolve(new Response(null, {status:404})) : original(url, options);
  Object.defineProperty(fresh, 'error', {value:{code:MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED}, configurable:true});
  fresh.dispatchEvent(new Event('error'));
  await shown;
- window.fetch = original;
+ delete fresh.error;
+ const text = fresh.parentElement.querySelector('p'), changes = [];
+ const look = () => changes.push([document.querySelector('video') === fresh, fresh.hidden, text.hidden]);
+ const observer = new MutationObserver(look);
+ observer.observe(fresh, {attributes:true});
  await refresh();
- const found = document.querySelector('video');
- await loaded(found);
- return [fresh.hidden, found === fresh, found.hidden, found.parentElement.querySelector('p').hidden];
-})()"""), [True, False, False, True], "A missing file loads again after it returns.")
+ await new Promise(resolve => setTimeout(resolve, 100));
+ observer.disconnect();
+ look();
+ window.fetch = original;
+ const loaded = once('loadeddata', fresh);
+ await refresh();
+ await loaded;
+ look();
+ return changes;
+})()"""), [[True, True, False], [True, False, True]], "The text stays until the server sends the file.")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_mockups_video_controls_and_refresh(self) -> None:
@@ -4813,7 +4910,7 @@ class ImagesServerTests(ImagesFixture):
             self.assertNotIn("exceptionDetails", result, result)
             return cast(dict[str, object], result["result"]).get("value")
 
-        edit = r"""(async()=>{
+        edit = WHEN_IMAGE + r"""(async()=>{
  const png=PNG;
  const response=await fetch('/console/pasted-image',{
   method:'POST',headers:{'Content-Type':'application/json'},
@@ -4821,40 +4918,19 @@ class ImagesServerTests(ImagesFixture):
  });
  const {path}=await response.json();
  if(!response.ok) throw new Error('The fixture image did not save.');
+ const original=window.fetch;
+ window.fetch=(url,options)=>url==='/console/pasted-image' ? Response.json({}, {status:400}) : original(url,options);
  const field=document.querySelector('[data-image-form] textarea');
  field.value='Keep these unsent words.\nImage: '+path;
  field.dispatchEvent(new Event('input',{bubbles:true}));
- const request=window.fetch, pending=Promise.withResolvers(), release=Promise.withResolvers();
- let fail=true;
- window.fetch=async (url,options)=>{
-  if(url!=='/console/pasted-image' || options?.method!=='POST') return request(url,options);
-  if(fail){
-   fail=false;
-   return new Response(JSON.stringify({error:'The fixture upload failed.'}),{status:503});
-  }
-  const saved=await request(url,options), reply=await saved.json();
-  pending.resolve(options.signal);
-  await release.promise;
-  return {ok:saved.ok,json:async()=>reply};
- };
  const bytes=Uint8Array.from(atob(png),character=>character.charCodeAt(0));
- const paste=name=>{
-  const clipboardData=new DataTransfer();
-  clipboardData.items.add(new File([bytes],name,{type:'image/png'}));
-  field.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
- };
- const idle=new Promise(resolve=>document.addEventListener('paste-image-idle',resolve,{once:true}));
- paste('failed.png');
- await idle;
- if(!document.querySelector('.paste-image-error')) throw new Error('The fixture needs a failed upload.');
- paste('pending.png');
- const signal=await pending.promise;
- window.finishFixtureUpload=async ()=>{
-  release.resolve();
-  await new Promise(requestAnimationFrame);
-  window.fetch=request;
-  return signal.aborted;
- };
+ const clipboardData=new DataTransfer();
+ clipboardData.items.add(new File([], 'empty.png', {type:'image/png'}));
+ clipboardData.items.add(new File([bytes], 'pending.png', {type:'image/png'}));
+ field.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+ await whenImage(()=>document.querySelector('[data-upload=failed]')?.getClientRects().length &&
+  document.querySelector('[data-upload=pending] img')?.getClientRects().length);
+ window.localPreview=document.querySelector('[data-upload=pending] img').src;
  return field.value;
 })()""".replace("PNG", json.dumps(base64.b64encode(PNG).decode()))
         draft = evaluate(edit)
@@ -4880,21 +4956,21 @@ class ImagesServerTests(ImagesFixture):
  document.restorePastedImagePreviews(root,previous);
 })()"""
         self.assertEqual(evaluate("""[document.querySelector('[data-images] textarea').readOnly,
-            document.querySelectorAll('[data-images] .paste-image-error').length,
+            document.querySelectorAll('[data-images] [data-upload=failed]').length,
             document.querySelectorAll('[data-images] [data-upload=pending]').length]"""), [False, 1, 1])
         _ = evaluate(readonly)
         inspect = r"""(async()=>{
  const root=document.querySelector('[data-images]'),field=root.querySelector('textarea');
  await root.querySelector('.paste-image-preview img').decode();
  return {words:field.value,readonly:field.readOnly,pictures:root.querySelectorAll('[data-image],form').length,
-         uploadErrors:root.querySelectorAll('.paste-image-error').length,
+         uploadErrors:root.querySelectorAll('[data-upload=failed]').length,
          buttons:root.querySelectorAll('button').length,
          holdsReload:document.hasUnresolvedImagePaste() || pageHoldsInput()};
 })()"""
         expected = {"words": draft, "readonly": True, "pictures": 0, "uploadErrors": 0, "buttons": 0,
                     "holdsReload": False}
         self.assertEqual(evaluate(inspect), expected)
-        self.assertIs(evaluate("window.finishFixtureUpload()"), True)
+        self.assertIs(evaluate("fetch(window.localPreview).then(()=>false,()=>true)"), True)
         self.assertEqual(evaluate(inspect), expected)
         browser.navigate(url)
         _ = evaluate(readonly)
@@ -4914,18 +4990,10 @@ class ImagesServerTests(ImagesFixture):
             self.assertNotIn("exceptionDetails", result, result)
             return cast(dict[str, object], result["result"]).get("value")
 
-        _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": r"""
+        _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": WHEN_IMAGE + r"""
 const imageCard = id => document.getElementById('image-' + id);
 const visibleImages = () => [...document.querySelectorAll('[data-images] article[data-image]')]
  .filter(card => card.getClientRects().length).map(card => card.dataset.image);
-function whenImage(test) {
- return new Promise(resolve => {
-  const check = () => { if (test()) { observer.disconnect(); resolve(); } };
-  const observer = new MutationObserver(check);
-  observer.observe(document.body, {subtree:true, childList:true, attributes:true});
-  check();
- });
-}
 async function submitImage(id, action) {
  const card = imageCard(id);
  const originalFetch = window.fetch;
@@ -4957,88 +5025,64 @@ function refreshImages() {
 }
 async function pasteImage(id, png, scenario) {
  const refresh = scenario === 'refresh', fail = scenario === 'upload failure';
- const originalFetch = window.fetch;
- const started = Promise.withResolvers(), release = Promise.withResolvers();
- const earlyPosts = [];
- let uploading = true, deferred;
- let failedPosts = fail ? 2 : 0;
+ const field = imageCard(id).querySelector('textarea');
+ const originalFetch = window.fetch, actions = [], uploads = [];
+ const stored = Promise.withResolvers();
  window.fetch = async (path, options) => {
-  if (uploading && path === location.pathname && options?.method === 'POST') {
-   earlyPosts.push(new URLSearchParams(options.body).get('action'));
-   return new Response('{}', {status:400});
-  }
-  if (path !== '/console/pasted-image' || options?.method !== 'POST') return originalFetch(path, options);
-  if (failedPosts > 0) {
-   failedPosts--;
-   return new Response(JSON.stringify({error:'The fixture upload failed.'}), {status:503});
-  }
+  if (path === location.pathname && options?.method === 'POST')
+   actions.push(new URLSearchParams(options.body).get('action'));
+  // The picture has no saved path, so the outbox sends it after the words.
+  if (path === '/console/pasted-image') return Response.json({}, {status:400});
+  if (!String(path).startsWith('/console/save-picture?')) return originalFetch(path, options);
+  uploads.push(path);
+  if (fail && uploads.length === 1) return Response.json({}, {status:503});
   const response = await originalFetch(path, options);
-  started.resolve();
-  await release.promise;
+  stored.resolve(await response.clone().json());
   return response;
  };
- const pasteIdle = () => new Promise(resolve => document.addEventListener('paste-image-idle', resolve, {once:true}));
- const trySends = () => {
-  const current = imageCard(id);
-  current.querySelector('button[value="feedback"]').click();
-  current.querySelector('button[value="question"]').click();
- };
- const card = imageCard(id), field = card.querySelector('textarea');
  const clipboardData = new DataTransfer();
  const bytes = Uint8Array.from(atob(png), character => character.charCodeAt(0));
+ if (fail) {
+  clipboardData.items.add(new File([], 'first.png', {type:'image/png'}));
+  clipboardData.items.add(new File([], 'second.png', {type:'image/png'}));
+ }
  clipboardData.items.add(new File([bytes], 'feedback.png', {type:'image/png'}));
- if (fail) clipboardData.items.add(new File([bytes], 'second.png', {type:'image/png'}));
- let uploaded = pasteIdle();
  if (!refresh) field.value = 'Check the picture.';
  field.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles:true, cancelable:true}));
- try {
-  if (fail) {
-   await uploaded;
-   await refreshImages();
-   const errors = imageCard(id).querySelectorAll('.paste-image-error');
-   const buttons = row => [...row.querySelectorAll('button')];
-   if (field.isConnected || errors.length !== 2 ||
-       [...errors].some(row => !row.textContent.includes('The fixture upload failed.'))) {
-    throw new Error('The replacement card lost a failed image.');
-   }
-   trySends();
-   buttons(errors[0]).find(button => button.textContent === 'Delete image').click();
-   const remaining = imageCard(id).querySelectorAll('.paste-image-error');
-   if (remaining.length !== 1 || !remaining[0].textContent.includes('second.png')) {
-    throw new Error('Delete image did not remove just the selected image.');
-   }
-   trySends();
-   uploaded = pasteIdle();
-   buttons(remaining[0]).find(button => button.textContent === 'Retry').click();
-  }
-  await started.promise;
-  if (refresh) {
-   await refreshImages();
-   if (field.isConnected || !imageCard(id).querySelector('.paste-image-status')?.textContent) {
-    throw new Error('The replacement card did not show the active upload.');
-   }
-  } else {
-   deferred = submitImage(id, 'feedback');
-   const form = imageCard(id).querySelector('[data-image-form]');
-   form.querySelector('button[value="question"]').click();
-   if (form.getClientRects().length) throw new Error('Send did not hide the form at once.');
-  }
- } finally {
-  release.resolve();
-  await uploaded;
-  uploading = false;
-  if (!deferred) window.fetch = originalFetch;
+ const preview = () => imageCard(id).querySelector('[data-upload=pending] img');
+ const errors = () => imageCard(id).querySelectorAll('[data-upload=failed]');
+ await whenImage(() => preview()?.getClientRects().length && (!fail || errors().length === 2));
+ if (refresh || fail) {
+  await refreshImages();
+  if (field.isConnected || !preview()?.getClientRects().length)
+   throw new Error('The new card lost the local preview.');
  }
- if (refresh) await refreshImages();
- const current = imageCard(id);
- if (current.querySelector('.paste-image-error')) throw new Error('The successful retry left an upload error.');
- const words = current.querySelector('textarea').value.trim();
- const preview = current.querySelector('.paste-image-preview img');
- preview.loading = 'eager';
- await preview.decode();
+ if (fail) {
+  if (errors().length !== 2 || !imageCard(id).querySelector('.paste-image-status').textContent)
+   throw new Error('The new card lost the failed pictures.');
+  errors()[0].querySelector('button').click();
+  if (errors().length !== 1 || !errors()[0].textContent.includes('second.png'))
+   throw new Error('Delete image must remove only the selected picture.');
+  errors()[0].querySelector('button').click();
+  if (errors().length || imageCard(id).querySelector('.paste-image-status').textContent)
+   throw new Error('The card still shows a picture error.');
+ }
+ await preview().decode();
+ const card = imageCard(id), box = card.querySelector('textarea'), words = box.value;
+ if (refresh && (box.textLength || new FormData(box.form).get('feedback') !== 'Image:'))
+  throw new Error('The form must send the picture marker without showing it in the box.');
+ if (actions.length || uploads.length) throw new Error('Paste sent a request before Send.');
+ if (card.querySelector('button[value=feedback]').disabled)
+  throw new Error('The feedback button must accept the pasted picture.');
+ const deferred = submitImage(id, 'feedback');
+ card.querySelector('button[value=question]').click();
+ if (card.querySelector('[data-image-form]').getClientRects().length)
+  throw new Error('Send did not hide the form at once.');
  const hold = await deferred;
+ const result = await stored.promise;
+ if (refresh && (box.value || box.textLength)) throw new Error('The save left a picture marker in the draft.');
  window.fetch = originalFetch;
- return {words, earlyPosts, hold};
+ return {words, actions, hold, result, uploads};
 }
 """}, browser.session)
         browser.navigate(f"{url}#image={first}")
@@ -5078,7 +5122,9 @@ async function pasteImage(id, png, scenario) {
             finally:
                 finish.set()
             for hold in (first_hold, second_hold):
-                self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+                # The page confirms a result that it read, and the server then answers without that result.
+                status, _, reply = self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+                self.assertTrue(status == 200 or json.loads(reply) == {"hold_state": "confirmed"}, reply)
 
         self.assertEqual(run("refreshImages()"), [])
         self.assertTrue(run(f"imageCard({json.dumps(first)}) === null"))
@@ -5089,28 +5135,32 @@ async function pasteImage(id, png, scenario) {
         self.assertEqual(len(self.sent), 2)
 
         png = json.dumps(base64.b64encode(PNG).decode())
-        for scenario in ("refresh", "feedback and question", "upload failure"):
+        _ = self.enterContext(patch.object(settings_page, "undo_seconds", return_value=1))
+        for scenario in ("feedback and question", "upload failure", "refresh"):
             with self.subTest(image_paste=scenario):
                 picture_id = self.register("Picture for feedback")["id"]
                 identity = json.dumps(picture_id)
                 browser.navigate(url)
+                before = len(self.sent)
                 result = cast(dict[str, object], run(f"pasteImage({identity}, {png}, {json.dumps(scenario)})"))
-                self.assertEqual(result["earlyPosts"], [])
-                words = cast(str, result["words"])
-                line = words.splitlines()[-1]
-                self.assertTrue(line.startswith("Image: "))
-                self.assertEqual(Path(line.removeprefix("Image: ")).read_bytes(), PNG)
-                self.assertEqual(words, line if scenario == "refresh" else "Check the picture.\n" + line)
-                hold = run(f"submitImage({identity}, 'feedback')") if scenario == "refresh" else result["hold"]
+                self.assertEqual(result["actions"], ["feedback"])
+                self.assertEqual(result["words"], "Image:" if scenario == "refresh" else "Check the picture.")
+                hold = result["hold"]
                 self.assertIsInstance(hold, str)
-                self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{hold}/send")[0], 200)
-                self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+                uploads = cast(list[str], result["uploads"])
+                self.assertEqual(len(uploads), 2 if scenario == "upload failure" else 1)
+                self.assertEqual(uploads[-1], uploads[0])
+                self.assertIn(f"hold={hold}", uploads[0])
+                saved = cast(dict[str, str], result["result"])
+                self.assertEqual(saved["result"], "stored")
+                self.assertEqual(Path(saved["path"]).read_bytes(), PNG)
                 wait_for_delivery(picture_id)
-                recipient, sender, message = self.sent[-1]
-                self.assertEqual((recipient, sender), self.sent[0][:2])
-                prefix = "Feedback:" if scenario == "refresh" else "Feedback: Check the picture."
-                self.assertEqual(message.splitlines()[1:3], [prefix, line])
-        self.assertEqual(len(self.sent), 5)
+                feedback, picture = self.sent[before:]
+                self.assertEqual(feedback[:2], self.sent[0][:2])
+                self.assertEqual(picture[:2], (feedback[0], change_page.SENDER))
+                prefix = "Feedback: Image:" if scenario == "refresh" else "Feedback: Check the picture."
+                self.assertEqual(feedback[2].splitlines()[1], prefix)
+                self.assertEqual(picture[2].splitlines(), [picture_id, f"Picture 1 (feedback.png) {saved['path']}"])
 
     def check_image_hold_reload(self, *, retry: bool, expire: bool = False, removed: bool = False) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
@@ -5157,7 +5207,10 @@ async function pasteImage(id, png, scenario) {
   return response;
  };
  const button=document.querySelector('button[value="ACTION"]');
- if(button.form.elements.feedback) button.form.elements.feedback.value='Keep the title.';
+ if(button.form.elements.feedback){
+  button.form.elements.feedback.value='Keep the title.';
+  button.form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ }
  button.click();
  const {hold}=await held.promise;
  if(!BLOCK_REPLY) await new Promise(resolve=>requestAnimationFrame(resolve));
@@ -5204,6 +5257,74 @@ async function pasteImage(id, png, scenario) {
         wait_for_delivery(identity)
         self.assertEqual(len(self.sent), 1)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_reload_follows_the_sent_words_of_a_picture(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        for action, refusal in (("feedback", ""), ("feedback", "The test refuses it."), ("question", "The test refuses it.")):
+            with self.subTest(action=action, refusal=refusal):
+                self.check_picture_reload(action, refusal)
+
+    def check_picture_reload(self, action: str, refusal: str) -> None:
+        browser = shared_chrome(self)
+        words = "Use a darker border."
+        identity = self.register()["id"]
+        started, release = threading.Event(), threading.Event()
+        submit = images.submit
+
+        def run(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        def wait(condition: str) -> None:
+            self.assertIs(run("""(async()=>{
+ const end=performance.now()+8000;
+ while(!(CONDITION)){
+  if(performance.now()>end) return false;
+  await new Promise(resolve=>setTimeout(resolve,25));
+ }
+ return true;
+})()""".replace("CONDITION", condition)), True, condition)
+
+        def answer(root: Path, body: str, status: change_page.DeliveryStatus, *, save_only: bool,
+                   ) -> change_page.MessageDelivery | change_page.NoMessageDelivery | images.ImageAnswerSent | images.SavedImageAnswer:
+            self.assertTrue(save_only)
+            started.set()
+            _ = release.wait(TEST_HANG_GUARD_SECS)
+            if refusal:
+                raise question_record.AnswerRefused(refusal)
+            return submit(root, body, status, save_only=True)
+
+        shown = "[...document.querySelectorAll('textarea[name=feedback]')].map(field=>field.value).join('')"
+        with patch.object(images, "submit", side_effect=answer) as submitted:
+            try:
+                browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}")
+                _ = run("""(()=>{
+ const form=document.querySelector('#image-IDENTITY form[data-image-form]'),field=form.elements.feedback;
+ field.value=WORDS;
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('button[value=ACTION]').click();
+})()""".replace("IDENTITY", identity).replace("WORDS", json.dumps(words)).replace("ACTION", action))
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                browser.loaded.clear()
+                _ = browser.command("Page.reload", {}, browser.session)
+                deadline = time.monotonic() + 20
+                while not browser.loaded:
+                    _ = browser.read(deadline)
+                self.assertEqual(run(shown), "")
+                release.set()
+                if refusal:
+                    wait(f"{shown}==={json.dumps(words)}")
+                else:
+                    wait("!sessionStorage.getItem('images.answer-drafts:'+location.pathname)")
+                    self.assertEqual(run(shown), "")
+                submitted.assert_called_once()
+            finally:
+                release.set()
+        _ = run("sessionStorage.clear()")
+        images.delete(self.root, identity)
+
     def check_owner_delete_after_answer(self, *, lose_reply: bool) -> None:
         """Send Not approved with words, let the owner delete the picture, and check that the card goes (L837)."""
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
@@ -5220,11 +5341,12 @@ async function pasteImage(id, png, scenario) {
         wait_for_delivery = self.watch_deliveries(identity)
         hold = run(r"""(async()=>{
  const request=fetch, held=Promise.withResolvers();
+ let lose=LOSE_REPLY;
  window.fetch=async (...args)=>{
   const response=await request(...args);
   if(response.headers.get('X-Send-Hold')==='held'){
    held.resolve(await response.clone().json());
-   if(LOSE_REPLY) throw new TypeError('Failed to fetch');
+   if(lose){lose=false; throw new TypeError('Failed to fetch');}
   }
   return response;
  };
@@ -5561,7 +5683,7 @@ async function pasteImage(id, png, scenario) {
         self.assertEqual(cast(dict[str, object], result["result"]).get("value"),
                          ["Keep the title.", [[f"image-draft-{identity}", identity]],
                           [None, None, "Keep the border.", ""],
-                          ["Enter feedback first.", False, "Enter a question first.", False]])
+                          ["", False, "", False]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_sequence_keeps_one_set_of_controls_when_it_restores_a_retry_draft(self) -> None:
@@ -6540,7 +6662,7 @@ async function pasteImage(id, png, scenario) {
         self.assertIn(words, self.sent[-1][2])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
-    def test_browser_keeps_the_buttons_and_draft_when_save_is_unconfirmed(self) -> None:
+    def test_browser_retries_unconfirmed_feedback_with_the_same_words(self) -> None:
         _ = self.register()
         page = images.render(self.status)
         probe = r"""<script>
@@ -6552,32 +6674,37 @@ async function pasteImage(id, png, scenario) {
    [200, '{"state":"do'],
    [202, '{"state":"done"}'],
    [202, '{"state":"pending"}'],
+   [200, '{"state":"done","saved":true}'],
  ];
- const markup = SOURCE;
- window.fetch = (url, options) => {
+ const failures = [], requests = [];
+ const field = document.querySelector('[data-images] textarea[name=feedback]');
+ const button = field.form.querySelector('button[value=feedback]');
+ const card = field.closest('article');
+ window.fetch = async (url, options) => {
+   if (url.endsWith('/confirm')) return Response.json({});
    if (url !== location.pathname) return realFetch(url, options);
-   if (options?.method !== 'POST') return Promise.resolve(new Response(responses.length ? markup : SAVED));
+   if (options?.method !== 'POST') return new Response(responses.length ? SOURCE : SAVED);
+   requests.push(new Headers(options.headers).get('X-Undo-Request'));
+   if (new URLSearchParams(options.body).get('feedback') !== words)
+     failures.push('The request lost the feedback.');
+   if (requests.length > 1 && (card.getClientRects().length || !button.disabled ||
+       field.value !== words || !field.readOnly || !field.form.querySelector('[data-image-status]').hidden))
+     failures.push('The retry must keep the draft and hide the card without an error.');
    const [status, body] = responses.shift();
-   return Promise.resolve(new Response(body, {status}));
+   return new Response(body, {status, headers:{'Content-Type':'application/json'}});
  };
- const failures = [];
- const field = () => document.querySelector('[data-images] textarea[name=feedback]');
- const list = () => document.querySelector('[data-images]');
  try {
-   field().value = words;
-   for (let attempt = 0; attempt < 4; attempt++) {
-     const before = list();
-     field().form.querySelector('button[value=feedback]').click();
-     for (let step = 0; step < 80 && list() === before; step++) {
-       await new Promise(resolve => setTimeout(resolve, 50));
-     }
-     if (list() === before) throw new Error('The page did not refresh.');
-     if (attempt < 3 && (field()?.value !== words || field().readOnly ||
-                        !field().form.querySelector('button[value=feedback]:enabled'))) {
-       failures.push('Keep the draft and buttons while the save is unconfirmed.');
-     }
+   field.value = words;
+   field.dispatchEvent(new Event('input', {bubbles:true}));
+   button.click();
+   const end = performance.now() + 12000;
+   while (card.isConnected && performance.now() < end) {
+     await new Promise(resolve => setTimeout(resolve, 50));
+     dispatchEvent(new Event('online'));
    }
-   if (field()) failures.push('Remove the card after the save.');
+   if (requests.length !== 5 || !requests[0] || new Set(requests).size !== 1)
+     failures.push('One press must keep the same request ID through four retries.');
+   if (card.isConnected || field.value) failures.push('Remove the card and clear the draft after confirmation.');
  } catch(error) { failures.push(String(error)); }
  await realFetch('/results', {method:'POST', body:JSON.stringify(failures)});
 })();
@@ -6873,16 +7000,37 @@ async function pasteImage(id, png, scenario) {
         self.assertNotIn(b'value="retry"', self.http("GET", images.PAGE_PATH)[2])
 
     def test_image_answer_refuses_a_failed_list_save(self) -> None:
-        _, _, item = self.list_item()
+        keeper, _, item = self.list_item()
         record = images.register(self.shot, "Check", self.owner_id(), "Phase check", list_item=item.id)
         token = images.request_token(images.console_token(self.root), record["id"])
         body = urlencode({"image": record["id"], "token": token, "feedback": "Too dark.", "action": "feedback"})
-        with patch.object(the_list, "save_image_answer", side_effect=OSError("disk unavailable")):
+        wait_for_delivery = self.watch_deliveries(record["id"])
+        failures: list[tuple[int, str]] = []
+        report = serve.ReviewLinksHandler.browser_failure
+
+        def capture(handler: serve.ReviewLinksHandler, status: int, reason: str, error: Exception) -> None:
+            failures.append((status, reason))
+            report(handler, status, reason, error)
+
+        with (patch.object(serve.ReviewLinksHandler, "browser_failure", capture),
+              patch.object(send_hold, "result_wait", return_value=0),
+              patch.object(the_list, "save_image_answer", side_effect=OSError("disk unavailable"))):
             status, _, answer = self.http("POST", images.PAGE_PATH, body)
-        self.assertEqual(status, 503)
-        self.assertIn(f"Could not save the answer on {item.id}", answer.decode())
-        self.assertNotIn("the owner did not get", answer.decode())
-        self.assertEqual(self.sent, [])
+            self.assertEqual(status, 202, answer)
+            self.assertEqual(self.sent, [])
+        code, reason = failures[0]
+        self.assertEqual(code, 503)
+        self.assertIn(f"Could not save the answer on {item.id}", reason)
+        self.assertNotIn("the owner did not get", reason)
+        key = cast(dict[str, str], json.loads(answer))["hold"]
+        assert self.holds is not None
+        result = self.holds.result(key, wait=TEST_HANG_GUARD_SECS)
+        assert isinstance(result, send_hold.HeldResponse), result
+        self.assertEqual(result.status, 200, result.body)
+        wait_for_delivery(record["id"])
+        saved = list_records.load(keeper.id, item.id)
+        self.assertEqual(sum(isinstance(entry.what, str) and "Too dark." in entry.what for entry in saved.log), 1)
+        self.assertEqual(len(self.sent), 2)
 
     def test_a_removed_legacy_picture_sends_owner_feedback_without_a_list_write(self) -> None:
         keeper, _producer, item = self.list_item()
