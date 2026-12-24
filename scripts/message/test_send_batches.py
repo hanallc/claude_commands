@@ -243,6 +243,37 @@ class SendTests(SendFixture):
             with self.subTest(code=code, output=output):
                 self.assertIsInstance(send_result.send_outcome(code, output), send_result.UnconfirmedSendOutcome)
 
+    def test_courier_result_gives_its_id_state_and_action(self) -> None:
+        output = ("KEPT: saved for later\nSEND_HANDOFF: batch\nSEND_ID: 0199\nSEND_STATE: saved\n"
+                  "SEND_ACTION: Do not send again.\nbody\n")
+        self.assertEqual(send_result.parse_outcome(output), send_result.OutcomeHeader(
+            "kept", "saved for later", "body", send_result.HandoffWait.BATCH, "", "0199",
+            send_result.SendState.SAVED, "Do not send again."))
+        self.assertEqual(send_result.parse_outcome("KEPT: saved\nbody\n"), send_result.OutcomeHeader(
+            "kept", "saved", "body", None, "", "", send_result.NoSendState(), ""))
+
+    def test_each_header_permits_only_its_courier_states(self) -> None:
+        permitted = {("SENT", 0, "confirmed"), ("KEPT", 0, "saved"), ("KEPT", 0, "submitted"),
+                     ("PENDING", 5, "uncertain"), ("PENDING", 5, "unknown"), ("PENDING", 5, "a-later-word"),
+                     ("FAILED", 3, "failed")}
+        for header, code in (("SENT", 0), ("KEPT", 0), ("PENDING", 5), ("FAILED", 3), ("REFUSED", 2), ("HELD", 4), ("SKIPPED", 0)):
+            for state in (*send_result.SendState, "a-later-word"):
+                with self.subTest(header=header, state=state):
+                    output = f"{header}: fixture\nSEND_STATE: {state}\n"
+                    confirmed = isinstance(send_result.send_outcome(code, output), send_result.ConfirmedSendOutcome)
+                    self.assertEqual(confirmed, (header, code, state) in permitted)
+                    self.assertEqual(send_result.handed_over(code, output), confirmed and header in ("SENT", "KEPT"))
+                    self.assertEqual(send_result.received(code, output), confirmed and state == "confirmed")
+
+    def test_a_kept_result_waits_unless_the_recipient_program_has_it(self) -> None:
+        for lines, wait in (("", send_result.HandoffWait.HELD), ("SEND_STATE: saved\n", send_result.HandoffWait.HELD),
+                            ("SEND_HANDOFF: resume\nSEND_STATE: saved\n", send_result.HandoffWait.RESUME),
+                            ("SEND_ID: 0199\nSEND_STATE: submitted\n", None)):
+            with self.subTest(lines=lines):
+                parsed = send_result.parse_outcome(f"KEPT: fixture\n{lines}")
+                assert isinstance(parsed, send_result.OutcomeHeader)
+                self.assertIs(send_result.handoff_wait(parsed), wait)
+
     def test_send_outcome_does_not_confirm_an_interrupted_process(self) -> None:
         for code in (None, -9, -15):
             with self.subTest(code=code):
@@ -285,9 +316,10 @@ class SendTests(SendFixture):
             code = send.main(first)
         self.assertEqual(code, 0)
         self.assertEqual(output.getvalue().splitlines(), ["SKIPPED: one copy waits", "SEND_HANDOFF: resume"])
-        self.assertTrue(send_result.delivered_or_kept(code, output.getvalue()))
-        self.assertFalse(send_result.delivered_or_kept(0, "SKIPPED: one copy waits"))
-        self.assertFalse(send_result.delivered_or_kept(5, "PENDING: transport active"))
+        for accepted in (send_result.handed_over, send_result.received):
+            self.assertTrue(accepted(code, output.getvalue()))
+            self.assertFalse(accepted(0, "SKIPPED: one copy waits"))
+            self.assertFalse(accepted(5, "PENDING: transport active"))
         with redirect_stdout(io.StringIO()) as skipped:
             self.assertEqual(send.main([*args, "--repeat-minutes", "30", "--text", "Inside window."]), 0)
         self.assertTrue(skipped.getvalue().startswith("SKIPPED:"))

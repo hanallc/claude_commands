@@ -12,6 +12,7 @@ import importlib.util
 import json
 import gzip
 import os
+import stat
 import re
 import select
 import shutil
@@ -29,12 +30,12 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
-from http.client import HTTPConnection
+from http.client import HTTPConnection, RemoteDisconnected
 from io import StringIO
 from pathlib import Path
-from unittest.mock import ANY, Mock, call, patch
+from unittest.mock import ANY, DEFAULT, Mock, call, patch  # pyright: ignore[reportAny]
 from typing import Literal, cast, override
-from urllib.parse import urlencode
+from urllib.parse import SplitResult, parse_qsl, urlencode
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.disks import disks_page, report_health
@@ -46,12 +47,12 @@ from scripts.agents import remote
 from scripts.build_queue import kill_action, scheduled_runs
 from scripts.build_queue.test_scheduled_runs import SYNC, TimerFixture, journal_run
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    for_you_page, console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
-    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_receipts, send_hold, serve, settings_page, studio_page,
+    change_browser, for_you, for_you_page, go_ledger, new_item_dialog, review_submissions, console_tune, page_frame, pasted_image, picture_saves, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
+    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -66,6 +67,555 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
+
+    def test_console_health_replaces_one_file_in_the_hold_folder(self) -> None:
+        folder = self.root / send_hold.HOLD_FOLDER
+        first = self.request("/console/health")
+        self.assertEqual((first.status, cast(object, json.loads(first.body))), (200, {"ok": True}))
+        probe, = folder.iterdir()
+        data = probe.read_bytes()
+        self.assertTrue(data)
+        _ = probe.write_bytes(b"old")
+        second = self.request("/console/health")
+        self.assertEqual((second.status, second.body), (200, first.body))
+        self.assertEqual(list(folder.iterdir()), [probe])
+        self.assertEqual(probe.read_bytes(), data)
+
+        for directory in (False, True):
+            def fail_sync(descriptor: int) -> None:
+                if stat.S_ISDIR(os.fstat(descriptor).st_mode) == directory:
+                    raise OSError("Disk sync failed.")
+
+            with self.subTest(directory=directory), patch.object(os, "fsync", fail_sync):
+                reply = self.request("/console/health")
+                self.assertEqual((reply.status, cast(object, json.loads(reply.body))), (503, {"code": "console_down"}))
+
+    def test_console_health_reports_a_read_only_hold_folder(self) -> None:
+        folder = self.root / send_hold.HOLD_FOLDER
+        folder.mkdir(exist_ok=True)
+        self.addCleanup(folder.chmod, folder.stat().st_mode)
+        folder.chmod(0o500)
+        reply = self.request("/console/health")
+        self.assertEqual((reply.status, cast(object, json.loads(reply.body))), (503, {"code": "console_down"}))
+
+    def test_console_health_answers_during_a_page_build(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        pages = self.server.console_pages
+
+        def busy_pages() -> tuple[console.ConsolePage, ...]:
+            started.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return pages()
+
+        with patch.object(self.server, "console_pages", busy_pages), ThreadPoolExecutor(max_workers=1) as requests:
+            page = requests.submit(self.request, "/console/")
+            try:
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                reply = self.request("/console/health")
+                self.assertEqual((reply.status, cast(object, json.loads(reply.body))), (200, {"ok": True}))
+                self.assertFalse(page.done())
+            finally:
+                release.set()
+            self.assertEqual(page.result().status, 200)
+
+    def mac_server(self, root: Path) -> serve.ReviewLinksServer:
+        root.mkdir(exist_ok=True)
+        members = staff.snapshot()
+        with (patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "authority_snapshot", return_value=members), patch.object(staff, "snapshot", return_value=members),
+              patch.object(serve, "loaded_module_stamps", return_value={})):
+            mac = self.enterContext(started_review_server(("127.0.0.1", 0), root, initialize_review=True))
+        mac.verified_tailscale_address = self.server.verified_tailscale_address = "127.0.0.1"
+        thread = threading.Thread(target=mac.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(mac.shutdown)
+        owner = for_you.ConsoleAddress("127.0.0.1", self.port)
+        _ = self.enterContext(patch.object(for_you, "console_address", return_value=owner))
+        secret = change_browser.browser_manifest(change_page.console_folder(self.server.review_cache.root))[0]
+        _ = self.enterContext(patch.object(serve, "owner_tokens",
+                                           return_value=(self.server.new_item_token, secret)))
+        self.port = mac.server_port
+        return mac
+
+    def test_mac_keeps_legacy_proof(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        owner = fixture_member("producer", name="mac-proof")
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))))
+        with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}):
+            saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner.id))
+            _ = self.put_legacy_reply_proof_in_note(saved)
+            before = saved.path.read_bytes()
+            _ = self.mac_server(self.root)
+            self.assertTrue(saved.path.read_bytes() == before)
+
+    def test_mac_record_pages(self) -> None:
+        _ = self.mac_server(self.root.parent / "mac")
+        navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        # A browser sends no Sec-Fetch header over plain HTTP, for the console and for the pages in its frames.
+        plain = {"Accept": "text/html,application/xhtml+xml"}
+        for headers in (navigation, plain):
+            for path in ("/console/", "/console?page=studio"):
+                with self.subTest(path=path, headers=headers):
+                    reply = self.request(path, headers=headers)
+                    self.assertEqual((reply.status, reply.headers.get("location")),
+                                     (303, f"http://127.0.0.1:{self.server.server_port}{path}"))
+            for path in (review_page.PAGE_PATH + "?item=Q1", studio_page.PAGE_PATH, images.PAGE_PATH, settings_page.PAGE_PATH,
+                         "/images/a/b.png", "/abc123/changes.html"):
+                with self.subTest(path=path, headers=headers):
+                    reply = self.request(path, headers=headers)
+                    self.assertNotIn(f"127.0.0.1:{self.server.server_port}", reply.headers.get("location", ""))
+                    if path in (studio_page.PAGE_PATH, settings_page.PAGE_PATH):
+                        self.assertEqual(reply.status, 200)
+                        self.assertIn(self.server.new_item_token.encode(), reply.body)
+        reply = self.request("/console/?page=accounts", headers=navigation)
+        self.assertNotIn(f"127.0.0.1:{self.server.server_port}", reply.headers.get("location", ""))
+        self.assertEqual(reply.status, 200)
+        with patch.object(for_you, "console_address") as address:
+            self.assertEqual(self.request(review_page.PAGE_PATH, headers={"Origin": "http://other"}).status, 403)
+            address.assert_not_called()
+        self.assertEqual(self.request(review_page.NEW_ITEM_PATH, method="HEAD").status, 405)
+
+    def test_mac_go_records_on_natedev(self) -> None:
+        """natedev has the Go records and the result of each send."""
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        no_caller = urlencode({"item": "L1", "ask": "a1", "result": "Stopped.", "caller": "nobody"})
+        with (patch.object(mac.forward, "send", wraps=mac.forward.send) as send,
+              patch.object(list_page, "go_words_states", wraps=list_page.go_words_states) as states):
+            status, reply = self.post(go_ledger.GO_WORDS_PATH, urlencode({"go-words": "keeper=x"}))
+            self.assertEqual((status, json.loads(reply)), (200, {"go_words": ["unknown"], "closed": [False]}))
+            self.assertEqual(states.call_args.args[:2], (self.server.root, self.server.store_folder))
+            self.assertEqual(self.request(f"{go_ledger.GO_RETURN_PATH}?{no_caller}").status, 403)
+            for path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
+                self.assertEqual(self.post(path, urlencode({"delivery-mode": "status", "delivery": "x"}))[0], 400)
+        self.assertEqual([cast(SplitResult, sent.args[1]).path for sent in send.call_args_list],
+                         [go_ledger.GO_WORDS_PATH, go_ledger.GO_RETURN_PATH, go_ledger.GO_PATH, go_ledger.GO_NO_PATH])
+
+    def test_mac_settings_save_on_natedev(self) -> None:
+        """The Studio reads its settings on natedev. An old Settings tab has the token of the Mac."""
+        mac = self.mac_server(self.root.parent / "mac")
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+
+        def press(name: str, value: str) -> dict[str, object]:
+            body = urlencode({name: value, "token": mac.new_item_token}).encode()
+            status, _, saved = self.held_http("POST", settings_page.PAGE_PATH, body, headers=form)
+            self.assertEqual(status, 200, saved)
+            return saved
+
+        config = conf.read("review_links")
+        before = settings_page.undo_seconds(self.server.store_folder, config)
+        seconds = 3 if before != 3 else 4
+        saved = press("seconds", str(seconds))
+        # Kill on the Builds page of the Mac uses the copy of the Undo time.
+        for folder in (self.server.store_folder, mac.store_folder):
+            self.assertEqual(settings_page.undo_seconds(folder, config), seconds)
+        self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{saved['hold']}/undo")[0], 200)
+        for folder in (self.server.store_folder, mac.store_folder):
+            self.assertEqual(settings_page.undo_seconds(folder, config), before)
+        assert mac.forward is not None
+        held = (202, [("Content-Type", "application/json"), ("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
+        with patch.object(mac.forward, "send", return_value=held):
+            body = urlencode({"seconds": str(seconds), "token": mac.new_item_token}).encode()
+            self.assertEqual(self.held_http("POST", settings_page.PAGE_PATH, body, headers=form)[0], 202)
+        self.assertEqual(settings_page.undo_seconds(mac.store_folder, config), before)
+        _ = press("studio-closed", "on")
+        self.assertTrue(settings_page.studio_shows_closed(self.server.store_folder))
+        self.assertFalse((mac.store_folder / settings_page.STUDIO_CLOSED_FILE).exists())
+        # Accounts and the other pages of the Mac show the same theme.
+        _ = press("theme", "light")
+        for folder in (self.server.store_folder, mac.store_folder):
+            self.assertIs(settings_page.theme(folder), settings_page.Theme.LIGHT)
+
+    def test_mac_question_press(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        words = "Keep the wide layout for the team."
+        fields = dict(parse_qsl(case.body(key, "answer", words), keep_blank_values=True))
+        mac = self.mac_server(self.root.parent / "mac")
+        browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(mac.root)))
+        fields.update(revision=shown[1].decode(), token=change_browser.row_token(browser, key))
+        with (patch.object(mac.review_cache, "save", wraps=mac.review_cache.save) as local_save,
+              patch.object(self.server.review_cache, "save", wraps=self.server.review_cache.save) as save,
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)) as send):
+            status, _ = self.post(review_page.PAGE_PATH, urlencode(fields), origin=f"http://127.0.0.1:{self.port}",
+                                  headers={review_page.DELIVERY_RESULT_HEADER: "1"})
+            self.assertEqual(status, 200)
+            self.assert_studio_question_message(send, row, words)
+        save.assert_called_once()
+        local_save.assert_not_called()
+        self.assertIn(words, dict(parse_qsl(cast(str, save.call_args.args[0])))["feedback"])
+        self.assertFalse(mac.delivery_status.read_view().paths)
+        self.assertFalse(list(mac.root.rglob("Q*.md")))
+
+    def test_mac_held_press(self) -> None:
+        root = self.root.parent / "mac"
+        root.mkdir()
+        card = f"action/{uuid4()}"
+        body = urlencode({"token": serve.page_token(root), "card": card}).encode()
+        path = for_you_page.CLEAR_PATH
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": "http://127.0.0.1:80"}
+        previous = serve.StudioSendHolds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 80))
+        saved = previous.hold(path, headers, body, 60)
+        self.assertTrue(previous.stop_when_idle(5))
+        mac = self.mac_server(root)
+        with patch.object(for_you, "clear_card") as clear:
+            endpoint = f"{send_hold.HOLD_PATH}/{saved['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            clear.assert_called_once_with(card)
+            self.assertTrue(self.server.send_holds.has_hold(saved["hold"]))
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+            request = send_hold.new_hold_id()
+            status, marker, fields = self.held_http("POST", path, body, headers={
+                "Content-Type": headers["Content-Type"], send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: request})
+            self.assertEqual((status, marker, fields.get("hold")), (202, "held", request))
+            self.assertFalse(mac.send_holds.has_hold(request))
+            self.assertTrue(self.server.send_holds.has_hold(request))
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{request}/undo")[0], 200)
+            clear.assert_called_once()
+
+    def test_mac_stored_press_failures(self) -> None:
+        refused = (409, [("Content-Type", "application/json")], b'{"reason":"Item changed."}')
+        held = (202, [("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
+        pending = (202, [("X-Send-Hold", "pending")], b'{"pending":true}')
+        lost = serve.AnswerLost("Lost answer")
+        # natedev has the press after "held" or "pending". The next request reads its result.
+        for name, failures, attempts, status in (("refused", [refused], 1, 409), ("held", [held, pending], 3, 200),
+                                                 ("pending", [pending, pending], 3, 200), ("lost", [lost, lost], 3, 200)):
+            with self.subTest(name=name):
+                self.port = self.server.server_port
+                mac = self.mac_server(self.root.parent / f"mac-{name}")
+                assert mac.forward is not None
+                card = f"action/{uuid4()}"
+                body = urlencode({"token": mac.new_item_token, "card": card}).encode()
+                headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}"}
+                holds = mac.send_holds
+                key = holds.hold(for_you_page.CLEAR_PATH, headers, body, 60)["hold"]
+                endpoint = f"{send_hold.HOLD_PATH}/{key}"
+                path = mac.root / send_hold.HOLD_FOLDER / f"{key}.json"
+                timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+                def start_now(identity: str, _seconds: float) -> None:
+                    undone.append(holds.undo(identity))
+                    timer(identity, 0)
+
+                undone: list[send_hold.UndoResult] = []
+                replies = [*failures, DEFAULT]
+                with (patch.object(for_you, "clear_card") as clear, redirect_stderr(StringIO()) as errors,
+                      patch.object(holds, "_start_timer", side_effect=start_now),
+                      patch.object(mac.forward, "send", wraps=mac.forward.send, side_effect=replies) as send):
+                    self.assertTrue(holds.send_now(key))
+                    code, _, result = self.held_http("GET", endpoint)
+                    self.assertEqual((send.call_count, code), (attempts, status))
+                    self.assertEqual(set(undone), {send_hold.UndoResult.ALREADY_SENT} if attempts > 1 else set())
+                    self.assertEqual(sum(line.startswith("review-links") for line in errors.getvalue().splitlines()), 1)
+                    if status == 409:
+                        self.assertEqual(result, {"reason": "Item changed."})
+                        self.assertTrue(holds.stop_when_idle(5))
+                        mac.shutdown()
+                        self.port = self.server.server_port
+                        restarted = self.mac_server(mac.root)
+                        assert restarted.forward is not None
+                        with patch.object(restarted.forward, "send") as repeated:
+                            self.assertEqual(self.held_http("GET", endpoint)[::2], (409, {"reason": "Item changed."}))
+                            repeated.assert_not_called()
+                        clear.assert_not_called()
+                        kept = cast(dict[str, str], json.loads(path.read_bytes()))
+                        self.assertEqual(base64.b64decode(kept["body"]), body)
+                        continue
+                    self.assertEqual([call.args[0] for call in send.call_args_list],
+                                     ["POST", "POST" if name == "lost" else "GET", "POST"])
+                    clear.assert_called_once_with(card)
+                    self.assertEqual(json.loads(path.read_bytes())["state"], "released")
+
+    def test_mac_stored_press_that_natedev_saved_is_no_refusal(self) -> None:
+        """natedev has the words after a 503 and after a result that another page read. The Mac refuses neither."""
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        json_type = ("Content-Type", "application/json")
+        waits = (503, [json_type], b'{"saved":true,"reason":"The answer is saved. Its delivery waits."}')
+        done = (200, [json_type], b'{"state":"done"}')
+        held = (202, [json_type, ("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
+        confirmed = (404, [json_type, ("X-Send-Hold-Outcome", "confirmed")], b'{"hold_state":"confirmed"}')
+        holds = mac.send_holds
+        folder = mac.root / send_hold.HOLD_FOLDER
+        timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+        def start_now(identity: str, _seconds: float) -> None:
+            timer(identity, 0)
+
+        for name, replies, methods in (("delivery waits", [waits, done], ["POST", "POST"]),
+                                       ("result read", [held, confirmed], ["POST", "GET"])):
+            with self.subTest(name=name):
+                key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
+                with (patch.object(mac.forward, "send", side_effect=replies) as send, redirect_stderr(StringIO()) as errors,
+                      patch.object(holds, "_start_timer", side_effect=start_now)):
+                    self.assertTrue(holds.send_now(key))
+                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], 200)
+                self.assertEqual([call.args[0] for call in send.call_args_list], methods)
+                for call in send.call_args_list:
+                    if call.args[0] == "POST":
+                        self.assertIn((send_hold.REQUEST_HEADER, key), cast(serve.Headers, call.args[2]))
+                self.assertNotIn("refused", errors.getvalue())
+                self.assertEqual(json.loads((folder / f"{key}.json").read_bytes())["state"], "released")
+                self.assertEqual([path for path in mac.root.rglob(f"{key}.json") if path.parent != folder], [])
+
+    def test_mac_sends_a_picture_to_the_machine_that_has_its_words(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        local = mac.send_holds.hold(kill_action.PATH, {}, b"reference=a", 60)["hold"]
+        stored = {"result": "stored", "path": "/images/a.png"}
+        reply = (200, [("Content-Type", "application/json")], json.dumps(stored).encode())
+        for hold, expected, sends in ((local, (503, {"result": "retry"}), 0), (send_hold.new_hold_id(), (200, stored), 1)):
+            with (self.subTest(sends=sends), redirect_stderr(StringIO()),
+                  patch.object(mac.forward, "send", return_value=reply) as send):
+                path = pasted_image.PICTURE_PATH + "?" + urlencode({"hold": hold, "number": 1, "name": "a.png"})
+                self.assertEqual(self.held_http("POST", path, b"picture", headers={"Content-Type": "image/png"})[::2], expected)
+                self.assertEqual(send.call_count, sends)
+
+    def test_mac_stored_press_gives_its_picture_to_the_item(self) -> None:
+        """The words of an old press are on natedev, so its picture goes there, also when natedev names another hold."""
+        from scripts.review_links.test_review_submissions import PNG
+
+        _, form, _ = self.joined_picture_delete_forms()
+        mac = self.mac_server(self.root.parent / "mac")
+        holds = mac.send_holds
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}",
+                   send_hold.PICTURES_HEADER: "1"}
+        folder = mac.root / send_hold.HOLD_FOLDER
+
+        def picture_path(hold: str, name: str) -> str:
+            return pasted_image.PICTURE_PATH + "?" + urlencode({"hold": hold, "number": 1, "name": name})
+
+        def press(words: str, *, valid: bool = True) -> str:
+            request = uuid4().hex
+            token = list_page.request_token(mac.root, staff.StaffId(form["keeper"]), form["id"], request) if valid else "0" * 64
+            fields = {**form, "action": "tell", "words": words, "request": request, "token": token}
+            return holds.hold(studio_page.PAGE_PATH, headers, urlencode(fields).encode(), 60)["hold"]
+
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)),
+              patch.object(picture_saves, "receive", wraps=picture_saves.receive) as receive):
+            for name, other in (("same.png", False), ("other.png", True)):
+                with self.subTest(name=name):
+                    receive.reset_mock()
+                    key = press(f"Words of {name}")
+                    if other:
+                        # natedev already has different words with this ID, so it makes a hold with another ID.
+                        _ = self.server.send_holds.hold(studio_page.PAGE_PATH, {}, b"words=other", 60, request_id=key)
+                    self.assertEqual(self.held_http("POST", picture_path(key, name), base64.b64decode(PNG),
+                                                    headers={"Content-Type": "image/png"})[0], 503)
+                    self.assertTrue(holds.send_now(key))
+                    self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{key}")[0], 200)
+                    self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{key}/confirm", b"")[0], 200)
+                    receive.reset_mock()
+
+                    def send_picture() -> tuple[int, dict[str, object]]:
+                        code, _, reply = self.held_http("POST", picture_path(key, name), base64.b64decode(PNG),
+                                                        headers={"Content-Type": "image/png"})
+                        return code, reply
+
+                    # natedev writes the picture list after its answer, so the browser can need a second attempt.
+                    deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                    while (first := send_picture())[0] == 503:
+                        self.assertLess(time.monotonic(), deadline, "natedev did not accept the picture.")
+                    self.assertEqual((first[0], first[1]["result"]), (200, "stored"))
+                    self.assertEqual(send_picture(), first)
+                    self.assertTrue(all(call.args[1] is self.server.send_holds for call in receive.call_args_list))
+                    self.assertEqual({call.args[2] == key for call in receive.call_args_list}, {not other})
+                    item = list_records.load(staff.StaffId(form["keeper"]), form["id"])
+                    self.assertIn(f"Words of {name}", str(item))
+                    line = f"Picture 1 ({name}) {first[1]['path']}"
+                    self.assertEqual(sum(line in saved.words for saved in the_list.feedback_requests(item).values()), 1)
+            # A refused press has no picture list. The page gets the refusal and sends no picture.
+            with redirect_stderr(StringIO()):
+                key = press("Refused words", valid=False)
+                self.assertTrue(holds.send_now(key))
+                self.assertGreaterEqual(self.held_result(f"{send_hold.HOLD_PATH}/{key}")[0], 400)
+            refusal, = (path for path in mac.root.rglob(f"{key}.json") if path.parent != folder)
+            self.assertNotIn("pictures", cast(dict[str, object], json.loads(refusal.read_bytes())))
+            self.assertIn("body", cast(dict[str, object], json.loads((folder / f"{key}.json").read_bytes())))
+
+    def test_mac_save_log_names_a_press_that_natedev_kept(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        holds = mac.send_holds
+        states: list[object] = []
+        for fields in ({"kept": True}, {"kept": False}):
+            key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
+            reply = (200, [("Content-Type", "application/json")], json.dumps(fields).encode())
+            with patch.object(mac.forward, "send", return_value=reply):
+                self.assertTrue(holds.send_now(key))
+                self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], 200)
+            entries = [cast(dict[str, object], json.loads(line)) for line in (mac.root / save_log.FILE).read_text().splitlines()]
+            states.append([entry["state"] for entry in entries if entry["request_id"] == key][-1])
+        self.assertEqual(states, ["kept by rule 3", "applied"])
+
+    def test_mac_stored_press_keeps_its_alert_fields(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        holds = mac.send_holds
+        key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
+        path = mac.root / send_hold.HOLD_FOLDER / f"{key}.json"
+        route: send_hold.AlertRoute = {"key": "alert", "recipient": "owner"}
+        self.assertTrue(holds.update_approval(key, {**holds.open_saves()[key], "approval_since": 5.0,
+                                                    "approval_alert": "sent", "approval_route": route}))
+        sent: list[dict[str, object]] = []
+
+        def answer(*_arguments: object, **_options: object) -> tuple[int, serve.Headers, bytes]:
+            sent.extend((cast(dict[str, object], json.loads(path.read_bytes())), dict(holds.open_saves()[key])))
+            return 200, [("Content-Type", "application/json")], b"{}"
+
+        with patch.object(mac.forward, "send", side_effect=answer):
+            self.assertTrue(holds.send_now(key))
+            self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], 200)
+        self.assertEqual([(kept["state"], kept.get("approval_since"), kept.get("approval_alert"), kept.get("approval_route"))
+                          for kept in sent], [("applying", 5.0, "sent", route)] * 2)
+
+    def test_mac_starts_no_index_repair_and_no_answer_recovery(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        for forward, starts in ((mac.forward, False), (None, True)):
+            with (self.subTest(starts=starts), patch.object(mac, "forward", forward), patch.object(mac, "watch_disks", False),
+                  patch.object(mac, "next_code_check", 0.0),
+                  patch.object(mac, "next_list_projection_check", 0.0),
+                  patch.object(mac, "next_tailscale_check", float("inf")),
+                  patch.object(serve, "loaded_module_stamps", return_value={}),
+                  patch.object(mac, "refusal_index_recovery", None), patch.object(mac, "image_answer_recovery", None),
+                  patch.object(mac.refusal_index_check, "due", return_value=True),
+                  patch.object(mac.image_answer_check, "due", return_value=True),
+                  patch.object(mac, "refresh_list_projections") as lists,
+                  patch.object(mac, "start_recovery_thread", return_value=Mock(is_alive=Mock(return_value=False))) as repair,
+                  patch.object(mac, "recovery_thread") as recovery):
+                # The test server does no maintenance itself.
+                serve.ReviewLinksServer.service_actions(mac)
+                self.assertEqual(lists.called, starts)
+                self.assertEqual("Refusal answer index repair" in [call.args[0] for call in repair.call_args_list], starts)
+                self.assertEqual("Image answer recovery" in [call.args[0] for call in recovery.call_args_list], starts)
+
+    def test_mac_stored_list_presses_apply_once(self) -> None:
+        """The store adds a field to each form. natedev accepts only the form of the page."""
+        picture, first, second = self.joined_picture_delete_forms()
+        mac = self.mac_server(self.root.parent / "mac")
+        attempt, words = "a" * 32, "Use a & b = c."
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}",
+                   review_page.SAVE_ATTEMPT_HEADER: attempt}
+        first["token"] = list_page.request_token(mac.root, staff.StaffId(first["keeper"]), first["id"], first["request"])
+        forms = (({**first, "action": "tell", "words": words}, {"failure_attempt": attempt}),
+                 (first, {list_page.PICTURE_DELETE_SOURCE: f'{second["keeper"]}/{second["id"]}'}))
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)),
+              patch.object(list_page, "save_action", wraps=list_page.save_action) as save):
+            for fields, added in forms:
+                with self.subTest(action=fields["action"]):
+                    save.reset_mock()
+                    stored = urlencode({**fields, **added}).encode()
+                    key = mac.send_holds.hold(studio_page.PAGE_PATH, headers, stored, 60)["hold"]
+                    self.assertTrue(mac.send_holds.send_now(key))
+                    status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")
+                    self.assertEqual(status, 200, result)
+                    save.assert_called_once()
+            # The save report of the form has a row and the signature of the form.
+            report = {name: first[name] for name in ("keeper", "id", "request", "token")}
+            report.update(row=f'{first["keeper"]}/{first["id"]}', feedback=words, failure_attempt=attempt,
+                          reason="The reply was lost.")
+            with patch.object(self.server.review_attempts, "outcome", return_value=serve.SavedReviewAttempt(True)):
+                for token, expected in ((report["token"], (200, "saved")), ("0" * 64, (403, None))):
+                    status, _, receipt = self.held_http(
+                        "POST", review_page.SAVE_FAILURE_PATH, urlencode({**report, "token": token}).encode(),
+                        headers={"Content-Type": headers["Content-Type"]})
+                    self.assertEqual((status, receipt.get("outcome")), expected, receipt)
+        item = list_records.load(staff.StaffId(first["keeper"]), first["id"])
+        self.assertIn(words, str(item))
+        self.assertTrue(image_store.is_removed(picture))
+
+    def test_mac_stored_not_fixed_press_ends(self) -> None:
+        """natedev answers this press with a hold, also when the hold has its result. The Mac reads that result."""
+        endpoint, fields, _ = self.held_repair()
+        self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        fields["token"] = list_page.request_token(mac.root, staff.StaffId(fields["keeper"]), fields["id"], fields["request"])
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}"}
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)),
+              patch.object(list_page, "save_action", wraps=list_page.save_action) as save,
+              patch.object(mac.forward, "send", wraps=mac.forward.send) as send):
+            key = mac.send_holds.hold(studio_page.PAGE_PATH, headers, urlencode(fields).encode(), 60)["hold"]
+            self.assertTrue(mac.send_holds.send_now(key))
+            status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")
+            self.assertEqual(status, 200, result)
+            save.assert_called_once()
+            self.assertEqual([call.args[0] for call in send.call_args_list], ["POST", "GET"])
+        self.assertEqual(json.loads((mac.root / send_hold.HOLD_FOLDER / f"{key}.json").read_bytes())["state"], "released")
+        self.assertIn(fields["words"], str(list_records.load(staff.StaffId(fields["keeper"]), fields["id"])))
+
+    def test_mac_stored_picture_answer(self) -> None:
+        """A picture form of the Mac has two signatures. natedev applies it one time and refuses a wrong token one time."""
+        from scripts.review_links.test_review_submissions import PNG
+
+        directory = images.images_root(self.server.root)
+        shot = self.root / "answer.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        picture = image_store.register_file(shot, directory, "Layout")
+        mac = self.mac_server(self.root.parent / "mac")
+        secret = images.console_token(mac.root)
+        self.assertNotEqual(secret, images.console_token(self.server.root))
+        fields = {"image": picture["id"], "token": images.request_token(secret, picture["id"]), "action": "feedback",
+                  "feedback": "Use a & b = c.",
+                  "owner_reference": images._owner_reference(secret, picture)}  # pyright: ignore[reportPrivateUsage]
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}"}
+        assert mac.forward is not None
+        for token, status, saves in ((fields["token"], 200, 1), ("0" * 64, 400, 0)):
+            with (self.subTest(status=status), redirect_stderr(StringIO()),
+                  patch.object(images, "save_answer", return_value=images.ImageAnswerSent()) as save,
+                  patch.object(mac.forward, "send", wraps=mac.forward.send) as send):
+                key = mac.send_holds.hold(images.PAGE_PATH, headers, urlencode({**fields, "token": token}).encode(), 60)["hold"]
+                self.assertTrue(mac.send_holds.send_now(key))
+                self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], status)
+                self.assertEqual((save.call_count, send.call_count), (saves, 1))
+                if saves:
+                    self.assertIn("Use a & b = c.", save.call_args.args)
+                    self.assertEqual(save.call_args.args[-1]["id"], picture["id"])
+
+    def test_mac_open_form_tokens(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        path = studio_page.PAGE_PATH + "?" + list_page.DELIVERED_SEEN_QUERY
+        body = json.dumps({"token": mac.new_item_token, "keys": []}).encode()
+        stale = ("x" * serve.PAGE_TOKEN_LENGTH, "y" * serve.PAGE_TOKEN_LENGTH)
+        current = (self.server.new_item_token, change_browser.browser_manifest(
+            self.server.review_cache.root / change_page.CONSOLE_FOLDER)[0])
+        with (patch.object(serve, "owner_tokens", side_effect=[stale, current]) as read,
+              patch.object(list_page, "mark_delivered_seen") as mark):
+            self.assertEqual(self.held_http("POST", path, body)[0], 200)
+            mark.assert_called_once_with(self.server.root, frozenset())
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(self.held_http("POST", path, b'{"token":"wrong","keys":[]}')[0], 403)
+            preview = review_page.NEW_ITEM_PATH + "?capture_key=missing"
+            self.assertEqual(self.held_http("GET", preview, headers={"X-Review-Token": mac.new_item_token})[0], 404)
+            self.assertEqual(self.held_http("GET", preview, headers={"X-Review-Token": "wrong"})[0], 403)
+            self.assertEqual(read.call_count, 2)
+            mark.assert_called_once()
+
+    def test_mac_owner_unavailable(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        send = Mock()
+        receive = Mock(side_effect=ConnectionResetError("Lost answer"))
+        # natedev can have the press. The page then sees a lost answer and reads the result again.
+        with patch("http.client.HTTPConnection", return_value=Mock(endheaders=send, getresponse=receive)):
+            for method, path in (("POST", new_item_dialog.NEW_ITEM_PATH), ("GET", f"{send_hold.HOLD_PATH}/{send_hold.new_hold_id()}")):
+                with self.subTest(method=method), self.assertRaises(RemoteDisconnected):
+                    _ = self.held_http(method, path, b'{"words":"Keep me"}' if method == "POST" else None)
+            self.assertEqual((send.call_count, receive.call_count), (2, 2))
+        send.reset_mock()
+        connect = Mock(side_effect=ConnectionRefusedError("No connection"))
+        with patch("http.client.HTTPConnection", return_value=Mock(connect=connect, endheaders=send)):
+            status, _, fields = self.held_http("POST", new_item_dialog.NEW_ITEM_PATH, b'{"words":"Keep me"}')
+        self.assertEqual((status, fields["error"]), (503, "The Mac cannot connect to natedev. Nothing was sent. "
+                                                          + "Your words stay on this page."))
+        send.assert_not_called()
+        self.assertFalse(list(mac.root.rglob("Q*.md")))
 
     def test_direct_post_keeps_a_temporary_failure_and_finishes_once(self) -> None:
         self.server.verified_tailscale_address = self.server.bound_address
@@ -144,7 +694,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.server.verified_tailscale_address = self.server.bound_address
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         kill = {"reference": "a" * 64, "handle": "b" * 64, "words": "", "kill_number": "1"}
-        for path, form in ((console_tune.PAGE_PATH, {"page": "aws_machines", "key": "limit", "value": "1.50"}),
+        for path, form in ((console_tune.PAGE_PATH, {"page": "aws", "key": "limit", "value": "1.50"}),
                            (for_you_page.CLEAR_PATH, {"card": "card"}), (kill_action.PATH, kill)):
             for token in ("", "wrong", self.server.new_item_token):
                 with (self.subTest(path=path, token=token),
@@ -222,7 +772,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def check_tune_save(self, identified: bool, after: bool) -> None:
         document, key = "console_tune_test", "faster_box_max_cost_ratio"
-        setting = console_tune.TunableSetting(document, "AWS Machines", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
+        setting = console_tune.TunableSetting(document, "AWS", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
         config = conf.path(document)
         _ = config.write_text(f"{key}=1.00\n")
 
@@ -231,8 +781,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = conf.path(file).write_text(f"{field}={value}\n")
             return console_tune.Saved()
 
-        body = urlencode(dict(page="aws_machines", key=key, value="1.50", token=self.server.new_item_token)).encode()
-        with patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}):
+        body = urlencode(dict(page="aws", key=key, value="1.50", token=self.server.new_item_token)).encode()
+        with patch.dict(console_tune.SETTINGS, {("aws", key): setting}):
             self.check_direct_reply(console_tune.PAGE_PATH, body, identified, after, console_tune, "publish_setting", publish)
         self.assertEqual(conf.read(document).text(key), "1.50")
 
@@ -950,12 +1500,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 {"group": "units", "member": director.id}, {"profile": "codex:astra:xhigh"})
             moving = {"scope": submission["scope"], "target": submission["target"], "request_id": submission["request_id"],
                       "state": "moving", "reason": ""}
+            press = send_hold.new_hold_id()
             with patch.object(accounts, "preview_move", side_effect=AssertionError("Submit prepared a second preview.")):
                 try:
-                    self.assertEqual(self.accounts_move_start(submission), (202, moving))
+                    self.assertEqual(self.accounts_move_start(submission, press=press), (200, moving))
                     self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
                     # A second press for the row starts no second move.
-                    self.assertEqual(self.accounts_move_start({**submission, "request_id": uuid4().hex}), (202, moving))
+                    self.assertEqual(self.accounts_move_start({**submission, "request_id": uuid4().hex}), (200, moving))
                     self.assertEqual(self.request("/console/").status, 200)
                     self.assertEqual(self.accounts_move_data(self.port)["moves"], [moving])
                 finally:
@@ -964,6 +1515,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 assert run is not None
                 status, pending = run.reply.result(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((status, pending["state"]), (200, "pending"), pending)
+            # The browser repeats a press that lost its reply. The server does the move one time.
+            self.assertEqual(self.accounts_move_start(submission, press=press), (200, {**moving, "state": "ended"}))
             self.assertEqual(switches, 1)
             self.assertEqual(self.accounts_move_data(self.port)["moves"], [
                 {**moving, "state": "ended"}])
@@ -982,6 +1535,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(report.call_count, reports)
                 [move] = self.server.profile_moves.entries()
                 self.assertEqual((move["state"], move["reason"]), ("failed", str(error)))
+        # The browser repeats the request after a 503, so a server that stops loses no press.
+        with patch.object(self.server, "start_capture_worker", return_value=False):
+            self.assertEqual(self.accounts_move_start(fields)[0], 503)
         saved: dict[str, object] = {"state": "saved", "members": [{"operation_id": "fixture", "state": "saved"}]}
         with (patch.object(console, "accounts_move", return_value=saved),
               patch.object(review_save_bug, "save_succeeded") as clear):
@@ -1970,7 +2526,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 detach.assert_not_called()
                 detach.side_effect = subprocess.CalledProcessError(1, ["fixture"], stderr="fixture launch failed\nfixture detail")
                 status, content = self.post(accounts_page.PAGE_PATH, form, origin=origin)
-                self.assertEqual((status, json.loads(content)), (503, words))
+                self.assertEqual((status, json.loads(content)), (409, words | {"fault": True}))
             log_lines = [line for line in errors.getvalue().splitlines() if line.startswith("review-links: could not start")]
             self.assertEqual(log_lines, ["review-links: could not start the move retry: " + detail for detail in (
                 "Open the retry button on this console.",
@@ -2221,6 +2777,182 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     _ = browser.command("WebDriver:SwitchToWindow", {"handle": second})
                     _ = browser.command("WebDriver:CloseWindow")
                     _ = browser.command("WebDriver:SwitchToWindow", {"handle": first})
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_accounts_repeats_an_action_after_a_lost_reply_and_does_it_one_time(self) -> None:
+        from scripts.accounts import accounts, next_moves
+        from scripts.agents import stop_resume
+        from scripts.review_links.test_accounts_page import sort_reading
+
+        for name in ("accounts", "machines"):
+            _ = write_config_fixture(conf.path(name))
+        batch, member = "b" * 32, "c278a59b-8f28-4b73-9e28-32dbfca17648"
+        entries = [next_moves.new_next_move("units", percent, "claude2") for percent in (9, 4)]
+        first, second = entries
+        url = f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}"
+
+        def remove_first(_group: str, _position: object) -> None:
+            _ = entries.pop(0)
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(accounts_page, "render_with_facts", side_effect=render),
+              patch.object(next_moves, "read_next_moves", side_effect=lambda: tuple(entries)),
+              patch.object(next_moves, "remove_next_move", side_effect=remove_first) as remove,
+              patch.object(next_moves, "cancel_profile_next_move") as cancel,
+              patch.object(moves, "clear_moves", return_value=1) as clear,
+              patch.object(accounts, "claude_account_dir", return_value=self.root / ".claude1"),
+              patch.object(accounts, "stored_hand_move_capacity_refusal", return_value=None),
+              patch.object(moves, "read_tracked_move", return_value=Mock()),
+              patch.object(stop_resume, "detach", return_value=self.root / "move.log") as start,
+              patch.object(stop_resume, "start_console_retry", return_value=stop_resume.ConsoleRetryStarted()) as retry,
+              patch.object(accounts, "stop_group_move", return_value="") as stop,
+              redirect_stderr(StringIO())):
+            browser = MarionetteFirefox(self.root.parent)
+            self.addCleanup(browser.close)
+            with browser.single_origin_page(url, 1366, 768):
+                browser.wait_for_load(url)
+                shown = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [batch, member], "script": """
+const [batch,member,done]=arguments, realFetch=window.fetch, lost=new Set(), sent=[];
+window.fetch=async(path,options)=>{
+ const response=await realFetch(path,options);
+ if(options?.method==='POST' && new URL(path,location.href).pathname===location.pathname){
+  const body=String(options.body);
+  sent.push(body);
+  // The server did the action. The page loses the first reply.
+  if(!lost.has(body)){lost.add(body);throw new TypeError('The reply is lost.');}
+ }
+ return response;
+};
+const view=document.querySelector('[data-accounts]');
+view.insertAdjacentHTML('beforeend','<ul><li><button data-cancel-profile-next="timed-fixture">Cancel move</button></li></ul>');
+const press=data=>{
+ const button=document.createElement('button');
+ Object.assign(button.dataset,data);document.body.append(button);button.click();button.remove();
+};
+view.querySelector('[data-cancel-profile-next]').click();
+press({clearMove:'all'});
+press({stopMove:'units'});
+press({moveBack:batch});
+press({retryMove:batch,moveMember:member});
+const dialog=document.querySelector('[data-move-dialog]');
+const end=performance.now()+20000;
+const until=async ready=>{while(performance.now()<end && !ready()) await new Promise(resolve=>setTimeout(resolve,20));};
+const choose=async(group,target,when)=>{
+ document.querySelector('[data-next-button][data-move-group='+group+']').click();
+ await until(()=>dialog.open);
+ dialog.querySelector('[name=target][value="'+target+'"]').click();
+ if(when) dialog.querySelector('[name=when][value='+when+']').click();
+ dialog.querySelector('[data-move-submit]').click();
+ await until(()=>!dialog.querySelector('form').hasAttribute('aria-busy'));
+};
+(async()=>{
+ await choose('units','');
+ await choose('showrunners','claude1','now');
+ while(performance.now()<end && (sent.length<14 || Object.keys(localStorage).some(key=>key.startsWith('console-save:'))))
+  await new Promise(resolve=>setTimeout(resolve,20));
+ const failures=[...document.querySelectorAll('[data-color-save-error],#moves-clear-failure,[data-queued-profile-error]')]
+  .filter(line=>!line.hidden && line.textContent).map(line=>line.textContent);
+ done({open:dialog.open,lost:lost.size,failures,kept:Object.keys(localStorage).filter(key=>/^console-(save|refused):/.test(key))});
+})().catch(error=>done(String(error)));
+"""}))["value"]
+        self.assertEqual(shown, {"open": False, "lost": 7, "failures": [], "kept": []})
+        remove.assert_called_once_with("units", next_moves.FIRST_GROUP_POSITION)
+        self.assertEqual(entries, [second], first)
+        clear.assert_called_once_with(None)
+        self.assertEqual({call.args[1] for call in cancel.call_args_list}, {"timed-fixture"})
+        stop.assert_called_once_with("units")
+        retry.assert_called_once_with(batch, member)
+        self.assertEqual(sorted(call.args[0] for call in start.call_args_list),
+                         [["console-group-move", "showrunners", "claude1"], ["console-move-back", batch]])
+
+    def test_a_restart_does_not_run_an_accounts_action_a_second_time(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        path, origin = accounts_page.PAGE_PATH, f"http://{self.server.bound_address}:{self.port}"
+        bodies = (b"group=units&clear=first", b"group=units&move_now=claude2", b"clear_moves=stop%2Funits",
+                  b"clear_moves=back%2F" + b"b" * 32, b"retry_move=" + b"b" * 32 + b"&member=fixture")
+        for body in bodies:
+            with self.subTest(body=body), patch.object(serve.ReviewLinksHandler, "accounts_post") as post:
+                self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+                key = self.server.send_holds.hold(path, {"Origin": origin, "Content-Type": "application/x-www-form-urlencoded"},
+                                                  body, 0, immediate=True)["hold"]
+                stored = self.server.root / send_hold.HOLD_FOLDER / f"{key}.json"
+                _ = stored.write_text(json.dumps({**cast(dict[str, object], json.loads(stored.read_text())), "state": "applying"}))
+                restarted = serve.StudioSendHolds(self.server.root / send_hold.HOLD_FOLDER,
+                                                  send_hold.replay_to(self.server.bound_address, self.port))
+                restarted.recover()
+                result = restarted.result(key, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(result, send_hold.HeldResponse), result
+                self.assertEqual((result.status, json.loads(result.body)), (409, {"reason": accounts_page.UNFINISHED_ACTION, "fault": True}))
+                self.assertTrue(restarted.stop_when_idle(TEST_HANG_GUARD_SECS))
+                post.assert_not_called()
+
+    def test_a_repeat_of_a_running_accounts_action_waits_for_it_and_other_saves_continue(self) -> None:
+        path, origin = accounts_page.PAGE_PATH, f"http://127.0.0.1:{self.port}"
+        bodies = {"move_group_now": "group=units&move_now=claude2", "stop_move": "clear_moves=stop%2Funits",
+                  "move_back": "clear_moves=back%2F" + "b" * 32}
+        next_move = "group=units&to=claude2&percent=5&measure=fable"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(send_hold, "result_wait", return_value=.05),
+              patch.object(accounts_page, "save_next_move_settings", return_value=accounts_page.Saved()) as save,
+              ThreadPoolExecutor(max_workers=1) as workers):
+            for name, body in (*bodies.items(), ("retry_account_move", "retry_move=" + "b" * 32 + "&member=fixture")):
+                entered, release = threading.Event(), threading.Event()
+
+                def run(*_arguments: str, entered: threading.Event = entered,
+                        release: threading.Event = release) -> accounts_page.Saved:
+                    entered.set()
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    return accounts_page.Saved()
+
+                headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+                save.reset_mock()
+                with (self.subTest(action=name),
+                      patch.object(accounts_page if name in bodies else serve, name, side_effect=run) as action):
+                    first = workers.submit(self.post, path, body, origin=origin, headers=headers)
+                    try:
+                        self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                        status, content = self.post(path, body, origin=origin, headers=headers)
+                        self.assertEqual((status, cast(dict[str, object], json.loads(content))["hold"]),
+                                         (202, headers[send_hold.REQUEST_HEADER]))
+                        self.assertEqual(self.post(path, next_move, origin=origin)[0], 200)
+                        save.assert_called_once()
+                    finally:
+                        release.set()
+                    self.assertEqual(first.result(TEST_HANG_GUARD_SECS)[0], 200)
+                    status, content = self.post(path, body, origin=origin, headers=headers)
+                    self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
+                    action.assert_called_once()
+
+    def test_a_failed_accounts_action_is_final_also_when_the_server_sends_it_again(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        path, origin = accounts_page.PAGE_PATH, f"http://{self.server.bound_address}:{self.port}"
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value=self.server.bound_address))
+        reason, retry = "The fixture failed.", moves.MoveRetryRefusal.ALREADY_ON_TARGET.value
+        failed = accounts_page.SaveFailed(reason)
+        cases = ((accounts_page, "move_group_now", "group=units&move_now=claude2", failed, accounts_page.MOVE_NOT_STARTED),
+                 (accounts_page, "stop_move", "clear_moves=stop%2Funits", failed, reason),
+                 (accounts_page, "move_back", "clear_moves=back%2F" + "b" * 32, failed, reason),
+                 (accounts_page, "clear_next_move", "group=units&clear=first", failed, reason),
+                 (serve, "retry_account_move", "retry_move=" + "b" * 32 + "&member=fixture",
+                  accounts_page.SaveFailed(retry), retry))
+        for module, name, body, result, shown in cases:
+            with (self.subTest(action=name), patch.object(module, name, return_value=result) as action,
+                  redirect_stderr(StringIO())):
+                headers = {"Host": f"{self.server.bound_address}:{self.port}", "Origin": origin,
+                           "Content-Type": "application/x-www-form-urlencoded"}
+                hold = self.server.send_holds.hold(path, headers, body.encode(), 0, immediate=True)["hold"]
+                reply = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(reply, send_hold.HeldResponse), reply
+                self.assertEqual((reply.status, json.loads(reply.body)), (409, {"reason": shown, "fault": True}))
+                action.assert_called_once()
+                action.reset_mock()
+                status, content = self.post(path, body, origin=origin)
+                self.assertEqual((status, json.loads(content)), (409, {"reason": shown, "fault": True}))
+                action.assert_called_once()
 
     def test_accounts_post_clears_moves_from_this_console_only(self) -> None:
         origin = f"http://127.0.0.1:{self.port}"
@@ -2660,11 +3392,11 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
 
     def test_console_tune_requires_the_origin_and_token(self) -> None:
         key = "faster_box_max_cost_ratio"
-        setting = console_tune.TunableSetting("console_tune_test", "AWS Machines",
+        setting = console_tune.TunableSetting("console_tune_test", "AWS",
             Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
         origin = f"http://127.0.0.1:{self.port}"
-        form = {"page": "aws_machines", "key": key, "value": "1.50"}
-        with (patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}, clear=True),
+        form = {"page": "aws", "key": key, "value": "1.50"}
+        with (patch.dict(console_tune.SETTINGS, {("aws", key): setting}, clear=True),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(subprocess, "run") as publish):
             token_reply = self.request(console_tune.PAGE_PATH)
@@ -2873,7 +3605,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         config = conf.path(document)
         self.addCleanup(config.unlink, missing_ok=True)
         _ = config.write_text(f"{key}=1.00\n", encoding="utf-8")
-        setting = console_tune.TunableSetting(document, "AWS Machines", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
+        setting = console_tune.TunableSetting(document, "AWS", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
         origin = f"http://127.0.0.1:{self.port}"
         token = self.server.new_item_token
 
@@ -2881,15 +3613,15 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             _ = config.write_text(f"{key}=1.50\n", encoding="utf-8")
             return subprocess.CompletedProcess(["tune"], 2, stderr="two lines\nThe setting stays live.\n")
 
-        with (patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}, clear=True),
+        with (patch.dict(console_tune.SETTINGS, {("aws", key): setting}, clear=True),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(subprocess, "run", side_effect=fail_after_change) as publish):
             for page, field, value, reason, live in (
-                ("aws", key, "1.50", "This page cannot change that setting.", None),
-                ("aws_machines", "other", "1.50", "This page cannot change that setting.", None),
-                ("aws_machines", key, "3.05", "Enter a value from 1.00 to 3.00.", "1.00"),
-                ("aws_machines", key, "1.52", "Use steps of 0.05 from 1.00.", "1.00"),
-                ("aws_machines", key, "NaN", "Enter a decimal number.", "1.00"),
+                ("disks", key, "1.50", "This page cannot change that setting.", None),
+                ("aws", "other", "1.50", "This page cannot change that setting.", None),
+                ("aws", key, "3.05", "Enter a value from 1.00 to 3.00.", "1.00"),
+                ("aws", key, "1.52", "Use steps of 0.05 from 1.00.", "1.00"),
+                ("aws", key, "NaN", "Enter a decimal number.", "1.00"),
             ):
                 with self.subTest(page=page, field=field, value=value):
                     form = urlencode({"page": page, "key": field, "value": value, "token": token})
@@ -2907,7 +3639,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             with holds._lock:  # pyright: ignore[reportPrivateUsage]
                 self.assertTrue(holds._lock.wait_for(  # pyright: ignore[reportPrivateUsage]
                     lambda: not holds._releasing, TEST_HANG_GUARD_SECS))  # pyright: ignore[reportPrivateUsage]
-            form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
+            form = urlencode({"page": "aws", "key": key, "value": "1.50", "token": token})
             # The test starts the repeat itself, so a slow machine cannot start it before the first answer.
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=3600\n")
             answers: list[send_hold.HeldResponse] = []
@@ -2934,8 +3666,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             assert isinstance(result, send_hold.HeldResponse), result
             self.assertEqual((result.status, json.loads(result.body)), (200, {"state": "saved", "live_value": "1.50"}))
             publish.assert_called_once_with((*console_tune.TUNE, document, key, "1.50",
-                "--why", "The user confirmed the change with Go on the AWS Machines page.",
-                "--user-words", f"{key} set to 1.50 with Go on the AWS Machines page",
+                "--why", "The user confirmed the change with Go on the AWS page.",
+                "--user-words", f"{key} set to 1.50 with Go on the AWS page",
                 "--changed-by", tune.ON_THE_CONSOLE),
                 capture_output=True, text=True, check=False)
             publish.side_effect = None
@@ -2973,7 +3705,9 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                 with (self.subTest(clear=result), patch.object(accounts_page, "clear_next_move", return_value=result) as clear,
                       redirect_stderr(StringIO()) as errors):
                     status, content = self.post(accounts_page.PAGE_PATH, "group=showrunners&clear=first")
-                    self.assertEqual((status, json.loads(content)), (expected, body))
+                    # The server runs Clear one time, so its failure is final.
+                    final = (409, body | {"fault": True}) if expected == 503 else (expected, body)
+                    self.assertEqual((status, json.loads(content)), final)
                     clear.assert_called_once_with("showrunners")
                     if isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
                         self.assertEqual(errors.getvalue().count(f"review-links accounts POST: {result.reason}\n"), 1)
@@ -4504,7 +5238,7 @@ class ServerStartupTests(unittest.TestCase):
         item = the_list.add(keeper, "Private List item", owner=list_records.UnassignedOwner.NATE,
                             source="morty", changes={})
         self.enterContext(contextlib.chdir(store))
-        server = self.enterContext(serve.ReviewLinksServer(("127.0.0.1", 0), store, mode=serve.ServerMode.LIST_FIXTURE))
+        server = self.enterContext(ReviewLinksTestServer(("127.0.0.1", 0), store, mode=serve.ServerMode.LIST_FIXTURE))
         server.verified_tailscale_address = "127.0.0.1"
         port = server.server_port
         studio_started = threading.Event()
@@ -4817,6 +5551,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server = serve.ReviewLinksServer.__new__(serve.ReviewLinksServer)
         server.kill_actions = cast(kill_action.KillActions, Mock(spec=kill_action.KillActions))
         server.mode = serve.ServerMode.LIVE
+        server.forward = None
         server.next_attachment_retry = 105.0
         server.next_list_projection_check = 500.0
         server.watch_disks = True

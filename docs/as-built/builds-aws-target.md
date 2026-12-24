@@ -2406,7 +2406,7 @@ Regions that meet the offer rules remain eligible regardless of these estimated 
 
 ## Hana placement adapter
 
-`hana_placement.py` exports the GPU route: `read_execution_transport`, `gpu_setup`, `gpu_step` and `run_gpu_assignment`.
+`hana_placement.py` exports the GPU route: `read_execution_transport`, `gpu_setup`, `open_setup`, `gpu_step` and `run_gpu_assignment`.
 `hana_placement_adapter.py` implements them, with the GPU claims, lane limits, Spot caps and evidence reads.
 `target_config.read_execution_transport()` selects the transport before any connection settings or provider probes.
 
@@ -2453,6 +2453,9 @@ The target accepts the repository in `hana_gpu_repository`.
 `lanes.hana-gpu.hana` limits all Hana work on this target.
 `lanes.hana-gpu.hana.gpu_tests` also limits GPU tests.
 A GPU test counts in both lanes.
+When `lanes.hana-gpu.hana.gpu_tests` is 0, the machine watch reads the setup of the Hana checks.
+`build_targets.target_state` does the same.
+A GPU test on this target stays refused.
 `hana_gpu_runs_per_region` limits concurrent runs in each region.
 The queue records the job and pinned target on the remote step.
 Without a recorded job, the queue uses the Verify verb or the request kind, in that order.
@@ -2628,3 +2631,48 @@ Only the Python tests receive the tool folder on PATH.
 Only test modules in `scripts/style/` with a pack receive `STYLE_READER_BINARY` and `STYLE_TEST_FINDING_BINARY` set to the cargo-style program.
 Each side of a paired trial uses its own selection.
 Cargo and Hana boxes receive no pack.
+
+## Machines page
+
+Open `/machines` to edit the live build settings. The console uses the settings journal for each change.
+
+- **AWS usage** reads the matching `lanes.*` and `cap.*` keys in `build_targets.conf`.
+  Merge runs use `claude-aws.claude_commands`. Cargo runs use `cargo-aws.cargo-liner`.
+  Both Hana rows share `enabled.hana-gpu`.
+  The CPU row sets `lanes.hana-gpu.hana` for all Hana runs.
+  GPU tests also use `lanes.hana-gpu.hana.gpu_tests`. Each row has its own hourly cap.
+  The Trial cap uses `cap.trial` in `cloud_gate.conf`.
+- **Local lanes** shows the configured repositories and their limits on each local machine.
+  A lane count of zero stops new work. A positive whole number limits concurrent runs.
+  Each target switch writes `enabled.<target>` in `build_targets.conf` and keeps the placement order.
+  The page dims the lane controls when the target is off.
+  Builds and Machines check the displayed switch or lane value before each save.
+  The journal stores lane counts without leading zeros.
+- **machines** and **test_machines** show the ordered lists in `cloud_gate.conf`, including types that are off.
+  Each row shows the lowest current Spot price and its zone in the configured regions.
+  Only enabled types can start runs. Remove refuses a type that a running machine uses or a pending launch can select.
+  A pending gate can select another offer of the same kind. A size trial reserves one specific type.
+  Hana ignores CPU caps for types outside both lists.
+  Select a row and press minus to remove it. Switch the last row off to keep the list valid.
+- **Real Hana limits** come from `hana_lane_caps` in `hana_placement_adapter.py`. Placement uses the same function.
+  `hana_cpu_spot_max_usd_per_hour` and `hana_gpu_spot_max_usd_per_hour` in `cloud_gate.conf` map types to caps.
+  The lower of the lane cap and the type cap applies.
+  When a type that the lane can use has a lower cap, the cap row shows **Real limit** below the lane cap.
+  The line names the types when one cap does not apply to all of them. The page reads the line again after each save that can change it.
+  When a map is present, Hana uses only the types in the map. If no enabled type is in the map, Hana refuses the run.
+  Only an absent map applies the lane cap to all types.
+  A machine that is on and outside the map shows **Hana does not use this machine**.
+- Press plus to search the AWS instance catalog. The search refreshes `instance_catalog.json` at most once a day.
+  A failed refresh keeps the previous results. Add CPU types to `machines` and GPU types to `test_machines`.
+  Hana GPU tests require at least eight vCPUs and a supported size in the g4dn, g5, g6 or g6e family.
+  Search shows why a type cannot join the list. The switch checks the same rule.
+- Add keeps the new type off. The deployment records the grants in `gate-deployment.json`.
+  The `instance_types` field grants all listed CPU types from both lists.
+  The `gpu_instance_types` field grants all listed GPU types from `test_machines`.
+  A type without its required grant shows **Needs deploy** and a disabled switch.
+  Add creates a Task for bob when the type needs a grant. Retries use the draft ID and List number in `deploy_items.json`.
+  If the Task closes before deployment, select **File task** to request another Task.
+- The page shows each edit immediately. It saves changes in order.
+  If a save fails, the page restores the saved value and shows the reason beside the item.
+- Known limit: the server can retry an old add, remove, on or off after a restart and a failed first retry.
+  That retry can undo a newer opposite action on the same machine.

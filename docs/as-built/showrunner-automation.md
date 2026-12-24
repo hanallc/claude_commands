@@ -128,6 +128,8 @@ The command skips completed steps.
    The `## Source` section contains the local date, time, time zone, and the user's words.
 3. Record the brief or the switch to a plan with `production(<showrunner name>): add unit <unit> (<mode>)`.
    The switch to a plan uses an empty commit.
+   The unit must be stopped. The new session takes its staff row, and the brief conversation stays saved.
+   `add-unit-replaced-briefs/<unit>.session` in the Git directory names that conversation until the new session starts, for a retry.
    On a separate merge branch, the next merge pushes the local commit.
    On `main`, the command builds the commit on `origin/main` with only the requested paths.
    It pushes under the main push lock before it advances the live checkout.
@@ -260,9 +262,24 @@ A unit rename skips the map and the old queue of that owner.
 
 With a map, these programs read the List.
 
-1. `session-start-pane-record.py` calls `session_work.py` at start, resume and compaction. It shows the rows from `owner_work.read`.
-2. `stop-direct-continue.py` checks `owner_work.read` for an action other than `nothing`. It skips rows in Merging or Proving.
+1. `session-start-pane-record.py` calls `session_work.text` at start, resume and compaction. It shows the rows from `owner_work.read`.
+2. `stop-direct-continue.py` calls `session_work.queue`. It finds an action other than `nothing` and skips rows in Merging or Proving.
 3. `unit_phases.py` calls `owner_work.read_many` for the units table.
+
+The queues, the maps and the List are on natedev, so the Mac cannot see which owner has a map.
+On the Mac, these reads run on natedev and carry the caller's session ID.
+
+1. `session_work.py text <staff id>` gives the session start text. `session_work.py queue <staff id>` gives the queue result to the stop hook.
+2. `unit_phases.py` makes the full units table on natedev. The Mac sends its pane width with `--columns`.
+3. `plan_tool.py format` gives the plan format of the caller.
+4. `style_plan.next_phase` sends the ticket count before it returns a repair phase. natedev finds if the owner has a map.
+
+Without an answer, the session start text and the stop hook show nothing. Reads 2 and 3 say `natedev does not answer` with the cause.
+They never use the old queue or the plan of the Mac.
+`ssh_command.read` sends them through `peer_reach.run`. A failed connection ends after `peer.connect_seconds`.
+Its record answers the next reads at once for `peer.not_reached_seconds`.
+`natedev_forward_seconds` limits an answer after the connection.
+The stop hook then permits the stop. It reports no anomaly.
 
 The take sets the first step. `scripts/direct/item_steps.py` links each tool event to the Working item.
 It uses the event ID and start time for `the_list.record_step` on each retry.
@@ -901,6 +918,7 @@ An ask whose target has no staff row shows no box.
 When a Go or Mark read clears Needs me, the notice gives the current state and requests the next step.
 A Go message that does not reach a recipient adds a “Go not delivered” log line.
 nate's Go counts as his go for the one named change only after `go_check.py` prints `go ok` for the target session.
+The target runs the check directly before the action. When no part of the action ran, only the target can send `go-result --state not-started`. The same Go is then valid again.
 
 Add or update a Scheduled item with `--state Scheduled --start <time> --do <words>`.
 Use an ISO time with an offset or an IANA zone in brackets.
@@ -1086,7 +1104,12 @@ The `.list-handoffs.json` index in the showrunner state folder names each List r
 Each List save updates the index under `.list-handoffs.lock` and writes it only when its content changes.
 Review handoffs read the index and load only the rows that hold a wanted key, so the status line does not watch every List row.
 The `.list-handoffs.stamps` file holds the stamp of each List folder at the last index update.
-A changed stamp means a write the index did not record (old code, a crash), and the next read rebuilds the index from all List rows.
+A changed stamp means a write that the index did not record (old code, a crash).
+The next status line read or Review build then rebuilds the index from all List rows under `.list-handoffs-rebuild.lock`.
+A List save does not wait for the scan of a rebuild. The rebuild keeps each row that a List save records during the scan.
+A page request reads the saved index without a check of the stamps, and it reads the opened List item from its own file.
+It starts no rebuild and waits for no index lock. An open item gets the new handoffs at the refresh after the next Review build.
+If a rebuild fails, the server log gives the reason, and the next Review build tries again.
 A reader does not create a missing index: it scans all List rows, and the next List save writes the index.
 The sequence is per machine, and the List's machine is the one source.
 The List for Go pushes is on natedev.
@@ -2084,6 +2107,8 @@ Copied pane marks do not select rows.
   The [configuration lifetime](agent-registry.md#configuration-lifetimes) keeps settings consistent across helper processes.
   Tests use private `MODELS_CONFIG_FILE`, `CODEX_CONFIG_FILE`, `CODEX_MODELS_CACHE_FILE`, and `CODEX_CATALOG_SYNC_STATE_FILE` paths.
 
+- A new start of a stopped Claude or Codex unit that keeps its conversation refuses before it changes a record or opens a session.
+  The refusal reads "UNIT is stopped and keeps its conversation. Run agents resume UNIT."
 - A re-run of `add_unit.py` must name its original mode; the mode comes from the commit subject, then the configured plan, then the stub.
 
 - `merge_checkpoint.py` accepts a Merge tests command only with status zero.

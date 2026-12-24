@@ -134,6 +134,20 @@ SCRIPT = r'''window.saveOutbox || (() => {
   update(entry);
   setTimeout(()=>{for(const row of entry.pictures) void sendPicture(entry,row);},0);
  }
+ function changed(){window.dispatchEvent(new Event('console-save-changed'));}
+ function lastPress(){
+  let last;
+  try{
+   for(const key of Object.keys(localStorage)){
+    if(!key.startsWith(prefix)) continue;
+    const entry=read(key);
+    if(!entry?.stored || entry.final || !entry.pressedAt) continue;
+    if(!last || entry.pressedAt>last.pressedAt ||
+       entry.pressedAt===last.pressedAt && entry.order>last.order) last=entry;
+   }
+  }catch{}
+  return last;
+ }
  function returnPictures(entry){
   returns.get(entry)?.();
   returns.delete(entry);
@@ -157,7 +171,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   active.delete(entry.key);
   senders.delete(entry);
   if(!entry.stored || read(entry.key)===unavailable) return;
-  try{localStorage.removeItem(entry.key);}catch{}
+  try{localStorage.removeItem(entry.key);changed();}catch{}
  }
  function failed(entry,code){
   entry.failedAt??=Date.now();
@@ -256,7 +270,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const entry=read(key);
   return entry===unavailable ? undefined : entry;
  }
- function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,keepRefusal){
+ function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,keepRefusal,hasWords){
   const key=prefix+id;
   const existing=active.get(key) ?? read(key);
   if(existing && existing!==unavailable){staged.delete(id);return existing;}
@@ -265,7 +279,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   staged.delete(id);
   if(batch) headers.set('X-Save-Pictures',String(batch.rows.length));
   const entry={id,key,slot,order:++order,
-   path:path.pathname+path.search,headers:[...headers],body,item,button,pressedAt:Date.now(),
+   path:path.pathname+path.search,headers:[...headers],body,item,button,hasWords,pressedAt:Date.now(),
    stored:true,timeout:(seconds ?? 30)*1000,...(keepRefusal && {keepRefusal})};
   active.set(entry.key,entry);
 
@@ -275,6 +289,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    for(const row of batch.rows) writes.set(row,keepPicture(row,batch.pictures[row.number-1]).catch(()=>{}));
   }
   entry.stored=existing!==unavailable && write(entry);
+  if(entry.stored) changed();
   if(slot && replace){
    for(const older of active.values()){
     if(older!==entry && older.slot===slot && !older.sent && (!older.stored || entry.stored && read(older.key)!==unavailable)){
@@ -307,6 +322,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(replies.size>64) replies.delete(replies.keys().next().value);
  }
  addEventListener('storage',event=>{
+  if(!event.key || event.key.startsWith(prefix)) changed();
   if(!event.key?.startsWith(prefix) || !event.newValue) return;
   try{
    const entry=JSON.parse(event.newValue);
@@ -331,7 +347,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    const refused=read(key);
    if(refused?.path!==path) return [];
    localStorage.removeItem(key);
-   return [{body:refused.body,response:new Response(refused.reply.body,refused.reply)}];
+   return [{id:key.slice(refusedPrefix.length),body:refused.body,response:new Response(refused.reply.body,refused.reply)}];
   });
  }
  async function finish(entry,response){
@@ -450,8 +466,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(replies.has(prefix+id)) return saved({key:prefix+id});
   return send({id,key:prefix+id,hold:id,timeout:(seconds ?? 30)*1000},undefined,undefined,onPending);
  }
- function resume(){
+ async function resume(){
+  // Each frame shares this queue. Let each retry enter fetch before recovery ends.
   for(const wake of wakeups) wake();
+  await Promise.resolve();
   let keys;
   try{keys=Object.keys(localStorage);}catch{return;}
   const entries=keys.filter(key=>key.startsWith(prefix) && !active.has(key))
@@ -462,7 +480,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();

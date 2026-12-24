@@ -137,18 +137,31 @@ def folder_times(target: Path) -> str:
 
 
 def member_times(path: Path) -> str:
-    """Give a digest of the change times that the rule of one kind 3 part reads: the part, its siblings and the records.
+    """Give a digest of the change times that the rule of one part reads: the part, its siblings and the Cargo records.
 
     The caller reads it before the rule runs without a Cargo lock, and again under the lock (List 2901). An equal digest
     proves that no build changed the part, a sibling or a Cargo record in between. It opens no file.
     """
     times: list[object] = []
-    _add_tree(times, path)
-    for sibling in same_name(path):
-        _add_times(times, sibling)
-    if path.parent.parent.name == NEW_LAYOUT_DIR:
-        for unit in dependency_units(part_profile(path)):
-            _add_tree(times, unit / FINGERPRINT_DIR)
+    match part_kind(path):
+        case Kind.OLD_LAYOUT:
+            for name in OLD_LAYOUT_DIRS:
+                _add_tree(times, path.with_name(name))
+            for unit in new_layout_units(path.parent):
+                _add_times(times, unit)
+                for name in sorted(os.listdir(unit)):
+                    _add_times(times, unit / name)
+        case Kind.OLDER_SESSION:
+            _add_tree(times, path)
+            for session in _present_folders(path.parent):
+                _add_times(times, session)
+        case Kind.OLD_UNIT | None:
+            _add_tree(times, path)
+            for sibling in same_name(path):
+                _add_times(times, sibling)
+            if path.parent.parent.name == NEW_LAYOUT_DIR:
+                for unit in dependency_units(part_profile(path)):
+                    _add_tree(times, unit / FINGERPRINT_DIR)
     return _digest(times)
 
 
@@ -189,9 +202,10 @@ def part_profile(path: Path) -> Path:
 
 
 def locked_leftover(path: Path, cutoff: float, found: removal_guard.Survey | None = None) -> Leftover | str:
-    """Give the leftover that a typed path names while the caller holds the Cargo locks of its profile.
+    """Give the leftover that a typed path names.
 
-    found is the walk of the path that the caller made under the same locks; with it, the rule does not walk the path.
+    The caller holds the Cargo locks of its profile, or compares member_times under them before it removes the part.
+    found is the walk of the path that the caller made; with it, the rule does not walk the path.
     """
     match part_kind(path):
         case Kind.OLD_LAYOUT:

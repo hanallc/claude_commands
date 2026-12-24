@@ -130,7 +130,7 @@ def repeat(test: TestCase, server: serve.ReviewLinksServer, path: str, body: str
             test.assertEqual(notice.recipient, current.producer)
             producer = staff.snapshot().by_id(current.producer)
             assert producer is not None
-            test.assertEqual(recipients[-1], f"session:{producer.current_session}")
+            test.assertEqual(recipients[-1], f"staff:{producer.id}")
         else:
             test.assertEqual(len(recipients) + questions.call_count, messages)
         test.assertEqual(record(), first)
@@ -431,9 +431,9 @@ class ReceiptTests(ListPageFixture):
                     with self.assertRaises(ValueError):
                         _ = list_page.save_go(self.server.root, self.server.root, body + "More", "localhost",
                                               go_id=send_hold.action_id(key))
-                    for mode in ("status", "retry"):
-                        _ = repeat(self, self.server, path, body + "&delivery-mode=" + mode, saved,
-                                   prior=Done({"words_receipt": True, "words_delivery": "delivered"}))
+                for mode in ("status", "retry") if go else ("status",):
+                    _ = repeat(self, self.server, path, body + "&delivery-mode=" + mode, saved,
+                               prior=Done({"words_receipt": True, "words_delivery": "delivered"}))
 
     def test_kept_receipt_checks_the_message(self) -> None:
         for mismatch in ("action", "words", "recipient"):
