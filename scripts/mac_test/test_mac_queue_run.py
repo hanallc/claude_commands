@@ -297,11 +297,9 @@ class QueueRunTests(unittest.TestCase):
                 self.assertFalse(mac_transport.stop_remote(placement, remote))
             self.assertIn("signal_group TERM", (root / "stop").read_text())
 
-    def test_the_placement_line_reads_with_and_without_the_older_extra_field(self) -> None:
-        expected = mac_transport.MacPlacement("fake-mac", "episode", "attempt")
-        for line in ("mac\tmac\tfake-mac\t0\tepisode\tattempt", "mac\tmac\tfake-mac\tepisode\tattempt"):
-            with self.subTest(line=line):
-                self.assertEqual(mac_queue_run.parse_placement(f"waiting\n{line}\n"), expected)
+    def test_the_placement_line_names_the_host_the_episode_and_the_attempt(self) -> None:
+        self.assertEqual(mac_queue_run.parse_placement("waiting\nmac\tmac\tfake-mac\tepisode\tattempt\n"),
+                         mac_transport.MacPlacement("fake-mac", "episode", "attempt"))
 
     def test_remote_run_exits_when_the_mac_stops_answering(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

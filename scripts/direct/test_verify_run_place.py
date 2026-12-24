@@ -211,7 +211,8 @@ verify_helper() {
 }
 record_verify_step_plan() { :; }
 placement_once || exit $?
-printf '%s\\n' "$PLACEMENT_PROVIDER" "$PLACEMENT_EPISODE" "$PLACEMENT_ATTEMPT" "$PLACEMENT_GRANT_FILE" "$BUILDLOG_PEAK" "$PLACEMENT_ASSIGNMENT_FILE" \\
+printf '%s\\n' "$PLACEMENT_PROVIDER" "$PLACEMENT_EPISODE" "$PLACEMENT_ATTEMPT" \\
+    "$PLACEMENT_GRANT_FILE" "$BUILDLOG_PEAK" "$PLACEMENT_ASSIGNMENT_FILE" \\
     "${BUILDLOG_FIRST_STEP_GRANT-unset}" "${BUILDLOG_FIRST_STEP_PEAK-unset}"
 """)
         bash = shutil.which("bash")
