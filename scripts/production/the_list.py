@@ -1805,7 +1805,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1821,15 +1821,14 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
                 if (allowed and revision == data["studio_facts"]["revision"]
                         and (not unread or unread == data["studio_facts"]["unread_at"])
                         and (data["version"] != 6 or _compatible_version_six(content))
-                        and (not older or (_no_work_facts(data["version"], data["fields"]["kind"], content)
-                                           and _compatible_delivery_fields(content)))):
+                        and (not older or _compatible_older_row(data["version"], data["fields"]["kind"], content))):
                     if data["version"] < 8:
                         data["work"] = plan_state.SavedWorkFacts(
                             step=None, part_of=None, delivered_in_plan=False, plan_approved=False,
                             not_before="", is_question=False)
                     elif data["version"] == 8:
                         data["work"].update(not_before="", is_question=False)
-                    if older:
+                    if data["version"] < 11:
                         data["studio_facts"]["answer_deliveries"] = ()
                     data["version"] = _LIST_PROJECTION_VERSION
                     data["stamp"] = stamp
@@ -1850,6 +1849,14 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
         saved = replace(saved, publication=ProjectionPublication.CURRENT, pending=False)
         _cache_projection(path, written, saved, limit)
     return saved.row, saved.pending
+
+
+def _compatible_older_row(version: int, kind: str, content: bytes) -> bool:
+    """Reuse a row only when the record rules out each field missing from that version."""
+    # Version 12 names the waiting questions of nate. Only a question item has them.
+    if b"\nquestion_registration:" in content:
+        return False
+    return version == 11 or (_no_work_facts(version, kind, content) and _compatible_delivery_fields(content))
 
 
 def _no_work_facts(version: int, kind: str, content: bytes) -> bool:
@@ -7388,28 +7395,23 @@ _QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state", "quest
 
 @dataclass(frozen=True)
 class NativeQuestion:
-    """A question of nate that waits only in the conversation of a question item (List 5816).
+    """A question of nate from New item that waits only in the conversation of its item (List 5816).
 
-    The question ID is the ID that Studio shows. The key names the question for its answer command.
+    The question ID is the ID that Studio shows. Only the reply code of its first message can answer it.
     """
     question: question_record.Question
     owner: staff.StaffId
     key: str
-    source_slot: str
-
-    @property
-    def needs_reply_code(self) -> bool:
-        """Tell if the question came from New item. Only the reply code of its first message can answer it."""
-        return self.key.startswith(new_item_dialog.KEY_PREFIX)
 
     def resend_command(self) -> str:
         return f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/new_item.py resend-reply {shlex.quote(self.key)}"
 
 
 def waiting_native_questions(item: ListItem) -> tuple[NativeQuestion, ...]:
-    """Return the waiting questions of nate that are not in item.questions and not on a change."""
+    """Return the waiting questions from New item. item.questions and the changes hold the others."""
     conversation, origin = item.conversation, item.native_question
-    if conversation is None or not item.question_registration or not isinstance(origin, NativeQuestionItem):
+    if conversation is None or not item.question_registration or not (
+            isinstance(origin, NativeQuestionItem) and origin.kind is QuestionItemKind.FROM_NATE):
         return ()
     asks = [message for message in conversation.messages
             if message.action is list_exchange.ConversationAction.ASK and message.sender == list_exchange.Nate.USER
@@ -7427,7 +7429,7 @@ def waiting_native_questions(item: ListItem) -> tuple[NativeQuestion, ...]:
     return tuple(NativeQuestion(
         question_record.Question(shown if number == 1 else f"{shown}-{number}",
                                  ask.time.isoformat() if isinstance(ask.time, datetime) else "", ask.words),
-        owner, key, ask.source_slot) for number, ask in enumerate(asks, 1) if ask.id in waiting)
+        owner, key) for number, ask in enumerate(asks, 1) if ask.id in waiting)
 
 
 def _question_receipts(keeper_folder: Path) -> Path:
@@ -7627,28 +7629,23 @@ def _at_work(identity: staff.StaffId, members: staff.StaffSnapshot) -> bool:
     return member is not None and not isinstance(member.exited, staff.Exited) and member in staff.active(members, member.kind)
 
 
-def _other_question_key(item: ListItem, question_id: str) -> tuple[str, str] | None:
-    """Find a waiting question that change_page.py answers with no reply code: on a change, or on a question of staff."""
+def _change_of_question(item: ListItem, question_id: str) -> str | None:
+    """Return the key of the change that holds this waiting question."""
     from scripts.production import item_changes
     if any(question.question_id == question_id for question in item.questions):
         return None
-    return next(((key, question.question_id) for key, question in item_changes.open_questions(item)
-                 if question.question_id == question_id),
-                next(((native.key, native.source_slot) for native in waiting_native_questions(item)
-                      if native.question.question_id == question_id and not native.needs_reply_code), None))
+    return next((key for key, question in item_changes.open_questions(item) if question.question_id == question_id), None)
 
 
 def _answer_refusal(item: ListItem, question_id: str, reason: str) -> str:
     """Name the command that works for each question that waits on the item."""
     from scripts.production import item_changes
-    natives = waiting_native_questions(item)
-    coded = next((native for native in natives if native.needs_reply_code
-                  and (native.question.question_id == question_id or not open_question_ids(item))), None)
+    coded = next((native for native in waiting_native_questions(item)
+                  if native.question.question_id == question_id or not open_question_ids(item)), None)
     if coded is not None:
         return ("This question came from New item, and its answer needs a reply code. "
                 + f"Run this command. It sends the answer command to the owner of the question:\n{coded.resend_command()}")
     others = [question.question_id for _, question in item_changes.open_questions(item)]
-    others += [native.question.question_id for native in natives if not native.needs_reply_code]
     if any(question.question_id == question_id for question in item.questions) or not others:
         return reason
     return "Unknown question. Use " + " or ".join(
@@ -7803,14 +7800,12 @@ def _send_question_orders(orders: Iterable[QuestionOrder], receipts: Path, membe
 def _item_question_order(item: ListItem, waiting: question_record.Question | NativeQuestion, reminder: QuestionReminder,
                          keeper: staff.StaffId) -> QuestionOrder:
     place, producer = f"List item {item.number}", item.producer or keeper
-    if isinstance(waiting, NativeQuestion) and waiting.needs_reply_code:
+    if isinstance(waiting, NativeQuestion):
         return QuestionOrder(item.id, place, waiting.question, reminder, waiting.owner, producer,
                              waiting.resend_command(), waiting.key)
-    question = waiting.question if isinstance(waiting, NativeQuestion) else waiting
-    owner = waiting.owner if isinstance(waiting, NativeQuestion) else _question_owner(item, question, keeper)
-    return QuestionOrder(item.id, place, question, reminder, owner, producer,
+    return QuestionOrder(item.id, place, waiting, reminder, _question_owner(item, waiting, keeper), producer,
                          f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer {item.id} "
-                         + f"--keeper {keeper} --question {question.question_id} --text '<your answer>'")
+                         + f"--keeper {keeper} --question {waiting.question_id} --text '<your answer>'")
 
 
 def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
@@ -15165,9 +15160,9 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             answerer = _QuestionAnswerer(caller, answer_keeper)
             text = new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item), keeper=keeper)
             item = list_records.load(keeper, identity)
-            if (key := _other_question_key(item, question)) is not None:
+            if (change := _change_of_question(item, question)) is not None:
                 answer_change = cast(Callable[[list[str]], int], import_module("scripts.review_links.change_page").main)
-                return answer_change(["answer-question", "--item", key[0], "--question", key[1], "--text", text])
+                return answer_change(["answer-question", "--item", change, "--question", question, "--text", text])
             if item.conversation is not None:
                 prior = next((message for message in item.conversation.messages
                               if message.request == f"reply/{question}"), None)

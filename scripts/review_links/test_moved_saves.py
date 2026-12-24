@@ -6,6 +6,7 @@ import io
 import json
 import os
 import threading
+import zlib
 from collections import Counter
 from collections.abc import Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -1778,6 +1779,12 @@ class MovedSaveTests(ReviewLinksServerFixture):
             self.assertEqual([recipient for recipient, _ in sent], [waiting.owner, other])
             self.assertIn(f"new_item.py resend-reply {saved.key}\n", sent[1][1])
             self.assertNotIn(saved.reply_token, sent[1][1])
+            self.assertTrue(shown_late())
+            # A row saved before the version that names the waiting questions is made again.
+            entry, = store.folder().parent.glob(f".*-projection/{identity}.json.z")
+            row = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+            del cast(dict[str, str], row["studio_fields"])["waiting_question_ids"]
+            _ = entry.write_bytes(zlib.compress(json.dumps({**row, "version": 11}).encode()))
             self.assertTrue(shown_late())
             self.assertTrue(review_submissions.answer(saved.key, "The model line was hidden.", saved.reply_token))
             self.assertEqual(the_list.waiting_native_questions(list_records.load(keeper, identity)), ())
