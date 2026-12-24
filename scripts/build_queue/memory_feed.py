@@ -103,7 +103,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.release_waiter import local_release_waiter
 from scripts.lib.user_zone import user_zone
-from scripts.mac_test import claim_state, eligibility
+from scripts.mac_test import claim_state
 from scripts.review_links import console_theme, item_links, page_frame, review_link, setting_controls
 from scripts.review_links.console_paths import console_place_url
 from scripts.review_links import staff_names
@@ -6359,13 +6359,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     scalers = {target.name for target in providers if isinstance(target, target_config.ScalerTarget)}
     scalers.add(placement.SCALER_GATE_REASON_LABEL)
     places = local_machine_places(registry)
+    guests = {target.name for target in providers if target_config.is_gate_guest(target)}
     for running_row in work_rows:
         if "key" not in running_row:
             running_row["key"] = step_key(running_row)
         if shown_in_running_table(running_row):
             host_label = running_row.get("machine") or LOCAL_TARGET
-            place_target = MAC_TARGET if host_label == eligibility.MAC_LINUX_TARGET else host_label
-            if place := places.get(place_target):
+            if place := places.get(MAC_TARGET if host_label in guests else host_label):
                 running_row["machine_place"] = place
             if (running_row.get("kind") == "cloud" or running_row.get("scaler_run")
                     or any(name in scalers or is_box_target(name)

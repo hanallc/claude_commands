@@ -3749,7 +3749,8 @@ try {
           checkButtonEdges(scroll.after, 'After scrolling at 600 px');
           assert.ok(Math.abs(scroll.before.machine - scroll.after.machine - scroll.distance) <= 1);
 
-          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1200,deviceScaleFactor:1,mobile:false});
+          // The table moves with the cap only when the walk has space beside the table.
+          await call('Emulation.setDeviceMetricsOverride', {width:1800,height:1200,deviceScaleFactor:1,mobile:false});
           await call('Emulation.setEmulatedMedia', {features:[
             {name:'prefers-color-scheme',value:'dark'}, {name:'prefers-reduced-motion',value:'no-preference'},
           ]});
