@@ -1089,7 +1089,7 @@ class TheListTests(unittest.TestCase):
 
                 def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str,
                            sent: list[tuple[staff.StaffId, int]] = sent) -> None:
-                    self.assertTrue(urgent and once_key.endswith("-producer"))
+                    self.assertTrue(urgent and once_key.endswith(f"-producer:{recipient.id}"), once_key)
                     self.assertIn(", and it has no answer. ", text)
                     sent.append((recipient.id, minutes))
 
