@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 from scripts.berth import work_name
-from scripts.lib.fsync_test_support import disk_syncs_skipped
+from scripts.style.fixture_storage_test_support import fast_fixture_storage
 
 import io
 import json
@@ -659,7 +659,7 @@ class LedgerTestCase(WriterComparisonCase):
     def setUpClass(cls) -> None:
         super().setUpClass()
         # A busy disk can hold each sync for seconds, and no fixture must survive a power failure.
-        _ = cls.enterClassContext(disk_syncs_skipped())
+        _ = cls.enterClassContext(fast_fixture_storage())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         config = cls.template_repo.parent / "config"
         _ = write_config_fixture(config / "style_ledger.conf", "# whole: 1..\nwrite.lock_attempts=3\n")

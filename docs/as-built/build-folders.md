@@ -531,7 +531,8 @@ The sweep prints each line when it is made, so the journal time of each line is 
 The last line gives the seconds of each step: `sweep steps: judge X s, outputs X s, worktrees X s, sessions X s, copies X s, parts X s`.
 `OldUnitProofTests` proves the held name, the refused write and the stop signal in bubblewrap.
 In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Cargo locks, and checks the use of the whole output.
-Under the locks one walk checks the fingerprint and gives the part rule its newest mtime, then the part is removed.
+Before the locks one walk checks the fingerprint and gives the part rule its newest mtime, because these reads can take many seconds on a slow disk. An output in use gets no such read.
+Before the rule and again under the locks it reads the change times that the rule uses (`target_leftovers.member_times`). A difference keeps the part for the next run. Then the part is removed.
 The build log records each removal with the cause `leftover part`.
 `LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
 A finished build folder, an idle build folder, a kind 1 row and a kind 2 row are of the removal kind `build-output`.

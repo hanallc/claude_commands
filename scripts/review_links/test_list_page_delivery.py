@@ -504,12 +504,15 @@ class ListPageDeliveryTests(ListPageFixture):
             self.studio_review_check(r"""
  const detail=await openRow(row(2));
  detail.querySelector('[data-list-linked-card]').click();
- const overlay=dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
- const form=()=>recordDetails(overlay).querySelector('[data-studio-question-card] [data-review-form]');
+ const overlay=()=>dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
+ const form=()=>overlay() && recordDetails(overlay())?.querySelector('[data-studio-question-card] [data-review-form]');
  await until(form);
  const original=form(),words=original.elements.feedback;
  words.value='Does this layout fit on a phone?';words.dispatchEvent(new Event('input'));
  original.querySelector('[value="question"]').click();
+ await until(()=>!dialog.open);
+ await openRow(row(2));
+ recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
  await until(()=>form() && form()!==original);
  const status=form().querySelector('[data-send-status]');
  check(dialog.open && status.hidden,'The new form shows no delivery failure.');
@@ -1715,7 +1718,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     with patch.object(unrouted_alert, "message_outcome", return_value=question_outcome(outcome)) as send:
                         list_page.deliver(asked)
                     send.assert_called_once()
-                    self.assertEqual(send.call_args.args[0], f"session:{MORTY.current_session}")
+                    self.assertEqual(send.call_args.args[0], f"staff:{MORTY.id}")
 
                 edited = the_list.update(MORTY.id, item.id, {"title": "New title"}, source="morty")
                 target = change_page.list_question_target(Path(claimed.source.path), edited.id, edited.number,
@@ -1785,7 +1788,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const missing=snapshot.cloneNode(true);
  item(missing).remove();
  applyListSnapshot(missing);
- check(recordIsOpen(item(document)),'The refresh keeps the row until the server confirms its words.');
+ check(item(document) && recordIsOpen(item(document))===(action==='tell'),
+  'The refresh keeps the row until the server confirms its words.');
  const replacement=snapshot.cloneNode(true);
  item(replacement).dataset.detailRevision='replacement';
  if(readonly) item(replacement).querySelector('[data-feedback-form]').remove();
@@ -1839,6 +1843,58 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 """, add_item=False, reduced_motion=True, markup=markup)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_a_failed_status_read_leaves_no_error_after_the_delivery(self) -> None:
+        item = self.add("Check the totals", number=1)
+        source = self.add("Read the linked item", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                self.browser_action_sequence("const linked=" + json.dumps(linked) + r""";
+ if(linked){
+  refreshMarkup=listSnapshot();
+  recordDetails(row).querySelector('[data-list-linked-card]').click();
+ }
+ const card=()=>linked ? document.querySelector('[data-list-linked-overlay] [data-list-item]') : row;
+ const field=()=>recordDetails(card())?.querySelector('[data-feedback-form] textarea[name="words"]');
+ await waitForAction(()=>card() && field());
+ field().value='Keep the first total.';field().dispatchEvent(new Event('input'));
+ submit('tell',field().form);
+ const fields={};
+ for(const name of ['keeper','id','request','token']) fields[name]=requests.at(-1).get(name);
+ const saved={kind:'tell',fields,preview:{words:'Keep the first total.',recipients:['sdlc']},delivery:'again'};
+ readback=()=>({complete:true,words_retries:[saved]});
+ finishPost({words_receipt:true,delivery:'check'});await flush();
+ const error=()=>document.body.innerText.includes('The saved words status is unavailable.');
+ for(const read of [1,2]){
+  await waitForAction(()=>wordsStatusRequests.length===read);
+  finishWordsStatus(null);await flush();
+  check(!error() && recordDetails(card()).innerText.includes('The sender has not confirmed delivery.'),
+   'The page reads the status again and shows no error for read '+read+'.');
+ }
+ submit('tell',field().form);
+ finishPost({words_receipt:true,words_delivery:'pending',delivery:'again'});
+ await waitForAction(()=>wordsStatusRequests.length===3);
+ finishWordsStatus(null);await flush();
+ check(!error(),'A saved Retry shows no error of its status read.');
+ submit('tell',field().form);
+ finishPost({reason:'The server refused the Retry.'});await flush();
+ check(card().innerText.includes('The server refused the Retry.'),'A refused Retry shows its error.');
+ readback=()=>({complete:true,words_retries:[]});
+ await waitForAction(()=>!field().value);
+ check(!error(),'The card shows no error after the delivery.');
+ if(linked) document.querySelector('[data-list-review-dialog]').close();
+ else row.querySelector('.list-toggle').click();
+ await flush();
+ check(!error(),'The List shows no error after the card closes.');
+ if(linked){
+  const first=document.querySelector('[data-list] [data-number="1"]');
+  first.querySelector('.list-toggle').click();
+  await waitForAction(()=>recordDetails(first).querySelector('[data-feedback-form]'));
+  check(!error(),'The item in the List shows no error.');
+ }
+""", add_item=False, reduced_motion=True, open_number=2 if linked else 1)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_shows_saved_actions_and_refreshes_until_delivery_ends(self) -> None:
         item = self.add("Own actions", number=1)
         self.check_studio_saved_actions(item)
@@ -1856,8 +1912,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def check_studio_saved_actions(self, item: list_records.ListItem) -> None:
         steps = r'''
- const view=document.querySelector('[data-record-inline-view]');
- const detail=()=>view.querySelector('[data-record-inline-detail]');
+ const detail=()=>document.querySelector('[data-record-inline-view] [data-record-inline-detail]');
  const list=()=>document.querySelector('[data-list]');
  const refresh=async()=>{
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
@@ -1883,6 +1938,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const result={item_state:'Working',unread:'false',detail_revision:'saved',delivery_pending:true,delivery:'fixture-delivery'};
  if(!ask) result.detail_html=body(savedBody);
  finishPost(result);await flush();
+ if(ask) await openItem();
  check(detail().textContent.includes(savedBody),'The confirmed save appears immediately.');
  const shown=list(),reads=pageReads;
  refreshMarkup=fresh('during','Delivery in progress.');

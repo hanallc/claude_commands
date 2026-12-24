@@ -11319,8 +11319,11 @@ def _staff_delivery_owner(options: Options, membership: staff.StaffSnapshot
     if not isinstance(row, staff.StaffRow):
         return NoStaffRecipient()
     ownership = staff.resolve_owner(membership, row.id)
+    if is_test_kind(row.kind):
+        return ownership
     # A live row names its old session while a switch fences it. Keep the message for the new session.
-    return ownership if is_test_kind(row.kind) or isinstance(ownership, staff.OwnerFenced) else NoStaffRecipient()
+    # A refusal here goes back to the page as a failed send. The user's words use the ordinary route.
+    return ownership if isinstance(ownership, staff.OwnerFenced) and not ordinary_review(options) else NoStaffRecipient()
 
 
 def _resolve_owner_route(owner: staff.StaffOwner, scope: RecipientResolutionScope,
