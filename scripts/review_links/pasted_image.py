@@ -1,20 +1,21 @@
 """Paste an image into a console words box.
 
-The box shows only the typed words and a thumbnail for each image. The box value still ends with one
-"Image: <path>" line for each image, so each send button and each saved draft takes the image with the words.
+The box shows local thumbnails. The server stores each picture after the paste, so a draft keeps its path.
+The outbox sends a picture that has no path yet after the words.
 """
 from __future__ import annotations
 
 import json
 
+from scripts.lib import conf
 from scripts.review_links import new_item_dialog
 
 PATH = "/console/pasted-image"
+PICTURE_PATH = "/console/save-picture"
 ATTRIBUTE = "data-paste-image"
 LINE_PREFIX = "Image: "
 
 STYLE = "<style>" + new_item_dialog.PASTE_IMAGE_PREVIEW_STYLE + """
-[data-paste-sending]{display:none!important}
 .paste-image-previews{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .paste-image-previews[hidden]{display:none}
 .paste-image-preview[data-upload=failed]{outline:2px solid var(--error,#ef7372)}
@@ -36,6 +37,9 @@ const shown = new Set();
 // The box keeps its image paths here, out of the words that it shows (List 2553).
 // Its value is the shown words and one image line for each path, so the page code reads and writes both.
 const images = new WeakMap();
+const pictureOnly = PREFIX.trimEnd();
+// Keep the submitted value until the form compares it with the draft or the user edits the box.
+const sentPictureOnly = new WeakSet();
 const marked = box => box instanceof HTMLTextAreaElement && box.hasAttribute('__ATTRIBUTE__');
 const nativeValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
 function imageLine(line) {
@@ -51,16 +55,21 @@ function storeValue(box, text) {
  images.set(box, paths);
  // The image lines end the value, so the words lose the line break before them.
  const words = lines.filter(line => !imageLine(line)).join('\n');
- nativeValue.set.call(box, paths.length ? words.replace(/\n+$/, '') : words);
+ nativeValue.set.call(box, paths.length ? words.replace(/\n+$/, '') : words === pictureOnly ? '' : words);
 }
 Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
  configurable: true, enumerable: nativeValue.enumerable,
  get() {
   const words = nativeValue.get.call(this);
-  return marked(this) ? withImages(words, images.get(this) || []) : words;
+  if (!marked(this)) return words;
+  const value = withImages(words, images.get(this) || []);
+  if (!value.trim() && (sentPictureOnly.has(this) || parts.get(this)?.previews.querySelector('[data-upload=pending]')))
+   return pictureOnly;
+  return value;
  },
  set(text) {
   if (!marked(this)) { nativeValue.set.call(this, text); return; }
+  sentPictureOnly.delete(this);
   if (text === '') {
    for (const tile of unsaved(this)) uploads.get(tile).discard();
   }
@@ -68,7 +77,6 @@ Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
   preview(this);
  },
 });
-// Keep the submitter so the normal form handler sends the same action after the upload.
 const uploads = new WeakMap();
 function unsaved(box) {
  const found = parts.get(box);
@@ -77,30 +85,38 @@ function unsaved(box) {
 }
 document.hasUnresolvedImagePaste = box => box ? unsaved(box).length > 0 :
  [...document.querySelectorAll(BOX)].some(field => unsaved(field).length);
-window.deferPasteSend = (form, send) => {
- const tiles = [...form.querySelectorAll('[data-upload]')].filter(tile => uploads.has(tile));
- if (!tiles.length) return false;
- const card = form.closest('[data-list-item]') || form;
- if (card.hasAttribute('data-paste-sending') || tiles.some(tile => tile.dataset.upload === 'failed')) return true;
- card.setAttribute('data-paste-sending', '');
- Promise.all(tiles.map(tile => uploads.get(tile).saved)).then(() => {
-  card.removeAttribute('data-paste-sending');
-  if (form.isConnected && !window.deferPasteSend(form, send)) send();
- });
- return true;
+// The selection holds the files, so an upload that ends before the send does not lose one.
+window.selectPastedPictures = box => {
+ const selected = unsaved(box).map(tile => uploads.get(tile));
+ if (!selected.length) return;
+ return () => {
+  const onlyPicture = !nativeValue.get.call(box).trim() && box.value.startsWith(pictureOnly);
+  const pictures = selected.map(upload => upload.take()).filter(Boolean);
+  if (onlyPicture && !images.get(box)?.length) sentPictureOnly.add(box);
+  if (!pictures.length) return;
+  const restore = () => {
+   sentPictureOnly.delete(box);
+   addPreviews(partsOf(box), pictures);
+  };
+  return {rows: saveOutbox.describe(pictures, LIMIT), pictures, restore};
+ };
 };
-document.addEventListener('submit', event => {
- const form = event.target, button = event.submitter;
- if (!window.deferPasteSend(form, () => {
-  if (!button || button.form === form) form.requestSubmit(button);
- })) return;
- event.preventDefault();
- event.stopImmediatePropagation();
-}, true);
+window.stagePastedPictures = (id, selection) => {
+ const batch = selection?.();
+ if (batch) saveOutbox.stage(id, batch.rows, batch.pictures, batch.restore);
+};
+// Review and Images submit one feedback field synchronously.
+window.takePastedPictures = body => {
+ const event = window.event;
+ if (event?.type !== 'submit') return;
+ const box = event.target.elements?.feedback;
+ if (marked(box) && new URLSearchParams(body).get('feedback') === box.value)
+  return window.selectPastedPictures(box)?.();
+};
 // A form read takes the box value with its image lines.
 document.addEventListener('formdata', event => {
  for (const box of event.target.querySelectorAll('textarea[__ATTRIBUTE__][name]'))
-  if (!box.disabled && images.get(box)?.length) event.formData.set(box.name, box.value);
+  if (!box.disabled && box.value !== nativeValue.get.call(box)) event.formData.set(box.name, box.value);
 }, true);
 // A box that the server drew with image lines shows only its words.
 function adopt(root) {
@@ -205,25 +221,39 @@ function imageTile(url, discard, readOnly = false) {
  preview.append(remove);
  return preview;
 }
-function deleteImage(box, name) {
- images.set(box, (images.get(box) || []).filter(path => NAME.exec(path)?.[1] !== name));
+function setImages(box, paths) {
+ images.set(box, paths);
  box.dispatchEvent(new Event('input', {bubbles: true}));
- box.focus();
 }
-// A page can clear a box without an input event after a send, so the previews follow the box while they show.
-setInterval(() => { for (const box of shown) box.isConnected ? preview(box) : shown.delete(box); }, 1000);
-function insert(box, path) {
- images.set(box, [...(images.get(box) || []), path]);
- box.dispatchEvent(new Event('input', {bubbles: true}));
+function deleteImage(box, name) {
+ setImages(box, (images.get(box) || []).filter(path => NAME.exec(path)?.[1] !== name));
+ box.focus();
 }
 function readImage(file) {
  return new Promise((resolve, reject) => {
   const reader = new FileReader();
   reader.addEventListener('load', () => resolve(reader.result.split(',', 2)[1]));
-  reader.addEventListener('error', () => reject(new Error('Could not read the pasted image.')));
+  reader.addEventListener('error', () => reject(reader.error));
   reader.readAsDataURL(file);
  });
 }
+// Return the saved path. A refused picture stays in the box, and Send gives it to the outbox.
+async function uploadImage(file, signal) {
+ let body;
+ try { body = JSON.stringify({media_type: file.type, base64_data: await readImage(file)}); } catch { return ''; }
+ while (!signal.aborted) {
+  try {
+   const response = await fetch(PATH, {method: 'POST', signal, headers: {'Content-Type': 'application/json'}, body});
+   if (response.ok) return (await response.json()).path;
+   if (response.status < 500) return '';
+  } catch {}
+  if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 5000));
+ }
+ return '';
+}
+// A page can clear a box without an input event after a send, so the previews follow the box while they show.
+setInterval(() => { for (const box of shown) box.isConnected ? preview(box) : shown.delete(box); }, 1000);
+document.addEventListener('input', event => sentPictureOnly.delete(event.target), true);
 document.addEventListener('input', event => {
  const box = event.target.closest?.('textarea[__ATTRIBUTE__]');
  if (box) preview(box);
@@ -233,83 +263,59 @@ function imageRefusal(file) {
  if (!file.size || file.size > LIMIT) return `Paste an image of at most ${LIMIT} bytes.`;
  return '';
 }
-function uploadImage(found, file, before) {
+// Upload in the paste order, so the saved lines keep that order.
+function addPreviews(found, files) {
+ let before;
+ for (const file of files) before = addPreview(found, file, before);
+}
+function addPreview(found, file, before) {
  const {previews, status, errors} = found;
  const refusal = imageRefusal(file);
  const url = refusal ? '' : URL.createObjectURL(file);
+ const tile = refusal ? document.createElement('div') : imageTile(url, discard);
  const controller = new AbortController();
- const {signal} = controller;
- function discard(cancel = true) {
+ let path = '';
+ function discard(event) {
   if (!uploads.delete(tile)) return;
-  if (cancel) controller.abort();
+  controller.abort();
   if (url) URL.revokeObjectURL(url);
   tile.remove();
   previews.hidden = !previews.childElementCount;
-  updateStatus();
- }
- function updateStatus() {
-  status.textContent = errors.firstElementChild?.dataset.reason ||
-   (previews.querySelector('[data-upload=pending]') ? 'Saving the image…' : '');
- }
- const tile = refusal ? document.createElement('div') : imageTile(url, discard);
- const note = document.createElement('span');
- note.setAttribute('role', 'status');
- tile.append(note);
- function failed(reason) {
-  tile.dataset.upload = 'failed';
-  tile.classList.add('paste-image-error');
-  note.textContent = refusal ? file.name : file.name + ': ' + reason;
-  if (!refusal) {
-   const retry = document.createElement('button');
-   retry.type = 'button';
-   retry.textContent = 'Retry';
-   retry.addEventListener('click', () => {
-    discard();
-    uploadImage(found, file);
-    found.box.focus();
-   });
-   tile.append(retry);
-  }
-  const remove = tile.querySelector('.paste-image-remove') || document.createElement('button');
-  remove.type = 'button';
-  remove.textContent = 'Delete image';
-  remove.className = '';
-  if (refusal) remove.addEventListener('click', discard);
-  tile.append(remove);
-  updateStatus();
- }
- async function save() {
-  await before;
-  if (signal.aborted) return;
-  try {
-   const data = await readImage(file);
-   signal.throwIfAborted();
-   const response = await fetch(PATH, {method: 'POST', signal, headers: {'Content-Type': 'application/json'},
-                                       body: JSON.stringify({media_type: file.type, base64_data: data})});
-   const reply = await response.json().catch(() => null);
-   if (signal.aborted) return;
-   if (!response.ok || typeof reply?.path !== 'string') throw new Error(reply?.error || 'The image was not saved.');
-   discard(false);
-   insert(found.box, reply.path);
-  } catch (error) {
-   if (!signal.aborted) failed(error.message || 'The image was not saved.');
-  } finally {
-   if (!document.querySelector('[data-upload=pending]')) document.dispatchEvent(new Event('paste-image-idle'));
-  }
+  status.textContent = errors.firstElementChild?.dataset.reason || '';
+  if (event) found.box.dispatchEvent(new Event('input', {bubbles: true}));
  }
  if (refusal) {
+  tile.dataset.upload = 'failed';
   tile.dataset.reason = refusal;
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.textContent = 'Delete image';
+  remove.addEventListener('click', discard);
+  tile.append(file.name, remove);
   errors.append(tile);
-  failed(refusal);
+  status.textContent = errors.firstElementChild.dataset.reason;
  } else {
   tile.dataset.upload = 'pending';
   previews.append(tile);
   previews.hidden = false;
-  updateStatus();
  }
- const saved = refusal ? before : save();
- uploads.set(tile, {saved, discard});
- return saved;
+ function take() {
+  if (uploads.has(tile)) { discard(); return file; }
+  const paths = images.get(found.box) || [];
+  if (!path || !paths.includes(path)) return;
+  setImages(found.box, paths.filter(other => other !== path));
+  return file;
+ }
+ async function save() {
+  await before;
+  const saved = await uploadImage(file, controller.signal);
+  if (!saved || !uploads.has(tile)) return;
+  path = saved;
+  discard();
+  setImages(found.box, [...(images.get(found.box) || []), path]);
+ }
+ uploads.set(tile, {discard, take});
+ return refusal ? before : save();
 }
 document.addEventListener('paste', event => {
  const box = event.target.closest?.(BOX);
@@ -318,23 +324,23 @@ document.addEventListener('paste', event => {
  if (!files.length) return;
  event.preventDefault();
  const found = partsOf(box);
- let previous;
- for (const file of files) previous = uploadImage(found, file, previous);
+ addPreviews(found, files);
+ box.dispatchEvent(new Event('input', {bubbles: true}));
 });
 })();</script>"""
 
 
-def assets() -> str:
+def assets(config: conf.ConfigRead | None = None) -> str:
     """Return the style and the shared paste script for a console page."""
-    limits = new_item_dialog.read_new_item_limits()
+    limits = new_item_dialog.read_new_item_limits(config)
     settings = {"path": PATH, "prefix": LINE_PREFIX, "imageBytes": limits.image_bytes,
                 "types": list(new_item_dialog.IMAGE_FORMATS)}
     script = _SCRIPT.replace("__SETTINGS__", json.dumps(settings)).replace("__ATTRIBUTE__", ATTRIBUTE)
     return STYLE + script
 
 
-def with_assets(content: bytes) -> bytes:
+def with_assets(content: bytes, config: conf.ConfigRead | None = None) -> bytes:
     """Add the paste style and script to one served console document."""
     if b"window.pasteImageReady" in content or b"</head>" not in content:
         return content
-    return content.replace(b"</head>", assets().encode() + b"</head>", 1)
+    return content.replace(b"</head>", assets(config).encode() + b"</head>", 1)

@@ -6,7 +6,10 @@ from typing import override
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from scripts.review_links import page_frame, review_save_bug, serve
+from scripts.review_links import (
+    accounts_page, alerts_page, change_browser, for_you_page, images, list_page, new_item_dialog, page_frame,
+    pause_actions, review_page, review_save_bug, serve, settings_page, settings_zone,
+)
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 
 ATTEMPT = "0123456789abcdef0123456789abcdef"
@@ -27,6 +30,17 @@ class PageSaveReportTests(ReviewLinksServerFixture):
     def report_post(self, body: bytes, headers: dict[str, str] | None = None) -> tuple[int, dict[str, object]]:
         status, _, reply = self.held_http("POST", page_frame.PAGE_SAVE_REPORT_PATH, body, headers={**FORM, **(headers or {})})
         return status, reply
+
+    def test_stored_calls_have_no_failure_banner_or_report_queue(self) -> None:
+        for script in (page_frame.PAGE_SAVE_SCRIPT, page_frame.HELD_SEND_SCRIPT, page_frame.SAVE_TIMEOUT_SCRIPT,
+                       list_page.SCRIPT, list_page.WORK_SCRIPT, review_page.SCRIPT, review_page.REVIEW_CARD_SCRIPT,
+                       change_browser.SCRIPT, for_you_page.STOPS_SCRIPT, new_item_dialog.SCRIPT, images.SCRIPT,
+                       settings_page.SCRIPT, settings_page.THEME_SCRIPT, settings_zone.SCRIPT, settings_page.SETTING_REQUEST,
+                       settings_page.STUDIO_CLOSED_SCRIPT, alerts_page.SCRIPT, accounts_page.SCRIPT, pause_actions.SCRIPT):
+            for text in ("Not saved", "No answer in ", "console-page-save-reports"):
+                # The row of a scheduled account move has this text one time. The repair of List 6217 removes this permit.
+                expected = int(script is accounts_page.SCRIPT and text == "Not saved")
+                self.assertEqual(script.count(text), expected, text)
 
     def test_a_failed_save_goes_to_the_save_faults_duty_and_returns_the_notice(self) -> None:
         notice: review_save_bug.SaveNotice = {"save_fault": "Save failed at 08:00; sent to receiver", "alert_pending": False}

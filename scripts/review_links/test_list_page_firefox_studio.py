@@ -10,7 +10,7 @@ import unittest
 from datetime import timedelta
 from unittest.mock import patch
 from urllib.parse import urlencode
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import repeat_rule, staff, the_list
 from scripts.review_links import list_page
@@ -22,6 +22,34 @@ from scripts.review_links.list_page_test_support import (
 
 
 class ListPageFirefoxTests(ListPageFixture):
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_after_line_clears_on_unlink_and_start(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = self.enterContext(patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()))
+        for number, target in ((2, 1), (4, 3)):
+            before = self.add(f"Prepare the notes {target}", number=target, item_type=list_records.ItemType.BUG)
+            item = self.add(f"Check the notes {number}", number=number, item_type=list_records.ItemType.BUG)
+            _ = the_list.wait_after(MORTY.id, item.id, (before.number,), "", source="runner")
+        self.check_list_browser_actions(r"""
+ const line=item=>item.querySelector('.list-row [data-list-readiness]:not([hidden])')?.textContent;
+ check(row().dataset.state==='Queued' && line(row())==='After item 1','The queued row shows its wait.');
+ recordDetails(row()).querySelector('[data-sequence] [data-unlink-item="1"]').click();
+ await wait(()=>line(row())==='Ready' && !document.querySelector('[data-send-undo]'));
+ check(row().dataset.state==='Queued','Removing the last link keeps the item queued.');
+ const other=()=>document.querySelector('[data-list-item][data-number="4"]');
+ other().querySelector('.list-toggle').click();
+ const start=()=>recordDetails(other()).querySelector('[value="work-on-now"]');
+ await wait(start);
+ check(line(other())==='After item 3','The other item still waits.');
+ start().click();
+ await wait(()=>other().dataset.state==='Working');
+ check(!line(other()),'Work on now hides the line even when the link stays.');
+""", open_number=2, undo_seconds=1, remove_undo_seconds=1)
+        unlinked = list_records.load(MORTY.id, "L2")
+        self.assertEqual((unlinked.state, the_list.after_numbers(unlinked)), (list_records.ItemState.QUEUED, ()))
+        started = list_records.load(MORTY.id, "L4")
+        self.assertEqual((started.state, the_list.after_numbers(started)), (list_records.ItemState.WORKING, (3,)))
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_unlinks_an_item_and_can_undo(self) -> None:
         before = self.add("Check the first result", number=325)
@@ -47,7 +75,7 @@ class ListPageFirefoxTests(ListPageFixture):
  const posts=[],earlyReleases=[];
  const request=window.fetch;
  window.fetch=(path,options)=>{
-  if(options?.body?.get?.('action')==='sequence-unlink') posts.push(options);
+  if(new URLSearchParams(options?.body).get('action')==='sequence-unlink') posts.push(options);
   if(String(path).startsWith('/send-hold/') && String(path).endsWith('/send')) earlyReleases.push(path);
   return request(path,options);
  };
@@ -58,7 +86,7 @@ class ListPageFirefoxTests(ListPageFixture):
  await wait(notice);
  check(notice().textContent==='Unlinked #667. 5 seconds left.Undo' && notice().getAnimations()[0].effect.getTiming().duration===5000 &&
   notice().parentElement.hasAttribute('data-send-undo-stack'),'Undo uses the shared five-second notice.');
- check(posts.length===1 && posts[0].headers.get('X-Undo-Hold')==='1','The page sends the hold at once.');
+ check(posts.length===1 && new Headers(posts[0].headers).get('X-Undo-Hold')==='1','The page sends the hold at once.');
  check((await detail(325)).querySelector('[data-sequence-number="667"]').hidden,
   'Another member shows the held unlink.');
  check((await detail(725)).querySelector('[data-sequence-number="667"]').hidden,
@@ -74,7 +102,7 @@ class ListPageFirefoxTests(ListPageFixture):
  check(earlyReleases.length===0 && (await detail(725)).querySelector('[data-sequence-number="667"]').hidden,
   'Closing the page leaves the timed server hold in place.');
  await wait(()=>!button() && !notice());
- check(posts.length===2 && JSON.parse(posts[1].body.get('words'))[0]===667 && heading()==='STEP 2',
+ check(posts.length===2 && JSON.parse(new URLSearchParams(posts[1].body).get('words'))[0]===667 && heading()==='STEP 2',
   'The server saves the removal once and the page keeps the new heading.');
  check(!(await detail(325)).querySelector('[data-sequence-number="667"]'),
   'The saved unlink is visible from another member.');
@@ -245,12 +273,13 @@ class ListPageFirefoxTests(ListPageFixture):
  let post,finishPost,failSnapshot,reads=0,posts=0;
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
+  if(confirmsSave(url)) return Promise.resolve(Response.json({}));
   if(options?.method==='POST'){
    posts++;
-   post=options.body;
-   return new Promise((resolve,reject)=>{
-    finishPost=()=>lostReply ? reject(new Error('The Remove reply was lost.')) :
-     resolve(Response.json({state:'saved',delivery_pending:false,detail_unavailable:true}));
+   post=new URLSearchParams(options.body);
+   return new Promise(resolve=>{
+    finishPost=()=>resolve(lostReply ? saveResultMissing() :
+     Response.json({state:'saved',delivery_pending:false,detail_unavailable:true}));
    });
   }
   const query=new URL(url,location.href).searchParams;

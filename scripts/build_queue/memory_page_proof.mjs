@@ -1216,6 +1216,8 @@ try {
     kill_number:2};
   let killPost;
   let killPostReply;
+  let killRequest;
+  const incompleteReply = Symbol('incomplete reply');
   let killResults = [];
   let retainedKillResults = [];
   let killReadReferences = new Set();
@@ -1234,7 +1236,9 @@ try {
   let queueUndoSeconds = 5;
   let queueRefusal = null;
   const accessDelays = [];
+  let lostMoveId = null;
   let loseMoveReply = false;
+  let moveHold = null;
   const moveReplies = new Map();
   let unnamedPlace = -1;
   let confirmedQueueLine = null;
@@ -1282,6 +1286,11 @@ try {
       }
       return;
     }
+    if (req.method === 'POST' && req.url.startsWith('/send-hold/') && req.url.endsWith('/confirm')) {
+      // The page confirms each final reply. This request is not a Kill result.
+      res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
+      return;
+    }
     if (laneLimitsProof && req.method === 'POST' && req.url.startsWith('/send-hold/') && req.url.endsWith('/undo')) {
       const hold = req.url.split('/')[2];
       assert.ok(laneHolds.delete(hold));
@@ -1317,7 +1326,8 @@ try {
       };
       if (!queueFixture) return json(403, {});
       if (req.method === 'GET') {
-        const access = {token:'fixture-token', highlight_seconds:20, undo_seconds:queueUndoSeconds};
+        const access = {token:'fixture-token', highlight_seconds:20, undo_seconds:queueUndoSeconds,
+          reply_seconds:15, repeat_seconds:2};
         await accessDelays.shift();
         return json(200, access);
       }
@@ -1327,6 +1337,7 @@ try {
       const request = JSON.parse(body);
       queuePost = request;
       queuePostCount++;
+      await moveHold;
       const {revision, row_id, destination} = request;
       const rows = queueFixture.waiters;
       const ordered = rows.filter(row => row.move);
@@ -1340,7 +1351,10 @@ try {
         ? ['kind', 'move_request_id', 'request_id', 'revision', 'row_id', 'token']
         : ['destination', 'kind', 'request_id', 'revision', 'row_id', 'token']);
       if (queueRefusal && (!queueRefusal.row || queueRefusal.row === row_id)) {
-        return json(queueRefusal.status, {reason:queueRefusal.reason, line:line()});
+        const refusal = queueRefusal;
+        if (refusal.once) [queueRefusal, moveHold] = [null, refusal.hold];
+        refusal.requestId = request.request_id;
+        return json(refusal.status, {reason:refusal.reason, line:line()});
       }
       if (moveReplies.has(request.request_id)) return json(200, moveReplies.get(request.request_id));
       const previous = undoAnchors.get(request.move_request_id);
@@ -1367,7 +1381,10 @@ try {
       confirmedQueueLine = line();
       const reply = {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5};
       moveReplies.set(request.request_id, reply);
-      if (loseMoveReply) return res.end();
+      if (loseMoveReply) {
+        [loseMoveReply, lostMoveId] = [false, request.request_id];
+        return res.end();
+      }
       return json(200, reply);
     }
     if (killHoldSeconds && req.url.startsWith('/send-hold/')) {
@@ -1378,7 +1395,9 @@ try {
         return;
       }
       // The held Kill leaves after the Undo time; the page reads its answer here.
-      killPostReply = outcome => res.end(JSON.stringify(typeof outcome === 'string' ? {reason:outcome} : {result:outcome}));
+      res.setHeader('X-Send-Hold-Outcome','result');
+      killPostReply = outcome => res.end(outcome === incompleteReply ? '{'
+        : JSON.stringify(typeof outcome === 'string' ? {reason:outcome} : {result:outcome}));
       server.emit('kill-post');
       return;
     }
@@ -1396,14 +1415,19 @@ try {
         req.on('data', part => fields.push(part));
         req.on('end', () => {
           killPost = Object.fromEntries(new URLSearchParams(fields.join('')));
+          killRequest = req.headers['x-undo-request'];
           if (killHoldSeconds && req.headers['x-undo-hold'] === '1') {
             res.writeHead(202, {'X-Send-Hold':'held'})
               .end(JSON.stringify({hold:req.headers['x-undo-request'], seconds:killHoldSeconds}));
             return;
           }
           killPostReply = outcome => {
-            if (outcome instanceof Error) {
+            if (outcome === incompleteReply) {
               res.end('{');
+              return;
+            }
+            if (outcome instanceof Error) {
+              res.writeHead(409).end('{}');
               return;
             }
             if (typeof outcome === 'string') {
@@ -1562,7 +1586,6 @@ try {
         readPageState = async () => (await call('Runtime.evaluate', {returnByValue:true, expression:`({
           path:location.pathname,
           status:document.querySelector('#queue-status')?.textContent ?? null,
-          action:(button => button ? (button.hidden ? '' : button.textContent) : null)(document.querySelector('#queue-action')),
           handles:[...document.querySelectorAll('.queue-grip')].map(button => button.dataset.moveId),
           drag:typeof queueDrag === 'undefined' ? null : Boolean(queueDrag),
           moves:typeof queueMoves === 'undefined' ? null : queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
@@ -2537,6 +2560,19 @@ try {
                 await started;
                 return killPostReply;
               };
+              const repeatAfterIncompleteReply = async () => {
+                const again = new Promise(resolve => server.once('kill-post', resolve));
+                killPostReply(incompleteReply);
+                await again;
+                assert.deepEqual(await display(), pending, `${name} after an incomplete reply`);
+              };
+              const showKilled = async () => {
+                killPostReply(stoppingResult);
+                await evaluate('window.killSubmit');
+                killResults = [newRecord];
+                await read();
+                assert.deepEqual(await display(), [`Killed by you at ${killTime} · worker impl3 informed`, false, ''], name);
+              };
               if (row === 'C') killResults = [oldRecord];
               await read();
               if (row === 'U') {
@@ -2563,11 +2599,9 @@ try {
                 }
                 await new Promise(resolve => server.once('kill-post', resolve));
                 assert.deepEqual(await display(), pending, name);
-                killPostReply(stoppingResult);
-                await evaluate('window.killSubmit');
-                killResults = [newRecord];
-                await read();
-                assert.deepEqual(await display(), [`Killed by you at ${killTime} · worker impl3 informed`, false, ''], name);
+                // An incomplete result changes nothing on the page, and the page reads the result again.
+                await repeatAfterIncompleteReply();
+                await showKilled();
                 return;
               }
               if (retry) {
@@ -2579,7 +2613,7 @@ try {
                 assert.deepEqual(await display(), pending);
                 await read();
                 const readsBeforeLateReply = killReadCount;
-                firstReply(new Error('Fixture could not return a complete reply.'));
+                firstReply(new Error('The fixture refused the Kill with no reason.'));
                 await evaluate('window.killReplies[0]');
                 assert.deepEqual(await display(), pending);
                 assert.equal(killReadCount, readsBeforeLateReply);
@@ -2602,7 +2636,7 @@ try {
                 await submit();
                 if (column === '3') {
                   if (row === 'D') killResults = [newRecord];
-                  killPostReply(name === 'B3' ? new Error('Fixture could not return a complete reply.') : refusal);
+                  killPostReply(name === 'B3' ? new Error('The fixture refused the Kill with no reason.') : refusal);
                   await evaluate('window.killSubmit');
                   if (row === 'B') await evaluate('renderReading(latest)');
                   if (row === 'A') assert.deepEqual(await display(), failed, 'A3 before the failed GET');
@@ -2638,6 +2672,13 @@ try {
                 killPostReply(refusal);
                 await evaluate('window.killSubmit');
                 assert.deepEqual(await display(), pending, 'The saved Stopping record survives a late POST error.');
+              } else if (name === 'B2') {
+                // The page sends the same Kill again after an incomplete reply, so the server stops the run one time.
+                const [firstPost, firstRequest] = [killPost, killRequest];
+                await repeatAfterIncompleteReply();
+                assert.ok(firstRequest);
+                assert.deepEqual([killPost, killRequest], [firstPost, firstRequest]);
+                await showKilled();
               } else if (column === '2') {
                 killPostReply(stoppingResult);
                 await evaluate('window.killSubmit');
@@ -4097,7 +4138,7 @@ try {
           lifted:document.querySelector('.wrow.queue-lift .queue-grip')?.dataset.moveId,
           places:[...document.querySelectorAll('tr.wait td.place')].map(cell => cell.textContent),
           line:document.querySelector('#queue-status').textContent,
-          action:document.querySelector('#queue-action').hidden ? '' : document.querySelector('#queue-action').textContent,
+          action:document.querySelector('#queue-feedback button')?.textContent ?? '',
           messages:[...document.querySelectorAll('[data-send-undo] span')].map(node => node.textContent)
         })`);
         await evaluate("document.querySelector('#walk .queue-title').scrollIntoView({block:'center'}); true");
@@ -4213,16 +4254,13 @@ try {
         await undo('unit-board', 2);
         assert.deepEqual((await snapshot()).handles, units);
 
-        // The feed shows the accepted move before Retry gets its saved reply.
+        // The page repeats an accepted move with a lost reply, and gets its saved reply.
         loseMoveReply = true;
+        const lostPosts = queuePostCount;
         await keyMove('aws', ['ArrowUp', 'ArrowUp'], 5);
-        loseMoveReply = false;
-        const lostId = queuePost.request_id;
-        await evaluate('pageRefresh.refresh(true)');
-        assert.equal((await snapshot()).handles[0], 'aws');
-        assert.equal((await snapshot()).action, 'Retry');
-        await evaluate("document.querySelector('#queue-action').click(); queueSends");
-        assert.equal(queuePost.request_id, lostId);
+        assert.deepEqual([queuePostCount, queuePost.request_id], [lostPosts + 2, lostMoveId]);
+        const found = await snapshot();
+        assert.deepEqual([found.handles[0], found.line, found.action], ['aws', '', '']);
         await message('aws · test affected moved from 3 to 1');
         await undo('aws', 3);
         assert.deepEqual((await snapshot()).handles, units);
@@ -4253,19 +4291,30 @@ try {
 
         queueRefusal = {status:409, reason:'That step left the queue.'};
         const posts = queuePostCount;
-        await keyMove('typesafe', 'ArrowUp', 5);
-        assert.equal((await snapshot()).line, queueRefusal.reason);
-        assert.deepEqual((await snapshot()).messages, []);
-        queueRefusal = {status:503, reason:'The queue could not confirm the move.'};
         await keyMove('typesafe', 'ArrowUp', 5, true);
-        assert.equal(queuePostCount, posts + 2, 'A failed move must cancel its pending Undo.');
+        assert.equal(queuePostCount, posts + 1, 'A refused move must cancel its pending Undo.');
         assert.deepEqual((await snapshot()).handles, units);
         assert.equal((await snapshot()).line, queueRefusal.reason);
-        assert.equal((await snapshot()).action, 'Retry');
-        const failedId = queuePost.request_id;
-        queueRefusal = null;
-        await evaluate("document.querySelector('#queue-action').click(); queueSends");
-        assert.equal(queuePost.request_id, failedId);
+        assert.deepEqual((await snapshot()).messages, []);
+        // The stub holds the repeated request open, so the line does not change while the proof reads it.
+        const repeated = Promise.withResolvers();
+        const busyRefusal = {status:503, reason:'The queue is busy.', once:true, hold:repeated.promise};
+        queueRefusal = busyRefusal;
+        // The page sends the move again until the queue answers. Its Undo waits behind it.
+        const busyMove = keyMove('typesafe', 'ArrowUp', 5, true);
+        while (queuePostCount < posts + 2) await new Promise(resolve => setTimeout(resolve, 20));
+        const busy = await snapshot();
+        assert.deepEqual([busy.handles, busy.line, busy.action], [units, 'The queue could not confirm the move.', '']);
+        assert.equal(queuePost.request_id, busyRefusal.requestId);
+        moveHold = null;
+        repeated.resolve();
+        await busyMove;
+        assert.equal((await snapshot()).line, '');
+        assert.equal(queuePostCount, posts + 4, 'The refused move repeats one time, and its Undo follows.');
+        assert.deepEqual([queuePost.kind, queuePost.move_request_id], ['QueueUndoRequest', busyRefusal.requestId]);
+        assert.equal(confirmedQueueLine.members.at(-1).row_id, 'typesafe');
+        assert.deepEqual((await snapshot()).handles, units);
+        await keyMove('typesafe', 'ArrowUp', 5);
         await message('typesafe · test affected moved from 5 to 4');
         queueRefusal = {status:409, reason:'The old neighbor left the queue.'};
         await undo('typesafe', 5);
