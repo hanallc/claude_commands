@@ -3334,7 +3334,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     def check_go_reload(self, number: int, refusal: str) -> None:
         words = "Check the date too."
         item = self.add("Run the check", number=number)
-        ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Run it.",
+        ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id, what="Run it.",
                                why="It needs approval.", config=False, requester=MORTY.id, source="morty")
         started, release = threading.Event(), threading.Event()
         go_post, save_go = serve.ReviewLinksHandler.go_post, list_page.save_go
