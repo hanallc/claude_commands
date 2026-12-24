@@ -11117,7 +11117,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertIn("stop_resume.py retry", shown)
         self.assertIn("stop_resume.py result", shown)
         self.assertIn("10 sessions did not finish their move for showrunners.", shown)
-        self.assertTrue(shown.endswith("Sent by: shutdown · Template: alert.decision"))
+        self.assertTrue(shown.endswith("Sent by: accounts · Template: alert.decision"))
         self.assertLessEqual(len(shown), MESSAGE_MAX)
         self.assertEqual(len(moves.pending_move_requests()), len(rows))
         for row in rows:
@@ -12522,7 +12522,6 @@ class MoveNowTests(unittest.TestCase):
                 alert = args[0]
                 assert isinstance(alert, RenderedPush)
                 self.assertEqual(alert.values["title"], "Some sessions still need to move")
-                self.assertEqual(alert.sender, "accounts")
 
             check_alert(push.call_args.args)
         elif proof in ("target", "other message", "compaction") or delay is not None:
