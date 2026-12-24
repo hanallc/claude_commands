@@ -34,7 +34,7 @@ import threading
 import time
 import uuid
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
+from typing import TYPE_CHECKING, Callable, Protocol, cast, override
 
 from scripts.mac_test import command_capture
 from scripts.build_queue import admission_alerts
@@ -7982,8 +7982,7 @@ class AdmissionServer:
                 placement.ClaimHolderIdentity(self.host, record["pid"], record["proc_start"]),
                 session, record["remote_host"], record.get("instance_generation", "")))
             execution = (self._mac_claim_execution(shared, claim, record) if isinstance(shared, _MacHostReading)
-                         else self._observe_provider_execution(request, destination, claim.path,
-                                                               record, paths.platform, configuration))
+                         else self._observe_provider_execution(destination, record, configuration))
             executions.append((reference, execution))
         observed_at = shared.observed_at if isinstance(shared, _MacHostReading) else self.clock.now()
         evidence = (key, observed_at, generation, eligibility, tuple(adopted), tuple(cleanup),
@@ -8043,9 +8042,7 @@ class AdmissionServer:
             return placement.HostEvidenceUnavailable(key, started_at, str(error))
         return MacLinuxProbeEvidence(key, started_at, "", placement.AllowedHost(), route=route, probe_answered=True)
 
-    def _observe_provider_execution(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
-                                    claim_path: Path, record: RemoteJobClaim,
-                                    platform: Literal["linux", "macos"],
+    def _observe_provider_execution(self, destination: placement.PlacementDestination, record: RemoteJobClaim,
                                     config: conf.ConfigRead) -> execution_identity.ExecutionEvidence:
         """Read existing mirror process evidence without invoking provider cleanup."""
         from scripts.mac_test import eligibility, offload, claim_state
@@ -8054,17 +8051,11 @@ class AdmissionServer:
             raise command_capture.CaptureStopped
         if isinstance(eligibility.read_backoff(time.time(), destination.target), eligibility.ActiveBackoff):
             return execution_identity.ExecutionEvidenceUnavailable("provider retry backoff is active", self.clock.now())
-        if platform == "macos":
-            saved = claim_state.saved_mac_repository(record)
-            if not isinstance(saved, claim_state.MacMirrorIdentity):
-                return execution_identity.ExecutionEvidenceUnavailable("the claim has no saved Mac mirror", self.clock.now())
-            repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
-        else:
-            repository = self.repository_identities.identity(request.constraints.repository)
-            if not isinstance(repository, eligibility.KnownRepository):
-                return execution_identity.ExecutionEvidenceUnavailable("repository execution scope is unavailable", self.clock.now())
-        slot = claim_state.legacy_linux_claim_name(claim_path)[1] if platform == "linux" else 1
-        script = offload.mirror_selector_script(repository, destination.target, slot) + r'''
+        saved = claim_state.saved_mac_repository(record)
+        if not isinstance(saved, claim_state.MacMirrorIdentity):
+            return execution_identity.ExecutionEvidenceUnavailable("the claim has no saved Mac mirror", self.clock.now())
+        repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
+        script = offload.mirror_selector_script(repository, destination.target) + r'''
 placement_pids=$(select_leftovers) || exit 1
 for placement_pid in $placement_pids; do
     placement_start=$(ps -p "$placement_pid" -o lstart=) || continue
