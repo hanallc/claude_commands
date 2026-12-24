@@ -1965,7 +1965,7 @@ def apply_claim_activity(
             return True
         idle_release = (isinstance(activity, MacIdle) and claim_idle_expired(current, claim.path, config, now)
                         and ("remote_host" not in current or release_remote))
-    mirror_ended = never_started = False
+    mirror_ended = fence_missing = False
     if check_mirror:
         try:
             result = release_exact_claims(paths, current["pid"], claim_state.claim_identity(current), "",
@@ -1983,8 +1983,8 @@ def apply_claim_activity(
             check_mirror = False
         else:
             print_claim_release(result)
-            never_started = result.fence_missing
-            mirror_ended = not never_started
+            fence_missing = result.fence_missing
+            mirror_ended = not fence_missing
     if not check_mirror:
         if not idle_release:
             return True
@@ -2002,7 +2002,7 @@ def apply_claim_activity(
         quoted_host = "'" + current["remote_host"].replace("'", "'\"'\"'") + "'"
         remote_argument = f" --remote {quoted_host}"
     reason = ("the Mac restarted" if restarted else "the run left its mirror" if mirror_ended
-              else "its run ended and left nothing on the Mac" if never_started
+              else "its run ended and left nothing on the Mac" if fence_missing
               else f"nothing ran on the Mac for {config.claim_idle_minutes:g} minutes")
     text = (
         f'Your Mac claim "{current["what"]}" '
@@ -3107,6 +3107,7 @@ if actual != sys.argv[1]:
                     fence_missing = (isinstance(observed.result, offload_folder_record.LeftoversEnded)
                                      and lines == [identity_reply + machine_id, f"dispatch_start_missing={key}", *receipt])
                     # Without its fence no start can build, so a missing fence with no process in the mirror is settled.
+                    # The caller proves first that the owner ended or that its connection was lost.
                     settled = fence_missing or (isinstance(observed.result, offload_folder_record.LeftoversEnded) and lines == [
                         identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt])
                     if not settled:

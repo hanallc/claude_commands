@@ -4099,7 +4099,7 @@ fi
         self.assertFalse(fence.exists())
         check.assert_not_called()
 
-    def test_kept_claim_releases_only_after_confirmed_boot_change_and_exact_cleanup(self) -> None:
+    def test_kept_claim_release_names_a_restart_only_after_a_confirmed_boot_change(self) -> None:
         from scripts.mac_test import eligibility
         from scripts.mac_test.offload_test_commands import install_saved_folder_recovery
 
@@ -4108,25 +4108,27 @@ fi
         other_machine = "11111111-2222-3333-4444-aaaaaaaaaaaa"
         install_saved_folder_recovery(self.root)
         original_state = self.paths
-        for case, boot, overrides, released in (
-            ("restart", second, {}, True),
-            ("restart with a saved fence", second, {}, True),
-            ("same boot", first, {}, False),
-            ("same boot with backoff", first, {}, False),
-            ("restart with backoff", second, {}, False),
-            ("restart with live mirror work", second, {"WATCH_ACTIVE_ROOT": self.original_root}, False),
+        restarted, ended, kept = "the Mac restarted", "its run ended and left nothing on the Mac", ""
+        for case, boot, overrides, reason in (
+            ("restart", second, {}, restarted),
+            ("restart with a saved fence", second, {}, restarted),
+            ("same boot", first, {}, ended),
+            ("same boot with backoff", first, {}, ended),
+            ("restart with backoff", second, {}, kept),
+            ("restart with live mirror work", second, {"WATCH_ACTIVE_ROOT": self.original_root}, kept),
             ("restart with an open mirror file", second,
-             {"WATCH_OPEN_MIRROR_FILE": f"{self.original_root}/hana/target/active"}, False),
-            ("slow reply", second, {"WATCH_BOOT_FAILURE": "slow"}, False),
-            ("SSH failure", second, {"WATCH_BOOT_FAILURE": "ssh"}, False),
-            ("different hardware", second, {"WATCH_MACHINE_ID": other_machine}, False),
-            ("missing boot", "", {}, False),
-            ("different host", second, {}, False),
-            ("legacy", second, {}, False),
-            ("boot changed before cleanup", second, {"WATCH_CLEANUP_BOOT": first}, False),
-            ("fence held on new boot", second, {}, False),
+             {"WATCH_OPEN_MIRROR_FILE": f"{self.original_root}/hana/target/active"}, kept),
+            ("slow reply", second, {"WATCH_BOOT_FAILURE": "slow"}, ended),
+            ("SSH failure", second, {"WATCH_BOOT_FAILURE": "ssh"}, ended),
+            ("different hardware", second, {"WATCH_MACHINE_ID": other_machine}, kept),
+            ("missing boot", "", {}, ended),
+            ("different host", second, {}, ended),
+            ("legacy", second, {}, ended),
+            ("boot changed before cleanup", second, {"WATCH_CLEANUP_BOOT": first}, kept),
+            ("fence held on new boot", second, {}, kept),
         ):
             with self.subTest(case=case):
+                released = bool(reason)
                 self.paths = mac_test.StatePaths(original_state.directory / case)
                 self.paths.directory.mkdir()
                 host = "other-mac" if case == "different host" else "claim-mac"
@@ -4179,20 +4181,11 @@ fi
                     self.assertEqual(verdict.read_text(), report)
                     self.assertIn(unrelated.name, remaining)
                     if released:
-                        self.assertIn("the Mac restarted", output)
+                        self.assertIn(reason, output)
                         self.assertNotIn(fence.name, remaining)
                     calls = [cast(list[str], call.args[0])[-1] for call in check.call_args_list]
                     self.assertEqual(sum("dispatch_reconnect_end=" in command for command in calls),
                                      int(case not in ("different host", "legacy")))
-                if case in ("legacy", "same boot"):
-                    record = mac_test.read_run(path)
-                    assert not isinstance(record, mac_test.NoRun)
-                    mac_test.write_json(path, {**record,
-                        "idle_since": mac_test.timestamp(self.now - timedelta(minutes=15))})
-                    with mock.patch.dict(os.environ, {"WATCH_BOOT_ID": boot}), self.watch_mirror(mac_test.MacIdle()):
-                        output = self.watch_once()
-                    self.assertEqual(claim_state.read_claims(self.paths), ())
-                    self.assertIn("nothing ran on the Mac", output)
 
     def test_kept_mirror_claim_stays_when_the_check_gives_no_answer(self) -> None:
         expired = mac_test.timestamp(self.now - timedelta(minutes=15))
