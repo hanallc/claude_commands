@@ -1089,6 +1089,7 @@ The server retries the same request after `save.retry_seconds`, even after a res
 It skips items with saved results, so a later queue move stays in effect.
 If an attempt fails while its press file has this request, the server keeps the request and repeats it.
 A failure before the press file exists is a normal refusal.
+If the press file is damaged, the server also keeps and repeats the request. It changes nothing, and the producer gets the alert.
 A repeat of a complete press returns its saved results.
 A new request replaces the previous press.
 It keeps each Started result of the replaced press whose start notice still waits, so that the notice goes out. A repeat of a replaced request ends without changes.

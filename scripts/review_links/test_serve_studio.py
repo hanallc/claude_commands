@@ -904,7 +904,16 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 key = send_hold.new_hold_id()
                 headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: key,
                            "Content-Type": "application/x-www-form-urlencoded"}
-                with self.unavailable_signature(failures) as resume:
+                refused = threading.Event()
+                keep = serve.ReviewLinksHandler.keep_unproved
+
+                def record(handler: serve.ReviewLinksHandler, error: ValueError, *, seen: threading.Event = refused) -> bool:
+                    kept = keep(handler, error)
+                    if kept:
+                        seen.set()
+                    return kept
+
+                with self.unavailable_signature(failures) as resume, patch.object(serve.ReviewLinksHandler, "keep_unproved", record):
                     status, marker, reply = self.held_http("POST", studio_page.PAGE_PATH, body, headers=headers)
                     self.assertEqual((status, marker, reply.get("hold")), (202, "held", key), reply)
                     path = self.server.store_folder / send_hold.HOLD_FOLDER / f"{key}.json"
@@ -914,13 +923,16 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                     resume.set()
                     if case != "direct":
                         self.assertTrue(self.server.send_holds.send_now(key))
+                    if case == "wrong signature":
+                        self.assertTrue(refused.wait(TEST_HANG_GUARD_SECS), "The server did not check the signature.")
+                        self.assertNotIsInstance(self.server.send_holds.result(key, wait=0), send_hold.HeldResponse)
+                        kept = cast(send_hold.PendingFile, json.loads(path.read_text()))
+                        self.assertEqual(parse_qs(base64.b64decode(kept["body"]).decode())["words"], [words])
+                        self.assertEqual(list_records.load(keeper.id, item.id), item)
+                        continue
                     result = self.server.send_holds.result(key, wait=TEST_HANG_GUARD_SECS)
                 assert isinstance(result, send_hold.HeldResponse), result
                 saved = list_records.load(keeper.id, item.id)
-                if case == "wrong signature":
-                    self.assertEqual(result.status, 400, result.body)
-                    self.assertEqual(saved, item)
-                    continue
                 self.assertEqual(result.status, 200, result.body)
                 edits = [entry.what for entry in saved.log[len(item.log):]
                          if isinstance(entry.what, list_records.FieldChange)]

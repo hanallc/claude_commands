@@ -5054,15 +5054,26 @@ def _list_request(fields: dict[str, list[str]]) -> tuple[staff.StaffId, str, str
     return keeper, identity, prefix.format() + retry, prefix
 
 
-def _signed_list_request(root: Path, fields: dict[str, list[str]]) -> tuple[staff.StaffId, str, str, ListFormRequestPrefix]:
+class ListTokenRefused(question_record.AnswerRefused):
+    """The server cannot prove that its page made this form."""
+
+
+def _check_token(root: Path, keeper: staff.StaffId, identity: str, prefix: str, token: str) -> None:
+    try:
+        secret = form_secret(root)
+    except ValueError as error:
+        raise ListTokenRefused(str(error)) from error
+    if not any(secrets.compare_digest(token.encode(), signed_token(key, keeper, identity, prefix).encode())
+               for key in (secret, bootstrap_form_secret(root))):
+        raise ListTokenRefused("the List token does not match this page")
+
+
+def _signed_list_request(root: Path, fields: dict[str, list[str]], *, token_checked: bool = False
+                         ) -> tuple[staff.StaffId, str, str, ListFormRequestPrefix]:
+    """Read the address of the form. The server checks the token of a stored press one time, before the store."""
     keeper, identity, request, prefix = _list_request(fields)
-    signed_prefix = prefix.format()
-    expected = signed_token(form_secret(root), keeper, identity, signed_prefix)
-    token = fields["token"][0].encode()
-    if not secrets.compare_digest(token, expected.encode()):
-        bootstrap = signed_token(bootstrap_form_secret(root), keeper, identity, signed_prefix)
-        if not secrets.compare_digest(token, bootstrap.encode()):
-            raise question_record.AnswerRefused("the List token does not match this page")
+    if not token_checked:
+        _check_token(root, keeper, identity, prefix.format(), fields["token"][0])
     return keeper, identity, request, prefix
 
 
@@ -5075,10 +5086,10 @@ class ListActionRequest:
     request: str
 
     @classmethod
-    def read(cls, root: Path, fields: dict[str, list[str]]) -> ListActionRequest:
+    def read(cls, root: Path, fields: dict[str, list[str]], *, token_checked: bool = False) -> ListActionRequest:
         if not {"keeper", "id", "request", "token"} <= fields.keys() or any(len(values) != 1 for values in fields.values()):
             raise question_record.AnswerRefused("use the form on this page")
-        keeper, identity, request, _ = _signed_list_request(root, fields)
+        keeper, identity, request, _ = _signed_list_request(root, fields, token_checked=token_checked)
         return cls(keeper, identity, request)
 
     def words_notice(self, *,
@@ -5419,12 +5430,12 @@ def _saved_plan_press(body: str) -> tuple[str, plan_press.OpenPress | plan_press
 
 def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
                 review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
-                include_detail: bool = False, accepted_hold: bool = False,
+                include_detail: bool = False, accepted_hold: bool = False, token_checked: bool = False,
                 top_priority: TopPriority = TopPriority.HIDDEN) -> tuple[ListActionSubmission, SavedActionState | None]:
     """Save an item action. An error keeps the request of a saved Plan press, so the server repeats it."""
     try:
         return _save_action(root, body, status, review_records=review_records, include_detail=include_detail,
-                            accepted_hold=accepted_hold, top_priority=top_priority)
+                            accepted_hold=accepted_hold, token_checked=token_checked, top_priority=top_priority)
     except (OSError, ValueError, staff.StaffRefused) as error:
         saved = _saved_plan_press(body)
         # A complete press has no work that a refused request must repeat.
@@ -5436,11 +5447,11 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
 
 
 def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | None, *,
-                 review_records: ImmediateReviewRecords, include_detail: bool, accepted_hold: bool,
+                 review_records: ImmediateReviewRecords, include_detail: bool, accepted_hold: bool, token_checked: bool,
                  top_priority: TopPriority) -> tuple[ListActionSubmission, SavedActionState | None]:
     """Save an item action after the server checks its token."""
     fields = list_action_fields(body, accepted_hold=accepted_hold)
-    keeper, identity, request, prefix = _list_request(fields) if accepted_hold else _signed_list_request(root, fields)
+    keeper, identity, request, prefix = _signed_list_request(root, fields, token_checked=accepted_hold or token_checked)
     action, words, until = fields["action"][0], fields["words"][0], fields["until"][0]
     if action == "remove":
         words = words if words.strip() else ""
@@ -6085,7 +6096,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
     return outcome
 
 
-def _signed_go(root: Path, body: str) -> tuple[staff.StaffId, str, str, str, str, str]:
+def _signed_go(root: Path, body: str, *, token_checked: bool = False) -> tuple[staff.StaffId, str, str, str, str, str]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "ask", "token", "page"}
     if not required <= fields.keys() <= required | {"words", "delivery-mode", "delivery", "answer"} or any(len(values) != 1 for values in fields.values()):
@@ -6094,15 +6105,17 @@ def _signed_go(root: Path, body: str) -> tuple[staff.StaffId, str, str, str, str
     identity, ask_id = fields["id"][0], fields["ask"][0]
     if re.fullmatch(r"L[1-9]\d*", identity) is None or list_records.ASK_ID.fullmatch(ask_id) is None:
         raise question_record.AnswerRefused("the Go does not match this page")
-    prefix = go_ledger.token_prefix(ask_id)
-    token = fields["token"][0].encode()
-    if not any(secrets.compare_digest(token, signed_token(secret, keeper, identity, prefix).encode())
-               for secret in (form_secret(root), bootstrap_form_secret(root))):
-        raise question_record.AnswerRefused("the List token does not match this page")
+    if not token_checked:
+        _check_token(root, keeper, identity, go_ledger.token_prefix(ask_id), fields["token"][0])
     if "answer" in fields and not fields["answer"][0].strip():
         raise question_record.AnswerRefused("Select an answer to this question.")
     words = new_item_dialog.optional_feedback(fields.get("words", [""])[0])
     return keeper, identity, ask_id, fields["page"][0], words, fields.get("answer", [""])[0]
+
+
+def check_go(root: Path, body: str) -> None:
+    """Check a Go or No form before the server stores it."""
+    _ = _signed_go(root, body)
 
 
 class GoSavedUnsent(OSError):
@@ -6127,11 +6140,11 @@ def _remove_unheld_go(ledger: Path, keeper: staff.StaffId, identity: str, go_id:
     return True
 
 
-def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = "",
+def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = "", token_checked: bool = False,
             review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK
             ) -> tuple[str, SavedActionState | None]:
     """Close the ask. Reuse the delivery ID when nate repeats an answer."""
-    keeper, identity, ask_id, page, words, answer = _signed_go(root, body)
+    keeper, identity, ask_id, page, words, answer = _signed_go(root, body, token_checked=token_checked)
     with go_ledger.locked(ledger):
         item = list_records.load(keeper, identity)
         saved = next((ask for ask in item.asks if ask.ask_id == ask_id), None)
@@ -6196,9 +6209,9 @@ class GoNo(NamedTuple):
     ask: list_records.Ask
 
 
-def save_go_no(root: Path, body: str, *, replay: bool = False) -> GoNo:
+def save_go_no(root: Path, body: str, *, replay: bool = False, token_checked: bool = False) -> GoNo:
     """Close an open Go request when nate presses No in the Studio Go box."""
-    keeper, identity, ask_id, _, _, answer = _signed_go(root, body)
+    keeper, identity, ask_id, _, _, answer = _signed_go(root, body, token_checked=token_checked)
     if answer:
         raise question_record.AnswerRefused("Only a choice takes an answer.")
     item = list_records.load(keeper, identity)
@@ -6226,9 +6239,9 @@ def deliver_go_no(closed: GoNo) -> str:
     return NO_DELIVERY_UNCONFIRMED if isinstance(result, change_page.DeliveryUnconfirmed) else ""
 
 
-def saved_go_words(root: Path, ledger: Path, body: str) -> str:
+def saved_go_words(root: Path, ledger: Path, body: str, *, token_checked: bool = False) -> str:
     """Resolve a signed delivery request for a Go that already saved."""
-    keeper, identity, ask_id, _, words, answer = _signed_go(root, body)
+    keeper, identity, ask_id, _, words, answer = _signed_go(root, body, token_checked=token_checked)
     item = list_records.load(keeper, identity)
     saved = next((ask for ask in item.asks if ask.ask_id == ask_id), None)
     if answer and (not saved or not isinstance(saved.status, list_records.ChoiceAnswered) or answer != saved.status.answer):

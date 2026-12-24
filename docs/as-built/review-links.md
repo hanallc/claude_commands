@@ -5948,8 +5948,11 @@ Pause and Resume use zero delay after the operator check. The page reads progres
 Recovery checks the affected staff tree before it starts the command again.
 A List stop does not delay these settings or commands.
 The server checks the address, page token and size before it stores a held request.
-If the server cannot read the signature key, it stores the List request and retries until it can check the signature.
+The server checks the signature of a List action, a Go or a No before it stores the request.
+A repeat of this stored request applies after the secret file changes. It proves the store with the replay proof.
+If the server cannot read the signature key, it stores the request without this mark and checks the signature in each repeat.
 The server applies the action only if the signature is correct.
+If the check of a repeat fails, the request stays open in `.review-link-holds/<hold ID>.json` with its words, and the producer gets the alert.
 It syncs the file and its folder before it answers 202.
 If the request write fails, the server answers 503 with the code `console_down`.
 The server keeps the first request if another request uses the same ID with different words.

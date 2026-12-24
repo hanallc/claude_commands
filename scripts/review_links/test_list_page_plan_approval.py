@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import time
 import unittest
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager, redirect_stderr
@@ -12,7 +13,9 @@ from typing import cast
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode
 
+from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 from scripts.production import list_records, list_settings, plan_approval, plan_press, staff, the_list
 from scripts.production.list_records import ItemState, ListItem
@@ -265,6 +268,33 @@ class PlanActionTests(unittest.TestCase):
                 with self.assertRaisesRegex(question_record.AnswerRefused, "^the List token does not match this page$"):
                     _ = list_page.save_action(root, invalid)
 
+    def test_a_damaged_press_file_keeps_a_running_press(self) -> None:
+        with private_plan() as plan, deliveries() as attempts, redirect_stderr(io.StringIO()):
+            root = Path.home() / "reviews"
+            _ = the_list.reserve_numbers(KEEPER, 2)
+            body = urlencode(form(plan, line(2, "Draft") + line(3, "Check")))
+            with busy_item(3):
+                first, _ = list_page.save_action(root, body)
+            assert isinstance(first, list_page.PlanApprovalDelivery)
+            self.assertTrue(first.pending)
+            path = plan_press.path(KEEPER, plan.id)
+            saved = path.read_bytes()
+            for damaged in (b"{", b"[]", b"{}", b"\xff", saved.replace(b'"items"', b'"other"')):
+                with self.subTest(damaged=damaged):
+                    _ = path.write_bytes(damaged)
+                    with self.assertRaises(plan_press.PressUnreadable):
+                        _ = list_page.save_action(root, body)
+                    self.assertEqual(path.read_bytes(), damaged)
+            _ = path.write_bytes(saved)
+            second, _ = list_page.save_action(root, body)
+            assert isinstance(second, list_page.PlanApprovalDelivery)
+            self.assertFalse(second.pending)
+            list_page.deliver(second)
+            press = plan_press.read(KEEPER, plan.id)
+            assert isinstance(press, plan_press.CompletePress)
+            self.assertEqual([row.number for row in press.lines], [2, 3])
+            self.assertEqual(len(attempts), 2)
+
     def test_the_producer_gets_one_notice_for_all_lines_of_a_press(self) -> None:
         with private_plan() as plan, deliveries() as attempts, redirect_stderr(io.StringIO()):
             root = Path.home() / "reviews"
@@ -370,6 +400,13 @@ class PlanActionTests(unittest.TestCase):
 
 class PlanStopTests(ListPageFixture):
     def test_release_starts_each_item_and_sends_each_notice_once(self) -> None:
+        self.check_release(damaged=False)
+
+    def test_a_damaged_press_file_keeps_the_stored_press_open(self) -> None:
+        self.check_release(damaged=True)
+
+    def check_release(self, *, damaged: bool) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "save.retry_seconds=1\n")
         keeper = MORTY.id
         list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
         plan = self.add("Approve the release", ItemState.NEW, item_type=list_records.ItemType.PLAN)
@@ -399,11 +436,28 @@ class PlanStopTests(ListPageFixture):
                     held = cast(send_hold.HeldFields, json.loads(data))
                 self.assertEqual(attempts, [])
                 self.assertEqual(the_list.records(keeper), [plan])
+                press_file = plan_press.path(keeper, plan.id)
+                if damaged:
+                    _ = press_file.write_text("{", encoding="utf-8")
             finally:
                 admission.write(admission.StopRecord("test", admission.StopState.RELEASED, self.root / "backup"))
-            connection.request("GET", f"{send_hold.HOLD_PATH}/{held['hold']}", headers=headers)
-            response = connection.getresponse()
-            result = response.read()
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            if damaged:
+                with patch.object(plan_press, "read", side_effect=plan_press.read) as read:
+                    while read.call_count < 2:
+                        self.assertLess(time.monotonic(), deadline, "The server did not repeat the press.")
+                        time.sleep(0.01)
+                hold_file = self.root / "reviews" / send_hold.HOLD_FOLDER / f"{held['hold']}.json"
+                self.assertEqual(cast(send_hold.PendingFile, json.loads(hold_file.read_text()))["state"], "applying")
+                self.assertEqual((press_file.read_text(), attempts, the_list.records(keeper)), ("{", [], [plan]))
+                press_file.unlink()
+            while True:
+                connection.request("GET", f"{send_hold.HOLD_PATH}/{held['hold']}", headers=headers)
+                response = connection.getresponse()
+                result = response.read()
+                if response.status != 202:
+                    break
+                self.assertLess(time.monotonic(), deadline, "The server did not finish the press.")
             self.assertEqual(response.status, 200, result)
             self.assertIsInstance(plan_press.read(keeper, plan.id), plan_press.CompletePress)
         expected: list[tuple[staff.StaffId, str]] = []

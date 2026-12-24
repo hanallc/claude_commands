@@ -78,7 +78,7 @@ def _press_numbers(keeper: staff.StaffId, plan: ListItem | ListSummary) -> set[i
     """Give the items of the last press. A damaged press file must not stop the page."""
     try:
         press = plan_press.read(keeper, plan.id)
-    except (OSError, ValueError, LookupError, TypeError):
+    except OSError:
         return set()
     return set() if isinstance(press, plan_press.NoPress) else {line.number for line in press.lines}
 
