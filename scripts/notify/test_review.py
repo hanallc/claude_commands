@@ -2696,6 +2696,24 @@ class LocalReviewTests(unittest.TestCase):
                     else:
                         self.assertEqual(saved["selected"], {"typical": old})
 
+    def test_texts_keeps_an_approval_that_another_run_saves_during_the_review(self) -> None:
+        entry = push_texts.PushText("test", "script", "note", "Finished", push_texts.NoActionNeeded(),
+            "The check passed.", (push_texts.PushExample("typical", {}),), purpose="Test.")
+        draft = review.Draft("script", "0", entry.title, NoActionRequired(), entry.body, False)
+        other: dict[str, dict[str, review.TextApproval]] = {
+            "other": {"typical": {"sha256": "other-digest", "time": "today", "reviewer": "opus"}}}
+        approvals = self.root / "reviewed.json"
+        def runner(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            if Path(argv[0]).name == "claude":
+                _ = approvals.write_text(json.dumps(other))
+            return FakeReviewer(verdict(draft))(argv, timeout=timeout, env=env)
+        with (mock.patch.object(push_texts, "catalog", return_value=(entry,)),
+              mock.patch.object(push_texts, "REVIEWED_FILE", approvals), redirect_stdout(io.StringIO())):
+            self.assertEqual(review.texts([entry.id], True, runner=runner), 0)
+        saved = review.text_approvals(cast(object, json.loads(approvals.read_text())))
+        self.assertEqual(saved["other"], other["other"])
+        self.assertEqual(saved["test"]["typical"]["sha256"], push_texts.fingerprint(entry))
+
     def test_texts_cli_requires_approval_for_user_spec_and_passes_source(self) -> None:
         with mock.patch.object(review, "texts", return_value=0) as texts:
             for arguments in (["texts", "--user-spec", "User words"], ["texts", "--approve", "--user-spec", " "]):

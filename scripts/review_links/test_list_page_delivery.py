@@ -3857,15 +3857,23 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     def test_a_reload_follows_the_words_of_a_tell_that_waits_for_delivery(self) -> None:
         words = "Check the date too."
         item = self.add("Run the check", number=1)
-        delivered = threading.Event()
+        delivered, reads = threading.Event(), threading.Event()
+        reads.set()
+        saved_words_retries = list_page.saved_words_retries
 
         def unconfirmed(*_args: object, **_options: object) -> change_page.DeliveryUnconfirmed:
             delivered.set()
             return change_page.DeliveryUnconfirmed()
 
+        def wait_then_read(root: Path, ledger: Path, fields: dict[str, list[str]],
+                           sends: Mapping[str, str] | None = None) -> list_page.SavedWordsRetries:
+            _ = reads.wait(TEST_HANG_GUARD_SECS)
+            return saved_words_retries(root, ledger, fields, sends)
+
         field = """recordDetails(document.querySelector('[data-list-item][data-number="1"]'))
  .querySelector('[data-feedback-form]').elements.words.value"""
         with (patch.object(change_page, "send_to_staff", side_effect=unconfirmed),
+              patch.object(list_page, "saved_words_retries", wait_then_read),
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin, "?show=all#show=all")
             self.studio_review_check("""
@@ -3876,11 +3884,17 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
             self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
             self.studio_wait(field + "===" + json.dumps(words))
-            self.reload_studio()
-            self.studio_review_check("""
+            reads.clear()
+            try:
+                self.reload_studio()
+                self.studio_review_check("""
  const detail=await openRow(row(1));
- check(detail.querySelector('[data-feedback-form]').elements.words.value==='','The box shows no sent words.');
+ check(detail.querySelector('[data-feedback-form]').elements.words.value==='','The browser does not keep the sent words as a draft.');
 """)
+            finally:
+                reads.set()
+            # The server gives the words back while their delivery waits.
+            self.studio_wait(field + "===" + json.dumps(words))
             saved, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
             self.assertEqual(saved.words, words)
 

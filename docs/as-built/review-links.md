@@ -746,9 +746,7 @@ The page renders these controls with the following functions.
 Go reads the request token from `GET /console/tune`.
 `POST /console/tune` accepts the fields `page`, `key`, `value`, and `token`.
 The POST requires a same-origin Origin header and the current request token.
-A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
-The console saves a held request when the hold ends. Undo cancels it before the save.
-The console refuses a held request from any other page with HTTP 400.
+A setting save has no Undo. The console refuses a request to hold one with HTTP 400.
 The server checks the token before it stores a request that waits for an earlier save. Clear in For you and Kill use the same check.
 A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
@@ -885,6 +883,7 @@ An open console with another version loads again at its address, so the open pag
 It waits while a page in a frame, or a frame in that page, holds typed words, an open dialog or a send without a result.
 It loads one time for each new version.
 The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
+It does not share a collection while a page has no result yet. The next request collects again.
 A change to the configured pages starts a new collection.
 Concurrent news requests wait for the same collection.
 The server records the open page's item keys in the private `console/.review-link-seen.json`.
@@ -896,6 +895,11 @@ A page with no record takes its present keys, so the first visit marks nothing.
 Opening a page clears its icon at once.
 An item that leaves a page and comes back after the user opens the page shows as new again.
 An items function that fails writes one line to the server log, and its page shows no icon.
+While Review has no snapshot, for example during the first build after a restart, the answer also holds `"not_read": ["review"]` (List 5924).
+The open tab then keeps the Review icon that it has, until an answer has a result for Review. It asks again at its normal time.
+Such an answer does not change the record of Review, also when Review is the open page.
+If the user opens Review during its first build and leaves it before a complete answer, the icon can show again until the next visit to Review.
+The server saves no icons. A tab that opens or loads again during the build thus shows no Review icon until the build ends and the tab asks again.
 In the open sidebar the icon's center lines up with the status dots of unavailable pages.
 In the collapsed rail the icon sits at the top right of the page icon.
 At phone width the menu button shows the icon while any page holds new items.
@@ -1545,6 +1549,7 @@ The worker checks a changed path on its next pass.
 If a shared read fails, the worker keeps the current snapshot.
 The worker logs the failure once until a build succeeds.
 After a quiet period, each news request waits up to 10 seconds for the same Review check.
+Before the first snapshot, only one news request at a time waits. The other requests get `not_read` for Review at once.
 The wait ends when the check succeeds or fails.
 The server waits before it takes the List, staff or news locks.
 After that check, news requests use the kept snapshot immediately, even after a save.
@@ -1635,7 +1640,9 @@ A retry after the wait ends returns the existing item without sending another me
 
 Both `/new_item` and the New item window send the reply command to the owner through Review delivery.
 The CLI and browser return the public filing receipt. Keep the reply command in the owner session.
-Use the delivered `change_page.py answer-question` command for every New item type.
+Use the delivered `change_page.py answer-question` command for a Proposal, Investigation or Bug.
+A Question on the List has the `the_list.py answer` command, which needs no reply token.
+A `change_page.py answer-question` command with a token from an earlier message still saves the answer.
 
 Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
 Use the native item ID or the full submission key. The command sends to the current owner session.
@@ -2448,6 +2455,12 @@ The page then reads the current detail without `copy=1`. The `X-Detail-Revision`
 The server sends no kept detail that can miss a save of the user or a held Sequence unlink.
 Each sent detail has new form values, so saves from two devices never count as one save.
 A press on an old detail passes the same checks as a press on a current detail.
+The cursor stays in the words field and in the field of "Question to you" when the current detail arrives.
+The row and the linked card show the same words in "Question to you" while the user types.
+In the Sequence section, the shown detail stays while the cursor is in the add box or the custom wait, or while the "Starts" menu is open.
+The page shows the new detail as soon as the user finishes. This applies to an old detail, an open row and a linked card.
+A new Sequence section keeps the open add box with its words and its cursor, and the text of a refusal.
+A linked card that opens as a copy of the open row starts with a closed, empty add box.
 If no kept detail is available, the read follows the `202` rule below.
 A detail that takes more than one second writes one line to the server log, with its source: kept copy, kept records, disk or still reading.
 A read gets the kept page while these inputs stay the same.
@@ -2496,6 +2509,14 @@ A page load does not wait for a render that only brings news from the files.
   The old server holds the save lock and writes the page to a memory file. The memory file has no path on the disk.
   The first render of the new server replaces the page.
   The old server passes on no page if a save runs or if a save is newer than the page.
+- With this start page, the start jobs of the new server let the item reads of the user run first (`start_order.py`, List 5924).
+  - The jobs are the first Review build, the first Studio render and the check of the List index. They run in this order, one at a time.
+  - They wait until no item read runs and 2 seconds passed without one. They run 15 seconds after the start at the latest.
+  - A Review visit starts the Review build at once. A save starts the Review build and the Studio render at once.
+    A Studio load that needs a new page starts the Studio render at once.
+  - The refresh of an open tab waits with the first Studio render, because the tab shows the page before the restart.
+  - A stop of the server ends each wait, and the job does not run.
+  - Without a start page from the server before the restart, no job waits. The recovery of open sends never waits.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
@@ -2743,7 +2764,8 @@ For items without a saved conversation, an open approval puts the item under Nee
 Only these items can appear under both Needs me and Question.
 A question of nate takes the item out of Needs me until the answer arrives (List 410).
 `the_list.nate_waits_for_team` is the one rule for the item rows, the Go rows, the question chip and all counts.
-It applies when his newest open question is newer than each open ask, the Needs me mark and each open question to him.
+It applies when the last ask of his open questions is newer than each open ask, the Needs me mark and each open question to him.
+A repeated ask of equal words selects the open question. The item log keeps the time of each ask.
 A request that opens after his question shows at once. A request with no recorded time also shows.
 The ask stays open and keeps its state. The open item still shows the ask and its buttons.
 A published row carries the result of the rule, because it has no log.
@@ -3195,6 +3217,11 @@ Equal words select the open question. Different words create a new question.
 An exact request retry uses the same question ID after an answer.
 At the press, the item closes, its row leaves Needs me and the count changes. The fading Undo message shows.
 Undo brings the row back at once, and the form keeps the words. A failed save also brings the row back. The reason shows above the rows and in the item.
+The reason above the rows stays after an action on a different item. The next action in the item form or a question card of the item ends it, also from the item dialog.
+For a question from a question card, the reason is “The server did not confirm the save.” if the page cannot confirm the save.
+An answer and a change verdict show the same reason in their card. If a later check finds the save, this reason ends and the List refreshes.
+A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
+The rows that stop work stay away until a complete read has the saved question. A new request of the item shows at once.
 A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.
 **Ask a question** on a row opens only the question box at that row, with the cursor in the field (List 410).
 The box can open on a kept copy of the detail. The current detail replaces the copy, and the words and the cursor stay.
@@ -3408,7 +3435,7 @@ Close accepts a retry if trimming its reason gives the reason in an older receip
 After a confirmed Close, the page clears the submitted draft if it still matches.
 Park and Close collapse the row after the save.
 The table applies the saved state before the next refresh.
-Park, Close, Tell, Ask question, and Mark read show a message if the page cannot confirm the save.
+Park, Close, Tell, Ask question, a question card, a change verdict and Mark read show a message if the page cannot confirm the save.
 
 #### Schedule controls
 
@@ -3822,7 +3849,7 @@ After a lost Park or Close response, the List reads the current item before it r
 It checks the receipt for the exact request, including a Close that saved without a notice.
 Changed feedback uses the fresh signed request from the page.
 Each new send adds a random part to the signed request ID, also the first send. A second send from the same page text thus has its own ID.
-If the server refuses an ID because a different send used it, the page sends the words one time again with a new ID.
+If the server refuses an ID because a different send used it, the page shows the reason and keeps the words. The next press uses a new ID.
 A successful send clears the saved request ID and only the text that the user sent.
 The page checks the current text even when the user edits the words and then restores them.
 A complete read keeps the names of all missing recipients, including those for notices without words.
@@ -4098,6 +4125,7 @@ The target runs the check directly before the action.
 When no part of the action ran, the target sends `the_list.py go-result <item> <ask> --state not-started --result "<reason>"`.
 When a part ran, the team or the target sends `done` or `refused`.
 Another session, the team included, gets a refusal that names the target.
+Only a Go can return. For an approval or a choice, the refusal names the kind of the ask.
 `go_ledger.give_back` holds the ledger lock, then the List lock, in the order of the check.
 It marks the ledger record not used first. Then the List returns the running request to given, with the same go id.
 After a stop between the two writes, the List still has the request as running, so a check refuses the Go.
@@ -5749,7 +5777,7 @@ After restart, the server restores saved results and resumes pending actions.
 The server retries pending actions in its existing maintenance cycle.
 The Builds page reads these results at `page_refresh_seconds` intervals through its existing refresh cycle.
 
-- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. A background worker then repairs the List index. The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
+- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index; after a code restart it runs last of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
@@ -5763,6 +5791,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   When no attempt is live, an exception leaves the serve loop and the listening socket stays open.
   The server prints `review-links: code changed: <path>` and calls `os.execve(sys.executable, sys.orig_argv, …)`.
   It passes the listening socket's descriptor in `REVIEW_LINKS_LISTEN_FD`.
+  It passes the time of the exec in `REVIEW_LINKS_EXEC_NS`.
   It passes the descriptor of the kept Studio page in `REVIEW_LINKS_STUDIO_PAGE_FD`. If the replacement fails, it closes that memory file and releases the save lock.
   The new process keeps the pid, arguments and environment.
   It takes that socket when the socket listens on the same address and port, and binds a new one otherwise.
@@ -6388,7 +6417,7 @@ journalctl --user -u review-links -n 30
 systemctl --user restart review-links
 ```
 
-The journal shows the start line `review-links: serving <root> on <address>:8765` and one access line per request. It shows a `review-links sweep:` line for each entry that the sweep skips on an error, and a `review-links: tailscale address ...` line before each exit on an address loss.
+The journal shows the line `review-links: serving <root> on <address>:8765`, then the `review-links start:` line with the start times, and one access line per request. It shows a `review-links sweep:` line for each entry that the sweep skips on an error, and a `review-links: tailscale address ...` line before each exit on an address loss.
 
 Mac (from natedev, put each command in `ssh mac '...'`; the single quotes make `$(id -u)` run on the Mac):
 

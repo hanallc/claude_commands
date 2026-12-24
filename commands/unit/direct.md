@@ -186,7 +186,7 @@ Other prompts carry the Three Gods and Type Design Contract under <WritePromptCo
   In the home worktree, create only the branch that <PushCheckpoint/> pushes.
   Never switch to an existing branch.
 - The unit director does not write implementation code unless the user explicitly asks.
-  Exceptions: <FastTrack/>, <NoWorkerMode/>, and agreed doc-only/trivial post-review fixes.
+  Exceptions: <FastTrack/>, the Hana limit of <NoWorkerMode/>, and agreed doc-only/trivial post-review fixes.
 - `single` never commits. Loop and verbose modes create one
   <CheckpointCommit/> and one <ShrinkCommit/> per completed phase, plus the one
   <FinalGateCommit/> that closes verification and the one <AsBuiltCommit/> that
@@ -214,7 +214,7 @@ That self-on mode lasts through the current phase; try a normal assign at the ne
 A broadcast-on mode keeps its longer lifetime if both triggers occur.
 The no-capacity broadcast also stops every Codex worker and ends each of their open passes as canceled.
 A stop report names your stopped workers, your canceled passes, and each worker that is not proved stopped.
-Send no assign while this mode is on.
+Send no assign while this mode is on. Subagents do the work of the workers, except in the Hana repository.
 Read `~/.claude/docs/direct/no_worker_mode.md` in full when this mode turns on.
 </NoWorkerMode>
 
@@ -286,6 +286,7 @@ The closed list:
   If you have no showrunner and a refusal stops work, file the For you question.
   For a Go, have the item's producer open the ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+  Use `--kind go` only when work stops until the answer. Otherwise use `--kind approval`.
   As the owner, open a choice with
   `the_list.py ask LN --kind choice --target "<staff id>" --what "Which view?" --why "The report has two views." --then "We update the report." --answer "Keep" --answer "Undo"`.
   The ask waits in the Studio. Send no push for it.

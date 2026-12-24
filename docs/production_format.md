@@ -48,6 +48,7 @@ Launch, resume, account move, rename, and compaction select the command from thi
   The director writes Work Orders and dispatches workers.
   The director controls gates, checkpoints, and reports.
   The director writes no implementation code.
+  In no-worker mode, subagents have the worker roles; the Hana repository is the exception (`docs/direct/no_worker_mode.md`).
 - **Worker** — a staff member under a unit or showrunner, with a native Claude or Codex conversation in a pane.
   Launchers use the run's existing transport pin.
   Pane assignments reuse an idle or resumable worker in role-number order.
