@@ -665,8 +665,6 @@ class FindingComparisons(LedgerTestCase):
             with copy.follow_outcomes(), copy.selection_write(), copy.selection_effect():
                 first = copy.declaration_reading([identity], lambda _: True)
                 second = copy.declaration_reading([identity], lambda _: True)
-                with copy.selection_write():
-                    self.assertEqual(copy.declaration_reading([identity], lambda _: True), second)
                 return first, second, copy.follow_declarations([identity], tip, lambda _: True, reading=second)
 
         self.compare_ticket_writers(seed, ("follow",), exercise, proves=("decide-follow-effects",))

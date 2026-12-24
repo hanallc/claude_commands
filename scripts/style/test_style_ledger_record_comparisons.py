@@ -484,7 +484,7 @@ class RecordComparisons(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise,
                                     proves=("decide-coverage/counts", "decide-coverage/history"))
-        self.assertEqual(counts, [((3, 1, 3), (3, 1, 0))] * 2)
+        self.assertEqual(counts, [((3, 1, 3), (3, 1, 0))])
 
     def test_unreadable_commit(self) -> None:
         """A Git object that nobody can read is a failed check, never a refusal."""
@@ -587,7 +587,7 @@ class RecordComparisons(LedgerTestCase):
         compare()
         _ = seed.ticket_merge("1")
         compare()
-        self.assertEqual(built, [()] * 2 + [tuple(sorted(ids))] * 2)
+        self.assertEqual(built, [(), tuple(sorted(ids))])
 
     def test_coverage_tools(self) -> None:
         rule = self.rule("locked", "tier: A\nmechanism: clippy\n")

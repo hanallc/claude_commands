@@ -461,7 +461,7 @@ _variable = re.compile(
     + r"|(?P<native>\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b)"
     + r"|(?P<token>\b[0-9a-f]{32}\b)"
     + r"|(?P<git>\b[0-9a-f]{40}\b)|(?P<digest>\b[0-9a-f]{64}\b)"
-    + r"|(?P<printed>\b[0-9a-f]{7,12} at \d\d:\d\d [^\s,]+)"
+    + r"|(?P<printed>\b[0-9a-f]{7,12} at \d\d:\d\d [A-Z0-9+-]+|\boldest \d\d:\d\d|\bopened \w{3} \d\d:\d\d [A-Z0-9+-]+)"
 )
 
 
