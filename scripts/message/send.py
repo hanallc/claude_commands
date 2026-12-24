@@ -208,7 +208,7 @@ from scripts.message import rca  # noqa: E402
 from scripts.message import repeat_guard  # noqa: E402
 from scripts.notify import silence  # noqa: E402
 from scripts.notify.push_reference import PushIdentity
-from scripts.lib.user_zone import user_zone  # noqa: E402
+from scripts.lib.user_zone import shown_time, user_zone  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionRefused, ActionRequired, ActionUnstated,
                          UserAction, NoActionRequired, action_conflicts, named_places, notification_message,
@@ -17166,6 +17166,7 @@ class UnreadScan:
     enqueued: dict[str, str] = field(default_factory=dict)
     received: list[str] = field(default_factory=list)
     damage: list[str] = field(default_factory=list)
+    times: dict[str, str] = field(default_factory=dict)
 
     def lines(self, source: Path) -> Generator[bytes]:
         stream = (transcripts.transcript_lines(source, offset=self.offset) if self.offset
@@ -17197,13 +17198,15 @@ def unread_peers(previous: str, current: str, owner: str, damage: list[str], che
             enqueued = as_dict(record.get("enqueued"))
             received = as_list(record.get("received"))
             damaged = as_list(record.get("damage"))
+            times = as_dict(record.get("times"))
             if (type(offset) is not int or offset < 0 or type(number) is not int or number < 0
                     or not isinstance(record.get("enqueued"), dict)
                     or not isinstance(record.get("received"), list) or not isinstance(record.get("damage"), list)
-                    or not all(isinstance(text, str) for text in (*enqueued.values(), *received, *damaged))):
+                    or not all(isinstance(text, str)
+                               for text in (*enqueued.values(), *received, *damaged, *times.values()))):
                 raise ValueError("Invalid scan position")
             scans[key] = UnreadScan(offset, number, cast(dict[str, str], enqueued),
-                                    cast(list[str], received), cast(list[str], damaged))
+                                    cast(list[str], received), cast(list[str], damaged), cast(dict[str, str], times))
     except FileNotFoundError:
         pass
     except (ValueError, TypeError):
@@ -17213,6 +17216,20 @@ def unread_peers(previous: str, current: str, owner: str, damage: list[str], che
     except TimeoutError:
         write_atomic(checkpoint, json.dumps({key: asdict(scan) for key, scan in scans.items()}), new_file_mode=0o600)
         raise
+
+
+UNREAD_NOTE = "The previous session did not read this message"
+
+
+def _with_unread_note(message: Message, at: str) -> Message:
+    """An old order must not look new. The Sent line has no date."""
+    if message.text.startswith(UNREAD_NOTE):
+        return message
+    day = ""
+    with suppress(ValueError):
+        day = f" of {shown_time(datetime.fromisoformat(at), labeled=True)}"
+    note = f"{UNREAD_NOTE}{day}. Check that it still applies before you act."
+    return replace(message, text=f"{note}\n{message.text}")
 
 
 def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str],
@@ -17249,6 +17266,7 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
                     case {"type": "queue-operation", "operation": "enqueue", "content": str(item)}:
                         if session == previous and (message := transcript_peer(item, owner)):
                             scan.enqueued[message.delivery_id] = item
+                            scan.times[message.delivery_id] = as_str(row.get("timestamp"))
                         continue
                     case {"type": "queue-operation", "operation": "remove" | "popAll", "content": content}:
                         pass
@@ -17267,7 +17285,7 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
             received.update(scan.received)
             for tag, item in scan.enqueued.items():
                 if message := transcript_peer(item, owner):
-                    pending[tag] = message
+                    pending[tag] = _with_unread_note(message, scan.times.get(tag, ""))
         if not pending.keys() - received:
             return []
     return [message for tag, message in pending.items() if tag not in received]

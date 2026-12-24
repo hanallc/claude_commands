@@ -7534,6 +7534,16 @@ with open(sys.argv[1], "a") as log:
             self.assertIn("Late", [m.summary for m in self.relayed])
 
     def test_release_recovers_only_unread_peer_messages_for_the_current_session(self) -> None:
+        zone = cast(AbstractContextManager[object], mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}))
+        _ = self.enterContext(zone)
+        at = "2026-12-18T00:41:15.406Z"
+        note = "The previous session did not read this message of Dec 18, 2026, 00:41 UTC. Check that it still applies before you act."
+
+        def recovered(body: str, header_lines: int) -> str:
+            """The note replaces the first line, so that the header comes before the original text."""
+            first_line, *lines = body.splitlines()[1:-1]
+            return "\n".join((note, *lines[:header_lines], first_line, *lines[header_lines:]))
+
         self.session("recipient", "Recipient")
         member = self.staff_rows["recipient"]
         previous = str(uuid4())
@@ -7555,7 +7565,7 @@ with open(sys.argv[1], "a") as log:
                                        ("enqueue", absorbed), ("remove", absorbed), ("enqueue", "Timer"),
                                        ("enqueue", popped), ("popAll", popped), ("enqueue", queued),
                                        ("enqueue", copied), ("enqueue", second)):
-                event = {"type": "queue-operation", "operation": operation}
+                event = {"type": "queue-operation", "operation": operation, "timestamp": at}
                 if content:
                     event["content"] = content
                 if operation == "remove":
@@ -7586,7 +7596,7 @@ with open(sys.argv[1], "a") as log:
             for _ in range(2):
                 _ = send.deliver_kept(member.id)
         self.assertEqual([(message.sender, send.agent_text(message, via_relay=True)) for message in self.relayed],
-                         [("Writer", body.split("\n", 1)[1].rsplit("\n", 1)[0]) for body in (first, second)])
+                         [("Writer", recovered(body, 3)) for body in (first, second)])
 
         def group(receipt: str) -> str:
             return ('<cross-session-message from-name="relay/send.py" from-mode="auto">\n1. Writer\n'
@@ -7596,7 +7606,7 @@ with open(sys.argv[1], "a") as log:
                     f'Batch receipt: {receipt}\n</cross-session-message>')
 
         batch, duplicate = group(uuid4().hex), group(uuid4().hex)
-        write_text_atomic(old, "".join(json.dumps({"type": "queue-operation", "operation": "enqueue",
+        write_text_atomic(old, "".join(json.dumps({"type": "queue-operation", "operation": "enqueue", "timestamp": at,
                                                    "content": body}) + "\n" for body in (batch, duplicate)))
         write_text_atomic(current, json.dumps({"type": "user", "message": {"content": duplicate}}))
         write_text_atomic(request, payload)
@@ -7608,8 +7618,15 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual([line.strip().removeprefix("Sender native id: ") for line in pending.splitlines()
                               if line.strip().startswith("Sender native id: session:")], ["session:one", "session:two"])
             _ = send.deliver_kept(member.id)
-        self.assertEqual([send.agent_text(message, via_relay=True) for message in self.relayed[2:]],
-                         [batch.split("\n", 1)[1].rsplit("\n", 1)[0]])
+        again = send.agent_text(self.relayed[2], via_relay=True)
+        self.assertEqual([again, len(self.relayed)], [recovered(batch, 3), 3])
+        # The next session also gets the time of the first arrival.
+        write_text_atomic(old, json.dumps({
+            "type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-24T06:09:11.000Z",
+            "content": f'<cross-session-message from-name="relay/send.py" from-mode="auto">\n{again}\n</cross-session-message>'}))
+        write_text_atomic(current, "")
+        message, = send.unread_peers(previous, str(member.current_session), "staff:reader", [], self.root / "again.scan")
+        self.assertEqual(send.agent_text(message, via_relay=True), again)
 
     def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
         member = self.staff_rows["recipient"]
