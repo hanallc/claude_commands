@@ -113,6 +113,29 @@ def use_private_lint_verify(fixture: lint_support.VerifyLintScopeFixture) -> Non
     _ = fixture.enterContext(mock.patch.object(lint_support, "VERIFY", script))
 
 
+LEARNED: set[int] = set()
+
+
+def learn_reads(case: unittest.TestCase, installed: Path) -> None:
+    """Trial only: name each copied file that this case reads."""
+    from scripts.lib.helper_tree_test_support import runtime_files
+
+    watched: dict[int, Path] = {}
+    for index, relative in enumerate(runtime_files()):
+        path = installed / relative
+        if path.is_file() and not path.is_symlink():
+            os.utime(path, (1, path.stat().st_mtime))
+            watched[index] = path
+
+    def report() -> None:
+        new = {index for index, path in watched.items() if path.is_file() and path.stat().st_atime != 1} - LEARNED
+        LEARNED.update(new)
+        if new:
+            case.fail(f"LEARN {len(watched)} {','.join(map(str, sorted(new)))} END")
+
+    case.addCleanup(report)
+
+
 class VerifyDocFixture(unittest.TestCase):
     verify_script: Path = VERIFY
     root: Path = Path()
@@ -148,6 +171,7 @@ class VerifyDocFixture(unittest.TestCase):
         if "fixture_seed" not in type(self).__dict__ or not self.fixture_seed.exists():
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="verify-doc-test-")))
             self.build_fixture()
+            learn_reads(self, self.root / "home/.claude")
             self.start_admission()
             return
         self.root = self.fixture_root
@@ -158,6 +182,7 @@ class VerifyDocFixture(unittest.TestCase):
         self.events = self.root / "cargo-events.jsonl"
         self.config = self.root / "lint.conf"
         self.environment = self.fixture_environment.copy()
+        learn_reads(self, self.root / "home/.claude")
         self.start_admission()
 
     def start_admission(self) -> None:
