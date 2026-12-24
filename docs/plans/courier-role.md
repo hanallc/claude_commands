@@ -61,6 +61,15 @@ A change of model or effort inside the family stays possible. The account select
 
 An account pin is not a lock. It ends when the group moves.
 
+### Conditions before the first unit gets a duty
+
+morty set these conditions in the check of phase 2 (December 24). Phase 3 completes them. The exit test in phase 5 proves them.
+
+1. **Each program that can change the family has the early check.** Name each one and add a test: `agents set-model` for one member and for a role, the group moves and the account moves (List 1716), `agents restart`, `agents reboot` and the restart after a crash. Where only the last staff write refuses, the session of the holder is already stopped, and no unit delivers the urgent mail.
+2. **A holder that is left out of a role change starts again on its own model.** A resume already asks for the program of the conversation (`agents/member_launch.py:433`). If the role has no model for that program, the resume uses the saved model and effort of the conversation. Two starts do not have this protection: a new conversation, which uses the default of the role, and the resume at `herdr/herdr_sessions.py:161`, which always asks for Claude. Both must ask for the family of the duty.
+3. **An unknown family is refused.** `can_take_duty` refuses it now, but `delivery_locks` accepts it as the new family. Both must refuse it. The staff authority must refuse only the change from a known family to an unknown one, so that an old fault does not stop other writes.
+4. **An unknown `mailbox` value gives a notice.** `session_send` refuses each send to that row, and now only the sender sees it. Before a program writes the field, the refusal must also reach the holder of `message-owner-notices`.
+
 ## Checks for each action
 
 “Proof” means these five facts, read together from the staff authority: one holder, correct family, current session, live process, current generation.
@@ -113,7 +122,7 @@ A Courier stays a unit in the roster (`message/roster.py:1654-1662`) and in a br
 | --- | --- | --- | --- |
 | 1 | The two duties, the family map, `can_take_duty`, `move_duty`, `delivery_generation`, and tests with a private staff record | Nothing. iris and cliff answered. | No |
 | 2 | The family lock at the authority and in the model commands | Phase 1 | No |
-| 3 | Move, exit, restart, reboot and retirement. The index run after each write of the staff record. | Phases 1 and 2 on both machines, and `staff-index build` (hermes phase 3) | No |
+| 3 | The four conditions in “The family lock”. Move, exit, restart, reboot and retirement. The index run after each write of the staff record. | Phases 1 and 2 on both machines, and `staff-index build` (hermes phase 3) | No |
 | 4 | `agents delivery check` and the notice | Phase 3, and `listen` with `endpoint.json` (hermes phase 5) | No |
 | 5 | The exit test with two test units: rename, new parent, pause, restart, account move and retirement | Phase 4 | No |
 | 6 | nate approves the duties. `hermes` gets `claude-delivery`. The route stays off. | Phase 5 and problem 4 | No |
