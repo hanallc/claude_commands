@@ -521,9 +521,6 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-feedback:is(.cancelled, .conflict) { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
   z-index: 9; pointer-events: none; }
 .queue-feedback[hidden] { display: none; }
-.queue-feedback button { color: inherit; font: inherit; font-weight: 650; text-decoration: underline;
-  background: none; border: 0; padding: 0; cursor: pointer; }
-.queue-feedback button[hidden] { display: none; }
 .row-label .owner, .cloud-status .amounts { font-size: 0.75rem; }
 .wait-note { font-size: 0.75rem; color: var(--ink-2); }
 .row-memory { min-width: 0; }
@@ -1099,7 +1096,7 @@ small .aws-point { cursor: help; }
     <div class="move-notices wait-note" id="move-notices" role="status" hidden></div>
     <div class="walk-scroll" data-page-top-offset><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
-      <span id="queue-status" role="status"></span><button type="button" id="queue-action" hidden>Retry</button>
+      <span id="queue-status" role="status"></span>
     </div>
     <p class="pressure-reason" id="cap-reason"></p>
     <div class="walk-key">
@@ -4571,6 +4568,9 @@ function cpuShareText(share) {
 }
 const queueMovePath = "/console/builds/queue-move";
 const queueOutsideMessage = "Not moved. Release the row inside the list.";
+const queueUnconfirmedMessage = "The queue could not confirm the move.";
+const queueReplyMs = 10000;
+const queueRepeatMs = 2000;
 let queueAccess = null;
 let queueDrag = null;
 // Moves show at once and stay until a reading written after the service answered them (List 944).
@@ -4579,9 +4579,11 @@ let queueSends = Promise.resolve();
 let queueHighlight = "";
 let queueHighlightTimer;
 let queueMessageTimer;
-let queueRetry = null;
+// The line of the move that waits for an answer of the queue. It shows when no other message does.
+let queueWaiting = "";
 
-function queueMessage(text, retry = null, conflict = false) {
+function queueMessage(message, conflict = false) {
+  const text = message || queueWaiting;
   clearTimeout(queueMessageTimer);
   const feedback = $("queue-feedback");
   const cancelled = text === queueOutsideMessage;
@@ -4589,9 +4591,14 @@ function queueMessage(text, retry = null, conflict = false) {
   feedback.classList.toggle("cancelled", cancelled);
   feedback.classList.toggle("conflict", conflict);
   $("queue-status").textContent = text;
-  $("queue-action").hidden = !retry;
-  queueRetry = retry;
   if (cancelled) queueMessageTimer = setTimeout(() => queueMessage(""), queueAccess.highlight_seconds * 1000);
+}
+
+function queueWait(text) {
+  const own = $("queue-status").textContent === queueWaiting;
+  queueWaiting = text;
+  // The end of the wait removes only its own line. A drag keeps its own text.
+  if (text ? !queueDrag : own) queueMessage("");
 }
 
 function queueWithOrder(reading, line) {
@@ -4942,7 +4949,7 @@ function undoQueueMove(move, row) {
   const current = queueReading(latest);
   if (!current.move_line || current.queueReady === false || !queueItems(current).some(item =>
     item.move.row_id === move.rowId && item.move.movable !== false)) {
-    queueMessage("Undo not available", null, true);
+    queueMessage("Undo not available", true);
     return;
   }
   const line = queueLineAfter(move.start.line, move.start.prior);
@@ -4972,12 +4979,14 @@ function addQueueMove(row, reading, request, drop, {id = queueRequestId(), start
   }
   if (!queueDrag) showQueueWithTooltip(shown);
   queueSends = queueSends.then(() => {
-    if (!original?.failed) return sendQueueMove(move, row, reading.move_revision, request, drop);
+    if (!original?.failed) return sendQueueMove(move, reading.move_revision, request);
   });
 }
 
-async function sendQueueMove(move, row, revision, request, drop) {
-  const fail = (reason, retry) => {
+// Repeat the same request until the queue answers. The server applies each request ID one time.
+// Only this page holds the move, so a closed page sends nothing.
+async function sendQueueMove(move, revision, request) {
+  const fail = reason => {
     move.failed = true;
     move.toast?.close();
     // A failed move and its pending Undo cannot set the anchor for a later move.
@@ -4987,30 +4996,27 @@ async function sendQueueMove(move, row, revision, request, drop) {
     for (const item of [...queueMoves, queueDrag]) {
       if (item?.start) item.start.prior = item.start.prior.filter(prior => !failed.has(prior.id));
     }
-    const message = request.kind === "QueueUndoRequest" ? "Undo not available" : reason;
-    queueMessage(message, retry ? () => addQueueMove(row, queueReading(latest), request, drop, move) : null, !retry);
+    queueMessage(request.kind === "QueueUndoRequest" ? "Undo not available" : reason, true);
   };
-  try {
-    const options = {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})};
-    const response = await (window.heldFetch
-      ? window.heldFetch(queueMovePath, {...options, allowUndo:false})
-      : fetch(queueMovePath, options));
-    const result = await response.json();
-    if (response.ok) {
-      move.answeredAt = result.answered_at;
-    } else {
-      fail(result.reason || "The queue move was refused.", response.status === 503);
-    }
-  } catch {
-    fail("The queue could not confirm the move.", true);
-  } finally {
-    if (latest) showQueue(latest);
-    void pageRefresh.refresh(true);
+  const options = {method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})};
+  let response, result;
+  for (;;) {
+    try {
+      response = await fetch(queueMovePath, {...options, signal:AbortSignal.timeout(queueReplyMs)});
+      if (response.ok) result = await response.json();
+      else if (response.status < 500) result = await response.json().catch(() => ({}));
+    } catch { /* The next request repeats the move. */ }
+    if (result) break;
+    queueWait(queueUnconfirmedMessage);
+    await new Promise(resolve => setTimeout(resolve, queueRepeatMs));
   }
+  queueWait("");
+  if (response.ok) move.answeredAt = result.answered_at;
+  else fail(result.reason || "The queue move was refused.");
+  if (latest) showQueue(latest);
+  void pageRefresh.refresh(true);
 }
-
-$("queue-action").addEventListener("click", () => queueRetry?.());
 
 const mergeGroupDialog = $("merge-group-dialog");
 $("walk").addEventListener("click", event => {
@@ -6464,10 +6470,11 @@ async function readReport(version) {
 const pageVersion = document.querySelector('meta[name="builds-page-version"]')?.content;
 let pageReloading = false;
 async function reloadWhenPageChanges() {
-  if (consoleHidden() || paused || pageReloading) return;
+  // A reload would lose a move that waits for the queue.
+  if (consoleHidden() || paused || pageReloading || queueWaiting) return;
   try {
     const r = await fetch(location.pathname, { method: "HEAD", cache: "no-store" });
-    if (!r.ok || consoleHidden() || paused || pageReloading) return;
+    if (!r.ok || consoleHidden() || paused || pageReloading || queueWaiting) return;
     const version = r.headers.get("X-Builds-Page-Version");
     if (pageVersion && version && version !== pageVersion) {
       pageReloading = true;

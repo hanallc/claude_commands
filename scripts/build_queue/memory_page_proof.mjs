@@ -1245,7 +1245,9 @@ try {
   let queueUndoSeconds = 5;
   let queueRefusal = null;
   const accessDelays = [];
+  let lostMoveId = null;
   let loseMoveReply = false;
+  let moveHold = null;
   const moveReplies = new Map();
   let unnamedPlace = -1;
   let confirmedQueueLine = null;
@@ -1343,6 +1345,7 @@ try {
       const request = JSON.parse(body);
       queuePost = request;
       queuePostCount++;
+      await moveHold;
       const {revision, row_id, destination} = request;
       const rows = queueFixture.waiters;
       const ordered = rows.filter(row => row.move);
@@ -1357,7 +1360,7 @@ try {
         : ['destination', 'kind', 'request_id', 'revision', 'row_id', 'token']);
       if (queueRefusal && (!queueRefusal.row || queueRefusal.row === row_id)) {
         const refusal = queueRefusal;
-        if (refusal.once) queueRefusal = null;
+        if (refusal.once) [queueRefusal, moveHold] = [null, refusal.hold];
         refusal.requestId = request.request_id;
         return json(refusal.status, {reason:refusal.reason, line:line()});
       }
@@ -1386,7 +1389,10 @@ try {
       confirmedQueueLine = line();
       const reply = {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5};
       moveReplies.set(request.request_id, reply);
-      if (loseMoveReply) return res.end();
+      if (loseMoveReply) {
+        [loseMoveReply, lostMoveId] = [false, request.request_id];
+        return res.end();
+      }
       return json(200, reply);
     }
     if (killHoldSeconds && req.url.startsWith('/send-hold/')) {
@@ -1588,7 +1594,6 @@ try {
         readPageState = async () => (await call('Runtime.evaluate', {returnByValue:true, expression:`({
           path:location.pathname,
           status:document.querySelector('#queue-status')?.textContent ?? null,
-          action:(button => button ? (button.hidden ? '' : button.textContent) : null)(document.querySelector('#queue-action')),
           handles:[...document.querySelectorAll('.queue-grip')].map(button => button.dataset.moveId),
           drag:typeof queueDrag === 'undefined' ? null : Boolean(queueDrag),
           moves:typeof queueMoves === 'undefined' ? null : queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
@@ -4082,7 +4087,7 @@ try {
           lifted:document.querySelector('.wrow.queue-lift .queue-grip')?.dataset.moveId,
           places:[...document.querySelectorAll('tr.wait td.place')].map(cell => cell.textContent),
           line:document.querySelector('#queue-status').textContent,
-          action:document.querySelector('#queue-action').hidden ? '' : document.querySelector('#queue-action').textContent,
+          action:document.querySelector('#queue-feedback button')?.textContent ?? '',
           messages:[...document.querySelectorAll('[data-send-undo] span')].map(node => node.textContent)
         })`);
         await evaluate("document.querySelector('#walk .queue-title').scrollIntoView({block:'center'}); true");
@@ -4198,16 +4203,13 @@ try {
         await undo('unit-board', 2);
         assert.deepEqual((await snapshot()).handles, units);
 
-        // The feed shows the accepted move before Retry gets its saved reply.
+        // The page repeats an accepted move with a lost reply, and gets its saved reply.
         loseMoveReply = true;
+        const lostPosts = queuePostCount;
         await keyMove('aws', ['ArrowUp', 'ArrowUp'], 5);
-        loseMoveReply = false;
-        const lostId = queuePost.request_id;
-        await evaluate('pageRefresh.refresh(true)');
-        assert.equal((await snapshot()).handles[0], 'aws');
-        assert.equal((await snapshot()).action, 'Retry');
-        await evaluate("document.querySelector('#queue-action').click(); queueSends");
-        assert.equal(queuePost.request_id, lostId);
+        assert.deepEqual([queuePostCount, queuePost.request_id], [lostPosts + 2, lostMoveId]);
+        const found = await snapshot();
+        assert.deepEqual([found.handles[0], found.line, found.action], ['aws', '', '']);
         await message('aws · test affected moved from 3 to 1');
         await undo('aws', 3);
         assert.deepEqual((await snapshot()).handles, units);
@@ -4243,14 +4245,20 @@ try {
         assert.deepEqual((await snapshot()).handles, units);
         assert.equal((await snapshot()).line, queueRefusal.reason);
         assert.deepEqual((await snapshot()).messages, []);
-        const busyRefusal = {status:503, reason:'The queue could not confirm the move.', once:true};
+        // The stub holds the repeated request open, so the line does not change while the proof reads it.
+        const repeated = Promise.withResolvers();
+        const busyRefusal = {status:503, reason:'The queue is busy.', once:true, hold:repeated.promise};
         queueRefusal = busyRefusal;
         // The page sends the move again until the queue answers. Its Undo waits behind it.
         const busyMove = keyMove('typesafe', 'ArrowUp', 5, true);
         while (queuePostCount < posts + 2) await new Promise(resolve => setTimeout(resolve, 20));
         const busy = await snapshot();
-        assert.deepEqual([busy.handles, busy.line, busy.action], [units, '', '']);
+        assert.deepEqual([busy.handles, busy.line, busy.action], [units, 'The queue could not confirm the move.', '']);
+        assert.equal(queuePost.request_id, busyRefusal.requestId);
+        moveHold = null;
+        repeated.resolve();
         await busyMove;
+        assert.equal((await snapshot()).line, '');
         assert.equal(queuePostCount, posts + 4, 'The refused move repeats one time, and its Undo follows.');
         assert.deepEqual([queuePost.kind, queuePost.move_request_id], ['QueueUndoRequest', busyRefusal.requestId]);
         assert.equal(confirmedQueueLine.members.at(-1).row_id, 'typesafe');

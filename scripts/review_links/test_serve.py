@@ -90,12 +90,55 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(status, 400, reply)
                     self.assertNotEqual(marker, "held")
                     self.assertEqual(self.server.send_holds.active_bodies(path), ())
-        for route in (self.check_picture_delete, self.check_tune_save, self.check_queue_move,
+        for route in (self.check_picture_delete, self.check_tune_save,
                       self.check_kill, self.check_new_item_save, self.check_review_save):
             for identified in (False, True):
                 for after in (False, True):
                     with self.subTest(route=route.__name__, identified=identified, after=after):
                         route(identified, after)
+
+    def test_the_server_does_not_store_or_repeat_a_queue_move(self) -> None:
+        from scripts.build_queue import admission_client, admission_protocol as wire
+
+        self.server.verified_tailscale_address = self.server.bound_address
+        path, origin = serve.QUEUE_MOVE_PATH, f"http://{self.server.bound_address}:{self.port}"
+        request = wire.QueueMoveRequest("1" * 32, "2" * 32, "3" * 32, wire.QueueDrop("4" * 32, "before"))
+        fields = cast(dict[str, object], json.loads(wire.encode_record(request)))
+        del fields["code_version"]
+        body = json.dumps({**fields, "token": self.server.new_item_token}).encode()
+
+        def restart() -> serve.StudioSendHolds:
+            restarted = serve.StudioSendHolds(self.server.root / send_hold.HOLD_FOLDER,
+                                              send_hold.replay_to(self.server.bound_address, self.port))
+            _ = self.enterContext(patch.object(self.server, "send_holds", restarted))
+            restarted.recover()
+            return restarted
+
+        with (patch.object(serve.ReviewLinksHandler, "queue_move_allowed", return_value=True),
+              patch.object(admission_client, "move_queue", side_effect=OSError("The queue is busy.")) as move):
+            for headers in ({}, {send_hold.REQUEST_HEADER: send_hold.new_hold_id()}):
+                with self.subTest(headers=headers):
+                    status, marker, reply = self.held_http("POST", path, body, headers=headers)
+                    self.assertEqual(status, 503, reply)
+                    self.assertNotEqual(marker, "held")
+                    self.assertEqual(self.server.send_holds.active_bodies(path), ())
+            self.assertEqual(move.call_count, 2)
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+            self.assertEqual(restart().active_bodies(path), ())
+            # A stop of an older server during a move leaves it stored. A restart refuses it.
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+            key = self.server.send_holds.hold(path, {"Origin": origin, "Content-Type": "application/json"}, body, 0,
+                                              immediate=True)["hold"]
+            stored = self.server.root / send_hold.HOLD_FOLDER / f"{key}.json"
+            _ = stored.write_text(json.dumps({**cast(dict[str, object], json.loads(stored.read_text())), "state": "applying"}))
+            restarted = restart()
+            result = restarted.result(key, wait=TEST_HANG_GUARD_SECS)
+            assert isinstance(result, send_hold.HeldResponse), result
+            self.assertEqual(result.status, 409, result.body)
+            self.assertTrue(restarted.stop_when_idle(TEST_HANG_GUARD_SECS))
+            # No open save remains, so no alert goes out.
+            self.assertEqual(restarted.open_saves(), {})
+            self.assertEqual(move.call_count, 2)
 
     def test_direct_form_without_a_valid_token_is_not_stored(self) -> None:
         self.server.verified_tailscale_address = self.server.bound_address
@@ -192,33 +235,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}):
             self.check_direct_reply(console_tune.PAGE_PATH, body, identified, after, console_tune, "publish_setting", publish)
         self.assertEqual(conf.read(document).text(key), "1.50")
-
-    def check_queue_move(self, identified: bool, after: bool) -> None:
-        from scripts.build_queue import admission_client, admission_protocol as wire
-        from scripts.build_queue.admission_test_support import AdmissionFixture, GIB
-        from scripts.build_queue.test_queue_order import ids, move_line
-
-        with (AdmissionFixture() as fixture, patch.dict(os.environ, BUILDLOG_DIR=str(fixture.state_dir.parent)),
-              patch.object(serve.ReviewLinksHandler, "queue_move_allowed", return_value=True)):
-            fixture.free(0)
-            fixture.hold_starts()
-            for index in (1, 2):
-                request = fixture.request(need=4 * GIB, since=fixture.clock.now() + index)
-                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
-            line = move_line(fixture)
-            first, second = ids(line)
-            move = wire.QueueMoveRequest(uuid4().hex, second, line.revision, wire.QueueDrop(first, "before"))
-            fields = cast(dict[str, object], json.loads(wire.encode_record(move)))
-            del fields["code_version"]
-            fields["token"] = self.server.new_item_token
-
-            def handle(action: wire.QueueMoveRequest, timeout: float) -> wire.Reply:
-                del timeout
-                return fixture.server.handle_request(action)[0]
-
-            self.check_direct_reply(serve.QUEUE_MOVE_PATH, json.dumps(fields).encode(), identified, after,
-                                    admission_client, "move_queue", handle)
-            self.assertEqual(ids(move_line(fixture)), [second, first])
 
     def check_kill(self, identified: bool, after: bool) -> None:
         run = kill_action.OutsideKillCandidate(17, str(123 + 2 * identified + after), "check")

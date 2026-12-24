@@ -308,34 +308,93 @@ class MemoryHoverTests(unittest.TestCase):
         return cast(list[object], self.page_expression(
             "tooltipRows('row:merge-step', data).map(field => field.value)", {"read_at": 200, "walk": [row]}))
 
-    def test_queue_move_waits_for_the_saved_position(self) -> None:
+    def queue_move_page(self, script: str) -> bytes:
+        """Return a page with the queue move functions and the shared save functions. It repeats a move after 1 ms."""
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        start = html.index("async function sendQueueMove(")
-        sender = html[start:html.index('$("queue-action").addEventListener', start)]
-        probe = """<!doctype html><body><script>""" + page_frame.HELD_SEND_SCRIPT + """
-(async()=>{
-""" + sender + """
- const realFetch=window.fetch, failures=[], move={id:'a'.repeat(24),rowId:'build',answeredAt:0};
- const queueAccess={token:'fixture'},queueMovePath='/move',latest=null;
- let queueMoves=[move],reading,finish,refreshes=0;
- const pageRefresh={refresh:()=>refreshes++},queueMessage=reason=>failures.push(reason);
- const pending=new Promise(resolve=>reading=resolve);
- window.fetch=async(path,options)=>{
-   if(path.startsWith('/send-hold/')) return new Promise(resolve=>{finish=resolve;reading();});
-   if(new Headers(options.headers).has('X-Undo-Hold')) failures.push('The move requested Undo.');
-   return Response.json({hold:move.id,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
- };
- const sent=sendQueueMove(move,{},1,{},{});
- await pending;
- if(queueMoves[0]!==move || move.answeredAt || refreshes || document.body.innerText.includes('Undo'))
-   failures.push('The page must keep the move while it waits.');
- finish(Response.json({answered_at:123},{headers:{'X-Send-Hold-Outcome':'result'}}));
- await sent;
- if(move.answeredAt!==123 || refreshes!==1) failures.push('The page must refresh after the move.');
+        start = html.index("const queueMovePath =")
+        moves = html[start:html.index("const mergeGroupDialog =", start)]
+        self.assertEqual(moves.count("queueRepeatMs = 2000;"), 1)
+        return ("""<!doctype html><body><div id="queue-feedback" hidden><span id="queue-status"></span></div><script>"""
+                + page_frame.HELD_SEND_SCRIPT + "\n(async()=>{\n" + moves.replace("queueRepeatMs = 2000;", "queueRepeatMs = 1;") + """
+ const $=id=>document.getElementById(id), latest=null, failures=[];
+ let refreshes=0;
+ const pageRefresh={refresh:()=>refreshes++};
+ const unconfirmed='The queue could not confirm the move.', line=()=>$('queue-status').textContent;
+ const check=(pass,problem)=>{ if(!pass) failures.push(problem); };
+ const busy=()=>Response.json({reason:'The queue is busy.'},{status:503});
+ const moveOf=digit=>({id:digit.repeat(32),rowId:'build',answeredAt:0});
+ queueAccess={token:'fixture'};
+""" + script + "\n})();\n</script>").encode()
+
+    def test_queue_move_repeats_and_shows_the_waiting_line(self) -> None:
+        probe = self.queue_move_page("""
+ const realFetch=window.fetch;
+ for(const later of ['','Undo not available']){
+  const move=moveOf('a'), ids=[];
+  let reading,finish;
+  const pending=new Promise(resolve=>reading=resolve);
+  queueMoves=[move];
+  refreshes=0;
+  window.fetch=async(path,options)=>{
+   ids.push(JSON.parse(options.body).request_id);
+   if(ids.length===1) return busy();
+   if(ids.length===2) throw new TypeError('No reply.');
+   if(ids.length===3) return new Response('');
+   return new Promise(resolve=>{finish=resolve;reading();});
+  };
+  const sent=sendQueueMove(move,'1',{kind:'QueueMoveRequest'});
+  await pending;
+  check(queueMoves[0]===move && !move.answeredAt && !refreshes,'The page must keep the move while it waits.');
+  check(line()===unconfirmed && !$('queue-feedback').hidden,'The page must show the waiting line.');
+  queueMessage('');
+  check(line()===unconfirmed,'A new action must keep the waiting line.');
+  if(later) queueMessage(later,true);
+  finish(Response.json({answered_at:123}));
+  await sent;
+  check(ids.length===4 && new Set(ids).size===1,'Each repeat must use the same request ID.');
+  check(move.answeredAt===123 && refreshes===1,'The page must refresh after the move.');
+  check(line()===later && $('queue-feedback').hidden===!later,'The end of the wait must remove only its own line.');
+  queueMessage('');
+ }
+ const refused=moveOf('b');
+ let requests=0;
+ queueMoves=[refused];
+ window.fetch=async()=>++requests===1 ? busy() : Response.json({reason:'That step left the queue.'},{status:409});
+ await sendQueueMove(refused,'1',{kind:'QueueMoveRequest'});
+ check(line()==='That step left the queue.' && !queueMoves.length,'A refusal must replace the waiting line.');
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
-</script>"""
-        self.assertEqual(firefox_probe_results(probe.encode()), [[]])
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
+
+    def test_a_new_page_does_not_send_the_waiting_move_of_a_closed_page(self) -> None:
+        probe = self.queue_move_page("""
+ if(location.pathname==='/old' || location.pathname==='/new'){
+  const old=location.pathname==='/old', move=moveOf(old ? 'a' : 'b');
+  window.fetch=async(path,options)=>{
+   parent.sent(JSON.parse(options.body).request_id,line());
+   return old ? busy() : Response.json({answered_at:123});
+  };
+  await sendQueueMove(move,'1',{kind:'QueueMoveRequest'});
+  parent.finished();
+  return;
+ }
+ const open=path=>{const frame=document.createElement('iframe');frame.src=path;document.body.append(frame);return frame;};
+ const ids=[];
+ let repeated,lastLine;
+ const waiting=new Promise(resolve=>repeated=resolve), complete=new Promise(resolve=>window.finished=resolve);
+ window.sent=(id,shown)=>{ids.push(id);lastLine=shown;if(ids.length===2) repeated();};
+ const closed=open('/old');
+ await waiting;
+ check(ids[0]===ids[1] && lastLine===unconfirmed,'The open page must repeat its move.');
+ check(localStorage.length===0,'The page must not store the move.');
+ closed.remove();
+ ids.length=0;
+ open('/new');
+ await complete;
+ check(ids.join()==='b'.repeat(32),'The new page must send only its own move.');
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
 
     def test_step_tooltip_shows_the_merge_group_size(self) -> None:
         fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0, part="all")
@@ -4348,7 +4407,7 @@ function fitLabels() {}
 """
         if queue_move:
             start = html.index("const queueMovePath =")
-            functions += html[start:html.index('$("queue-action").addEventListener', start)]
+            functions += html[start:html.index("const mergeGroupDialog =", start)]
             constants += """
 const document = {activeElement:null};
 function beginCapUpdate() { return null; }

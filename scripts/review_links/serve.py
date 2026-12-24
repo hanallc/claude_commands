@@ -270,7 +270,7 @@ CONSOLE_DOCUMENTS = {
 # Keep the old action path for open tabs and held sends.
 LIST_ACTION_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
 FOLLOW_HOLD_PATHS = LIST_ACTION_PATHS | NEW_ITEM_PATHS | frozenset((
-    go_ledger.GO_PATH, go_ledger.GO_NO_PATH, images.PAGE_PATH, kill_action.PATH, console_tune.PAGE_PATH, QUEUE_MOVE_PATH))
+    go_ledger.GO_PATH, go_ledger.GO_NO_PATH, images.PAGE_PATH, kill_action.PATH, console_tune.PAGE_PATH))
 CONSOLE_NEWS_PATH = f"/{change_page.CONSOLE_FOLDER}/{console.NEWS_NAME}"
 FIXTURE_CONSOLE_PAGES = {"studio": studio_page.PAGE_PATH}
 # These sends change no List record, so a List stop does not hold them.
@@ -2963,10 +2963,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.pause_action_start(route.query)
             return
         if route.path == QUEUE_MOVE_PATH:
-            if self.headers.get(send_hold.REPLAY_HEADER) == "1" or not self.queue_move_allowed(origin_required=True):
-                self.queue_move_post(route.query)
+            # Only the open page repeats a queue move. An older server can have a stored move, which must not apply late.
+            if self.headers.get(send_hold.REPLAY_HEADER) == "1":
+                self.json_response(409, {"reason": "The queue move was not applied."})
             else:
-                self.store_direct(route, lambda: self.queue_move_post(route.query))
+                self.queue_move_post(route.query)
             return
         if route.path == scheduled_runs.LOG_PATH:
             self.scheduled_run_logs(route.query)
@@ -5519,10 +5520,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def queue_move_post(self, query: str) -> None:
         settings = conf.read_or_repository("build_queue")
         try:
-            server = cast(ReviewLinksServer, self.server)
-            replay = (self.headers.get(send_hold.REPLAY_HEADER) == "1"
-                      and server.send_holds.has_checked_token(self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")))
-            if not replay and not self.queue_move_allowed(origin_required=True):
+            if not self.queue_move_allowed(origin_required=True):
                 self.json_response(403, {"reason": "Queue moves require the operator's Tailscale account."})
                 return
             if query or self.headers.get_content_type() != "application/json":
@@ -5548,8 +5546,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not self.valid_request_token(fields.pop("token", None)):
                 self.json_response(403, {"reason": "The queue move token expired. Refresh Builds."})
                 return
-            if "request_id" not in fields and self.replay_action_id():
-                fields["request_id"] = self.replay_action_id()
             kind = fields.get("kind")
             if "code_version" in fields or kind not in ("QueueMoveRequest", "QueueUndoRequest"):
                 raise ValueError("Send one queue move or Undo request.")
@@ -6895,8 +6891,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         size = int(lengths[0])
         if route.path == kill_action.PATH:
             limit = conf.read_or_repository("review_links").whole("kill.request_bytes")
-        elif route.path == QUEUE_MOVE_PATH:
-            limit = conf.read_or_repository("build_queue").whole("move_request_bytes")
         elif route.path in SETTING_PATHS:
             limit = 512 if route.path == alerts_page.PAGE_PATH else 4096
         elif route.path in LIST_ACTION_PATHS and not route.query:
@@ -7016,7 +7010,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def distinct_action(self, path: str, body: bytes, key: str) -> bytes:
         """Keep the signed prefix of a List request. Give different words their own action receipt."""
         identity = send_hold.action_id(key)
-        if path in NEW_ITEM_PATHS or path == QUEUE_MOVE_PATH:
+        if path in NEW_ITEM_PATHS:
             try:
                 payload = cast(object, json.loads(body))
             except (ValueError, RecursionError):
@@ -7024,11 +7018,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if isinstance(payload, dict):
                 draft = cast(dict[str, object], payload)
                 previous = str(draft.get("request_id", ""))
-                draft["request_id"] = (identity if path == QUEUE_MOVE_PATH else
+                draft["request_id"] = (
                     re.sub(r"(?<=-)[0-9a-f]{32}(?=-|$)", identity, previous, count=1)
                     if re.match(r"(?:s1|r[126])-[0-9a-f]{32}(?:-|$)", previous) else "r6-" + identity)
                 capture = draft.get("capture_key")
-                if (path in NEW_ITEM_PATHS and isinstance(capture, str)
+                if (isinstance(capture, str)
                         and new_item_dialog.capture_key_matches_draft(capture, previous)):
                     destination = str(draft["request_id"]) + capture[len(previous):]
                     cast(ReviewLinksServer, self.server).page_captures.copy_draft(capture, destination)
@@ -7508,8 +7502,6 @@ class StudioSendHolds(send_hold.Holds):
     @override
     def shared_values(self, saved: send_hold.PendingFile) -> frozenset[str]:
         path = urlsplit(saved["path"]).path
-        if path == QUEUE_MOVE_PATH:
-            return frozenset(("build-queue",))
         if path in SETTING_PATHS or path == pause_actions.PATH:
             body = base64.b64decode(saved["body"])
             if path == pause_actions.PATH:

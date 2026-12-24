@@ -6264,6 +6264,13 @@ An Undo sends the original move ID in addition to the common fields.
 The admission service restores the anchor it saved for that move.
 The console and the admission socket reject fields outside the request type.
 The admission service commits the move on its loop and replays the reply for a repeated request ID.
+Only the open page holds a move that waits for an answer. The page and the server do not store it.
+After a 5xx reply, no reply or an incomplete reply, the page sends the same request again after 2 seconds.
+The page stops a request that has no reply after 10 seconds.
+While a move waits, `queue-status` shows "The queue could not confirm the move."
+The answer removes that line, and a refusal shows its reason. A page with a waiting move does not reload for a new version.
+A closed or loaded page sends no old move, and a server restart repeats none.
+The server refuses a stored move of an older version with HTTP 409.
 The console returns HTTP 409 with the current order when it detects a conflict.
 
 ## Old investigation forms after release
@@ -6282,7 +6289,7 @@ If a temporary fault interrupts a stored save, these routes return HTTP 202 with
 
 - The List, Studio List actions and Go
 - Mockups and both New item paths
-- Kill and queue moves on Builds
+- Kill on Builds
 - Settings at `/console/tune`
 
 The server supplies an ID when the browser omits it.
@@ -6329,7 +6336,7 @@ Saves that must keep their order give one alert, for the oldest open save.
 A save that waited behind another starts its time limit when it becomes the oldest.
 The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
-Queue moves, Kill and settings are such saves.
+Kill and settings are such saves.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.
