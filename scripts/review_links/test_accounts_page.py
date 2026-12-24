@@ -7432,7 +7432,7 @@ window.fetch=async(path,options)=>{
   }
   canMove=false;
   field('[name=target][value=claude1]').click();await flush();
-  check(hint()==='No member can move.' && !shown(note()) && !shown(field('[data-move-when]')),
+  check(hint()==='Save is not available, because 1 member cannot move.' && !shown(note()) && !shown(field('[data-move-when]')),
    'Promise no start for a worker that cannot move: '+hint());
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
