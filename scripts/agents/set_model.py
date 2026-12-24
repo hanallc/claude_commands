@@ -1423,6 +1423,7 @@ def _record_restart(row: staff.StaffRow, result: ProfileMemberResult, outcome: a
     else:
         result["status"] = "pending"
         result["reason"] = accounts.move_result_line(outcome).removeprefix(f"{outcome.session_id}: ")
+        result["short_reason"] = accounts.move_result_short_reason(outcome)
     return True
 
 
@@ -1712,7 +1713,10 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         proof = _peer_results([row], command, tuple(SessionState),
                                               limit=remote.WhileLinkAlive(kind="while link alive"))[row.id]
                         if proof.state is not SessionState.CONFIRMED or proof.account != target.account:
-                            raise ValueError(proof.reason or "the destination native account is unproved")
+                            result["reason"] = proof.reason or "the destination native account is unproved"
+                            result["short_reason"] = result["reason"].removeprefix(f"{row.id}: ").removeprefix(
+                                f"{row.current_session}: ").removeprefix("not moved: ").removeprefix("move pending: ")
+                            continue
                         result["observed_account"], result["observed_profile"] = proof.account, profile
                         result["status"], result["reason"] = "confirmed", ""
                         progress[row.id] = result
@@ -1750,6 +1754,7 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         result["status"], result["reason"] = "scheduled", ""
                     else:
                         result["reason"] = accounts.move_result_line(outcome)
+                        result["short_reason"] = accounts.move_result_short_reason(outcome)
                 if applied:
                     if not pane:
                         raise ValueError("the destination native owner is unproved")
@@ -2022,6 +2027,8 @@ def _profile_switch_outcome(result: ProfileMemberResult, switched: stop_resume.P
 
     if isinstance(switched, stop_resume.ProfileSwitchPending):
         result["status"], result["reason"] = "pending", switched.reason
+        if switched.short_reason:
+            result["short_reason"] = switched.short_reason
     elif isinstance(switched, stop_resume.ProfileSwitchRolledBack):
         result["status"], result["reason"] = "rolled back", switched.reason
         result["observed_profile"] = result["actual_profile"]
@@ -2090,11 +2097,14 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         if program_changes and not legacy_group:
             claim = moves.read_member_move_claims(row.id).admitted
             if isinstance(claim, moves.MemberMoveClaim) and claim.request.driver is moves.ProfileFamilyMove.SWITCH:
-                result["status"] = "pending"
-                result["reason"] = (f"the member paused during the switch. To finish the move, run `agents resume {row.name}`."
-                                    if claim.request.operation in (operation.id, operation.previous)
-                                    else stop_resume.open_move_refusal(row, claim.request))
-                return result
+                if claim.request.operation in (operation.id, operation.previous):
+                    pending = stop_resume.ProfileSwitchPending(
+                        f"the member paused during the switch. To finish the move, run `agents resume {row.name}`.",
+                        "The session paused during the move.")
+                else:
+                    refusal = stop_resume.OpenMoveRefused(row, claim.request)
+                    pending = stop_resume.ProfileSwitchPending(str(refusal), refusal.short_reason)
+                return _profile_switch_outcome(result, pending)
         if target.account and not program_changes and not keep_worker_account:
             reason = _publish_paused_profile(member, expected, operation.id, pilot=prepared.pilot)
             if reason:
@@ -2161,6 +2171,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                     idle_account_move = True
                 elif not isinstance(moved, stop_results.ClaudeUp):
                     result["status"], result["reason"] = "pending", accounts.move_result_line(moved)
+                    result["short_reason"] = accounts.move_result_short_reason(moved)
                     return result
                 else:
                     proof = _profile_account_proof(row, before)
