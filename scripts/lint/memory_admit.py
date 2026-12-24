@@ -812,13 +812,29 @@ def test_phase_need(row: Mapping[str, object], host: str, now: datetime, root: P
                     config: MemoryConfig,
                     share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE
                     ) -> TestPhaseNeed | NoTestPhaseNeed:
-    """Freeze the history need and margin when the reservation need is written."""
+    """Freeze the history need and margin when the reservation need is written.
+
+    A release run reads only release rows. Without such a row, it uses the normal need with the release headroom.
+    """
+    path = history_path if history_path is not None else root / "admission/anon_peaks.jsonl"
+
+    def need(rows: Iterable[Mapping[str, object]]) -> TestPhaseNeed | NoTestPhaseNeed:
+        return test_phase_need_from_rows(rows, row, host, now, config.test_phase_margin, share_percent=share_percent)
+
+    if need(()) == NoTestPhaseNeed("no_width"):
+        return NoTestPhaseNeed("no_width")
     try:
-        path = history_path if history_path is not None else root / "admission/anon_peaks.jsonl"
-        return test_phase_need_from_rows(step_estimator.anonymous_history_rows(path), row, host, now, config.test_phase_margin,
-                                         share_percent=share_percent)
+        history = step_estimator.nextest_history(path, host, row.get("repo_identity"), now)
     except OSError:
         return NoTestPhaseNeed("no_history")
+    if row.get("cargo_profile") != "release":
+        return need(history.normal)
+    release = need(history.release)
+    if isinstance(release, TestPhaseNeed):
+        return release
+    normal = need(history.normal)
+    return (replace(normal, bytes=step_estimator.release_need_bytes(normal.bytes, config))
+            if isinstance(normal, TestPhaseNeed) else normal)
 
 
 def test_phase_path(row: Reservation) -> Path | NoTestPhaseFile:
@@ -3124,6 +3140,8 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
                     history["status"] = intent["status"]
                 if "shape" in row:
                     history["shape"] = row["shape"]
+                if "cargo_profile" in row:
+                    history["cargo_profile"] = row["cargo_profile"]
                 for name in ("test_phase_peak_bytes", "test_phase_started_at", "test_phase_need", "test_phase_charge_use"):
                     if name in intent:
                         history[name] = cast(Mapping[str, object], intent)[name]

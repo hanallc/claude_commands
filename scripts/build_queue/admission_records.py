@@ -515,6 +515,8 @@ class Reservation(TypedDict):
     package: NotRequired[str]
     filters: NotRequired[list[str]]
     shape: NotRequired[str]
+    # The Cargo build profile of a test step.
+    cargo_profile: NotRequired[str]
     reservation_id: NotRequired[str]
     scoped: NotRequired[bool]
     finalization: NotRequired[FinalizationIntent]
