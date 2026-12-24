@@ -431,6 +431,12 @@ class AddUnitRerunTests(AddUnitTestCase):
         transcript = Path(self.env["HOME"]) / ".claude3/projects/fixture" / f"{brief.current_session}.jsonl"
         transcript.parent.mkdir(parents=True, exist_ok=True)
         _ = transcript.write_text('{"type":"user"}\n')
+        document = self.doc.read_bytes()
+        with patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(1234)):
+            running = self.cli("alpha", "docs/plans/given.md")
+        self.assertEqual((running.returncode, running.stderr), (
+            2, "add_unit: alpha still runs its brief. Run agents stop alpha, then repeat this start.\n"))
+        self.assertEqual(self.doc.read_bytes(), document)
         with patch.object(add_unit, "launch_session", side_effect=RuntimeError("stopped before the launch")):
             stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertIn("stopped before the launch", stopped.stderr)

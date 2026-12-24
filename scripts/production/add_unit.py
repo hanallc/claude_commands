@@ -758,9 +758,14 @@ def _gives_row_to_start(request: UnitLaunch, row: staff.StaffRow) -> bool:
 def _require_stopped_brief(row: staff.StaffRow) -> None:
     """Refuse to replace a brief conversation that can still run."""
     if models_registry.conversation_family(row) == "codex":
-        require_stopped_codex_unit(row.name, row)
-    elif not isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive):
-        raise Refusal(f"{row.name} still runs its brief. Stop it, then repeat this start.")
+        observed = herdr.read_conversation(row.current_session, "codex")
+        running = isinstance(observed, herdr.LiveConversation) and len(observed.pids) == 1
+        if not running:
+            require_stopped_codex_unit(row.name, row)
+    else:
+        running = not isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)
+    if running:
+        raise Refusal(f"{row.name} still runs its brief. Run {shlex.join(['agents', 'stop', row.name])}, then repeat this start.")
 
 
 def require_no_stopped_conversation(row: staff.StaffRow) -> None:

@@ -900,7 +900,8 @@ class AddUnitAccountsTests(AddUnitTestCase):
                 select_account("codex2")
                 plan = (name, "docs/plans/given.md", "--unit-type", unit_type)
                 live_brief = self.cli(*plan)
-                self.assertIn(f"{name}: the enrolled Codex conversation still runs", live_brief.stderr)
+                self.assertEqual((live_brief.returncode, live_brief.stderr), (
+                    2, f"add_unit: {name} still runs its brief. Run agents stop {name}, then repeat this start.\n"))
                 running = False
                 identity = fixture_runtime_id("codex-plan")
                 process = replace(process, identity=pane_reader.EnvironmentThread(identity))
