@@ -3048,6 +3048,7 @@ If the server saved **Stopped**, it resumes only pending delivery.
 The server retains a verified handle for two `page_refresh_seconds` intervals.
 If the live row disappears, the retained handle can report an already ended run.
 The Tests outside the queue table offers **Kill this run** for local commands with a verified starter and stop path.
+A row with no known starter also offers Kill. Kill then sends one TERM to the PID of the row after a check of its start time, and it sends no message.
 A row below a test run with a stop route uses the Kill reference of that test run row (List 1010).
 Both rows then show one Kill action, and Kill takes the test run route above.
 The ancestor must match the `copies.py` run by PID and start time.
