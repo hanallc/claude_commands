@@ -27,6 +27,7 @@ from scripts.accounts import accounts, moves, next_moves, role_map, test_account
 from scripts.accounts.test_role_map import set_fixture_test_route as set_fixture_test_route
 from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
+from scripts.agents.profile_switch_journal import settings_from_profile
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.lib import conf_fixture, models_registry, nix_env, registry_rows, session_footer
@@ -1199,7 +1200,7 @@ unit.director=flex
                         result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=account, pilot=True)
                     verified.assert_called_once()
                     self.assertEqual(verified.call_args.args[1:],
-                                     ("w1:p1", row.current_session, set_model.settings_from_profile(preview["profile"])))
+                                     ("w1:p1", row.current_session, settings_from_profile(preview["profile"])))
                     self.assertEqual(result.report.get("observed_profile"), preview["profile"])
                     self.assertEqual((result.exit_code, result.report.get("observed_account")), (0, "claude2"), result)
                     self.assertEqual(self.registry.read_bytes(), before)
