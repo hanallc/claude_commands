@@ -14975,7 +14975,8 @@ def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentPar
     _ = answer.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + _CALLER_FIRST_HELP)
     ask = commands.add_parser("ask", help="ask nate for a choice, a Go or an approval")
     _ = ask.add_argument("id", help="the List item ID, such as L1")
-    _ = ask.add_argument("--kind", required=True, choices=[kind.value for kind in AskKind])
+    _ = ask.add_argument("--kind", required=True, choices=[kind.value for kind in AskKind],
+                         help="go: only when work stops until the answer; approval: work continues; choice: a question with 2 to 4 answers")
     _ = ask.add_argument("--target", required=True, help="the staff ID of the session that needs the answer")
     _ = ask.add_argument("--what", required=True, help="the question or the change that needs approval")
     _ = ask.add_argument("--why", required=True, help="why the session needs nate's word")
@@ -14983,7 +14984,7 @@ def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentPar
     _ = ask.add_argument("--then", help="say what happens after the choice")
     _ = ask.add_argument("--config", action="store_true", help="the change is a settings.json, CLAUDE.md or config change")
     _ = ask.add_argument("--team", help="the staff ID of the team that needs the Go")
-    _ = ask.add_argument("--stops", help="what waits for the Go")
+    _ = ask.add_argument("--stops", help="for a Go: the exact work that stops until the answer")
     _ = ask.add_argument("--command", dest="go_command", help="the refused command and reason on one line")
     for name in ("go-result", "go-close-in-tab"):
         go = commands.add_parser(name)
