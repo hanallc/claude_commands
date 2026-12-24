@@ -28,7 +28,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import threading
 from collections.abc import Callable, Generator, Mapping
@@ -66,7 +65,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.production.development_roles import is_test_kind
 from scripts.list_stop import admission as list_admission
-from scripts.review_links import stop_view
+from scripts.review_links import capture_profile, stop_view
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
@@ -268,7 +267,8 @@ FIXTURE_CONSOLE_PAGES = {"studio": studio_page.PAGE_PATH}
 # These sends change no List record, so a List stop does not hold them.
 SETTING_PATHS = frozenset((settings_page.PAGE_PATH, accounts_page.PAGE_PATH, alerts_page.PAGE_PATH))
 OTHER_POST_PATHS = ATTACHMENT_PATHS | frozenset((
-    kill_action.PATH, page_frame.PAGE_SAVE_REPORT_PATH, QUOTA_AMOUNTS_PATH, AWS_IMAGE_READ_PATH, CONSOLE_NEWS_PATH))
+    kill_action.PATH, page_frame.PAGE_SAVE_REPORT_PATH, QUOTA_AMOUNTS_PATH, AWS_IMAGE_READ_PATH, CONSOLE_NEWS_PATH,
+    go_ledger.GO_WORDS_PATH))
 OUTSIDE_LIST = OTHER_POST_PATHS | SETTING_PATHS | {pause_actions.PATH, console_tune.PAGE_PATH}
 LIST_STOP_WAIT = "The server saved your action. It applies when the List is released."
 LEGACY_DELIVERED_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered.html"
@@ -432,23 +432,34 @@ def page_screenshot(firefox: str, render_url: str, capture: new_item_dialog.Live
     """Render the live snapshot at its original viewport size."""
     request = capture.request
     limit = new_item_dialog.read_stored_image_byte_limit()
-    with tempfile.TemporaryDirectory(prefix="console-capture-") as folder:
-        profile = Path(folder)
-        output = profile / "page.png"
-        theme = int(request.dark)
-        _ = (profile / "user.js").write_text(
-            f'user_pref("ui.systemUsesDarkTheme", {theme});\n'
-            + 'user_pref("layout.css.devPixelsPerPx", "1.0");\n'
-            + 'user_pref("ui.prefersReducedMotion", 1);\n'
-            + 'user_pref("network.proxy.type", 0);\n', encoding="utf-8")
-        run_process_group([firefox, "--headless", "--no-remote", "--profile", folder,
+    settings = (f'user_pref("ui.systemUsesDarkTheme", {int(request.dark)});\n'
+                + 'user_pref("layout.css.devPixelsPerPx", "1.0");\n'
+                + 'user_pref("ui.prefersReducedMotion", 1);\n'
+                + 'user_pref("network.proxy.type", 0);\n')
+    capture_profile.remove_left_profiles()
+    with capture_profile.capture_profile(settings) as profile:
+        output = profile.folder / "page.png"
+        run_process_group([firefox, "--headless", "--no-remote", "--profile", str(profile.folder),
                            "--window-size", f"{request.width},{request.height}", "--screenshot", str(output), render_url],
-                          timeout=15).check_returncode()
+                          timeout=15, pass_fds=(profile.lock,)).check_returncode()
         with output.open("rb") as stream:
             image = stream.read(limit + 1)
     if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > limit:
         raise OSError("Firefox did not return a PNG within the attachment limit.")
     return image
+
+
+def page_capture_failure(error: OSError | subprocess.SubprocessError) -> str:
+    """Name why a picture failed. The error text of a command holds the page address, so do not use it."""
+    match error:
+        case subprocess.TimeoutExpired():
+            return f"Firefox did not finish in {error.timeout:g} s"
+        case subprocess.CalledProcessError():
+            return f"Firefox ended with status {error.returncode}"
+        case OSError():
+            return error.strerror or " ".join(str(error).splitlines())
+        case _:
+            return type(error).__name__
 
 
 PAGE_CAPTURE_TTL_SECONDS = 600
@@ -2076,6 +2087,13 @@ def builds_operator(peer: tuple[str, int]) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class SendFault(change_page.DeliveryUnconfirmed):
+    """The send of a saved action ended with an error of the server."""
+
+    label: str = ""
+
+
 def held_delivery_result(outcome: change_page.DeliveryOutcome, no_message: bool = False) -> dict[str, object]:
     """Report the transport result without changing the status of the saved action."""
     if no_message:
@@ -2083,14 +2101,36 @@ def held_delivery_result(outcome: change_page.DeliveryOutcome, no_message: bool 
     if isinstance(outcome, change_page.FailedDelivery):
         return {"send_failure": "Delivery failed: " + outcome.last_error}
     if isinstance(outcome, change_page.DeliveryUnconfirmed):
-        return {"send_failure": "The sender has not confirmed delivery.", "delivery_unconfirmed": True}
+        text = (f"The server saved {outcome.label} but could not confirm delivery." if isinstance(outcome, SendFault) else
+                "The sender has not confirmed delivery.")
+        return {"send_failure": text, "delivery_unconfirmed": True}
     return {}
+
+
+LOST_GO_WORDS: dict[str, object] = {"words_receipt": True, "words_delivery": "lost"}
 
 
 def words_delivery_result(outcome: change_page.DeliveryOutcome) -> dict[str, object]:
     state = ("delivered" if isinstance(outcome, change_page.DeliveryConfirmed) else
              "failed" if isinstance(outcome, change_page.FailedDelivery) else "unconfirmed")
     return {"words_receipt": True, "words_delivery": state, **held_delivery_result(outcome)}
+
+
+@dataclass(frozen=True)
+class SendSubject:
+    """The List item and the request or ask of one send."""
+
+    keeper: str
+    identity: str
+    request: str
+
+    @classmethod
+    def of(cls, fields: dict[str, list[str]], name: Literal["request", "ask"]) -> SendSubject:
+        return cls(*(fields.get(key, [""])[0] for key in ("keeper", "id", name)))
+
+
+# The send of a saved action still runs, so the page asks again.
+SEND_CONTINUES: dict[str, object] = {"words_receipt": True, "words_delivery": "pending"}
 
 
 def page_token(folder: Path) -> str:
@@ -2454,12 +2494,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == pasted_image.PATH:
             self.pasted_image_read(route.query)
             return None
-        if route.path == go_ledger.GO_CHECK_PATH:
+        if route.path in (go_ledger.GO_CHECK_PATH, go_ledger.GO_RETURN_PATH):
             with list_admission.operation(wait=False) as entered:
                 if entered is list_admission.Admission.STOPPED:
-                    self.json_response(503, {"ok": False, "text": "The List is stopped. Check this Go again after the release."})
+                    self.json_response(503, {"ok": False, "text": "The List is stopped. Run the same command again after the release."})
                 else:
-                    self.go_check(route.query)
+                    (self.go_check if route.path == go_ledger.GO_CHECK_PATH else self.go_return)(route.query)
             return None
         if route.path == console_tune.PAGE_PATH:
             self.tune_token(route.query)
@@ -2950,18 +2990,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 request_id = request_ids[0]
         if request_id:
             cast(ReviewLinksServer, self.server).start_image_request(request_id)
-        # News and scheduled logs use POST for reads.
-        read = route.path in (CONSOLE_NEWS_PATH, scheduled_runs.LOG_PATH)
+        # News, scheduled logs and the state of kept Go words use POST for reads.
+        # An agent files an item, but no page load of nate waits for it.
+        no_save = (route.path in (CONSOLE_NEWS_PATH, scheduled_runs.LOG_PATH, go_ledger.GO_WORDS_PATH)
+                   or self.headers.get(send_hold.AGENT_HEADER) == "1")
         cache = cast(ReviewLinksServer, self.server).studio_cache
         replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
-        save = nullcontext() if read else cache.record_save() if replay else cache.saving()
+        save = nullcontext() if no_save else cache.record_save() if replay else cache.saving()
         try:
             with save:
-                self._save_reply_pending = not read
+                self._save_reply_pending = not no_save
                 self._post_route(route)
         finally:
             self._save_reply_pending = False
-            if not read and not replay:
+            if not no_save and not replay:
                 cast(ReviewLinksServer, self.server).review_cache.wake_for_check()
             if request_id:
                 cast(ReviewLinksServer, self.server).finish_image_request(request_id)
@@ -3129,6 +3171,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if route.path == go_ledger.GO_NO_PATH:
             self._write_post(self.go_no_post)
+            return
+        if route.path == go_ledger.GO_WORDS_PATH:
+            self.go_words_post()
             return
         if route.path == CONSOLE_NEWS_PATH:
             self.news_post()
@@ -6132,7 +6177,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             if fields.get("words-retries") == ["1"]:
                 with server.list_store_access(), server.staff_read_scope():
-                    retries = list_page.saved_words_retries(server.root, server.store_folder, fields)
+                    retries = list_page.saved_words_retries(server.root, server.store_folder, fields, server.item_sends(fields))
                 self.json_response(200, {"words_retries": retries.retries, "complete": retries.complete,
                                          "missing": retries.missing, "lost": retries.lost})
                 return
@@ -6417,7 +6462,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         and (not studio_words or isinstance(words_outcome, change_page.DeliveryConfirmed))):
                     self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
             return
-        with server.item_delivery(pending or has_words) as check:
+        with server.item_delivery(pending or has_words, SendSubject.of(fields, "request") if has_words else None) as check:
             try:
                 if check:
                     reply["delivery"] = check
@@ -6435,10 +6480,37 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 except OSError as error:
                     print(f"review-links delivery status: {error}", file=sys.stderr)
 
+    def reply_then_send(self, reply: dict[str, object], send: Callable[[], change_page.DeliveryOutcome | None], name: str,
+                        fault: str = "", *, subject: SendSubject | None = None) -> None:
+        """Answer a saved action before its send. The page reads the result of the send with the delivery key of the answer.
+
+        Without a result from `send`, the page reads the saved record. `fault` names the action in the text of a server error.
+        """
+        server = cast(ReviewLinksServer, self.server)
+        with server.item_delivery(True, subject) as check:
+            try:
+                self.json_response(200, {**reply, "delivery": check})
+            finally:
+                try:
+                    outcome = send()
+                except (OSError, ValueError) as error:
+                    print(f"review-links {name} delivery: {error}", file=sys.stderr)
+                    outcome = SendFault(label=fault) if fault else None
+                if outcome is not None:
+                    server.keep_send_result(check, outcome)
+
+    def send_continues(self, fields: dict[str, list[str]]) -> bool:
+        """Tell the page to ask again when the send of its action still runs."""
+        server = cast(ReviewLinksServer, self.server)
+        if not server.await_item_delivery(fields.get("delivery", [""])[0]):
+            return False
+        self.json_response(200, SEND_CONTINUES)
+        return True
+
     def list_words_result(self, server: ReviewLinksServer, fields: dict[str, list[str]], *, retry: bool,
                           token_checked: bool = False) -> None:
-        if not retry:
-            server.await_item_delivery(fields.get("delivery", [""])[0])
+        if not retry and self.send_continues(fields):
+            return
         with server.list_store_access():
             address = list_page.ListActionRequest.read(server.root, fields, token_checked=token_checked)
             unprepared: the_list.UnpreparedPriorityWords | the_list.RefuseUnpreparedPriorityWords = (
@@ -6458,27 +6530,35 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                          "priority_outcome": outcome, "priority_request": fields["request"][0]})
                 return
             delivery = list_page.ListFeedbackDelivery(address.keeper, address.identity, notice.request)
-            if retry:
-                with change_page.retry_saved_words():
-                    outcome = list_page.deliver_with_outcome(delivery, retry_words=True)
-            else:
-                outcome = list_page.words_delivery_status(delivery)
-            result = words_delivery_result(outcome)
-            if isinstance(priority, list_records.PriorityWordsRequest):
-                result["priority_outcome"] = "saved"
-                result["priority_request"] = fields["request"][0]
-                server.clear_staff_snapshot()
-            if not isinstance(outcome, change_page.DeliveryConfirmed):
-                item = list_records.load(delivery.keeper, delivery.identity)
-                notice = the_list.feedback_requests(item).get(delivery.request)
-                if notice is not None:
-                    members = list_page.words_preview_members()
-                    missing = list_page.notice_failures(the_list.feedback_requests(item).values())
-                    result["words_retry_preview"] = list_page.list_words_preview(delivery.keeper, notice, members, missing)
-        self.json_response(200, result)
+            if not retry:
+                outcome = server.take_send_result(fields) or list_page.words_delivery_status(delivery)
+                result = words_delivery_result(outcome)
+                if isinstance(priority, list_records.PriorityWordsRequest):
+                    result["priority_outcome"] = "saved"
+                    result["priority_request"] = fields["request"][0]
+                    server.clear_staff_snapshot()
+                if not isinstance(outcome, change_page.DeliveryConfirmed):
+                    item = list_records.load(delivery.keeper, delivery.identity)
+                    notice = the_list.feedback_requests(item).get(delivery.request)
+                    if notice is not None:
+                        members = list_page.words_preview_members()
+                        missing = list_page.notice_failures(the_list.feedback_requests(item).values())
+                        result["words_retry_preview"] = list_page.list_words_preview(delivery.keeper, notice, members, missing)
+                self.json_response(200, result)
+                return
+
+        def send() -> change_page.DeliveryOutcome:
+            with change_page.retry_saved_words():
+                return list_page.deliver_with_outcome(delivery, retry_words=True)
+
+        self.reply_then_send(SEND_CONTINUES, send, "List words", subject=SendSubject.of(fields, "request"))
 
     def go_post(self) -> None:
         """Write the ledger record, close the ask and send the Go. A Go from any device counts, natedev included."""
+        with go_ledger.GoSend(cast(ReviewLinksServer, self.server).store_folder) as sending:
+            self.save_and_send_go(sending)
+
+    def save_and_send_go(self, sending: go_ledger.GoSend) -> None:
         server = cast(ReviewLinksServer, self.server)
         client = self.client_address[0]
         label = "Go"
@@ -6491,19 +6571,45 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = self.rfile.read(length).decode("utf-8")
             fields = parse_qs(body, keep_blank_values=True)
             mode = fields.get("delivery-mode", [""])[0]
-            if mode in ("status", "retry"):
-                if mode == "status":
-                    server.await_item_delivery(fields.get("delivery", [""])[0])
+            if mode in ("lost", "unsent"):
+                held = server.send_holds.active_bodies(go_ledger.GO_PATH)
                 with server.list_store_access():
-                    go_id = list_page.saved_go_words(server.root, server.store_folder, body, token_checked=token_checked)
-                    if mode == "retry":
-                        with change_page.retry_saved_words():
-                            outcome = list_page.deliver_go(server.store_folder, go_id, retry_words=True)
-                    else:
-                        outcome = list_page.go_words_status(server.store_folder, go_id)
+                    note = (list_page.keep_lost_go_words(server.root, server.store_folder, body, token_checked=token_checked)
+                            if mode == "lost" else
+                            list_page.keep_unsent_go_words(server.root, server.store_folder, body, held, token_checked=token_checked))
+                    server.send_unapplied(note)
+                self.json_response(200, note.reply())
+                return
+            if mode != "status":
+                keeper, identity, ask_id = (fields.get(name, [""])[0] for name in ("keeper", "id", "ask"))
+                sending.start(f"{keeper}/{identity}", ask_id)
+            if mode == "retry":
+                with server.list_store_access():
+                    if list_page.lost_go_words(server.root, server.store_folder, body, token_checked=token_checked):
+                        sending.end()
+                        self.json_response(200, LOST_GO_WORDS)
+                        return
+                    saved_go = list_page.saved_go(server.root, server.store_folder, body, token_checked=token_checked)
+                sending.draw_again()
+
+                def send_again() -> change_page.DeliveryOutcome:
+                    with sending, change_page.retry_saved_words():
+                        return list_page.deliver_go(server.store_folder, saved_go, retry_words=True)
+
+                self.reply_then_send(SEND_CONTINUES, send_again, "List Go", subject=SendSubject.of(fields, "ask"))
+                return
+            if mode == "status":
+                if self.send_continues(fields):
+                    return
+                with server.list_store_access():
+                    if list_page.lost_go_words(server.root, server.store_folder, body, token_checked=token_checked):
+                        self.json_response(200, LOST_GO_WORDS)
+                        return
+                    go_id = list_page.saved_go(server.root, server.store_folder, body, token_checked=token_checked)
+                    outcome = server.take_send_result(fields) or list_page.go_words_status(server.store_folder, go_id)
                     result = words_delivery_result(outcome)
-                    if not isinstance(outcome, change_page.DeliveryConfirmed):
-                        entry = go_ledger.read(server.store_folder, go_id)
+                    entry = go_ledger.read(server.store_folder, go_id)
+                    if entry.get("feedback") and not isinstance(outcome, change_page.DeliveryConfirmed):
                         result["words_retry_preview"] = list_page.go_words_preview(entry, list_page.words_preview_members())
                 self.json_response(200, result)
                 return
@@ -6512,44 +6618,59 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with server.list_store_access(), server.staff_save_scope():
                 go_id, current = list_page.save_go(server.root, server.store_folder, body, client, go_id=self.replay_action_id(),
                                                    token_checked=token_checked, review_records=server.list_review_records())
-        except the_list.ActionChanged as error:
-            self.keep_action(fields, str(error))
-            return
-        except conf.Unusable:
-            self.json_response(503, {"pending": True})
-            return
-        except ValueError as error:
-            if not self.keep_unproved(error):
-                self.browser_failure(400, str(error), error)
-            return
-        except list_page.GoSavedUnsent as error:
-            self.browser_failure(503, f"The {label} is saved. The server sends it again until it arrives.", error)
-            return
-        except OSError as error:
-            self.browser_failure(503, f"The {label} could not be saved. Try again.", error)
+        except (OSError, ValueError) as error:
+            # The page can load again at the reply, so it must not find a send.
+            sending.end()
+            self.refuse_go(error, fields, label)
             return
         reply: dict[str, object] = {"state": "sent", **({"detail_unavailable": True} if current is None else current)}
         if "answer" in fields:
             reply["saved_answer"] = fields["answer"][0]
-        if not carries_words and self.headers.get("X-Review-Delivery-Result") == "go":
-            try:
-                reply.update(held_delivery_result(list_page.deliver_go(server.store_folder, go_id)))
-            except (OSError, ValueError) as error:
-                print(f"review-links List Go delivery: {error}", file=sys.stderr)
-                reply["delivery_unconfirmed"] = True
-                reply["send_failure"] = f"The server saved the {label} but could not confirm delivery."
-            self.json_response(200, reply)
-            return
-        with server.item_delivery(carries_words) as check:
-            if check:
-                reply.update(words_receipt=True, delivery=check)
-            try:
-                self.json_response(200, reply)
-            finally:
-                try:
-                    _ = list_page.deliver_go(server.store_folder, go_id)
-                except (OSError, ValueError) as error:
-                    print(f"review-links List Go delivery: {error}", file=sys.stderr)
+        if carries_words:
+            reply["words_receipt"] = True
+
+        def send() -> change_page.DeliveryOutcome | None:
+            with sending:
+                outcome = list_page.deliver_go(server.store_folder, go_id)
+            return None if carries_words else outcome
+
+        self.reply_then_send(reply, send, "List Go", "" if carries_words else f"the {label}",
+                             subject=SendSubject.of(fields, "ask"))
+
+    def refuse_go(self, error: OSError | ValueError, fields: dict[str, list[str]], label: str) -> None:
+        """Answer a press that sends nothing now."""
+        match error:
+            case the_list.ActionChanged():
+                self.keep_action(fields, str(error))
+            case conf.Unusable():
+                self.json_response(503, {"pending": True})
+            case ValueError():
+                if not self.keep_unproved(error):
+                    self.browser_failure(400, str(error), error)
+            case list_page.GoSavedUnsent():
+                self.browser_failure(503, f"The {label} is saved. The server sends it again until it arrives.", error)
+            case _:
+                self.browser_failure(503, f"The {label} could not be saved. Try again.", error)
+
+    def go_words_post(self) -> None:
+        """Say which of the Go words that a browser keeps are on the server."""
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            # One request holds the Go words of all items that a browser keeps.
+            if not 0 < length <= server.largest_save_bytes:
+                raise ValueError("invalid List Go words size")
+            goes = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True).get("go-words", [])
+            held = server.send_holds.active_bodies(go_ledger.GO_PATH)
+            with server.list_store_access():
+                states = list_page.go_words_states(server.root, server.store_folder, goes, held)
+                closed = list_page.closed_go_items(server.root, goes)
+        except ValueError as error:
+            self.browser_failure(400, str(error), error)
+        except OSError as error:
+            self.browser_failure(503, "The saved Go words cannot be read. Try again.", error)
+        else:
+            self.json_response(200, {"go_words": states, "closed": closed})
 
     def go_no_post(self) -> None:
         """Close an open Go request when nate presses No, then tell its team to drop the step."""
@@ -6560,6 +6681,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not 0 < length <= 100000:
                 raise ValueError("invalid List No size")
             body = self.rfile.read(length).decode("utf-8")
+            fields = parse_qs(body, keep_blank_values=True)
+            if fields.get("delivery-mode") == ["status"]:
+                if self.send_continues(fields):
+                    return
+                with server.list_store_access():
+                    outcome = server.take_send_result(fields) or list_page.go_no_status(
+                        server.root, body, token_checked=self.stored_token_checked())
+                result = words_delivery_result(outcome)
+                if isinstance(outcome, change_page.FailedDelivery):
+                    result["send_failure"] = list_page.NO_NOT_RECEIVED
+                self.json_response(200, result)
+                return
             with server.list_store_access(), server.staff_save_scope():
                 replay = self.headers.get(send_hold.REPLAY_HEADER) == "1" and bool(self.replay_action_id())
                 closed = list_page.save_go_no(server.root, body, replay=replay, token_checked=self.stored_token_checked())
@@ -6576,26 +6709,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except OSError as error:
             self.browser_failure(503, "The No could not be saved. Try again.", error)
             return
-        if self.headers.get("X-Review-Delivery-Result") == "go":
-            try:
-                failure = list_page.deliver_go_no(closed)
-                unconfirmed = failure == list_page.NO_DELIVERY_UNCONFIRMED
-            except (OSError, ValueError) as error:
-                print(f"review-links List No delivery: {error}", file=sys.stderr)
-                failure = "The server saved No but could not confirm delivery."
-                unconfirmed = True
-            result: dict[str, object] = {"state": "closed", "send_failure": failure}
-            if unconfirmed:
-                result["delivery_unconfirmed"] = True
-            self.json_response(200, result)
-            return
-        try:
-            self.json_response(200, {"state": "closed"})
-        finally:
-            try:
-                _ = list_page.deliver_go_no(closed)
-            except (OSError, ValueError) as error:
-                print(f"review-links List No delivery: {error}", file=sys.stderr)
+
+        def send() -> None:
+            _ = list_page.deliver_go_no(closed)
+
+        self.reply_then_send({"state": "closed"}, send, "List No", "No")
 
     def go_check(self, query: str) -> None:
         """Answer go_check.py: accept one use of a Go by its target session."""
@@ -6608,6 +6726,27 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             answer = go_ledger.check(server.store_folder, fields["id"][0], fields["caller"][0])
         except (OSError, ValueError) as error:
             self.browser_failure(503, "The go ledger is not available.", error)
+            return
+        self.json_response(200 if answer["ok"] else 403, answer)
+
+    def go_return(self, query: str) -> None:
+        """Answer go-result not-started: free a Go whose action did not start."""
+        server = cast(ReviewLinksServer, self.server)
+        fields = parse_qs(query, keep_blank_values=True)
+        if set(fields) != {"item", "ask", "result", "caller"} or any(len(values) != 1 for values in fields.values()):
+            self.json_response(400, {"ok": False, "text": "give one item, one ask, one result and one caller."})
+            return
+        identity, ask_id, reason, person = (fields[name][0] for name in ("item", "ask", "result", "caller"))
+        try:
+            members = staff.snapshot()
+            caller = members.by_id(staff.StaffId(person))
+            if caller is None:
+                self.json_response(403, {"ok": False, "text": "the current session has no staff row"})
+                return
+            keeper = record_store.list_keeper_row(conf.read_or_repository("console"), members, list_records.ListError)
+            answer = go_ledger.give_back(server.store_folder, keeper.id, identity, ask_id, reason=reason, caller=caller)
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "The go ledger is not available. Run the same command again.", error)
             return
         self.json_response(200 if answer["ok"] else 403, answer)
 
@@ -7532,14 +7671,6 @@ class StaffSnapshotAttempt:
     result: staff.StaffSnapshot | staff.ReadStaffAuthority
 
 
-@dataclass(frozen=True)
-class StudioWatchStaff:
-    """Keep the local staff read from the last Studio watch pass."""
-    path: Path
-    stamp: record_store.FileStamp
-    members: staff.StaffSnapshot
-
-
 class StudioSendHolds(send_hold.Holds):
     """Share active holds for picture deletes and Sequence unlinks."""
 
@@ -7638,7 +7769,7 @@ class StudioSendHolds(send_hold.Holds):
     def order_values(self, hold_id: str, saved: send_hold.PendingFile) -> frozenset[str]:
         """A request that only sends saved words again changes no record, so it has no place in the order."""
         path = urlsplit(saved["path"]).path
-        if path in LIST_ACTION_PATHS or path == go_ledger.GO_PATH:
+        if path in LIST_ACTION_PATHS or path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
             fields = dict(parse_qsl(base64.b64decode(saved["body"]).decode(errors="replace")))
             # A priority retry can refuse a priority that is not saved yet, so it keeps its place.
             repeats = fields.get("action") == "retry-words" and "priority-words" not in fields
@@ -7904,6 +8035,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             refusal_answer_index.RefusalAnswerIndexMaintenance(self.root))
         self.refusal_index_check: RepairCheck = RepairCheck(self.refusal_index.folder_stamps)
         self._item_deliveries: dict[str, threading.Event] = {}
+        self._item_sends: dict[SendSubject, str] = {}
+        self._send_results: dict[str, tuple[float, change_page.DeliveryOutcome]] = {}
         self._repair_deliveries: dict[list_page.RepairFeedbackDelivery, Future[change_page.DeliveryOutcome]] = {}
         self._saved_repairs: dict[str, dict[str, object]] = {}
         self._item_delivery_lock: threading.Lock = threading.Lock()
@@ -7914,7 +8047,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.branch_deletions_lock: threading.Lock = threading.Lock()
         self._staff_snapshot_lock: threading.Lock = threading.Lock()
         self._staff_snapshot: StaffSnapshotAttempt | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
-        self._studio_watch_staff: StudioWatchStaff | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
         defer_moves = False
         if mode is ServerMode.LIVE:
             list_admission.prepare()
@@ -7952,7 +8084,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.closed_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache(self.review_cache.question_queue)
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
-            warm_inputs=self.studio_watch_inputs, normalize_query=list_page.studio_cache_query,
+            normalize_query=list_page.studio_cache_query,
             defer_comparison=self.review_cache.defer_studio_comparison,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
         self.linked_review_reads: linked_review_reads.LinkedReviewReads = linked_review_reads.LinkedReviewReads(
@@ -8069,11 +8201,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.source_watcher = studio_cache.SourceWatcher.open()
             if isinstance(self.source_watcher, studio_cache.SourceWatcher):
                 self.review_cache.watch = self.source_watcher.subscribe()
-                self.studio_cache.watch = self.source_watcher.subscribe()
-                self.studio_cache.input_paths = (
-                    conf.path("review_links"), conf.path("user_zone"), self.store_folder / settings_page.THEME_FILE,
-                    *((staff.record_path(),) if staff.is_owner() else ()),
-                )
         self.review_cache.start()
         self.studio_cache.start()
         try:
@@ -8247,8 +8374,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self._staff_snapshot = StaffSnapshotUnloaded()
 
     @contextmanager
-    def item_delivery(self, pending: bool) -> Generator[str]:
-        """Return a temporary key for this delivery's status."""
+    def item_delivery(self, pending: bool, subject: SendSubject | None = None) -> Generator[str]:
+        """Return a temporary key for this delivery's status. A page that loads during the send finds the key by `subject`."""
         if not pending:
             yield ''
             return
@@ -8256,12 +8383,23 @@ class ReviewLinksServer(ThreadingHTTPServer):
         done = threading.Event()
         with self._item_delivery_lock:
             self._item_deliveries[check] = done
+            if subject is not None:
+                self._item_sends[subject] = check
         try:
             yield check
         finally:
             with self._item_delivery_lock:
                 done.set()
                 del self._item_deliveries[check]
+                if subject is not None and self._item_sends.get(subject) == check:
+                    del self._item_sends[subject]
+
+    def item_sends(self, fields: dict[str, list[str]]) -> dict[str, str]:
+        """Return the delivery key of each send of this item that runs now, by its request."""
+        item = SendSubject.of(fields, "request")
+        with self._item_delivery_lock:
+            return {subject.request: check for subject, check in self._item_sends.items()
+                    if (subject.keeper, subject.identity) == (item.keeper, item.identity)}
 
     @contextmanager
     def show_saved_repair(self, hold_id: str, reply: dict[str, object]) -> Generator[None]:
@@ -8299,6 +8437,20 @@ class ReviewLinksServer(ThreadingHTTPServer):
         finally:
             with self._item_delivery_lock:
                 del self._repair_deliveries[delivery]
+
+    def keep_send_result(self, check: str, outcome: change_page.DeliveryOutcome) -> None:
+        """Keep a result for its page. A page that closed never asks, so remove each result older than the time limit of a page."""
+        now = time.monotonic()
+        oldest = now - conf.read("review_links").whole("page_request_timeout_seconds")
+        with self._item_delivery_lock:
+            self._send_results = {key: kept for key, kept in self._send_results.items() if kept[0] >= oldest}
+            self._send_results[check] = (now, outcome)
+
+    def take_send_result(self, fields: dict[str, list[str]]) -> change_page.DeliveryOutcome | None:
+        """Give the page the result of its send one time. After that, the page reads the saved record."""
+        with self._item_delivery_lock:
+            kept = self._send_results.pop(fields.get("delivery", [""])[0], None)
+        return None if kept is None else kept[1]
 
     def item_delivery_pending(self, check: str) -> bool:
         with self._item_delivery_lock:
@@ -8373,12 +8525,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 with self._item_delivery_lock:
                     self._unapplied_retries.add(note)
 
-    def await_item_delivery(self, check: str) -> None:
-        """Allow a words receipt to report the result of the first send."""
+    def await_item_delivery(self, check: str) -> bool:
+        """Wait for the end of a send. Return True when it still runs, before the time limit of the page ends."""
         with self._item_delivery_lock:
             done = self._item_deliveries.get(check)
-        if done is not None:
-            _ = done.wait(conf.read("review_links").whole("page_request_timeout_seconds"))
+        return done is not None and not done.wait(
+            send_hold.result_wait(conf.read("review_links").whole("page_request_timeout_seconds")))
 
     def studio_document(self, query: str) -> bytes:
         """Render the Studio page with its owner control."""
@@ -8438,31 +8590,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def studio_inputs(self) -> studio_cache.StudioInputs:
         with self.staff_read_scope():
-            return self.studio_inputs_for(staff.snapshot())
-
-    def studio_inputs_for(self, members: staff.StaffSnapshot) -> studio_cache.StudioInputs:
-        unlinks = self.send_holds.sequence_unlinks()
-        held_ids = tuple(sorted(hold.hold for holds in unlinks.values() for hold in holds))
-        records = self.list_review_records()
-        publication = records if isinstance(records, review_page.ReviewCardRecords) else None
-        return studio_cache.StudioInputs(members, user_zone(), repr((publication is not None, held_ids, record_store.list_view())),
-                                         settings_page.theme(self.store_folder), publication, held_unlinks=unlinks)
-
-    def studio_watch_inputs(self) -> studio_cache.StudioInputs:
-        """Check the local staff stamp before reading staff for the Studio worker."""
-        if not staff.is_owner():
-            return self.studio_inputs()
-        path = staff.record_path()
-        try:
-            stamp = record_store.file_stamp(path)
-        except OSError:
-            return self.studio_inputs()
-        if stamp == record_store.MISSING_STAMP:
-            return self.studio_inputs()
-        kept = self._studio_watch_staff
-        if not isinstance(kept, StudioWatchStaff) or (path, stamp) != (kept.path, kept.stamp):
-            kept = self._studio_watch_staff = StudioWatchStaff(path, stamp, staff.snapshot())
-        return self.studio_inputs_for(kept.members)
+            unlinks = self.send_holds.sequence_unlinks()
+            held_ids = tuple(sorted(hold.hold for holds in unlinks.values() for hold in holds))
+            records = self.list_review_records()
+            publication = records if isinstance(records, review_page.ReviewCardRecords) else None
+            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), repr((held_ids, record_store.list_view())),
+                                             settings_page.theme(self.store_folder), publication is not None, publication,
+                                             held_unlinks=unlinks)
 
     def list_review_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache
@@ -8637,6 +8771,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def capture_page(self, key: str, firefox: str, base: str, capture: new_item_dialog.LivePageCapture) -> None:
         image: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
         render_query = f"token={secrets.token_urlsafe(24)}"
+        started = time.monotonic()
         try:
             if self._stopping.is_set():
                 return
@@ -8646,8 +8781,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
             render_url = urljoin(base, f"{PAGE_CAPTURE_RENDER_PATH}?{render_query}")
             png = page_screenshot(firefox, render_url, capture)
             image = new_item_dialog.PageScreenshot(png, new_item_dialog.PageViewport(request.width, request.height, request.dark))
-        except (OSError, subprocess.SubprocessError):
-            pass
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"review-links page capture: no picture after {time.monotonic() - started:.1f} s: "
+                  + page_capture_failure(error), file=sys.stderr)
         except conf.Unusable as error:
             print(f"review-links page capture: {error}", file=sys.stderr)
         finally:

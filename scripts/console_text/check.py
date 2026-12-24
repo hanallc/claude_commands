@@ -209,6 +209,13 @@ def clear_refusal(key: review.QuestionKey) -> None:
         print(f"Could not clear the text review refusal. {error}", file=sys.stderr)
 
 
+def keep_refusal(key: review.QuestionKey) -> None:
+    """Mark the one refusal of a draft as used, when the refusal came from another draft or a caller's rule."""
+    marker = _refusal_path(key)
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker.touch(exist_ok=True)
+
+
 def draft_field_refusals(draft: review.QuestionKey) -> list[review.QuestionKey]:
     """Find all earlier refusals, including fields that the caller now omits."""
     folder = _refusal_path(draft).parent / "draft-fields" / draft.text
