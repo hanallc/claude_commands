@@ -47,7 +47,7 @@ from scripts.agents import remote
 from scripts.build_queue import kill_action, scheduled_runs
 from scripts.build_queue.test_scheduled_runs import SYNC, TimerFixture, journal_run
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
@@ -1500,12 +1500,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 {"group": "units", "member": director.id}, {"profile": "codex:astra:xhigh"})
             moving = {"scope": submission["scope"], "target": submission["target"], "request_id": submission["request_id"],
                       "state": "moving", "reason": ""}
+            press = send_hold.new_hold_id()
             with patch.object(accounts, "preview_move", side_effect=AssertionError("Submit prepared a second preview.")):
                 try:
-                    self.assertEqual(self.accounts_move_start(submission), (202, moving))
+                    self.assertEqual(self.accounts_move_start(submission, press=press), (200, moving))
                     self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
                     # A second press for the row starts no second move.
-                    self.assertEqual(self.accounts_move_start({**submission, "request_id": uuid4().hex}), (202, moving))
+                    self.assertEqual(self.accounts_move_start({**submission, "request_id": uuid4().hex}), (200, moving))
                     self.assertEqual(self.request("/console/").status, 200)
                     self.assertEqual(self.accounts_move_data(self.port)["moves"], [moving])
                 finally:
@@ -1514,6 +1515,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 assert run is not None
                 status, pending = run.reply.result(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((status, pending["state"]), (200, "pending"), pending)
+            # The browser repeats a press that lost its reply. The server does the move one time.
+            self.assertEqual(self.accounts_move_start(submission, press=press), (200, {**moving, "state": "ended"}))
             self.assertEqual(switches, 1)
             self.assertEqual(self.accounts_move_data(self.port)["moves"], [
                 {**moving, "state": "ended"}])
@@ -1532,6 +1535,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(report.call_count, reports)
                 [move] = self.server.profile_moves.entries()
                 self.assertEqual((move["state"], move["reason"]), ("failed", str(error)))
+        # The browser repeats the request after a 503, so a server that stops loses no press.
+        with patch.object(self.server, "start_capture_worker", return_value=False):
+            self.assertEqual(self.accounts_move_start(fields)[0], 503)
         saved: dict[str, object] = {"state": "saved", "members": [{"operation_id": "fixture", "state": "saved"}]}
         with (patch.object(console, "accounts_move", return_value=saved),
               patch.object(review_save_bug, "save_succeeded") as clear):
@@ -2520,7 +2526,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 detach.assert_not_called()
                 detach.side_effect = subprocess.CalledProcessError(1, ["fixture"], stderr="fixture launch failed\nfixture detail")
                 status, content = self.post(accounts_page.PAGE_PATH, form, origin=origin)
-                self.assertEqual((status, json.loads(content)), (503, words))
+                self.assertEqual((status, json.loads(content)), (409, words | {"fault": True}))
             log_lines = [line for line in errors.getvalue().splitlines() if line.startswith("review-links: could not start")]
             self.assertEqual(log_lines, ["review-links: could not start the move retry: " + detail for detail in (
                 "Open the retry button on this console.",
@@ -2771,6 +2777,182 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     _ = browser.command("WebDriver:SwitchToWindow", {"handle": second})
                     _ = browser.command("WebDriver:CloseWindow")
                     _ = browser.command("WebDriver:SwitchToWindow", {"handle": first})
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_accounts_repeats_an_action_after_a_lost_reply_and_does_it_one_time(self) -> None:
+        from scripts.accounts import accounts, next_moves
+        from scripts.agents import stop_resume
+        from scripts.review_links.test_accounts_page import sort_reading
+
+        for name in ("accounts", "machines"):
+            _ = write_config_fixture(conf.path(name))
+        batch, member = "b" * 32, "c278a59b-8f28-4b73-9e28-32dbfca17648"
+        entries = [next_moves.new_next_move("units", percent, "claude2") for percent in (9, 4)]
+        first, second = entries
+        url = f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}"
+
+        def remove_first(_group: str, _position: object) -> None:
+            _ = entries.pop(0)
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(accounts_page, "render_with_facts", side_effect=render),
+              patch.object(next_moves, "read_next_moves", side_effect=lambda: tuple(entries)),
+              patch.object(next_moves, "remove_next_move", side_effect=remove_first) as remove,
+              patch.object(next_moves, "cancel_profile_next_move") as cancel,
+              patch.object(moves, "clear_moves", return_value=1) as clear,
+              patch.object(accounts, "claude_account_dir", return_value=self.root / ".claude1"),
+              patch.object(accounts, "stored_hand_move_capacity_refusal", return_value=None),
+              patch.object(moves, "read_tracked_move", return_value=Mock()),
+              patch.object(stop_resume, "detach", return_value=self.root / "move.log") as start,
+              patch.object(stop_resume, "start_console_retry", return_value=stop_resume.ConsoleRetryStarted()) as retry,
+              patch.object(accounts, "stop_group_move", return_value="") as stop,
+              redirect_stderr(StringIO())):
+            browser = MarionetteFirefox(self.root.parent)
+            self.addCleanup(browser.close)
+            with browser.single_origin_page(url, 1366, 768):
+                browser.wait_for_load(url)
+                shown = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [batch, member], "script": """
+const [batch,member,done]=arguments, realFetch=window.fetch, lost=new Set(), sent=[];
+window.fetch=async(path,options)=>{
+ const response=await realFetch(path,options);
+ if(options?.method==='POST' && new URL(path,location.href).pathname===location.pathname){
+  const body=String(options.body);
+  sent.push(body);
+  // The server did the action. The page loses the first reply.
+  if(!lost.has(body)){lost.add(body);throw new TypeError('The reply is lost.');}
+ }
+ return response;
+};
+const view=document.querySelector('[data-accounts]');
+view.insertAdjacentHTML('beforeend','<ul><li><button data-cancel-profile-next="timed-fixture">Cancel move</button></li></ul>');
+const press=data=>{
+ const button=document.createElement('button');
+ Object.assign(button.dataset,data);document.body.append(button);button.click();button.remove();
+};
+view.querySelector('[data-cancel-profile-next]').click();
+press({clearMove:'all'});
+press({stopMove:'units'});
+press({moveBack:batch});
+press({retryMove:batch,moveMember:member});
+const dialog=document.querySelector('[data-move-dialog]');
+const end=performance.now()+20000;
+const until=async ready=>{while(performance.now()<end && !ready()) await new Promise(resolve=>setTimeout(resolve,20));};
+const choose=async(group,target,when)=>{
+ document.querySelector('[data-next-button][data-move-group='+group+']').click();
+ await until(()=>dialog.open);
+ dialog.querySelector('[name=target][value="'+target+'"]').click();
+ if(when) dialog.querySelector('[name=when][value='+when+']').click();
+ dialog.querySelector('[data-move-submit]').click();
+ await until(()=>!dialog.querySelector('form').hasAttribute('aria-busy'));
+};
+(async()=>{
+ await choose('units','');
+ await choose('showrunners','claude1','now');
+ while(performance.now()<end && (sent.length<14 || Object.keys(localStorage).some(key=>key.startsWith('console-save:'))))
+  await new Promise(resolve=>setTimeout(resolve,20));
+ const failures=[...document.querySelectorAll('[data-color-save-error],#moves-clear-failure,[data-queued-profile-error]')]
+  .filter(line=>!line.hidden && line.textContent).map(line=>line.textContent);
+ done({open:dialog.open,lost:lost.size,failures,kept:Object.keys(localStorage).filter(key=>/^console-(save|refused):/.test(key))});
+})().catch(error=>done(String(error)));
+"""}))["value"]
+        self.assertEqual(shown, {"open": False, "lost": 7, "failures": [], "kept": []})
+        remove.assert_called_once_with("units", next_moves.FIRST_GROUP_POSITION)
+        self.assertEqual(entries, [second], first)
+        clear.assert_called_once_with(None)
+        self.assertEqual({call.args[1] for call in cancel.call_args_list}, {"timed-fixture"})
+        stop.assert_called_once_with("units")
+        retry.assert_called_once_with(batch, member)
+        self.assertEqual(sorted(call.args[0] for call in start.call_args_list),
+                         [["console-group-move", "showrunners", "claude1"], ["console-move-back", batch]])
+
+    def test_a_restart_does_not_run_an_accounts_action_a_second_time(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        path, origin = accounts_page.PAGE_PATH, f"http://{self.server.bound_address}:{self.port}"
+        bodies = (b"group=units&clear=first", b"group=units&move_now=claude2", b"clear_moves=stop%2Funits",
+                  b"clear_moves=back%2F" + b"b" * 32, b"retry_move=" + b"b" * 32 + b"&member=fixture")
+        for body in bodies:
+            with self.subTest(body=body), patch.object(serve.ReviewLinksHandler, "accounts_post") as post:
+                self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+                key = self.server.send_holds.hold(path, {"Origin": origin, "Content-Type": "application/x-www-form-urlencoded"},
+                                                  body, 0, immediate=True)["hold"]
+                stored = self.server.root / send_hold.HOLD_FOLDER / f"{key}.json"
+                _ = stored.write_text(json.dumps({**cast(dict[str, object], json.loads(stored.read_text())), "state": "applying"}))
+                restarted = serve.StudioSendHolds(self.server.root / send_hold.HOLD_FOLDER,
+                                                  send_hold.replay_to(self.server.bound_address, self.port))
+                restarted.recover()
+                result = restarted.result(key, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(result, send_hold.HeldResponse), result
+                self.assertEqual((result.status, json.loads(result.body)), (409, {"reason": accounts_page.UNFINISHED_ACTION, "fault": True}))
+                self.assertTrue(restarted.stop_when_idle(TEST_HANG_GUARD_SECS))
+                post.assert_not_called()
+
+    def test_a_repeat_of_a_running_accounts_action_waits_for_it_and_other_saves_continue(self) -> None:
+        path, origin = accounts_page.PAGE_PATH, f"http://127.0.0.1:{self.port}"
+        bodies = {"move_group_now": "group=units&move_now=claude2", "stop_move": "clear_moves=stop%2Funits",
+                  "move_back": "clear_moves=back%2F" + "b" * 32}
+        next_move = "group=units&to=claude2&percent=5&measure=fable"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(send_hold, "result_wait", return_value=.05),
+              patch.object(accounts_page, "save_next_move_settings", return_value=accounts_page.Saved()) as save,
+              ThreadPoolExecutor(max_workers=1) as workers):
+            for name, body in (*bodies.items(), ("retry_account_move", "retry_move=" + "b" * 32 + "&member=fixture")):
+                entered, release = threading.Event(), threading.Event()
+
+                def run(*_arguments: str, entered: threading.Event = entered,
+                        release: threading.Event = release) -> accounts_page.Saved:
+                    entered.set()
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    return accounts_page.Saved()
+
+                headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+                save.reset_mock()
+                with (self.subTest(action=name),
+                      patch.object(accounts_page if name in bodies else serve, name, side_effect=run) as action):
+                    first = workers.submit(self.post, path, body, origin=origin, headers=headers)
+                    try:
+                        self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                        status, content = self.post(path, body, origin=origin, headers=headers)
+                        self.assertEqual((status, cast(dict[str, object], json.loads(content))["hold"]),
+                                         (202, headers[send_hold.REQUEST_HEADER]))
+                        self.assertEqual(self.post(path, next_move, origin=origin)[0], 200)
+                        save.assert_called_once()
+                    finally:
+                        release.set()
+                    self.assertEqual(first.result(TEST_HANG_GUARD_SECS)[0], 200)
+                    status, content = self.post(path, body, origin=origin, headers=headers)
+                    self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
+                    action.assert_called_once()
+
+    def test_a_failed_accounts_action_is_final_also_when_the_server_sends_it_again(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        path, origin = accounts_page.PAGE_PATH, f"http://{self.server.bound_address}:{self.port}"
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value=self.server.bound_address))
+        reason, retry = "The fixture failed.", moves.MoveRetryRefusal.ALREADY_ON_TARGET.value
+        failed = accounts_page.SaveFailed(reason)
+        cases = ((accounts_page, "move_group_now", "group=units&move_now=claude2", failed, accounts_page.MOVE_NOT_STARTED),
+                 (accounts_page, "stop_move", "clear_moves=stop%2Funits", failed, reason),
+                 (accounts_page, "move_back", "clear_moves=back%2F" + "b" * 32, failed, reason),
+                 (accounts_page, "clear_next_move", "group=units&clear=first", failed, reason),
+                 (serve, "retry_account_move", "retry_move=" + "b" * 32 + "&member=fixture",
+                  accounts_page.SaveFailed(retry), retry))
+        for module, name, body, result, shown in cases:
+            with (self.subTest(action=name), patch.object(module, name, return_value=result) as action,
+                  redirect_stderr(StringIO())):
+                headers = {"Host": f"{self.server.bound_address}:{self.port}", "Origin": origin,
+                           "Content-Type": "application/x-www-form-urlencoded"}
+                hold = self.server.send_holds.hold(path, headers, body.encode(), 0, immediate=True)["hold"]
+                reply = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(reply, send_hold.HeldResponse), reply
+                self.assertEqual((reply.status, json.loads(reply.body)), (409, {"reason": shown, "fault": True}))
+                action.assert_called_once()
+                action.reset_mock()
+                status, content = self.post(path, body, origin=origin)
+                self.assertEqual((status, json.loads(content)), (409, {"reason": shown, "fault": True}))
+                action.assert_called_once()
 
     def test_accounts_post_clears_moves_from_this_console_only(self) -> None:
         origin = f"http://127.0.0.1:{self.port}"
@@ -3523,7 +3705,9 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                 with (self.subTest(clear=result), patch.object(accounts_page, "clear_next_move", return_value=result) as clear,
                       redirect_stderr(StringIO()) as errors):
                     status, content = self.post(accounts_page.PAGE_PATH, "group=showrunners&clear=first")
-                    self.assertEqual((status, json.loads(content)), (expected, body))
+                    # The server runs Clear one time, so its failure is final.
+                    final = (409, body | {"fault": True}) if expected == 503 else (expected, body)
+                    self.assertEqual((status, json.loads(content)), final)
                     clear.assert_called_once_with("showrunners")
                     if isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
                         self.assertEqual(errors.getvalue().count(f"review-links accounts POST: {result.reason}\n"), 1)
@@ -5054,7 +5238,7 @@ class ServerStartupTests(unittest.TestCase):
         item = the_list.add(keeper, "Private List item", owner=list_records.UnassignedOwner.NATE,
                             source="morty", changes={})
         self.enterContext(contextlib.chdir(store))
-        server = self.enterContext(serve.ReviewLinksServer(("127.0.0.1", 0), store, mode=serve.ServerMode.LIST_FIXTURE))
+        server = self.enterContext(ReviewLinksTestServer(("127.0.0.1", 0), store, mode=serve.ServerMode.LIST_FIXTURE))
         server.verified_tailscale_address = "127.0.0.1"
         port = server.server_port
         studio_started = threading.Event()
