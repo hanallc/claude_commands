@@ -2295,6 +2295,8 @@ function bindDraft(dialog, fresh = false) {
    const remove = node('button', '×', 'paste-image-remove');
    remove.type = 'button';
    remove.setAttribute('aria-label', 'Remove pasted image');
+   // The picture of a waiting New item can arrive after the page locked its fields.
+   remove.disabled = sending || Boolean(submittedDraft);
    const image = {file, row, url};
    remove.addEventListener('click', () => removeImage(image));
    row.append(photo, remove);
