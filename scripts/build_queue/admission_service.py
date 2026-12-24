@@ -554,6 +554,15 @@ class SourceAlertJob:
     entry: SourceAlert | SourceAlertClear
     future: Future[bool] | None = None
 
+    @property
+    def delivered(self) -> bool:
+        return (self.future is not None and self.future.done()
+                and self.future.exception() is None and self.future.result())
+
+    @property
+    def failed(self) -> bool:
+        return self.future is not None and self.future.done() and not self.delivered
+
 
 class AdmissionAlertSend:
     """Track the bounded sender without waiting for the ledger update."""
@@ -3847,15 +3856,7 @@ class AdmissionServer:
             return
         if self.moves.moves or self.moves.refusals:
             self._prune_moves()
-        pending_alerts: list[SourceAlertJob] = []
-        for job in self.source_alert_jobs:
-            future = job.future
-            if future is not None and future.done():
-                if future.exception() is None and future.result():
-                    continue
-                job.future = None
-            pending_alerts.append(job)
-        self.source_alert_jobs = pending_alerts
+        self.source_alert_jobs = [job for job in self.source_alert_jobs if not job.delivered]
         now = self.clock.now()
         live_callers: dict[str, str] = {}
         for key, version in self.caller_versions.items():
@@ -4021,15 +4022,27 @@ class AdmissionServer:
                 continue
             folders.add(pending.prefix)
             # Persist this entry's completion before starting the next entry for the folder.
-            if job.future is not None:
-                continue
-            if isinstance(pending, SourceAlert):
-                action = partial(admission_alerts.deliver_source_refusal, pending, now=self.clock.now, send=self.source_alert_send.send)
-            else:
-                action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
-            future = self.alerts.submit(action)
-            job.future = future
-            future.add_done_callback(self._wake_for_source_alert)
+            if job.future is None:
+                self._submit_source_alert(job)
+
+    def _submit_source_alert(self, job: SourceAlertJob) -> None:
+        pending = job.entry
+        if isinstance(pending, SourceAlert):
+            action = partial(admission_alerts.deliver_source_refusal, pending, now=self.clock.now, send=self.source_alert_send.send)
+        else:
+            action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
+        future = self.alerts.submit(action)
+        job.future = future
+        future.add_done_callback(self._wake_for_source_alert)
+
+    def _retry_failed_source_alerts(self) -> None:
+        """Send each failed alert again. Only the source check calls this, so its interval is the wait.
+
+        A new entry waits for persist, which saves it before the sender can run it.
+        """
+        for job in self.source_alert_jobs:
+            if job.failed:
+                self._submit_source_alert(job)
 
     def _wake_for_source_alert(self, job: Future[bool]) -> None:
         if job.exception() is None and job.result():
@@ -12798,6 +12811,7 @@ done
         return True
 
     def _check_sources(self) -> None:
+        self._retry_failed_source_alerts()
         configuration = self.last_usable_configuration
         changed = self._record_source_changes()
         now = self.clock.monotonic()
