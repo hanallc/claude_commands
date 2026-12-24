@@ -71,7 +71,7 @@ from scripts.review_links import capture_profile, stop_view
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
-from scripts.review_links import console_tune, full_cleanup, go_ledger, linked_review_reads, machines_page, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, profile_move_runs, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
+from scripts.review_links import console_tune, form_nonce, full_cleanup, go_ledger, item_details, linked_review_reads, machines_page, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, profile_move_runs, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
 from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, record_table, refusal_answer_index, save_log, settings_zone
@@ -3177,9 +3177,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def send_detail(self, key: str, content: bytes, started: float, *, status: int = 200,
                     version: str = "", delivery_pending: bool | None = None,
                     content_type: str = "text/html; charset=utf-8", prepared: bytes = b"",
-                    cache_gzip: bool = False) -> None:
+                    cache_gzip: bool = False, headers: Mapping[str, str] | None = None) -> None:
         """Send a built detail response. Log a write failure and close the connection."""
-        headers = {"X-Review-Version": version} if version else {}
+        headers = dict(headers or {})
+        if version:
+            headers["X-Review-Version"] = version
         if delivery_pending is not None:
             headers["X-Item-Delivery-Pending"] = str(delivery_pending).lower()
         self.encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip,
@@ -4849,7 +4851,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
         if fields.get("detail") == ["1"]:
-            self.studio_item_detail(fields.get("item", [""])[0], delivery)
+            self.studio_item_detail(fields.get("item", [""])[0], delivery, request_started,
+                                    copy=fields.get("copy") == ["1"])
             return
         try:
             with server.list_store_access(), server.staff_read_scope():
@@ -5151,8 +5154,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return change
             return server.review_cache.get().list_review_at(server.root, address, key)
 
-    def studio_item_detail(self, key: str, delivery: bool) -> None:
-        """Serve the details of one Studio item."""
+    def studio_item_detail(self, key: str, delivery: bool, request_started: float, *, copy: bool) -> None:
+        """Serve the details of one Studio item. A page that asks for a copy gets the last detail with no wait."""
         if self.tailscale_refusal() or not self.same_origin():
             self.send_error(403)
             return
@@ -5161,27 +5164,33 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if not keeper_id or not identity:
             self.send_error(404)
             return
-        keeper = staff.StaffId(keeper_id)
-        started = time.monotonic()
+        # Only a browser that sends the header can continue a 202.
+        continuation = self.headers.get("X-Studio-Refresh")
+        deadline = math.inf if continuation is None else self.refresh_deadline(request_started)
+        headers: dict[str, str] = {}
         try:
-            with server.list_store_access(), server.staff_read_scope():
-                try:
-                    item = list_records.load(keeper, identity)
-                except (FileNotFoundError, list_records.ListError):
-                    content = None
-                else:
-                    content = list_page.render_item_detail(
-                        server.root, list_page.ListRecord(keeper, item), status=server.delivery_status,
-                        review_records=server.list_review_records(), held_unlinks=server.send_holds.sequence_unlinks())
-        except (OSError, ValueError) as error:
+            detail = server.kept_item_detail(key) if copy else None
+            if detail is not None:
+                headers["X-Detail-Copy"] = "1"
+                source = item_details.DetailSource.KEPT_COPY
+            else:
+                detail = server.item_details.read(key, request_started, deadline, continuation or "")
+                source = (item_details.DetailSource.STILL_READING if isinstance(detail, studio_cache.PendingRefresh)
+                          else item_details.DetailSource.DISK if isinstance(detail, item_details.MissingItem)
+                          else detail.source)
+        except (OSError, ValueError, studio_cache.StudioClosed) as error:
             self.log_error("Studio detail build failed for %s: %s", key, error)
             content = change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>")
-            self.send_detail(key, content, started, status=503)
+            self.send_detail(key, content, request_started, status=503)
             return
-        if content is None:
+        item_details.report_slow(key, time.monotonic() - request_started, source)
+        if isinstance(detail, studio_cache.PendingRefresh):
+            self.pending_refresh(detail)
+        elif isinstance(detail, item_details.MissingItem):
             self.send_error(404)
-            return
-        self.send_detail(key, content, started, delivery_pending=delivery)
+        else:
+            headers["X-Detail-Revision"] = detail.revision()
+            self.send_detail(key, detail.body(), request_started, delivery_pending=delivery, headers=headers)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:
         """Serve one Studio picture from the avatar root."""
@@ -8518,8 +8527,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
             normalize_query=list_page.studio_cache_query,
             defer_comparison=self.review_cache.defer_studio_comparison,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
-        self.linked_review_reads: linked_review_reads.LinkedReviewReads = linked_review_reads.LinkedReviewReads(
-            self.linked_review_build, saved_at=lambda: self.studio_cache.readers.saved_at)
+        self.linked_review_reads: linked_review_reads.LinkedReviewReads[linked_review_reads.LinkedReviewAnswer] = (
+            linked_review_reads.LinkedReviewReads(self.linked_review_build,
+                                                  saved_at=lambda: self.studio_cache.readers.saved_at))
+        self.item_details: linked_review_reads.LinkedReviewReads[item_details.ItemDetail | item_details.MissingItem] = (
+            linked_review_reads.LinkedReviewReads(self.item_detail_build,
+                                                  saved_at=lambda: self.studio_cache.readers.saved_at))
         self.review_cache.readers.studio = self.studio_cache.readers.studio
         self.studio_cache.readers = self.review_cache.readers
         self.review_cache.on_review_publication = self.studio_cache.wake_worker
@@ -9027,6 +9040,38 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     content += '<template data-list-review-read-error></template>'
         return linked_review_reads.LinkedReviewAnswer(content.encode())
 
+    def item_detail_build(self, key: str) -> item_details.ItemDetail | item_details.MissingItem:
+        """Render the detail of one List item from its current file."""
+        keeper_id, _, identity = key.partition("/")
+        keeper = staff.StaffId(keeper_id)
+        with self.list_store_access(), self.staff_read_scope():
+            try:
+                stamp = item_details.item_stamp(key)
+                item = list_records.load(keeper, identity)
+            except (FileNotFoundError, list_records.ListError):
+                return item_details.MissingItem()
+            records = self.list_review_records()
+            held_unlinks = self.send_holds.sequence_unlinks()
+            with form_nonce.recording() as forms:
+                body = list_page.render_item_detail(self.root, list_page.ListRecord(keeper, item),
+                                                    status=self.delivery_status, review_records=records,
+                                                    held_unlinks=held_unlinks)
+        return item_details.ItemDetail(
+            body, forms,
+            item_details.DetailSource.DISK if records is list_page.LinkedReviewRead.FROM_DISK
+            else item_details.DetailSource.KEPT_RECORDS,
+            stamp, bool(review_page.review_detail_keys(item)), held_unlinks)
+
+    def kept_item_detail(self, key: str) -> item_details.ItemDetail | None:
+        """Return the last detail of this item if it shows each save of the user."""
+        kept = self.item_details.kept(key)
+        if kept is None or isinstance(kept.answer, item_details.MissingItem):
+            return None
+        with self.staff_read_scope():
+            shows_saves = kept.answer.shows_saves(key, kept.started, self.studio_cache.readers.saved_at,
+                                                  self.send_holds.sequence_unlinks())
+        return kept.answer if shows_saves else None
+
     def studio_inputs(self) -> studio_cache.StudioInputs:
         with self.staff_read_scope():
             unlinks = self.send_holds.sequence_unlinks()
@@ -9326,6 +9371,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 if worker.is_alive():
                     print(f"review-links shutdown timeout: {worker.name}", file=sys.stderr)
         self.linked_review_reads.close(max(0, deadline - time.monotonic()))
+        self.item_details.close(max(0, deadline - time.monotonic()))
         self.review_cache.close()
         self.studio_cache.close()
         if isinstance(self.source_watcher, studio_cache.SourceWatcher):

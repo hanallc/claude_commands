@@ -6,7 +6,7 @@ import hashlib
 import json
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
@@ -2944,6 +2944,14 @@ def apply_review_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, 
     current = the_list.ReviewHandoffIndex(zone) if index is None else index
     return project_review_handoffs(items, keys, keys.read(sources, zone, current), zone,
                                    staff.snapshot() if members is None else members, sources)
+
+
+def apply_page_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, *, sources: list[Path] | None = None,
+                        members: staff.StaffSnapshot,
+                        opened: Sequence[list_records.ScannedListRow] = ()) -> list[review_items.ReviewItem]:
+    """Apply the handoffs of the saved index. Read the opened items instead of their index rows."""
+    return apply_review_handoffs(items, zone, sources=sources, members=members,
+                                 index=the_list.ReviewHandoffIndex.for_page(zone, opened))
 
 
 def project_review_handoffs(items: list[review_items.ReviewItem], keys: ReviewHandoffKeys,

@@ -2368,7 +2368,11 @@ Select a List row to load and expand its detail below the summary.
 The Studio sends only summaries in the table HTML.
 The row expands with a loading line while the browser requests the detail.
 The row and the linked item overlay use the same single-item read.
-Close and open the row to retry a failed request.
+If a read fails or takes too long, the loading line stays, and the page asks again until the item opens or the user closes it.
+The page keeps the last 20 details that it read. It shows a kept detail at once and replaces it when the current detail arrives.
+The replacement keeps the focus and the unsent text.
+A 404 reply ends the read and shows “The item is unavailable.”
+A linked Review card that arrives incomplete follows the same rule: its loading line stays, and the page reads it again.
 The open row keeps its element and detail when a refresh has the same detail revision.
 A refresh requests detail for an open item when its card revision changes.
 Its focus, draft and text selection stay.
@@ -2437,6 +2441,14 @@ Studio builds the new list from the delta and the retained rows, then applies it
 The server sends the full page if the delta is unavailable or the request has no eligible ETag.
 Requests for a delivery still read the full response.
 Studio reads individual item details with the `detail=1` query.
+The server keeps the details of the last 32 opened items in `item_details.py` and `linked_review_reads.py`.
+With `copy=1`, the server sends a kept detail without a render, a Review build or a lock, and marks it with `X-Detail-Copy: 1`.
+The page then reads the current detail without `copy=1`. The `X-Detail-Revision` header tells it if the text is different.
+The server sends no kept detail that can miss a save of the user or a held Sequence unlink.
+Each sent detail has new form values, so saves from two devices never count as one save.
+A press on an old detail passes the same checks as a press on a current detail.
+If no kept detail is available, the read follows the `202` rule below.
+A detail that takes more than one second writes one line to the server log, with its source: kept copy, kept records, disk or still reading.
 A read gets the kept page while these inputs stay the same.
 - Studio checks the stamps of the files and folders that the render reads.
   For the state root, Studio compares the names of owners with List folders. It ignores temporary files in the root.
@@ -2711,7 +2723,7 @@ The scheduler sets Working at the start time.
 A question item has the type Question or comes from a saved question exchange (item 1037).
 The question and reply chips use the saved exchanges, asks, and answers (List 2235).
 
-1. Question holds items with an open question from an agent to nate.
+1. Question holds items with an open question from an agent to nate, unless he waits for the answer to a later question.
 2. Answering holds items that wait for the producer's answer.
 3. Answered holds items with unread replies that Mark read clears. It includes replies from linked Changes.
 
@@ -2723,6 +2735,12 @@ The Answering label stays while another question waits for a reply.
 Delivered holds completed questions after Mark read clears the last reply.
 For items without a saved conversation, an open approval puts the item under Needs me until an unread reply takes priority.
 Only these items can appear under both Needs me and Question.
+A question of nate takes the item out of Needs me until the answer arrives (List 410).
+`the_list.nate_waits_for_team` is the one rule for the item rows, the Go rows, the question chip and all counts.
+It applies when his newest open question is newer than each open ask, the Needs me mark and each open question to him.
+A request that opens after his question shows at once. A request with no recorded time also shows.
+The ask stays open and keeps its state. The open item still shows the ask and its buttons.
+A published row carries the result of the rule, because it has no log.
 On the Review page, a row that waits for a reply shows Answering. The State sort and search use that label.
 A closed item with an unread linked reply stays in Answered even if an agent question is open.
 A closed item returns to Closed after Mark read clears its replies.
@@ -2740,7 +2758,7 @@ Parking a work item clears New answer when the park acknowledges the reply.
 A question that Nate asks after the latest park is different: the item acts as unparked until Mark read.
 It shows under the chip for its state, then under Answered. Mark read returns it to Parked.
 The log order decides which came first.
-A question that Nate asks does not change the chip.
+A question that Nate asks does not change the chip of the saved state.
 Saved links with the retired Show values still open: `questions` selects Needs me, and `answers` selects Answered.
 `producer-answering` and `waiting-answer` select Working.
 The retired value `morty-answering` is removed: a saved link with it opens the default view (List 3016).
@@ -3169,7 +3187,15 @@ The server replies to the browser before it sends the item number, title, questi
 Reassignment keeps the saved recipient. A question without a saved recipient belongs to the record keeper.
 Equal words select the open question. Different words create a new question.
 An exact request retry uses the same question ID after an answer.
-The row keeps its Show chip when the question saves.
+At the press, the item closes, its row leaves Needs me and the count changes. The fading Undo message shows.
+Undo brings the row back at once, and the form keeps the words. A failed save also brings the row back. The reason shows above the rows and in the item.
+A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.
+**Ask a question** on a row opens only the question box at that row, with the cursor in the field (List 410).
+The box can open on a kept copy of the detail. The current detail replaces the copy, and the words and the cursor stay.
+The box is the item dialog with the attribute `data-ask-box`. It shows the title of the row, the words field, **Cancel** and **Ask question** of the item form.
+It opens below its link, or above the row if the space below is too small.
+Escape and **Cancel** close the box and keep the words as a draft. The item has no second question form.
+`item_links.ASK_LINK` marks a link that opens the box. If the item has no question form, the full item opens.
 The row shows a waiting note when each unanswered question has a live sender or confirmed acceptance.
 Acceptance includes a confirmed place in the transport queue.
 The List changes the search results, chip counts, and totals as soon as the browser receives the save result.
@@ -3914,7 +3940,7 @@ Each row shows:
 4. “Answer ready” and a “Read it in item <n>” link while the item has an unread answer.
 5. A link to the item.
 6. The wait time: “waits <n> min”, “waits <n> h” or “waits <n> days”.
-7. The Go and No buttons on one line, an “Ask a question” link to the item, and the note “Go sends your go to <agent>.”
+7. The Go and No buttons on one line, an “Ask a question” link that opens the question box of the item, and the note “Go sends your go to <agent>.”
 
 Page actions must update the view immediately. Save and send in the background.
 A Go or No press removes the row and updates the count before the server answers.
@@ -3945,10 +3971,11 @@ An ask names one change that waits for nate's go or approval (List item 232).
 A producer opens it with `the_list.py ask` ([The List: `the_list.py`](showrunner-automation.md#the-list-the_listpy)).
 An open approval ask with a staff row puts the item in Needs me, also during an active park.
 An open Go request shows as a Go row in Needs me (List 3193).
+While nate waits for the answer to a later question of his, neither the item nor its Go row is in Needs me (List 410).
 An unread reply moves the item to Answered.
 An open ask whose target has no staff row shows no box and does not hold the item.
-`the_list.answerable_asks` supplies the asks for Mark read and Go.
-`the_list.needs_me_asks` supplies the approval asks for Needs me and the row boxes. `the_list.go_requests` supplies the Go rows.
+`the_list.answerable_asks` supplies the asks for Mark read, Go and the boxes of the open item.
+`the_list.needs_me_asks` supplies the approval asks for Needs me. `the_list.go_requests` supplies the Go rows.
 Mark read on an item with an open ask that shows a box clears the unread state and keeps the state.
 It sends a message to the producer when the words box contains text.
 The open row shows one box for each open approval ask, above the item fields.
