@@ -228,7 +228,7 @@ cmd_state() {
 # claim the same scheduled slot twice.
 instance_tick() {
   local name=$1 forced=$2 show_next=$3 dir lock_fd fired result rc socket prompt sender
-  local target marker scheduled_route='' notice_id='' previous_notice='' owner
+  local target marker line scheduled_route='' notice_id='' previous_notice='' owner
   local check_pid watchdog_pid timeout_marker
   local -a check_words run_words send_args
   typeset -A conf state
@@ -269,6 +269,10 @@ instance_tick() {
       rm -f -- "$timeout_marker"
       result=timeout
     fi
+    # run.log holds the latest run only. A line that the job marks stays in fire.log.
+    for line in ${(M)${(f)"$(<"$dir/run.log")"}:#fire-log: *}; do
+      print -r -- "$fired | ${line#fire-log: }" >> "$dir/fire.log"
+    done
     print -r -- "$fired | run result $result" >> "$dir/fire.log"
     return 0
   fi

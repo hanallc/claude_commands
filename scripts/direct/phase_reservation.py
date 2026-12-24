@@ -609,6 +609,12 @@ def read_state(phase_dir: Path) -> dict[str, object]:
         return {}
 
 
+def recorded_reservation(phase_dir: Path) -> str:
+    """The reservation that the phase record names. The text is empty when no record can be read."""
+    nested = (_object(value) for value in read_state(phase_dir).values())
+    return next((name for fields in nested if (name := _string(fields.get("reservation_id")))), "")
+
+
 def _state_phase(state: dict[str, object]) -> str:
     """The phase a state of any kind names."""
     nested = (_object(value) for value in state.values())
@@ -1577,6 +1583,7 @@ def committed(phase_dir: Path, commit: str, ticket: str = "", repo: Path | None 
     """Record the checkpoint commit as a full object id.
 
     A pending checkpoint without a ticket can advance while berth still holds the reservation.
+    Another commit replaces it only when berth protects the reservation at exactly that commit.
     A style ticket holds its reservation until `release-held` runs at the ticket's merge."""
     worktree = repository_root(repo) if ticket and repo is not None else None
     if ticket and worktree is None:
@@ -1597,10 +1604,18 @@ def committed(phase_dir: Path, commit: str, ticket: str = "", repo: Path | None 
                     checkpoint = commit_id(repo, previous)
                 except StateRefused:
                     checkpoint = ""
-                if (checkpoint and checkpoint != commit and _is_ancestor(repo, checkpoint, commit)
-                        and lifecycle(repo, reservation) == ACTIVE):
-                    _write_state(location, {**state, PENDING_FIELD: {**pending, "checkpoint_commit": commit}})
-                    return
+                if checkpoint != commit:
+                    found = _lifecycle(repo, reservation)
+                    advances = bool(checkpoint) and _is_ancestor(repo, checkpoint, commit)
+                    if (advances and found.get("status") == ACTIVE) or _protects(found, commit):
+                        _write_state(location, {**state, PENDING_FIELD: {**pending, "checkpoint_commit": commit}})
+                        return
+                    if found.get("status") in (ACTIVE, "outstanding"):
+                        release = _phase_state_command(phase_dir, repo, "release", "--reservation", reservation)
+                        again = _phase_state_command(phase_dir, repo, "committed", "--commit", commit)
+                        raise StateRefused(f"the phase is {kind}, not active. Berth does not hold reservation "
+                                           + f"{reservation} at {commit}. With that commit checked out, run "
+                                           + f"`{release}`. Then run `{again}`.")
         raise StateRefused(f"the phase is {kind or 'not open'}, not active")
 
 
@@ -1830,6 +1845,11 @@ def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
     """Whether `ancestor` is `descendant` or a commit it contains; False for a name `repo` does not know."""
     return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant],
                           capture_output=True, check=False).returncode == 0
+
+
+def _protects(found: dict[str, object], commit: str) -> bool:
+    """Whether berth recorded this reservation's checkpoint at exactly `commit`."""
+    return _string(found.get("status")) in CHECKPOINT_RECORDED and found.get("protected_tip") == commit
 
 
 def _checkpoint_matches(repo: Path, found: dict[str, object], checkpoint: str, merged: str) -> bool:
@@ -2409,12 +2429,11 @@ def _release_holder(checkout: Path, reservation: str, discard: str) -> bool:
         if (reply.get("verb") == "release" and reply.get("reservations") == [reservation]
                 and payload.get("kind") == "release" and data.get("reservation_id") == reservation):
             disposition = _object(data.get("disposition"))
-            if outcome is berth_release.ReleaseResult.ENDED and status != "released":
-                return False
-            if outcome is berth_release.ReleaseResult.ENDED and data.get("status") in ("released", "already_settled"):
+            if outcome is berth_release.ReleaseResult.ENDED:
+                # The envelope status of an earlier release describes its evidence, not its disposition.
                 if disposition.get("kind") == "abandoned":
                     return True
-                if disposition.get("kind") in ("unchanged_scopes", "kept_on_branch", "retired_orphan"):
+                if status != "released" or disposition.get("kind") in ("unchanged_scopes", "kept_on_branch", "retired_orphan"):
                     return False
             if (outcome is berth_release.ReleaseResult.OPEN and status == "outstanding" and discard and not options
                     and _pending_integration(data)):
@@ -2579,7 +2598,13 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
             if _is_ancestor(root, merged_checkpoint, commit) and found.get("status") == ACTIVE:
                 # The phase recorded a later checkpoint. The merge of that checkpoint releases the reservation.
                 return ""
-            raise StateRefused(f"{directory}: the pending release names a different checkpoint")
+            if not _protects(found, merged_checkpoint) or _is_ancestor(root, merged_checkpoint, commit):
+                raise StateRefused(f"{directory}: the pending release names a different checkpoint")
+            # Berth protects the merged checkpoint, so the record still names a commit that it replaced.
+            commit = merged_checkpoint
+            pending = pending._replace(checkpoint_commit=commit)
+            state = {**state, PENDING_FIELD: {**fields, "checkpoint_commit": commit}}
+            _write_state(location, state)
         merged_commit = commit_id(root, merged)
         if (not _checkpoint_matches(root, found, commit, merged_commit)
                 or (original != root and found.get("status") not in CHECKPOINT_RELEASED)):

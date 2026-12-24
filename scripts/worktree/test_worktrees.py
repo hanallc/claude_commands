@@ -2727,6 +2727,45 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
         entry, = self.log.read_text().splitlines()
         self.assertTrue(entry.endswith(line))
         self.check_tips("", "")
+        for tip in (self.base, remote):
+            ref = f"refs/rescue/discarded/old/{tip[:12]}"
+            self.assertEqual(self.git(self.repository, "rev-parse", ref), tip)
+            self.assertIn(f"{ref}: git push origin {tip}:{self.ref}\n", result.stdout)
+
+    def test_branch_deletion_keeps_both_branches_when_a_tip_cannot_be_saved(self) -> None:
+        other = self.commit(self.repository, "later", "different work")
+        ref = f"refs/rescue/discarded/old/{self.base[:12]}"
+        _ = self.git(self.repository, "update-ref", ref, other)
+        gone = self.root / "gone"
+        for path in ((), (gone,)):
+            with self.subTest(path=path):
+                result = self.delete_branch(self.preview_branch(*path), *path)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"{ref} does not hold {self.base}", result.stderr)
+                self.check_tips(self.base, self.base)
+                self.assertFalse(self.log.exists())
+
+    def test_delete_origin_branch_saves_a_commit_that_main_does_not_contain(self) -> None:
+        only_here = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", "Only on origin")
+        blocked = f"refs/rescue/discarded/old/{only_here[:12]}"
+        _ = self.git(self.origin, "update-ref", self.ref, only_here)
+        command = [sys.executable, str(Path(worktrees.__file__).with_name("delete_origin_branch.py")),
+                   str(self.repository), "origin", self.ref, only_here]
+
+        def delete() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(command, env=self.environment, capture_output=True, text=True, check=False)
+
+        _ = self.git(self.repository, "update-ref", blocked, self.base)
+        refused = delete()
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn(f"{blocked} does not hold {only_here}", refused.stderr)
+        self.assertEqual(self.git(self.origin, "rev-parse", self.ref), only_here)
+        _ = self.git(self.repository, "update-ref", "-d", blocked)
+        deleted = delete()
+        self.assertEqual(deleted.returncode, 0, deleted.stdout + deleted.stderr)
+        self.assertEqual(self.git(self.origin, "for-each-ref", self.ref), "")
+        self.assertEqual(self.git(self.repository, "rev-parse", blocked), only_here)
+        self.assertIn(f"{blocked}: git push origin {only_here}:{self.ref}", deleted.stdout)
 
     def test_discard_accepts_absent_origin_branch(self) -> None:
         _ = self.git(self.origin, "update-ref", "-d", self.ref, self.base)

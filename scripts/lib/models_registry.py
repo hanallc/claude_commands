@@ -3115,7 +3115,7 @@ def main() -> int:
             base = RegistryEditBase(*_snapshot(os.environ, OPERATION_ENVIRONMENT[0], arguments.registry,
                                                synchronize=True))
             profile = parse_role_profile(arguments.value)
-            if isinstance(owner, EnrolledProfileOwner) and not is_test_kind(owner.kind):
+            if isinstance(owner, EnrolledProfileOwner) and owner.kind == "worker":
                 from scripts.production import staff
 
                 member = staff.initial_snapshot().by_id(staff.StaffId(owner.staff_id))

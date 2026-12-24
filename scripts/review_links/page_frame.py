@@ -1881,7 +1881,7 @@ async function showImmediateReceipt(response,filedReceipt,isCurrent){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,onUndo,undoLabel}={}){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,onUndo,undoLabel,undo}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? (saved ? 'Saved.' : 'Sending.') : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
@@ -1889,7 +1889,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
  if(reason) text.setAttribute('role','alert');
  button.type='button';button.textContent='Undo';
  if(undoLabel) button.setAttribute('aria-label',undoLabel);
- const canUndo=!saved || Boolean(hold);
+ const canUndo=!saved || Boolean(hold || undo);
  if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
  const countdown=fadeSendToast(toast,timing.duration);
@@ -1955,6 +1955,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    if(done || !button.parentNode) return;
    countdown.cancel();shrink.cancel();
    button.remove();bar.remove();
+   if(undo){finish(true);undo();return;}
    const rollback=onUndo?.();
    const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
@@ -2096,9 +2097,9 @@ heldFetch.resume=async(id,{requestTimeoutSeconds,onPending}={})=>{
  if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
  return response;
 };
-heldFetch.showSaved=({hold,seconds,reason,undoLabel,onUndo})=>{
+heldFetch.showSaved=({hold,seconds,reason,undoLabel,onUndo,undo})=>{
  const request={hold,closed:false};
- const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel,onUndo});
+ const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel,onUndo,undo});
  return {done,close(){request.closed=true;request.closeToast();}};
 };
 function sendReceiver(control){
