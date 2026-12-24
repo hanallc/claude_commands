@@ -3026,6 +3026,11 @@ addEventListener('load',async()=>{
             self.assertEqual(results[0], results[1])
             self.assertIs(results[0].item_type, list_records.ItemType.PLAN)
             self.assertEqual(results[0].record_details, study.record_details)
+        # The page counts the state of an approved Plan. The history of the study stays in its detail.
+        _ = the_list.record_plan_approval(MORTY.id, study.id, list_records.PlanApproved("a" * 64, "Add to queue"))
+        detail = self.render_sequence_detail(list_records.load(MORTY.id, study.id))
+        self.assertIn("Check the position.", detail)
+        self.assertIn("Use the top button.", detail)
         other = list_records.load(MORTY.id, other.id)
         self.assertIn('value="add-to-queue"', self.render_sequence_detail(other))
         queue = urlencode(self.fields(other, "add-to-queue"))
