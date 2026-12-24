@@ -7628,6 +7628,57 @@ with open(sys.argv[1], "a") as log:
         message, = send.unread_peers(previous, str(member.current_session), "staff:reader", [], self.root / "again.scan")
         self.assertEqual(send.agent_text(message, via_relay=True), again)
 
+    def test_a_restart_of_the_same_session_recovers_the_messages_that_the_stopped_process_lost(self) -> None:
+        session = str(uuid4())
+        self.session(session, "Recipient")
+        identity = self.staff_rows[session].id
+        source = self.root / ".claude/projects/private" / f"{session}.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        at = datetime.now(timezone.utc)
+
+        def peer(name: str) -> str:
+            return (f'<cross-session-message from-name="relay/Writer">\n{name}\nSender native id: unavailable'
+                    f'\nShown sender: Writer\nSent: 09:12 +07 · Delivery ID: {uuid4().hex}\n</cross-session-message>')
+
+        def record(minutes: float, fields: dict[str, object]) -> str:
+            stamp = (at + timedelta(minutes=minutes)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            return json.dumps({"timestamp": stamp, **fields}) + "\n"
+
+        def queued(minutes: float, text: str) -> str:
+            return record(minutes, {"type": "queue-operation", "operation": "enqueue", "content": text})
+
+        read = peer("Read before the stop")
+        damaged = '{"type":"queue-operation","operation":"enqueue","content":"<cross-session-message\n'
+        write_text_atomic(source, "".join((
+            queued(-95, peer("Lost at an earlier restart")), damaged, queued(-90, read),
+            queued(-20, read), record(-19, {"type": "user", "message": {"content": read}}),
+            queued(-10, peer("Lost at this restart")),
+            queued(5, peer("In the queue of the new process")))))
+        # The recovery of the earlier restart saved its message.
+        send.save_recovered_until(send.staff_queue_key(identity), session, at - timedelta(minutes=80))
+        hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
+        main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
+        folder = review_hold.release_inbox()
+        with (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for start in ("compact", "resume"):
+                with mock.patch("sys.stdin", io.StringIO(json.dumps({"session_id": session, "source": start}))):
+                    main()
+                requests = [cast(list[str], json.loads(path.read_text())) for path in folder.glob("*.json")]
+                self.assertEqual(sum("--restarted" in request for request in requests), int(start == "resume"))
+            _ = send.drain_release_requests(folder)
+            _ = send.deliver_kept(identity)
+        delivered, = self.relayed
+        self.assertTrue(delivered.text.startswith(send.UNREAD_NOTE))
+        self.assertIn("Lost at this restart", delivered.text)
+        self.assertFalse(any("--unread" in path.read_text() for path in folder.glob("*.json")))
+        # The next restart searches only the time after this restart.
+        damage: list[str] = []
+        lost, = send.unread_peers(session, session, send.staff_queue_key(identity), damage, self.root / "next.scan",
+                                  live=True, restarted=at + timedelta(minutes=10))
+        self.assertIn("In the queue of the new process", lost.text)
+        self.assertEqual(damage, [])
+
     def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
