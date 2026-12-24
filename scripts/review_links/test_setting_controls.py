@@ -106,8 +106,7 @@ def switch_color_probe(documents: list[tuple[str, str]]) -> list[list[str]]:
 def cost_limit(value: str, live: str) -> str:
     return setting_controls.slider("limit", "Cost limit for gate jobs",
                                    minimum=Decimal("1.00"), maximum=Decimal("3.00"), step=Decimal("0.05"),
-                                   value=Decimal(value), live=Decimal(live), decimals=2,
-                                   live_note="off" if Decimal(live) == 1 else "")
+                                   value=Decimal(value), live=Decimal(live), decimals=2)
 
 
 def unlock_days(value: str, live: str) -> str:
@@ -122,7 +121,7 @@ def budget() -> str:
 
 def go() -> str:
     return setting_controls.go_button("limit-go", "Set the limit to 1.50 for gate jobs",
-                                      page="aws", key="faster_box_max_cost_ratio")
+                                      page="settings", key="github_unlock_days")
 
 
 GO_PROBE = r"""<script>
@@ -132,7 +131,6 @@ GO_PROBE = r"""<script>
  const realFetch=window.fetch;
  try{
   const root=document.getElementById('limit-go'),limit=document.getElementById('limit');
-  const amount=document.getElementById('budget');
   const slider=pageSettingControls.connectSlider(limit);
   const send=root.querySelector('[data-setting-go]'),confirm=root.querySelector('[data-setting-save]');
   const cancel=root.querySelector('[data-setting-cancel]'),line=root.querySelector('[data-setting-confirm]');
@@ -147,9 +145,7 @@ GO_PROBE = r"""<script>
    check(options.method==='POST','Confirm sends a POST.');
    return new Promise(resolve=>{finish=resolve;reportPost();});
   };
-  pageSettingControls.connectGo(root,slider,amount,()=>({
-   newValue:slider.format(slider.value),monthlyChange:14.58
-  }));
+  pageSettingControls.connectGo(root,slider,()=>'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+'.');
 
   const luminance=rgb=>{
    const channels=rgb.match(/\d+/g).map(value=>Number(value)/255);
@@ -176,21 +172,21 @@ GO_PROBE = r"""<script>
     'The live mark reaches '+percent+'%.');
   }
   slider.setValue(1.50);
-  slider.setLive(1,'off');
+  slider.setLive(1);
   send.click();
-  check(!line.hidden && summary.textContent==='Change from 1.00 to 1.50. The estimate changes by +$14.58 a month.',
-   'Go shows one confirmation with both values and the monthly change.');
+  check(!line.hidden && summary.textContent==='Change from 1.00 to 1.50.',
+   'Go shows one confirmation with both values.');
   cancel.click();
   check(line.hidden && calls===0 && document.activeElement===send,'Cancel closes the line and returns focus.');
   send.click();
   const saved=new Promise(resolve=>root.addEventListener('setting-saved',resolve,{once:true}));
   let post=nextPost();
   confirm.click();
-  const controls=[send,confirm,cancel,slider.input,amount];
+  const controls=[send,confirm,cancel,slider.input];
   check(line.hidden && controls.every(control=>!control.disabled) && now.textContent==='Now 1.50',
    'Confirm moves the live mark at the press and keeps the controls on during the post.');
   await post;
-  check(calls===1 && posted.get('token')==='fixture-token' && posted.get('page')==='aws' && posted.get('key')==='faster_box_max_cost_ratio'
+  check(calls===1 && posted.get('token')==='fixture-token' && posted.get('page')==='settings' && posted.get('key')==='github_unlock_days'
    && posted.get('value')==='1.5','Confirm sends the current choice once.');
   finish({ok:true,json:async()=>({state:'saved',live_value:'1.50'})});
   await saved;
@@ -198,11 +194,7 @@ GO_PROBE = r"""<script>
   check(now.textContent==='Now 1.50' && limit.style.getPropertyValue('--setting-live')==='25%',
    'Success moves the live mark to the saved value.');
 
-  let changes=0;
-  amount.addEventListener('change',()=>{changes++;slider.setValue(amount.valueAsNumber/10);});
-  amount.value='20.00';
-  amount.dispatchEvent(new Event('change',{bubbles:true}));
-  check(changes===1 && slider.value===2,'The amount change can set the slider.');
+  slider.setValue(2);
   send.click();
   post=nextPost();
   confirm.click();
@@ -226,7 +218,7 @@ GO_PROBE = r"""<script>
    && limit.style.getPropertyValue('--setting-live')==='50%','The live mark follows the server after a publish failure.');
   slider.setValue(2.25);
   send.click();
-  check(summary.textContent.startsWith('Change from 2.00 to 2.25.'),'The next confirmation uses the current live value.');
+  check(summary.textContent==='Change from 2.00 to 2.25.','The next confirmation uses the current live value.');
   const unlock=document.getElementById('unlock'),days=pageSettingControls.connectSlider(unlock);
   days.setValue(45);
   days.setLive(60);
@@ -258,12 +250,10 @@ DAYS_PROBE = r"""<script>
    check(!new Headers(options.headers).has('X-Undo-Hold'),'The setting requests no Undo.');
    return Promise.resolve(Response.json({hold:'a'.repeat(24),seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
   };
-  pageSettingControls.connectGo(root,slider,null,()=>({
-   summary:'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.'
-  }));
+  pageSettingControls.connectGo(root,slider,()=>'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.');
   slider.setValue(30);
   send.click();
-  check(summary.textContent==='Change from 7 to 30 days.','Go without an Amount box shows the given summary.');
+  check(summary.textContent==='Change from 7 to 30 days.','Go shows the given summary.');
   const saved=new Promise(resolve=>root.addEventListener('setting-saved',resolve,{once:true}));
   confirm.click();
   await pending;
@@ -431,7 +421,7 @@ class SettingControlsTests(unittest.TestCase):
                 self.assertIn(f'--setting-fill:{fill};--setting-live:{mark}', markup)
                 self.assertIn(f'min="1.00" max="3.00" step="0.05" value="{choice}"', markup)
                 self.assertIn(f'data-slider-value>{choice}</output>', markup)
-                self.assertIn(f'Now {live}' + (', off' if live == "1.00" else '') + '</span>', markup)
+                self.assertIn(f'Now {live}</span>', markup)
 
     def test_slider_shows_its_unit_after_each_value(self) -> None:
         markup = unlock_days("30", "7")
@@ -447,14 +437,14 @@ class SettingControlsTests(unittest.TestCase):
         self.assertIn('<span>$</span>', budget())
         self.assertIn('min="0" step="0.01" value="31.36"', budget())
         self.assertIn('more a month to go faster.', budget())
-        self.assertIn('data-page="aws" data-key="faster_box_max_cost_ratio"', go())
+        self.assertIn('data-page="settings" data-key="github_unlock_days"', go())
         self.assertIn('Set the limit to 1.50 for gate jobs</button>', go())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the shared controls.")
     def test_go_confirms_cancels_saves_and_reports_a_refusal(self) -> None:
         markup = page_frame.template(
             '<!doctype html><html lang="en"><head><meta charset="utf-8"><style>' + console_theme.TOKENS
-            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + cost_limit("1.50", "1.00") + budget() + go()
+            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + cost_limit("1.50", "1.00") + go()
             + unlock_days("30", "30") + GO_PROBE + '</body></html>',
             "AWS", "aws")
         self.assertEqual(markup.count(setting_controls.SCRIPT), 1)
@@ -462,7 +452,7 @@ class SettingControlsTests(unittest.TestCase):
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the shared controls.")
-    def test_go_without_an_amount_box_uses_the_given_summary(self) -> None:
+    def test_go_shows_the_given_summary_and_waits_for_the_held_save(self) -> None:
         days = setting_controls.slider("days", "Days", minimum=Decimal(1), maximum=Decimal(90), step=Decimal(1),
                                        value=Decimal(7), live=Decimal(7), decimals=0)
         go_days = setting_controls.go_button("days-go", "Go", page="settings", key="github_unlock_days")
