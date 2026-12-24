@@ -11180,24 +11180,25 @@ done
         if isinstance(connection, NoConnection) or not isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
             return request
         peer = _peer_pid(connection)
-        placing = request if isinstance(request, wire.PlacementRequest) else None
-        # A repeat send of the bytes that passed at the first send asks for nothing new: the rule and its
-        # configuration reading run once per episode, and a later configuration change cannot refuse it (producer 22:29, K1, K2).
-        if placing is not None and self._repeat_send(placing, connection):
-            # The repeat passes as the first send did, with the route and candidates that the rule gave it then (producer 00:54, point 2).
-            kept = self.placement_requests[placing.episode]
-            return replace(placing, route=kept.route, constraints=replace(
-                placing.constraints, candidates=kept.constraints.candidates, selection=kept.constraints.selection))
-        if placing is None:
+        if isinstance(request, wire.AdmitRequest):
             return request
+        placing = request
+        kept = self.placement_requests.get(placing.episode)
+        if kept is not None and kept.owner == placing.owner:
+            kept = self._unpin_closed_machine(kept, placing, peer)
+            # A repeat send of the bytes that passed at the first send asks for nothing new: the rule runs once per
+            # episode, and a later configuration change cannot refuse the repeat (producer 22:29, K1, K2).
+            if self._repeat_send(placing, connection):
+                # The repeat passes as the first send did, with the kept route and candidates (producer 00:54, point 2).
+                return replace(placing, route=kept.route, constraints=replace(
+                    placing.constraints, candidates=kept.constraints.candidates, selection=kept.constraints.selection))
         if isinstance(placing.constraints.command_kind, placement.CommandKindNotSent):
             # Each request sends its command kind; the queue reads no kind from the step name (List 2760).
             return wire.Refused(named_machines.NO_COMMAND_KIND)
-        made = self._queue_made(replace(placing, route=named_machines.field_route(placing)), peer)
+        made = self._unpinned_request(placing, peer)
         if isinstance(made, wire.Refused):
             return made
-        # The page shows the fixed local reason when the configuration excludes every other machine.
-        placing = replace(made, route=named_machines.field_route(made))
+        placing = made
         fact = named_machines.request_fact(placing)
         unreadable = named_machines.unreadable_step(placing) if placing.identity.gate_targets is None else ""
         if fact != target_config.StepFact.MACOS and not unreadable and not self.machine_permissions:
@@ -11218,6 +11219,9 @@ done
         # A tree write and an admit stay on natedev, and a step with no run of its own holds no permission.
         if permission is None or named_machines.writes_tree(placing) or named_machines.admit_only(placing):
             return placing
+        if kept is not None and not isinstance(kept.constraints.selection, placement.PinnedHost):
+            # The run waits with no pin and keeps its first constraints, so it takes no permission now (List 2754).
+            return placing
         pinned = named_machines.pinned_request(self.permitted_candidates(placing, permission), permission)
         if isinstance(pinned, wire.Refused) and fact is not None:
             # The step's fact keeps it off the permitted machine, so the step goes where its fact sends it.
@@ -11232,6 +11236,39 @@ done
                 self.machine_permissions[held[0]] = replace(permission, pinned=_permission_holder(placing))
             self.persist()
         return pinned
+
+    def _unpinned_request(self, request: wire.PlacementRequest, peer: int) -> wire.PlacementRequest | wire.Refused:
+        """The request with the route, candidates and selection that the queue gives it with no permission."""
+        made = self._queue_made(replace(request, route=named_machines.field_route(request)), peer)
+        # The page shows the fixed local reason when the configuration excludes every other machine.
+        return made if isinstance(made, wire.Refused) else replace(made, route=named_machines.field_route(made))
+
+    def _unpin_closed_machine(self, kept: wire.PlacementRequest, sent: wire.PlacementRequest, peer: int
+                              ) -> wire.PlacementRequest:
+        """The kept request, with its pin removed when it waits for a machine that takes no such run now (List 2754).
+
+        The run keeps its episode and its arrival time, so it keeps its place. A permission that no run took is free again.
+        """
+        if (not isinstance(kept.constraints.selection, placement.PinnedHost) or not self._machine_takes_no_run(kept)
+                or not self._placement_waiting(kept)):
+            return kept
+        made = self._unpinned_request(sent, peer)
+        if isinstance(made, wire.Refused):
+            # No other machine takes the run now, so it keeps its pin and its place.
+            return kept
+        free = replace(kept, route=made.route, constraints=replace(
+            kept.constraints, candidates=made.constraints.candidates, selection=made.constraints.selection))
+        if free == kept:
+            return kept
+        self.placement_requests[kept.episode] = free
+        key = self.pinned_episodes.pop(kept.episode, None)
+        if key in self.machine_permissions and key not in self.pinned_episodes.values():
+            permission = self.machine_permissions[key]
+            if permission.pinned == _permission_holder(kept):
+                self.machine_permissions[key] = replace(permission, pinned=wire.NO_RUN)
+        self._schedule_pass()
+        self.persist()
+        return free
 
     def _machine_takes_no_run(self, pinned: wire.PlacementRequest) -> bool:
         """True for a gate or a hand command whose pinned machine is off or has no open lane for it.

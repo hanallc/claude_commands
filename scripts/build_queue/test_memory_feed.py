@@ -255,9 +255,10 @@ class MemoryFeedTests(MemoryFeedFixture):
         write_scope(scope, members=(8100, 8101, 8102, 8103, 8104, 8105, 8107))
         inputs = captured_reading().explanation.decided_from
         with mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)):
-            for script in ("relaunch.py", "start_session.py"):
-                with self.subTest(script=script):
-                    _ = (self.root / "proc/8100/cmdline").write_text(f"/bin/python3\0/fixture/{script}\0")
+            for command in ("/bin/python3\0/fixture/relaunch.py", "/bin/python3\0/fixture/start_session.py",
+                            "bash\0-p\0/fixture/relaunch_wait.sh\0/bin/python3\0/fixture/relaunch.py\0run"):
+                with self.subTest(command=command):
+                    _ = (self.root / "proc/8100/cmdline").write_text(f"{command}\0")
                     row, = memory_feed.outside_queue_processes(inputs, owners)
                     self.assertEqual((row["pid"], row["command"], row["cpu_seconds"]), (8102, "gate.py", 136.0))
 
@@ -548,7 +549,7 @@ class MemoryFeedTests(MemoryFeedFixture):
 
             foreground["w1:p8104"]["pid"] = 8107
             rows = memory_feed.outside_queue_processes(inputs, owners, for_table=True)
-            self.assertEqual({row["pid"] for row in rows if "kill_ref" in row}, {8102, 8201, 8203})
+            self.assertEqual({row["pid"] for row in rows if "kill_ref" in row}, {8102, 8200, 8201, 8203})
             self.assertEqual(socket_reads, [sockets, sockets])
             self.assertEqual(pane_reads, ["default", "default"])
 
@@ -572,11 +573,15 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.OutsideCommandTree())):
             targets = memory_feed.live_outside_kill_targets(kill_action.LiveReads())
             self.assertEqual({target.candidate.row_pid: target.recipient for target in targets.values()},
-                             {8102: staff.StaffId("test-worker"), 8200: staff.StaffId("queue")})
+                             {8102: staff.StaffId("test-worker"), 8200: staff.StaffId("queue"), 8201: staff.StaffId("")})
             rows = memory_feed.outside_queue_processes(reading.explanation.decided_from,
                                                        memory_feed.FeedStaff(members), for_table=True)
             orphan = next(row for row in rows if row["pid"] == 8201)
-            self.assertNotIn("kill_ref", orphan)
+            self.assertIn("kill_ref", orphan)
+            with mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.NoStopRoute()):
+                fallback = memory_feed.live_outside_kill_targets(kill_action.LiveReads())
+            self.assertEqual(set(fallback), {orphan.get("kill_ref")})
+            self.assertTrue(all(isinstance(target, kill_action.ProcessTarget) for target in fallback.values()))
 
     def test_outside_kill_resolves_the_nested_codex_by_pid(self) -> None:
         fixture = write_outside_queue_fixture(self.root)
@@ -599,7 +604,9 @@ class MemoryFeedTests(MemoryFeedFixture):
             _ = inner_command.write_text("/bin/codex\0")
             set_outside_cpu(self.root, 8101, (200, 0, 0, 0), parent=1)
             (self.root / "proc/8100/stat").unlink()
-            self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
+            unnamed, = memory_feed.live_outside_kill_targets(kill_action.LiveReads()).values()
+            self.assertIsInstance(unnamed, kill_action.ProcessTarget)
+            self.assertFalse(unnamed.recipient)
 
     def test_outside_kill_refuses_a_codex_launch_that_disagrees_with_the_pane(self) -> None:
         members = write_outside_queue_fixture(self.root)
@@ -616,7 +623,9 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(memory_feed, "host_name", return_value="natedev"),
               mock.patch.object(admission_client, "view", return_value=reading),
               mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.OutsideCommandTree())):
-            self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
+            unnamed, = memory_feed.live_outside_kill_targets(kill_action.LiveReads()).values()
+            self.assertIsInstance(unnamed, kill_action.ProcessTarget)
+            self.assertFalse(unnamed.recipient)
             inputs = reading.explanation.decided_from
             owners = memory_feed.FeedStaff(members)
             scan = memory_feed.OutsideQueueScan(inputs, memory_feed.outside_process_table(), owners,
@@ -625,7 +634,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             rows = memory_feed.outside_queue_processes(inputs, owners, for_table=True)
             row, = rows
             self.assertEqual(row["pid"], 8102)
-            self.assertNotIn("kill_ref", row)
+            self.assertIn("kill_ref", row)
             pane["session_id"] = worker.current_session
             target, = memory_feed.live_outside_kill_targets(kill_action.LiveReads()).values()
             self.assertEqual(target.recipient, worker.id)
@@ -660,7 +669,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             _ = host.write_text("/bin/codex\0")
             rows = memory_feed.outside_queue_processes(inputs, owners, for_table=True)
             unproved_command = next(row for row in rows if row["pid"] == 8200)
-            self.assertNotIn("kill_ref", unproved_command)
+            self.assertIn("kill_ref", unproved_command)
 
     def test_an_outside_row_below_a_test_run_shares_the_test_run_kill(self) -> None:
         members = write_outside_queue_fixture(self.root, siblings=(8200,))
@@ -682,7 +691,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertEqual(rows[8102].get("kill_ref"),
                              kill_action.OutsideKillCandidate(8102, "8102", rows[8102]["command"]).reference)
 
-    def test_outside_detached_kill_requires_a_registered_agent_ancestor(self) -> None:
+    def test_outside_detached_kill_keeps_the_reference_without_a_registered_agent(self) -> None:
         members = write_outside_queue_fixture(self.root)
         _ = write_outside_detached_fixture(self.root)
         inputs = captured_reading().explanation.decided_from
@@ -696,7 +705,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             rows = memory_feed.outside_queue_processes(inputs, owners, for_table=True)
             detached = next(row for row in rows if row["pid"] == 8112)
             self.assertEqual(detached["owner"], "")
-            self.assertNotIn("kill_ref", detached)
+            self.assertIn("kill_ref", detached)
             before_exit = memory_feed.outside_process_table()
             runner_stat = self.root / "proc/8113/stat"
             process, fields = runner_stat.read_text().rsplit(") ", 1)
@@ -1726,6 +1735,12 @@ document.getElementById("result").textContent =
         self.assertEqual((row.get("caller"), row.get("machine"), row["state"]),
                          ("phases", "mac-linux", "running"))
 
+    def test_verified_gate_children_keep_kill(self) -> None:
+        rows = [row for row in kill_running_page()["walk"] if row.get("queued") or row.get("scaler_run")
+                or row.get("guest_unconfirmed")]
+        self.assertEqual(len(rows), 3, rows)
+        self.assertEqual(len({ref for row in rows if (ref := row.get("kill_ref"))}), 3)
+
     def test_a_test_run_row_gets_kill_through_its_copies_run(self) -> None:
         # List 1010: the service names the copies.py run of a test run; Kill stops that run.
         now = 200_000.0
@@ -2171,6 +2186,25 @@ document.getElementById("result").textContent =
         self.assertEqual(linked.get("machine_name"), "c7a.8xlarge")
         self.assertNotIn("launch", linked)
         self.assertEqual(unlinked.get("machine_name"), "—")
+
+    def test_priced_scaler_launch_reports_its_region_without_remote_use(self) -> None:
+        reading, dispatch = self.scaler_type_fixture()
+        now = reading.explanation.now
+        region, zone, size = "eu-south-2", "eu-south-2b", "c7a.4xlarge"
+        folder = self.root / "launched-gate"
+        folder.mkdir()
+        _ = (folder / "launch.json").write_text(json.dumps({"instance": "i-scaler", "region": region,
+            "zone": zone, "arguments": {"InstanceType": size}, "launched_at": now - 24}))
+        _ = dispatch.binding.journal.write_text(wire.encode_record(replace(dispatch, folders=(folder,))))
+        _ = write_config_fixture(self.root / "aws_target.conf", "price_max_age_seconds=3600\ncredentials_profile=fixture\n")
+        ledger.write_spot_prices(dispatch.binding.directory,
+                                 (ledger.RegionalSpotPrice(region, zone, size, Decimal("0.4"), int(now)),))
+
+        page = self.read_aws_rows_without_processes(reading)
+        linked, unlinked = (row for row in page["walk"] if row.get("scaler_run"))
+        self.assertEqual(linked.get("aws_region"), region)
+        self.assertEqual(linked.get("spot_price"), {"usd_per_hour": "0.4", "source": ledger.SAVED_SPOT_PRICE, "zone": zone})
+        self.assertNotIn("aws_region", unlinked)
 
     def test_running_prices_require_a_link_to_the_aws_launch(self) -> None:
         reading, dispatch = self.scaler_type_fixture()
@@ -3085,7 +3119,8 @@ document.getElementById("result").textContent =
         # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
         self.assertIn('<use href="#machine-apple"></use></svg>'
                       + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
-                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">mac-linux</span> starting</td>', table)
+                      + '</span></td><td class="machine-region">', table)
+        self.assertIn('<td class="machine-label"><span class="machine" data-machine="mac-linux">mac-linux</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Testing  2 of 5 modules · 40.0%", text)
@@ -3166,7 +3201,7 @@ document.getElementById("result").textContent =
                         self.assertTrue(machine)
                         self.assertEqual([name for _, name in machine_icons(cell)], [machine])
                     if kind == "wait":
-                        self.assertIn('<td class="machine" colspan="5">', cell)
+                        self.assertIn('<td class="machine" colspan="6">', cell)
                         self.assertNotIn('class="vcpus"', cell)
                         self.assertNotIn('class="cpu"', cell)
                     else:
@@ -3554,6 +3589,12 @@ document.getElementById("result").textContent =
                     row, = (row for row in page["walk"] if row.get("machine") == target
                             and (target != "mac" or row.get("kind") == "mac-build"))
                     self.assertEqual(row.get("kill_ref"), reference if verified else None)
+
+    def test_direct_cloud_gate_has_no_kill(self) -> None:
+        page = self.cloud_owner_page("gate")
+        row, = (row for row in page["walk"] if row.get("kind") == "cloud")
+        self.assertIsNone(row.get("kill_ref"))
+        self.assertFalse(any("kill_ref" in waiter for waiter in page["waiters"]))
 
     def test_native_mac_row_shows_stage_unit_and_memory_without_changing_local_totals(self) -> None:
         baseline = reservation_reading()
@@ -4920,6 +4961,39 @@ def planned_hold_reading() -> admission_records.QueueRead:
     return gate.queue_read_from(replace(inputs, slots=(slot,)), admission_policy_fixture())
 
 
+def kill_gate_target(run: kill_action.GateRunCandidate, *_: object) -> kill_action.GateKillTarget:
+    return kill_action.GateKillTarget(run, kill_action.GateChild(9102, "9102"), staff.StaffId("builds"),
+                                      "builds, a showrunner", "builds", "showrunner")
+
+
+def kill_running_page() -> memory_feed.MemoryPage:
+    inputs = reservation_reading().explanation.decided_from
+    verify = replace(inputs.running[0], verify=admission_records.VerifyCall("final", "verify final", 1, 1))
+    reading = gate.queue_read_from(replace(inputs, running=(verify,)), admission_policy_fixture())
+    now = reading.explanation.now
+    aws = placement.CandidateEligibility(placement.PlacementDestination(
+        "scaler", "claude-aws", "claude-aws", RepositoryScope("claude_commands")), placement.AllowedHost())
+    remote = GatePlacementStep("runner-session", "fixture gate", "gate", "/fixture/claude_commands", 0,
+        admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+        pid=admission_records.PidNotRecorded(), started_at=now - 30, assignment_host="claude-aws",
+        job=StepJob("test-affected"), owner_run=LiveBuildRun(8102, "8102", 0.0),
+        execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", now),
+        placement_candidates=(aws,))
+    guest = replace(remote, session_id="guest-session", assignment_host="guest", assignment_target="mac-linux",
+                    owner_run=LiveBuildRun(8103, "8103", 0.0), placement_candidates=gate_candidates(placement.AllowedHost()))
+    extra = tuple(admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
+                  0, 0, 0, owner=step.session_id) for step in (remote, guest))
+    reading = replace(reading, view=replace(reading.view, running=(verify, remote, guest)),
+                      explanation=replace(reading.explanation, running=(*reading.explanation.running, *extra)))
+    with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+          mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+          mock.patch.object(gate, "process_table", return_value={}),
+          mock.patch.object(kill_action, "gate_target", side_effect=kill_gate_target),
+          mock.patch.object(kill_action, "queued_target", return_value=kill_gate_target(
+              kill_action.GateRunCandidate(8101, "8101", "session", "verify.sh")))):
+        return memory_feed.reading()
+
+
 def write_browser_fixture(folder: Path) -> None:
     """Publish private feed readings for the browser proof."""
     fixture = MemoryFeedTests()
@@ -5068,6 +5142,7 @@ def write_browser_fixture(folder: Path) -> None:
                 continue
             if isinstance(row["pid"], int):
                 row["pid"] = pid
+        pages["kill_running"] = json.loads(memory_feed.page_json(kill_running_page()))
         pages["verify_calls"] = json.loads(memory_feed.page_json(verify_page))
         gpu_page, _ = fixture.remote_verify_kill_page("hana-gpu")
         mac_page, _ = fixture.remote_verify_kill_page("mac")
@@ -5165,6 +5240,16 @@ def write_browser_fixture(folder: Path) -> None:
               mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(
                   base.explanation.now, (placed,)))):
             pages["macroute_running"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
+        plain = replace(placed, gate_placement="episode/attempt")
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(base)),
+              mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(
+                  base.explanation.now, (plain,)))):
+            pages["mac_plain"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
+        unplaced = replace(placed, gate_label=queue_view.MacGateLabel.UNPLACED, gate_placement="")
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(base)),
+              mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(
+                  base.explanation.now, (unplaced,)))):
+            pages["mac_unplaced"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
         staff_members = write_outside_queue_fixture(fixture.root)
         set_outside_launcher(fixture.root)
         detached = write_outside_detached_fixture(fixture.root)
@@ -5188,6 +5273,11 @@ def write_browser_fixture(folder: Path) -> None:
             _ = (detached / "cpu.stat").write_text("usage_usec 152500000\n")
             now.return_value = 14.0
             pages["outside_queue"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration, outside_cpu=cpu)))
+            aws_stop = kill_gate_target(kill_action.GateRunCandidate(8102, "8102", "runner-session", "test affected"))
+            with mock.patch.object(kill_action, "gate_targets", return_value={aws_stop.candidate.reference: aws_stop}):
+                pages["outside_gate"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
+            with mock.patch.object(memory_feed.OutsideQueueScan, "agent_owner", return_value=None):
+                pages["outside_unknown"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
             write_scope(detached)
             write_scope(fixture.root / "cgroup/user/app.slice/app-agents.slice/run-p8100.scope", members=(8100, 8101))
             pages["outside_empty"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))

@@ -39,13 +39,13 @@ def transcript_mode(path: Path) -> staff.CodeMode | staff.NoCodeMode | Transcrip
     mode: staff.CodeMode | staff.NoCodeMode | None = None
     last_tool = ""
     try:
-        for number, line in enumerate(transcript_lines(path), 1):
+        for line in transcript_lines(path):
             if not line.strip():
                 continue
             try:
                 entry = _object(cast(object, json.loads(line)))
-            except (ValueError, RecursionError) as error:
-                return TranscriptUnavailable(f"invalid JSON on line {number}: {error}")
+            except (ValueError, RecursionError):
+                continue
             if entry.get("type") == "repl-mode" and isinstance(enabled := entry.get("replMode"), bool):
                 mode = staff.CodeMode() if enabled else staff.NoCodeMode()
             elif entry.get("type") == "assistant":

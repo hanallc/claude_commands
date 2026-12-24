@@ -15,6 +15,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 from typing import BinaryIO, Literal, cast, override
 import unittest
@@ -438,6 +439,27 @@ class AwsImageStorageTests(PageCostFixture):
     def read_storage(self, now: int, api: AwsCli) -> aws_page.ImageStorageData:
         return aws_page.image_storage(self.state, now, ('us-east-2', 'us-west-2', 'eu-west-1'),
                                       conf.read(self.settings), api)
+
+    def test_at_most_two_regions_are_read_at_once(self) -> None:
+        now, api, _ = self.fixture_images()
+        open_reads: list[str] = []
+        most = 0
+        third_read = threading.Event()
+
+        def read(_api: AwsCli, scope: aws_page.ImageScope, *, tag: str, now: int) -> aws_page.RegionalImageRead:
+            nonlocal most
+            self.assertTrue(tag)
+            open_reads.append(scope.region)
+            most = max(most, len(open_reads))
+            if len(open_reads) > 2:
+                third_read.set()
+            _ = third_read.wait(0.2)
+            open_reads.remove(scope.region)
+            return {'region': scope.region, 'read_at': now, 'images': [], 'error': ''}
+
+        with mock.patch.object(aws_page, '_read_image_region', side_effect=read):
+            _ = self.read_storage(now, api)
+        self.assertLessEqual(most, 2)
 
     def test_publisher_reads_image_copies_and_uses_recorded_snapshot_prices(self) -> None:
         now, api, calls = self.fixture_images(failing_regions=set())

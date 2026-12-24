@@ -132,7 +132,7 @@ const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
 // nate, 12-01 (List 1076): the Pid column is removed; the Kill tip names the pid.
-const runningHeaders = ['Stage','Done','Dur','Step','Machine','Machine','Cost','vCPU','CPU'];
+const runningHeaders = ['Stage','Done','Dur','Step','Machine','Region','Machine','Cost','vCPU','CPU'];
 const queuedHeaders = ['#','Done','Waiting','Step','Machine'];
 // The Machine header shows an icon; its name is the aria-label.
 const headerName = "cell => cell.getAttribute('aria-label') || cell.textContent";
@@ -732,9 +732,13 @@ function capProofTools() {
   };
   const equalParts = (first, second) => first.length === second.length &&
     first.every(([top, bottom], index) => near(top, second[index][0]) && near(bottom, second[index][1]));
-  const a = {...latest, waiters:latest.waiters.map((waiter, index) =>
-    index ? waiter : {...waiter, order_note:'', reason:''})};
+  const gib = 1024**3;
+  // Start with room for the cap to move beside the wider table.
+  const a = {...latest, cap:latest.cap - 4, room:latest.room - 4,
+    ram:{...latest.ram, cap_bytes:latest.ram.cap_bytes - 4*gib, room_bytes:latest.ram.room_bytes - 4*gib},
+    waiters:latest.waiters.map((waiter, index) => index ? waiter : {...waiter, order_note:'', reason:''})};
   render(a);
+  stopCapMotion();
   const style = document.createElement('style');
   const headingLeft = cap().getBoundingClientRect().left - cap().parentElement.getBoundingClientRect().left;
   const waitTip = 'wait:' + a.waiters[0].key;
@@ -744,7 +748,6 @@ function capProofTools() {
     + ' width: 24px; max-width: none; line-height: 8px; left: ' + (headingLeft - 12) + 'px; }';
   document.head.append(style);
   fitLabels();
-  const gib = 1024**3;
   const b = {...a, cap:a.cap + 8, read_at:a.read_at + 1, room:a.room + 8,
     ram:{...a.ram, cap_bytes:a.ram.cap_bytes + 8*gib, room_bytes:a.ram.room_bytes + 8*gib},
     waiters:[{...a.waiters[0], order_note:'Waiting for the next step'}, ...a.waiters.slice(1)]};
@@ -1194,16 +1197,7 @@ try {
     message:killMessage(killStep, 2712994)};
   const researchRef = 'c'.repeat(64);
   // A test run row on AWS and on the mac-linux guest: Kill stops its copies.py run (List 1010).
-  const everyRowOffers = Object.fromEntries([['f'.repeat(64), 'test affected'], ['9'.repeat(64), 'test all']]
-    .map(([reference, step]) => [reference, {handle:'a'.repeat(64), pid:3785160, started_by:'aws, a unit director',
-      recipient_name:'aws', step, message:killMessage(step, 3785160)}]));
-  if (killEveryRow) {
-    for (const row of readings.remote_verify_kill.walk.filter(row => row.kill_ref)) {
-      const pid = row.machine === 'mac' ? 101 : 102;
-      everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid, started_by:row.unit,
-        recipient_name:row.unit, step:'verify.sh', message:killMessage('verify.sh', pid)};
-    }
-  }
+  const everyRowOffers = {};
   const researchOffer = {handle:'e'.repeat(64),pid:2637799,started_by:'test, a worker of research',
     recipient_name:'test',step:'nextest',
     message:killMessage('nextest', 2637799)};
@@ -1225,6 +1219,8 @@ try {
     kill_number:2};
   let killPost;
   let killPostReply;
+  let killRequest;
+  const incompleteReply = Symbol('incomplete reply');
   let killResults = [];
   let retainedKillResults = [];
   let killReadReferences = new Set();
@@ -1243,7 +1239,9 @@ try {
   let queueUndoSeconds = 5;
   let queueRefusal = null;
   const accessDelays = [];
+  let lostMoveId = null;
   let loseMoveReply = false;
+  let moveHold = null;
   const moveReplies = new Map();
   let unnamedPlace = -1;
   let confirmedQueueLine = null;
@@ -1291,6 +1289,11 @@ try {
       }
       return;
     }
+    if (req.method === 'POST' && req.url.startsWith('/send-hold/') && req.url.endsWith('/confirm')) {
+      // The page confirms each final reply. This request is not a Kill result.
+      res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
+      return;
+    }
     if (laneLimitsProof && req.method === 'POST' && req.url.startsWith('/send-hold/') && req.url.endsWith('/undo')) {
       const hold = req.url.split('/')[2];
       assert.ok(laneHolds.delete(hold));
@@ -1326,7 +1329,8 @@ try {
       };
       if (!queueFixture) return json(403, {});
       if (req.method === 'GET') {
-        const access = {token:'fixture-token', highlight_seconds:20, undo_seconds:queueUndoSeconds};
+        const access = {token:'fixture-token', highlight_seconds:20, undo_seconds:queueUndoSeconds,
+          reply_seconds:15, repeat_seconds:2};
         await accessDelays.shift();
         return json(200, access);
       }
@@ -1336,6 +1340,7 @@ try {
       const request = JSON.parse(body);
       queuePost = request;
       queuePostCount++;
+      await moveHold;
       const {revision, row_id, destination} = request;
       const rows = queueFixture.waiters;
       const ordered = rows.filter(row => row.move);
@@ -1349,7 +1354,10 @@ try {
         ? ['kind', 'move_request_id', 'request_id', 'revision', 'row_id', 'token']
         : ['destination', 'kind', 'request_id', 'revision', 'row_id', 'token']);
       if (queueRefusal && (!queueRefusal.row || queueRefusal.row === row_id)) {
-        return json(queueRefusal.status, {reason:queueRefusal.reason, line:line()});
+        const refusal = queueRefusal;
+        if (refusal.once) [queueRefusal, moveHold] = [null, refusal.hold];
+        refusal.requestId = request.request_id;
+        return json(refusal.status, {reason:refusal.reason, line:line()});
       }
       if (moveReplies.has(request.request_id)) return json(200, moveReplies.get(request.request_id));
       const previous = undoAnchors.get(request.move_request_id);
@@ -1376,7 +1384,10 @@ try {
       confirmedQueueLine = line();
       const reply = {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5};
       moveReplies.set(request.request_id, reply);
-      if (loseMoveReply) return res.end();
+      if (loseMoveReply) {
+        [loseMoveReply, lostMoveId] = [false, request.request_id];
+        return res.end();
+      }
       return json(200, reply);
     }
     if (killHoldSeconds && req.url.startsWith('/send-hold/')) {
@@ -1387,7 +1398,9 @@ try {
         return;
       }
       // The held Kill leaves after the Undo time; the page reads its answer here.
-      killPostReply = outcome => res.end(JSON.stringify(typeof outcome === 'string' ? {reason:outcome} : {result:outcome}));
+      res.setHeader('X-Send-Hold-Outcome','result');
+      killPostReply = outcome => res.end(outcome === incompleteReply ? '{'
+        : JSON.stringify(typeof outcome === 'string' ? {reason:outcome} : {result:outcome}));
       server.emit('kill-post');
       return;
     }
@@ -1405,14 +1418,19 @@ try {
         req.on('data', part => fields.push(part));
         req.on('end', () => {
           killPost = Object.fromEntries(new URLSearchParams(fields.join('')));
+          killRequest = req.headers['x-undo-request'];
           if (killHoldSeconds && req.headers['x-undo-hold'] === '1') {
             res.writeHead(202, {'X-Send-Hold':'held'})
               .end(JSON.stringify({hold:req.headers['x-undo-request'], seconds:killHoldSeconds}));
             return;
           }
           killPostReply = outcome => {
-            if (outcome instanceof Error) {
+            if (outcome === incompleteReply) {
               res.end('{');
+              return;
+            }
+            if (outcome instanceof Error) {
+              res.writeHead(409).end('{}');
               return;
             }
             if (typeof outcome === 'string') {
@@ -1571,7 +1589,6 @@ try {
         readPageState = async () => (await call('Runtime.evaluate', {returnByValue:true, expression:`({
           path:location.pathname,
           status:document.querySelector('#queue-status')?.textContent ?? null,
-          action:(button => button ? (button.hidden ? '' : button.textContent) : null)(document.querySelector('#queue-action')),
           handles:[...document.querySelectorAll('.queue-grip')].map(button => button.dataset.moveId),
           drag:typeof queueDrag === 'undefined' ? null : Boolean(queueDrag),
           moves:typeof queueMoves === 'undefined' ? null : queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
@@ -2176,11 +2193,10 @@ try {
           break browserProof;
         }
         if (killEveryRow) {
-          const reading = readings.verify_calls;
-          const local = reading.walk.find(row => row.queued && row.verify);
-          const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
-          const aws = real.walk.find(row => row.queued && row.title.step === 'test affected');
-          const guest = readings.guest_gate.walk.find(row => row.guest_run);
+          const reading = readings.kill_running;
+          const local = reading.walk.find(row => row.queued);
+          const aws = reading.walk.find(row => row.scaler_run);
+          const guest = reading.walk.find(row => row.guest_unconfirmed);
           const remote = readings.remote_verify_kill;
           const gpu = remote.walk.find(row => row.machine === 'hana-gpu');
           const mac = remote.walk.find(row => row.kind === 'mac-build');
@@ -2188,37 +2204,90 @@ try {
           const ciMac = readings.step_ci.walk.find(row => row.kind === 'mac-build' && row.ci_label);
           assert.ok(local && aws && guest && gpu && mac && ciLinux && ciMac, 'The fixture needs each run type.');
           const rows = [
-            {...local, key:'every-verify', kill_ref:killRef, started_at:fixtureTime - 660},
-            {...aws, key:'every-aws', machine_name:aws.machine, kill_ref:'f'.repeat(64), started_at:fixtureTime - 180},
-            // The feed names a guest row by its job, never "gate" (List 834).
-            {...guest, key:'every-guest', kill_ref:'9'.repeat(64), started_at:fixtureTime - 120,
-              name:'queue: test all', unit:'queue', showrunner:'builds', title:{unit:'queue',step:'test all'},
-              name_parts:[{kind:'text',text:'queue: test all'}]},
+            {...local, key:'every-verify', started_at:fixtureTime - 660},
+            {...aws, key:'every-aws', started_at:fixtureTime - 180},
+            {...guest, key:'every-guest', started_at:fixtureTime - 120},
             {...gpu, key:'every-gpu', machine_name:'g6.2xlarge', started_at:fixtureTime - 100},
             {...mac, key:'every-mac', started_at:fixtureTime - 60},
             {...ciLinux, key:'every-ci-linux', started_at:fixtureTime - 55},
             {...ciMac, key:'every-ci-mac', started_at:fixtureTime - 45},
           ];
-          // A test command below the AWS test run shares its Kill reference, so both rows stop one run.
-          const below = readings.outside_queue?.outside_queue?.find(row => row.pid === 8102);
+          const below = readings.outside_gate.outside_queue.find(row => row.pid === 8102);
           assert.ok(below, 'The fixture needs an outside test command.');
-          const outsideBelow = {...below, command:'unittest', kill_ref:'f'.repeat(64)};
+          assert.equal(below.kill_ref, aws.kill_ref);
+          for (const row of [ciLinux, ciMac]) assert.equal(row.kill_ref, undefined);
+          for (const row of [local, aws, guest, gpu, mac]) {
+            assert.match(row.kill_ref ?? '', /^[a-f0-9]{64}$/);
+            everyRowOffers[row.kill_ref] = {...killOffer, step:row.title.step};
+          }
+          const outsideBelow = {...below, kill_ref:'f'.repeat(64)};
+          everyRowOffers[outsideBelow.kill_ref] = killOffer;
           servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[outsideBelow],
-            staff_names:{...real.staff_names, ...reading.staff_names, ...remote.staff_names}};
+            staff_names:{...reading.staff_names, ...remote.staff_names}};
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
-          const result = await evaluate(`(async () => {
+          const readControls = () => evaluate(`(async () => {
             await refreshKill();
             return [...[...document.querySelectorAll('#walk tr[data-tip^="row:every-"]')].map(row => [
               row.dataset.tip, row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null]),
               ...[...document.querySelectorAll('#outside-queue [data-kill-ref]')].map(row => [
                 'outside:' + row.dataset.killRef.slice(0, 4), row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null])];
           })()`);
+          const result = await readControls();
           assert.deepEqual(result, [
             ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
             ['row:every-guest', 'Kill this run'], ['row:every-gpu', 'Kill this run'],
             ['row:every-mac', 'Kill this run'], ['row:every-ci-linux', null],
             ['row:every-ci-mac', null], ['outside:ffff', 'Kill this run']]);
+          const target = await evaluate(`(() => {
+            const control = document.querySelector('#outside-queue .kill-run');
+            control.focus();
+            const tip = document.querySelector('#kill-tip:not([hidden]) .copy-pid').previousElementSibling.textContent;
+            control.click();
+            const dialog = document.querySelector('#kill-dialog[open] #kill-pid').textContent.split(' ')[0];
+            return {tip, dialog};
+          })()`);
+          assert.equal(target.dialog, String(everyRowOffers[outsideBelow.kill_ref].pid));
+          assert.equal(target.tip, target.dialog, 'The Kill tooltip and confirmation must show the same PID.');
+          const direct = readings.cloud.walk.find(row => row.kind === 'cloud');
+          const placed = readings.mac_plain.walk.find(row => row.kind === 'mac-build');
+          const unplaced = readings.mac_unplaced.walk.find(row => row.kind === 'mac-build');
+          const unknown = readings.outside_unknown.outside_queue.find(row => !row.owner && row.pid !== below.pid);
+          assert.ok(unplaced && unknown, 'The fixture needs an unplaced Mac run and an outside command without a caller.');
+          assert.equal(direct.kill_ref, undefined);
+          assert.equal(unplaced.kill_ref, undefined);
+          assert.equal(readings.macroute_running.walk.find(row => row.kind === 'mac-build').kill_ref, undefined);
+          for (const row of [placed, unknown]) {
+            assert.match(row.kill_ref ?? '', /^[a-f0-9]{64}$/);
+            everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid:row.pid, started_by:row.ci_label || 'Unknown',
+              recipient_name:'', step:row.command || row.title.step, message:''};
+          }
+          servedReading = {...servedReading, walk:[...rows, {...direct, key:'every-cloud', started_at:fixtureTime - 35},
+            {...placed, key:'every-placed', started_at:fixtureTime - 30},
+            {...unplaced, key:'every-unplaced', started_at:fixtureTime - 20}],
+            outside_queue:[below, unknown]};
+          await navigate('memory_live.html');
+          const withOffers = await readControls();
+          assert.equal(withOffers.length, servedReading.walk.length + servedReading.outside_queue.length);
+          for (const [name, button] of withOffers) {
+            const available = !['row:every-ci-linux', 'row:every-ci-mac', 'row:every-unplaced', 'row:every-cloud'].includes(name);
+            assert.equal(button, available ? 'Kill this run' : null, name);
+          }
+          const titles = await evaluate(`[...document.querySelectorAll('#walk tr[data-tip^="row:every-"] .kill')]
+            .filter(cell => !cell.querySelector('.kill-run')).map(cell => cell.title)`);
+          assert.deepEqual(titles, Array(4).fill('Kill is not available for this run yet'));
+          assert.equal(await evaluate(`(() => {
+            document.querySelector('#walk tr[data-tip="row:every-placed"] .kill-run').click();
+            const hidden = document.querySelector('#kill-dialog').open &&
+              getComputedStyle(document.querySelector('#kill-words')).display === 'none';
+            document.querySelector('#kill-cancel').click();
+            return hidden;
+          })()`), true);
+          killResults = [{...killedResult, reference:placed.kill_ref, stop:'Stop unconfirmed', reason:'Stop failed'}];
+          assert.deepEqual(await readControls(), withOffers);
+          assert.match(await evaluate(`document.querySelector('#walk tr[data-tip="row:every-placed"]').textContent`), /Stop failed/);
+          killResults = [];
+          await readControls();
           if (comparison) {
             const clip = await evaluate(`(() => {
               const top = document.querySelector('#walk').getBoundingClientRect();
@@ -2231,7 +2300,7 @@ try {
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
             await writeFile(resolve(comparison),Buffer.from(shot.data,'base64'));
           }
-          console.log(JSON.stringify({pass:true, rows:result}));
+          console.log(JSON.stringify({pass:true, rows:result, withOffers}));
           break browserProof;
         }
         if (killVerifyShot) {
@@ -2494,6 +2563,19 @@ try {
                 await started;
                 return killPostReply;
               };
+              const repeatAfterIncompleteReply = async () => {
+                const again = new Promise(resolve => server.once('kill-post', resolve));
+                killPostReply(incompleteReply);
+                await again;
+                assert.deepEqual(await display(), pending, `${name} after an incomplete reply`);
+              };
+              const showKilled = async () => {
+                killPostReply(stoppingResult);
+                await evaluate('window.killSubmit');
+                killResults = [newRecord];
+                await read();
+                assert.deepEqual(await display(), [`Killed by you at ${killTime} · worker impl3 informed`, false, ''], name);
+              };
               if (row === 'C') killResults = [oldRecord];
               await read();
               if (row === 'U') {
@@ -2520,11 +2602,9 @@ try {
                 }
                 await new Promise(resolve => server.once('kill-post', resolve));
                 assert.deepEqual(await display(), pending, name);
-                killPostReply(stoppingResult);
-                await evaluate('window.killSubmit');
-                killResults = [newRecord];
-                await read();
-                assert.deepEqual(await display(), [`Killed by you at ${killTime} · worker impl3 informed`, false, ''], name);
+                // An incomplete result changes nothing on the page, and the page reads the result again.
+                await repeatAfterIncompleteReply();
+                await showKilled();
                 return;
               }
               if (retry) {
@@ -2536,7 +2616,7 @@ try {
                 assert.deepEqual(await display(), pending);
                 await read();
                 const readsBeforeLateReply = killReadCount;
-                firstReply(new Error('Fixture could not return a complete reply.'));
+                firstReply(new Error('The fixture refused the Kill with no reason.'));
                 await evaluate('window.killReplies[0]');
                 assert.deepEqual(await display(), pending);
                 assert.equal(killReadCount, readsBeforeLateReply);
@@ -2559,7 +2639,7 @@ try {
                 await submit();
                 if (column === '3') {
                   if (row === 'D') killResults = [newRecord];
-                  killPostReply(name === 'B3' ? new Error('Fixture could not return a complete reply.') : refusal);
+                  killPostReply(name === 'B3' ? new Error('The fixture refused the Kill with no reason.') : refusal);
                   await evaluate('window.killSubmit');
                   if (row === 'B') await evaluate('renderReading(latest)');
                   if (row === 'A') assert.deepEqual(await display(), failed, 'A3 before the failed GET');
@@ -2595,6 +2675,13 @@ try {
                 killPostReply(refusal);
                 await evaluate('window.killSubmit');
                 assert.deepEqual(await display(), pending, 'The saved Stopping record survives a late POST error.');
+              } else if (name === 'B2') {
+                // The page sends the same Kill again after an incomplete reply, so the server stops the run one time.
+                const [firstPost, firstRequest] = [killPost, killRequest];
+                await repeatAfterIncompleteReply();
+                assert.ok(firstRequest);
+                assert.deepEqual([killPost, killRequest], [firstPost, firstRequest]);
+                await showKilled();
               } else if (column === '2') {
                 killPostReply(stoppingResult);
                 await evaluate('window.killSubmit');
@@ -2813,13 +2900,16 @@ try {
             const outside = await evaluate(`(async () => {
               await refreshKill();
               const control = document.querySelector('[data-kill-ref="${outsideRef}"] .kill-run');
+              control.focus();
+              const pid = document.querySelector('#kill-tip:not([hidden]) dd span')?.textContent;
+              const copy = !!document.querySelector('#kill-tip .copy-pid svg');
               control.click();
               const dialog = document.querySelector('#kill-dialog');
               const box = dialog.getBoundingClientRect();
               const table = document.querySelector('#outside-queue table').getBoundingClientRect();
               const unit = dialog.querySelector('#kill-name strong [data-color-text="role.unit-director"]');
               return {icons:document.querySelectorAll('#outside-queue .kill-run').length, icon:control.innerHTML,
-                pid:control.closest('.outside-pid')?.firstChild.textContent,
+                pid, copy, last:control.closest('td') === control.closest('tr').lastElementChild,
                 label:control.getAttribute('aria-label'), fields:[...dialog.querySelectorAll('dd')].map(field => field.textContent),
                 unit:unit?.textContent, unitWeight:unit ? getComputedStyle(unit).fontWeight : '',
                 labels:[...dialog.querySelectorAll('dt')].map(label => label.textContent),
@@ -2828,7 +2918,7 @@ try {
                 belowTable:box.top >= table.bottom, fits:box.top >= 0 && box.bottom <= innerHeight,
                 preview:document.querySelector('#kill-message').textContent, submit:document.querySelector('#kill-submit').textContent};
             })()`);
-            assert.deepEqual(outside,{icons:2,icon:confirmation.icon,pid:'8102',label:'Kill this run',
+            assert.deepEqual(outside,{icons:2,icon:confirmation.icon,pid:'8102',copy:true,last:true,label:'Kill this run',
               fields:['queue · gate.py','8102 and its child processes','5m','test, a worker of queue'],
               unit:'queue',unitWeight:'700',
               labels:['Run','Pid','Age','Started by'],warning:killWarning(outsideRow.owner),wordsLabel:killWordsLabel,
@@ -2921,7 +3011,7 @@ try {
               const rows = latest.outside_queue.map(row => ({...row,kill_ref:undefined}));
               renderReading({...latest,outside_queue:rows});
               const row = document.querySelector('.outside-queue-row');
-              return {label:row.querySelector('.outside-pid').title, icon:!!row.querySelector('.kill-run')};
+              return {label:row.querySelector('td.kill').title, icon:!!row.querySelector('.kill-run')};
             })()`);
             assert.deepEqual(unavailable,{label:'Kill is not available for this run yet',icon:false});
             console.log(JSON.stringify({pass:true,proof:'Kill control'}));
@@ -2940,10 +3030,11 @@ try {
                 && limits.nextElementSibling === targets && targets.nextElementSibling === memory,
               followsRunning:section.previousElementSibling?.matches('.running-card'),
               nextCard:section.nextElementSibling?.id,
-              headers:Array.from(section.querySelectorAll('thead th:not(.row-action)'), cell => cell.textContent),
+              headers:Array.from(section.querySelectorAll('thead th:not(.row-action, .kill)'), cell => cell.textContent),
+              pids:Array.from(section.querySelectorAll('.outside-queue-row > .row-action + .kill:last-child'), cell => cell.dataset.pid ?? '—'),
               actions:section.querySelectorAll('.outside-queue-row > .row-action > .row-add').length,
               rows:Array.from(section.querySelectorAll('.outside-queue-row'), row => ({
-                cells:Array.from(row.querySelectorAll(':scope > :not(.row-action)'), cell => cell.textContent),
+                cells:Array.from(row.querySelectorAll(':scope > :not(.row-action, .kill)'), cell => cell.textContent),
                 color:row.querySelector('[data-color-text]')?.getAttribute('data-color-text'),
               })),
               emptyText:section.querySelector('#outside-queue-rows').textContent,
@@ -2956,7 +3047,7 @@ try {
           };
           servedReading = readings.outside_first;
           await navigate('memory_live.html');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[4]), ['—', '—']);
+          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[3]), ['—', '—']);
           servedReading = readings.outside_queue;
           await navigate('memory_live.html', false);
           const result = await inspectOutside();
@@ -2966,12 +3057,13 @@ try {
             'Build limits must follow the pressure pill and precede Target availability and memory.');
           assert.equal(result.followsRunning, true, 'Tests outside the queue must follow Running.');
           assert.equal(result.nextCard, 'aws-costs', 'AWS costs must follow Tests outside the queue.');
-          assert.deepEqual(result.headers, ['Command', 'Owner', 'Pid', 'Age', 'Current CPU', 'CPU total']);
+          assert.deepEqual(result.headers, ['Command', 'Owner', 'Age', 'Current CPU', 'CPU total']);
+          assert.deepEqual(result.pids, ['8112', '8102']);
           assert.equal(result.actions, result.rows.length, 'List 595: each run outside the queue has a New item button.');
           assert.deepEqual(result.rows, [
-            {cells:['verify_cache_test.py', 'builds', '8112', '5m', '25%', '153 s'],
+            {cells:['verify_cache_test.py', 'builds', '5m', '25%', '153 s'],
               color:'role.showrunner'},
-            {cells:['gate.py', 'queue · test', '8102', '5m', '75%', '139 s'],
+            {cells:['gate.py', 'queue · test', '5m', '75%', '139 s'],
               color:'role.unit-director'},
           ]);
           assert.equal(await evaluate(`(() => {
@@ -2989,7 +3081,7 @@ try {
           servedReading = {...readings.outside_queue, outside_queue:readings.outside_queue.outside_queue
             .filter(row => row.pid !== 8102)};
           await evaluate('pageRefresh.refresh(true)');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[2]), ['8112']);
+          assert.deepEqual((await inspectOutside()).pids, ['8112']);
           servedReading = readings.outside_empty;
           await evaluate('pageRefresh.refresh(true)');
           const empty = await inspectOutside();
@@ -3001,8 +3093,10 @@ try {
             {command:'missing_pid.py', owner:'builds', cpu_seconds:139},
           ]};
           await evaluate('pageRefresh.refresh(true)');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells.slice(2)),
-            [['8112', '—', '—', '153 s'], ['—', '—', '—', '139 s']]);
+          const older = await inspectOutside();
+          assert.deepEqual(older.pids, ['8112', '—']);
+          assert.deepEqual(older.rows.map(row => row.cells.slice(2)),
+            [['—', '—', '153 s'], ['—', '—', '139 s']]);
           if (outsideQueueProof) {
             if (beforePage) {
               servedReading = readings.outside_queue;
@@ -3773,7 +3867,8 @@ try {
           checkButtonEdges(scroll.after, 'After scrolling at 600 px');
           assert.ok(Math.abs(scroll.before.machine - scroll.after.machine - scroll.distance) <= 1);
 
-          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1200,deviceScaleFactor:1,mobile:false});
+          // The table moves with the cap only when the walk has space beside the table.
+          await call('Emulation.setDeviceMetricsOverride', {width:1800,height:1200,deviceScaleFactor:1,mobile:false});
           await call('Emulation.setEmulatedMedia', {features:[
             {name:'prefers-color-scheme',value:'dark'}, {name:'prefers-reduced-motion',value:'no-preference'},
           ]});
@@ -4047,7 +4142,7 @@ try {
           lifted:document.querySelector('.wrow.queue-lift .queue-grip')?.dataset.moveId,
           places:[...document.querySelectorAll('tr.wait td.place')].map(cell => cell.textContent),
           line:document.querySelector('#queue-status').textContent,
-          action:document.querySelector('#queue-action').hidden ? '' : document.querySelector('#queue-action').textContent,
+          action:document.querySelector('#queue-feedback button')?.textContent ?? '',
           messages:[...document.querySelectorAll('[data-send-undo] span')].map(node => node.textContent)
         })`);
         await evaluate("document.querySelector('#walk .queue-title').scrollIntoView({block:'center'}); true");
@@ -4163,16 +4258,13 @@ try {
         await undo('unit-board', 2);
         assert.deepEqual((await snapshot()).handles, units);
 
-        // The feed shows the accepted move before Retry gets its saved reply.
+        // The page repeats an accepted move with a lost reply, and gets its saved reply.
         loseMoveReply = true;
+        const lostPosts = queuePostCount;
         await keyMove('aws', ['ArrowUp', 'ArrowUp'], 5);
-        loseMoveReply = false;
-        const lostId = queuePost.request_id;
-        await evaluate('pageRefresh.refresh(true)');
-        assert.equal((await snapshot()).handles[0], 'aws');
-        assert.equal((await snapshot()).action, 'Retry');
-        await evaluate("document.querySelector('#queue-action').click(); queueSends");
-        assert.equal(queuePost.request_id, lostId);
+        assert.deepEqual([queuePostCount, queuePost.request_id], [lostPosts + 2, lostMoveId]);
+        const found = await snapshot();
+        assert.deepEqual([found.handles[0], found.line, found.action], ['aws', '', '']);
         await message('aws · test affected moved from 3 to 1');
         await undo('aws', 3);
         assert.deepEqual((await snapshot()).handles, units);
@@ -4203,19 +4295,30 @@ try {
 
         queueRefusal = {status:409, reason:'That step left the queue.'};
         const posts = queuePostCount;
-        await keyMove('typesafe', 'ArrowUp', 5);
-        assert.equal((await snapshot()).line, queueRefusal.reason);
-        assert.deepEqual((await snapshot()).messages, []);
-        queueRefusal = {status:503, reason:'The queue could not confirm the move.'};
         await keyMove('typesafe', 'ArrowUp', 5, true);
-        assert.equal(queuePostCount, posts + 2, 'A failed move must cancel its pending Undo.');
+        assert.equal(queuePostCount, posts + 1, 'A refused move must cancel its pending Undo.');
         assert.deepEqual((await snapshot()).handles, units);
         assert.equal((await snapshot()).line, queueRefusal.reason);
-        assert.equal((await snapshot()).action, 'Retry');
-        const failedId = queuePost.request_id;
-        queueRefusal = null;
-        await evaluate("document.querySelector('#queue-action').click(); queueSends");
-        assert.equal(queuePost.request_id, failedId);
+        assert.deepEqual((await snapshot()).messages, []);
+        // The stub holds the repeated request open, so the line does not change while the proof reads it.
+        const repeated = Promise.withResolvers();
+        const busyRefusal = {status:503, reason:'The queue is busy.', once:true, hold:repeated.promise};
+        queueRefusal = busyRefusal;
+        // The page sends the move again until the queue answers. Its Undo waits behind it.
+        const busyMove = keyMove('typesafe', 'ArrowUp', 5, true);
+        while (queuePostCount < posts + 2) await new Promise(resolve => setTimeout(resolve, 20));
+        const busy = await snapshot();
+        assert.deepEqual([busy.handles, busy.line, busy.action], [units, 'The queue could not confirm the move.', '']);
+        assert.equal(queuePost.request_id, busyRefusal.requestId);
+        moveHold = null;
+        repeated.resolve();
+        await busyMove;
+        assert.equal((await snapshot()).line, '');
+        assert.equal(queuePostCount, posts + 4, 'The refused move repeats one time, and its Undo follows.');
+        assert.deepEqual([queuePost.kind, queuePost.move_request_id], ['QueueUndoRequest', busyRefusal.requestId]);
+        assert.equal(confirmedQueueLine.members.at(-1).row_id, 'typesafe');
+        assert.deepEqual((await snapshot()).handles, units);
+        await keyMove('typesafe', 'ArrowUp', 5);
         await message('typesafe · test affected moved from 5 to 4');
         queueRefusal = {status:409, reason:'The old neighbor left the queue.'};
         await undo('typesafe', 5);
@@ -4979,14 +5082,16 @@ try {
             .find(button => button.textContent.trim() === 'Hana check and lint');
           hana.click();
           const box = pane.getBoundingClientRect();
-          return {text:pane.innerText, counts:[23,22,21].map(day =>
+          const idle = [...detail.querySelectorAll('.aws-run-scroll tbody tr')]
+            .find(row => row.cells[0].textContent === 'Hana machine with no run');
+          return {text:pane.innerText, idleTime:idle.cells[idle.cells.length - 2].textContent, counts:[23,22,21].map(day =>
             [...row('2026-11-' + day).cells].slice(1,3).map(cell => cell.textContent.trim())),
             clip:{x:0,y:Math.floor(box.top+scrollY)-16,width:innerWidth,height:Math.ceil(box.height)+32,scale:1}};
         })()`);
         assert.match(shown.text, /In Pacific time, a day starts at 4:00 PM/);
         assert.match(shown.text, /No AWS read since Nov 19: AWS refuses the key/);
         assert.deepEqual(shown.counts, Array.from({length:3}, () => ['0','~$0.94']));
-        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2h 22m 52s/);
+        assert.equal(shown.idleTime, '2h 22m');
         const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
         const name = 'awscosts-main-dark.png';
         await writeFile(join(folder,name), Buffer.from(shot.data,'base64'));
@@ -5026,7 +5131,7 @@ try {
             const groupTime = hanaCells[2].textContent;
             const hanaRuns = day.runs_list.filter(run => run.kind === 'hana');
             const expectedGroupTime = hanaRuns.length
-              ? awsRunTime(hanaRuns.reduce((total, run) => total + run.seconds, 0)) : '—';
+              ? completedDuration(hanaRuns.reduce((total, run) => total + run.seconds, 0)) : '—';
             const perRun = hanaCells[4].textContent;
             const totalTime = detail.querySelector('.aws-total-row').cells[2].textContent;
             hana.click();
@@ -5038,7 +5143,7 @@ try {
             pane.scrollIntoView({block:'start'});
             return {group:hana.textContent.trim(), runs:rows.length - idle.length, expectedRuns:day.hana.runs,
               groupTime, expectedGroupTime, perRun, totalTime, idleTimes:idle.map(row => row.cells[row.cells.length - 2].textContent),
-              expectedIdleTime:day.hana.idle_seconds == null ? '—' : awsRunTime(day.hana.idle_seconds),
+              expectedIdleTime:day.hana.idle_seconds == null ? '—' : completedDuration(day.hana.idle_seconds),
               idleRows:idle.length, expectedIdleRows:Number(awsCents(day.hana.idle_usd) !== 0), dayCents, totals,
               csvHeader:csv[0], csvRows:csv.length - 2,
               recordedRuns:new Set(ids).size, hasRunIds:ids.every(Boolean)};
@@ -5216,12 +5321,12 @@ try {
           ['Ends','Thu Nov 19, 7:00 PM EST']]);
         assert.deepEqual([result.count,result.missing,result.runCount,result.rawRows], [18,'no record',84,196]);
         assert.deepEqual(result.zero, ['$0.00','Billed, not final']);
-        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m 34s','~$0.02']);
+        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m','~$0.02']);
         assert.equal(result.hanaTime, '21s');
         assert.equal(result.hanaPerRun, '—');
-        assert.equal(result.totalTime, '29h 39m 45s');
-        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m 55s']);
-        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m 55s'));
+        assert.equal(result.totalTime, '1d 5h');
+        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m']);
+        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m'));
         assert.deepEqual(result.regions, ['us-east-1','us-west-2']);
         assert.deepEqual(result.machines, ['c7i.8xlarge','m7a.8xlarge']);
         assert.deepEqual(result.units, ['report','Unit not recorded']);
@@ -5780,7 +5885,11 @@ try {
                 observer.observe(cell,{childList:true,subtree:true,characterData:true});
               });
               const cases={};
-              const result=(name,key)=>{cases[name]=[status.dataset.state,...pair(key)];};
+              const regions={};
+              const result=(name,key)=>{
+                cases[name]=[status.dataset.state,...pair(key)];
+                regions[name]=costCell(key).parentElement.querySelector('.machine-region').textContent;
+              };
               const afterCostTick=(name,key)=>{
                 refreshRunningCosts();
                 result(name,key);
@@ -5855,7 +5964,7 @@ try {
                   priceLines:costFields.filter(([label])=>label==='Spot price').length};
                 const columns={tokens,costHover,reportResult,
                   headers:[iconHeader.querySelector('svg')!==null,
-                    iconHeader.nextElementSibling.textContent,iconHeader.nextElementSibling.nextElementSibling.textContent],
+                    ...[...iconHeader.parentElement.children].slice(5,8).map(cell=>cell.textContent)],
                   tokenColumns:table.querySelectorAll('th.tokens,td.tokens').length,
                   machine:rows[0].querySelector('.machine-label').textContent,
                   localCost:costCell('cost-local').textContent,
@@ -5976,7 +6085,7 @@ try {
                 await read(move);
                 if(!beginQueueDrag(members[1].row_id,null)) throw new Error('The Cost move did not start.');
                 try {
-                  await read(updateRow(priced(move,'1.20'),{machine_name:'c7a.12xlarge',
+                  await read(updateRow(priced(move,'1.20'),{machine_name:'c7a.12xlarge',aws_region:'us-east-2',
                     launch:{launch_id:'move-replacement',elapsed_seconds:900}}));
                   result('Live replacement during a move');
                   previewQueueMove(queueDrag.items[0]);
@@ -6012,7 +6121,7 @@ try {
                 result('cost rounds to three decimals','cost-precision');
                 result('cost rounds up at the midpoint','cost-rounding');
                 const box=${comparisonImages} ? document.querySelector('.walk-table').getBoundingClientRect() : null;
-                return {...columns,cases,initial,afterTick,afterClockChange,feedReads:tickFeedReads,lateRate,untimed,
+                return {...columns,cases,regions,initial,afterTick,afterClockChange,feedReads:tickFeedReads,lateRate,untimed,
                   clip:box ? {x:Math.floor(box.left)-4,y:Math.floor(box.top+scrollY)-4,
                     width:Math.ceil(box.width)+8,height:Math.ceil(box.height)+8,scale:1} : undefined};
               } finally {
@@ -6026,7 +6135,7 @@ try {
                 queueAccess=accessBefore;
               }
             })()`);
-            assert.deepEqual(runColumns.headers,[true,'Machine','Cost']);
+            assert.deepEqual(runColumns.headers,[true,'Region','Machine','Cost']);
             assert.equal(runColumns.tokenColumns,0);
             assert.deepEqual(runColumns.tokens,['6','—']);
             assert.deepEqual(runColumns.costHover,{ownTip:false,key:'row:cost-aws',
@@ -6065,6 +6174,15 @@ try {
               ['cost rounds to three decimals','Live','c7a.4xlarge','$0.032'],
               ['cost rounds up at the midpoint','Live','c7a.4xlarge','$0.060'],
             ]) assert.deepEqual(runColumns.cases[name],[state,machine,cost],name);
+            for (const [name,region] of [
+              ['Late replacement without a price','eu-south-2'],
+              ['Late replacement','eu-south-2'],
+              ['first row while Late','eu-west-1'],
+              ['Live replacement at the same read_at','eu-west-1'],
+              ['Live replacement during a move','us-east-2'],
+              ['old queue preview','us-east-2'],
+              ['finished run after a preview redraw','us-east-2'],
+            ]) assert.equal(runColumns.regions[name],region,name);
             assert.equal(runColumns.lateRate,'$0.30 / hr');
             assert.deepEqual(runColumns.lateReplacementAws,['eu-south-2','$0.30 / hr']);
             assert.equal(runColumns.untimed,'$0.60 / hr');

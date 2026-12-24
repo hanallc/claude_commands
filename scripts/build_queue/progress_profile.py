@@ -11,13 +11,16 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import BinaryIO, cast
+from typing import BinaryIO, Final, cast
 
 from scripts.lib.atomic_file import atomic_sample
 from scripts.lib import conf
 from scripts.lib.proc_text import read_proc_text as _read_proc_text
 from scripts.buildlog import parse
 from scripts.build_queue.snapshot_codec import parse_snapshot_value, snapshot_value
+
+# The (suite, module) of the gate job that only checks types.
+TYPE_CHECK_JOB: Final = ("types", "basedpyright")
 
 
 @dataclass(frozen=True)

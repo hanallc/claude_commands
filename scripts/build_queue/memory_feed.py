@@ -100,6 +100,7 @@ from scripts.lib import agent_program, background_read, code_version, conf, proc
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.free_memory import release_free_memory
 from scripts.lib.proc_text import read_proc_text
+from scripts.lib.relaunch_command import relaunch_command
 from scripts.lib.release_waiter import local_release_waiter
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state, eligibility
@@ -732,7 +733,10 @@ def hana_command_machine_kind(constraints: placement.PlacementConstraints) -> Aw
 
 class RunningMachineFields(TypedDict):
     machine_name: NotRequired[str]
+    machine_place: NotRequired[str]
     machine_kind: NotRequired[AwsMachineKind]
+    # The AWS region from the launch record or the run's report.
+    aws_region: NotRequired[str]
     launch: NotRequired[RunningLaunch]
     spot_price: NotRequired[RunningSpotPrice]
     trial_wait: NotRequired[RunningTrialWait]
@@ -754,8 +758,6 @@ class RowQueueNotes(CallNotes):
     approved_move: NotRequired[ApprovedMoveNote]
     ci_label: NotRequired[str]
     runs_on: NotRequired[str]
-    # The AWS region of a run on an AWS machine, as the box reported it.
-    aws_region: NotRequired[str]
     because: NotRequired[str]
     mac_text: NotRequired[str]
     targets: NotRequired[list[str]]
@@ -783,6 +785,19 @@ class PageOwnerLabels(TypedDict):
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
 EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
+
+
+def local_machine_places(registry: conf.ConfigRead) -> dict[str, str]:
+    """Read the places to show for local machines in the Running table."""
+    places: dict[str, str] = {}
+    for target in (LOCAL_TARGET, MAC_TARGET):
+        try:
+            place = registry.value(f"place.{target}", str, default="", allow_blank=True)
+        except conf.Unusable:
+            continue
+        if place:
+            places[target] = place
+    return places
 
 
 @dataclass(frozen=True)
@@ -1235,6 +1250,7 @@ class RunningAwsPrices:
         fields: RunningMachineFields = {"machine_name": size} if size else {}
         if not region:
             return fields
+        fields["aws_region"] = region
         fields["launch"] = self.launch_timing(region, instance, launch.get("launched_at"))
         rate = self.zone_prices(directory).get((region, size, zone))
         if rate is not None:
@@ -3382,7 +3398,7 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
                  placed_step: admission_records.RunningStep | None = None, source_folder: str = "",
                  verify_source_missing: bool = False, tooltip_owner: TooltipOwnerOverride | None = None) -> MacBuildRow:
     """Keep Mac memory and its stage separate from natedev admission values."""
-    label = ci_step_label(build.ci_runner, build.ci_job) if build.origin is queue_view.MacBuildOrigin.CI else ""
+    label = ci_step_label(build.ci_runner, build.ci_job) if kill_action.mac_ci(build) else ""
     gate = queue_view.gate_label_text(build)
     # A placed run is the normal case, so its name leaves out the placement id; the other labels mark an exception.
     shown_gate = "" if build.gate_label == queue_view.MacGateLabel.PLACEMENT else gate
@@ -3391,7 +3407,7 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
     title_step = build_row_step(verb, package, build.repository, build.folder, RECORDED_STEP_NAMES,
                                 kind=QueueKind.MAC, what=what)
     shown_step = title_step if what else recorded_step(verb, names)
-    ci = build.origin is queue_view.MacBuildOrigin.CI
+    ci = kill_action.mac_ci(build)
     observed_name = build.source_name if placed_step is None and not source_folder else ""
     if observed_name:
         identity = unit_labels.UnitLabels("")
@@ -3439,6 +3455,10 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
                           "unit": "tests" if build.counter.phase.startswith("test:") else "units"}
                          if isinstance(build.counter, progress.ProgressCounter) else
                          {"kind": "NoProgress", "reason": build.counter.reason})}
+    if ((placed_step is None or (not placed_step.ci_runner
+            and not isinstance(placed_step.verify, admission_records.VerifyCall)))
+            and (process := kill_action.mac_target(build))):
+        row["kill_ref"] = process.candidate.reference
     if tooltip_owner is not None and not ci:
         title = row["title"]
         step = title["step"] if title["unit"] else row_step or title["step"]
@@ -4473,7 +4493,7 @@ class ToolProcessReader:
         return self.commands[pid]
 
     def verify_shell(self, pid: int) -> bool:
-        command = self.command(pid)
+        command = tuple(relaunch_command(self.command(pid)))
         if not command:
             return False
         program = Path(command[0]).name.lstrip("-")
@@ -4938,9 +4958,10 @@ class OutsideQueueScan:
         for index, command in enumerate(rows):
             row = command.row
             pid = row["pid"]
-            if not command.over_limit or (caller := self.agent_owner(pid)) is None:
+            if not command.over_limit:
                 continue
-            if (owner := self.staff_members.fixed_owner_labels(caller.id)) is not None:
+            caller = self.agent_owner(pid)
+            if caller is not None and (owner := self.staff_members.fixed_owner_labels(caller.id)) is not None:
                 row["unit"] = staff_unit(owner)
                 row["owner"] = public_queue_text(owner.session)
             if self.for_table and pid > 1:
@@ -4975,6 +4996,7 @@ def outside_scope_pids(scope: Path, processes: Mapping[int, OutsideProcess]) -> 
 
 
 def is_session_launcher(command: tuple[str, ...]) -> bool:
+    command = tuple(relaunch_command(command))
     return bool(command) and Path(command_script(command) or command[0]).name == "relaunch.py"
 
 
@@ -5190,19 +5212,25 @@ def outside_queue_processes(inputs: admission_records.QueueInputs, staff_members
     return sorted(rows, key=lambda row: (-row["cpu_seconds"], row["pid"]))
 
 
-def live_outside_kill_targets(reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget]:
+def live_outside_kill_targets(reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget | kill_action.ProcessTarget]:
     """Read the current outside rows and their registered owners."""
     limit = direct_test_time_limit_seconds()
-    if limit is None or host_name() != "natedev":
+    if limit is None or host_name() != LOCAL_TARGET:
+        return {}
+    local = gate_targets.local_gate_name()
+    if local != LOCAL_TARGET:
         return {}
     members = reads.members
     commands = outside_commands(outside_queue_inputs(reads.view), FeedStaff(members), limit, for_table=True)
-    targets: dict[str, kill_action.OutsideKillTarget] = {}
+    targets: dict[str, kill_action.OutsideKillTarget | kill_action.ProcessTarget] = {}
     for command in commands:
         row, caller = command.row, command.caller
-        if "kill_ref" not in row or caller is None:
+        if "kill_ref" not in row:
             continue
         candidate = kill_action.OutsideKillCandidate(row["pid"], row["start_time"], row["command"])
+        if caller is None:
+            targets[candidate.reference] = kill_action.ProcessTarget(candidate, kill_action.RowProcess(local), "Unknown")
+            continue
         route = kill_action.outside_stop_route(candidate, caller.id)
         if not isinstance(route, kill_action.NoStopRoute):
             targets[candidate.reference] = kill_action.OutsideKillTarget(
@@ -6308,7 +6336,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             mac_units = mac_build_units(mac_reading.builds, target_availability.mac_claims(snapshots))
         mac_steps = {step.mac_placement: step for step in parsed.view.running if step.mac_placement}
         call_ids = {build.pid: call_id for build in mac_reading.builds
-                    if build.origin is not queue_view.MacBuildOrigin.CI and build.gate_placement not in mac_steps
+                    if not kill_action.mac_ci(build) and build.gate_placement not in mac_steps
                     and (call_id := mac_verify_call_id(build))}
         verify_sources = mac_verify_sources(set(call_ids.values()))
         for build in mac_reading.builds:
@@ -6330,7 +6358,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    source_folder=source.folder if source is not None else "",
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
-            if (placed is not None and build.origin is not queue_view.MacBuildOrigin.CI
+            if (placed is not None and not kill_action.mac_ci(build)
                     and (reference := remote_verify_kill_reference(placed))):
                 mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
@@ -6438,9 +6466,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 if cloud_targets.off:
                     cloud_waiters[cloud.owner]["off_targets"] = list(cloud_targets.off)
             else:
-                work_rows.append({**values, "started_at": cloud.started_at or cloud.since,
+                cloud_row: CloudRunRow = {**values, "started_at": cloud.started_at or cloud.since,
                                   "run_folder": RunFolderNotReported(),
-                                  **aws_prices.legacy(cloud, owner_arguments if isinstance(owner_arguments, list) else ())})
+                                  **aws_prices.legacy(cloud, owner_arguments if isinstance(owner_arguments, list) else ())}
+                if isinstance(cloud.progress, cloud_progress.CloudProgress) and cloud.progress.region:
+                    _ = cloud_row.setdefault("aws_region", cloud.progress.region)
+                work_rows.append(cloud_row)
         work_rows.sort(key=lambda row: row["started_at"])
     visible_waits = limits_view.visible_waits(model, {place: row["name"] for place, row in waiters.items()},
                                               {owner: row["name"] for owner, row in cloud_waiters.items()})
@@ -6497,11 +6528,15 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     providers = gate_targets.caller_gate_registry(registry)
     scalers = {target.name for target in providers if isinstance(target, target_config.ScalerTarget)}
     scalers.add(placement.SCALER_GATE_REASON_LABEL)
+    places = local_machine_places(registry)
+    guests = {target.name for target in providers if target_config.is_gate_guest(target)}
     for running_row in work_rows:
         if "key" not in running_row:
             running_row["key"] = step_key(running_row)
         if shown_in_running_table(running_row):
             host_label = running_row.get("machine") or LOCAL_TARGET
+            if place := places.get(MAC_TARGET if host_label in guests else host_label):
+                running_row["machine_place"] = place
             if (running_row.get("kind") == "cloud" or running_row.get("scaler_run")
                     or any(name in scalers or is_box_target(name)
                            for name in (host_label, running_row.get("assignment_target") or ""))):

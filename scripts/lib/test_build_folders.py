@@ -66,7 +66,7 @@ class ChildPublicationTests(unittest.TestCase):
         # Keep this list in step with the lease P3 mover inventory.
         movers = (
             "agents/detached_runs.py", "agents/shutdown.py", "copies/copies.py", "disks/cleanup_old_folders.py",
-            "lib/build_copies.py", "lib/build_folders.py", "lib/finished_output.py", "lib/land_main.py",
+            "lib/build_copies.py", "lib/build_copy_wait.py", "lib/build_folders.py", "lib/finished_output.py", "lib/land_main.py",
             "lib/removal_guard.py", "lib/scratch.py", "lib/session_folder.py", "lib/session_move.py",
             "lint/folder_audit.py", "lint/sweep.py", "mac_test/mac_queue_run.py", "mac_test/mac_queue_worker.py",
             "mac_test/offload.py", "production/migrate_gate_words.py", "production/unit_move.py",

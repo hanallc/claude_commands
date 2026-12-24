@@ -96,6 +96,7 @@ class PaneMoveFixture(Protocol):
     closed: list[tuple[str, str]]
     launches: list[herdr.ExistingPane | herdr.SplitPane]
     requests: list[tuple[str, list[str], dict[str, str]]]
+    agent_names: list[str]
     stops: list[str]
     outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted
     process_root: Path
@@ -226,6 +227,13 @@ class AccountsConfigurationTests(unittest.TestCase):
         legacy = role_map.RoleMap(routes.groups, routes.workers)
         with self.assertRaisesRegex(accounts.AccountsError, "missing codex test account"):
             _ = accounts.profile_preview_account(legacy, "codex", "units", test_role=True)
+
+    def test_claude_workers_use_the_account_of_the_showrunners_until_they_have_their_own(self) -> None:
+        routes = role_map.RoleMap({"units": "claude2", "showrunners": "claude1"}, "codex2")
+        self.assertEqual(accounts.role_accounts(routes)["workers"], {"claude": "claude1", "codex": "codex2"})
+        self.assertEqual(accounts.role_accounts(routes)["units"], {"claude": "claude2", "codex": "codex2"})
+        named = replace(routes, workers_claude=quota_alert.claude_workers_route("claude3"))
+        self.assertEqual(accounts.role_accounts(named)["workers"], {"claude": "claude3", "codex": "codex2"})
 
     def test_shipped_trust_row_expands_to_the_same_folders_as_the_old_list(self) -> None:
         root = Path(__file__).resolve().parents[2]
@@ -3790,12 +3798,14 @@ class AccountsTests(unittest.TestCase):
     def test_a_helper_session_keeps_the_folder_of_its_caller(self) -> None:
         self.login_directory("claude2", "main@example.invalid")
         program = str(self.home / ".local/bin/claude")
-        with (session_folder.helper_launch(os.environ) as helper, patch.dict(os.environ, helper, clear=True),
+        with (session_folder.helper_launch(os.environ) as helper,
+              patch.dict(os.environ, {**helper, "CLAUDE_CODE_TMPDIR": helper["TMPDIR"]}, clear=True),
               patch.object(session_folder, "prepare_launch") as claim, patch.object(os, "execvpe") as launch):
             self.assertEqual(self.run_cli("exec", "--probe", "claude2", "-p", "hello"), (0, "", ""))
         claim.assert_not_called()
         self.assertEqual(launch.call_args.args[:2], (program, [program, "-p", "hello"]))
-        self.assertEqual(cast(dict[str, str], launch.call_args.args[2])["TMPDIR"], helper["TMPDIR"])
+        environment = cast(dict[str, str], launch.call_args.args[2])
+        self.assertEqual((environment["TMPDIR"], environment["CLAUDE_CODE_TMPDIR"]), (helper["TMPDIR"], helper["TMPDIR"]))
 
     def test_program_resolver_rejects_missing_and_non_executable_installs(self) -> None:
         program = self.home / ".local/bin/claude"
@@ -9075,6 +9085,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             timeout=120, capture_output=True)
         environment = cast(dict[str, str], probe.call_args.kwargs["env"])
         self.assertEqual(environment[session_folder.HELPER_ENV], "1")
+        self.assertEqual(environment["CLAUDE_CODE_TMPDIR"], environment["TMPDIR"])
         self.assertFalse(Path(environment["TMPDIR"]).exists())
         self.live_reads.assert_called_once_with(accounts.account_dir("claude2"))
         self.assertEqual(usage_store.latest_read_outcome(usage_store.load()["idle@example.invalid"]),
@@ -9869,7 +9880,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 calls: list[tuple[staff.StaffId, str]] = []
 
                 def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
-                         why: str, run: Path) -> accounts.SessionMoveOutcome:
+                         why: str, run: Path, **_options: object) -> accounts.SessionMoveOutcome:
                     del record, why, run
                     lock_path = moves.store_file().with_name("workers_move.run.lock")
                     with lock_path.open("a") as lock:
@@ -9935,7 +9946,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 calls: list[staff.StaffId] = []
 
                 def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
-                         why: str, run: Path) -> accounts.SessionMoveOutcome:
+                         why: str, run: Path, **_options: object) -> accounts.SessionMoveOutcome:
                     del record, target_label, why, run
                     calls.append(row.id)
                     return accounts.SessionMoveRefused(row.id, "fixture worker refused")
@@ -10320,7 +10331,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
         observed: list[Path] = []
         def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
-                 why: str, run: Path) -> accounts.SessionMoveOutcome:
+                 why: str, run: Path, **_options: object) -> accounts.SessionMoveOutcome:
             del why
             self.assertEqual(record.backends[row.id].family, "codex")
             self.assertEqual((target_label, run), ("codex1", self.root / "worker-run"))
@@ -10415,13 +10426,13 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 report.source = agent_accounts.CodexHomeSource(default)
                 worker = self.workers_member()
                 before = self.role_files(), Path(os.environ["STAFF_FILE"]).read_bytes()
+                policy = worker_panes.LaunchPolicy(models_registry.LaunchSettings("codex", "fixture-model", "medium", ""),
+                                                   "workspace-write", "", ())
                 with (patch.object(pane_moves, "move_worker",
                                    return_value=stop_results.ResumePending(worker.id, target, "destination is not ready")) as stop,
                       patch.object(pane_moves, "preview_worker", return_value=pane_moves.WorkerResume(
                           worker_panes.StoppedWorker(worker, "fixture-pane", "fixture-terminal"),
-                          "impl", "codex1", worker_panes.LaunchPolicy(
-                              models_registry.LaunchSettings("codex", "fixture-model", "medium", ""),
-                              "workspace-write", "", ())))):
+                          "impl", "codex1", policy, policy))):
                     code, stdout, stderr = self.run_cli("swap", "workers", target, *([] if shared else ["--dry-run"]))
                 self.assertEqual((code, stderr), (1 if shared else 0, ""))
                 if shared:
@@ -10951,6 +10962,63 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertEqual(self.world.closed, [])
         self.assertIn("w1:p0", self.world.foreground)
         self.assertEqual([item["kind"] for item in moves.read_moves()], ["requested", "confirmed"])
+
+    def test_restart_starts_a_busy_worker_again_with_its_role_settings_on_the_same_account(self) -> None:
+        from scripts.lib.test_models_registry import write_registry
+
+        row = self.worker()
+        other = self.worker("tester")
+        for member in (row, other):
+            _ = staff.set_home(member.id, staff.SessionHome(self.root / ".claude1"))
+        self.dispatch(row)
+        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.implement": "claude:fable:medium"}})
+        restart = {row.id: "a" * 32}
+        self.assertEqual([member.name for member in accounts.workers_to_restart(staff.snapshot(), "claude1", frozenset(restart))],
+                         ["implementer"])
+        self.assertEqual(accounts.workers_to_restart(staff.snapshot(), "claude1", frozenset()), ())
+        result = accounts.restart_workers(restart, "claude1", why="the default changed")
+        self.assertEqual(list(result), [row.id])
+        self.assertEqual(self.world.launches, [herdr.ExistingPane("w1:p1", "terminal-w1:p1")])
+        arguments = self.world.requests[0][1]
+        self.assertIn(row.current_session, arguments)
+        self.assertIn("fable", " ".join(arguments))
+        self.assertEqual(arguments[arguments.index("--effort") + 1], "medium")
+        prompt = next(command for command in self.world.commands if command[:2] == ("agent", "prompt"))
+        self.assertIn("Continue pass dispatch-implementer", prompt[-1])
+        self.assertNotIn("moved from", prompt[-1])
+
+        def again(operation: str) -> accounts.SessionMoveOutcome:
+            return accounts.restart_workers({row.id: operation * 32}, "claude1", why="the default changed")[row.id]
+
+        with patch.object(self.world, "prompt", side_effect=OSError("closed")):
+            unconfirmed = again("b")
+        self.assertEqual(unconfirmed, accounts.SessionMoveRefused(row.id, accounts.UnconfirmedMove.CONTINUATION))
+        self.assertEqual(len(self.world.launches), 2)
+        self.assertIsInstance(again("b"), stop_results.ClaudeUp)
+        self.assertEqual(len(self.world.launches), 2, "The same restart confirms its last step only.")
+        with patch.object(self.world, "prompt", side_effect=OSError("closed")):
+            _ = again("c")
+        self.assertIsInstance(again("d"), stop_results.ClaudeUp)
+        self.assertEqual(len(self.world.launches), 4, "A new restart starts the worker again.")
+
+    def test_a_failed_restart_starts_the_worker_with_the_settings_that_it_had(self) -> None:
+        from scripts.accounts import pane_moves
+        from scripts.agents import restart
+        from scripts.lib.test_models_registry import write_registry
+
+        row = self.worker()
+        _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude1"))
+        self.dispatch(row)
+        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.implement": "claude:fable:medium"}})
+        row = staff.by_id(row.id)
+        assert row is not None
+        run = pane_moves.run_for_worker(row, staff.snapshot())
+        started = ("claude", {"CLAUDE_CONFIG_DIR": str(self.root / ".claude1")}, ["--model", "opus", "--effort", "high"])
+        with patch.object(restart, "session_launch", return_value=started):
+            decision = pane_moves.preview_worker(row, staff.snapshot(), "claude1", "", run, restart=True)
+        assert isinstance(decision, pane_moves.WorkerResume), decision
+        self.assertEqual([(policy.settings.model, policy.settings.effort) for policy in (decision.policy, decision.source_policy)],
+                         [("fable", "medium"), ("opus", "high")])
 
     def test_a_move_sends_no_continue_to_a_worker_whose_turn_ended_with_a_reply(self) -> None:
         # lfofix, Dec 19: the last turn ended with a reply that waited on a run, and the move told it to continue.
