@@ -661,6 +661,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/needs_me_items.py` | read | StaffId names the keeper of an item and the sender of an agent question. |
 | `scripts/review_links/list_question_delivery.py` | read | snapshot gives ListQuestionRouting the staff that route a List question; StaffId names the keeper and the recipient. |
 | `scripts/review_links/delivery_stops.py` | read | StaffId (type) names the recipient of each failed delivery. |
+| `scripts/review_links/former_owner.py` | read | StaffId (type) names an owner who left the staff. |
 | `scripts/review_links/notice_alerts.py` | read | StaffSnapshot, StaffRow and StaffId (types) name the person who misses a notice and the showrunner who gets the alert. |
 | `scripts/message/switch_queue.py` | read | StaffId (type) names the member that keeps the unread messages of a Codex source. |
 | `scripts/message/waiting_notice.py` | read | StaffRow (type), `member_machine` and `same_worktree_host` decide if a local session can still give a receipt for a notice. |

@@ -789,7 +789,7 @@ class NewItemTests(ServerFixture):
         with (mock.patch("platform.system", return_value="Darwin"),
               mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "mac-thread", "CLAUDE_CODE_SESSION_ID": ""}),
               mock.patch.object(new_item, "_filing_words", return_value=new_item_dialog.FilingWords.FILER),
-              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess(
+              mock.patch.object(ssh_command, "run_owner", return_value=subprocess.CompletedProcess(
                   [], 0, "", "")) as ssh, redirect_stdout(io.StringIO())):
             self.assertEqual(new_item.main(["bug", "models", "Fix the chart.", "Today."]), 0)
         forwarded = shlex.split(cast(str, ssh.call_args.args[0]))
