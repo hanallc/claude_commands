@@ -10,7 +10,7 @@ from typing import cast, final
 from unittest import mock
 
 from scripts.lib.berth_board import (
-    Board, BoardUnavailable, MergeEmpty, MergeNotDerived, MergeProtected, MergeReleased, MergeUnavailable,
+    CHECK_TIMEOUT_SECONDS, Board, BoardUnavailable, MergeEmpty, MergeNotDerived, MergeProtected, MergeReleased, MergeUnavailable,
     read_board,
 )
 
@@ -59,6 +59,7 @@ class BerthBoardTests(unittest.TestCase):
             result = read_board(Path("/tmp/repo"))
         run.assert_called_once_with(
             ["cargo-berth", "board", "--json"], cwd=Path("/tmp/repo"), capture_output=True, text=True, check=False,
+            timeout=CHECK_TIMEOUT_SECONDS,
         )
         return result
 
@@ -216,6 +217,17 @@ class BerthBoardTests(unittest.TestCase):
         self.assertIsInstance(result, BoardUnavailable)
         if isinstance(result, BoardUnavailable):
             self.assertIn("cargo-berth missing", result.reason)
+
+    def test_a_board_that_does_not_answer_in_time_is_unavailable(self) -> None:
+        # List 6219: the old call had no limit, so a busy ledger held the caller without an end.
+        def expire(command: list[str], *, timeout: float = 0, **_options: object) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        with mock.patch("scripts.lib.berth_board.subprocess.run", side_effect=expire):
+            result = read_board(Path("/tmp/repo"))
+        self.assertIsInstance(result, BoardUnavailable)
+        if isinstance(result, BoardUnavailable):
+            self.assertIn(f"timed out after {CHECK_TIMEOUT_SECONDS} seconds", result.reason)
 
     def test_missing_or_unresolved_board_sections_do_not_look_empty(self) -> None:
         value = envelope(populated=False)
