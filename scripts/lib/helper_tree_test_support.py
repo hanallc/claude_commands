@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import cache
 import importlib.util
 from itertools import takewhile
 from pathlib import Path
 import os
+import shlex
 import shutil
 from time import perf_counter
 from typing import NamedTuple
+import unittest
 
 from scripts.lib import testing_folders
 
@@ -76,6 +80,66 @@ def helper_files(folders: tuple[str, ...]) -> tuple[Path, ...]:
                  if any(relative.parts[:len(folder)] == folder for folder in selected))
 
 
+@dataclass(frozen=True)
+class LeftOutFiles:
+    """Put a link to a trap at each helper file that a fixture does not copy.
+
+    A test that uses such a file fails with the name of the file, also when the program under test accepts the error.
+    """
+    list_file: Path
+    folder: Path
+
+    @property
+    def log(self) -> Path:
+        return self.folder / "used"
+
+    @property
+    def traps(self) -> tuple[Path, Path]:
+        return self.folder / "trap.py", self.folder / "trap.sh"
+
+    def install(self, installed: Path, files: tuple[Path, ...]) -> tuple[Path, ...]:
+        """Link the files that the list does not name. Return the files to copy."""
+        named = {Path(line) for line in self.list_file.read_text(encoding="utf-8").splitlines()}
+        if absent := named.difference(files):
+            raise ValueError(f"{self.list_file} names files that do not exist: {sorted(map(str, absent))}")
+        self.folder.mkdir()
+        python, shell = self.traps
+        _ = python.write_text("import os\nname = os.path.abspath(__file__)\n"
+                              + f"with open({str(self.log)!r}, 'a', encoding='utf-8') as used:\n"
+                              + "    _ = used.write(name + '\\n')\n"
+                              + "raise RuntimeError(f'The fixture leaves out {name}')\n", encoding="utf-8")
+        _ = shell.write_text("#!/bin/sh\nname=${BASH_SOURCE:-$0}\ncase $name in /*) ;; *) name=$PWD/$name ;; esac\n"
+                             + f"printf '%s\\n' \"$name\" >> {shlex.quote(str(self.log))}\n"
+                             + "echo \"The fixture leaves out $name\" >&2\nexit 1\n", encoding="utf-8")
+        python.chmod(0o555)
+        shell.chmod(0o555)
+        copied: list[Path] = []
+        for relative in files:
+            if relative in named or (SOURCE / relative).is_symlink():
+                copied.append(relative)
+                continue
+            destination = installed / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.symlink_to(python if relative.suffix == ".py" else shell)
+        return tuple(copied)
+
+    def watch(self, case: unittest.TestCase, installed: Path) -> None:
+        """Fail the case at its end when it used a file that the fixture leaves out."""
+        for trap in self.traps:
+            os.utime(trap, (0, trap.stat().st_mtime))
+        case.addCleanup(self._check, case.fail, installed)
+
+    def _check(self, fail: Callable[[str], object], installed: Path) -> None:
+        used = set(self.log.read_text(encoding="utf-8").splitlines()) if self.log.exists() else set[str]()
+        if not used and any(trap.stat().st_atime for trap in self.traps):
+            # A program read the text of a trap and did not run it. A link that was followed has a new access time.
+            used = {str(path) for path in installed.rglob("*") if path.is_symlink()
+                    and path.readlink() in self.traps and path.lstat().st_atime_ns > path.lstat().st_ctime_ns}
+        if used:
+            names = "\n".join(sorted(os.path.relpath(name, installed) for name in used))
+            _ = fail(f"The test uses files that its fixture leaves out. Add the files to {self.list_file}:\n{names}")
+
+
 @cache
 def verify_bytecode_files() -> dict[Path, list[str]]:
     """Group the gate's compiled helpers once for all private homes."""
@@ -100,7 +164,7 @@ def link_verify_bytecode(home: Path) -> None:
             (destination / name).symlink_to(SOURCE / folder / name)
 
 
-def copy_helpers(home: Path, *folders: str) -> Path:
+def copy_helpers(home: Path, *folders: str, left_out: LeftOutFiles | None = None) -> Path:
     """Copy helper folders without replacing the fixture's existing stubs."""
     began = perf_counter()
     installed = home / ".claude"
@@ -108,6 +172,8 @@ def copy_helpers(home: Path, *folders: str) -> Path:
     count = size = 0
     files = helper_files(tuple(folders))
     selected_files = frozenset(files)
+    if left_out is not None:
+        files = left_out.install(installed, files)
     # A folder that mkdir made or found real stays real: the copy adds links only where no path exists.
     real_folders: set[Path] = set()
     for relative in files:

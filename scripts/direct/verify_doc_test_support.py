@@ -1,7 +1,7 @@
 """Judge real Git trees with fake Cargo, without changing the caller's index."""
 from __future__ import annotations
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.helper_tree_test_support import LeftOutFiles, VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
 from scripts.build_queue import placement
@@ -31,6 +31,8 @@ from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 VERIFY = Path(__file__).with_name("verify.sh")
 SCRIPTS = VERIFY.parent.parent
+# The helper files that these tests use. A test that uses another helper file fails with its name.
+HELPER_FILES = Path(__file__).with_name("verify_doc_helper_files.txt")
 
 
 class DocPassRecord(TypedDict):
@@ -113,29 +115,6 @@ def use_private_lint_verify(fixture: lint_support.VerifyLintScopeFixture) -> Non
     _ = fixture.enterContext(mock.patch.object(lint_support, "VERIFY", script))
 
 
-LEARNED: set[int] = set()
-
-
-def learn_reads(case: unittest.TestCase, installed: Path) -> None:
-    """Trial only: name each copied file that this case reads."""
-    from scripts.lib.helper_tree_test_support import runtime_files
-
-    watched: dict[int, Path] = {}
-    for index, relative in enumerate(runtime_files()):
-        path = installed / relative
-        if path.is_file() and not path.is_symlink():
-            os.utime(path, (1, path.stat().st_mtime))
-            watched[index] = path
-
-    def report() -> None:
-        new = {index for index, path in watched.items() if path.is_file() and path.stat().st_atime != 1} - LEARNED
-        LEARNED.update(new)
-        if new:
-            case.fail(f"LEARN {len(watched)} {','.join(map(str, sorted(new)))} END")
-
-    case.addCleanup(report)
-
-
 class VerifyDocFixture(unittest.TestCase):
     verify_script: Path = VERIFY
     root: Path = Path()
@@ -171,7 +150,7 @@ class VerifyDocFixture(unittest.TestCase):
         if "fixture_seed" not in type(self).__dict__ or not self.fixture_seed.exists():
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="verify-doc-test-")))
             self.build_fixture()
-            learn_reads(self, self.root / "home/.claude")
+            self.left_out().watch(self, self.root / "home/.claude")
             self.start_admission()
             return
         self.root = self.fixture_root
@@ -182,8 +161,11 @@ class VerifyDocFixture(unittest.TestCase):
         self.events = self.root / "cargo-events.jsonl"
         self.config = self.root / "lint.conf"
         self.environment = self.fixture_environment.copy()
-        learn_reads(self, self.root / "home/.claude")
+        self.left_out().watch(self, self.root / "home/.claude")
         self.start_admission()
+
+    def left_out(self) -> LeftOutFiles:
+        return LeftOutFiles(HELPER_FILES, self.root / "left-out")
 
     def start_admission(self) -> None:
         admission = caller_admission(self, self.root, self.environment)
@@ -195,7 +177,7 @@ class VerifyDocFixture(unittest.TestCase):
         self.repo = self.root / "workspace"
         self.repo.mkdir()
         home = self.root / "home"
-        _ = copy_helpers(home, *VERIFY_HELPERS)
+        _ = copy_helpers(home, *VERIFY_HELPERS, left_out=self.left_out())
         self.records = home / ".local/state/verify/doc_pass"
         self.events = self.root / "cargo-events.jsonl"
         self.config = self.root / "lint.conf"
