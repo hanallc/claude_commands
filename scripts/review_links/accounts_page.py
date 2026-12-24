@@ -2574,11 +2574,7 @@ def read_logins_now() -> Saved | Refused | SaveFailed:
     return SaveFailed("The login dates could not be read.")
 
 
-class NextJobProfileRevision(StrEnum):
-    UNVERSIONED = "unversioned"
-
-
-def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str:
+def _role_profiles(registry: str) -> str:
     snapshot = models_registry.ConfigurationSources(
         models_registry.registry_path(), registry, registry_rows.configuration_rows(registry))
     jobs: list[str] = []
@@ -2591,8 +2587,7 @@ def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str
         else:
             profile = "Unavailable"
             source = "roles.design_reviewer" if role == "reviewer" else f"roles.{role}"
-        version = f' data-job-revision="{revision}"' if isinstance(revision, int) else ""
-        jobs.append(f'<li data-job-profile="{role}"{version}><strong>{role}</strong> '
+        jobs.append(f'<li data-job-profile="{role}"><strong>{role}</strong> '
                     + f'<span data-job-setting title="{html.escape(source, quote=True)}">{html.escape(profile)}</span>'
                     + f'<button type="button" data-move-profile-entry="change" data-move-profile-key="{role}" '
                     + 'aria-haspopup="dialog" aria-expanded="false" hidden>Move</button></li>')
@@ -2649,7 +2644,6 @@ def _pilot_live_members(record: staff.StaffSnapshot) -> str:
 
 @models_registry.share_resolver_results()
 def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
-         profile_revision: int | NextJobProfileRevision = NextJobProfileRevision.UNVERSIONED,
          serve_move_form: bool = False) -> bytes:
     """Read the stored accounts status, then render the page."""
     try:
@@ -2683,7 +2677,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         alerts = {}
     saved_moves = moves.read_move_progress()
     history, retryable = checked_move_history(saved_moves, reading)
-    profiles = _role_profiles(snapshot.text, profile_revision)
+    profiles = _role_profiles(snapshot.text)
     move_dialog = MOVE_DIALOG.format(profile_fields=MOVE_PROFILE_FIELDS, preview=MOVE_PREVIEW)
     with snapshot.share():
         arrivals = accounts.read_role_arrivals(history, reading.checked_at, account_config=account_settings)
@@ -2968,8 +2962,7 @@ font-size:.86rem;font-variant-numeric:tabular-nums}
 .move-title{font-size:.98rem;font-weight:600}
 .move-current{margin:2px 0 12px;color:var(--ink-2)}
 .move-group{margin:0 0 14px;padding:0;border:0;min-width:0}
-.move-group legend{margin:0 0 4px;padding:0;font-size:.74rem;font-weight:600;letter-spacing:.06em;
-text-transform:uppercase;color:var(--ink-2)}
+.move-group legend{margin:0 0 4px;padding:0;font-size:.74rem;font-weight:600;color:var(--ink-2)}
 .move-choice{display:flex;align-items:center;gap:9px;margin:0 -8px;padding:5px 8px;border-radius:6px}
 .move-choice:has(>input:checked){background:var(--hover)}
 .move-choice input[type=radio],.move-measure input{appearance:none;flex:none;box-sizing:border-box;width:14px;height:14px;margin:0;
@@ -2980,7 +2973,7 @@ background:radial-gradient(circle,var(--accent) 0 3.2px,transparent 3.8px)}
 .move-name{font-weight:600}.move-left{margin-left:auto;color:var(--ink-2);text-align:right}
 .move-left.warning{color:var(--warning)}.move-left.error{color:var(--error)}
 .move-head{display:flex;gap:9px;padding:0 0 2px;font-size:.74rem;color:var(--ink-2);white-space:nowrap}
-.move-head>:first-child{margin-right:auto;font-weight:600;letter-spacing:.06em;text-transform:uppercase}
+.move-head>:first-child{margin-right:auto;font-weight:600}
 /* The head labels are smaller than the rows; widths in rem keep both columns on one right edge. */
 .move-all{width:calc(5.2 * .86rem);text-align:right}.move-fable{width:calc(4.2 * .86rem);text-align:right}
 .move-choice .move-all{margin-left:auto}.move-choice .move-fable{margin-left:0}
@@ -3006,7 +2999,7 @@ border-radius:7px;background:none;color:inherit;
 font:inherit;font-weight:600;cursor:pointer}
 .move-actions button:disabled{opacity:.5;cursor:default}
 .move-actions [data-move-submit]{border-color:var(--filter-selected-bg);background:var(--filter-selected-bg);color:var(--filter-selected-ink)}
-.move-actions [data-move-cancel]{margin-left:auto}
+.move-actions [data-move-cancel]{margin-left:auto;border-color:var(--ink-3)}
 .move-dialog :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .move-choice[hidden],.move-measure[hidden]{display:none}
 .move-dialog form>[data-move-preview]:not([hidden]){display:flex;flex-direction:column;min-height:0}
@@ -4619,16 +4612,20 @@ function moveMemberRow(member,state=''){
  row.dataset.moveMemberId=member.member_id;
  if(state) row.dataset.moveState=state;
  title.textContent=moveMemberName(member);
- const status=document.createElement('span');
- status.className=moveStateTone(state);
- status.textContent=' · '+(state || (member.eligible ? 'Eligible' : 'Ineligible'));
- row.append(title,status);
+ const refused=!state && !member.eligible;
+ row.append(title);
+ if(state || refused){
+  const status=document.createElement('span');
+  status.className=moveStateTone(state);
+  status.textContent=' · '+(state || ['Cannot move',member.reason].filter(Boolean).join(': '));
+  row.append(status);
+ }
  const values=document.createElement('div');
  values.className='move-row-values';
  for(const [label,value] of [
-  ['Current', [member.actual_profile,member.actual_account].filter(Boolean).join(' · ')],
+  [state==='proved' ? 'Before move' : 'Current', [member.actual_profile,member.actual_account].filter(Boolean).join(' · ')],
   [member.next_job ? 'Next job' : 'Destination', [member.desired_profile,member.desired_account].filter(Boolean).join(' · ')],
-  ['Source',moveProfileSource(member.source)],['Reason',member.reason],
+  ['Source',moveProfileSource(member.source)],['Reason',refused ? '' : member.reason],
  ]){
   if(value===undefined || value===null || value==='') continue;
   const detail=document.createElement('p');
@@ -4636,18 +4633,6 @@ function moveMemberRow(member,state=''){
   values.append(detail);
  }
  row.append(values);
- const metadata=[['Source key',member.source],['Revision',member.revision],['Operation',member.operation_id]]
-  .filter(([,value])=>value!==undefined && value!==null && value!=='');
- if(metadata.length){
-  const details=document.createElement('details'), summary=document.createElement('summary');
-  summary.textContent='Move details';details.append(summary);
-  if(member.operation_id) details.dataset.moveDetails='operation:'+member.operation_id;
-  for(const [label,value] of metadata){
-   const detail=document.createElement('p');
-   detail.textContent=label+' · '+value;details.append(detail);
-  }
-  row.append(details);
- }
  return row;
 }
 async function previewMove(){
@@ -4691,7 +4676,7 @@ async function previewMove(){
   const accountChange=target.account && !target.profile;
   count.textContent=eligible===members.length ? liveRole ? sessionCount(rows.length)+(rows.length===1 ? ' restarts' : ' restart') :
     rows.length+' '+(rows.length===1 ? 'member moves' : 'members move') :
-   eligible+' of '+members.length+' eligible';
+   eligible+' of '+members.length+' members can move';
   movePreviewRows.replaceChildren(...rows.map(member=>{
    if(!member.eligible) return moveMemberRow(member);
    const row=document.createElement('li');
