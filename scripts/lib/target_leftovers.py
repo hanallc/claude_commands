@@ -227,14 +227,14 @@ def busy_lock(profile: Path) -> str:
 
 def old_layout(profile: Path, judgment: Judgment) -> tuple[Leftover, ...]:
     """Give the old-layout parts of a profile folder when the newest build wrote the new layout."""
-    newest_unit = max((_newest_entry(unit) for unit in new_layout_units(profile)), default=None)
-    if newest_unit is None:
-        return ()
     try:
+        newest_unit = max((_newest_entry(unit) for unit in new_layout_units(profile)), default=None)
+        if newest_unit is None:
+            return ()
         parts = [(profile / name, _survey(profile / name)) for name in OLD_LAYOUT_DIRS
                  if (profile / name).is_dir() and not (profile / name).is_symlink()]
     except OSError:
-        # A part that changes during the walk keeps both parts.
+        # A part or a unit that changes during the walk keeps both parts.
         judgment.complete = False
         return ()
     if not parts or max(found.newest for _, found in parts) >= newest_unit:
@@ -253,8 +253,13 @@ def older_sessions(crate: Path, judgment: Judgment, *, measured: bool = True) ->
 
     With measured=False, no session is walked and each size is 0.
     """
-    finished = sorted(((folder.lstat().st_mtime_ns, folder) for folder in _folders(crate)
-                       if folder.name.startswith(SESSION_PREFIX) and not folder.name.endswith(WORKING_SESSION_SUFFIX)))
+    try:
+        finished = sorted(((folder.lstat().st_mtime_ns, folder) for folder in _folders(crate)
+                           if folder.name.startswith(SESSION_PREFIX) and not folder.name.endswith(WORKING_SESSION_SUFFIX)))
+    except OSError:
+        # A session that goes during the read keeps each session.
+        judgment.complete = False
+        return ()
     if not finished:
         return ()
     newest = finished[-1][0]
