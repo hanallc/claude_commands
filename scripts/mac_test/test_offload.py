@@ -36,8 +36,8 @@ from scripts.lint.memory_test_support import (
     commit_config_fixture,
 )
 from scripts.mac_test import (
-    claim_state, eligibility, fix_return, floor_claims, mac_queue_run, mac_queue_worker, mac_test,
-    mac_transport, nextest_log, offload, offload_folder_record, slot_processes,
+    checkout_processes, claim_state, eligibility, fix_return, floor_claims, mac_queue_run, mac_queue_worker, mac_test,
+    mac_transport, nextest_log, offload, offload_folder_record,
 )
 from scripts.build_queue import admission_protocol as wire, placement, queue_snapshot
 from scripts.build_queue.admission_test_support import AdmissionFixture
@@ -1090,7 +1090,7 @@ class OffloadSettingsTests(unittest.TestCase):
         self.assertEqual(offload.parse_probe("procs=12\n" + wire), expected)
         self.assertEqual(offload.parse_probe("procs=unreadable\n" + wire), expected)
         self.assertNotIn("processes", {field.name for field in fields(expected)})
-        script = offload.probe_script(eligibility.KnownRepository("hana"))
+        script = offload.probe_script()
         self.assertNotIn("pgrep", script)
         self.assertNotIn("procs", script)
 
@@ -1760,15 +1760,15 @@ from pathlib import Path
 source, platform, proc, state = sys.argv[1:]
 sys.path.insert(0, source)
 from scripts.agents import remote
-from scripts.mac_test import mac_queue_worker, offload_folder_record, slot_processes
+from scripts.mac_test import checkout_processes, mac_queue_worker, offload_folder_record
 
 remote.this_machine = lambda: "mac"
 offload_folder_record.HOST_PLATFORM = platform
-selector = slot_processes.slot_selector_program
+selector = checkout_processes.checkout_selector_program
 def private_selector(**options):
-    return ("from pathlib import Path; from scripts.mac_test import slot_processes; "
-            f"slot_processes.PROC_ROOT = Path({proc!r}); " + selector(**options))
-slot_processes.slot_selector_program = private_selector
+    return ("from pathlib import Path; from scripts.mac_test import checkout_processes; "
+            f"checkout_processes.PROC_ROOT = Path({proc!r}); " + selector(**options))
+checkout_processes.checkout_selector_program = private_selector
 status = mac_queue_worker.main(["hold-offload-folder", "mac", "hana", "demo", state])
 """ + check + "sys.exit(status)\n"
         source = Path(mac_queue_worker.__file__).resolve().parents[2]
@@ -1909,7 +1909,7 @@ if "scripts.mac_test.offload" in sys.modules:
               mock.patch.object(eligibility, "state_directory", return_value=state),
               mock.patch.object(build_folders, "hold_publication_names", independent_hold),
               mock.patch.object(offload.ProcessController, "capture") as capture):
-            result = offload.fetch_folder(offload.ProcessController(), config, request, eligibility.KnownRepository("hana"))
+            result = offload.fetch_folder(offload.ProcessController(), config, request)
         self.assertIsInstance(result, offload.FetchFailed)
         capture.assert_not_called()
         self.assertFalse(state.exists())
@@ -2069,7 +2069,6 @@ exec(program)
         config = eligibility.read_config(self.root / "mac_test.conf")
         request = offload.OffloadRequest(self.root, "hana", "call", offload.NO_RESULT_FILE, (),
                                          owner="verify", holder_session="fixture", fetch=offload.FetchFolder("target"))
-        repository = eligibility.KnownRepository("hana")
 
         def replace_partial(arguments: Sequence[str], *, pass_fds: tuple[int, ...] = (),
                             directory_fd: int | None = None) -> offload.CommandOutput:
@@ -2095,7 +2094,7 @@ exec(program)
                                 return_value=mac_transport.MacCommandExited(0, "", "", "fetch_kib=1\n")),
               mock.patch.object(offload.ProcessController, "capture", side_effect=replace_partial),
               redirect_stderr(io.StringIO()) as errors):
-            result = offload.fetch_folder(offload.ProcessController(), config, request, repository)
+            result = offload.fetch_folder(offload.ProcessController(), config, request)
         self.assertIsInstance(result, offload.FetchFailed)
         self.assertIn("the partial folder changed", errors.getvalue())
         self.assertEqual((partial / "replacement").read_text(), "keep")
@@ -2125,7 +2124,7 @@ exec(program)
         with (mock.patch.object(eligibility, "state_directory", return_value=state),
               mock.patch.object(os, "rmdir", side_effect=stop_before_rmdir),
               offload.interrupt_handlers(controller), self.assertRaises(offload.OffloadInterrupted) as stopped):
-            _ = offload.fetch_folder(controller, config, request, eligibility.KnownRepository("hana"))
+            _ = offload.fetch_folder(controller, config, request)
         self.assertEqual(stopped.exception.signal_number, signal.SIGTERM)
         self.assertFalse(expired.exists())
 
@@ -2261,17 +2260,13 @@ exec(program)
         proc = self.root / "proc"
         process = proc / "200"
         descriptors = process / "fd"
-        boot = proc / "sys/kernel/random/boot_id"
-        boot.parent.mkdir(parents=True)
-        _ = boot.write_text("fixture-boot\n")
-        marker = self.checkout / ".linux-run.json"
         fd = descriptors / "4"
         owner = os.getuid()
         read_text = Path.read_text
         read_bytes = Path.read_bytes
         read_dir = Path.iterdir
         read_link = os.readlink
-        unresolved = slot_processes.SLOT_PROCESSES_UNRESOLVED
+        unresolved = checkout_processes.CHECKOUT_PROCESSES_UNRESOLVED
         skipped_one = "Linux clearance scan skipped 1 processes"
         skipped_none = "Linux clearance scan skipped 0 processes"
         incomplete = "process 200 has an incomplete file inventory"
@@ -2281,16 +2276,15 @@ exec(program)
             (owner, "status", errno.EPERM, 0, skipped_one),
             (owner + 1, "status", errno.EACCES, 0, skipped_one),
             *((owner, field, code, 0, skipped_one)
-              for field in ("stat", "cmdline", "environ", "cwd", "link")
+              for field in ("stat", "cwd", "link")
               for code in (errno.EACCES, errno.EPERM)),
-            (owner, "token-then-denied-cwd", errno.EACCES, 0, skipped_one),
-            (owner, "denied-cmdline-and-cwd", errno.EPERM, 0, skipped_one),
+            (owner, "cwd-in-checkout", 0, 0, skipped_none),
             (owner, "exited-during-fd-list", errno.ESRCH, 0, skipped_one),
             (owner, "exited-during-fd-list", errno.ENOENT, 0, skipped_one),
             (owner, "fd", errno.ESRCH, unresolved, incomplete),
-            (owner, "exited-during-environ", errno.ESRCH, 0, skipped_one),
-            (owner, "exited-during-environ", errno.ENOENT, 0, skipped_one),
-            (owner, "environ", errno.ESRCH, unresolved, incomplete),
+            (owner, "exited-during-cwd", errno.ESRCH, 0, skipped_one),
+            (owner, "exited-during-cwd", errno.ENOENT, 0, skipped_one),
+            (owner, "cwd", errno.ESRCH, unresolved, incomplete),
             (owner, "cwd", errno.ENOENT, unresolved, incomplete),
             (owner, "link", errno.ENOENT, 0, skipped_none),
             (owner, "exiting-cwd", errno.ENOENT, 0, skipped_one),
@@ -2298,7 +2292,7 @@ exec(program)
             (owner, "link", errno.EIO, 1, os.strerror(errno.EIO)),
             (owner + 1, "open-file", 0, unresolved, "a process has a checkout file open"),
             (owner, "fd", errno.EIO, 1, os.strerror(errno.EIO)),
-            (owner, "environ", errno.EIO, 1, os.strerror(errno.EIO)),
+            (owner, "cwd", errno.EIO, 1, os.strerror(errno.EIO)),
             (owner, "proc", errno.EACCES, 1, os.strerror(errno.EACCES)),
             (owner, "proc", errno.ENOENT, 1, os.strerror(errno.ENOENT)),
         ):
@@ -2311,14 +2305,10 @@ exec(program)
                 flags = "4" if unreadable.startswith("exiting-") else "0"
                 fields = ["S", "1", "200", "0", "0", "0", flags, *(["0"] * 12), "230"]
                 _ = (process / "stat").write_text("200 (fixture) " + " ".join(fields) + "\n")
-                _ = marker.write_text(json.dumps({"pid": 100, "process_group": 100, "start_time": 189,
-                                                  "token": "old", "boot_id": "fixture-boot"}))
                 _ = (process / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
-                _ = (process / "cmdline").write_bytes(b"fixture\0")
-                owns_slot = unreadable == "token-then-denied-cwd"
-                _ = (process / "environ").write_bytes(b"BUILD_TARGET_RUN_TOKEN=old\0" if owns_slot else b"")
+                in_checkout = unreadable == "cwd-in-checkout"
                 cwd = process / "cwd"
-                cwd.symlink_to(self.root / "deleted-directory")
+                cwd.symlink_to(self.checkout if in_checkout else self.root / "deleted-directory")
                 link_reads = 0
 
                 def read_error(path: Path) -> OSError:
@@ -2330,11 +2320,7 @@ exec(program)
                     return read_text(path)
 
                 def read_evidence(path: Path) -> bytes:
-                    if path == process / "environ" and unreadable == "exited-during-environ":
-                        shutil.rmtree(process)
-                        raise read_error(path)
-                    if path.parent == process and (path.name == unreadable
-                            or path.name == "cmdline" and unreadable == "denied-cmdline-and-cwd"):
+                    if path.parent == process and path.name == unreadable:
                         raise read_error(path)
                     return read_bytes(path)
 
@@ -2348,7 +2334,10 @@ exec(program)
 
                 def readlink(path: Path) -> str:
                     nonlocal link_reads
-                    if path == cwd and unreadable in ("cwd", "exiting-cwd", "token-then-denied-cwd", "denied-cmdline-and-cwd"):
+                    if path == cwd and unreadable == "exited-during-cwd":
+                        shutil.rmtree(process)
+                        raise read_error(path)
+                    if path == cwd and unreadable in ("cwd", "exiting-cwd"):
                         raise read_error(path)
                     if path == fd:
                         link_reads += 1
@@ -2360,14 +2349,13 @@ exec(program)
                       mock.patch.object(Path, "read_bytes", read_evidence),
                       mock.patch.object(Path, "iterdir", iterdir),
                       mock.patch.object(os, "readlink", readlink),
-                      mock.patch.object(slot_processes, "PROC_ROOT", proc),
+                      mock.patch.object(checkout_processes, "PROC_ROOT", proc),
                       redirect_stderr(io.StringIO()) as diagnostics,
                       redirect_stdout(io.StringIO()) as selected):
-                    self.assertEqual(slot_processes.print_slot_processes(
+                    self.assertEqual(checkout_processes.print_checkout_processes(
                         self.checkout, include_open_files=True), expected, diagnostics.getvalue())
                 self.assertIn(detail, diagnostics.getvalue())
-                self.assertEqual(selected.getvalue(), "200\n" if owns_slot else "")
-                self.assertEqual(marker.exists(), expected != 0 or owns_slot)
+                self.assertEqual(selected.getvalue(), "200\n" if in_checkout else "")
                 if unreadable == "link":
                     # A closed descriptor gets one read and no retry.
                     self.assertEqual(link_reads, 1)

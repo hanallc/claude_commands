@@ -73,7 +73,7 @@ def check_row(keeper: staff.StaffId, original: list_records.ListItem, conversati
             assert marks[list_exchange.exchange_message_id(row)] == row.answer.read, item.id
     entry = list_page.ListRecord(keeper, item)
     waiting = item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
-    agent = the_list.has_open_question_to_nate(item)
+    agent = the_list.question_needs_nate(item)
     approval = bool(the_list.needs_me_asks(item, members))
     needs_me = the_list.needs_nate(item, members, parked=False, asked_after_park=False)
     names = staff_names.StaffNames(members, read_colors=False)

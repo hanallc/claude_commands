@@ -23,7 +23,7 @@ import sys
 
 from scripts.build_queue import limits_view
 from scripts.build_targets import target_config
-from scripts.lib import conf, live_settings, main_publish, tune
+from scripts.lib import conf, live_settings, main_publish, ssh_command, tune
 from scripts.whoami import github_unlock
 
 PAGE_PATH = "/console/tune"
@@ -297,8 +297,8 @@ def main(arguments: list[str] | None = None) -> int:
             if not value.strip() or "\n" in value or "\r" in value:
                 raise conf.Unusable(f"{name} must be one nonempty line")
         if platform.system() == "Darwin":
-            return main_publish.forward("review_links/console_tune.py", argv, label="tune",
-                                        ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+            return ssh_command.forward("review_links/console_tune.py", argv, label="tune",
+                                       ssh_program=os.environ.get("ZONE_SSH") or "ssh")
         return tune.change(args)
     except SystemExit as error:
         return error.code if isinstance(error.code, int) else 2
@@ -321,8 +321,8 @@ def machine_settings_main(argv: list[str]) -> int:
             if change.key.startswith(("lanes.", "enabled.")) and build_setting_value(config, change.key) is None:
                 raise conf.Unusable("The live limit is unavailable or this page cannot change it.")
         if platform.system() == "Darwin":
-            return main_publish.forward("review_links/console_tune.py", argv, label="tune",
-                                        ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+            return ssh_command.forward("review_links/console_tune.py", argv, label="tune",
+                                       ssh_program=os.environ.get("ZONE_SSH") or "ssh")
         stage_changes(args.document, changes)
         return BuildSaveExit.SAVED
     except SettingChanged as conflict:

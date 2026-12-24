@@ -799,6 +799,30 @@ NO_JOB_START = NoJobStart()
 CiJobStart = JobStart | NoJobStart
 
 
+@dataclass(frozen=True)
+class GitHubRun:
+    """The GitHub Actions run of a CI step: the repository, such as "hanallc/hana", the run id and the run attempt."""
+    repository: str
+    run_id: int
+    attempt: int
+
+
+class GitHubRunNotRecorded(_FieldlessTag):
+    """The step has no GitHub run, or its record has no usable run identity."""
+
+
+GITHUB_RUN_NOT_RECORDED = GitHubRunNotRecorded()
+CiGitHubRun = GitHubRun | GitHubRunNotRecorded
+
+
+def parse_github_run(repository: str, run_id: str, attempt: str) -> CiGitHubRun:
+    """Read GITHUB_REPOSITORY, GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT. One missing or malformed value gives no identity."""
+    if (re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repository) is None
+            or any(re.fullmatch(r"[1-9][0-9]*", number) is None for number in (run_id, attempt))):
+        return GITHUB_RUN_NOT_RECORDED
+    return GitHubRun(repository, int(run_id), int(attempt))
+
+
 class Waiter(TypedDict):
     pid: int
     start_time: str
@@ -813,6 +837,7 @@ class Waiter(TypedDict):
     unit: NotRequired[str]
     ci_runner: NotRequired[str]
     ci_job_start: NotRequired[JobStart]
+    github_run: NotRequired[GitHubRun]
     step: NotRequired[str]
     folder: NotRequired[str]
     token_left_at: NotRequired[float]
@@ -1446,6 +1471,7 @@ class WaitingStep:
     job: StepJob | GateJobNotRecorded = field(default=GATE_JOB_NOT_RECORDED, kw_only=True)
     ci_runner: str = field(default="", kw_only=True)
     ci_job_start: CiJobStart = field(default=NO_JOB_START, kw_only=True)
+    github_run: CiGitHubRun = field(default=GITHUB_RUN_NOT_RECORDED, kw_only=True)
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
     placement_targets: tuple[str, ...] = field(default=(), kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
@@ -1613,6 +1639,7 @@ class RunningStep:
     verify: VerifyStep = field(default=NotVerifyCall(), kw_only=True)
     job: StepJob | GateJobNotRecorded = field(default=GATE_JOB_NOT_RECORDED, kw_only=True)
     ci_runner: str = field(default="", kw_only=True)
+    github_run: CiGitHubRun = field(default=GITHUB_RUN_NOT_RECORDED, kw_only=True)
     what: str = field(default="", kw_only=True)
     remote_claim: placement.ProviderClaimReference | placement.NoProviderClaim = field(
         default_factory=placement.NoProviderClaim, kw_only=True)
@@ -2330,6 +2357,11 @@ def waiter_route(row: Waiter) -> StepRoute:
 def waiter_job_start(row: Waiter) -> CiJobStart:
     """Return the CI job start of a queue row. A row without one has NO_JOB_START."""
     return row.get("ci_job_start", NO_JOB_START)
+
+
+def waiter_github_run(row: Waiter) -> CiGitHubRun:
+    """Return the GitHub run of a queue row. A row without one has GITHUB_RUN_NOT_RECORDED."""
+    return row.get("github_run", GITHUB_RUN_NOT_RECORDED)
 
 
 def job_order_since(since: float, job_start: CiJobStart) -> float:

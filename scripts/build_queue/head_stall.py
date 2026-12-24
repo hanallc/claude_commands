@@ -518,8 +518,7 @@ def _send_alert(key: str, text: str, run: Callable[[list[str], str], bool]) -> b
     except (OSError, ValueError) as error:
         print(f"head-stall watch: cannot route the alert: {error}", file=sys.stderr)
         return False
-    command = session_send_argv(recipient.address, sender=SENDER, urgent=False)
-    command.extend(["--key", key])
+    command = session_send_argv(recipient.address, "--key", key, sender=SENDER, urgent=False)
     return run(command, recipient.message(text))
 
 

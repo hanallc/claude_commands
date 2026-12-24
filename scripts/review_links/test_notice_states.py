@@ -5,6 +5,7 @@ import io
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -158,6 +159,133 @@ class NoticeStates(ReviewLinksServerFixture):
                 _ = list_page.deliver_go(self.root, go_id, retry_words=True)
             self.assertEqual((copies.call_count, send.review_copies(key, worker.id)), (4, 1))
 
+    def test_a_new_worker_session_starts_the_copy_count_again(self) -> None:
+        fixture, worker, key, go_id = self.worker_go()
+        with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
+              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(send, "resolve_recipient") as route,
+              patch.object(send, "deliver_worker_text", return_value=send.WorkerMessageUnconfirmed("pending", "No receipt.")) as copies,
+              patch.object(send, "send_director_handoff", side_effect=self.accept_alert()) as parent,
+              patch.object(send, "now", return_value=send.now()) as clock):
+            first, second = str(worker.current_session), str(uuid4())
+            # The unknown session and a session that already got the words start no new group.
+            for session, total in ((first, 3), ("", 3), (second, 6), (first, 6), (second, 6)):
+                with self.subTest(session=session, total=total):
+                    row = replace(worker, current_session=staff.StaffId(session))
+                    fixture.staff_rows[worker.id] = row
+                    route.return_value = send.PaneWorkerRecipient(row)
+                    for _ in range(4):
+                        _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                        clock.return_value = send.now() + timedelta(minutes=16)
+                        _ = send.deliver_kept(worker.id)
+                    self.assertEqual(copies.call_count, total)
+                    self.assertEqual(parent.call_count, total // 3)
+
+    def test_each_worker_session_gets_at_most_three_copies(self) -> None:
+        fixture, worker, key, go_id = self.worker_go()
+        with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
+              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(send, "resolve_recipient") as route,
+              patch.object(send, "deliver_worker_text", return_value=send.WorkerMessageUnconfirmed("pending", "No receipt.")) as copies,
+              patch.object(send, "send_director_handoff", side_effect=self.accept_alert()) as parent):
+            first, second, third = str(worker.current_session), str(uuid4()), str(uuid4())
+            # The worker changes its session while the queue still has the notice.
+            for session, checks, total, alerts in ((first, 1, 2, 0), (second, 4, 5, 1), (first, 2, 5, 1), (third, 1, 7, 1),
+                                                   (second, 2, 7, 2), (first, 1, 7, 2)):
+                with self.subTest(session=session, total=total):
+                    row = replace(worker, current_session=staff.StaffId(session))
+                    fixture.staff_rows[worker.id] = row
+                    route.return_value = send.PaneWorkerRecipient(row)
+                    for _ in range(checks):
+                        _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                        _ = send.deliver_kept(worker.id)
+                    self.assertEqual((copies.call_count, parent.call_count), (total, alerts))
+            with change_page.retry_saved_words():
+                _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+            self.assertEqual((copies.call_count, send.review_copies(key, worker.id)), (8, 1))
+            # The session changes during a queue send. The copy counts for the session that got it.
+            row = replace(worker, current_session=staff.StaffId(str(uuid4())))
+            route.return_value = send.PaneWorkerRecipient(row)
+            _ = send.deliver_kept(worker.id)
+            fixture.staff_rows[worker.id] = row
+            for _ in range(4):
+                _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                _ = send.deliver_kept(worker.id)
+            self.assertEqual(copies.call_count, 11)
+
+    def test_an_unreadable_key_file_keeps_its_data_and_the_send_result(self) -> None:
+        _, worker, key, _ = self.worker_go()
+        path = send.STATE / "keys.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text("{damaged")
+        with redirect_stderr(io.StringIO()) as errors:
+            send.record_worker_session(key, worker.id, str(worker.current_session))
+        self.assertEqual(path.read_text(), "{damaged")
+        self.assertIn("the copy count is not saved", errors.getvalue())
+
+    @staticmethod
+    def accept_alert(failures: int = 0) -> Callable[[str, str, send.QueuedMessage, str], send.DirectorHandoff]:
+        """Record each accepted alert, as the sender does. The first alerts can fail."""
+        left = [send.DirectorHandoff.RETRY] * failures
+
+        def accept(_address: str, _heading: str, _entry: send.QueuedMessage, receipt: str) -> send.DirectorHandoff:
+            if left:
+                return left.pop()
+            send.record_once("kept-handoff:" + receipt)
+            return send.DirectorHandoff.ACCEPTED
+
+        return accept
+
+    def test_retry_words_permits_one_alert_after_an_alert_of_the_sender(self) -> None:
+        _, worker, key, go_id = self.worker_go()
+        record = notice_alerts.group_path(key, worker.id)
+        with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
+              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(send, "resolve_recipient", return_value=send.PaneWorkerRecipient(worker)),
+              patch.object(send, "deliver_worker_text", return_value=send.WorkerMessageUnconfirmed("pending", "No receipt.")),
+              patch.object(send, "send_director_handoff", side_effect=self.accept_alert()) as parent,
+              patch.object(send, "now", return_value=send.now()) as clock):
+
+            def group() -> None:
+                for _ in range(4):
+                    _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                    clock.return_value = send.now() + timedelta(minutes=16)
+                    _ = send.deliver_kept(worker.id)
+
+            group()
+            self.assertEqual(parent.call_count, 1)
+            for damaged in (False, True):
+                with self.subTest(damaged=damaged):
+                    if damaged:
+                        _ = record.write_text("{")
+                    parent.reset_mock()
+                    with change_page.retry_saved_words():
+                        _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                    clock.return_value = send.now() + timedelta(minutes=16)
+                    _ = send.deliver_kept(worker.id)
+                    self.assertEqual(parent.call_count, 1)
+                    # The deadline came before the copy limit, so this press keeps the notice id.
+                    with change_page.retry_saved_words():
+                        _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                    group()
+                    self.assertEqual(parent.call_count, 2)
+
+    def test_the_deadline_sends_the_holder_alert_that_failed(self) -> None:
+        _, worker, key, go_id = self.worker_go()
+        with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
+              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(send, "resolve_recipient", return_value=send.PaneWorkerRecipient(worker)),
+              patch.object(send, "deliver_worker_text", return_value=send.Result("retry", "The pane is closed.")),
+              patch.object(send, "keep_for_reader", return_value=send.Result("failed", "No reader.")),
+              patch.object(send, "send_director_handoff", side_effect=self.accept_alert(1)) as parent,
+              patch.object(send, "now", return_value=send.now()) as clock):
+            for alerts in (1, 2, 2):
+                _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                self.assertEqual(parent.call_count, alerts)
+                clock.return_value = send.now() + timedelta(minutes=16)
+                _ = send.deliver_kept(worker.id)
+                self.assertEqual(parent.call_count, 2)
+
     def test_a_worker_with_no_open_pane_keeps_the_words_and_its_holder_gets_one_alert(self) -> None:
         fixture, worker, key, go_id = self.worker_go()
         mailbox = send.queue_path(send.staff_queue_key(worker.id))
@@ -275,7 +403,7 @@ class NoticeStates(ReviewLinksServerFixture):
         group = review_hold.BatchRecipientKey(owner.id)
         source = list_records.folder(keeper.id) / f"{item.id}.md"
         key = change_page.review_delivery_key(source, item.id, request)
-        address = "session:" + owner.current_session
+        address = "staff:" + owner.id
         responses: list[str] = []
         stop = place.startswith("A")
 
@@ -370,7 +498,7 @@ class NoticeStates(ReviewLinksServerFixture):
                         return
                     for count in (2, 3):
                         tick.return_value = send.now() + timedelta(minutes=1)
-                        _ = send.deliver_kept(staff.StaffId(address))
+                        _ = send.deliver_kept(owner.id)
                         self.server.resend_list_words()
                         check(count == 3, count if count < 3 else 0, count)
                     self.assertTrue(send.read_key_states()[key].get("missed_reviews", {})[owner.id].get("copies_exhausted"))
@@ -468,14 +596,14 @@ class NoticeStates(ReviewLinksServerFixture):
                     clock.return_value = at + timedelta(minutes=minute)
                     if minute != 1 or place != "lost":
                         self.server.resend_list_words()
-                    _ = send.deliver_kept(staff.StaffId(address))
+                    _ = send.deliver_kept(owner.id)
                     self.assertEqual(send.review_copies(key, owner.id), 0, minute)
                     if place == "C":
                         send.report_overdue_messages(group)
                         alerts = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
                         self.assertEqual(len(alerts), int(minute >= 16), minute)
                     else:
-                        _ = send.check_kept_notices(send.kept_member(staff.StaffId(address)))
+                        _ = send.check_kept_notices(send.kept_member(owner.id))
                         self.assertEqual(len(fixture.relayed), int(place == "B") + int(minute >= 15), minute)
             else:
                 clock.return_value = at + timedelta(minutes=31)
@@ -489,10 +617,10 @@ class NoticeStates(ReviewLinksServerFixture):
                 self.assertIn(words, send.pending(send.staff_queue_key(reader.id)))
             elif place == "A":
                 # The List alert also covers the sender.
-                _ = send.check_kept_notices(send.kept_member(staff.StaffId(address)))
+                _ = send.check_kept_notices(send.kept_member(owner.id))
                 self.assertEqual(len(fixture.relayed), 1)
             elif place in ("B", "lost"):
-                member = send.kept_member(staff.StaffId(address))
+                member = send.kept_member(owner.id)
                 _ = send.check_kept_notices(member)
                 _ = send.check_kept_notices(member)
                 alert = fixture.relayed[-1]
@@ -516,7 +644,7 @@ class NoticeStates(ReviewLinksServerFixture):
                              kept_after_busy=True)
                 clock.return_value = send.now() + timedelta(minutes=16)
                 with patch.object(send, "queued_review_arrived", side_effect=AssertionError("Repeated receipt scan")):
-                    _ = send.check_kept_notices(send.kept_member(staff.StaffId(address)))
+                    _ = send.check_kept_notices(send.kept_member(owner.id))
                 self.assertTrue(send.review_delay(send.read_key_states(), saved.message_id))
                 self.server.resend_list_words()
                 check(True, 0, 0)
@@ -528,7 +656,7 @@ class NoticeStates(ReviewLinksServerFixture):
             elif place in ("A", "B", "lost"):
                 fixture.session(owner.current_session, owner.name)
                 fixture.staff_rows[owner.current_session] = owner
-                self.assertEqual(send.deliver_kept(staff.StaffId(address)), 0)
+                self.assertEqual(send.deliver_kept(owner.id), 0)
                 self.assertIn(words, fixture.relayed[-1].text)
             else:
                 return

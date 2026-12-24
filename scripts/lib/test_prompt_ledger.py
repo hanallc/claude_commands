@@ -10,11 +10,11 @@ from contextlib import AbstractContextManager
 import unittest
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from importlib import import_module
 from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.hooks import prompt_steps
 from scripts.lib import prompt_ledger
 from scripts.production import prompt_record, staff
 from scripts.production.staff_test_support import duty_holder_fixture
@@ -167,8 +167,6 @@ class PromptLedgerTests(unittest.TestCase):
         self.assertFalse(prompt_ledger.Index.current().has("s1", "go", START))
 
     def test_the_prompt_hook_records_only_a_prompt_to_an_account_transcript(self) -> None:
-        hook = import_module("scripts.hooks.user-prompt-submit-conversation-pause")
-        record = cast(Callable[[str, str, str], None], getattr(hook, "_record_in_ledger"))
         home = self.folder.parent / "home"
         transcript = home / ".claude3/projects/-fixture/s1.jsonl"
         transcript.parent.mkdir(parents=True)
@@ -178,13 +176,42 @@ class PromptLedgerTests(unittest.TestCase):
               patch.object(prompt_record, "start_import_if_new") as start_import):
             for session, path in (("s1", ""), ("s1", str(home / "s1.jsonl")), ("s2", str(transcript)),
                                   ("s1", str(transcript))):
-                record(session, "typed words", path)
+                prompt_steps.record_in_ledger(session, "typed words", path)
         daily.assert_called_once()
         start_import.assert_called_once()
         lines = [cast(dict[str, str], json.loads(line))
                  for path in prompt_ledger.month_files(self.folder) for line in path.read_text().splitlines()]
         self.assertEqual([(line["session_id"], line["prompt_sha256"]) for line in lines],
                          [("s1", prompt_ledger.digest("typed words"))])
+
+    def test_a_codex_prompt_is_recorded_only_with_its_rollout_in_an_account_home(self) -> None:
+        thread, other = "019b0000-0000-7000-8000-000000000001", "019b0000-0000-7000-8000-000000000002"
+        home = self.folder.parent / "home"
+        name = f"rollout-2026-12-23T01-02-03-{thread}.jsonl"
+        rollout = home / ".codex/sessions/2026/12/23" / name
+        rollout.parent.mkdir(parents=True)
+        rollout.touch()
+        linked = home / ".codex1"
+        linked.mkdir()
+        (linked / "sessions").symlink_to(home / ".codex/sessions", target_is_directory=True)
+        through_link = linked / "sessions/2026/12/23" / name
+        with patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))):
+            for session, path, recorded in (
+                (thread, "", False),
+                (thread, str(self.folder.parent / "fixture/.codex/sessions/2026/12/23" / name), False),
+                (thread, str(home / "work/.codex/sessions/2026/12/23" / name), False),
+                (thread, str(home / ".codex/sessions" / name), False),
+                (thread, str(home / ".codex/archive/2026/12/23" / name), False),
+                (thread, str(rollout.with_name(f"notes-{thread}.jsonl")), False),
+                (other, str(rollout), False),
+                (thread, str(rollout), True),
+                (thread, str(through_link), True),
+            ):
+                with (self.subTest(session=session, path=path), patch.object(prompt_ledger, "append") as append,
+                      patch.object(prompt_ledger, "start_daily_check"),
+                      patch.object(prompt_record, "start_import_if_new")):
+                    prompt_steps.record_in_ledger(session, "typed words", path)
+                    self.assertEqual(append.called, recorded)
 
 
 if __name__ == "__main__":

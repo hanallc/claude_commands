@@ -250,6 +250,7 @@ Compare each operation's evidence with its authorized order under <MergeResults/
 Use the saved launcher receipt before resubmitting a prompt.
 Resume pending publication only to the destination and branch of the order's land queue row.
 Use `land_queue.py resume-group <id>` to request more runs after a search limit hold.
+A merge that `list` shows as **Killed from the Builds page** also stays stopped until `resume-group <id>`.
 </MergeRecovery>
 
 ## Reporting
