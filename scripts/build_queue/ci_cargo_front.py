@@ -218,7 +218,7 @@ def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_fo
                 reader = threading.Thread(target=capture_progress, args=(stream.fileno(), sidecar), daemon=True)
                 cancellation.start_masked_thread(reader)
                 _ = cleanup.callback(stream.close)
-                _ = cleanup.callback(reader.join)
+                _ = cleanup.callback(reader.join, grant.execution.program_stop_seconds)
                 # Popen owns Cargo's exit status. All other children at this point are adopted.
                 with cancellation.deferred_stops():
                     while process.returncode is None:

@@ -41,7 +41,7 @@ import uuid
 from typing import Literal, Protocol, TextIO, cast, final
 
 from scripts.agents.detached_run_record import stop_committed
-from scripts.agents import detached_runs, pane_record, remote, shutdown_record, worker_lifecycle
+from scripts.agents import detached_runs, pane_record, remote, shutdown_record, stop_results, worker_lifecycle
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, session_state
 from scripts.direct import phase_paths, progress_history, recorder_state
@@ -608,6 +608,16 @@ def pending_done_path(run: Path, worker_id: StaffId) -> Path:
 def _pass_done_path(run: Path, row: staff.StaffRow, stage: str) -> Path:
     digest = hashlib.sha256(f"{row.id}:{stage}".encode()).hexdigest()
     return run / f".{digest}.pass-done.json"
+
+
+def _pending_answer_path(run: Path, row: staff.StaffRow, instance: str, completion_id: str) -> Path:
+    return run / f".{_answer_digest(json.dumps((row.id, instance, completion_id)))}.pending-answer.json"
+
+
+def forget_session_receipts(row: staff.StaffRow, run: Path, instance: str, completion_id: str) -> None:
+    """Remove the receipts that name a position in the transcript of an old session."""
+    _pass_done_path(run, row, completion_id).unlink(missing_ok=True)
+    _pending_answer_path(run, row, instance, completion_id).unlink(missing_ok=True)
 
 
 def _read_pass_done(path: Path, instance: object, stage: str) -> SavedPassDone | NoMatchingDone:
@@ -1463,6 +1473,15 @@ class CompletionNotices(Protocol):
 
 def _completion_notices() -> CompletionNotices:
     return cast(CompletionNotices, cast(object, import_module("scripts.herdr.turn_end")))
+
+
+class ProgramSwitch(Protocol):
+    def resume_worker_program(self, row: staff.StaffRow, record: staff.StaffSnapshot,
+                              hold: worker_panes.WorkerLockHold) -> stop_results.ResumeResult | Enum: ...
+
+
+def _program_switch() -> ProgramSwitch:
+    return cast(ProgramSwitch, cast(object, import_module("scripts.agents.stop_resume")))
 
 
 def _require_review_order(owner: staff.StaffRow, role: WorkerRole | worker_panes.WorkerRoleUnavailable,
@@ -3019,8 +3038,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
                 staff.StaffRefused, staff.StaffUnreadable) as error:
             return _refuse_answer(name, str(error))
     blocked_codex = state.status is herdr.AgentStatus.BLOCKED and isinstance(backend, staff.CodexBackend)
-    scope = _answer_digest(json.dumps((row.id, instance, completion_id)))
-    path = run / f".{scope}.pending-answer.json"
+    path = _pending_answer_path(run, row, instance, completion_id)
     request = _answer_request(path, row, backend, state.status, text)
     if isinstance(request, AnswerBlocked):
         code = ExitCode.BUSY if request is AnswerBlocked.PENDING else ExitCode.UNCERTAIN
@@ -4220,6 +4238,22 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                                            launch_account):
                             reason = held.refusal()
                             failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
+                            continue
+                        switched = _program_switch().resume_worker_program(state.row, current_record, hold)
+                        if isinstance(switched, stop_results.ResumeFailed):
+                            failed(state.row, switched.reason)
+                            continue
+                        if isinstance(switched, stop_results.SessionNotFound):
+                            failed(state.row, f"{switched.name} has no session")
+                            continue
+                        if isinstance(switched, stop_results.ClaudeUp):
+                            if isinstance(started_panes, dict):
+                                started_panes[state.row.id] = switched.pane_id
+                            changed = True
+                            worker_panes.wake_worker_results(hold, state.row.id)
+                            if mode is RestoreMode.DIRECT and state.row.id in restart_targets:
+                                shutdown_record.remove_started([str(state.row.id)])
+                            report_restored(state.row)
                             continue
                         before = rows_before_launch()
                         result = worker_panes.start_or_resume(parent, worker_name, role,

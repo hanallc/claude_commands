@@ -156,10 +156,12 @@ import runpy
 import signal
 from unittest import mock
 from scripts.build_queue import admission_records as records, step_estimator
+from scripts.build_queue.program_stop_test_support import killed_programs_end
 from scripts.buildlog import store
 from scripts.lib import conf
 faulthandler.register(signal.SIGUSR2)
-with mock.patch.object(records, 'read_memory_config', side_effect=PermissionError('runner config')), \\
+with killed_programs_end(), \\
+     mock.patch.object(records, 'read_memory_config', side_effect=PermissionError('runner config')), \\
      mock.patch.object(step_estimator, 'step_estimate', side_effect=PermissionError('runner history')), \\
      mock.patch.object(conf, 'read', side_effect=PermissionError('runner config path')), \\
      mock.patch.object(store, 'locked_rows', side_effect=PermissionError('runner history path')):
@@ -478,7 +480,7 @@ class CargoLifetimeTests(unittest.TestCase):
 
     def test_cargo_reaps_an_ended_child_while_another_child_stops(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(program_sample_seconds=0.01, program_stop_seconds=10.0)
+            fixture.configure(program_sample_seconds=0.01, program_stop_seconds=TEST_HANG_GUARD_SECS)
             with fixture.serving(), ExitStack() as cleanup:
                 front = self.start_front(fixture, "build", cargo_script=FAKE_CARGO_WITH_CLEANUP_CHILDREN)
                 ending = cast(int, self.started(front)["ending"])

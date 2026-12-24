@@ -12,7 +12,6 @@ import os
 import sys
 import tempfile
 import time
-from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Never, NotRequired, TypedDict, cast
@@ -25,6 +24,7 @@ from scripts.lib.agent_program import resolve_program
 from scripts.lib.models_registry import agent_environment, claude_arguments
 from scripts.lib.relaunch_command import RELAUNCH_SCRIPT, WAIT_OPTION, WAIT_SCRIPT
 from scripts.lib.resume_message import NO_WORKERS, ResumeWorkers, WorkersHeld, resume_message, worker_mode
+from scripts.lib.shell_environment import keep_descriptors, restore_shell_names, saved_shell_names
 from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES
 
 HOLD_SECONDS = 300
@@ -34,8 +34,6 @@ SHELL_ENDED = "RELAUNCH_ENDED"
 SHELL_ENVIRONMENT = "RELAUNCH_SHELL_ENVIRONMENT"
 SHELL_STDERR = "RELAUNCH_STDERR"
 SHELL_FILES = "RELAUNCH_FILES"
-# Bash changes these names of its environment.
-SHELL_NAMES = ("SHLVL", "_", "PWD", "OLDPWD", "SHELLOPTS", "BASHOPTS", "IFS")
 
 
 def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str], dict[str, str]]:
@@ -179,20 +177,16 @@ def _restore_environment() -> None:
     """Give this process the environment from before the waiting shell."""
     _ = os.environ.pop(SHELL_FILES, None)
     saved = os.environ.pop(SHELL_ENVIRONMENT, "")
-    if not saved:
-        return
-    for name in SHELL_NAMES:
-        _ = os.environ.pop(name, None)
-    os.environ.update(cast(dict[str, str], json.loads(saved)))
+    if saved:
+        restore_shell_names(cast(dict[str, str], json.loads(saved)))
 
 
 def _wait_in_shell(argv: list[str]) -> Never:
     """Replace this process with a small shell that starts the child and waits for it."""
     errors = os.dup(2)
     os.set_inheritable(errors, True)
-    saved = {name: os.environ[name] for name in SHELL_NAMES if name in os.environ}
     os.execvpe("bash", ["bash", WAIT_OPTION, str(WAIT_SCRIPT), sys.executable, str(RELAUNCH_SCRIPT), "run", "--", *argv],
-               {**os.environ, SHELL_ENVIRONMENT: json.dumps(saved), SHELL_STDERR: str(errors),
+               {**os.environ, SHELL_ENVIRONMENT: json.dumps(saved_shell_names()), SHELL_STDERR: str(errors),
                 SHELL_FILES: str(request_path(os.getpid()).with_suffix(""))})
 
 
@@ -207,10 +201,7 @@ def start(argv: list[str]) -> Never:
     if family in ("claude", "codex"):
         gate = Path(__file__).resolve().parents[1] / "accounts/accounts.py"
         argv = [sys.executable, str(gate), "exec-prepared", family, *argv]
-    for descriptor in map(int, os.listdir("/dev/fd")):
-        if descriptor > 2:
-            with suppress(OSError):  # The list names its own descriptor, which is closed now.
-                os.set_inheritable(descriptor, False)
+    keep_descriptors(frozenset())
     os.execvpe(argv[0], argv, environment)
 
 

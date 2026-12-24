@@ -521,9 +521,6 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-feedback:is(.cancelled, .conflict) { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
   z-index: 9; pointer-events: none; }
 .queue-feedback[hidden] { display: none; }
-.queue-feedback button { color: inherit; font: inherit; font-weight: 650; text-decoration: underline;
-  background: none; border: 0; padding: 0; cursor: pointer; }
-.queue-feedback button[hidden] { display: none; }
 .row-label .owner, .cloud-status .amounts { font-size: 0.75rem; }
 .wait-note { font-size: 0.75rem; color: var(--ink-2); }
 .row-memory { min-width: 0; }
@@ -565,12 +562,14 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table .step { width: var(--step); min-width: var(--step); }
 /* List 1060: a running row shows one machine icon, so vCPU sits close to Machine. */
 .walk-table .machine:is(th, td) { min-width: calc(var(--machine-icon-width) + var(--machine-badge-outset)); }
-/* The Waiting icon cell spans the Running icon, Machine, Cost, vCPU and CPU columns. */
+/* The Waiting icon cell spans the Running icon, Region, Machine, Cost, vCPU and CPU columns. */
 .walk-table .machine[colspan] {
   min-width: calc(var(--machine-icon-count) * (var(--machine-icon-width) + var(--machine-icon-gap))
     - var(--machine-icon-gap) + max(var(--column-gap), var(--machine-badge-outset)));
 }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
+.walk-table td.machine-region { color: var(--ink-2); }
+.walk-table td.machine-region .machine { opacity: .82; }
 .walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost) { font-variant-numeric: tabular-nums; }
 .walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
 .walk-table .run-cost { min-width: 4ch; }
@@ -1099,7 +1098,7 @@ small .aws-point { cursor: help; }
     <div class="move-notices wait-note" id="move-notices" role="status" hidden></div>
     <div class="walk-scroll" data-page-top-offset><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
-      <span id="queue-status" role="status"></span><button type="button" id="queue-action" hidden>Retry</button>
+      <span id="queue-status" role="status"></span>
     </div>
     <p class="pressure-reason" id="cap-reason"></p>
     <div class="walk-key">
@@ -2491,7 +2490,7 @@ const STEP_TABLE_HEADERS = {machine: "Machine", duration: "Dur", waiting: "Waiti
 // nate, 12-01 (List 1080): the Machine header is a server icon; its title and label keep the word.
 const SERVER_ICON = '<svg aria-hidden="true" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/>' +
   '<rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>';
-const WAITING_MACHINE_SPAN = 5;
+const WAITING_MACHINE_SPAN = 6;
 function ownerText(text) {
   const shown = publicText(text || '');
   return /not recorded/.test(shown) || /^(?:session:)?[a-f0-9]{8}(?:-?[a-f0-9]{4}){3}-?[a-f0-9]{12}$/i.test(shown)
@@ -4567,6 +4566,7 @@ function cpuShareText(share) {
 }
 const queueMovePath = "/console/builds/queue-move";
 const queueOutsideMessage = "Not moved. Release the row inside the list.";
+const queueUnconfirmedMessage = "The queue could not confirm the move.";
 let queueAccess = null;
 let queueDrag = null;
 // Moves show at once and stay until a reading written after the service answered them (List 944).
@@ -4575,9 +4575,11 @@ let queueSends = Promise.resolve();
 let queueHighlight = "";
 let queueHighlightTimer;
 let queueMessageTimer;
-let queueRetry = null;
+// The line of the move that waits for an answer of the queue. It shows when no other message does.
+let queueWaiting = "";
 
-function queueMessage(text, retry = null, conflict = false) {
+function queueMessage(message, conflict = false) {
+  const text = message || queueWaiting;
   clearTimeout(queueMessageTimer);
   const feedback = $("queue-feedback");
   const cancelled = text === queueOutsideMessage;
@@ -4585,9 +4587,18 @@ function queueMessage(text, retry = null, conflict = false) {
   feedback.classList.toggle("cancelled", cancelled);
   feedback.classList.toggle("conflict", conflict);
   $("queue-status").textContent = text;
-  $("queue-action").hidden = !retry;
-  queueRetry = retry;
   if (cancelled) queueMessageTimer = setTimeout(() => queueMessage(""), queueAccess.highlight_seconds * 1000);
+}
+
+function queueWait(text) {
+  const own = $("queue-status").textContent === queueWaiting;
+  queueWaiting = text;
+  // The end of the wait removes only its own line. A drag keeps its own text.
+  if (text ? !queueDrag : own) queueMessage("");
+}
+
+function queueMoveWaits() {
+  return Boolean(queueWaiting) || queueMoves.some(move => !move.answeredAt);
 }
 
 function queueWithOrder(reading, line) {
@@ -4938,7 +4949,7 @@ function undoQueueMove(move, row) {
   const current = queueReading(latest);
   if (!current.move_line || current.queueReady === false || !queueItems(current).some(item =>
     item.move.row_id === move.rowId && item.move.movable !== false)) {
-    queueMessage("Undo not available", null, true);
+    queueMessage("Undo not available", true);
     return;
   }
   const line = queueLineAfter(move.start.line, move.start.prior);
@@ -4949,7 +4960,8 @@ function undoQueueMove(move, row) {
 // Show each change at once. Send the requests in the order of the actions.
 function addQueueMove(row, reading, request, drop, {id = queueRequestId(), start, original}) {
   const rowId = row.move.row_id;
-  const move = {id, rowId, drop, start, original, answeredAt:0};
+  // An Undo keeps the access of its move, also when a later read gives none.
+  const move = {id, rowId, drop, start, original, access:original?.access ?? queueAccess, answeredAt:0};
   queueMoves.push(move);
   const shown = queueReading(latest);
   queueHighlight = rowId;
@@ -4968,12 +4980,14 @@ function addQueueMove(row, reading, request, drop, {id = queueRequestId(), start
   }
   if (!queueDrag) showQueueWithTooltip(shown);
   queueSends = queueSends.then(() => {
-    if (!original?.failed) return sendQueueMove(move, row, reading.move_revision, request, drop);
+    if (!original?.failed) return sendQueueMove(move, reading.move_revision, request);
   });
 }
 
-async function sendQueueMove(move, row, revision, request, drop) {
-  const fail = (reason, retry) => {
+// Repeat the same request until the queue answers. The server applies each request ID one time.
+// Only this page holds the move, so a closed page sends nothing.
+async function sendQueueMove(move, revision, request) {
+  const fail = reason => {
     move.failed = true;
     move.toast?.close();
     // A failed move and its pending Undo cannot set the anchor for a later move.
@@ -4983,27 +4997,28 @@ async function sendQueueMove(move, row, revision, request, drop) {
     for (const item of [...queueMoves, queueDrag]) {
       if (item?.start) item.start.prior = item.start.prior.filter(prior => !failed.has(prior.id));
     }
-    const message = request.kind === "QueueUndoRequest" ? "Undo not available" : reason;
-    queueMessage(message, retry ? () => addQueueMove(row, queueReading(latest), request, drop, move) : null, !retry);
+    queueMessage(request.kind === "QueueUndoRequest" ? "Undo not available" : reason, true);
   };
-  try {
-    const response = await fetch(queueMovePath, {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})});
-    const result = await response.json();
-    if (response.ok) {
-      move.answeredAt = result.answered_at;
-    } else {
-      fail(result.reason || "The queue move was refused.", response.status === 503);
-    }
-  } catch {
-    fail("The queue could not confirm the move.", true);
-  } finally {
-    if (latest) showQueue(latest);
-    void pageRefresh.refresh(true);
+  const {token, reply_seconds, repeat_seconds} = move.access;
+  const options = {method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token})};
+  let response, result;
+  for (;;) {
+    try {
+      response = await fetch(queueMovePath, {...options, signal:AbortSignal.timeout(reply_seconds * 1000)});
+      if (response.ok) result = await response.json();
+      else if (response.status < 500) result = await response.json().catch(() => ({}));
+    } catch { /* The next request repeats the move. */ }
+    if (result) break;
+    queueWait(queueUnconfirmedMessage);
+    await new Promise(resolve => setTimeout(resolve, repeat_seconds * 1000));
   }
+  queueWait("");
+  if (response.ok) move.answeredAt = result.answered_at;
+  else fail(result.reason || "The queue move was refused.");
+  if (latest) showQueue(latest);
+  void pageRefresh.refresh(true);
 }
-
-$("queue-action").addEventListener("click", () => queueRetry?.());
 
 const mergeGroupDialog = $("merge-group-dialog");
 $("walk").addEventListener("click", event => {
@@ -5391,6 +5406,7 @@ $("kill-form").addEventListener("submit", async event => {
   const item = {number: offer.kill_number, error: "", held: false};
   const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value,
     kill_number: String(item.number)});
+  const pictures = window.selectPastedPictures?.($("kill-words"));
   killItems.set(reference, item);
   closeKillDialog();
   showKillResults();
@@ -5402,7 +5418,7 @@ $("kill-form").addEventListener("submit", async event => {
   };
   try {
     const reply = window.heldFetch
-      ? window.heldFetch(KILL_PATH, {method: "POST", body, undoText: `Kill ${offer.step}.`},
+      ? window.heldFetch(KILL_PATH, {method: "POST", body, onRequestId: id => window.stagePastedPictures?.(id, pictures), undoText: `Kill ${offer.step}.`},
         undefined, held(true), undefined, held(false))
       : fetch(KILL_PATH, {method: "POST", body});
     void refreshKill();
@@ -5440,7 +5456,8 @@ function runningCostsAreLive() {
 function runningMachine(row) {
   const target = row.machine ?? "";
   const state = row.guest_unconfirmed === true ? "not confirmed" : row.guest_unconfirmed;
-  return {target, name:row.machine_name, state, destination:row.preparation_target ?? ""};
+  return {target, name:row.machine_name, region:row.aws_region || row.machine_place,
+    state, destination:row.preparation_target ?? ""};
 }
 function runningRowsFor(d, live, now, preview) {
   const origins = live ? new Map() : new Map(runningRows.origins);
@@ -5494,6 +5511,9 @@ function runningMachineHtml(machine) {
     (machine.destination ? ` <span>→ ${machineIcon(machine.destination)}</span>` : "") +
     (machine.state ? ` ${esc(machine.state)}` : "");
 }
+function runningRegionHtml(machine) {
+  return machine?.region ? `<span class="machine" data-machine="${esc(machine.target)}">${esc(machine.region)}</span>` : "—";
+}
 function runningCostText(display) {
   return display?.shownCost == null ? "—" : RUN_COST_FORMAT.format(display.shownCost);
 }
@@ -5517,8 +5537,12 @@ function refreshRunningCosts() {
 function showRunningDisplays() {
   for (const cell of $("walk").querySelectorAll("td[data-cost-row]")) {
     const display = runningRows.displays.get(cell.dataset.costRow);
+    const machineCell = cell.previousElementSibling;
+    const regionCell = machineCell.previousElementSibling;
+    const region = runningRegionHtml(display?.machine);
+    if (regionCell.innerHTML !== region) regionCell.innerHTML = region;
     const machine = runningMachineHtml(display?.machine);
-    if (cell.previousElementSibling.innerHTML !== machine) cell.previousElementSibling.innerHTML = machine;
+    if (machineCell.innerHTML !== machine) machineCell.innerHTML = machine;
     const text = runningCostText(display);
     if (cell.textContent !== text) {
       cell.textContent = text;
@@ -5543,7 +5567,8 @@ function renderWalk(d) {
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
     `<th scope="col" class="step">Step</th><th scope="col" class="machine" title="${STEP_TABLE_HEADERS.machine}" aria-label="${STEP_TABLE_HEADERS.machine}"${running ? "" : ` colspan="${WAITING_MACHINE_SPAN}"`}>${SERVER_ICON}</th>` +
-    (running ? '<th scope="col" class="machine-label">Machine</th><th scope="col" class="run-cost">Cost</th>' +
+    (running ? '<th scope="col" class="machine-region">Region</th><th scope="col" class="machine-label">Machine</th>' +
+      '<th scope="col" class="run-cost">Cost</th>' +
       '<th scope="col" class="vcpus">vCPU</th><th scope="col" class="cpu">CPU</th>' : "") + '<th scope="col" class="row-action"></th><th scope="col" class="kill"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
@@ -5580,6 +5605,7 @@ function renderWalk(d) {
     const labels = queueRowLabels(r);
     const display = runningRows.displays.get(r.key);
     const target = targetCell(r.machine ? machineIcon(r.machine, "run", "", r.machine_kind) : "") +
+      `<td class="machine-region">${runningRegionHtml(display?.machine)}</td>` +
       `<td class="machine-label">${runningMachineHtml(display?.machine)}</td>` + runCostCell(r.key, display);
     const stage = r.between_steps && Number.isInteger(r.next_step) && Number.isInteger(r.step_count)
       ? `step ${r.next_step} of ${r.step_count}` : stageText(r);
@@ -6469,10 +6495,11 @@ async function readReport(version) {
 const pageVersion = document.querySelector('meta[name="builds-page-version"]')?.content;
 let pageReloading = false;
 async function reloadWhenPageChanges() {
-  if (consoleHidden() || paused || pageReloading) return;
+  // A reload would lose a move that waits for the queue.
+  if (consoleHidden() || paused || pageReloading || queueMoveWaits()) return;
   try {
     const r = await fetch(location.pathname, { method: "HEAD", cache: "no-store" });
-    if (!r.ok || consoleHidden() || paused || pageReloading) return;
+    if (!r.ok || consoleHidden() || paused || pageReloading || queueMoveWaits()) return;
     const version = r.headers.get("X-Builds-Page-Version");
     if (pageVersion && version && version !== pageVersion) {
       pageReloading = true;

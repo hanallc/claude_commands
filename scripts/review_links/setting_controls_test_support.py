@@ -103,8 +103,6 @@ tailscale_timeout_seconds=10
 # whole: 0..65535
 server_port=0
 review_attachments_root=review-attachments
-# whole: 1..40000
-new_item.max_words_chars=40000
 # whole: 1..4
 new_item.max_images=4
 # whole: 1..5242880
