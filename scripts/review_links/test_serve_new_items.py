@@ -6575,7 +6575,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
     def test_browser_saves_a_scheduled_new_item(self) -> None:
-        question = self.review_fixture(changes=1).question()
+        _ = self.review_fixture(changes=1)
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
@@ -6608,7 +6608,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(the_list, "now", return_value=datetime(2026, 12, 22, 8, tzinfo=timezone.utc)),
               patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
-            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=review")
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=images")
             evaluate(r"""
 (async () => {
  const until = async (test, message) => {
@@ -6620,14 +6620,10 @@ addEventListener('DOMContentLoaded', async () => {
   throw new Error(message);
  };
  const frame = name => document.querySelector('iframe[data-console-page="' + name + '"]');
- const reviewToggle = await until(() => frame('review')?.contentDocument?.querySelector(
-  '[data-key="' + CSS.escape(__QUESTION__) + '"] .list-toggle'), 'The console did not load the Review card.');
- reviewToggle.click();
- const draft = await until(() => reviewToggle.ownerDocument.querySelector('[name="feedback"]'),
-                           'The Review card did not show its draft field.');
- draft.value = 'Keep this unsent Review draft.';
- draft.dispatchEvent(new InputEvent('input', {bubbles:true}));
- const reviewDocument = draft.ownerDocument;
+ const images = await until(() => {
+  const doc = frame('images')?.contentDocument;
+  return doc?.readyState === 'complete' && doc.location.href !== 'about:blank' && doc;
+ }, 'The console did not load the Images page.');
  const nav = document.querySelector('[data-page="studio"]');
  nav.click();
  const dialog = await until(() => {
@@ -6683,10 +6679,9 @@ addEventListener('DOMContentLoaded', async () => {
   await closed;
  };
  const savedRule=()=>JSON.parse(sessionStorage.getItem('console.new-item.edit.page:studio')).schedule.repeat;
- window.scheduleProof={find,check,choose,day,date,time,repeat,send,done,dialog,until,submit,frame,reviewDocument,draft,savedRule};
+ window.scheduleProof={find,check,choose,day,date,time,repeat,send,done,dialog,until,submit,frame,images,savedRule};
 })();
-""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__QUESTION__", json.dumps(question)).replace(
-                "__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)))
+""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)))
             picture("scheduled")
             width(390)
             evaluate("""{
@@ -6760,7 +6755,7 @@ addEventListener('DOMContentLoaded', async () => {
             picture("months")
             evaluate(r"""
 (async()=>{
- const {dialog,find,done,choose,check,repeat,send,until,submit,frame,reviewDocument,draft}=scheduleProof;
+ const {dialog,find,done,choose,check,repeat,send,until,submit,frame,images}=scheduleProof;
  find('[data-custom-repeat] [value=count]').click();
  await done();
  check(scheduleProof.savedRule()==='FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=24;COUNT=13','Keep the day and the count.');
@@ -6795,9 +6790,7 @@ addEventListener('DOMContentLoaded', async () => {
  if (toast.querySelector('a')) throw new Error('The Scheduled receipt must use plain text.');
  await until(() => frame('studio').contentDocument?.querySelector(
   '[data-list-item][data-key="' + CSS.escape(__ITEM__) + '"]'), 'Studio did not show the saved item.');
- if (frame('review').contentDocument !== reviewDocument || !draft.isConnected ||
-     draft.value !== 'Keep this unsent Review draft.')
-  throw new Error('The receipt lost the Review draft.');
+ if (frame('images').contentDocument !== images) throw new Error('The receipt loaded the other page again.');
 })();
 """.replace("__ITEM__", json.dumps(f"{keeper.id}/L1")))
             evaluate("""

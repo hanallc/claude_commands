@@ -2869,14 +2869,11 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         proposals.assert_called_once()
         efficiency.assert_called_once()
 
-    def test_review_nav_replaces_the_three_pages_and_marks_only_for_you(self) -> None:
+    def test_no_old_review_page_has_a_menu_entry_and_a_question_waits(self) -> None:
         _ = self.question()
         _ = self.investigation(False)
-        pages = console.read_pages()
-        identities = tuple(page.identity for page in pages)
-        self.assertEqual(next(page.icon for page in pages if page.identity == 'review'), 'inbox', 'F009: use the Review icon')
-        self.assertIn('review', identities)
-        self.assertFalse({'changes','questions','investigations'}.intersection(identities))
+        identities = {page.identity for page in console.read_pages()}
+        self.assertFalse({'review', 'changes', 'questions', 'investigations'} & identities)
         request = console.NewsRequest(self.root)
         waiting = review_page.waiting_items(request)
         self.assertFalse(any(key.startswith('investigation/') for key in waiting))
