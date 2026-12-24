@@ -164,23 +164,44 @@ class StallWatchTests(StallWatchFixture):
             watch = stall_watch.watched_staff_unit("receiver", "renamed", moved)
             self.assertEqual((watch.stretch_path, watch.prompt_path, watch.prompt_key), before)
 
-    def test_legacy_unit_with_a_codex_pane_is_skipped_before_staff_row_lookup(self) -> None:
-        live = unit_membership("showrunner", "codex-control")
-        live = staff.rename(live.id, "i1716-codex-control")
-        for name, native in ((live.name, live.current_session), ("i1716-unlisted", unit_session("unlisted"))):
-            with self.subTest(name=name):
-                pane = session_staff.LabeledSession(
-                    name, session_staff.ClaudeNotRunning(), herdr.HerdrPlace("agents", "w1:p3"),
-                    process=session_staff.ProvedCodexPaneProcess(456, "codex"),
-                    identity=session_staff.LiveSession(native),
-                )
-                observed = session_staff.LabeledProductions({"showrunner": {pane.unit: pane}})
-                self.assertEqual(observed.checked_unit("showrunner", pane.unit), session_staff.ProvedLiveUnit(pane))
-                with (mock.patch.object(session_staff, "group_labeled_sessions", return_value=observed),
-                      mock.patch.object(unit_lookup, "unit_row", wraps=unit_lookup.unit_row) as lookup):
-                    result = self.tick(START)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                lookup.assert_not_called()
+    def codex_unit(self, name: str, session: str) -> session_staff.LabeledProductions:
+        """Put a Codex conversation in the pane of the fixture unit."""
+        pane = session_staff.LabeledSession(
+            name, session_staff.ClaudeNotRunning(), herdr.HerdrPlace("agents", f"w{self.panes['unit-one']['id']}:p1"),
+            process=session_staff.ProvedCodexPaneProcess(self.unit_one_pid, "codex"),
+            identity=session_staff.LiveSession(session))
+        return session_staff.LabeledProductions({"showrunner": {name: pane}})
+
+    def test_live_codex_unit_gets_the_stall_check(self) -> None:
+        parent = showrunner_relationship("showrunner")
+        socket_address = f"uds:{self.root / '54c9fdb8-6dfc-55dd-8242-a523c2e9f81f.sock'}"
+        codex_address = f"codex:{parent.current_session}"
+        codex_showrunner = showrunners.ShowrunnerDiscovery([showrunners.Showrunner(
+            session="", socket="", address=codex_address, name="showrunner", zone="America/Los_Angeles", doc="")])
+        observed = self.codex_unit("unit-one", unit_session("unit-one"))
+        for showrunner_address in (socket_address, codex_address):
+            with (self.subTest(showrunner=showrunner_address), ExitStack() as patches):
+                self.send_log.unlink(missing_ok=True)
+                self.watches["unit-one"].stretch_path.unlink(missing_ok=True)
+                _ = patches.enter_context(mock.patch.object(session_staff, "group_labeled_sessions", return_value=observed))
+                if showrunner_address == codex_address:
+                    _ = patches.enter_context(mock.patch.object(
+                        showrunners, "registered_showrunners", return_value=codex_showrunner))
+                for at in (START, START + 299):
+                    result = self.tick(at)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.sent(), [])
+                self.assertEqual(self.tick(START + 300).returncode, 0)
+                self.assertCountEqual([item["to"] for item in self.sent()],
+                                      [f"codex:{unit_session('unit-one')}", showrunner_address])
+
+    def test_codex_pane_without_a_staff_row_is_skipped(self) -> None:
+        observed = self.codex_unit("i1716-unlisted", unit_session("unlisted"))
+        with (mock.patch.object(session_staff, "group_labeled_sessions", return_value=observed),
+              mock.patch.object(unit_lookup, "unit_row", wraps=unit_lookup.unit_row) as lookup):
+            result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lookup.assert_not_called()
         self.assertEqual(self.sent(), [])
 
     def test_showrunner_alert_route_uses_the_stored_kind(self) -> None:

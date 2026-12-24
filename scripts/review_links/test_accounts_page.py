@@ -42,6 +42,7 @@ from scripts.agents import code_mode, remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
+from scripts.hooks import prompt_steps
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, ssh_command, tune, waiting_rows
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -644,7 +645,7 @@ class MovesBoardTests(unittest.TestCase):
         prompt = f'<cross-session-message from="uds:/fixture" from-name="shutdown">\n{stamped}\n</cross-session-message>'
         hook = import_module("scripts.hooks.user-prompt-submit-conversation-pause")
         payload = json.dumps({"session_id": session, "prompt": prompt})
-        with (patch("sys.stdin", StringIO(payload)), patch.object(hook, "_record_activity"),
+        with (patch("sys.stdin", StringIO(payload)), patch.object(prompt_steps, "record_activity"),
               patch("scripts.hooks.conversation_pause.session_staff", return_value=staff.StaffSnapshot(()))):
             cast(Callable[[], None], getattr(hook, "main"))()
         saved = moves.read_tracked_move(record.progress.batch_id)

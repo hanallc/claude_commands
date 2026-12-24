@@ -32,16 +32,20 @@ Pass both flags to override the default.
 Show the command output.
 Stop if the command exits with a nonzero status.
 On launch it prints `started <showrunner name>: herdr session attach agents, workspace <showrunner name>, tab <showrunner name>`: every
-Claude session is a tab of the one herdr session, `agents`.
+session is a tab of the one herdr session, `agents`.
 
 What it does:
 
-- It starts `claude` with the showrunner staff name in the production's showrunner checkout.
+- It starts the program of the showrunner profile, Claude or Codex, with the showrunner staff name.
+  It starts in the production's showrunner checkout.
   It reads the doc from `--doc` for creation, or from the staff row for an existing showrunner.
   It runs `/showrunner:produce <doc>`. With `resume` it
   resumes that session in `<dir>`, the directory it ran in, with
-  `/showrunner:produce <doc> resume`.
-- New and resumed sessions start on the configured showrunners account. An
+  `/showrunner:produce <doc> resume`. A resumed session keeps its program, Claude or Codex,
+  when the profile names the other program.
+- A repeat continues a pending Codex start on Codex when the profile names Claude first now.
+- A Codex showrunner starts on the workers account.
+- New and resumed Claude sessions start on the configured showrunners account. An
   `--account` or `--config-dir` naming another account is refused; with the
   showrunners account not configured, it refuses and names
   `accounts.py move showrunners <claudeN>`. It carries no unit

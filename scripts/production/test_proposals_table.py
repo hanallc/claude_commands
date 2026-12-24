@@ -326,6 +326,13 @@ class ProposalsTableTests(StaffTestCase):
         with mock.patch.object(phase_table, "show_production", return_value="{}"):
             self.assertEqual(self.run_main(["--production", "footers"]), (0, "no open proposals\n", ""))
 
+    def test_main_uses_the_production_of_a_codex_showrunner(self) -> None:
+        doc = self.write("trunk/docs/plans/report-settings.md", "# Production\n")
+        owner = recorded_showrunner("footers", doc)
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session, "CLAUDE_CODE_SESSION_ID": ""}), \
+                mock.patch.object(phase_table, "show_production", return_value="{}"):
+            self.assertEqual(self.run_main([]), (0, "no open proposals\n", ""))
+
     def test_main_refuses_a_session_that_runs_no_production(self) -> None:
         with mock.patch.object(showrunners, "production_of", return_value=None):
             code, out, err = self.run_main([])
