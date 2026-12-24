@@ -21,7 +21,7 @@ from typing import NotRequired, TypedDict, cast
 
 from scripts.production.development_roles import base_kind
 from scripts.production import staff
-from scripts.agents import pane_record
+from scripts.agents import code_mode, pane_record
 from scripts.agents.launch_names import LaunchNames
 from scripts.lib.agent_program import resolve_program
 from scripts.lib.models_registry import agent_environment, claude_arguments
@@ -47,7 +47,9 @@ def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[
     entry = pane_record.matching_launch(place, identity)
     if entry is None:
         return argv, environment
-    restored = {**environment, **LaunchNames.read().environment(entry)}
+    saved = LaunchNames.read().environment(entry)
+    mode = code_mode.live_mode(None, {**saved, **environment})
+    restored = code_mode.launch_environment(mode, {**environment, **saved})
     restored.update({key: environment[key] for key in NAMED_ACCOUNT_VARIABLES if key in environment})
     if not parsed.has_prompt and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
         workers: ResumeWorkers | WorkersHeld = NO_WORKERS

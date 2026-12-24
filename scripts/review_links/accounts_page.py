@@ -1640,17 +1640,18 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
             test_worker = member.kind == "test_worker"
             if not test_worker and identity not in live_states:
                 continue
-            names[folder, identity] = member.name
+            name = record.name_with_runner(member)
+            names[folder, identity] = name
             if not test_worker:
                 _ = models.pop((folder, identity), None)
             if (folder, identity) not in models:
                 for model, model_sessions in row.model_names_by_role.get("workers", {}).items():
-                    if isinstance(model, accounts.ObservedSessionModel) and member.name in model_sessions.names:
+                    if isinstance(model, accounts.ObservedSessionModel) and name in model_sessions.names:
                         models[folder, identity] = model
             if identity not in jobs and isinstance(member.role, staff.KnownWorkerRole):
                 role = member.role.value.removeprefix("astra-")
                 if role == "designer" or role == "reviewer":
-                    jobs[identity] = accounts.DocumentJobSession(role, member.name)
+                    jobs[identity] = accounts.DocumentJobSession(role, name)
             if test_worker:
                 test_states[identity] = state
                 _ = worker_states.pop(identity, None)

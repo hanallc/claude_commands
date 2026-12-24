@@ -2147,6 +2147,8 @@ The card shows the model ID and its swatch at the start of each consecutive grou
 The model ID and swatch use the theme ink color when no model color is set.
 The two tables have the same total.
 Each total tooltip lists one name per session, including sessions with the same name.
+A worker, a designer and a reviewer show the unit or showrunner that runs them before their name, for example `gomez/impl` (List 574).
+The **not running** tooltip of the Roles card names them the same way.
 The designer and reviewer tooltips remain available for verified counts when the Claude session registry is unreadable.
 The Tokens card below Models shows the renewal steps of each token in a closed `details` element.
 Each `details` element carries its token key in `data-token`.
@@ -4651,7 +4653,8 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
 
 - The Console checks the title, Look for lines, picture names, and three review answers as one caption.
   Each line describes what Nate does and sees without prior knowledge.
-  The fixed check refuses other List numbers, phase IDs, and internal terms before model review.
+  The fixed check refuses other List numbers, phase IDs, and internal terms. The same refusal names the title limit and the model findings.
+  The next caption that keeps the fixed rules and the limit is stored.
 - Name the action and its result in the title. Give one `--look-for` for each additional point the user needs to check.
 - Supply the answers to **What is this for?**, **What changes?**, and **What do you decide?**.
   The record stores these answers as `purpose`, `changes`, and `decision` in `review_brief`.
@@ -5595,14 +5598,21 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     It runs once at each quiet moment after a request or a page build.
     At a quiet moment, no request and no build is in progress, and the last one ended 2 seconds ago or earlier.
     With no quiet moment, it runs 5 seconds after the new work started, and then every 5 seconds.
+    Known limit: after a build of a large page, it takes 0.1 to 0.2 seconds. The first one after a start took 0.19 seconds.
   - Full cleanup with no page open: it reads each object, also the old ones, so it removes loops of old objects.
     It runs at a quiet moment when no request came for 60 seconds and the memory grew to 1.1 times its size after the last full cleanup.
   - Full cleanup at the memory limit: it runs when the memory grew to 2 times that size, also while a page is open.
     This cleanup can start during a request. A request that comes during any cleanup waits until it ends.
-  Before the first full cleanup, the size at the first quiet moment after the start counts.
-  With no quiet moment, the size at the first cleanup 60 seconds or more after the start counts.
+    A full cleanup of the live server takes 0.5 seconds or more, and longer with more memory in use.
+  Before the first full cleanup, the size at the first cleanup 60 seconds or more after the start counts.
+  A cleanup at a quiet moment lowers this size when the memory is smaller, for example after a full cleanup during a page build.
+  A request that never ends stops each cleanup at a quiet moment. The cleanups every 5 seconds and the one at the memory limit continue.
   Each full cleanup writes one journal line with its kind, its seconds, the number of removed objects and the memory blocks that stay.
-  A cleanup of the new objects writes a line only when it takes 0.1 s or more. One line each hour gives their number, their time together and the longest one.
+  A cleanup of the new objects writes a line only when it takes 0.1 s or more. One line each hour gives their number, their time together and the longest one. A restart for changed code writes that line first.
+  In a loop over the rows of a page, do not read random bytes from the system for each row. Take a form value from `form_nonce.take()`.
+  Each such read gives the interpreter lock back for a short time, and each waiting thread then starts its wait again.
+  The other requests then wait until the loop ends. With 5,000 items, that was up to 0.94 seconds.
+  Known limit: the steps that put the page text together hold the lock for 0.1 to 0.45 seconds each.
   In page code, do not write an inner function that calls itself. Its objects stay until a cleanup, and until a full cleanup if they are in use at one cleanup.
   Python 3.14.0 to 3.14.4 ignore the third value of `gc.set_threshold`, which stops the automatic full cleanup. Python 3.14.5 uses it again.
   After each Python update, run `test_no_full_cleanup_starts_by_itself`. It fails when that value has no effect.
@@ -5768,7 +5778,7 @@ A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.
 A confirmed send clears only the draft that it sent.
 Review and the List keep newer words in the card or in a copy beside a notice.
-**Undo** posts `/send-hold/<id>/undo`. The server replaces the saved request with an undone mark and answers 200.
+For a held send, **Undo** posts `/send-hold/<id>/undo`. The server replaces the saved request with an undone mark and answers 200.
 A repeated Undo, after a lost answer, also gets 200.
 The page then shows "Undone. Edit and send again." and keeps the draft.
 **Undo** restores the item. If the item is still open, **Undo** focuses its editable draft field.
@@ -6255,7 +6265,13 @@ One document listener also handles code blocks from page updates.
 
 ### Builds queue moves
 
-The Builds page requests a token with `GET /console/builds/queue-move`.
+The Builds page requests a token, `highlight_seconds` and `undo_seconds` with `GET /console/builds/queue-move`.
+The page requests these values when it opens and when the operator lifts a row.
+A drop uses the latest reply and sends the move immediately.
+For a positive Undo time, `heldFetch.showSaved` adds the move to the shared stack of fading messages.
+The **Undo** button calls the move handler with the original move ID.
+Other callers can supply a hold ID for the shared button to send to `/send-hold/<hold>/undo`.
+When the message expires, the move stays in effect.
 The token request, Move requests and Undo requests use the shared `builds_operator(peer)` check.
 The check uses the TCP peer and rejects tagged nodes.
 The `operator_login` setting in `config/review_links.conf` names the operator.

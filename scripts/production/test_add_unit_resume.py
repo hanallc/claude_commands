@@ -285,6 +285,24 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(self.staff.staff_state(), before)
         self.assertEqual(trace, ["stop", "launch"])
 
+    def test_cast_closes_the_source_pane_after_the_unit_opens_in_another_pane(self) -> None:
+        _ = self.prepare_cast()
+        folder = self.plan.parent
+        identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
+        self.prepare_herdr_launch("alpha", "--attach", identity, "--cwd", str(folder))
+        command_terminal = herdr.Herdr.command_terminal
+
+        def terminal(client: herdr.Herdr, pane: str) -> str:
+            return "source-terminal" if pane == "w9:p9" else command_terminal(client, pane)
+
+        with (patch.object(agent_cast, "resolve", return_value=("w9:p9", identity, "alpha")),
+              patch.object(herdr.Herdr, "command_terminal", new=terminal),
+              patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True) as close):
+            result = self.cast_unit(folder=folder)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertIn("tab alpha, pane w1:p1", result.stdout)
+        close.assert_called_once_with("w9:p9", terminal="source-terminal")
+
     def test_cast_codex_recovers_the_same_client_after_a_launch_interruption(self) -> None:
         self.check_cast_interruption("alpha", True, "before prompt")
 

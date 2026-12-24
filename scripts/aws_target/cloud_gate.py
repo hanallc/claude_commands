@@ -58,11 +58,11 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNot
 from scripts.lib.process_start import process_start, Started, Unreadable
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive, exclusive_within
+from scripts.lib.free_memory import release_free_memory
 from scripts.build_queue import admission_records
 from scripts.production.gate_modules import GateRefused
 from scripts.test_times import gate_record
 from scripts.production import gate_routes
-from scripts.production.gate import whole_machine_jobs
 from scripts.aws_target.gate_availability import (CPU_TRIAL_VCPUS as CPU_TRIAL_VCPUS,
     GateQuotaCapacity, gate_quota_capacity as gate_quota_capacity, read as read, settings as settings)
 
@@ -1117,7 +1117,7 @@ def slow_module_seconds(modules: Sequence[str], vcpus: int) -> dict[str, float]:
 
 def _full_gate_seconds(vcpus: int, affected: dict[str, float]) -> float:
     """Measure whole AWS test runs. Exclude type checks alone and results from earlier boxes."""
-    jobs = whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
+    jobs = gate_routes.whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
     count = conf.read_or_repository('test_times').whole('slowest.claude_commands.runs')
     try:
         with closing(_gate_history()) as connection:
@@ -2080,7 +2080,7 @@ class GateWorker:
                 return gate_record.NoGateTimeLimit('named modules')
             targeted = mode == gate_routes.SuiteMode.TARGETED.value and not request.get('full', False)
             with self._cli_timing.step(f'history_limit_{vcpus}'):
-                jobs = whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
+                jobs = gate_routes.whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
                 return gate_record.read_time_limit(vcpus, cast(list[str], request['modules']), jobs, targeted)
 
         modules = cast(list[str], request.get('modules', []))
@@ -2729,6 +2729,9 @@ class GateWorker:
                 return poll
             try:
                 self.announce_poll(folder, request, poll)
+                # The wait needs no spending history. The next launch check in this process reads it again.
+                ledger.forget_spending_reads()
+                release_free_memory()
                 while poll.outcome is None:
                     poll.outcome = self.observe_box(folder, request, poll)
                     if poll.outcome is None:

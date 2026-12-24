@@ -30,6 +30,7 @@ from scripts.lib.atomic_file import write_text_atomic
 
 from scripts.production import add_showrunner
 from scripts.production import showrunners
+from scripts.production import showrunner_tree
 from scripts.production import unit_effort
 from scripts.production import unit_lookup
 from scripts.production.development_roles import base_kind, is_test_kind
@@ -173,9 +174,10 @@ def _settled(unit: str, native: Director, worktree: Path, *,
 
 def check_director(name: str, marked: unit_lookup.LabeledSession, native: Director,
                    worktree: Path, *, skip_path: Path | CheckAllFiles = CHECK_ALL_FILES,
-                   retained_run: staff.OpenRun | staff.NoRun = NO_RETAINED_RUN) -> None:
-    """Require an idle director and no uncommitted work outside the skipped path."""
-    _quiet(name, marked, native)
+                   retained_run: staff.OpenRun | staff.NoRun = NO_RETAINED_RUN, stopped: bool = False) -> None:
+    """Require an idle or stopped director and no uncommitted work outside the skipped path."""
+    if not stopped:
+        _quiet(name, marked, native)
     _settled(name, native, worktree, skip_path=skip_path, retained_run=retained_run)
 
 
@@ -209,13 +211,7 @@ def checked(name: str, child_name: str, doc: Path, *, parent_name: str,
             if not isinstance(location, staff.PresentWorktree):
                 raise Refusal(f"{name}: staff worktree is removed")
             worktree = location.path
-        place = herdr.HerdrPlace(fields["session"], fields["pane"])
-        if fields.get("family") == "codex":
-            native = BoundCodexDirector(name, fields["session_id"], int(fields["pid"]), Path(fields["target"]))
-            marked = unit_lookup.LabeledSession(name, unit_lookup.ClaudeNotRunning(), place)
-        else:
-            native = unit_lookup.LiveClaude(fields["session"], fields["session_id"], fields["socket"], int(fields["pid"]))
-            marked = unit_lookup.LabeledSession(name, native, place)
+        marked, native = saved_director(name, fields)
         # Older journals can name the live account for a test director.
         test_config_dir = (showrunner_account_directory(test_role=True, preview=preview)
                            if isinstance(native, unit_lookup.LiveClaude) and is_test_kind(owner.kind) else None)
@@ -245,6 +241,8 @@ def checked(name: str, child_name: str, doc: Path, *, parent_name: str,
         raise
     check_director(name, marked, native, worktree,
                    retained_run=retained_director_run(selected.row, parent.owner, native.session_id))
+    # The attachment needs the parent's registration, so read it while the unit still runs.
+    showrunner_tree.check_registered((parent.name,), record=record, test=is_test_kind(parent.owner.kind))
     # Only the unit's herdr tab will end before the same-named destination starts.
     test_role = is_test_kind(selected.row.kind)
     directory = native.home if isinstance(native, BoundCodexDirector) else showrunner_account_directory(test_role=test_role, preview=preview)
@@ -257,6 +255,36 @@ def checked(name: str, child_name: str, doc: Path, *, parent_name: str,
 
 def promotion_record(parent: Production, unit: str) -> Path:
     return director_record(parent, unit, "promotions")
+
+
+def saved_director(name: str, fields: dict[str, str]) -> tuple[unit_lookup.LabeledSession, Director]:
+    """Read the director and its pane from a promotion record."""
+    place = herdr.HerdrPlace(fields["session"], fields["pane"])
+    if fields.get("family") == "codex":
+        codex = BoundCodexDirector(name, fields["session_id"], int(fields["pid"]), Path(fields["target"]))
+        return unit_lookup.LabeledSession(name, unit_lookup.ClaudeNotRunning(), place), codex
+    claude = unit_lookup.LiveClaude(fields["session"], fields["session_id"], fields["socket"], int(fields["pid"]))
+    return unit_lookup.LabeledSession(name, claude, place), claude
+
+
+class NoOpenPromotion(NamedTuple):
+    pass
+
+
+class OpenPromotion(NamedTuple):
+    path: Path
+    fields: dict[str, str]
+
+
+def open_promotion(parent: Production, session: str) -> OpenPromotion | NoOpenPromotion:
+    """Find the unfinished promotion of this conversation. Its unit name can differ from the showrunner name."""
+    for path in sorted(promotion_record(parent, "unit").parent.glob("*.json")):
+        if path.name.endswith(".done.json"):
+            continue
+        fields = cast(dict[str, str], json.loads(path.read_text(encoding="utf-8")))
+        if fields.get("session_id") == session:
+            return OpenPromotion(path, fields)
+    return NoOpenPromotion()
 
 
 def director_record(parent: Production, name: str, operation: str) -> Path:
@@ -376,17 +404,6 @@ def showrunner_account_directory(*, test_role: bool = False, preview: bool = Fal
 
 def account_line() -> str:
     return "showrunners account"
-
-
-def restore_line(promotion: Promotion) -> str:
-    """Resume the stopped unit with its type. add_unit reads the saved plan from the unit record."""
-    config = unit_config.read(promotion.worktree, cleanup=False)
-    if isinstance(config, unit_config.ConfigMissing):
-        return f"add_unit.py with --unit-type {promotion.unit_type} --resume {promotion.native.session_id}; {config.reason}"
-    return "~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py " + shlex.join([
-        "--production", promotion.parent.name, promotion.unit,
-        "--unit-type", promotion.unit_type,
-        "--resume", promotion.native.session_id, "--cwd", str(promotion.worktree)])
 
 
 def default_document(parent: Production, name: str, record: staff.StaffSnapshot) -> Path:
@@ -638,9 +655,10 @@ def _main(args: argparse.Namespace, parent_source: add_showrunner.StaffParent, r
             return 1
         if started == 2:
             print(f"{unit} is stopped and did not start as a showrunner. "
-                  + f"Bring it back as the unit it was with: {restore_line(promotion)}")
+                  + f"Correct the cause above, then run {parent_source.retry}\n"
+                  + f"To bring it back as a unit, run {shlex.join(['agents', 'demote', promotion.child.name])}")
             return 1
-        code = finish(promotion, started, moved)
+        code = finish(promotion, started, moved, parent_source.retry)
         if code == 0:
             code = int(worker.restore(new_member.row.id))
         if code == 0:
@@ -651,7 +669,7 @@ def _main(args: argparse.Namespace, parent_source: add_showrunner.StaffParent, r
         return code
 
 
-def finish(promotion: Promotion, started: int, moved: str) -> int:
+def finish(promotion: Promotion, started: int, moved: str, retry: str) -> int:
     """Say what is still owed by a unit that now runs as the child's session."""
     unit = promotion.unit
     if started == add_showrunner.SESSION_NOT_READY:
@@ -659,6 +677,10 @@ def finish(promotion: Promotion, started: int, moved: str) -> int:
               + f"Look at it with `{herdr.attach_hint(promotion.child.name, promotion.child.name)}`; unless it runs the production, type: "
               + f"/showrunner:produce {promotion.child.doc} resume")
         return 1
+    if started:
+        print(f"{unit} runs as showrunner {promotion.child.name}, but it is not attached to {promotion.parent.name}. "
+              + f"Correct any cause above. When the session has an update timer, run {retry}")
+        return started
     print(f"{unit} is now the showrunner of {promotion.child.name}; {moved}")
     return started
 

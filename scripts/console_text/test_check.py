@@ -93,6 +93,14 @@ class ConsoleTextCheckTests(unittest.TestCase):
             self.assertEqual(check.settle("The run passed.", "reply", key=check.draft_key("test-reply", "2498")),
                              check.Settled("The run passed.", "timeout"))
 
+    def test_settle_makes_no_review_before_the_rewrite_of_a_fixed_rule_finding(self) -> None:
+        """Nate waits for the save, and the rewrite repairs the finding."""
+        simple = "The display check passed."
+        with rewriting_reader(simple) as seen:
+            self.assertEqual(check.settle("Read /tmp/proof.", "reply", key=check.draft_key("test-reply", "2237")),
+                             check.Settled(simple))
+            self.assertEqual(seen, [simple])
+
     def test_settle_keeps_the_answer_when_the_first_review_gives_no_findings(self) -> None:
         original = "Keep the current display."
         draft = review.Draft("test-reply", "0", "", NoActionRequired(), original, False)
@@ -228,14 +236,13 @@ class ConsoleTextCheckTests(unittest.TestCase):
                 _ = draft.write_text(f"## {title}\n\nRead ../notes/proof.")
                 self.assertEqual(check.main(arguments), 1)
                 self.assertIn("omit-file-path: ../notes/proof", errors.getvalue())
-                reader.assert_not_called()
+                # The refusal of the fixed rule gives the review too, and it is the one refusal.
+                reader.assert_called_once_with(review.QuestionKey("proposal", str(draft.resolve())),
+                                               f"## {title}\n\nRead ../notes/proof.", console_kind="proposal")
 
-                accepted = f"## {title}\n\nThe labels stay visible."
-                _ = draft.write_text(accepted)
-                reader.return_value = review.QuestionAccepted(accepted)
+                _ = draft.write_text(f"## {title}\n\nThe labels stay visible.")
                 self.assertEqual(check.main(arguments), 0)
-                reader.assert_called_once_with(review.QuestionKey("proposal", str(draft.resolve())), accepted,
-                                               console_kind="proposal")
+                reader.assert_called_once()
 
     def test_cli_uses_the_resolved_file_for_the_review_scope(self) -> None:
         with TemporaryDirectory() as folder:

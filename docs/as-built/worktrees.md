@@ -132,7 +132,9 @@ It refuses other paths without a record.
 | 4 | The checkout has uncommitted work or ignored files that only it holds. | The producer and the showrunner decide. To drop the work, run `finish --discard`. |
 
 `worktrees.py finish --discard <path>` drops the work: it skips the check of uncommitted files and the check that the branch is on main.
-Before it deletes a branch, it writes one line to `discarded.log` in the worktrees state folder: the time, the branch, the local commit and the origin commit. Use these commit ids to make the branch again.
+Before it removes anything, it saves the local tip and the origin tip as [Saved commits](#saved-commits) describes. If a tip is not saved, the command stops and removes nothing.
+Before it deletes a branch, it writes one line to `discarded.log` in the worktrees state folder: the time, the branch, the local commit and the origin commit.
+It prints the hidden ref and the restore command of each saved tip.
 It removes the checkout with `git worktree remove --force`, then the build output, the origin branch and the local branch.
 All other checks stay: staff use, processes, output locks and other worktrees on the branch.
 Only the producer and the showrunner decide to drop work.
@@ -177,16 +179,31 @@ An old record for a missing folder does not hold the branch if Git no longer reg
 The command leaves the record unchanged.
 
 The command stops if it cannot check staff or the merge group.
-It refuses a shallow repository or a repository that uses an alternate object store.
-It fetches missing commits by ID. It saves each distinct tip in the main repository on this machine.
-The hidden ref is `refs/rescue/discarded/<branch>/<first 12 characters of the commit ID>`.
-The command checks each ref and its objects before it writes the tips to `discarded.log`.
+It saves each approved tip as [Saved commits](#saved-commits) describes, then writes the tips to `discarded.log`.
 It deletes the origin branch with a lease. It then deletes the local branch and its settings.
 If the local branch appears again, the command keeps its settings.
 After an interruption, repeat the command with the same tips.
 If both branches are absent, the command requires a verified rescue ref for each approved tip in this repository.
 
-To restore a tip, run the printed command `git push origin <id>:refs/heads/<branch>`.
+### Saved commits
+
+Each command that deletes a branch saves its commits in Git first, or proves that they are on main.
+A saved tip is a hidden ref in the main repository on this machine: `refs/rescue/discarded/<branch>/<first 12 characters of the commit ID>`.
+Before the first removal, the command fetches a missing commit by ID, writes the ref and reads the ref and all its objects back.
+If this fails, the command stops and keeps the branch and the checkout.
+It also stops in a shallow repository or a repository that uses an alternate object store.
+To restore a tip, run the printed command in the main repository: `git push origin <id>:refs/heads/<branch>`.
+If the origin branch stays with other commits, the printed command is `git branch <branch> <id>`.
+
+| Command | Commits |
+| --- | --- |
+| `finish <path>`, `tips.py landed`, the merge checkpoint, production wrap, the page of finished branches | On main. The command proves it before the deletion. |
+| `finish --discard`, with or without a path | Saved. |
+| `delete-branch-only` | Saved. |
+| `tips.py push`, for an older round, a replaced tip or a waiting tip | Saved, unless the new commit contains the older one. |
+| `delete_origin_branch.py`, for the pull request, release and CI steps | Saved, unless the local `origin/main` history contains them. |
+| Unit retirement | Saved, unless the local `origin/main` history contains them. The merge branch alone is no proof. |
+| `rename-branch` | The kept tip contains the old tips. |
 
 `worktrees.py make` and `make_worktree.sh` refuse a new worktree while the unit has an idle worktree.
 An idle worktree is on the local `origin/main` history, clean and free of processes.
@@ -213,6 +230,7 @@ It keeps a checkout with uncommitted changes or with commits that are on no remo
 For a kept checkout it returns one line with the path, the reason and the `worktrees.py remove` command.
 For an error it returns `<path> not removed: <first line of the error>`.
 The removal by hand of a try folder also deletes its branch `<team>-try-C<n>`.
+Use `worktrees.py finish` for that removal: it proves that the branch is on main. With `--discard` and its approvals, it saves the commits first.
 `worktrees.py retire <unit>` reports each build folder for the unit.
 
 The removal helper releases the source pair after the checkout is absent.
