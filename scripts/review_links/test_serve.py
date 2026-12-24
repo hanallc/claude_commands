@@ -48,6 +48,7 @@ from scripts.build_queue import kill_action, scheduled_runs
 from scripts.build_queue.test_scheduled_runs import SYNC, TimerFixture, journal_run
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
+from scripts.review_links.start_order import StartOrder
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
@@ -4600,7 +4601,7 @@ class SnapshotSweepTests(unittest.TestCase):
             os.utime(folder, (modified, modified))
         state = self.root.with_name(self.root.name + "-list-state")
         with (patch("scripts.production.change_review.lists_directory", return_value=listing),
-              patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state)})):
+              patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state), "REVIEW_LINKS_ROOT": str(self.root)})):
             # An absent List can hide the name of a picture, so the sweep keeps each one.
             self.assertEqual(serve.sweep_snapshots(self.root, now), 0)
             self.assertTrue((self.root / "change-images" / "000000000000").is_dir())
@@ -4767,6 +4768,187 @@ class SnapshotSweepTests(unittest.TestCase):
                                   if line.startswith("review-links Delivered cleanup:")]
                 self.assertEqual(len(cleanup_errors), 1)
 
+    @contextmanager
+    def serving(self) -> Generator[serve.ReviewLinksServer]:
+        """Serve requests and do not wait for the first sweep."""
+        with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}),
+              ReviewLinksTestServer(("127.0.0.1", 0), self.root) as server):
+            loop = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            loop.start()
+            try:
+                yield server
+            finally:
+                server.shutdown()
+                loop.join(TEST_HANG_GUARD_SECS)
+
+    def finish_sweep(self, server: serve.ReviewLinksServer) -> None:
+        assert server.snapshot_sweep is not None
+        server.snapshot_sweep.join(TEST_HANG_GUARD_SECS)
+        self.assertFalse(server.snapshot_sweep.is_alive())
+
+    def assert_page_answers(self, server: serve.ReviewLinksServer) -> None:
+        connection = HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)
+        with contextlib.closing(connection):
+            connection.request("GET", "/abc123/review.html")
+            response = connection.getresponse()
+            self.assertEqual((response.status, response.read()), (200, b"<title>Snapshot</title>"))
+
+    def test_page_answers_while_the_first_sweep_runs(self) -> None:
+        _ = self.snapshot("", "abc123", time.time())
+        entered, release = threading.Event(), threading.Event()
+
+        def held(_root: Path, _now: float, *, stopping: Callable[[], bool]) -> int:
+            self.assertFalse(stopping())
+            entered.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return 0
+
+        with patch.object(serve, "sweep_snapshots", side_effect=held), self.serving() as server:
+            try:
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                self.assert_page_answers(server)
+                assert server.snapshot_sweep is not None
+                self.assertTrue(server.snapshot_sweep.is_alive())
+            finally:
+                release.set()
+            self.finish_sweep(server)
+
+    def test_page_answers_while_the_hourly_sweep_runs(self) -> None:
+        _ = self.snapshot("", "abc123", time.time())
+        entered, release = threading.Event(), threading.Event()
+
+        def held(_root: Path, _now: float, *, stopping: Callable[[], bool]) -> int:
+            self.assertFalse(stopping())
+            entered.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return 0
+
+        with self.serving() as server:
+            self.finish_sweep(server)
+            with patch.object(serve, "sweep_snapshots", side_effect=held):
+                try:
+                    server.next_sweep = 0.0
+                    # The accept loop makes this call, so its return lets the loop take the next request.
+                    serve.ReviewLinksServer.service_actions(server)
+                    self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                    self.assert_page_answers(server)
+                    assert server.snapshot_sweep is not None
+                    self.assertTrue(server.snapshot_sweep.is_alive())
+                finally:
+                    release.set()
+                self.finish_sweep(server)
+
+    def test_a_due_sweep_does_not_start_beside_a_running_sweep(self) -> None:
+        release = threading.Event()
+
+        def held(_root: Path, _now: float, *, stopping: Callable[[], bool]) -> int:
+            self.assertFalse(stopping())
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return 0
+
+        with patch.object(serve, "sweep_snapshots", side_effect=held) as sweep, self.serving() as server:
+            try:
+                running = server.snapshot_sweep
+                server.next_sweep = 0.0
+                serve.ReviewLinksServer.service_actions(server)
+                self.assertIs(server.snapshot_sweep, running)
+            finally:
+                release.set()
+            self.finish_sweep(server)
+            self.assertEqual(sweep.call_count, 1)
+            server.next_sweep = 0.0
+            serve.ReviewLinksServer.service_actions(server)
+            self.finish_sweep(server)
+            self.assertEqual(sweep.call_count, 2)
+
+    def old_change_image(self, identity: str) -> Path:
+        folder = self.root / image_store.CHANGE_FOLDER / identity
+        folder.mkdir(parents=True)
+        _ = (folder / "image.png").write_bytes(b"fixture image")
+        os.utime(folder, (1, 1))
+        return folder
+
+    def test_sweep_keeps_an_old_picture_that_a_save_links_during_the_read(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "change_image_unclaimed_days=10\n")
+        linked, unused = self.old_change_image("111111111111"), self.old_change_image("222222222222")
+        listing = self.root / "lists"
+        listing.mkdir()
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lock = self.root / ".change-image-references.lock"
+        read_claimed = serve.claimed_change_images
+        locks: list[file_lock.LockAvailability] = []
+
+        def read(stopping: Callable[[], bool]) -> set[str]:
+            locks.append(file_lock.probe_existing_exclusive(lock))
+            claimed = read_claimed(stopping)
+            if len(locks) == 1:
+                self.assertEqual(claimed, set())
+                _ = (listing / (change_review.PREFIX + "test.md")).write_text(
+                    f"## To review\n\n| # | {change_review.IMAGE} |\n| --- | --- |\n| C1 | {linked.name} |\n")
+            return claimed
+
+        with (patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state), "REVIEW_LINKS_ROOT": str(self.root),
+                                      "CHANGE_REVIEW_DIR": str(listing)}),
+              patch.object(serve, "claimed_change_images", side_effect=read)):
+            self.assertEqual(serve.sweep_change_images(self.root, time.time()), 1)
+        self.assertTrue(linked.is_dir())
+        self.assertFalse(unused.exists())
+        # A save waits only for the second read and the removal.
+        self.assertEqual(locks, [file_lock.LockAvailability.AVAILABLE, file_lock.LockAvailability.HELD])
+
+    def test_an_unreadable_list_keeps_the_pictures_and_snapshots_still_expire(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "change_image_unclaimed_days=10\n")
+        picture = self.old_change_image("111111111111")
+        expired = self.snapshot("", "abc123", 1)
+        unreadable = list_records.ListError("first line\nsecond line")
+        with (redirect_stderr(StringIO()) as errors,
+              patch.object(serve, "claimed_change_images", side_effect=unreadable)):
+            self.assertEqual(serve.sweep_snapshots(self.root, time.time()), 1)
+        self.assertTrue(picture.is_dir())
+        self.assertFalse(expired.exists())
+        self.assertEqual(errors.getvalue().splitlines(), ["review-links sweep: first line second line"])
+
+    def test_a_stop_ends_the_sweep_before_the_next_folder_of_a_session(self) -> None:
+        folders = [self.snapshot("session", name, 1) for name in ("first", "second", "third")]
+        removed = serve.sweep_snapshots(self.root, time.time(),
+                                        stopping=lambda: not all(folder.exists() for folder in folders))
+        self.assertEqual(removed, 1)
+        self.assertEqual(sum(folder.exists() for folder in folders), 2)
+
+    def test_a_failed_sweep_is_one_line_and_the_next_sweep_runs(self) -> None:
+        with (redirect_stderr(StringIO()) as errors,
+              patch.object(serve, "sweep_snapshots", side_effect=[ValueError("first line\nsecond line"), 0]) as sweep,
+              self.serving() as server):
+            self.finish_sweep(server)
+            server.next_sweep = 0.0
+            serve.ReviewLinksServer.service_actions(server)
+            self.finish_sweep(server)
+            self.assertEqual(sweep.call_count, 2)
+        self.assertEqual([line for line in errors.getvalue().splitlines() if line.startswith("review-links sweep:")],
+                         ["review-links sweep: first line second line"])
+
+    def test_close_ends_a_running_sweep_and_starts_no_other(self) -> None:
+        picture = self.old_change_image("111111111111")
+        entered, pause = threading.Event(), threading.Event()
+
+        def read_until_stop(stopping: Callable[[], bool]) -> set[str]:
+            entered.set()
+            while not stopping():
+                _ = pause.wait(0.01)
+            return set()
+
+        with (redirect_stderr(StringIO()) as errors,
+              patch.object(serve, "claimed_change_images", side_effect=read_until_stop)):
+            with self.serving() as server:
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+            ended = server.snapshot_sweep
+            assert ended is not None
+            self.assertFalse(ended.is_alive())
+            server.start_snapshot_sweep()
+            self.assertIs(server.snapshot_sweep, ended)
+        self.assertNotIn("Snapshot sweep", errors.getvalue())
+        self.assertTrue(picture.is_dir())
+
     def test_server_sweeps_on_startup_and_again_after_an_hour(self) -> None:
         now = 1_800_000_000.0
         expired_at_start = self.snapshot("session", "expired-at-start", now - 8 * 24 * 60 * 60)
@@ -4785,6 +4967,7 @@ class SnapshotSweepTests(unittest.TestCase):
             self.assertTrue(flat_later.exists())
             elapsed.return_value = 100.0 + 3600.0
             serve.ReviewLinksServer.service_actions(server)
+            self.finish_sweep(server)
             self.assertFalse(expires_later.exists())
             self.assertFalse(flat_later.exists())
 
@@ -5610,6 +5793,8 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.review_attempts = serve.ReviewSaveAttempts(root / "attempts")
         server.next_tailscale_check = 200.0
         server.next_sweep = 300.0
+        server.snapshot_sweep = None
+        server.studio_cache = cast(studio_cache.StudioPageCache, Mock(readers=Mock(start_order=StartOrder())))
         server.next_code_check = 400.0
         server.bound_address = "127.0.0.1"
         server.root = Path("unused")
@@ -5634,6 +5819,8 @@ class ReviewLinksConfigTests(unittest.TestCase):
             elapsed.return_value = 300.0
             server.service_actions()
             self.assertEqual(read.call_count, 2)
+            assert server.snapshot_sweep is not None
+            server.snapshot_sweep.join(TEST_HANG_GUARD_SECS)
             sweep.assert_called_once()
             self.assertEqual(server.next_sweep, 3900.0)
 
