@@ -13,7 +13,7 @@ import re
 import subprocess
 import tempfile
 import time
-from typing import BinaryIO, TypedDict, cast
+from typing import IO, BinaryIO, TypedDict, cast
 
 
 class ContentBlock(TypedDict, total=False):
@@ -338,7 +338,8 @@ def compressed_transcript_lines(path: Path, *, offset: int = 0) -> Generator[byt
                 from scripts.lib import operation_deadline
 
                 # Blocks skip the prefix at the speed of the decoder.
-                while offset and (block := decoder.stdout.read(min(offset, 1 << 20))):
+                output: IO[bytes] = decoder.stdout
+                while offset and (block := output.read(min(offset, 1 << 20))):
                     operation_deadline.check()
                     offset -= len(block)
             yield from decoder.stdout
