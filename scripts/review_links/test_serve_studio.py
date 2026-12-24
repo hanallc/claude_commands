@@ -233,6 +233,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertFalse(reviews.readers.review.active())
                     self.assertFalse(reader.active())
                 compare.reset_mock()
+                # The save woke the worker before its start. A second pass for that wake could end the next wait early.
+                reader.ready.clear()
                 studio.start()
                 self.assertTrue(passed.wait(1))
                 if row in ("start", "stopped", "replay", "uninitialized"):
