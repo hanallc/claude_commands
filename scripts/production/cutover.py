@@ -28,7 +28,7 @@ from scripts.mac_test import mac_transport
 from scripts.production import cutover_plan, list_records, list_settings, owner_work, record_store, staff, the_list
 from scripts.production.cutover_plan import ChangeReason, PlannedChange
 from scripts.production.list_records import ItemState, ListItem, UnassignedOwner
-from scripts.review_links import go_check, page_frame
+from scripts.review_links import go_check, page_frame, review_link
 
 _TOOL = "~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover.py"
 _STATUS = "~/.claude/scripts/lib/py ~/.claude/scripts/list_stop/list_stop.py status"
@@ -67,7 +67,11 @@ def check_pages(page: Callable[[str], bytes]) -> str:
 
 
 def _page(path: str) -> bytes:
-    host, port = go_check.server_address()
+    return _read_page(go_check.server_address(), path)
+
+
+def _read_page(address: tuple[str, int], path: str) -> bytes:
+    host, port = address
     connection = HTTPConnection(host, port, timeout=conf.read("review_links").whole("page_request_timeout_seconds"))
     try:
         connection.request("GET", path)
@@ -108,11 +112,13 @@ def _open_files() -> tuple[str, ...]:
 
 
 def local_facts(machine: str) -> MachineFacts:
+    """Read the server of this machine. The console address names the natedev server, also on the Mac."""
+    server = review_link.tailscale_ip(), conf.read("review_links").whole("server_port")
     checkout = _command("git", "-C", str(Path.home() / ".claude"), "rev-parse", "HEAD")
     deadline = _start_deadline()
     while True:
         try:
-            data = list_records.json_fields(cast(object, json.loads(_page("/console/loaded-revision"))))
+            data = list_records.json_fields(cast(object, json.loads(_read_page(server, "/console/loaded-revision"))))
             break
         except OSError:
             if time.monotonic() >= deadline:

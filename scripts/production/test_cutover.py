@@ -23,7 +23,7 @@ from scripts.production.list_records import ItemState, ItemType, WorkStep
 from scripts.production.list_settings import Model
 from scripts.production.staff_rows_test_support import RUNNER
 from scripts.production.test_the_list import MORTY
-from scripts.review_links import go_check, list_page, page_frame
+from scripts.review_links import go_check, list_page, page_frame, review_link
 
 REVISION = "1" * 40
 MOVED = "2" * 40
@@ -223,16 +223,19 @@ class CutoverTests(unittest.TestCase):
 
     def test_server_start_retries_unavailable_after_request_timeout(self) -> None:
         _ = write_config_fixture(self.fixture.list_config.with_name("list_copy.conf"), "server_start_seconds=90\n")
-        _ = write_config_fixture(self.fixture.list_config.with_name("review_links.conf"), "page_request_timeout_seconds=15\n")
+        _ = write_config_fixture(self.fixture.list_config.with_name("review_links.conf"), "page_request_timeout_seconds=15\nserver_port=8765\n")
         ready = json.dumps({"revision": REVISION, "started": STARTED}).encode()
         responses = [Mock(status=503, read=lambda: b"Starting"), Mock(status=200, read=lambda: ready)]
         connection = Mock(getresponse=Mock(side_effect=responses))
         clock = Mock(monotonic=Mock(side_effect=[0, 16]))
         with (patch.object(cutover, "_command", return_value=REVISION),
-              patch.object(go_check, "server_address", return_value=("localhost", 8765)),
-              patch.object(cutover, "HTTPConnection", return_value=connection), patch.object(cutover, "time", clock)):
+              patch.object(go_check, "server_address", return_value=("natedev", 8765)),
+              patch.object(review_link, "tailscale_ip", return_value="192.0.2.7"),
+              patch.object(cutover, "HTTPConnection", return_value=connection) as connect,
+              patch.object(cutover, "time", clock)):
             facts = cutover.local_facts("Mac")
         self.assertEqual((facts.loaded, facts.started), (REVISION, STARTED))
+        self.assertEqual([call.args for call in connect.call_args_list], [("192.0.2.7", 8765)] * 2)
 
     def test_failed_transition(self) -> None:
         write = admission.write
