@@ -5194,6 +5194,9 @@ def _workers_move_rows(record: staff.StaffSnapshot, family: str) -> tuple[staff.
 
     def worker_matches(row: staff.StaffRow) -> bool:
         owner = staff.resolve_owner(record, row.id)
+        if isinstance(owner, staff.OwnerFenced):
+            # A switch ended the old session, so the worker is in the group of each program until its move ends the switch.
+            return moves.has_open_family_switch(row.id)
         if isinstance(owner, (staff.StaffOwner, staff.OwnerStopped)):
             return (owner.owner if isinstance(owner, staff.OwnerStopped) else owner).family == family
         return isinstance(owner, staff.LegacyOwner) and (
@@ -5224,6 +5227,9 @@ def _preview_worker_moves(target: str, why: str) -> GroupMoveDryRun:
     for row in selection.selected:
         if base_kind(row.kind) != "worker":
             lines.append(f"{row.name} ({row.id}): would stop and resume the same conversation on {target}")
+            continue
+        if moves.has_open_family_switch(row.id):
+            lines.append(f"{row.name} ({row.id}): would end its open switch between Claude and Codex, then move to {target}")
             continue
         try:
             run = pane_moves.run_for_worker(row, record)
@@ -5407,7 +5413,8 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
                     pending = _read_pending_worker_moves()
                     if isinstance(pending, PendingWorkerMoves):
                         _complete_worker_move_requests(pending.requests, target,
-                                                       _codex_target_credit_block(target, datetime.now(timezone.utc)))
+                                                       _codex_target_credit_block(target, datetime.now(timezone.utc)),
+                                                       tuple(results.values()))
                         _workers_move_file().unlink()
                 break
     outcomes = tuple(results.values())
@@ -6663,8 +6670,25 @@ def _queue_worker_moves(
     atomic_file.write_text_atomic(_workers_move_file(), json.dumps(document) + "\n", new_file_mode=0o600)
 
 
+def unmoved_members(outcomes: Sequence[SessionMoveOutcome]) -> dict[str, str]:
+    """Name the members that a group move did not move, with the reason."""
+    from scripts.production import staff
+
+    members = {outcome.session_id: outcome.reason for outcome in outcomes
+               if isinstance(outcome, (stop_results.ResumePending, moves.MoveWaitingForRow))
+               or isinstance(outcome, SessionMoveRefused) and outcome.returncode != 0}
+    if not members:
+        return {}
+    try:
+        record = staff.local_snapshot()
+        return {record.qualified_name(row) if (row := record.by_member_reference(member)) else member: reason
+                for member, reason in members.items()}
+    except (OSError, ValueError, staff.StaffRefused, RecursionError):
+        return members
+
+
 def _complete_worker_move_requests(requests: tuple[str, ...], target: str,
-                                   block: TargetCanWork | CreditsOffTarget) -> None:
+                                   block: TargetCanWork | CreditsOffTarget, outcomes: Sequence[SessionMoveOutcome]) -> None:
     pending = _pending_workers_requests()
     home = str(_codex_account_home(target) if _label_is(target, "codex") else claude_account_dir(target))
     for identity in requests:
@@ -6676,7 +6700,12 @@ def _complete_worker_move_requests(requests: tuple[str, ...], target: str,
         if isinstance(block, CreditsOffTarget):
             moves.append_move(moves.FailedMove(**common, kind="failed", reason=block.reason))
         elif request["to"] == target:
-            moves.append_move(moves.ConfirmedMove(**common, kind="confirmed", home=home))
+            confirmed = moves.ConfirmedMove(**common, kind="confirmed", home=home)
+            # An unconfirmed worker already runs on the target account.
+            if unmoved := unmoved_members([outcome for outcome in outcomes if not (
+                    isinstance(outcome, SessionMoveRefused) and outcome.reason in UnconfirmedMove)]):
+                confirmed["unmoved"] = unmoved
+            moves.append_move(confirmed)
         else:
             moves.append_move(moves.FailedMove(**common, kind="failed", reason=f"superseded by {target}"))
 
@@ -11531,6 +11560,11 @@ def _workers_status_lines(now: datetime, selected: CodexWorkersAccount, continua
     return lines
 
 
+def _unmoved_text(confirmed: moves.ConfirmedMove) -> str:
+    unmoved = confirmed.get("unmoved")
+    return "; not moved: " + "; ".join(f"{name} ({reason})" for name, reason in unmoved.items()) if unmoved else ""
+
+
 def _move_status_lines(entries: list[moves.MoveEntry], zone: tzinfo, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     account_config = read_account_settings(account_config)
     lines: list[str] = []
@@ -11544,13 +11578,13 @@ def _move_status_lines(entries: list[moves.MoveEntry], zone: tzinfo, *, account_
                     continue
                 if outcome["kind"] == "confirmed":
                     worker = outcome.get("worker", entry["subject"])
-                    outcomes.append(f"confirmed {worker} on {outcome.get('home', outcome.get('config_dir', ''))}")
+                    outcomes.append(f"confirmed {worker} on {outcome.get('home', outcome.get('config_dir', ''))}" + _unmoved_text(outcome))
                 elif outcome["kind"] == "failed":
                     outcomes.append("failed: " + outcome["reason"])
             cause = f" ({entry.get('cause', 'refusal')})"
             detail = f"requested {entry['from']} → {entry['to']}: {entry['why']}{cause} — " + ("; ".join(outcomes) or "pending")
         elif entry["kind"] == "confirmed":
-            detail = f"confirmed {entry.get('worker', entry['subject'])}: {entry.get('home', entry.get('config_dir', ''))}"
+            detail = f"confirmed {entry.get('worker', entry['subject'])}: {entry.get('home', entry.get('config_dir', ''))}" + _unmoved_text(entry)
         elif entry["kind"] == "failed":
             detail = "failed: " + entry["reason"]
         elif entry["kind"] == "waited":

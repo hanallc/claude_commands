@@ -19,6 +19,7 @@ from scripts.lib.resume_message import AccountMove, BusyPass, NO_ACCOUNT_MOVE, N
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
 from scripts.message import session_records
 from scripts.production import development_roles, session_staff, staff, worker_admission
+from scripts.whoami import note_file
 from scripts.agents import detached_runs, restart, stop_resume, stop_results
 
 WorkerStartFailure = (worker_panes.IncompleteStart | worker_panes.AdmissionRefused | worker_panes.UnpublishedWorker
@@ -465,7 +466,7 @@ def _admit_worker_move(needed: WorkerMoveNeedsAdmission, claim_renewals: ExitSta
         claims = moves.replacement_member_move_claims(member)
     previous = claims.admitted
     if isinstance(previous, moves.MemberMoveClaim) and previous.request.driver is moves.ProfileFamilyMove.SWITCH:
-        return moves.NoAdmittedMemberMove.NONE
+        raise ValueError(stop_resume.open_move_refusal(move.row, previous.request))
     try:
         revision = moves.member_move_revision(move.account_role, member=member, target=move.target,
                                               test_member=test_member)
@@ -602,6 +603,31 @@ def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, w
         return _move_worker(move, claim_renewals)
 
 
+def _settle_switch(move: WorkerMove, hold: worker_panes.WorkerLockHold) -> WorkerMove | SessionMoveOutcome:
+    """End an open change between Claude and Codex, then move the worker as it is now."""
+    record = staff.authority_snapshot()
+    row = record.by_id(move.row.id)
+    if row is None:
+        return accounts.SessionMoveRefused(move.row.id, "the worker row is unavailable")
+    try:
+        settled = stop_resume.settle_worker_switch(row, record, hold, move.target)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return accounts.SessionMoveRefused(row.id, " ".join(str(error).splitlines()))
+    record = staff.authority_snapshot()
+    row = record.by_id(move.row.id)
+    if row is None:
+        return accounts.SessionMoveRefused(move.row.id, "the worker row is unavailable")
+    family = session_staff.worker_family(record, row.id)
+    target = note_file.parse_account_label(move.target)
+    if isinstance(target, note_file.NumberedAccountLabel) and family != target.tool:
+        # The worker now runs the other program, so the target of this move is not for it.
+        if isinstance(settled, stop_results.ClaudeUp):
+            return replace(settled, session_id=row.id)
+        reason = settled.reason if isinstance(settled, stop_results.ResumeFailed) else settled.value
+        return accounts.SessionMoveRefused(row.id, f"{row.name} runs {family}: {reason}")
+    return replace(move, row=row, family=family)
+
+
 def _move_worker(move: WorkerMove, claim_renewals: ExitStack) -> SessionMoveOutcome:
     row = move.row
     name = staff.WorkerName.parse(row.name)
@@ -614,6 +640,11 @@ def _move_worker(move: WorkerMove, claim_renewals: ExitStack) -> SessionMoveOutc
     with worker_panes.worker_lock(move.parent, name) as hold:
         if isinstance(hold, worker_panes.Kept):
             return accounts.SessionMoveRefused(row.id, hold.blocker)
+        if moves.has_open_family_switch(row.id):
+            settled = _settle_switch(move, hold)
+            if not isinstance(settled, WorkerMove):
+                return settled
+            move = settled
         result = _move_locked(move, hold, claim_renewals)
     if not isinstance(result, WorkerMoveNeedsAdmission):
         return (_finish_worker_authority(move, result) if not isinstance(result, WorkerMoveNeedsRollback)

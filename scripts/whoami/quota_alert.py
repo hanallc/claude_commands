@@ -45,7 +45,7 @@ from scripts.production import codex_hard_stop, development_roles, duty_alert
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.message import send_result, send_budget, session_send
-from scripts.agents import remote, stop_results
+from scripts.agents import remote
 from scripts.whoami import note_file, token_expiry
 
 from scripts.lib import conf, file_lock, models_registry, registry_rows  # noqa: E402
@@ -1637,23 +1637,6 @@ def _claude_workers_failure(request: moves.RequestedMove, reason: str, *, retire
     return failure
 
 
-def _unmoved_claude_workers(outcomes: Sequence[accounts.SessionMoveOutcome]) -> list[str]:
-    from scripts.accounts import accounts
-    from scripts.production import staff
-
-    members = [outcome.session_id for outcome in outcomes
-               if isinstance(outcome, (stop_results.ResumePending, moves.MoveWaitingForRow))
-               or isinstance(outcome, accounts.SessionMoveRefused) and outcome.returncode != 0]
-    if not members:
-        return []
-    try:
-        record = staff.local_snapshot()
-        return [record.qualified_name(row) if (row := record.by_member_reference(member)) else member
-                for member in members]
-    except (OSError, ValueError, staff.StaffRefused, RecursionError):
-        return members
-
-
 class QueuedClaudeWorkersMoveFailed(ValueError):
     """The move recorded its failure and attempted the blocked notice."""
 
@@ -1691,7 +1674,7 @@ def _complete_claude_workers_move(*, superseded_by: str = "",
             if isinstance(result, accounts.MoveRefused):
                 raise accounts.AccountsError(result.reason)
             if isinstance(result, accounts.GroupMoveStartFailed):
-                pending["unmoved_workers"] = _unmoved_claude_workers(result.outcomes)
+                pending["unmoved_workers"] = list(accounts.unmoved_members(result.outcomes))
                 raise accounts.AccountsError(result.stderr or "Claude workers could not move")
         except Exception as error:
             _ = pending.setdefault("unmoved_workers", [])

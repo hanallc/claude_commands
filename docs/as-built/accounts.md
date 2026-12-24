@@ -590,6 +590,17 @@ The runner reads the selected Codex role before each move.
 Before completion, it checks the role and selects workers again.
 It moves newly eligible workers and repeats moves that used a different target.
 A Codex worker move skips a target that may not spend credits and whose stored reading has no included usage left. The worker stays, its row records the reason, and the group request fails with the same reason.
+An account move ends an open switch between Claude and Codex before it moves the worker (`stop_resume.settle_worker_switch`):
+
+- It clears a switch that did not fence the worker. The saved request stays, so a repeat of the `set-model` command still changes the program.
+- It finishes each later step from the switch journal. A destination that already started needs no capacity check.
+- It starts a destination that did not start yet on the target of the account move, when both use the same program.
+- A worker that ends on the other program stays on the account of the switch, and its move is complete.
+- After a rollback, the old session moves to the target.
+
+A group move also selects a worker whose old session ended, because its row names no program until the switch ends.
+The move refuses when another process runs the switch, the worker is paused, the request is not saved, or a step fails. The refusal names the command and the reason.
+The group record stays confirmed and saves each member that did not move, with its reason, in `unmoved`. `accounts.py --detail` prints them as `not moved: <name> (<reason>)`.
 Both direct preview and execution refuse a Codex target that differs from the workers role.
 The refusal says `workers role is <role>; run accounts.py swap workers <codexN> to select it`.
 The swap preview shares the worker preview helper and can show a new target without changing the role.

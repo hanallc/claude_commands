@@ -17,16 +17,17 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, role_map, test_accounts
-from scripts.agents import detached_runs, member_launch, set_model, stop_results, stop_resume, worker_switch
+from scripts.agents import detached_runs, member_launch, restart, set_model, stop_results, stop_resume, worker_switch
 from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
-from scripts.herdr import herdr, pane_reader, pass_notices, turn_end, worker_panes
+from scripts.herdr import herdr, herdr_types, pane_reader, pass_notices, turn_end, worker_panes
 from scripts.lib import models_registry
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import switch_queue
 from scripts.production import staff, worker, worker_admission
+from scripts.whoami import note_file
 
 
 class WorkerSwitchCommandTests(unittest.TestCase):
@@ -104,14 +105,17 @@ class WorkerSwitchCommandTests(unittest.TestCase):
 
         def launch(name: str, destination: herdr.ProfileSwitchPaneLaunch, prepared: herdr.PreparedAgentEnvironment,
                    kind: str, arguments: list[str], opening: herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
-                   client: herdr.Herdr, agent_name: str | herdr.AgentNameSource,
-                   configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
-            self.assertIs(client, world)
-            prepared = replace(prepared, env={**prepared.env, "HERDR_PANE_ID": destination.pane, "HERDR_SESSION": client.session})
+                   agent_name: str | herdr.AgentNameSource, configured: member_launch.ConfiguredLaunch,
+                   client: herdr.Herdr | None = None) -> herdr.AgentLaunched:
+            self.assertIn(client, (world, None))
+            prepared = replace(prepared, env={**prepared.env, "HERDR_PANE_ID": destination.pane, "HERDR_SESSION": world.session})
             started = world.launch(name, destination, prepared, kind, arguments, opening, timeout_ms, agent=agent,
                                    agent_name=agent_name, configured=configured)
             pid, _, _ = world.foreground[started.pane]
             process = world.processes[pid]
+            # A new Codex session has no ID in its arguments. The fixture reads the account of a process from them.
+            family, saved, environment = world.requests[-1]
+            world.requests[-1] = (family, [*saved, process.identity.id], environment)
             world.locations[started.pane]["agent_session"] = {"value": process.identity.id}
             world.processes[pid] = replace(process, identity=pane_reader.PaneSessionReport(process.identity.id))
             return started
@@ -193,6 +197,125 @@ class WorkerSwitchCommandTests(unittest.TestCase):
 
     def task(self, row: staff.StaffRow) -> dict[str, object]:
         return dict(worker_panes.worker_pass(row, self.fixture.run_dir))
+
+    @contextmanager
+    def empty_account(self, empty: str) -> Generator[None]:
+        def block(label: str, _now: datetime) -> accounts.TargetCanWork | accounts.CreditsOffTarget:
+            return accounts.CreditsOffTarget("Fixture quota is gone.") if label == empty else accounts.TargetCanWork()
+
+        with patch.object(accounts, "_codex_target_credit_block", side_effect=block):
+            yield
+
+    def stop_switch(self, row: staff.StaffRow, family: staff.NativeFamily, at: str, request: str = "stopped") -> None:
+        """Leave the change to this program open at one step."""
+        target = self.fixture.world if at == "prompt" else staff if at == "fence_switch_owner" else stop_resume
+        with patch.object(target, at, side_effect=herdr_types.HerdrFailure("fixture", "Fixture stop.")):
+            result = self.move(row, family, request)
+        self.assertEqual(result.report.get("status"), "pending", result.report)
+        self.assertTrue(moves.has_open_family_switch(row.id))
+
+    def check_group_move(self, row: staff.StaffRow, account: str, launches: int) -> accounts.SessionMoveOutcome:
+        """Move the Codex group to codex2 and prove where the worker runs with its one open task."""
+        before = len(self.fixture.world.requests)
+        result = self.fixture.move("codex2", why="Fixture move.")
+        outcome, = (item for item in result.outcomes if item.session_id == row.id)
+        self.assertIsInstance(outcome, stop_results.ClaudeUp, result.stderr)
+        self.assertEqual(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
+        current = self.current(row)
+        self.assertEqual(current.home, staff.SessionHome(self.fixture.account_home(account)))
+        self.assertEqual(len(self.fixture.world.requests) - before, launches)
+        passed = self.task(current)
+        self.assertEqual((passed["instance_id"], passed["status"]), (f"dispatch-{row.name}", "active"))
+        return outcome
+
+    def test_a_group_move_finishes_a_switch_whose_account_is_empty_and_moves_the_worker(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            self.stop_switch(source, "codex", "prompt")
+            line = progress_history.dispatch_delivery(worker_panes.worker_pass(self.current(source), self.fixture.run_dir)).line
+            with self.empty_account("codex1"):
+                _ = self.check_group_move(source, "codex2", 1)
+        self.assertEqual([prompt.count(line) for prompt in self.prompts], [1, 0], self.prompts)
+
+    def test_a_group_move_finishes_a_switch_to_claude_whose_old_session_ended(self) -> None:
+        source = self.worker("codex")
+        with self.connected(source):
+            self.stop_switch(source, "claude", "_reserve_profile_destination")
+            preview = accounts.move_workers("codex1", dry_run=True)
+            assert isinstance(preview, accounts.GroupMoveDryRun)
+            self.assertIn("would end its open switch between Claude and Codex", "\n".join(preview.lines))
+            outcome = self.check_group_move(source, "claude2", 1)
+        assert isinstance(outcome, stop_results.ClaudeUp)
+        self.assertEqual((outcome.account, models_registry.member_family(self.current(source))), ("claude2", "claude"))
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_an_account_move_starts_a_stopped_switch_on_its_own_target(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source), self.empty_account("codex1"):
+            with self.empty_account(""):
+                self.stop_switch(source, "codex", "_reserve_profile_destination")
+            _ = self.check_group_move(source, "codex2", 1)
+        self.assertEqual(len(self.prompts), 1)
+        self.assertNotIsInstance(moves.member_pin(source.id, "workers", test_member=False), note_file.NumberedAccountLabel)
+
+    def test_a_switch_with_a_new_account_names_the_move_that_finishes_it(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            self.stop_switch(source, "codex", "_reserve_profile_destination")
+            with patch.object(stop_resume, "_reserve_profile_destination", side_effect=OSError("Fixture stop.")):
+                result = self.fixture.move("codex2")
+            command = f"To finish it, run `agents move {source.name} codex2`."
+            self.assertIn(command, result.stderr)
+            self.assertIn(command, str(self.move(source, "codex", "stopped").report))
+            _ = self.check_group_move(source, "codex2", 1)
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_an_account_move_clears_a_switch_that_did_not_change_the_worker(self) -> None:
+        source = self.worker("codex")
+        with self.connected(source):
+            self.stop_switch(source, "claude", "fence_switch_owner")
+            _ = self.check_group_move(source, "codex2", 1)
+            self.assertEqual(self.current(source).current_session, source.current_session)
+            self.assertEqual(self.move(source, "claude", "stopped").report.get("status"), "confirmed")
+        self.assertEqual(models_registry.member_family(self.current(source)), "claude")
+
+    def test_an_account_move_continues_after_the_switch_gives_the_old_session_back(self) -> None:
+        source = self.worker("codex")
+        with self.connected(source):
+            self.stop_switch(source, "claude", "_reserve_profile_destination")
+            with patch.object(restart, "start_profile_destination", side_effect=self.refuse_first_start()):
+                _ = self.check_group_move(source, "codex2", 2)
+        self.assertEqual(self.current(source).current_session, source.current_session)
+
+    @staticmethod
+    def refuse_first_start() -> Callable[..., object]:
+        start = cast(Callable[..., object], restart.start_profile_destination)
+        refused: list[bool] = []
+
+        def run(*arguments: object, **options: object) -> object:
+            if not refused:
+                refused.append(True)
+                raise restart.ProfileDestinationNotStarted("Fixture agent did not start.")
+            return start(*arguments, **options)
+        return run
+
+    def test_an_account_move_refuses_a_running_or_paused_switch(self) -> None:
+        source = self.worker("codex")
+        with self.connected(source):
+            self.stop_switch(source, "claude", "_reserve_profile_destination")
+            claims = moves.read_member_move_claims(source.id)
+            launches = len(self.fixture.world.requests)
+            saved, = moves.profile_submissions()
+            with moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview):
+                running = self.fixture.move("codex2")
+            _ = staff.set_hold(source.id, staff.Paused("now", "user", "Fixture pause."))
+            paused = self.fixture.move("codex2")
+        for result, command, reason in ((running, "set-model worker", "the profile move request is in progress"),
+                                        (paused, f"resume {source.name}`", "the worker is paused")):
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f"To finish it, run `agents {command}", result.stderr)
+            self.assertIn(f"The account move could not finish it: {reason}", result.stderr)
+        self.assertEqual((moves.read_member_move_claims(source.id), len(self.fixture.world.requests)), (claims, launches))
 
     def test_the_done_of_the_new_session_counts_once(self) -> None:
         source = self.worker("claude")
