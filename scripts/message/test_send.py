@@ -63,7 +63,7 @@ from scripts.message.roster import roster as read_roster
 from scripts.message.codex_daemon import client_attached
 from scripts.message import sessions
 from scripts.accounts import accounts, role_map
-from scripts.agents import remote, shutdown, worker_lifecycle
+from scripts.agents import remote, shutdown, worker_lifecycle, unit_retirement
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.accounts.home_test_support import scratch_accounts_config
@@ -1008,7 +1008,7 @@ class SendTests(SendFixture):
         assert started is not None
         _ = parent_record.write_text(json.dumps({**record, "pid": other_pid, "procStart": started}))
         token = "fixture-retirement"
-        journal = shutdown.retirement_journal(row)
+        journal = unit_retirement.retirement_journal(row)
         journal.parent.mkdir(parents=True, exist_ok=True)
         _ = journal.write_text(json.dumps({"completed_row": row.to_json(), "cleanup_token": token,
             "session": row.current_session, "worktree": str(worktree), "checkout": str(worktree),
