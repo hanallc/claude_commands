@@ -6620,6 +6620,37 @@ exec "{git}" "$@"
         self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["checkpoint"], checkpoint)
         self.assertEqual({judgment.commit for judgment in ledger.latest_ticket_judgments("1")}, {checkpoint})
 
+    def test_checkpoint_keeps_other_writers_out_of_only_its_last_attempt(self) -> None:
+        read_rules = rules.load_rules
+        seed, checkpoint, load = self.judge_while_loading_rules(0)
+        configuration = self.root / "config/style_ledger.conf"
+        with mock.patch.dict(os.environ, config_environment(configuration.parent)):
+            for limit, expected in ((3, [True, True, False]), (2, [True, False])):
+                with self.subTest(limit=limit):
+                    _ = write_config_fixture(configuration, f"# whole: 1..\nwrite.lock_attempts={limit}\n")
+                    database = self.root / f"attempts-{limit}.sqlite"
+                    with closing(sqlite3.connect(seed.database)) as source, closing(sqlite3.connect(database)) as copy:
+                        source.backup(copy)
+                    writes: list[bool] = []
+
+                    def load_beside_writer(repo: Path | None, *, catalog: dict[str, object] | None = None
+                                           ) -> tuple[rules.Rule, ...]:
+                        with closing(sqlite3.connect(database, timeout=0)) as peer:
+                            try:
+                                with peer:
+                                    _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
+                                writes.append(True)
+                            except sqlite3.OperationalError as error:
+                                self.assertEqual(str(error), "database is locked")
+                                writes.append(False)
+                        return read_rules(repo, catalog=catalog)
+
+                    load.side_effect = load_beside_writer
+                    with closing(style_ledger.Ledger(self.repo, database)) as ledger:
+                        ledger.ticket_checkpoint("1", checkpoint)
+                        self.assertEqual(writes, expected)
+                        self.assertEqual(ledger.ticket_get("1")["checkpoint"], checkpoint)
+
     def test_checkpoint_refuses_when_the_write_attempt_limit_is_unusable(self) -> None:
         ledger, checkpoint, load = self.judge_while_loading_rules(0)
         configuration = self.root / "config/style_ledger.conf"

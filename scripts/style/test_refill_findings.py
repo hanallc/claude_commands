@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 import unittest
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, closing
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import cast, final
 from unittest import mock
 
 from scripts.style import style_reader
 from scripts.style import style_ledger, style_plan
 from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
-from scripts.style.refill_findings import encode_proof
+from scripts.style.refill_facts import RefillFacts, RefillWriteBatch
+from scripts.style.refill_findings import FindingFootprint, FindingResults, encode_proof
 
 
 @final
@@ -102,6 +106,86 @@ class FindingResultsTests(LedgerTestCase):
                 _ = edits.of(alternate)
                 self.assertEqual(reads.call_count, calls)
                 calculation.assert_not_called()
+
+    def test_one_publication_commits_many_findings_together_or_stores_no_row(self) -> None:
+        ledger = self.ledger()
+        connection = cast(sqlite3.Connection, getattr(ledger, "_connection"))
+        publication = cast(Callable[[], AbstractContextManager[None]], getattr(ledger, "_refill_publication"))
+        batch_results = cast(Callable[[], FindingResults], getattr(ledger, "_finding_results"))
+        findings = ("finding-1", "finding-2", "finding-3")
+
+        def store_findings() -> None:
+            results = batch_results()
+            versions = results.facts.source_versions()
+            results.publish_group("group:shared", ("object-1",))
+            for finding in findings:
+                results.store(finding, "footprint:test", (), FindingFootprint((PARENT_FILE,), ()), versions, (), (), ())
+
+        def stored_rows() -> list[str]:
+            with closing(sqlite3.connect(ledger.database)) as reader:
+                rows = cast(list[tuple[str]], reader.execute(
+                    "SELECT finding_id FROM refill_findings UNION ALL "
+                    + "SELECT result FROM refill_inputs WHERE input_kind='object_group' ORDER BY 1").fetchall())
+            return [row for (row,) in rows]
+
+        transactions: list[str] = []
+
+        def trace(statement: str) -> None:
+            if statement.startswith(("BEGIN", "COMMIT", "ROLLBACK")):
+                transactions.append(statement)
+
+        connection.set_trace_callback(trace)
+        self.addCleanup(connection.set_trace_callback, None)
+        with self.assertRaisesRegex(style_ledger.LedgerError, "proof refused"), publication():
+            store_findings()
+            raise style_ledger.LedgerError("proof refused")
+        self.assertEqual(stored_rows(), [])
+        self.assertEqual(transactions, [])
+        # The refused publication stored no object group, so the next publication stores it.
+        with publication():
+            store_findings()
+            self.assertEqual(stored_rows(), [])
+        self.assertEqual(stored_rows(), ['["object-1"]', "finding-1", "finding-2", "finding-3"])
+        self.assertEqual(transactions, ["BEGIN IMMEDIATE", "COMMIT"])
+
+    def test_a_publication_waits_for_another_refill_writer_before_it_reads_source_versions(self) -> None:
+        ledger = self.ledger()
+        connection = cast(sqlite3.Connection, getattr(ledger, "_connection"))
+        writer_ready, publication_started = Event(), Event()
+
+        def write_refill() -> None:
+            with closing(sqlite3.connect(ledger.database)) as writer, writer:
+                _ = writer.execute("BEGIN IMMEDIATE")
+                _ = writer.execute("UPDATE refill_tables SET version=41 WHERE source_table='held_findings'")
+                writer_ready.set()
+                _ = publication_started.wait(timeout=5)
+                # Keep the write lock while the publication asks for it.
+                time.sleep(0.05)
+
+        def release_writer(statement: str) -> None:
+            if statement == "BEGIN IMMEDIATE":
+                publication_started.set()
+
+        batch = RefillWriteBatch()
+        facts = RefillFacts(connection, "store", "catalog", writes=batch)
+        versions: list[int] = []
+        facts.publish(lambda: versions.append(dict(facts.source_versions())["held_findings"]))
+        facts.publish_input("object_group", "group:waited", 1, '["object-1"]')
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            writer = workers.submit(write_refill)
+            try:
+                self.assertTrue(writer_ready.wait(timeout=5))
+                connection.set_trace_callback(release_writer)
+                batch.flush(facts)
+            finally:
+                connection.set_trace_callback(None)
+                publication_started.set()
+                writer.result()
+        # The first read of the publication sees the commit of the other writer.
+        self.assertEqual(versions, [41])
+        with closing(sqlite3.connect(ledger.database)) as reader:
+            self.assertEqual(reader.execute("SELECT result FROM refill_inputs WHERE object_store='store'").fetchall(),
+                             [('["object-1"]',)])
 
     def test_footprint_searches_store_each_domain_once(self) -> None:
         ledger, _, finding = self.site_fixture(source="fn work() {}\n", line=1, before="work")

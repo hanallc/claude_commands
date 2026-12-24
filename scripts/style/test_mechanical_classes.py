@@ -15,6 +15,7 @@ from unittest import mock
 
 from scripts.style import mechanical_classes
 from scripts.style import style_footprint, style_plan, style_reader
+from scripts.style.approved_renames import BindingRename
 from scripts.style.style_plan_test_support import private_class_catalog
 
 DOC = Path(__file__).resolve().parents[2] / "docs/style_production.md"
@@ -179,6 +180,29 @@ class MechanicalProofTests(unittest.TestCase):
         finding = style_footprint.Finding(style_footprint.WholeDiff(),
                                           style_footprint.changes_between(self.repo, self.base, snapshot))
         return proven, style_footprint.judge(finding, style_footprint.RevisionTree(self.repo, self.base))
+
+    def test_a_binding_row_needs_an_approved_pair_and_the_binding_rule(self) -> None:
+        source = "fn f() {\n    let old = 1;\n    consume(old);\n}\n"
+        for path in ("src/lib.rs", "src/other.rs"):
+            self.write(path, source)
+        self.base = self.commit()
+        for path in ("src/lib.rs", "src/other.rs"):
+            self.write(path, source.replace("old", "fresh"))
+        snapshot = self.commit()
+        _ = self.git("reset", "-q", "--soft", self.base)
+        approved = {"src/lib.rs": (BindingRename(2, "    let old = 1;", "old", "fresh"),)}
+        row = {"kind": "binding_rename", "path": "src/lib.rs", "explained": True, "applied": 1}
+        for rule, bindings, expected in (
+            ("prefer-type-named-fields-and-bindings", approved, [row]),
+            ("prefer-type-named-fields-and-bindings", {}, []),
+            ("module-structure", approved, []),
+            ("a-rule-of-no-class", approved, []),
+        ):
+            with self.subTest(rule=rule, approved=sorted(bindings)):
+                evidence = style_plan._mechanical_evidence(  # pyright: ignore[reportPrivateUsage]
+                    self.repo, snapshot, frozenset({rule}), bindings)
+                changes = cast(list[dict[str, object]], evidence["changes"])
+                self.assertEqual([change for change in changes if change["kind"] == "binding_rename"], expected)
 
     def test_a_stale_lint_name_removal_is_applied(self) -> None:
         removed = TESTS.replace("clippy::panic, ", "")
