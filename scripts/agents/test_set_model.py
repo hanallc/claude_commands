@@ -2356,6 +2356,8 @@ unit.director=flex
             text = report.get("reason", "")
             self.assertEqual((code, text), (1, "the member paused during the switch. To finish the move, "
                                                + f"run `agents resume {world.member.name}`."))
+            [member] = report.get("members", [])
+            self.assertEqual(member.get("short_reason"), "The session paused during the move. Resume it to finish.")
             options = shutdown._parse_command(shlex.split(text.split("`")[1])[1:])  # pyright: ignore[reportPrivateUsage]
             self.assertEqual(options.command, "resume")
 
@@ -3102,6 +3104,7 @@ unit.director=flex
                 outcomes = {item["owner"]: item for item in pending.report.get("members", [])}
                 self.assertEqual([outcomes[row.id]["status"] for row in workers], ["confirmed", "confirmed", "pending"])
                 self.assertIn("is still open. To finish it, run `agents ", outcomes[workers[2].id]["reason"])
+                self.assertRegex(outcomes[workers[2].id].get("short_reason", ""), r"^An earlier move to \w+ is not complete\.$")
                 self.assertEqual(imports, [row.id for row in workers[:2]])
                 self.assertEqual(resumed, imports)
                 finish.assert_not_called()

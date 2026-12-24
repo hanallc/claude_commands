@@ -5073,6 +5073,23 @@ def move_result_line(result: SessionMoveOutcome) -> str:
     return stop_results.claude_up_line(result)
 
 
+def move_result_short_reason(result: SessionMoveOutcome) -> str:
+    """Tell the row of the session why its move waits. The line of the result also has the session ID and the command."""
+    if isinstance(result, SessionMoveRefused):
+        return result.reason
+    if isinstance(result, stop_results.ResumePending):
+        return f"The session stopped and waits to start on {result.account}."
+    if isinstance(result, moves.MoveInProgress):
+        return f"A move to {result.account} already runs."
+    if isinstance(result, moves.MoveWaitingForRow):
+        return "Another operation uses this session now."
+    if isinstance(result, stop_results.MoveHandedOff):
+        return "The move runs now."
+    if isinstance(result, SessionIdlePaneClosed):
+        return "The next task starts the session."
+    return f"The session runs on {result.account}."
+
+
 @dataclass(frozen=True)
 class MoveStarted:
     session_id: str

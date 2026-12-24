@@ -6,6 +6,7 @@ import time
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
 from uuid import uuid4
 
@@ -571,17 +572,32 @@ def program_changes_at_next_task(row: staff.StaffRow, record: staff.StaffSnapsho
     return not open_move_blocks(row, program_change=True) and worker_switch.saves_setting_only(row, record)
 
 
-def changes_at_next_task(row: staff.StaffRow, record: staff.StaffSnapshot, member: moves.ProfileMemberResult, account: str) -> bool:
+class ChangeStart(StrEnum):
+    """When a saved change starts on a session."""
+
+    NOW = "now"
+    NEXT_TASK = "next task"
+    NOT_KNOWN = "not known"
+
+
+def change_start(row: staff.StaffRow, record: staff.StaffSnapshot, member: moves.ProfileMemberResult, account: str) -> ChangeStart:
     """A worker with no open task takes a model or effort change at once in its open pane. Its other changes wait."""
-    if member["actual_profile"]["family"] != member["profile"]["family"]:
-        return program_changes_at_next_task(row, record)
+    program_change = member["actual_profile"]["family"] != member["profile"]["family"]
+    account_change = bool(account) and account != member.get("actual_account")
+    if (program_change or account_change) and open_move_blocks(row, program_change=program_change):
+        return ChangeStart.NOT_KNOWN
     if not worker_switch.saves_setting_only(row, record):
-        return False
+        return ChangeStart.NOW
+    if program_change:
+        return ChangeStart.NEXT_TASK
     run = run_for_worker(row, record)
-    if account and account != member.get("actual_account"):
-        return isinstance(preview_worker(row, record, account, "account move by hand", run), accounts.IdleWorkerPaneClose)
-    move = _worker_move(row, record, account, "model change by hand", run)
-    return isinstance(move, WorkerMove) and isinstance(_observe(move), (worker_panes.ClosedWorker, worker_panes.StoppedWorker))
+    if account_change:
+        waits = isinstance(preview_worker(row, record, account, "account move by hand", run), accounts.IdleWorkerPaneClose)
+    else:
+        move = _worker_move(row, record, account, "model change by hand", run)
+        waits = (isinstance(move, WorkerMove)
+                 and isinstance(_observe(move), (worker_panes.ClosedWorker, worker_panes.StoppedWorker)))
+    return ChangeStart.NEXT_TASK if waits else ChangeStart.NOW
 
 
 def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
