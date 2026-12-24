@@ -113,14 +113,15 @@ def _open_files() -> tuple[str, ...]:
 
 def local_facts(machine: str) -> MachineFacts:
     """Read the server of this machine. The console address names the natedev server, also on the Mac."""
-    server = review_link.tailscale_ip(), conf.read("review_links").whole("server_port")
+    port = conf.read("review_links").whole("server_port")
     checkout = _command("git", "-C", str(Path.home() / ".claude"), "rev-parse", "HEAD")
     deadline = _start_deadline()
     while True:
         try:
+            server = review_link.tailscale_ip(), port
             data = list_records.json_fields(cast(object, json.loads(_read_page(server, "/console/loaded-revision"))))
             break
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.2)

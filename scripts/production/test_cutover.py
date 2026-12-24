@@ -237,6 +237,30 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual((facts.loaded, facts.started), (REVISION, STARTED))
         self.assertEqual([call.args for call in connect.call_args_list], [("192.0.2.7", 8765)] * 2)
 
+    def test_server_address_failure_retries_until_the_deadline(self) -> None:
+        _ = write_config_fixture(self.fixture.list_config.with_name("list_copy.conf"), "server_start_seconds=90\n")
+        _ = write_config_fixture(self.fixture.list_config.with_name("review_links.conf"), "page_request_timeout_seconds=15\nserver_port=8765\n")
+        ready = json.dumps({"revision": REVISION, "started": STARTED}).encode()
+        connection = Mock(getresponse=Mock(return_value=Mock(status=200, read=lambda: ready)))
+        failure = subprocess.TimeoutExpired("tailscale", 5)
+        with (self.subTest(failure="short"),
+              patch.object(cutover, "_command", return_value=REVISION),
+              patch.object(review_link, "tailscale_ip", side_effect=[failure, "192.0.2.7"]),
+              patch.object(cutover, "HTTPConnection", return_value=connection) as connect,
+              patch.object(cutover, "time", Mock(monotonic=Mock(side_effect=[0, 16])))):
+            facts = cutover.local_facts("Mac")
+            self.assertEqual((facts.loaded, facts.started), (REVISION, STARTED))
+            self.assertEqual([call.args for call in connect.call_args_list], [("192.0.2.7", 8765)])
+        with (self.subTest(failure="lasting"),
+              patch.object(cutover, "_command", return_value=REVISION),
+              patch.object(review_link, "tailscale_ip", side_effect=failure) as address,
+              patch.object(cutover, "HTTPConnection", return_value=connection) as connect,
+              patch.object(cutover, "time", Mock(monotonic=Mock(side_effect=[0, 16, 90])))):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _ = cutover.local_facts("Mac")
+            self.assertEqual(address.call_count, 2)
+            connect.assert_not_called()
+
     def test_failed_transition(self) -> None:
         write = admission.write
         for state in (StopState.STOPPED, StopState.BACKED_UP, StopState.CHANGING, StopState.CHECKING, StopState.SWITCHED):
