@@ -283,7 +283,7 @@ def notices(producer: inside.ScriptedRole, unit: inside.ScriptedRole) -> None:
             the_list._start_follower(keeper, follower.number, since, new=True)  # pyright: ignore[reportPrivateUsage]
         if errors.getvalue():
             raise RuntimeError(errors.getvalue())
-        return (followers.wait_end(follower, [leader]) == end and not inside.outbox()
+        return (followers.wait_end(follower, [list_records.load(keeper, leader.id)]) == end and not inside.outbox()
                 and list_records.load(keeper, follower.id) == follower)
 
     def due_notice() -> bool:
