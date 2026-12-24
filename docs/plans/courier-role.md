@@ -59,6 +59,8 @@ The lock is one check, `require_delivery_family(row, family)`, at each place tha
 
 A change of model or effort inside the family stays possible. The account selection stays as it is: `hermes` follows the group of the unit directors (`accounts/moves.py:97`), and `mercury` follows the `workers` account (`accounts/role_map.py:38`).
 
+The fence of a program change reads the duty in the same staff transaction. A refused change sets no fence.
+
 An account pin is not a lock. It ends when the group moves.
 
 ### Conditions before the first unit gets a duty
@@ -123,10 +125,12 @@ A Courier stays a unit in the roster (`message/roster.py:1654-1662`) and in a br
 | 1 | The two duties, the family map, `can_take_duty`, `move_duty`, `delivery_generation`, and tests with a private staff record | Nothing. iris and cliff answered. | No |
 | 2 | The family lock at the authority and in the model commands | Phase 1 | No |
 | 3 | The four conditions in “The family lock”. Move, exit, restart, reboot and retirement. The index run after each write of the staff record. | Phases 1 and 2 on both machines, and `staff-index build` (hermes phase 3) | No |
-| 4 | `agents delivery check` and the notice | Phase 3, and `listen` with `endpoint.json` (hermes phase 5) | No |
+| 4 | `agents delivery check` and the notice. A repeated failure of the index build gives one notice to a duty holder, and a program that reaches the time limit is not started again for each staff write. | Phase 3, and `listen` with `endpoint.json` (hermes phase 5) | No |
 | 5 | The exit test with two test units: rename, new parent, pause, restart, account move and retirement | Phase 4 | No |
 | 6 | nate approves the duties. `hermes` gets `claude-delivery`. The route stays off. | Phase 5 and problem 4 | No |
 | 7 | `mercury` moves to Codex and gets `codex-delivery`. The route stays off. | Problems 2 and 3 | No |
+
+A row gets the `mailbox` field only when both programs of the refusal are new: `session_send.py --refuse` has a member ID and a text since phase 3.
 
 Install phase 1 on both machines before a row gets a delivery duty. An old copy keeps the duty name, but it refuses the retirement of the holder (`_require_known_retirement_duties`, 7117).
 
