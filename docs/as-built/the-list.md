@@ -1432,6 +1432,8 @@ Only `done` and `refused` store `result` and `result_at`.
   For example, use `the_list.py withdraw-ask L5 --ask A1 --reason "nate answered in words."`.
   A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
+  Use `--kind go` only when work stops until the answer. Otherwise use `--kind approval`.
+  The Studio shows an open Go request that waits for nate now under "Stops work now".
   The List producer, the item producer, or the named team that owns the item can open it.
   The CLI reads the List producer from `page.list.owner`.
   The existing Go command form without the three new flags still works for producers.
