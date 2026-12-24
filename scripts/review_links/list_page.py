@@ -2357,7 +2357,7 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
             + signed_form_fields(entry, secret, ask_signature=signature)
             + f'<input type="hidden" name="question_id" value="{question.question_id}">'
             + '<input type="hidden" name="until" value="">'
-            + f'<textarea class="list-composer" name="words" rows="3" placeholder="Your words" '
+            + f'<textarea class="list-composer" id="words-{heading}" name="words" rows="3" placeholder="Your words" '
             + f'aria-label="Your words for {question.question_id}"></textarea>'
             + buttons + '<span role="alert" hidden></span></form></section>')
 
@@ -11163,7 +11163,9 @@ async function replaceOldDetail(key,view,old){
   return row?.dataset.key===key && view.openSession===session && old.hasAttribute('data-old-detail') &&
    recordDetails(row).contains(old) ? row : null;
  };
- const inUse=row=>saving || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row));
+ // The current detail closes the add box and the custom wait, so the old detail stays while the cursor is in one.
+ const inSequenceField=row=>recordDetails(row).contains(document.activeElement?.closest('[data-link-add],[data-start-delay-custom]') ?? null);
+ const inUse=row=>saving || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || inSequenceField(row);
  try{
   while(shown()){
    const version=shown().dataset.listCardVersion,saveVersion=listSaveVersion;

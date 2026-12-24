@@ -2456,6 +2456,8 @@ The page then reads the current detail without `copy=1`. The `X-Detail-Revision`
 The server sends no kept detail that can miss a save of the user or a held Sequence unlink.
 Each sent detail has new form values, so saves from two devices never count as one save.
 A press on an old detail passes the same checks as a press on a current detail.
+The cursor stays in the words field and in the field of "Question to you" when the current detail arrives.
+The old detail stays while the cursor is in the add box or the custom wait of the Sequence section.
 If no kept detail is available, the read follows the `202` rule below.
 A detail that takes more than one second writes one line to the server log, with its source: kept copy, kept records, disk or still reading.
 A read gets the kept page while these inputs stay the same.
