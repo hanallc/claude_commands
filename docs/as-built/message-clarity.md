@@ -206,6 +206,8 @@ The new process holds those messages in its own queue.
 The worker then saves the restart time in `queue/<mailbox>.recovered`.
 A later recovery of that session skips the messages and the damage from before this time.
 Without a saved time, the worker searches the full transcript. A repeated message is possible, but no message is lost.
+Each resume starts this recovery, also after an account move. One worker reads the transcripts in sequence.
+A restart of all staff sessions together takes about 90 seconds of reading.
 A Codex restart uses the program change below.
 
 If a later session also does not read the message, the first line stays the same.
@@ -246,7 +248,7 @@ If the queue read fails, the change continues and prints one anomaly line.
 If the messages cannot be kept, they stay in the journal for a repeat of the command.
 Text typed into a Codex pane without a daemon has no queue. The new session does not get it if its turn did not start.
 
-One release worker serves the timers and kept messages on each machine.
+One release worker serves the timers and kept messages on each machine. At a change of worker, two can run for a short time.
 A timer saves a request and checks the worker lock before it starts Python.
 If the worker already runs, the timer wakes it through a pipe.
 At startup, the worker calls `deliver_kept` once for each staff mailbox with kept rows.
@@ -262,6 +264,11 @@ The worker replaces old timers with timers that check the worker lock.
 If the timer that started the worker still has work, the worker sets a separate retry timer.
 A busy producer without a timer gets a new timer after the first bounded wait.
 The worker exits after two idle retry intervals if no notice is due later.
+At `release_worker_max_seconds`, a worker with open deliveries starts its successor at once.
+The successor takes the new requests. The first worker finishes its deliveries, then gives its retries to the successor.
+If the successor does not start, the first worker continues and tries again after its deliveries.
+Only one of the two workers runs the requests of a recipient at a time. The other worker waits, and the request stays on disk.
+At its limit, the first worker also runs its saved scan tasks. The mailbox lock and the conversation locks still permit only one delivery.
 The director release waits for the shared message lock before it takes the conversation locks.
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
 If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
@@ -564,6 +571,10 @@ The worker delivers other older rows without `kept_notice_at` without a late not
 The worker checks the notice deadline even if the conversation lock stays busy.
 At each saved deadline, the worker attempts one notice to the sender if the row is still late.
 The same rule for late group messages prevents repeated attempts.
+The command `send.py received NAME HH:MM` prints again a message that the calling Claude session read.
+It reads the transcript of that session and changes nothing. For a group, it prints only the entry of that sender.
+The Sent time has no date, so the first line of each result gives the date and time when the session read it.
+If the transcript has no usable time, the result has no such line.
 The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
 It releases the conversation lock before it waits for shared state.
 It releases both locks before it prints the messages.
