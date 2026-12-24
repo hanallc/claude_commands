@@ -184,7 +184,7 @@ class LifecycleTests(LifecycleFixture):
                 member = record.by_id(holder.id)
                 assert member is not None
                 with self.assertRaises(staff.StaffRefused) as refusal:
-                    _ = staff.hand_over_retirement_duties(record, member, None)
+                    _ = staff.hand_over_retirement_duties(record, member)
                 before = self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.calls()
                 with mock.patch.object(showrunners, "tell_others") as tell:
                     result = self.run_lifecycle("wrap", "--no-ci")

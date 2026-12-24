@@ -1027,6 +1027,34 @@ class ConfiguredLaunchTests(unittest.TestCase):
                     self.assertEqual(read, models_registry.LaunchSettings(family, *(
                         ("opus", "xhigh") if family == "claude" else ("gpt-test", "high")), ""))
 
+    def test_a_delivery_holder_starts_and_resumes_only_on_the_family_of_its_duty(self) -> None:
+        cases: tuple[tuple[staff.Duty, member_launch.Family, member_launch.Family, str], ...] = (
+            (staff.Duty.CLAUDE_DELIVERY, "claude", "codex", "codex:gpt-test:high"),
+            (staff.Duty.CODEX_DELIVERY, "codex", "claude", "claude:opus:xhigh"))
+        for duty, family, other, role in cases:
+            row = replace(self.row, duties=(duty,))
+            _ = self.registry.write_text(f"[roles]\nunit={role}\n[claude.agents]\nopus=xhigh\n[codex.agents]\ngpt-test=high\n")
+            saved = models_registry.LaunchSettings(family, "saved-model", "low", "")
+            text = (f"fixture delivers mail for {family.capitalize()}. Choose a {family.capitalize()} model, "
+                    + f"or move the duty first: agents duty move {duty} --to STAFF.")
+            settings = models_registry.LaunchSettings(other, "fixture-model", "high", "")
+            profile = models_registry.ResolvedProfile(
+                models_registry.role_profile(other, "fixture-model", "high"), "unit.model", "fixture-model", "revision", settings)
+            intent = member_launch.UnitLaunchIntent("intent", staff.StaffId("parent"), row.name, "", self.unit, "enrollment",
+                note_file.NumberedAccountLabel(other, 2), self.home, profile, "unit@example.invalid")
+            with (self.subTest(duty=duty), patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))) as read,
+                  patch.object(role_map, "read_role_map", return_value=role_map.RoleMap(
+                      role_map.StoredGroupSelections(units="claude2"), "codex1"))):
+                for asked in ("assigned", family):
+                    launch = member_launch.configured_launch(row.id, resume_family=asked, saved_settings=saved)
+                    self.assertEqual((launch.account.tool, launch.model, launch.effort), (family, "saved-model", "low"))
+                with self.assertRaises(member_launch.LaunchConfigurationRefused) as refusal:
+                    _ = member_launch.configured_launch(row.id, resume_family=other, saved_settings=saved)
+                self.assertEqual(str(refusal.exception), f"fixture: {text}")
+                read.return_value = staff.StaffSnapshot((replace(row, parent=staff.ReportsTo(staff.StaffId("parent"))),))
+                with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "^fixture: fixture delivers mail for"):
+                    _ = member_launch.configured_launch(row.id, intent=intent)
+
     def test_a_resume_reads_the_saved_launch_of_the_session_that_it_names(self) -> None:
         _ = self.registry.write_text("[roles]\nunit=codex:gpt-test:high\n[claude.agents]\nopus=xhigh\n[codex.agents]\ngpt-test=high\n")
         resumed = staff.StaffId("01a145de-ed00-7000-8000-000000000002")

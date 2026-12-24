@@ -27,7 +27,7 @@ def _usage() -> str:
   agents resume PRODUCER --resend-opening-prompt
   agents resume --production SHOWRUNNER
   agents clone NAME NEW_NAME
-  agents retire NAME [--to PRODUCER] [--duty-to STAFF]
+  agents retire NAME [--to PRODUCER] [--duty-to STAFF | --duty-to DUTY=STAFF ...]
   agents prune-test-state
   agents duty list
   agents duty move DUTY --to STAFF
@@ -199,7 +199,7 @@ class CommandLine(argparse.Namespace):
     batch: str = ""
     account: str | None = None
     to: str | None = None
-    duty_to: str | None = None
+    duty_to: list[str] = []
     duty_action: str = ""
     duty: str = ""
     why: str = "resumed by name"
@@ -1150,7 +1150,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     command = commands.add_parser("retire")
     _ = command.add_argument("session")
     _ = command.add_argument("--to")
-    _ = command.add_argument("--duty-to", metavar="STAFF")
+    _ = command.add_argument("--duty-to", metavar="[DUTY=]STAFF", action="append", default=[])
     _ = commands.add_parser("prune-test-state", help="Finish test showrunner retirements and remove unused test overrides and pins.")
     command = commands.add_parser("duty")
     duty_commands = command.add_subparsers(dest="duty_action", required=True)
@@ -4566,7 +4566,7 @@ def showrunner_retirement_machine(row: staff.StaffRow) -> str:
     return machine
 
 
-def retire_showrunner_here(row: staff.StaffRow, *, duty_to: str | None = None) -> int:
+def retire_showrunner_here(row: staff.StaffRow, *, duty_to: Sequence[str] = ()) -> int:
     machine = showrunner_retirement_machine(row)
     if not unit_retirement.unit_machine_is_local(machine):
         raise ValueError(f"{row.name}: the showrunner belongs to {machine}")
@@ -4731,7 +4731,7 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     return True
 
 
-def retire_showrunner(row: staff.StaffRow, *, duty_to: str | None = None) -> int:
+def retire_showrunner(row: staff.StaffRow, *, duty_to: Sequence[str] = ()) -> int:
     try:
         record = staff.authority_snapshot()
         if record.by_id(row.id) is not None:
@@ -4941,7 +4941,7 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
     return None
 
 
-def retire_named_unit(name: str, *, duty_to: str | None = None) -> int:
+def retire_named_unit(name: str, *, duty_to: Sequence[str] = ()) -> int:
     def apply() -> int:
         try:
             try:

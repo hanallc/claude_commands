@@ -820,7 +820,8 @@ main.machines { max-width:none; margin:0; padding:22px 32px 18px; overflow-wrap:
 .machines .search-actions button { min-height:31px; padding:5px 14px; border-radius:6px; }
 .machines .search-actions [data-choose] { color:var(--filter-selected-ink); background:var(--filter-selected-bg); }
 .search-actions output { margin-right:auto; color:var(--ink-2); font-size:.8rem; }
-@media(max-width:1180px) { .machine-grid { grid-template-columns:1fr; } }
+/* Two columns need a page of 1417px for the longest machine and zone names; the window adds the scrollbar. */
+@media(max-width:1435px) { .machine-grid { grid-template-columns:1fr; } }
 @media(max-width:640px) {
  main.machines { padding:12px; }
  .machine-grid .card { overflow-x:auto; }
