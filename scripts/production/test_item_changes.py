@@ -1,0 +1,887 @@
+"""Exercise the change writers with a temporary List and a fixed source table."""
+from __future__ import annotations
+
+import gc
+import json
+import os
+import shutil
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from contextvars import Context
+from dataclasses import replace
+from datetime import datetime
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
+from typing import cast, override
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+from scripts.lib import urgency
+from scripts.production import change_move, change_review as review, change_routing, delivery_store, item_changes, next_item
+from scripts.production import list_exchange, list_records as records, list_settings, new_records, old_changes, record_store, the_list
+from scripts.production.item_refs import Visible
+from scripts.production.test_change_review import run
+from scripts.production.test_change_move import ANSWER, ASK, KEY, MOMENT, QUESTION, REPLY, SLOT, row, table
+from scripts.review_links import change_page, image_store, review_actions, review_events, review_later
+from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
+
+
+class ItemWrites(ListPageFixture):
+    path: Path = Path()
+    identity: str = ""
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.path = self.root / "change-reviews/change-review - sdlc.md"
+        self.path.parent.mkdir(exist_ok=True)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "NEXT_STATE_DIR": str(self.root / "next"),
+                                                 "REVIEW_LINKS_ROOT": str(self.root / "reviews")}))
+        item = self.add("Check the switch")
+        self.identity = item.id
+        first = row("C1", item, check=delivery_store.ENTRY_CHECK)
+        first["Producer"] = MORTY.id
+        text = table(first, {**row("C2", item, words="Stored only."), "Merged": "2026-11-14 · bbbbbb12"})
+        _ = self.path.write_text(text)
+        self.addCleanup(lambda: self.assertEqual(self.path.read_bytes(), text.encode()))
+        history = change_move.read(KEY, self.path, item, review.review_routing((self.path,)).record)
+        change_move.save(MORTY.id, item.id, history, MOMENT)
+        list_settings.write_routes(records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+
+    def saved(self) -> records.ListItem:
+        return records.load(MORTY.id, self.identity)
+
+    def native(self) -> str:
+        return item_changes.save(self.path, self.identity, "New switch.", {
+            "check": delivery_store.ENTRY_CHECK, "producer": OWNER.id, "merge": "bcdef123" + "0" * 32,
+            "listing": self.path.name, "live": "2026-12-21", "image": "", "production": "Studio",
+            "from_record": True, "urgency": "", "request": "second"}, False)["#"]
+
+    def test_edit(self) -> None:
+        native = self.native()
+        for number, key in (("C1", KEY), (native, native)):
+            change = Visible("Switch | " + number, "Press it", "A green light.")
+            _ = review.edit_row(self.path, number, change, MOMENT.date(), self.root)
+            _ = review.mark_row(self.path, number, MOMENT, self.root)
+            _ = review.set_row_kind(self.path, number, "Read only", self.root)
+            result = item_changes.cells(self.saved(), key)
+            self.assertEqual((result["Change"], result["How to check"], result["Kind"]),
+                             (change.change, change.how(), "Read only"))
+            self.assertTrue(result["Urgency"])
+        snapshot = review.review_snapshot(self.path)
+        self.assertEqual({r["#"] for r in snapshot.pending}, {"C1", native})
+        self.assertEqual([r["#"] for r in snapshot.reviewed], ["C2"])
+
+    def test_each_index_reads_only_changed_items(self) -> None:
+        """One press makes many indexes. The full List was read from the files for each of them."""
+        other = self.add("Check the other switch")
+        first = item_changes.index()
+        first.entries[self.path.name][KEY]["Change"] = "Words of one command."
+        with patch.object(records, "read_item", wraps=records.read_item) as reads:
+            second = item_changes.index()
+            self.assertEqual(reads.call_count, 0)
+            self.assertEqual(second.entries[self.path.name][KEY], item_changes.cells(self.saved(), KEY))
+            reads.reset_mock()
+            # A write of another process changes only the file.
+            store = records.item_store(MORTY.id)
+            saved = store.read(self.identity)
+            path = store.path(self.identity)
+            words = second.entries[self.path.name][KEY]["Change"]
+            _ = path.write_text(path.read_text().replace(words, "Words of another process."))
+            self.assertNotEqual(store.read(self.identity), saved)
+            third = item_changes.index()
+            self.assertEqual([call.args[1] for call in reads.call_args_list], [self.identity])
+            self.assertEqual(third.entries[self.path.name][KEY]["Change"], "Words of another process.")
+            store.path(other.id).unlink()
+            self.assertEqual(item_changes.index().items.keys(), third.items.keys() - {other.id})
+
+    def words(self) -> str:
+        return item_changes.index().entries[self.path.name][KEY]["Change"]
+
+    def test_index_shows_a_restored_file_with_the_old_time_and_size(self) -> None:
+        path = records.item_store(MORTY.id).path(self.identity)
+        text, state, words = path.read_text(), path.stat(), self.words()
+        other = words.swapcase()
+        self.assertNotEqual(words, other)
+        for way in ("same file", "new file"):
+            with self.subTest(way):
+                self.assertEqual(self.words(), words)
+                target = path if way == "same file" else self.root / "restored.md"
+                _ = target.write_text(text.replace(words, other))
+                os.utime(target, ns=(state.st_atime_ns, state.st_mtime_ns))
+                _ = target.replace(path)
+                self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (state.st_size, state.st_mtime_ns))
+                self.assertEqual(self.words(), other)
+                _ = path.write_text(text)
+
+    def test_index_shows_the_new_folder_of_an_item(self) -> None:
+        path = records.item_store(MORTY.id).path(self.identity)
+        self.assertEqual(item_changes.index().items[self.identity].keeper, MORTY.id)
+        target = records.item_store(OWNER.id).path(self.identity)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.rename(target)
+        self.assertEqual(item_changes.index().items[self.identity].keeper, OWNER.id)
+
+    def test_index_reads_the_copy_during_a_list_stop(self) -> None:
+        path = records.item_store(MORTY.id).path(self.identity)
+        root = self.root / "state"
+        text, words = path.read_text(), self.words()
+        with TemporaryDirectory() as folder:
+            copy = Path(shutil.copytree(root, Path(folder) / "copy"))
+            _ = (copy / path.relative_to(root)).write_text(text.replace(words, "Words of the copy."))
+            release = record_store.show_lists_from(lambda: record_store.ListView(backup=copy))
+            self.addCleanup(release)
+            self.assertEqual(self.words(), "Words of the copy.")
+            _ = path.write_text(text.replace(words, "Words of the stop."))
+            self.assertEqual(self.words(), "Words of the copy.")
+            release()
+            self.assertEqual(self.words(), "Words of the stop.")
+
+    def test_a_press_reads_the_list_again_after_another_writer(self) -> None:
+        @item_changes.press
+        def press() -> None:
+            first = item_changes.index()
+            self.assertIs(item_changes.index(), first)
+            store = records.item_store(MORTY.id)
+            with store.locked():
+                the_list.save_item(store, item_changes.route_change(self.saved(), KEY, OWNER.id))
+            second = item_changes.index()
+            self.assertEqual(second.items[self.identity].item, self.saved())
+            self.assertNotEqual(first.items[self.identity].item, self.saved())
+            # A change writer puts its own write in the index.
+            item_changes.edit_change(self.path, "C1", lambda item, key: item_changes.route_change(item, key, MORTY.id))
+            self.assertIs(item_changes.index(), second)
+            self.assertEqual(second.items[self.identity].item, self.saved())
+
+        press()
+
+    def test_each_direct_write_of_an_item_file_is_counted(self) -> None:
+        """A press reads the List again only when the count is different."""
+        store = records.item_store(MORTY.id)
+
+        def file_change(title: str) -> None:
+            _ = the_list.add_change_item(title, owner=OWNER.id, review_key=KEY, source="test")
+
+        def replace_file() -> None:
+            the_list.publish_list_replacements((store.path(self.identity),))
+
+        def fail_after_the_move() -> None:
+            with patch.object(the_list, "_save", side_effect=ValueError("stop")), self.assertRaisesRegex(ValueError, "stop"):
+                file_change("Fail to file the change")
+
+        def restore() -> None:
+            with self.assertRaisesRegex(ValueError, "stop"), the_list.rollback_published_changes():
+                with store.locked():
+                    the_list.save_item(store, replace(self.saved(), reviews=(*self.saved().reviews, "sdlc/C2")))
+                raise ValueError("stop")
+
+        def remove() -> None:
+            with self.assertRaisesRegex(ValueError, "stop"), the_list.rollback_published_changes():
+                _ = the_list.add_change_item("File another change", owner=OWNER.id, review_key="sdlc/C9", source="test")
+                raise ValueError("stop")
+
+        saved = self.saved()
+        # The failed save writes the first item, then restores the first item and the target.
+        for case, write, count in (("replacement", replace_file, 1), ("restored item", restore, 2), ("removed item", remove, 2),
+                                   ("failed save", fail_after_the_move, 3)):
+            with self.subTest(case):
+                before = record_store.item_writes()
+                write()
+                self.assertEqual(record_store.item_writes() - before, count)
+                self.assertEqual(self.saved(), saved)
+        before = record_store.item_writes()
+        file_change("File the change")
+        self.assertEqual(record_store.item_writes() - before, 2)
+        self.assertNotIn(KEY, self.saved().reviews)
+
+    def test_a_restore_after_a_failed_sequence_unlink_is_counted(self) -> None:
+        other = the_list.add(MORTY.id, "Check the other switch", owner=OWNER.id, source="nate", changes={
+            "blocked_by": (records.ItemDependency(self.saved().number, records.AFTER_CONDITION),)})
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        words = json.dumps([other.number, [link.fields() for link in links.group(other.number)]])
+        request = records.PageRequest("unlink", "sequence-unlink", words)
+        write = record_store.NumberedRecords.write
+        saved: list[str] = []
+
+        def fail_after_the_write(store: record_store.NumberedRecords, identity: str, fields: dict[str, str], body: str) -> None:
+            write(store, identity, fields, body)
+            saved.append(identity)
+            raise OSError("The write failed.")
+
+        before = record_store.item_writes()
+        with (patch.object(record_store.NumberedRecords, "write", autospec=True, side_effect=fail_after_the_write),
+              self.assertRaisesRegex(OSError, "The write failed")):
+            _ = the_list.save_sequence_unlink(MORTY.id, self.identity, request)
+        # The write counts one time, and its restore counts one time.
+        self.assertEqual((saved, record_store.item_writes() - before), ([other.id], 2))
+        self.assertEqual(records.load(MORTY.id, other.id), other)
+
+    def test_a_removed_item_is_not_listed(self) -> None:
+        """Another thread can remove the item between the two reads of a press."""
+        records.item_store(MORTY.id).path(self.identity).unlink()
+        with self.assertRaises(review.RowNotListed), item_changes.locked_items((self.identity,)):
+            self.fail("The item is not on the List.")
+
+    def test_a_new_user_zone_reads_each_kept_item_again(self) -> None:
+        _ = self.add("Check the other switch")
+        items = item_changes.index().items
+        with patch.object(records, "read_item", wraps=records.read_item) as reads:
+            with patch.object(records, "kept_zone", return_value=ZoneInfo("Pacific/Auckland")):
+                for expected in (len(items), 0):
+                    self.assertEqual(item_changes.index().items.keys(), items.keys())
+                    self.assertEqual(reads.call_count, expected)
+                    reads.reset_mock()
+            self.assertEqual(item_changes.index().items, items)
+            self.assertEqual(reads.call_count, len(items))
+
+    def test_a_deleted_item_leaves_the_memory(self) -> None:
+        other = self.add("Check the other switch")
+        kept = weakref.ref(item_changes.index().items[other.id].item)
+        self.assertIsNotNone(kept())
+        records.item_store(MORTY.id).path(other.id).unlink()
+        _ = item_changes.index()
+        _ = gc.collect()
+        self.assertIsNone(kept())
+
+    def test_indexes_of_two_threads_share_one_read(self) -> None:
+        _ = self.native()
+        expected = item_changes.index()
+        path = records.item_store(MORTY.id).path(self.identity)
+        # The new state of the file makes each index read the item again.
+        path.touch()
+        start = Barrier(2)
+
+        def read(_: int) -> item_changes.Index:
+            _ = start.wait(10)
+            return item_changes.index()
+
+        with patch.object(records, "read_item", wraps=records.read_item) as reads, ThreadPoolExecutor(2) as pool:
+            for index in pool.map(read, range(2)):
+                self.assertEqual((index.items, index.entries, index.holders), (expected.items, expected.entries, expected.holders))
+        self.assertEqual(reads.call_count, 1)
+
+    def test_index_shows_a_write_of_its_own_process(self) -> None:
+        before = item_changes.index()
+        review.record_review_log(self.path, "C1", REPLY.words, self.root, REPLY.who,
+                                 feedback_request_id=REPLY.feedback_request_id, event_time=REPLY.time)
+        after = item_changes.index()
+        self.assertEqual(after.items[self.identity].item, self.saved())
+        self.assertEqual(after.entries[self.path.name][KEY], item_changes.cells(self.saved(), KEY))
+        self.assertNotEqual(after.entries[self.path.name][KEY], before.entries[self.path.name][KEY])
+        self.assertNotIn(REPLY.words, before.entries[self.path.name][KEY]["Review log"])
+
+    def test_events(self) -> None:
+        store = records.item_store(MORTY.id)
+        fields, body = store.read(self.identity)
+        body = body.replace('- {"time":', '- { "time":', 1)
+        store.write(self.identity, fields, body)
+        review.record_review_log(self.path, "C1", REPLY.words, self.root, REPLY.who,
+                                 feedback_request_id=REPLY.feedback_request_id, event_time=REPLY.time)
+        for _ in range(2):
+            review.record_review_log(self.path, "C1", "feedback: Try again.\nUse blue.", self.root,
+                                     feedback_request_id=SLOT, event_time=ASK.time, before=REPLY)
+        saved = self.saved()
+        self.assertEqual(saved.record_details[KEY].get("feedback_ids"), [SLOT])
+        events = review_events.decode(item_changes.cells(saved, KEY)["Review log"])
+        self.assertEqual([event.words for event in events], ["feedback: Try again.\nUse blue.", REPLY.words])
+        self.assertTrue(store.read(self.identity).body.startswith(body.rstrip()))
+
+    def test_withdraw(self) -> None:
+        native = self.native()
+        self.assertEqual(review.remove_changes("bcdef123" + "0" * 32, self.root), [native])
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], review.WITHDRAWN)
+        self.assertIn(native, self.saved().reviews)
+        self.assertTrue(review.withdraw_row(self.path, "C1", "Wrong switch.", MOMENT, self.root))
+        review.correct_withdraw_who(self.path, "C1", MOMENT.isoformat(), OWNER.name, self.root)
+        review.reopen_row(self.path, "C1", "Try again.", MOMENT, self.root)
+        result = item_changes.cells(self.saved(), KEY)
+        self.assertNotIn("Verdict", result)
+        events = review_events.decode(result["Review log"])
+        self.assertEqual((events[0].who, events[-1].words), (OWNER.name, "Reopened: Try again."))
+
+    def test_transfer(self) -> None:
+        native = self.native()
+        target = self.add("Check the other switch")
+        review.record_review_log(self.path, "C1", ASK.words, self.root, feedback_request_id=SLOT)
+        def add_exchange(item: records.ListItem, key: str) -> records.ListItem:
+            cells = item_changes.cells(item, key)
+            pairs = change_move.exchanges(key, self.path, cells, {}, (ASK,), item, review.review_routing((self.path,)).record)
+            return change_move.conversation(item, pairs)
+
+        item_changes.edit_change(self.path, "C1", add_exchange)
+        validation = records.ListReport(records.ReportKind.VALIDATION, KEY, "Check again.")
+        item_changes.edit_change(self.path, "C1", lambda item, key: records.with_report(item, validation))
+        attempt = "list-fault"
+        review.record_review_log(self.path, "C1", "not works: Still red.", self.root,
+                                 feedback_request_id=review.LIST_VERDICT_MARK + attempt)
+        the_list.apply_linked_change_fault(MORTY.id, self.identity, KEY, attempt, "Still red.")
+        before = self.saved()
+        review.save_item_link(self.path, "C1", target.id, self.root)
+        after = records.load(MORTY.id, target.id)
+        self.assertEqual(after.filed_exchanges, before.filed_exchanges)
+        self.assertEqual(after.conversation, before.conversation)
+        self.assertEqual(self.saved().filed_exchanges, ())
+        self.assertEqual(item_changes.cells(self.saved(), KEY), {})
+        self.assertEqual(item_changes.cells(self.saved(), native)["Item"], self.identity)
+        moved = item_changes.cells(records.load(MORTY.id, target.id), KEY)
+        self.assertEqual((moved["Item"], review_events.decode(moved["Review log"])[0].words), (target.id, ASK.words))
+
+        self.assertIn(validation, records.item_reports(after))
+        self.assertNotIn(validation, records.item_reports(self.saved()))
+        the_list.apply_linked_change_fault(MORTY.id, target.id, KEY, attempt, "Still red.")
+        self.assertEqual(records.load(MORTY.id, target.id), after)
+        expected = self.saved(), after
+        store = records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, before)
+            the_list.save_item(store, target)
+        self.stop_transfer(self.identity, target.id)
+        self.assertEqual((self.saved(), records.load(MORTY.id, target.id)), (before, after))
+        self.assertEqual(item_changes.index().holders[KEY], target.id)
+        self.assertEqual(the_list.review_fallback_destination(KEY), the_list.moved_report_candidate(MORTY.id, KEY))
+        self.assertEqual(item_changes.index().entries[self.path.name][KEY]["Item"], target.id)
+        Context().run(review.save_item_link, self.path, "C1", target.id, self.root)
+        self.assertEqual((self.saved(), records.load(MORTY.id, target.id)), expected)
+
+    def stop_transfer(self, source: str, destination: str) -> None:
+        save = the_list.save_change_text
+
+        def stop_at_source(store: record_store.NumberedRecords, item: records.ListItem, text: record_store.RecordText) -> None:
+            if item.id == source:
+                raise InterruptedError
+            save(store, item, text)
+
+        with patch.object(the_list, "save_change_text", stop_at_source), self.assertRaises(InterruptedError):
+            review.save_item_link(self.path, "C1", destination, self.root)
+
+    def test_transfer_after_reply(self) -> None:
+        source = self.add("Check the newer switch")
+        review.save_item_link(self.path, "C1", source.id, self.root)
+
+        question = {"question_id": SLOT, "text": QUESTION}
+
+        def file_exchange(item: records.ListItem, key: str) -> records.ListItem:
+            cells = item_changes.cells(item, key)
+            events = review_events.decode(cells["Review log"])
+            pairs = change_move.exchanges(key, self.path, cells, {"question": question}, events, item,
+                                          review.review_routing((self.path,)).record)
+            return change_move.conversation(item, pairs)
+
+        review.record_review_log(self.path, "C1", ASK.words, self.root, feedback_request_id=SLOT, event_time=ASK.time)
+        item_changes.edit_change(self.path, "C1", file_exchange)
+        self.stop_transfer(source.id, self.identity)
+        self.assertEqual(item_changes.index().holders[KEY], source.id)
+        review.record_review_log(self.path, "C1", REPLY.words, self.root, REPLY.who,
+                                 feedback_request_id=REPLY.feedback_request_id, event_time=REPLY.time)
+        question["answer"] = ANSWER
+        item_changes.edit_change(self.path, "C1", file_exchange)
+        with patch.object(review, "end_row_scratch", return_value=[]):
+            result = review.save_verdict(self.path, "C1", "works", self.root)
+        self.assertIsInstance(result, review.VerdictSaved)
+        holder = records.load(MORTY.id, source.id)
+        for _ in range(2):
+            Context().run(review.save_item_link, self.path, "C1", self.identity, self.root)
+            saved = self.saved()
+            cells = item_changes.cells(saved, KEY)
+            self.assertEqual(cells["Verdict"], "works")
+            self.assertEqual([event.words for event in review_events.decode(cells["Review log"])],
+                             [ASK.words, REPLY.words, "works"])
+            self.assertEqual(saved.filed_exchanges, holder.filed_exchanges)
+            self.assertEqual(len(saved.filed_exchanges), 1)
+            self.assertEqual(saved.conversation, holder.conversation)
+            assert saved.conversation
+            self.assertEqual([message.words for message in saved.conversation.messages], [QUESTION, ANSWER])
+            self.assertEqual(records.load(MORTY.id, source.id), source)
+
+    def test_transfer_to_question(self) -> None:
+        list_settings.write_model(records.folder(MORTY.id), list_settings.Model.NEW)
+        question = self.answered_list_question()
+        store = records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(question, item_type=records.NoItemType.ABSENT))
+        review.save_item_link(self.path, "C1", question.id, self.root)
+        saved = records.load(MORTY.id, question.id)
+        self.assertEqual((records.item_type(saved), saved.state), (records.ItemType.QUESTION, records.ItemState.ANSWERED))
+        self.assertEqual(saved.filed_exchanges, question.filed_exchanges)
+
+    @item_changes.session
+    def test_stale_holder(self) -> None:
+        other = self.add("Second switch")
+        self.assertEqual(item_changes.index().holders[KEY], self.identity)
+        Context().run(item_changes.transfer, self.path, "C1", other.id)
+        _ = review.set_row_kind(self.path, "C1", "Read only", self.root)
+        self.assertEqual(item_changes.cells(records.load(MORTY.id, other.id), KEY)["Kind"], "Read only")
+        Context().run(item_changes.transfer, self.path, "C1", self.identity)
+        item_changes.transfer(self.path, "C1", other.id)
+        self.assertNotIn(KEY, self.saved().record_details)
+        self.assertEqual(item_changes.cells(records.load(MORTY.id, other.id), KEY)["Item"], other.id)
+
+    def test_batch(self) -> None:
+        native = self.native()
+        file = self.root / "batch.json"
+        _ = file.write_text(json.dumps([{"op": "verdict", "production": "Studio", "row": number,
+                                         "list": str(self.path), "verdict": "works"} for number in ("C1", native)]))
+        with patch.object(review, "production_doc", return_value=self.root), patch.object(review, "end_row_scratch", return_value=[]):
+            _ = review.batch(file)
+        for key in (KEY, native):
+            result = item_changes.cells(self.saved(), key)
+            self.assertEqual(result["Verdict"], "works")
+            self.assertEqual(review_events.decode(result["Review log"])[-1].words, "works")
+
+    def test_producer(self) -> None:
+        plan = review.move_producer(MORTY.id, OWNER.id, write=False)
+        self.assertEqual(item_changes.cells(self.saved(), KEY)["Producer"], MORTY.id)
+        self.assertEqual(review.move_producer(MORTY.id, OWNER.id, write=True), plan)
+        self.assertEqual(item_changes.cells(self.saved(), KEY)["Producer"], OWNER.id)
+        self.assertEqual(self.saved().record_details[KEY].get("producer"), MORTY.id)
+        self.assertEqual(self.saved().record_details[KEY].get("routing_producer"), OWNER.id)
+        self.assertEqual(old_changes.write_rows(self.path, [], self.root, MOMENT.date()), [])
+        self.assertEqual(old_changes.link_rows("sdlc", [{"#": "C2", "Item": self.identity}]), 0)
+        self.assertNotIn("sdlc/C2", self.saved().reviews)
+
+    def test_take_back_old(self) -> None:
+        self.assertIn((self.identity, "abcdef12"), review.entry_keys())
+        self.assertEqual(review.remove_changes("abcdef12" + "0" * 32, self.root), [KEY])
+        result = item_changes.cells(self.saved(), KEY)
+        self.assertEqual((result["Verdict"], result["Item"]), (review.WITHDRAWN, self.identity))
+        self.assertEqual(review.entry_keys(), {(self.identity, "bbbbbb12")})
+
+    def test_take_back_batch(self) -> None:
+        native = self.native()
+        review.record_review_log(self.path, native, REPLY.words, self.root, REPLY.who,
+                                 feedback_request_id=REPLY.feedback_request_id, event_time=REPLY.time)
+        before = self.saved()
+        merges = ["bcdef123" + "0" * 32, "abcdef12" + "0" * 32]
+        with (patch.object(delivery_store, "records_for_merge", return_value=[True]),
+              patch.object(the_list, "change_item_records", wraps=the_list.change_item_records) as scans):
+            lines = review.take_back_changes(merges, self.root)
+        self.assertEqual(scans.call_count, 1)
+        self.assertEqual(len(lines), 2)
+        saved = self.saved()
+        self.assertIn(native, saved.reviews)
+        self.assertEqual(records.item_reports(saved), records.item_reports(before))
+        self.assertEqual(saved.record_details[native].get("merge"), merges[0])
+        result = item_changes.cells(saved, native)
+        self.assertEqual(result["Verdict"], review.WITHDRAWN)
+        self.assertEqual(review_events.decode(result["Review log"])[0], REPLY)
+        self.assertEqual(item_changes.cells(saved, KEY)["Verdict"], review.WITHDRAWN)
+
+    def test_take_back_with_verdict(self) -> None:
+        native = self.native()
+        merge = "bcdef123" + "0" * 32
+        path = change_routing.delivery_path(self.root / "reviews", self.path, native)
+        pending = {"verdict": {"state": "pending", "attempt": SLOT, "recipients": [OWNER.id]}}
+        _ = path.write_text(json.dumps(pending))
+        before = self.saved()
+        with patch.object(delivery_store, "records_for_merge", return_value=[True]):
+            lines = review.take_back_changes([merge], self.root)
+        self.assertIn("pending verdict message", lines[0])
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(json.loads(path.read_bytes()), pending)
+        path.unlink()
+        with patch.object(review, "end_row_scratch", return_value=[]):
+            _ = review.save_verdict(self.path, native, "works", self.root)
+        before = self.saved()
+        self.assertEqual(review.remove_changes(merge, self.root), [])
+        self.assertEqual(self.saved(), before)
+
+    def test_take_back_with_a_fault_on_the_item(self) -> None:
+        native = self.native()
+        # The words of nate are in the log. The change itself has no verdict, so it is still open.
+        review.record_review_log(self.path, native, "Check found a problem: No light.", self.root, "nate")
+        cells = item_changes.cells(self.saved(), native)
+        self.assertFalse(cells.get("Verdict"))
+        self.assertIs(review.current_verdict(cells).kind, review.ChangeVerdictKind.NOT_WORKS)
+        self.assertEqual(review.remove_changes("bcdef123" + "0" * 32, self.root), [native])
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], review.WITHDRAWN)
+
+    def test_validation(self) -> None:
+        native = self.native()
+        _ = review.mark_row(self.path, native, MOMENT, self.root)
+        delivery = change_routing.delivery_path(self.root / "reviews", self.path, native)
+        validation = {"attempt": SLOT, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]}
+        _ = delivery.write_text(json.dumps({"validation": validation}))
+
+        def seed(item: records.ListItem, key: str) -> records.ListItem:
+            details = {**item.record_details[key], "validation": validation}
+            return replace(item, record_details={**item.record_details, key: details})
+
+        item_changes.edit_change(self.path, native, seed)
+        with patch.object(review, "end_row_scratch", return_value=[]):
+            for _ in range(2):
+                result = review.save_verdict(self.path, native, "works", self.root, validation_id=SLOT)
+                self.assertIsInstance(result, review.VerdictSaved)
+        saved = self.saved()
+        self.assertEqual(saved.record_details[native].get("validation"), {**validation, "completed_validation": SLOT, "result": "works"})
+        self.assertEqual([event.words for event in review_events.decode(item_changes.cells(saved, native)["Review log"])],
+                         ["works"])
+
+        first_day = item_changes.cells(saved, native)["Date"]
+        first_event, = review_events.decode(item_changes.cells(saved, native)["Review log"])
+        self.assertEqual(first_event.feedback_request_id, review.LIST_VERDICT_MARK + SLOT)
+
+        def repeat(stage: str) -> None:
+            with self.subTest(stage=stage):
+                before = self.saved()
+                data = delivery.read_bytes()
+                success = review.save_verdict(self.path, native, "works", self.root, validation_id=SLOT)
+                assert isinstance(success, review.VerdictSaved)
+                self.assertIn(f"already has this verdict ({first_day})", success.lines[0])
+                batch = self.root / "batch.json"
+                _ = batch.write_text(json.dumps([{"op": "verdict", "production": "Studio", "row": native,
+                                                  "list": str(self.path), "verdict": "works", "validation": SLOT}]))
+                with patch.object(review, "production_doc", return_value=self.root):
+                    self.assertEqual(review.batch(batch), success.lines)
+                conflict = review.save_verdict(self.path, native, "not works: Red.", self.root,
+                                               validation_id=SLOT, file_linked_report=True)
+                assert isinstance(conflict, review.VerdictRefused)
+                self.assertIn(f'has the verdict "works" from {first_day}', conflict.reason)
+                self.assertEqual(self.saved(), before)
+                self.assertEqual(delivery.read_bytes(), data)
+
+        self.assertTrue(review.withdraw_row(self.path, native, "Wrong switch.", MOMENT, self.root))
+        repeat("withdrawn")
+        review.reopen_row(self.path, native, "Try again.", MOMENT, self.root)
+        repeat("reopened")
+        next_slots: change_page.StoredDeliverySlots = {"validation": {
+            "attempt": "next", "state": "pending", "feedback": "Check red.", "recipients": [OWNER.id]}}
+        change_page.save_change_slots(self.path, native, next_slots)
+        _ = delivery.write_text(json.dumps(next_slots))
+        repeat("next attempt open")
+        with patch.object(review, "end_row_scratch", return_value=[]):
+            second = review.save_verdict(self.path, native, "Fine now.", self.root, validation_id="next")
+        self.assertIsInstance(second, review.VerdictSaved)
+        events = review_events.decode(item_changes.cells(self.saved(), native)["Review log"])
+        self.assertEqual([(entry.feedback_request_id, entry.words) for entry in events[-2:]],
+                         [("next", "validate: Check red."),
+                          (review.LIST_VERDICT_MARK + "next", "Fine now.")])
+        repeat("next attempt complete")
+
+    def test_change_question_turn(self) -> None:
+        native = self.native()
+
+        def ask(tag: str) -> None:
+            change_page.save_change_slots(self.path, native, {"question": {
+                "question_id": tag, "text": QUESTION,
+                "delivery": {"state": "pending", "attempt": tag, "recipients": [OWNER.id]}}})
+            item = self.saved()
+            assert item.conversation
+            self.assertEqual(item.conversation.turn, item.producer)
+
+        ask(SLOT)
+        change_page.save_change_slots(self.path, native, {
+            "question": {"question_id": SLOT, "text": QUESTION, "answer": ANSWER},
+            "answered_by": OWNER.id, "answered_at": MOMENT.isoformat()})
+        replied = self.saved()
+        assert replied.conversation
+        self.assertEqual(replied.conversation.turn, list_exchange.ConversationTurn.NATE)
+        ask("second-question")
+        change_page.save_change_slots(self.path, native, {"validation": {
+            "attempt": "check", "state": "pending", "feedback": "Check blue.", "recipients": [OWNER.id]}})
+        checked = self.saved()
+        assert checked.conversation
+        self.assertEqual(checked.conversation.turn, list_exchange.ConversationTurn.NATE)
+        self.assertIn(list_exchange.exchange_message_id(checked.filed_exchanges[-1]), checked.conversation.cancelled)
+
+    def check_receipt(self, native: str, attempt: str, words: str, day: str) -> None:
+        delivery = change_routing.delivery_path(self.root / "reviews", self.path, native)
+        before = self.saved()
+        data = delivery.read_bytes() if delivery.exists() else None
+        success = review.save_verdict(self.path, native, words, self.root, validation_id=attempt)
+        assert isinstance(success, review.VerdictSaved)
+        self.assertIn(f"already has this verdict ({day})", success.lines[0])
+        batch = self.root / "batch.json"
+        _ = batch.write_text(json.dumps([{"op": "verdict", "production": "Studio", "row": native,
+                                         "list": str(self.path), "verdict": words, "validation": attempt}]))
+        with patch.object(review, "production_doc", return_value=self.root):
+            self.assertEqual(review.batch(batch), success.lines)
+        conflict = review.save_verdict(self.path, native, "not works: Red.", self.root, validation_id=attempt)
+        assert isinstance(conflict, review.VerdictRefused)
+        self.assertIn(f'has the verdict "{words}" from {day}', conflict.reason)
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(delivery.read_bytes() if delivery.exists() else None, data)
+
+    def test_migrated_validation(self) -> None:
+        native = self.native()
+        _ = review.mark_row(self.path, native, MOMENT, self.root)
+        attempt = "5373d860ff3a990f544e584e212d37ca5fcd7f626508f0add8e6c3660aea1b01"
+        words = "works (validated by the showrunner: on main, a cloud row opens)"
+        fields = {"completed_validation": attempt, "handed_at": "2026-12-03T20:03:59.878342-05:00"}
+        delivery = change_routing.delivery_path(self.root / "reviews", self.path, native)
+        _ = delivery.write_text(json.dumps({**fields, "validation": None}))
+
+        def migrate(item: records.ListItem, key: str) -> records.ListItem:
+            facts = change_move.details(self.path, {"Verdict": words, "Date": "2026-12-03"}, {**fields, "validation": None})
+            details = {**item.record_details[key], "verdict": facts.get("verdict"), "validation": facts.get("validation"),
+                       "earlier_validations": [{"attempt": "old", "completed_validation": "old"}]}
+            return replace(item, record_details={**item.record_details, key: details})
+
+        item_changes.edit_change(self.path, native, migrate)
+        old = review.save_verdict(self.path, native, words, self.root, validation_id="old")
+        assert isinstance(old, review.VerdictRefused)
+        self.assertIn("no open question", old.reason)
+        self.check_receipt(native, attempt, words, "2026-12-03")
+        stamp = datetime.fromisoformat("2026-12-04T12:00:00-05:00")
+        self.assertTrue(review.withdraw_row(self.path, native, "Wrong switch.", stamp, self.root))
+        self.check_receipt(native, attempt, words, "2026-12-03")
+        review.reopen_row(self.path, native, "Try again.", stamp, self.root)
+        change_page.save_change_slots(self.path, native, {"validation": {
+            "attempt": "later", "state": "pending", "feedback": "Check red.", "recipients": [OWNER.id]}})
+        review.record_review_log(self.path, native, words, self.root, feedback_request_id=review.LIST_VERDICT_MARK + "later")
+        self.check_receipt(native, attempt, words, "2026-12-03")
+
+    def test_page_validation(self) -> None:
+        native = self.native()
+        _ = review.mark_row(self.path, native, MOMENT, self.root)
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        delivery = change_routing.delivery_path(root, self.path, native)
+        fields: change_page.StoredDeliverySlots = {"waiting_why": "Check the switch.", "validation": {
+            "attempt": SLOT, "state": "pending", "feedback": "Check blue.", "recipients": [OWNER.id]}}
+        change_page.save_change_slots(self.path, native, fields)
+        _ = delivery.write_text(json.dumps(fields))
+        review_later.save(native, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+        target = review.LinkedVerdictTarget(MORTY.id, self.identity, "page", SLOT)
+        cleanup = replace(review.PendingVerdictCleanup.for_row(root, self.path, native), verdict="works", list_target=target)
+        cleanup.save()
+        result = review.save_verdict(self.path, native, "works", self.root, cleanup=cleanup)
+        self.assertIsInstance(result, review.VerdictSaved)
+        saved = self.saved()
+        event = review_events.decode(item_changes.cells(saved, native)["Review log"])[-1]
+        self.assertEqual(event.feedback_request_id, review.LIST_VERDICT_MARK + "page")
+        day = event.time.date().isoformat()
+        expected = {**fields.get("validation", {}), "completed_validation": SLOT, "result": "works"}
+        self.assertEqual(saved.record_details[native].get("validation"), {**expected, "waiting_why": "Check the switch."})
+        change_page.apply_saved_linked_verdict(cleanup, status)
+        self.assertEqual(self.saved().record_details[native].get("validation"), expected)
+        self.assertNotIn(native, review_later.times())
+        self.assertFalse(delivery.exists())
+        self.check_receipt(native, SLOT, "works", day)
+        self.assertTrue(review.withdraw_row(self.path, native, "Wrong switch.", MOMENT, self.root))
+        self.check_receipt(native, SLOT, "works", day)
+        review.reopen_row(self.path, native, "Try again.", MOMENT, self.root)
+        for attempt in ("replaced", "next"):
+            fields["validation"] = {"attempt": attempt, "state": "pending", "feedback": "Check red.", "recipients": [OWNER.id]}
+            change_page.save_change_slots(self.path, native, fields)
+            _ = delivery.write_text(json.dumps(fields))
+        before = self.saved()
+        data = delivery.read_bytes()
+        change_page.apply_saved_linked_verdict(cleanup, status)
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(delivery.read_bytes(), data)
+        self.check_receipt(native, SLOT, "works", day)
+        details = cast(new_records.ChangeDetails, before.record_details[native])
+        replaced = item_changes.validation_attempt(details, "replaced")
+        assert replaced
+        self.assertNotIn("result", replaced)
+        self.assertEqual(item_changes.finish_validation(before, native, "replaced", "works"), before)
+
+    def test_validation_history(self) -> None:
+        native = self.native()
+        first: change_page.StoredDeliverySlots = {
+            "validation": {"attempt": SLOT, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]},
+            "waiting_why": "Check the light.", "handed_at": MOMENT.isoformat()}
+        change_page.save_change_slots(self.path, native, first)
+        item_changes.edit_change(self.path, native, lambda item, key: item_changes.finish_validation(item, key, SLOT, "Red."))
+        for _ in range(2):
+            change_page.save_change_slots(self.path, native, {"validation": {
+                "attempt": "next", "state": "sent", "feedback": "Check again.", "recipients": [MORTY.id]}})
+        change_page.save_change_slots(self.path, native, {})
+        saved = self.saved()
+        details = cast(new_records.ChangeDetails, saved.record_details[native])
+        expected = {**first.get("validation", {}), "waiting_why": first.get("waiting_why"),
+                    "handed_at": MOMENT.isoformat(), "completed_validation": SLOT, "result": "Red."}
+        self.assertEqual(details.get("earlier_validations"), [expected])
+        self.assertEqual(item_changes.validation_attempt(details, SLOT), expected)
+        self.assertEqual(item_changes.validation_attempt(details, "next"), {
+            "attempt": "next", "state": "sent", "feedback": "Check again.", "recipients": [MORTY.id],
+            "completed_validation": "next"})
+        self.assertEqual(item_changes.finish_validation(saved, native, SLOT, "Late."), saved)
+
+    def test_verdict_history(self) -> None:
+        saved = self.saved()
+        for words in ("works", "not works", "works", ""):
+            cells = item_changes.cells(saved, KEY)
+            cells.update(Verdict=words, Date="2026-12-21")
+            saved = item_changes.changed_cells(saved, KEY, cells)
+        self.assertNotIn("verdict", saved.record_details[KEY])
+        self.assertEqual(saved.record_details[KEY].get("earlier_verdicts"),
+                         [{"words": words, "date": "2026-12-21"} for words in ("works", "not works")])
+
+    def test_item_verdict(self) -> None:
+        attempt = "list-" + SLOT
+        the_list.apply_linked_change_fault(MORTY.id, self.identity, KEY, attempt, "Still red.")
+        before = self.saved()
+        cells = item_changes.cells(before, KEY)
+        self.assertEqual(review.linked_verdict_for_attempt(cells, attempt), "Still red.")
+        fault, = review_events.decode(cells["Review log"])
+        self.assertEqual(fault.who, "nate")
+        review.record_review_log(self.path, "C1", ASK.words, self.root, feedback_request_id="prompt", before=fault)
+        after = self.saved()
+        self.assertEqual(records.change_verdicts(after, KEY), records.change_verdicts(before, KEY))
+        self.assertEqual(review_events.decode(item_changes.cells(after, KEY)["Review log"])[-1], fault)
+        duplicate = change_move.event(KEY, replace(fault, words="not works: Still red."))
+        merged = replace(after, log=(*after.log, duplicate))
+        self.assertEqual([event.words for event in review_events.decode(item_changes.cells(merged, KEY)["Review log"])],
+                         [ASK.words, "not works: Still red."])
+
+        for form in ("item", "standalone", "Review page"):
+            for words in ("Works on the Mac, but fails on Linux.", "Fine at first, then crashes."):
+                with self.subTest(form=form, words=words):
+                    item = self.add("Keep the shared report open")
+                    bug = records.ListReport(records.ReportKind.BUG, "investigation/" + item.id, "A fault.")
+                    store = records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, records.with_report(item, bug))
+                    key = item_changes.save(self.path, item.id, "The switch is blue.", {
+                        "request": SLOT, "producer": OWNER.id, "merge": "", "listing": self.path.name,
+                        "check": "Press it.", "live": "2026-12-21", "image": "", "production": "Studio",
+                        "from_record": True, "urgency": ""}, False)["#"]
+                    published = records.load(MORTY.id, item.id)
+                    expected = words if form == "item" else "not works: " + words
+                    for _ in range(2):
+                        if form == "item":
+                            the_list.apply_linked_change_fault(MORTY.id, item.id, key, attempt, words)
+                        else:
+                            if form == "Review page":
+                                page = change_page.ReviewPage(self.path, self.root, (key,), "")
+                                assignment = change_routing.ChangeAssignment(change_routing.UnroutedChange(""), self.root)
+                                current = item_changes.cells(records.load(MORTY.id, item.id), key)
+                                _ = review_actions.file_change_work(page, current, assignment, "not works", words)
+                            _ = review.record_verdict(self.path, key, expected, MOMENT.date(), self.root,
+                                                      file_linked_report=form == "standalone")
+                    saved = records.load(MORTY.id, item.id)
+                    projected = item_changes.cells(saved, key)
+                    self.assertEqual(review.current_verdict(projected),
+                                     review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, expected))
+                    entry, = review_events.decode(projected["Review log"])
+                    self.assertEqual(entry.words, expected)
+                    if form == "item":
+                        dated = replace(entry, time=datetime.fromisoformat("2026-12-01T12:00:00-05:00"))
+                        row = {"Review log": review_events.encode((dated,)), "Verdict": "works"}
+                        for day in ("2026-12-01", "", "unknown"):
+                            self.assertEqual(review.current_verdict({**row, "Date": day}),
+                                             review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, words))
+                        self.assertEqual(review.current_verdict({**row, "Date": "2026-12-02"}),
+                                         review.CurrentChangeVerdict(review.ChangeVerdictKind.WORKS, "works"))
+                    self.assertEqual(len(records.change_verdicts(saved, key)), int(form == "item"))
+                    self.assertEqual(records.item_reports(saved), records.item_reports(published))
+                    self.assertEqual((saved.reviews, saved.producer), (published.reviews, published.producer))
+                    the_list.close_reports(bug.kind, bug.evidence_key, "Fixed.", source="nate")
+                    self.assertEqual(records.load(MORTY.id, item.id), saved)
+
+    def test_fault(self) -> None:
+        native = self.native()
+        target = review.LinkedVerdictTarget(MORTY.id, self.identity, SLOT)
+        fault = "not works: The light stays off."
+        cleanup = replace(review.PendingVerdictCleanup.for_row(self.root / "reviews", self.path, native),
+                          list_target=target, verdict=fault)
+        for _ in range(2):
+            _ = review.save_verdict(self.path, native, fault, self.root, cleanup=cleanup)
+        result = item_changes.cells(self.saved(), native)
+        self.assertNotIn("Verdict", result)
+        self.assertEqual(review.linked_verdict_for_attempt(result, SLOT), fault)
+        self.assertEqual(len(review_events.decode(result["Review log"])), 1)
+
+    def test_picture(self) -> None:
+        native = self.native()
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"green")
+        green = image_store.register_change(shot)
+        _ = shot.write_bytes(b"blue")
+        blue = image_store.register_change(shot)
+        for number, image in (("C1", green), (native, green), ("C1", blue)):
+            _ = review.edit_row(self.path, number, review.KeepRowText(), MOMENT.date(), self.root, image=image)
+        self.assertEqual(item_changes.cells(self.saved(), KEY)["Image"], blue)
+        self.assertEqual(item_changes.cells(self.saved(), native)["Image"], green)
+        self.assertTrue(image_store.change_image(self.root / "reviews", green))
+
+    def test_queue(self) -> None:
+        native = self.native()
+        queue = review.ChangeQueue("studio", [urgency.Entry(native, item_changes.cells(self.saved(), native))])
+        _ = next_item.move_to_end(next_item.CHANGE, self.root, key=native, prepared=queue)
+        self.assertIn(native, urgency.ended("studio"))
+
+    def test_close_backfill(self) -> None:
+        native = self.native()
+        keys = {(self.identity, "bcdef123")}
+        self.assertEqual(review.close_backfilled_entries(keys, "works", self.root, MOMENT.date(), write=True), [native])
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
+        self.assertNotIn("Verdict", item_changes.cells(self.saved(), KEY))
+
+
+    def test_link(self) -> None:
+        native = self.native()
+        code, _, errors = run("clear-item", "--list", str(self.path), "--row", native, "--item", self.identity)
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(item_changes.cells(self.saved(), native)["Item"], "")
+        review.save_item_link(self.path, native, self.identity, self.root)
+        self.assertEqual(item_changes.cells(self.saved(), native)["Item"], self.identity)
+
+    def test_close(self) -> None:
+        native = self.native()
+        with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
+              patch.object(review, "end_row_scratch", return_value=[])):
+            review.record_close_verdicts(MORTY.id, self.identity, [native])
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
+
+    def test_close_completes_an_open_check(self) -> None:
+        native = self.native()
+        _ = review.mark_row(self.path, native, MOMENT, self.root)
+        validation = {"attempt": SLOT, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]}
+        delivery = change_routing.delivery_path(self.root / "reviews", self.path, native)
+        _ = delivery.write_text(json.dumps({"validation": validation}))
+        item = self.saved()
+        details = item.record_details[native] | {"validation": validation}
+        store = records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(item, record_details=item.record_details | {native: details}))
+        item_changes.drop_index()
+        with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
+              patch.object(review, "end_row_scratch", return_value=[])):
+            review.record_close_verdicts(MORTY.id, self.identity, [native])
+        saved = self.saved()
+        self.assertEqual(saved.record_details[native].get("validation"),
+                         {**validation, "completed_validation": SLOT, "result": "works"})
+        event, = review_events.decode(item_changes.cells(saved, native)["Review log"])
+        day = event.time.date().isoformat()
+        for stage in ("closed", "withdrawn", "reopened"):
+            if stage == "withdrawn":
+                self.assertTrue(review.withdraw_row(self.path, native, "Wrong switch.", MOMENT, self.root))
+            elif stage == "reopened":
+                review.reopen_row(self.path, native, "Try again.", MOMENT, self.root)
+            with self.subTest(stage=stage):
+                before = self.saved()
+                result = review.save_verdict(self.path, native, "works", self.root, validation_id=SLOT)
+                assert isinstance(result, review.VerdictSaved)
+                self.assertIn(f"already has this verdict ({day})", result.lines[0])
+                self.assertEqual(self.saved(), before)
+
+    def test_close_hidden(self) -> None:
+        native = self.native()
+        reason = "Only the test changes."
+        words = f"{delivery_store.NO_VISIBLE_CHANGE}: {reason}"
+        change = Visible(words, "Read the test", "The check passes.")
+        line = review.edit_row(self.path, native, change, MOMENT.date(), self.root)
+        record = delivery_store.DeliveryRecord("test", self.identity, delivery_store.DeliveryKind.MERGE, "bcdef123",
+            "main", (), (), delivery_store.NoVisibleChange(reason, OWNER.name), MOMENT.isoformat())
+        with patch.object(delivery_store, "records_for_merge", return_value=[record]):
+            review.close_confirmed_hidden(self.path, [line], record.merge, self.root, MOMENT.date())
+        result = item_changes.cells(self.saved(), native)
+        self.assertEqual(review.current_verdict(result).kind, review.ChangeVerdictKind.WORKS)
+        self.assertIn(OWNER.name, review_events.decode(result["Review log"])[-1].words)
+
+    def test_aliases(self) -> None:
+        native = self.native()
+        before = self.saved()
+        self.assertEqual(review.join_lists("sdlc", "builds"), ["Changes are on the List now, so join-lists wrote nothing."])
+        self.assertEqual(run("backfill-items"), (0, "Changes are on the List now, so backfill-items wrote nothing.\n", ""))
+        with redirect_stdout(StringIO()) as output:
+            _ = review.rename_list("sdlc", "builds", lambda: None)
+        self.assertEqual(output.getvalue(), "Changes are on the List now, so the rename changed no change list.\n")
+        self.assertEqual(self.saved(), before)
+        for key in (KEY, native):
+            self.assertEqual(item_changes.path_for(self.path.parent, key), self.path)
