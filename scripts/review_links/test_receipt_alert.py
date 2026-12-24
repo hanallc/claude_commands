@@ -480,7 +480,8 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                 text = (f"The server cannot read a stored press\nItem: {number or 'none'}\nAction: {action}\n"
                         + f"Last record in the save log: {state}\nFile time: {written}\nFile: {file}\n"
                         + "Last error: The file of the press is damaged.\n"
-                        + "Read the words in the file and apply the press for nate.\n"
+                        + "Read the words in the file. If the item does not have this press, apply it for nate.\n"
+                        + "The browser of nate can send the press again.\n"
                         + "Do not apply it if the last record is applied, confirmed, refused, undone or kept by rule 3.")
                 alert.assert_called_once_with(
                     holder.id if case in ("missing item", "unknown") else keeper.id, change_page.SENDER, text, purpose="alert",
@@ -499,9 +500,12 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
         target = save_log.Target(item.id, "tell")
         errors = StringIO()
         with (patch.object(time, "time", return_value=START) as clock, redirect_stderr(errors),
+              patch.object(save_log, "last_records", wraps=save_log.last_records) as read_log,
               patch.object(receipt_alert, "send_to_staff") as alert):
             _ = self.damaged_press(self.root / "damaged", target)
             holds, _ = self.damaged_press(self.root / "damaged", target)
+            receipt_alert.check_saves(holds, stopped=False)
+            read_log.assert_not_called()
             clock.return_value = START + 3600
             alert.side_effect = (OSError("The sender is not available."), change_page.DeliveryConfirmed(),
                                  change_page.DeliveryConfirmed())
@@ -509,6 +513,8 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                 receipt_alert.check_saves(holds, stopped=False)
             self.assertEqual(alert.call_count, 3)
             self.assertEqual(alert.call_args_list[0], alert.call_args_list[2])
+            # The first pass has two late files, the second pass has one and the third pass has none.
+            self.assertEqual(read_log.call_count, 2)
         self.assertIn("The sender is not available.", errors.getvalue())
 
     def test_a_missing_picture_or_a_damaged_press_starts_the_alert_check(self) -> None:

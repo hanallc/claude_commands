@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -99,21 +100,20 @@ class LastRecord:
     state: State | Literal["none"]
 
 
-def last_record(folder: Path, request: str) -> LastRecord:
-    """Return the item and the action of a request with its last state. The first line names the stored press."""
-    found = LastRecord(Target("", ""), "none")
+def last_records(folder: Path, requests: Iterable[str]) -> dict[str, LastRecord]:
+    """Return the item, the action and the last state of each request. The first line of a request names its press."""
+    found = dict.fromkeys(requests, LastRecord(Target("", ""), "none"))
     try:
         lines = (folder / FILE).read_text(encoding="utf-8", errors="replace").splitlines()
     except FileNotFoundError:
         return found
     for line in lines:
-        if request not in line:
-            continue
         try:
             entry = cast(dict[str, str], json.loads(line))
-            if entry["request_id"] == request:
-                target = Target(entry["item"], entry["action"]) if found.state == "none" else found.target
-                found = LastRecord(target, cast(State, entry["state"]))
+            last = found.get(entry["request_id"])
+            if last is not None:
+                press = Target(entry["item"], entry["action"]) if last.state == "none" else last.target
+                found[entry["request_id"]] = LastRecord(press, cast(State, entry["state"]))
         except (ValueError, KeyError, TypeError):
             continue
     return found

@@ -78,10 +78,6 @@ class StoreError(OSError):
     code: str = "console_down"
 
 
-class IncompleteHold(StoreError):
-    """Keep a request whose saved fields do not permit replay."""
-
-
 class MessagePending(OSError):
     """The server handled the save. Only its message to the producer waits."""
 
@@ -493,15 +489,11 @@ class Holds:
             return self._read_hold(path)
         except StoreError as error:
             print(f"review-links send hold {path.name}: {error}", file=sys.stderr)
-            return NoHold.DAMAGED if isinstance(error, IncompleteHold) else NoHold.UNKNOWN
+            return NoHold.UNKNOWN
 
     def _read_hold(self, path: Path) -> HoldFile | NoHold:
         """Read one file and remember it if it is damaged. A temporary read fault changes nothing."""
-        try:
-            saved = self._parse_hold(path)
-        except IncompleteHold:
-            self._track_damage(path, NoHold.DAMAGED)
-            raise
+        saved = self._parse_hold(path)
         self._track_damage(path, saved)
         return saved
 
@@ -521,11 +513,16 @@ class Holds:
 
     def _read_damage_alerts(self) -> dict[Path, StoredAlert]:
         try:
-            alerts = cast(dict[str, StoredAlert], json.loads(self._damage_alerts.read_text(encoding="utf-8")))
-            return {self.root / name: alert for name, alert in alerts.items()}
+            alerts = cast(object, json.loads(self._damage_alerts.read_text(encoding="utf-8")))
+            if not isinstance(alerts, dict):
+                raise ValueError("The alert state is not an object.")
+            # A start finds a damaged file again if its entry has a wrong shape.
+            return {self.root / name: cast(StoredAlert, cast(object, alert))
+                    for name, alert in cast(dict[str, object], alerts).items()
+                    if isinstance(alert, dict) and isinstance(cast(dict[str, object], alert).get("since"), (int, float))}
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError, AttributeError) as error:
+        except (OSError, ValueError) as error:
             # The key of an alert does not change, so the sender skips an alert that it already sent.
             print(f"review-links damaged send holds: {error}", file=sys.stderr)
             return {}
@@ -561,23 +558,18 @@ class Holds:
                 if valid_hold_id(saved["hold"]) and saved["hold"] != path.stem:
                     return saved
             elif saved["state"] == "pending" or saved["state"] == "applying":
-                try:
-                    _ = urlsplit(saved["path"])
-                    _ = base64.b64decode(saved["body"], validate=True)
-                    if not math.isfinite(saved["due"]) or not isinstance(cast(object, saved["headers"]), dict):
-                        raise ValueError("Invalid deadline or headers.")
-                except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
-                    raise IncompleteHold(str(error)) from error
+                _ = urlsplit(saved["path"])
+                _ = base64.b64decode(saved["body"], validate=True)
+                if not math.isfinite(saved["due"]) or not isinstance(cast(object, saved["headers"]), dict):
+                    raise ValueError("Invalid deadline or headers.")
                 return saved
             elif saved["state"] in ("released", "confirmed", "undone", "closing"):
                 return saved
         except FileNotFoundError:
             return NoHold.ABSENT
-        except IncompleteHold:
-            raise
         except OSError as error:
             raise StoreError(str(error)) from error
-        except (ValueError, KeyError, TypeError) as error:
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
             print(f"review-links send hold {path.name}: {error}", file=sys.stderr)
             return NoHold.DAMAGED
         print(f"review-links send hold {path.name}: unknown state", file=sys.stderr)
@@ -1436,11 +1428,10 @@ class Holds:
                 saved = self._existing(hold_id)
             except StoreError as error:
                 print(f"review-links send hold {hold_id}.json: {error}", file=sys.stderr)
-                if not isinstance(error, IncompleteHold):
-                    self._read_retries.add(hold_id)
-                    timer = threading.Timer(1, self._retry_read, (hold_id,))
-                    timer.daemon = True
-                    timer.start()
+                self._read_retries.add(hold_id)
+                timer = threading.Timer(1, self._retry_read, (hold_id,))
+                timer.daemon = True
+                timer.start()
                 return
             if not isinstance(saved, NoHold) and (saved["state"] == "pending" or saved["state"] == "applying"):
                 self._schedule(hold_id, saved)
@@ -1461,8 +1452,9 @@ class Holds:
         self._expire_refusals(oldest_refusal)
         with self._lock:
             for path in list(self._damaged):
-                # This read forgets a file that is gone or readable.
-                _ = self._saved(path)
+                if not path.exists():
+                    # This read forgets the file. The next loops read the other files.
+                    _ = self._saved(path)
         if not self._folder.is_dir():
             return
         for path in self._folder.iterdir():

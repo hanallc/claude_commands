@@ -6634,8 +6634,10 @@ It goes to the producer of the item, the recorded recipient of a Kill or the own
 With no known owner, it goes to the holder of `unrouted_alert_recipient`.
 A damaged press file also uses `save.receipt_alert_minutes`. The limit starts at the last write of the file.
 The server finds the item, the action and the last state of the request in `.review-link-save-log.jsonl`.
-That alert gives these three values, the time of the file and its full path. It asks the producer to apply the press for nate.
+That alert gives these three values, the time of the file and its full path.
+It asks the producer to apply the press for nate if the item does not have it. The browser can send the press again.
 It goes to the producer of the item. With no known item, it goes to the holder of `unrouted_alert_recipient`.
+Only the natedev server gives this alert.
 A file with incomplete fields is also damaged. A temporary read fault is not.
 `.review-link-holds-damaged.json` beside the hold folder keeps the state of these alerts, so a restart and the sweep do not remove it.
 The server removes the state of a file that is gone or readable. It never writes to the damaged file for an alert.

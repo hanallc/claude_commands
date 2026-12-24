@@ -201,11 +201,15 @@ def _give_alert(alert: send_hold.StoredAlert, owner: _AlertOwner, key: str, text
 
 def _check_damaged(holds: send_hold.Holds) -> None:
     """Give one alert for each stored press that the server cannot read. The save log names its item."""
-    for path, alert in holds.damaged_files().items():
+    damaged = holds.damaged_files()
+    records: dict[str, save_log.LastRecord] = {}
+    for path, alert in damaged.items():
         try:
             if not _late(alert["since"]) or not holds.still_damaged(path):
                 continue
-            last = save_log.last_record(holds.root, path.stem)
+            # The first late file reads the log for all files of this pass.
+            records = records or save_log.last_records(holds.root, (file.stem for file in damaged))
+            last = records[path.stem]
             owner: _AlertOwner = producer_map.NO_ROW
             try:
                 owner, _ = _linked_owner(last.target.item.rpartition("/")[2], producer_map.NO_ROW)
@@ -218,7 +222,8 @@ def _check_damaged(holds: send_hold.Holds) -> None:
                 f"Action: {last.target.action or 'unknown'}", f"Last record in the save log: {last.state}",
                 f"File time: {user_zone.shown_time(written, labeled=True)}", f"File: {path}",
                 "Last error: The file of the press is damaged.",
-                "Read the words in the file and apply the press for nate.",
+                "Read the words in the file. If the item does not have this press, apply it for nate.",
+                "The browser of nate can send the press again.",
                 "Do not apply it if the last record is applied, confirmed, refused, undone or kept by rule 3."))
             _give_alert(alert, owner, review_delivery_key(path, "", path.stem, purpose="damaged"), text,
                         functools.partial(holds.update_damage_alert, path))

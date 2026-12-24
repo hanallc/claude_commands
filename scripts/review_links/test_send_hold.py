@@ -366,7 +366,9 @@ class HoldsTests(unittest.TestCase):
         self.assertTrue(holds.send_now(absent, expect_post=True))
         self.assertEqual(cast(dict[str, object], json.loads((self.folder / f"{absent}.json").read_text()))["state"], "closing")
         self.assertEqual(holds.damaged_files(), {})
-        for key, content in (("1" * 24, b'{"state": "pending", "body": "d29y'), ("2" * 24, b'{"state": "other"}')):
+        for key, content in (("1" * 24, b'{"state": "pending", "body": "d29y'), ("2" * 24, b'{"state": "other"}'),
+                             ("3" * 24, b'{"state": "pending", "body": "d29yZHM="}'),
+                             ("4" * 24, b'{"state": "applying", "body": "d29yZHM="}')):
             with self.subTest(content=content), contextlib.redirect_stderr(io.StringIO()):
                 path = self.folder / f"{key}.json"
                 _ = path.write_bytes(content)
@@ -377,6 +379,23 @@ class HoldsTests(unittest.TestCase):
                 _ = holds.hold("/review", {}, b"words", 0, request_id=key)
                 self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
                 self.assertEqual(holds.damaged_files(), {})
+
+    def test_a_wrong_shape_in_the_alert_state_does_not_stop_the_server(self) -> None:
+        self.folder.mkdir(parents=True)
+        path = self.folder / f"{'1' * 24}.json"
+        _ = path.write_text("not json")
+        os.utime(path, (50, 50))
+        state = self.folder.with_name(f"{self.folder.name}-damaged.json")
+        name = f"{self.folder.name}/{path.name}"
+        shapes: tuple[tuple[object, float], ...] = (
+            (5, 50), ({}, 50), ([], 50), ({name: 5}, 50), ({name: {}}, 50), ({name: []}, 50), ({name: {"since": "1"}}, 50),
+            ({"other.json": 5, name: {"since": 1}}, 1))
+        for content, since in shapes:
+            with self.subTest(content=content), contextlib.redirect_stderr(io.StringIO()):
+                _ = state.write_text(json.dumps(content))
+                holds = Holds(self.folder, Replays())
+                holds.recover()
+                self.assertEqual(holds.damaged_files(), {path: {"since": since}})
 
     def test_the_sweep_of_an_old_refusal_keeps_the_damaged_words(self) -> None:
         holds = Holds(self.folder, Replays())
