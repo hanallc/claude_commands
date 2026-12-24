@@ -1905,7 +1905,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
              [(10, runner.id), (13, producer.id), (23, last.id)], 23),
             ("the asked agent stops after its producer has the question", 22, never, never,
              [(10, runner.id), (20, producer.id), (30, last.id)], 20),
-            ("the job ends between the send and the save", never, 20, never,
+            ("the run of the send cannot save its file", never, 20, never,
              [(10, runner.id), (20, producer.id), (31, last.id)], 21),
             ("the send fails", never, never, 20, [(10, runner.id), (21, producer.id), (31, last.id)], 20),
         )
@@ -1931,8 +1931,8 @@ class MovedSaveTests(ReviewLinksServerFixture):
                             keys.add(once_key)
                             accepted.append((minute, recipient.id))
 
-                    # The first save of this run comes before the send. The second one comes after it.
-                    fault = (patch.object(the_list, "_save_holders", side_effect=(None, OSError("The save failed.")))
+                    # This run saves nothing, so the next run sends the order again.
+                    fault = (patch.object(the_list, "write_text_atomic", side_effect=OSError("The save failed."))
                              if minute == save_fails_at else nullcontext())
                     with (fault, redirect_stderr(io.StringIO()),
                           patch.object(the_list, "now", return_value=asked + timedelta(minutes=minute)),
