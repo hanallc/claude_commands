@@ -7042,7 +7042,7 @@ const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'cod
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 let submitReply, failSubmit='', runs=[];
-const queuedProfiles=[];
+const queuedProfiles=[], timedSaves=new Set();
 let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={};
 let releaseMoveData, failMoveData=false;
 let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
@@ -7084,11 +7084,13 @@ window.fetch=async(path,options)=>{
  }
  submits.push(request);
  if(request.when){
+  if(loseSchedule==='reply'){loseSchedule='busy';timedSaves.add(request.request_id);throw new TypeError('Connection lost');}
   if(loseSchedule){loseSchedule=false;return Response.json({state:'unknown',reason:'The queue is locked.'},{status:503});}
   if(refuseSchedule){
    const reason=refuseSchedule;refuseSchedule='';
    return Response.json({state:'refused',reason},{status:409});
   }
+  timedSaves.add(request.request_id);
   return Response.json({state:'scheduled'});
  }
  if(rejectSubmit){rejectSubmit=false;throw new Error('Fixture connection closed.');}
@@ -7345,20 +7347,21 @@ window.fetch=async(path,options)=>{
   const mark=()=>roleRow('producer').querySelector('[data-move-member-mark]');
   check(!dialog.open && mark()?.textContent==='Saving' && !accountPosts.length,'A timed save closes the window at the press.');
   await flush();await flush();
-  check(mark()?.textContent==='Not saved: The account is full.','The row shows a refused timed save.');
+  check(mark()?.textContent==='Not moved: The account is full.','The row shows a refused timed save.');
   mark().click();await flush();
   check(dialog.open && field('[name=target][value=claude1]').checked && field('[name=when][value=percent]').checked &&
    percent.value==='7','The failure opens the same choices.');
-  loseSchedule=true;field('[data-move-submit]').click();
-  const timed=submits.at(-1), wrong=[];
-  const watch=new MutationObserver(()=>{if(/Not saved|Try again/.test(document.body.innerText)) wrong.push(mark()?.textContent);});
+  loseSchedule='reply';field('[data-move-submit]').click();
+  const timed=submits.at(-1), sent=submits.length, wrong=[];
+  const watch=new MutationObserver(()=>{if(/Not saved|Not moved|Try again/.test(document.body.innerText)) wrong.push(mark()?.textContent);});
   watch.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true});
   await flush();await refreshMoves();
   check(!loseSchedule && mark()?.textContent==='Saving','A timed save that waits keeps its mark.');
   while(mark()) await flush();
   watch.disconnect();
-  check(!wrong.length && submits.at(-1)!==timed && JSON.stringify(submits.at(-1))===JSON.stringify(timed),
-   'The page repeats the same timed save and shows no failure.');
+  check(!wrong.length && submits.length===sent+2 && timedSaves.size===1 &&
+   submits.slice(sent).every(again=>JSON.stringify(again)===JSON.stringify(timed)),
+   'After a lost reply and a busy server the page repeats the same timed save, and the server saves it one time.');
   check(!dialog.open && !mark() && timed.target.profile==='claude:opus:high' && timed.target.account==='claude1' &&
    JSON.stringify(timed.when)==='{"source":"claude3","percent":7,"measure":"all-models"}','Save the timed move of the role.');
   members.find(member=>member.id==='producer-2').override=true;
@@ -7421,6 +7424,50 @@ window.fetch=async(path,options)=>{
 })();
 </script>"""
         page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_a_new_page_shows_a_scheduled_move_that_still_waits(self) -> None:
+        waiting = r"""<script>
+let store;
+Object.defineProperty(window,'saveOutbox',{get:()=>store,set(outbox){
+ store=outbox;
+ // An earlier page left these saves.
+ for(const role of ['producer','showrunner']) store.start('left-'+role,location.pathname,
+  new Headers({'Content-Type':'application/json'}),JSON.stringify({action:'submit',scope:{role},
+   target:{profile:'claude:opus:high',account:'claude1'},preview_id:'p',request_id:'timed-'+role,
+   when:{source:'claude3',percent:7,measure:'all-models'}}),'Accounts','Save');
+}});
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const mark=role=>document.querySelector('[data-pilot-role='+role+'] [data-move-member-mark]')?.textContent;
+ try{
+  releaseMoveData();await flush();await flush();
+  check(submits.length===2 && mark('producer')==='Saving' && mark('showrunner')==='Saving','Show the saves that wait.');
+  answers['timed-producer'](Response.json({state:'refused',reason:'The account is full.'},{status:409}));
+  answers['timed-showrunner'](Response.json({state:'scheduled'}));
+  await flush();await flush();
+  check(mark('producer')==='Not moved: The account is full.','The row shows the reason of the server.');
+  check(mark('showrunner')===undefined && submits.length===2,'A saved move leaves the row.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        hold = """<script>
+const answers={}, fixtureFetch=window.fetch;
+window.fetch=(path,options)=>{
+ const request=options?.body?.startsWith?.('{') && JSON.parse(options.body);
+ if(!request?.when) return fixtureFetch(path,options);
+ submits.push(request);
+ return new Promise(resolve=>{answers[request.request_id]=resolve;});
+};
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        first, last = page.split("</script>", 1)
+        page = first + "</script>" + hold + waiting + last
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
@@ -8125,7 +8172,7 @@ window.fetch=async(path,options)=>{
   const saved=submits.at(-1);
   await flush();
   const lost=document.querySelector('[data-pilot-role=unit] [data-move-member-mark]');
-  check(!dialog.open && saved.request_id.startsWith('timed-') && lost?.textContent.startsWith('Not saved: '),
+  check(!dialog.open && saved.request_id.startsWith('timed-') && lost?.textContent.startsWith('Not moved: '),
    'The row shows a refused timed save.');
   lost.click();await flush();
   check(dialog.open && field('[name=when][value=percent]').checked,'The failure opens the same time.');

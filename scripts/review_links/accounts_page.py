@@ -3496,6 +3496,9 @@ async function requestMove(action,fields){
  const response=await send(location.pathname,{method:'POST',signal:pageRequestSignal(),
   ...(fields.when && {itemName:'Accounts',buttonName:'Save'}),
   headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...fields})});
+ return moveReply(action,response);
+}
+async function moveReply(action,response){
  let result;
  try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
  if(!response.ok){
@@ -3527,7 +3530,6 @@ new ResizeObserver(updateMoveScrollCue).observe(movePreviewRows);
 const moveRequests=new Map();
 // A move of this page, until the server names it.
 const pressedMoves=new Map();
-const scheduledMoveWaits=()=>[...pressedMoves.values()].some(move=>move.when && !move.answered);
 const moveReceiptKey=receipt=>JSON.stringify([receipt.operation_id,receipt.member_id]);
 const moveReceipts=new Map();
 let moveDraft=null, movePreviewRequest=0;
@@ -3797,7 +3799,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const page = new DOMParser().parseFromString(markup, 'text/html');
   const fresh = page.querySelector('[data-accounts]');
   if (request !== newestRequest || !current()) return;
-  const newer = reloadForNewScript(page, () => Boolean(hold()) || scheduledMoveWaits());
+  const newer = reloadForNewScript(page, () => Boolean(hold()));
   if (newer || hold()) return newer;
   if (!fresh) throw new Error('The page has no accounts.');
   const top = scrollY;
@@ -4215,7 +4217,7 @@ function memberMoveState(id,move,again){
  return again;
 }
 function moveFailureText(move){
- return (move.state==='pending' ? 'Pending: ' : move.when ? 'Not saved: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');
+ return (move.state==='pending' ? 'Pending: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');
 }
 function moveRowValues({role,member,profile_key}){
  const row=role ? moveEndpoint.roles.find(row=>row.role===role) :
@@ -5263,13 +5265,28 @@ function showMoveFailure(now,busy,focus,reason){
 // The row changes at the press. The server does the move after its reply, and the page refresh reads the result.
 async function startMove(draft,when){
  const {scope,target,preview_id,request_id}=draft;
- const move={scope,target,when,request_id,state:'moving',reason:''};
- pressedMoves.set(moveScopeKey(scope),move);
+ const move=pressMove({scope,target,when,request_id});
  moveDataReading=null;moveDataVersion++;
  closeMoveDialog();renderMemberProfiles();
  runningMove(moveScopeKey(scope))?.focus({preventScroll:true});
+ await finishMove(move,moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})}));
+}
+function pressMove({scope,target,when,request_id}){
+ const move={scope,target,when,request_id,state:'moving',reason:''};
+ pressedMoves.set(moveScopeKey(scope),move);
+ return move;
+}
+// A scheduled save can wait longer than the page that sent it. A new page shows it until the server answers.
+function showWaitingMoves(){
+ for(const entry of saveOutbox.active.values()){
+  if(entry.path!==location.pathname || entry.final || !entry.body?.startsWith('{')) continue;
+  void finishMove(pressMove(JSON.parse(entry.body)),
+   saveOutbox.send(entry).then(response=>moveReply('submit',response)));
+ }
+}
+async function finishMove(move,reply){
  try{
-  await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})});
+  await reply;
  }catch(error){
   if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;}
   // The server can have this request. The next read of the moves shows if it does.
@@ -5405,6 +5422,8 @@ quotaClear.addEventListener('click',async()=>{
   if(!hold()) void updates.refresh(true);
  }
 });
+saveOutbox.resume();
+showWaitingMoves();
 renderMemberProfiles();
 void readMoveReceipts();
 for(const name of ['resize','scroll']) addEventListener(name,()=>closeQuota(false),{passive:true});

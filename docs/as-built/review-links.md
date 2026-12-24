@@ -1921,7 +1921,8 @@ The page service does not restart for new code while a move runs. A stop of the 
 The row then shows **Pending** if the controller has the request, or the old values.
 A scheduled save closes the window at once, and the row shows **Saving**.
 The browser keeps the save and repeats it until the server answers. The row shows **Saving** during this time.
-If the server refuses the save, the row shows **Not saved:** and the reason. Click it to open the window with the saved choices.
+A new Accounts page shows a save that still waits.
+If the server refuses the save, the row shows **Not moved:** and the reason. Click it to open the window with the saved choices.
 Select **Remove** to restore the role default.
 A later group move replaces the account pin.
 A role default change keeps each member’s own profile.
