@@ -633,6 +633,7 @@ class StyleProposalsTests(unittest.TestCase):
             _ = fixture.git("init", "-q", "--initial-branch=main", "--template=")
             _ = fixture.git("config", "user.name", "Proposal tests")
             _ = fixture.git("config", "user.email", "proposals@example.invalid")
+            _ = fixture.git("config", "core.fsync", "none")
             fixture.write("Cargo.toml", '[workspace]\nmembers = ["alpha", "beta"]\n')
             for crate in ("alpha", "beta"):
                 fixture.write(f"{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "0.1.0"\n')

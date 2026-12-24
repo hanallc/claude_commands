@@ -48,6 +48,7 @@ class StyleFootprintTests(unittest.TestCase):
         _ = fixture.git("config", "user.name", "Footprint tests")
         _ = fixture.git("config", "user.email", "footprint@example.invalid")
         _ = fixture.git("config", "commit.gpgsign", "false")
+        _ = fixture.git("config", "core.fsync", "none")
         fixture.write("Cargo.toml", '[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n')
 
     @override
