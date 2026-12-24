@@ -303,8 +303,11 @@ class WorktreeAttributionTests(unittest.TestCase):
         _ = (phase.directory.parent / "2" / phase_reservation.FILES_FILE).write_text("sibling.txt\n")
         return phase
 
-    def record_again(self, *, target: str = "refs/heads/main", refuse: str = "") -> tuple[int, str, list[list[str]]]:
-        """Run record-active with a berth that has its real request limit; return the paths of each check."""
+    def record_again(self, *, target: str = "refs/heads/main", refuse: str = "",
+                     sibling_checks: int = 0) -> tuple[int, str, list[list[str]]]:
+        """Run record-active with a berth that has its real request limit; return the paths of each check.
+
+        A sibling phase holds every path of the first `sibling_checks` checks."""
         from scripts.lib import berth_board
 
         checks: list[list[str]] = []
@@ -318,7 +321,7 @@ class WorktreeAttributionTests(unittest.TestCase):
                 self.assertEqual(arguments[1], "new")
                 arguments = arguments[2:]
             else:
-                self.assertEqual(checks, [], "a later check must name the reservation of the first one")
+                self.assertLessEqual(len(checks), sibling_checks, "a later check must name the reservation of the phase")
             checks.append(arguments)
             request = json.dumps([{"kind": "file", "path": path} for path in arguments], separators=(",", ":"))
             if len(request) > 16 * 1024:
@@ -327,9 +330,12 @@ class WorktreeAttributionTests(unittest.TestCase):
             if refuse in arguments:
                 return subprocess.CompletedProcess(command, 1, json.dumps(
                     {"status": "blocked_by_overlap", "message": f"{refuse} is held"}), "")
+            holder, mapping = (("sibling", phase_reservation.LEFT_UNMAPPED) if len(checks) <= sibling_checks
+                               else ("new", "published"))
             return subprocess.CompletedProcess(command, 0, json.dumps({
                 "status": phase_reservation.CLEAR, "payload": {"data": {"acquisition": {
-                    "reservation_id": "new", "coordination_run_id": "c2", "phase_start_head": "head"}}}}), "")
+                    "reservation_id": holder, "coordination_run_id": "c2", "phase_start_head": "head",
+                    "session_mapping_publication": {"status": mapping}}}}}), "")
 
         board = berth_board.Board((berth_board.Reservation("old", target, self.first, "refs/heads/reservation-home",
                                                          ("own.txt",), "released", "clear"),))
@@ -377,6 +383,32 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertGreater(len(checks), 1)
         self.assertIn(f"{last} is held", errors)
+        self.assertEqual(self.recorded(phase), "old")
+
+    def test_a_check_after_the_paths_of_a_sibling_does_not_continue_its_reservation(self) -> None:
+        # List 6215: the old code sent the next part with `--reservation sibling`, so the sibling got those paths.
+        phase = self.reopened_phase(300, on_main=False)
+        code, errors, checks = self.record_again(sibling_checks=1)
+        self.assertEqual(code, 0, errors)
+        self.assertGreater(len(checks), 2)
+        self.assertEqual(self.recorded(phase), "new")
+
+    def test_a_refusal_of_a_later_check_names_the_reservation_that_stays(self) -> None:
+        # List 6215: the old refusal gave only the message of berth, so nobody knew which reservation held paths.
+        _ = self.reopened_phase(300, on_main=False)
+        last = "scripts/a_long_folder_name_that_fills_the_request/a_file_with_a_long_name_0299.txt"
+        code, errors, _ = self.record_again(refuse=last)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{last} is held (reservation new stays with the paths of the earlier checks)", errors)
+
+    def test_a_phase_whose_commits_the_target_has_says_so(self) -> None:
+        # List 6215: the old code said that nothing of the phase changed since its baseline.
+        phase = self.reopened_phase(1, on_main=False)
+        _ = self.git(self.main, "merge", "-q", "--ff-only", self.git(self.first, "rev-parse", "HEAD"))
+        code, errors, checks = self.record_again()
+        self.assertEqual((code, checks), (1, []), errors)
+        self.assertIn("the merge target already has every change of this phase to its paths since its baseline", errors)
+        self.assertNotIn("nothing of this phase changed", errors)
         self.assertEqual(self.recorded(phase), "old")
 
     def test_the_target_of_a_phase_with_no_reservation_is_the_production_merge_branch(self) -> None:

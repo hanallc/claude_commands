@@ -486,17 +486,22 @@ def check(root: Path, scopes: list[str], session_id: str) -> CheckAnswer:
     """Run `cargo-berth check <scopes> --json` from the repository root as `session_id`.
 
     Berth limits the size of one request, so many scopes go in several checks with one answer (List 6215).
-    The later checks continue the reservation of the first one. The first answer that is not clear is the answer.
+    The later checks continue the reservation that the phase holds. The first answer that is not clear is the answer.
     """
     parts = _check_parts(scopes)
     answer = _check_berth(root, parts[0], session_id)
     for part in parts[1:]:
         if answer.status != CLEAR:
             break
-        held = ["--reservation", answer.acquisition.reservation_id] if answer.acquisition is not None else []
-        following = _check_berth(root, [*held, *part], session_id)
+        # A `left_unmapped` answer can name the reservation of a sibling phase. No later check continues that one.
+        held = (answer.acquisition.reservation_id
+                if answer.acquisition is not None and answer.session_mapping != LEFT_UNMAPPED else "")
+        following = _check_berth(root, [*(["--reservation", held] if held else []), *part], session_id)
+        if following.status != CLEAR and held:
+            following = following._replace(
+                message=f"{following.message} (reservation {held} stays with the paths of the earlier checks)")
         # The first acquisition says how the session holds the reservation. A later check only adds paths to it.
-        if following.status != CLEAR or answer.acquisition is None:
+        if following.status != CLEAR or not held:
             answer = following
     return answer
 
@@ -3271,11 +3276,14 @@ def _record_active_from_changes_locked(session_dir: Path, directory: Path, reque
     if not scopes:
         if status == ACTIVE:
             return 0
+        every = attribute(phases, changed_since_baseline(root, baseline), root) if target else attribution
+        reason = ("the merge target already has every change of this phase to its paths since its baseline"
+                  if isinstance(every, Attribution) and every.by_phase.get(phase)
+                  else "nothing of this phase changed since its baseline")
         if recorded:
-            print(f"phase reservation: {stale}, and nothing of this phase changed since its baseline",
-                  file=sys.stderr)
+            print(f"phase reservation: {stale}, and {reason}", file=sys.stderr)
             return 1
-        print("phase reservation: nothing of this phase changed since its baseline; still awaiting first touch")
+        print(f"phase reservation: {reason}; still awaiting first touch")
         return 0
     session_id = staff.caller_identity()
     if os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1":
