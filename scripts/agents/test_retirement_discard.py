@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,6 +75,18 @@ class RetireDiscardTests(RetireUnitFixture):
             return original(argv, cwd, settings=settings)
 
         _ = self.enterContext(mock.patch.object(unit_retirement, "retirement_run", run))
+
+    def before_stop(self, action: Callable[[], None]) -> None:
+        """Run one action directly before the first stop of a session."""
+        original = self.stop_session
+        waiting = [action]
+
+        def stop(identity: str, *, deadline: float = 0) -> object:
+            if waiting:
+                waiting.pop()()
+            return original(identity, deadline=deadline)
+
+        _ = self.enterContext(mock.patch.object(stop_resume, "stop", stop))
 
     def test_the_refusal_names_the_state_and_the_command_that_ends_the_team(self) -> None:
         state = self.state()
@@ -186,29 +198,56 @@ class RetireDiscardTests(RetireUnitFixture):
         _ = self.draft.write_text("late\n", encoding="utf-8")
 
     def test_a_change_after_the_sessions_stop_keeps_the_folder(self) -> None:
-        stop = self.stop_session
+        self.before_stop(self.write_late)
+        self.check_late_change(self.state())
 
-        def stop_and_write(identity: str, *, deadline: float = 0) -> object:
-            self.write_late()
-            return stop(identity, deadline=deadline)
-
-        with mock.patch.object(stop_resume, "stop", stop_and_write):
-            state = self.state()
-            self.check_late_change(state)
+    def write_late_ignored(self) -> None:
+        _ = (self.worktree / ".unit.toml").write_text("late = true\n", encoding="utf-8")
 
     def test_ignored_files_written_after_the_first_copy_are_saved(self) -> None:
-        stop = self.stop_session
-
-        def stop_and_write(identity: str, *, deadline: float = 0) -> object:
-            _ = (self.worktree / ".unit.toml").write_text("late = true\n", encoding="utf-8")
-            return stop(identity, deadline=deadline)
-
+        self.before_stop(self.write_late_ignored)
         state = self.state()
-        with mock.patch.object(stop_resume, "stop", stop_and_write):
-            code, output = self.retire("--discard", state)
+        code, output = self.retire("--discard", state)
         self.assertEqual(code, 0, output)
         self.assert_team_ended()
         self.assertIn(f"{self.ref(state)}-2", output)
+        self.assertEqual(self.saved(f"{state}-2", ".unit.toml"), "late = true")
+
+    def test_a_failed_second_copy_returns_the_folder_and_the_next_run_completes(self) -> None:
+        _ = (self.worktree / ".unit.toml").write_text("early = true\n", encoding="utf-8")
+        moved = retirement_discard.second_name(self.worktree)
+        real_rescue = git_rescue.rescue
+        before: dict[Path, bytes] = {}
+
+        def files(folder: Path) -> dict[Path, bytes]:
+            return {path.relative_to(folder): path.read_bytes() for path in folder.rglob("*")
+                    if path.is_file() and path != folder / ".git"}
+
+        def rescue(folder: Path, name: str, *, generated: Sequence[Path] = (), retain_head: bool = False,
+                   earlier: str = "") -> git_rescue.RescueResult:
+            if folder == moved:
+                before.update(files(folder))
+                raise git_rescue.RescueError(("git",), "disk is full")
+            return real_rescue(folder, name, generated=generated, retain_head=retain_head, earlier=earlier)
+
+        self.before_stop(self.write_late_ignored)
+        state = self.state()
+        with mock.patch.object(git_rescue, "rescue", rescue):
+            code, output = self.retire("--discard", state)
+        self.assertEqual(code, 0, output)
+        self.assertIn("cannot save the files of alpha: git: disk is full", output)
+        self.assertNotIn("alpha retired", output)
+        self.assertTrue(self.worktree.is_dir())
+        self.assertFalse(moved.exists())
+        self.assertFalse(retirement_discard.last_name(self.worktree).exists())
+        self.assertEqual(before[Path(".unit.toml")], b"late = true\n")
+        self.assertEqual(files(self.worktree), before)
+        for name, text in (("work.txt", "changed"), ("new.txt", "new"), (".unit.toml", "early = true")):
+            self.assertEqual(self.saved(state, name), text)
+        code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn("alpha retired", output)
+        self.assert_team_ended()
         self.assertEqual(self.saved(f"{state}-2", ".unit.toml"), "late = true")
 
     def test_a_stop_during_the_deletion_is_completed_by_the_next_run(self) -> None:
