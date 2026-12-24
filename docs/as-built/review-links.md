@@ -5944,7 +5944,7 @@ At a refresh, one `POST /console/list-go-words` sends each kept Go with its word
 | --- | --- | --- |
 | `delivered` | The server has these words, and no delivery is open. | Removes the words and their notice. |
 | `waiting` | The server has these words. The sender has not confirmed delivery. | Keeps the words and shows the retry button. |
-| `stored` | The server holds the Go, for example during a List stop, and applies it later. | Shows “Saved. Delivery is pending.” without a retry button. |
+| `stored` | The server holds the Go and applies it later, for example during a List stop, or a send of the Go still runs. | Shows “Saved. Delivery is pending.” without a retry button. |
 | `lost` | The server has no record of this Go. | Sends the words with `delivery-mode=lost`. |
 | `other` | The saved Go has no words, other words or another answer. | Shows “Not sent: Your words are not in the saved Go.” |
 | `unsaved` | The server has no save of this Go. | Shows “Not sent: The Go could not be saved. Try again.” |
