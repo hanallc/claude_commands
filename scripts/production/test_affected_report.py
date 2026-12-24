@@ -116,6 +116,21 @@ class AffectedReportTests(unittest.TestCase):
         self.assertIn(affected.SelectionMatch(affected.EvidenceKind.IMPORT, "scripts/checks/subject.py",
                                               name, "import in the base"), replay.selection.evidence[0].matches)
 
+    def test_report_names_a_changed_test_runner_file(self) -> None:
+        repo = self.new_repository()
+        name = "scripts/checks/test_reader.py"
+        runner = "scripts/test_times/module_run.py"
+        for path in (name, runner):
+            (repo / path).parent.mkdir(parents=True)
+            _ = (repo / path).write_text("VALUE = 1\n")
+        base = commit_repository(repo, "Add a test and the runner")
+        _ = (repo / runner).write_text("VALUE = 2\n")
+        head = commit_repository(repo, "Change the runner")
+        replay = affected_report.replay(repo, base, head, {name: module_read_record([], [], [])})
+        lines = affected_report.report(replay, name, as_json=False).splitlines()
+        self.assertIn("     1  test runner file", lines)
+        self.assertIn(f"  test runner file  {runner}  via {name}", lines)
+
     def test_replay_matches_used_read_directory_markers(self) -> None:
         repo = self.new_repository()
         name = "scripts/checks/test_reader.py"
