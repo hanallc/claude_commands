@@ -82,6 +82,8 @@ ITEM_LINE = re.compile(r"^(?:- |\d+\. )(?P<text>.+)$")
 ITEM_LEAD = re.compile(r"^\*\*(?P<title>.+?)\*\*")
 ITEM_KINDS = {"Also found": "also found", "Noted": "noted"}
 UNMEASURED_RANK = 2
+# Each report key of a candidate starts with this text.
+KEY_START = "efficiency/"
 # The name urgency.py pins the candidate /next showed under.
 QUEUE = "efficiency"
 
@@ -191,7 +193,8 @@ def list_candidates(identity: str = "") -> Iterator[ListCandidate]:
     """Read each candidate from its report. Keep the ledger order for equal gains on the same night."""
     if not moved():
         return
-    rows = list_records.scan_list_records(only_items=frozenset((identity,))) if identity else list_records.scan_list_records()
+    rows = (list_records.scan_list_records(only_items=frozenset((identity,))) if identity
+            else list_records.scan_list_records(naming=(KEY_START,)))
     found: list[ListCandidate] = []
     for row in rows:
         for report in list_records.item_reports(row.item):
