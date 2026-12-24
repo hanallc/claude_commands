@@ -233,115 +233,65 @@ During the first Review build, a JSON or body request of the Studio gets status 
 
 **Ruled out:** A loading view of the Review page, because that page goes away.
 
-### Phase 9 — The page of a console that is down  · status: todo
+### Phase 9 — The page of a console that is down  · status: done
 
-**Depends on:** Phase 6
+#### As-built
 
-#### Work Order
+When the console is down, the console frame shows one view with the approved words of view 2. The view names the outage time, the last press from the browser store, and the time to ask builds in Herdr. It needs no server when it shows.
 
-**Goal:** When the console is down, nate sees one page that keeps his last press and opens again by itself.
+`GET /console/health` writes and syncs one small file in the hold folder. It answers 200, or 503 with the code `console_down` when the disk refuses the write.
 
-**Spec:** Rule 9 of the save design, verbatim:
-
-> 9. **The only visible failure is a console that is down.** If the server does not answer or cannot write to its disk, the whole page shows one line that the console is down. The box keeps the words. The page sends them when the console returns. builds gets an alert at once.
-
-View 2, approved by nate on Dec 22 at 15:35 +07: http://100.103.14.30:8765/images/3fce61604f9a/image.png. It fills the page of the console frame and has these parts:
-
-- Title: "The Studio"
-- "The console is down since 12:41 +07"
-- "You do not need to do anything. This page opens again by itself."
-- Repair: "**builds** gets an alert at once and repairs it."
-- Your last press: "**Go** on “Show the disk page and its new alert”, with your words, at 12:41 +07. This browser keeps it and sends it when the console is back."
-- Still down at 12:56 +07: "Ask in the **builds** tab in Herdr. That tab works without the console."
-
-1. Put the view in a new module `scripts/review_links/console_down.py`. `console.py` loads it with the frame, so it needs no server when it shows. It replaces the use of `#page-unavailable` (`console.py:1237`) for this cause.
-2. Add the GET path `/console/health`. It writes and syncs one small fixed file in the hold folder, then answers 200. A failed write answers 503 with the code `console_down`.
-3. A slow server is not a console that is down (simone, Dec 22). A page request with no answer proves nothing: it only starts a read of `/console/health`. These results count as down:
-   - A refused or broken connection, or the code `console_down`, on each health read for `console_down.after_seconds` (new key, value 10).
-   - A connected health read with no answer for `console_down.no_answer_seconds` (new key, value 60). The count of `after_seconds` starts at the end of this time (workqueue, Dec 22). Start a second read then, and keep the first one open.
-
-   Each answer 200 of `/console/health`, also a late one, shows that the server is alive and clears the count. Do not cancel a connected health read before `no_answer_seconds`. A normal server restart keeps its socket, so its requests wait and do not show the view.
-4. While the view shows, read `/console/health` each `frame_retry_seconds`. After an answer 200, send the stored entries and then show the page as it was, with its boxes and position.
-5. The time after "Still down at" is the down time plus `console_down.ask_minutes` (new key, value 15). The value 15 is a choice of code-on, not of nate.
-6. "Your last press" comes from the browser store: button name, item name, words or not, time. With no stored entry, leave this part out.
-7. Limit: the view can show only in a tab that loaded the console before. A new tab gets the error page of the browser, because the server gives no page then.
+The browser counts health failures from the first refused or broken connection, or the code `console_down`. After `console_down.after_seconds` (10) the view shows. A connected read with no answer starts the count only after `console_down.no_answer_seconds` (60). Each answer 200 clears the count, sends the stored saves and shows the page as it was.
 
 **Files:**
-- `scripts/review_links/console_down.py` — new: the view and its script
-- `scripts/review_links/console.py` — the connection
+- `scripts/review_links/console_down.py` — the view and its script
+- `scripts/review_links/console.py` — the connection to the frame
 - `scripts/review_links/serve.py` — `/console/health`
-- `config/review_links.conf`, `scripts/review_links/test_review_links_conf.py` — the three keys
-- `scripts/review_links/test_console_down.py` — new Firefox tests
+- `config/review_links.conf` — `console_down.after_seconds`, `console_down.no_answer_seconds`, `console_down.ask_minutes`
+- `scripts/review_links/test_console_down.py` — Firefox tests
+- `docs/as-built/review-links.md` — the health path and the view
 
-**Workers:** 2 writers
-- `impl` — `console_down.py`, `console.py`, `test_console_down.py`; hub: `console.py`
-- `test` — opens as impl: `serve.py`, config and its test, a picture of the view for the check against the approved picture
+**Binds later work:** A slow server is not a console that is down. Only the code `console_down` proves that the console is down.
 
-**State:** one health file in the hold folder
+**Gotchas:** The view also opens when the device of nate has no network, and its title is then wrong. List 6276 corrects this. A new tab gets the error page of the browser, because the server gives no page then.
 
-**Constraints from prior phases:** `save_outbox.py` holds the entries with item name, button name and time. The code `console_down` exists for a failed request write. The outer frame gets the outage time and the cause from the outbox. A pending apply or a List stop is not a console that is down. Phase 10 is complete on `grumpy-p10`: `console_watch.py` reads 200, 503 with `console_down`, and 404 of an older server.
+### Phase 10 — builds gets an alert when the console is down  · status: done
 
-**Acceptance gate:** Firefox tests cover a stopped server, a disk that refuses writes, a short restart with no view, a server that is alive and answers page requests and health reads after 20 seconds with no view, and the return with a stored Go that applies once. The picture agrees with the approved picture in words and layout. The changed test files pass.
+#### As-built
 
-### Phase 10 — builds gets an alert when the console is down  · status: todo
+`console_watch.py` reads `/console/health` outside the page server. One outage gives one urgent alert to the holder of the duty `build-queue-alerts` (builds). A failed send stays in the state file, and the next tick sends it again. The state clears with no message when the console answers.
 
-**Depends on:** Phase 9
+The tick of the notifier starts the watch every 15 seconds in the background, only on the console machine. A lock permits one watch at a time.
 
-#### Work Order
-
-**Goal:** A program outside the page server tells builds that the console is down.
-
-**Spec:** nate's approval of view 2 includes this alert.
-
-1. Add `scripts/review_links/console_watch.py`. It reads `/console/health` with the time limit `console_down.no_answer_seconds`, keeps one state file, and exits. A lock lets only one watch run at a time.
-2. The notifier tick starts it. `session-notifier.timer` runs `scripts/message/notifier.sh tick` each 15 s, so no system change is necessary. A notifier job has a shortest interval of one minute, so call the watch directly in `cmd_tick`, in the background, only on the machine that runs the page server. Read the name of that machine from the config. Do not write a host name in the code (workqueue, Dec 22). It must not hold the tick lock or delay the tick.
-3. The rule for a slow server is the rule of Phase 9 point 3. The console is down when refused or broken connections, or the code `console_down`, continue for `console_down.alert_after_seconds` (new key, value 30), or when one connected read gets no answer for `console_down.no_answer_seconds`. A late answer 200 clears the state. Then send one alert with `--urgent` to the receiver in `console_down.alert_recipient` (new key, value `builds`). One outage gives one alert. A failed send stays in the state file, and the next tick sends it again.
-4. The text names the time with its zone, the cause (no answer, or the disk refuses writes), and the state of `review-links.service`. When the console returns, the state clears with no message.
-5. Add the row to `scripts/alerts/registry.py` with the next free number: name "Console down", cause "The console does not answer or cannot save", recipient builds, repeat once for each outage, clears when the console answers.
+The alert goes out after `console_down.alert_after_seconds` (30) of refused or broken connections or disk errors, or after one connected read with no answer for `console_down.no_answer_seconds` (60). The text gives the time with its zone, the cause and the state of `review-links.service`.
 
 **Files:**
-- `scripts/review_links/console_watch.py` — new: the watch
+- `scripts/review_links/console_watch.py` — the watch
 - `scripts/message/notifier.sh` — the start in `cmd_tick`
-- `scripts/alerts/registry.py` — the alert row
-- `config/review_links.conf`, `scripts/review_links/test_review_links_conf.py` — the two keys
-- `scripts/review_links/test_console_watch.py` — new tests
+- `scripts/alerts/registry.py` — alert 81, "Console down"
+- `config/review_links.conf` — `console_down.alert_after_seconds`, `console_down.alert_recipient`
+- `scripts/review_links/test_console_watch.py` — tests
 - `docs/as-built/review-links.md`, `docs/as-built/session-notifier.md` — the watch
 
-**Workers:** 2 writers
-- `impl` — `console_watch.py`, `test_console_watch.py`, config and its test
-- `test` — opens as impl: `notifier.sh`, `registry.py`, the as-built text
+**Binds later work:** The watch and the view use the same limit for a slow server.
 
-**State:** one state file of the watch
+**Gotchas:** `test_console_watch.py` fails intermittently (List 6264).
 
-**Constraints from prior phases:** `/console/health` answers 200, or 503 with `console_down`. The view says "builds gets an alert at once".
+### Phase 11 — For you carries the last Review actions  · status: done
 
-**Acceptance gate:** Tests with a fake server and a fake send cover one outage, a short restart with no alert, a server that answers after 20 seconds with no alert, a failed send, a return, and a second outage. The tick returns before a slow read ends. The alert tests and the notifier tests pass.
+#### As-built
 
-### Phase 11 — For you carries the last Review actions  · status: todo
+A command card and a rebuild card in For you show the details that only the Review card had: the command facts, each rebuild request with its reason, requester and local time, and the rebuild history. `for_you_page.action_details` makes the facts and the history.
 
-**Depends on:** Phase 8
-
-#### Work Order
-
-**Goal:** For you shows all that nate needs for a command or a rebuild, so the Review page is not necessary for actions.
-
-**Spec:** List 2287, Phase 2, functions 1 and 22 of its table. Use the existing Clear action. Carry over only the parts that For you does not show today: command context, rebuild history or links, requester detail, completion and evidence. The Review card gets its details from `review_page.for_you_details`. For you shows the command, the reason, the place and the completion text (`for_you_page.py`, near 329). Clear is `for_you.clear_card`, and it has a receipt. First compare a regular card and a rebuild card on a sealed copy and list the missing parts. Then add only those parts. Do not copy code: move a shared builder to one place. If the result shows a new thing to nate, send one dark desktop picture to workqueue before the merge.
+Clear uses the signed request and the receipt. The action store records "Cleared in For you." as completion evidence. Clear records the rebuild occurrence and leaves the rebuild requests in place.
 
 **Files:**
-- `scripts/review_links/for_you_page.py` — the missing parts
-- `scripts/review_links/for_you.py` — completion and evidence data
-- `scripts/review_links/review_page.py` — the shared builder of the details
-- `scripts/review_links/test_for_you_page.py`, `scripts/review_links/test_serve.py` — tests
+- `scripts/review_links/for_you_page.py`, `for_you_rows.py` — the details
+- `scripts/review_links/review_page.py` — it uses the shared details
+- `scripts/review_links/test_for_you_page.py`, `test_serve.py` — tests
 - `docs/as-built/for-you.md` — the card parts
 
-**Workers:** 1 writer. The page and its data change together.
-- `impl` — all files
-
-**State:** none
-
-**Constraints from prior phases:** Each Clear goes through the browser store and has a receipt. List 5907 is on main and set the present rows of `for_you_page.py`.
-
-**Acceptance gate:** On a sealed copy, a regular card and a rebuild card show each part of the Review card, and Clear completes each one once. The changed test files pass.
+**Binds later work:** For you has each action of the Review page for a command or a rebuild, so Phase 20 can remove those cards.
 
 ### Phase 12 — Shared routes for a moved family  · status: done
 
