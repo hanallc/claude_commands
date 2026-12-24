@@ -33,6 +33,7 @@ from scripts.lib import conf
 from scripts.production import record_store, staff, the_list
 from scripts.production.staff import StaffSnapshot
 from scripts.review_links import full_cleanup, page_frame, record_table, settings_page, studio_page
+from scripts.review_links.start_order import StartJob, StartOrder
 
 if TYPE_CHECKING:
     from scripts.review_links.review_items import ReviewItem
@@ -954,6 +955,7 @@ class PageReaders:
     review: PageReader = field(default_factory=PageReader)
     saved_at: float = -math.inf
     saves: int = 0
+    start_order: StartOrder = field(default_factory=StartOrder)
 
     def read_studio(self) -> None:
         self.review.read()
@@ -1030,6 +1032,7 @@ class StudioPageCache:
         """Stop the worker and wait for a render in progress, so that no render reads after the server closes."""
         with self._lock:
             self._stop.set()
+        self.readers.start_order.stop()
         self.wake_worker()
         deadline = time.monotonic() + 5
         if self._thread.ident is not None:
@@ -1085,6 +1088,7 @@ class StudioPageCache:
     def _mark_saved(self) -> None:
         self.readers.saved_at = time.monotonic()
         self.readers.saves += 1
+        self.readers.start_order.need(StartJob.REVIEW, StartJob.STUDIO)
 
     def load(self, query: str) -> StudioPage | OldStudioPage:
         """Return the kept page at once for a page load, also when its sources changed.
@@ -1225,6 +1229,8 @@ class StudioPageCache:
               deadline: float = math.inf) -> StudioPage | PendingRefresh:
         """Check each page once. Only a bounded refresh can leave a render running."""
         bounded = math.isfinite(deadline)
+        if not bounded and query == START_QUERY:
+            self.readers.start_order.need(StartJob.STUDIO)
         keep_until = (time.monotonic() + _watch_settings().whole("page_request_timeout_seconds")
                       if bounded else -math.inf)
 
@@ -1300,6 +1306,13 @@ class StudioPageCache:
             checked = candidate
 
     def _publish_refresh(self, slot: _QuerySlot, query: str, owned: Future[StudioPage]) -> None:
+        # The tab shows the page before the restart, so its refresh is a start job too.
+        if (slot.page is not None and slot.page.inherited
+                and not self.readers.start_order.wait_turn(StartJob.STUDIO)):
+            with self._lock:
+                slot.rendering = None
+            owned.set_exception(StudioClosed("Studio cache is closed"))
+            return
         try:
             _ = self._publish(slot, query, owned, "read")
         except Exception:
@@ -1355,6 +1368,7 @@ class StudioPageCache:
                 if slots is not None:
                     self._trim_slots(slots)
             owned.set_exception(error)
+            self._finish_start_render(query)
             raise
         with self._lock:
             slot.rendering = None
@@ -1370,7 +1384,13 @@ class StudioPageCache:
             self._trim_renders(limit)
             page = self._slots.get(query, slot).page or page
         owned.set_result(page)
+        self._finish_start_render(query)
         return page
+
+    def _finish_start_render(self, query: str) -> None:
+        """Let the next start job run, also after a failed render."""
+        if query == START_QUERY:
+            self.readers.start_order.finish(StartJob.STUDIO)
 
     def wake_worker(self) -> None:
         self.readers.studio.ready.set()
@@ -1448,7 +1468,9 @@ class StudioPageCache:
             # A failed start render tries again at the clock age.
             if now < self._start_tried + clock_seconds():
                 return
-            self._start_tried = now
+            if not self.readers.start_order.wait_turn(StartJob.STUDIO):
+                return
+            self._start_tried = time.monotonic()
             cause = "start"
         elif self._save_waits():
             if self.defer_comparison():
