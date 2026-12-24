@@ -60,6 +60,7 @@ from scripts.production.staff_test_support import duty_holder_fixture, fixture_r
 
 RELAY = send.relay
 REQUEST_UNREAD_DELIVERY = review_hold.request_unread_delivery
+RELEASE_COMMANDS = frozenset(("release-worker", "deliver-kept", "release-producer-batch"))
 
 
 def setUpModule() -> None:
@@ -69,6 +70,25 @@ def setUpModule() -> None:
     notice_sender = mock.patch.object(failed_lookup, "send_notice")
     _ = notice_sender.start()
     unittest.addModuleCleanup(notice_sender.stop)
+
+
+@contextmanager
+def no_release_worker() -> Generator[None]:
+    """Start no detached release worker: it outlives its test and writes in the fixture folder during the removal.
+
+    The request file and the owner lock stay real. A test that replaces subprocess.Popen still sees the launch.
+    """
+    start = cast(Callable[..., None], subprocess.Popen.__init__)
+
+    def launch(process: subprocess.Popen[bytes], *args: object, **options: object) -> None:
+        command = args[0] if args else options.get("args")
+        if (options.get("start_new_session") and isinstance(command, list)
+                and not RELEASE_COMMANDS.isdisjoint(cast(list[object], command))):
+            return
+        start(process, *args, **options)
+
+    with mock.patch.object(subprocess.Popen, "__init__", launch):
+        yield
 
 
 def stream(*events: dict[str, object]) -> str:
@@ -407,6 +427,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
         FakeProducerTimers(self.root).install(binaries)
         _ = self.enterContext(mock.patch.object(review_hold, "_timer_output", self.timer_output))
         _ = self.enterContext(mock.patch.object(review_hold, "start_reply_timer_check"))
+        self.enterContext(no_release_worker())
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             **daemon_environment(self.root), "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
             "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
