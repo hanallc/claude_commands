@@ -9,7 +9,7 @@ import tempfile
 from typing import override
 import unittest
 
-from scripts.lib.helper_tree_test_support import LeftOutFiles, copy_helpers
+from scripts.lib.helper_tree_test_support import LeftOutFiles, copy_helpers, helper_files, with_imports
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 COPIED = "scripts/lib/conf.py"
@@ -50,6 +50,13 @@ class LeftOutFilesTests(unittest.TestCase):
 
     def test_a_listed_file_passes(self) -> None:
         result = self.result(lambda: self.assertTrue((self.installed / COPIED).read_text()))
+        self.assertTrue(result.wasSuccessful(), result.failures)
+
+    def test_an_import_of_a_listed_file_passes(self) -> None:
+        for name in ("scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py"):  # The second import is in a function.
+            with self.subTest(name=name):
+                self.assertIn(Path(name), with_imports(frozenset({Path(COPIED)}), helper_files(("scripts/lib",))))
+        result = self.result(lambda: self.assertTrue((self.installed / "scripts/lib/conf_fixture.py").read_text()))
         self.assertTrue(result.wasSuccessful(), result.failures)
 
     def test_a_python_program_that_accepts_the_error_fails(self) -> None:

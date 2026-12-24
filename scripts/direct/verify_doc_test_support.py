@@ -31,7 +31,8 @@ from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 VERIFY = Path(__file__).with_name("verify.sh")
 SCRIPTS = VERIFY.parent.parent
-# The helper files that these tests use. A test that uses another helper file fails with its name.
+# The programs that these tests start or open by path. The fixture also copies the files that they import.
+# A test that uses another helper file fails with its name.
 HELPER_FILES = Path(__file__).with_name("verify_doc_helper_files.txt")
 
 

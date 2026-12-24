@@ -9,8 +9,10 @@ import importlib.util
 from itertools import takewhile
 from pathlib import Path
 import os
+import re
 import shlex
 import shutil
+import sys
 from time import perf_counter
 from typing import NamedTuple
 import unittest
@@ -80,9 +82,46 @@ def helper_files(folders: tuple[str, ...]) -> tuple[Path, ...]:
                  if any(relative.parts[:len(folder)] == folder for folder in selected))
 
 
+IMPORT = re.compile(r"^[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import[ \t]*(\([^)]*\)|.*)|import[ \t]+(.*))", re.MULTILINE)
+
+
+@cache
+def with_imports(programs: frozenset[Path], files: tuple[Path, ...]) -> frozenset[Path]:
+    """Add each file that the programs import, also inside a function."""
+    # The text match reads the largest program tree in a tenth of a second; ast.parse needs seconds in each test process.
+    modules: dict[str, list[Path]] = {}
+    for path in files:
+        if path.suffix == ".py":
+            module = path.parent if path.name == "__init__.py" else path.with_suffix("")
+            names = {".".join(module.parts)} | {module.name}.difference(sys.stdlib_module_names)
+            for name in names:
+                modules.setdefault(name, []).append(path)
+    found: set[Path] = set()
+    pending = list(programs)
+    while pending:
+        path = pending.pop()
+        if path in found:
+            continue
+        found.add(path)
+        if path.suffix != ".py":
+            continue
+        # An import of a module also runs the __init__.py of its package.
+        pending.extend(modules.get(".".join(path.parent.parts), ()))
+        for match in IMPORT.finditer((SOURCE / path).read_text(encoding="utf-8")):
+            package: str | None = match.group(1)
+            words: list[str] = re.findall(r"[\w.]+", match.group(2) or match.group(3) or "")
+            imported = words if package is None else [package, *(f"{package}.{word}" for word in words)]
+            for name in imported:
+                # A relative import finds its module by the plain name.
+                pending.extend(modules.get(name.lstrip("."), ()))
+    return frozenset(found)
+
+
 @dataclass(frozen=True)
 class LeftOutFiles:
     """Put a link to a trap at each helper file that a fixture does not copy.
+
+    The list names the programs that the tests start or open by path. The fixture also copies what they import.
 
     A test that uses such a file fails with the name of the file, also when the program under test accepts the error.
     """
@@ -98,10 +137,11 @@ class LeftOutFiles:
         return self.folder / "trap.py", self.folder / "trap.sh"
 
     def install(self, installed: Path, files: tuple[Path, ...]) -> tuple[Path, ...]:
-        """Link the files that the list does not name. Return the files to copy."""
-        named = {Path(line) for line in self.list_file.read_text(encoding="utf-8").splitlines()}
+        """Link the files that the listed programs do not import. Return the files to copy."""
+        named = frozenset(map(Path, self.list_file.read_text(encoding="utf-8").splitlines()))
         if absent := named.difference(files):
             raise ValueError(f"{self.list_file} names files that do not exist: {sorted(map(str, absent))}")
+        used = with_imports(named, files)
         self.folder.mkdir()
         python, shell = self.traps
         _ = python.write_text("import os\nname = os.path.abspath(__file__)\n"
@@ -115,7 +155,7 @@ class LeftOutFiles:
         shell.chmod(0o555)
         copied: list[Path] = []
         for relative in files:
-            if relative in named or (SOURCE / relative).is_symlink():
+            if relative in used or (SOURCE / relative).is_symlink():
                 copied.append(relative)
                 continue
             destination = installed / relative
@@ -141,7 +181,7 @@ class LeftOutFiles:
                     if (state := link.lstat()).st_atime_ns >= state.st_ctime_ns and link.readlink() in self.traps}
         if used or read:
             names = "\n".join(sorted(os.path.relpath(name, installed) for name in used))
-            _ = fail(f"The test uses files that its fixture leaves out. Add the files to {self.list_file}:\n{names}")
+            _ = fail(f"The test uses files that its fixture leaves out. Add each program that a test opens to {self.list_file}:\n{names}")
 
 
 @cache
