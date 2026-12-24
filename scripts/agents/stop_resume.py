@@ -4701,8 +4701,39 @@ def observe_restart_stay(identity: str, pane: str, kind: Literal["claude", "code
         print(f"{identity}: could not schedule the restart stay: {error}", file=sys.stderr)
 
 
+def _failed_test_session(identity: str) -> staff.StaffRow | None:
+    """Return the staff row only if the session has a test kind. An unreadable record keeps the phone alert."""
+    try:
+        row = staff.snapshot().by_current_session(identity)
+    except (staff.StaffUnreadable, ValueError) as error:
+        print(f"{identity}: staff anomaly: {error}", file=sys.stderr)
+        return None
+    return row if row is not None and is_test_kind(row.kind) else None
+
+
+def _send_test_restart_failure(row: staff.StaffRow, notice: RestartFailureNotice,
+                               quota: accounts.ExhaustedAccount | accounts.AccountHasQuota, key: str) -> bool:
+    """Tell the producer of account faults. A live producer never owns a test session."""
+    from scripts.production import duty_alert, unrouted_alert
+
+    account = notice["account"]
+    text = f"The {row.kind.replace('_', ' ')} {row.name} did not start on {account}."
+    if isinstance(quota, accounts.ExhaustedAccount):
+        text += f" {account} has 0% of its usage left until {quota.until}."
+    try:
+        recipient = duty_alert.recipient(staff.Duty.ACCOUNT_FAULTS)
+        unrouted_alert.send_message(recipient.address, "shutdown", recipient.message(text), key=key)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"{row.name}: could not send the test restart notice: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        return False
+    return True
+
+
 def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
-    """Deliver one alert for the active failure. A switched-off alert counts as sent."""
+    """Deliver one alert for the active failure. A switched-off alert counts as sent.
+
+    The alert of a test session goes to a producer. Only other sessions send a phone alert.
+    """
     from scripts.alerts import switch
     from scripts.notify.push_texts import render
 
@@ -4712,6 +4743,9 @@ def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
     def send(key: str) -> bool:
         account, session = notice["account"], notice["session"]
         exhausted = accounts.exhausted_account(account, datetime.now(timezone.utc))
+        test_session = _failed_test_session(identity)
+        if test_session is not None:
+            return _send_test_restart_failure(test_session, notice, exhausted, key)
         if isinstance(exhausted, accounts.ExhaustedAccount):
             return _send_move_push(render("accounts.restart_waits_for_quota", account=account, session=session,
                                           identity=identity, reset=exhausted.until), key)

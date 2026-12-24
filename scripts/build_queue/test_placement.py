@@ -862,6 +862,39 @@ class AwsGatePlacementTests(unittest.TestCase):
                 _ = fixture.run_pass()
                 self.assertIn(second.episode, fixture.server.current_assignments)
 
+    def test_a_run_that_replaces_a_waiting_aws_run_starts_in_its_place(self) -> None:
+        """The new run starts before a run that asked after the old run, and the old run leaves the line."""
+        with (PlacementFixture() as fixture, mock.patch.dict(
+                os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            fixture.configure_cloud_lanes(1)
+
+            def unit_gate(unit: str, *replaces: wire.RunIdentity) -> tuple[wire.PlacementRequest, wire.Reply]:
+                fixture.clock.advance(10)
+                request = aws_gate_request(fixture)
+                request = replace(request, run=fixture.run_owner(), identity=replace(
+                    request.identity, unit=unit, job=StepJob("test-affected"), replaces=replaces))
+                _ = read_aws_gate_evidence(fixture, request)
+                reply, = fixture.server.handle_request(request)
+                return request, reply
+
+            running, _ = unit_gate("other")
+            self.assertIn(running.episode, fixture.server.current_assignments)
+            old, waits = unit_gate("queue")
+            self.assertIsInstance(waits, wire.PlacementWait)
+            between, waits = unit_gate("other")
+            self.assertIsInstance(waits, wire.PlacementWait)
+            assert isinstance(old.run, wire.RunIdentity)
+            new, waits = unit_gate("queue", old.run)
+            self.assertIsInstance(waits, wire.PlacementWait)
+            self.assertNotIn(old.episode, fixture.server.placement_requests)
+
+            fixture.configure_cloud_lanes(2)
+            for request in (between, new):
+                _ = read_aws_gate_evidence(fixture, request)
+            _ = fixture.run_pass()
+            self.assertIn(new.episode, fixture.server.current_assignments)
+            self.assertNotIn(between.episode, fixture.server.current_assignments)
+
     def test_a_run_outside_the_daily_limit_starts_when_the_day_is_full(self) -> None:
         """A full day holds a counted AWS run; nate's words give a run its own spending answer, and it starts."""
         with PlacementFixture() as fixture:
