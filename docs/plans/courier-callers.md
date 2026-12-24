@@ -101,6 +101,7 @@ morty found these points in the review of `send_result.py`. Each one must be com
 2. `send.py` writes its header text on one line, as `cargo-courier` does. Then no text of a sender can look like a result line.
 3. `handoff_wait` gives no wait for KEPT with the state `submitted`. Some callers read “no wait” as “the message arrived”. Decide each one: `production/stall_watch.py` (2260, 2290, 2711), `production/the_list.py` (7036) and `review_links/change_page.py` (2960, 3039).
 4. `received` is true only for the state `confirmed`. With `submitted`, `direct/claude_worker.py` reports a failed launch and `hooks/conversation_pause.py` reports no send. The message can still arrive. Each of the two must wait for the final state, or say that the result is not known. It must not send again.
+5. `handoff_wait` gives `HELD` for a KEPT result with no `SEND_HANDOFF` line, unless its state is `submitted`. For a KEPT result of `cargo-courier` that goes at once, the page then shows a hold that does not exist (hermes, December 25). A KEPT result with a state line and no `SEND_HANDOFF` line must give no hold. Decide it together with point 3.
 
 ## Answers of iris, December 24
 
