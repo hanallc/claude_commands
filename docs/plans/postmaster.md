@@ -606,5 +606,5 @@ On main, a send can still fail and require manual recovery.
 ## Phase sockworker — a send test leaves no release worker behind (List 6131)  · status: done (on main e6196046cf)
 1. The change of List 2628 (5a057576e0) stops the shared send fixture from starting a detached release worker. The change of this unit is not used.
 
-## Phase typezero — the message tool files have no type warnings (List 5860)  · status: in test (postmaster-typezero-r2 417d82e65b)
+## Phase typezero — the message tool files have no type warnings (List 5860)  · status: done (on main 5f02b9e7de)
 1. The files in `scripts/message` have no type errors and no type warnings. The behavior of the message tool stays the same.
