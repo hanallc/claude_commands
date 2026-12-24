@@ -240,7 +240,7 @@ send._bound_relay(message, 2, [], {}, attempt)
               mock.patch.object(send, "STATE", Path(directory) / "message"),
               mock.patch.object(sessions, "sessions_dir", return_value=Path(directory)),
               mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
-              mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(send, "_relay_account", return_value=accounts.LegacyHomeLaunch()),
               mock.patch.object(models_registry, "claude_model", return_value="fixture"),
               mock.patch.object(send, "run") as launch):
             path = str(Path(directory) / "recipient.sock")
@@ -441,7 +441,7 @@ send._bound_relay(message, 2, [], {}, attempt)
               socket.socket(socket.AF_UNIX) as client,
               mock.patch.object(send, "STATE", Path(directory) / "message"),
               mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
-              mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(send, "_relay_account", return_value=accounts.LegacyHomeLaunch()),
               mock.patch.object(models_registry, "claude_model", return_value="fixture")):
             path = str(Path(directory) / "recipient.sock")
             listener.bind(path)
@@ -487,7 +487,7 @@ send._bound_relay(message, 2, [], {}, attempt)
         with (short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener,
               mock.patch.object(send, "STATE", Path(directory) / "message"),
               mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
-              mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(send, "_relay_account", return_value=accounts.LegacyHomeLaunch()),
               mock.patch.object(models_registry, "claude_model", return_value="fixture")):
             path = str(Path(directory) / "recipient.sock")
             listener.bind(path)
@@ -581,7 +581,7 @@ send._bound_relay(message, 2, [], {}, attempt)
         with (short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener,
               mock.patch.object(send, "STATE", Path(directory) / "message"),
               mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
-              mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(send, "_relay_account", return_value=accounts.LegacyHomeLaunch()),
               mock.patch.object(models_registry, "claude_model", return_value="fixture"),
               mock.patch.object(send, "_forward_relay_socket", side_effect=BrokenPipeError("fixture broken pipe"))):
             path = str(Path(directory) / "recipient.sock")

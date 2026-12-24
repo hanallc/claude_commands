@@ -7996,7 +7996,11 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
     member = _relay_sender_row(message.relay_sender_stamp or message.stamp, membership)
     if isinstance(member, NoStaffSender):
         with role_map.stored_role_map():
-            return _shared_relay_account(accounts.read_role_map().groups)
+            try:
+                groups = accounts.read_role_map().groups
+            except accounts.AccountsError:
+                return _staff_relay_fallback()
+            return _shared_relay_account(groups)
 
     reading = accounts.read_role_map(fresh=True)
     if not isinstance(reading.provenance, role_map.CurrentRoleMap):

@@ -329,6 +329,7 @@ A sender without a staff role uses the showrunners account from the local role m
 A worker uses the showrunners account when no Claude workers route is active.
 The relay does not use the `CLAUDE_CONFIG_DIR` of the sender for these messages, because a long run can hold an account that its team left.
 The relay uses the caller account only when the role map gives no account for the message.
+It also uses the caller account when a sender without a staff role cannot read the role map.
 For a sender without a staff role, the Mac reads the saved map without SSH.
 An announcement relay uses the staff snapshot from the send.
 If the staff read fails, a Claude announcement relay follows the rule for senders without a staff role.
