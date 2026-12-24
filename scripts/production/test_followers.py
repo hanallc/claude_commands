@@ -228,11 +228,11 @@ class SavedFollowerTests(unittest.TestCase):
         limit = test_the_list.scheduled_send_seconds()
         self.fixture.send_patch.stop()
 
-        def send(command: list[str], *, timeout: float, **options: object) -> subprocess.CompletedProcess[str]:
+        def send(command: list[str], *, timeout: float, input: str, **options: object) -> subprocess.CompletedProcess[str]:
             del options
             self.assertGreater(timeout, 0)
             self.assertLessEqual(timeout, limit)
-            if first.title in command[command.index("--text") + 1]:
+            if first.title in input:
                 raise subprocess.TimeoutExpired(command, timeout)
             return subprocess.CompletedProcess(command, 0, "SENT: delivered", "")
 

@@ -1605,6 +1605,10 @@ class SubmitStarts:
 
 SUBMIT_UNPROVED = SubmitUnproved()
 
+# Linux refuses one command argument of 128 KiB. Herdr reads a socket request below 1 MiB.
+_ARGUMENT_BYTES = 128 * 1024
+_SOCKET_TEXT_BYTES = 1024 * 1024 - 4096
+
 
 class RestorePaneEvidenceRun(pane_reader.PaneEvidenceRun):
     """Retain classified uncertainty for the duration of a worker restore."""
@@ -3995,10 +3999,20 @@ class Herdr(pane_reader.HerdrReader):
 
     def _prompt(self, pane: str, text: str, *,
                 proof: SubmitUnproved | SubmitStarts = SUBMIT_UNPROVED) -> None:
+        if len(text.encode()) >= _ARGUMENT_BYTES:
+            self._prompt_by_socket(pane, text, proof)
+            return
         arguments = ["agent", "prompt", pane, text]
         if isinstance(proof, SubmitStarts):
             arguments += ["--wait", "--until", "working", "--until", "blocked", "--timeout", str(proof.timeout_ms)]
         _ = self.run(*arguments)
+
+    def _prompt_by_socket(self, pane: str, text: str, proof: SubmitUnproved | SubmitStarts) -> None:
+        """Send a text that is too long for a command argument. Herdr types it whole and presses Enter once."""
+        if len(json.dumps(text)) > _SOCKET_TEXT_BYTES:
+            raise pane_reader.HerdrCommandNotStarted(f"{pane}: the message is longer than herdr accepts")
+        wait = {"until": ["working", "blocked"], "timeout_ms": proof.timeout_ms} if isinstance(proof, SubmitStarts) else None
+        _ = self.socket_request("agent.prompt", target=pane, text=text, wait=wait)
 
     def quit_agent(self, pane: str, terminal: str, target: str, timeout: float) -> None:
         """Quit the selected conversation and wait for its shell or pane closure."""

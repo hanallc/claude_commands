@@ -518,7 +518,7 @@ def lane_box(limit: target_config.LaneLimit, *, key: str, label: str, switch: st
 
 def switch_control(group: SwitchGroup, name: str, switch: SwitchSetting, registry: conf.ConfigRead) -> str:
     key = f'enabled.{switch.target}'
-    value = console_tune.build_setting_value(registry, key, console_tune.LanePage.MACHINES)
+    value = console_tune.build_setting_value(registry, key)
     enabled = registry.value(key, conf.on_off, default=False)
     return setting_controls.switch(switch.label, on=enabled, disabled=value is None,
         binding=setting_controls.SwitchData(setting_controls.SwitchHook.MACHINE_SETTING, switch_id(group, name)))
@@ -615,7 +615,7 @@ def local_icon(role: LocalRole) -> str:
 def local_card(registry: conf.ConfigRead, editable: Mapping[str, str]) -> str:
     switches = local_switches(registry)
     columns = tuple((role, switches[role]) for role in LocalRole if role in switches)
-    headings = (limits_view.PAGE_WORDS['repository'],
+    headings = ('Repository',
                 *(f'<span class="local-name" data-local-role="{role}">{local_icon(role)}{escape(switch.label)}</span>'
                   + switch_control(SwitchGroup.LOCAL, switch.target, switch, registry) for role, switch in columns))
     names = tuple(switch.target for _, switch in columns)
@@ -715,7 +715,7 @@ def render(directory: Path, *, now: float | None = None,
     except conf.Unusable as error:
         lists = {}
         notice = f'<p class="note">{escape(str(error))}</p>'
-    editable = console_tune.editable_lanes(registry, console_tune.LanePage.MACHINES)
+    editable = console_tune.editable_lanes(registry)
     settings = aws_machines.read_configuration()
     hana_unused = hana_unused_types(settings)
     content = (usage_card(registry, settings, editable) + local_card(registry, editable)
@@ -820,7 +820,8 @@ main.machines { max-width:none; margin:0; padding:22px 32px 18px; overflow-wrap:
 .machines .search-actions button { min-height:31px; padding:5px 14px; border-radius:6px; }
 .machines .search-actions [data-choose] { color:var(--filter-selected-ink); background:var(--filter-selected-bg); }
 .search-actions output { margin-right:auto; color:var(--ink-2); font-size:.8rem; }
-@media(max-width:1180px) { .machine-grid { grid-template-columns:1fr; } }
+/* Two columns need a page of 1417px for the longest machine and zone names; the window adds the scrollbar. */
+@media(max-width:1435px) { .machine-grid { grid-template-columns:1fr; } }
 @media(max-width:640px) {
  main.machines { padding:12px; }
  .machine-grid .card { overflow-x:auto; }
