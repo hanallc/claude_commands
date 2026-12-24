@@ -4120,7 +4120,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         except Exception as error:
             return DeliveryFailure(recipient, outbound.redact(str(error)))
         if (isinstance(outcome, DeliveryUnconfirmed) and outcome.held and outcome.needs_staff_receipt
-                and _watch_message(status, delivery, (recipient,))):
+                and _watch_message(status, delivery, (recipient,)) and outcome.kept):
             # The sender keeps the words for this person, and the watch alerts if no receipt arrives.
             return QuestionSendState.QUEUED
         return QuestionSendState.UNKNOWN if isinstance(outcome, DeliveryUnconfirmed) else QuestionSendState.SENT
