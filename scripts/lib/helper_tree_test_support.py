@@ -10,7 +10,6 @@ from itertools import takewhile
 from pathlib import Path
 import os
 import re
-import shlex
 import shutil
 import sys
 from time import perf_counter
@@ -117,24 +116,20 @@ def with_imports(programs: frozenset[Path], files: tuple[Path, ...]) -> frozense
     return frozenset(found)
 
 
+# A program that reads a file here gives it a new access time. The mount of a build folder can keep the old time.
+TRAP_ROOT = Path("/dev/shm")
+
+
 @dataclass(frozen=True)
 class LeftOutFiles:
     """Put a link to a trap at each helper file that a fixture does not copy.
 
-    The list names the programs that the tests start or open by path. The fixture also copies what they import.
-
-    A test that uses such a file fails with the name of the file, also when the program under test accepts the error.
+    The list names the programs that the tests start by path or by module name. The fixture also copies what they import.
+    A test that reads or runs a file that is not copied fails with the name of the file, also when the program under
+    test accepts the error.
     """
     list_file: Path
-    folder: Path
-
-    @property
-    def log(self) -> Path:
-        return self.folder / "used"
-
-    @property
-    def traps(self) -> tuple[Path, Path]:
-        return self.folder / "trap.py", self.folder / "trap.sh"
+    traps: Path
 
     def install(self, installed: Path, files: tuple[Path, ...]) -> tuple[Path, ...]:
         """Link the files that the listed programs do not import. Return the files to copy."""
@@ -142,46 +137,38 @@ class LeftOutFiles:
         if absent := named.difference(files):
             raise ValueError(f"{self.list_file} names files that do not exist: {sorted(map(str, absent))}")
         used = with_imports(named, files)
-        self.folder.mkdir()
-        python, shell = self.traps
-        _ = python.write_text("import os\nname = os.path.abspath(__file__)\n"
-                              + f"with open({str(self.log)!r}, 'a', encoding='utf-8') as used:\n"
-                              + "    _ = used.write(name + '\\n')\n"
-                              + "raise RuntimeError(f'The fixture leaves out {name}')\n", encoding="utf-8")
-        _ = shell.write_text("#!/bin/sh\nname=${BASH_SOURCE:-$0}\ncase $name in /*) ;; *) name=$PWD/$name ;; esac\n"
-                             + f"printf '%s\\n' \"$name\" >> {shlex.quote(str(self.log))}\n"
-                             + "echo \"The fixture leaves out $name\" >&2\nexit 1\n", encoding="utf-8")
-        python.chmod(0o555)
-        shell.chmod(0o555)
         copied: list[Path] = []
         for relative in files:
             if relative in used or (SOURCE / relative).is_symlink():
                 copied.append(relative)
                 continue
-            destination = installed / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.symlink_to(python if relative.suffix == ".py" else shell)
-            os.utime(destination, (0, 0), follow_symlinks=False)
+            trap = self.traps / relative
+            trap.parent.mkdir(parents=True, exist_ok=True)
+            message = f"The fixture leaves out {relative}"
+            # Python keeps no bytecode of a file with a syntax error, so each import reads the trap.
+            _ = trap.write_text(message + "\n" if relative.suffix == ".py" else f"echo '{message}' >&2\nexit 1\n", encoding="utf-8")
+            trap.chmod(0o555)
+            os.utime(trap, (0, 0))
+            link = installed / relative
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(trap)
         return tuple(copied)
 
-    def watch(self, case: unittest.TestCase, installed: Path) -> None:
-        """Fail the case at its end when it used a file that the fixture leaves out."""
-        for trap in self.traps:
-            os.utime(trap, (0, trap.stat().st_mtime))
-        case.addCleanup(self._check, case.fail, installed)
+    def watch(self, case: unittest.TestCase) -> None:
+        """Fail the case at its end when a left-out file was used."""
+        case.addCleanup(self._check, case.fail)
 
-    def _check(self, fail: Callable[[str], object], installed: Path) -> None:
-        used = set(self.log.read_text(encoding="utf-8").splitlines()) if self.log.exists() else set[str]()
-        read = any(trap.stat().st_atime for trap in self.traps)
-        if read and not used:
-            # A program read the text of a trap and did not run it. A link that was followed has a new access time.
-            # Path.walk follows no link, and readlink comes last, because each of them sets that time.
-            links = [folder / name for folder, _, names in installed.walk() for name in names if (folder / name).is_symlink()]
-            used = {str(link) for link in links
-                    if (state := link.lstat()).st_atime_ns >= state.st_ctime_ns and link.readlink() in self.traps}
-        if used or read:
-            names = "\n".join(sorted(os.path.relpath(name, installed) for name in used))
-            _ = fail(f"The test uses files that its fixture leaves out. Add each program that a test opens to {self.list_file}:\n{names}")
+    def _check(self, fail: Callable[[str], object]) -> None:
+        used: list[str] = []
+        for folder, _, names in os.walk(self.traps):
+            for name in names:
+                trap = os.path.join(folder, name)
+                if os.stat(trap).st_atime:
+                    os.utime(trap, (0, 0))
+                    used.append(os.path.relpath(trap, self.traps))
+        if used:
+            _ = fail("\n".join((f"The test uses files that its fixture leaves out. Add each program to {self.list_file}:",
+                                *sorted(used))))
 
 
 @cache

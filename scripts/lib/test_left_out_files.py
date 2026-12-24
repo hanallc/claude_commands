@@ -9,7 +9,7 @@ import tempfile
 from typing import override
 import unittest
 
-from scripts.lib.helper_tree_test_support import LeftOutFiles, copy_helpers, helper_files, with_imports
+from scripts.lib.helper_tree_test_support import LeftOutFiles, TRAP_ROOT, copy_helpers, helper_files, with_imports
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 COPIED = "scripts/lib/conf.py"
@@ -30,12 +30,13 @@ class LeftOutFilesTests(unittest.TestCase):
         """Run one case that only uses the private copy."""
         list_file = self.root / "files.txt"
         _ = list_file.write_text(listed + "\n")
-        left_out = LeftOutFiles(list_file, self.root / "left-out")
+        traps = self.enterContext(tempfile.TemporaryDirectory(prefix="left-out-traps-", dir=TRAP_ROOT))
+        left_out = LeftOutFiles(list_file, Path(traps))
 
         def case() -> None:
             _ = use()
 
-        test = unittest.FunctionTestCase(case, setUp=lambda: left_out.watch(test, self.installed))
+        test = unittest.FunctionTestCase(case, setUp=lambda: left_out.watch(test))
         _ = copy_helpers(self.root / "home", "scripts/lib", left_out=left_out)
         result = unittest.TestResult()
         _ = test.run(result)

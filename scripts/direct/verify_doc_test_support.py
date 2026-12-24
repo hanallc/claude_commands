@@ -1,7 +1,7 @@
 """Judge real Git trees with fake Cargo, without changing the caller's index."""
 from __future__ import annotations
 
-from scripts.lib.helper_tree_test_support import LeftOutFiles, VERIFY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.helper_tree_test_support import LeftOutFiles, TRAP_ROOT, VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
 from scripts.build_queue import placement
@@ -31,7 +31,7 @@ from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 VERIFY = Path(__file__).with_name("verify.sh")
 SCRIPTS = VERIFY.parent.parent
-# The programs that these tests start or open by path. The fixture also copies the files that they import.
+# The programs that these tests start by path or by module name. The fixture also copies the files that they import.
 # A test that uses another helper file fails with its name.
 HELPER_FILES = Path(__file__).with_name("verify_doc_helper_files.txt")
 
@@ -124,6 +124,7 @@ class VerifyDocFixture(unittest.TestCase):
     events: Path = Path()
     config: Path = Path()
     environment: dict[str, str] = {}
+    left_out: LeftOutFiles = LeftOutFiles(HELPER_FILES, Path())
 
     fixture_root: ClassVar[Path]
     fixture_seed: ClassVar[Path]
@@ -137,6 +138,9 @@ class VerifyDocFixture(unittest.TestCase):
         cls.fixture_root = Path(temporary.name) / "case"
         cls.fixture_seed = Path(temporary.name) / "seed"
         cls.fixture_root.mkdir()
+        traps = tempfile.TemporaryDirectory(prefix="verify-doc-traps-", dir=TRAP_ROOT)
+        cls.addClassCleanup(traps.cleanup)
+        cls.left_out = LeftOutFiles(HELPER_FILES, Path(traps.name))
         builder = cls()
         builder.root = cls.fixture_root
         builder.build_fixture()
@@ -150,8 +154,10 @@ class VerifyDocFixture(unittest.TestCase):
         # Dev-feature tests also instantiate this fixture without setUpClass.
         if "fixture_seed" not in type(self).__dict__ or not self.fixture_seed.exists():
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="verify-doc-test-")))
+            traps = self.enterContext(tempfile.TemporaryDirectory(prefix="verify-doc-traps-", dir=TRAP_ROOT))
+            self.left_out = LeftOutFiles(HELPER_FILES, Path(traps))
+            self.left_out.watch(self)
             self.build_fixture()
-            self.left_out().watch(self, self.root / "home/.claude")
             self.start_admission()
             return
         self.root = self.fixture_root
@@ -162,11 +168,8 @@ class VerifyDocFixture(unittest.TestCase):
         self.events = self.root / "cargo-events.jsonl"
         self.config = self.root / "lint.conf"
         self.environment = self.fixture_environment.copy()
-        self.left_out().watch(self, self.root / "home/.claude")
+        self.left_out.watch(self)
         self.start_admission()
-
-    def left_out(self) -> LeftOutFiles:
-        return LeftOutFiles(HELPER_FILES, self.root / "left-out")
 
     def start_admission(self) -> None:
         admission = caller_admission(self, self.root, self.environment)
@@ -178,7 +181,7 @@ class VerifyDocFixture(unittest.TestCase):
         self.repo = self.root / "workspace"
         self.repo.mkdir()
         home = self.root / "home"
-        _ = copy_helpers(home, *VERIFY_HELPERS, left_out=self.left_out())
+        _ = copy_helpers(home, *VERIFY_HELPERS, left_out=self.left_out)
         self.records = home / ".local/state/verify/doc_pass"
         self.events = self.root / "cargo-events.jsonl"
         self.config = self.root / "lint.conf"
