@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import subprocess
 import unittest
 
 from scripts.direct import verify_lint_scope_test_support as support
 from scripts.direct.verify_lint_scope_test_support import CARGO_STUB as CARGO_STUB
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 def assert_clippy_calls(fixture: support.VerifyLintScopeFixture, *, fix_passes: int = 1) -> None:
@@ -21,6 +23,22 @@ def assert_clippy_calls(fixture: support.VerifyLintScopeFixture, *, fix_passes: 
 
 
 class VerifyLintScopeTests(support.VerifyLintScopeFixture):
+    def test_a_changed_helper_in_the_private_home_runs_its_own_source(self) -> None:
+        installed = self.root / "home/.claude"
+        helper = installed / "scripts/lib/process_failure.py"
+        probe = "from scripts.lib import process_failure as helper; print(helper.__file__, getattr(helper, 'CASE', 'seed'))"
+
+        def loaded() -> str:
+            return subprocess.run([str(installed / "scripts/lib/py"), "-c", probe], cwd=self.root, env=self.environment,
+                                  text=True, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS).stdout
+
+        self.assertEqual(loaded(), f"{helper} seed\n")
+        original = helper.read_text(encoding="utf-8")
+        for case in ("first", "second"):
+            with self.subTest(case=case):
+                _ = helper.write_text(f"{original}\nCASE = {case!r}\n", encoding="utf-8")
+                self.assertEqual(loaded(), f"{helper} {case}\n")
+
     def test_cache_reads_build_info_again_only_for_publication(self) -> None:
         _ = self.enable_cache()
         events = self.root / "version-events"
