@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 from collections.abc import Mapping
 from contextlib import nullcontext, redirect_stderr
 from decimal import Decimal
+from html import unescape
 from http.client import HTTPConnection
 from http.server import HTTPServer
 from io import StringIO
@@ -27,9 +28,31 @@ from scripts.aws_target import instance_catalog, ledger, machines
 from scripts.lib import conf, waiting_rows
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import console_tune, for_you, machines_page, new_item, page_frame, save_receipts, send_hold, serve
+from scripts.review_links.browser_test_support import shared_chrome
 
 MERGE = machines_page.ListName.MACHINES
 HANA_GPU = machines_page.ListName.TEST_MACHINES
+# Report the column count, and each word in a table that wraps inside itself or goes over the edge of its cell.
+LAYOUT_PROBE = r'''<script>
+const faults = [];
+for (const cell of document.querySelectorAll('.machine-grid :is(td,th)')) {
+ const edge = cell.getBoundingClientRect().right + 0.5;
+ const texts = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+ for (let text; (text = texts.nextNode());) for (const word of text.data.matchAll(/\S+/g)) {
+  const range = document.createRange();
+  range.setStart(text, word.index); range.setEnd(text, word.index + word[0].length);
+  const boxes = [...range.getClientRects()].filter(box => box.width);
+  if (new Set(boxes.map(box => Math.round(box.top))).size > 1) faults.push('broken ' + word[0]);
+  if (boxes.some(box => box.right > edge)) faults.push('over ' + word[0]);
+ }
+ for (const child of cell.querySelectorAll('*'))
+  if (child.getBoundingClientRect().right > edge) faults.push('over ' + child.tagName);
+}
+const layout = document.createElement('output'); layout.id = 'layout';
+layout.textContent = JSON.stringify({
+ columns: getComputedStyle(document.querySelector('.machine-grid')).gridTemplateColumns.split(' ').length, faults});
+document.body.append(layout);
+</script>'''
 
 
 class MachinesPageTests(unittest.TestCase):
@@ -147,6 +170,30 @@ class MachinesPageTests(unittest.TestCase):
         self.assertIn('data-lane="lanes.cargo-aws.cargo-liner" data-shown="4"', body)
         for name in ('bevy', 'studio'):
             self.assertIn(f'<th scope="row">{name}</th>', body)
+
+    def layout(self, width: int) -> object:
+        """Draw the page with the longest machine and zone names, and return its columns and layout faults."""
+        folder = self.fixture()
+        names = {MERGE: ('m7a.16xlarge', 'c7a.16xlarge'), HANA_GPU: ('g4dn.12xlarge', 'g6e.12xlarge')}
+        _ = (folder / 'spot-prices.json').write_text(json.dumps({'prices': [{
+            'region': 'eu-central-1', 'zone': 'eu-central-1c', 'instance_type': name,
+            'usd_per_hour': '0.1934', 'read_at': 100010,
+        } for group in names.values() for name in group]}), encoding='utf-8')
+        kinds = {MERGE: instance_catalog.Kind.CPU, HANA_GPU: instance_catalog.Kind.GPU}
+        page = machines_page.render(folder, now=100020, read_lists=lambda: {
+            key: tuple(machines_page.ListedType(name, True, 64, kinds[key]) for name in group)
+            for key, group in names.items()})
+        path = folder / 'machines.html'
+        _ = path.write_text(page.decode().replace('</body>', LAYOUT_PROBE + '</body>'), encoding='utf-8')
+        shown = shared_chrome(self).dom(path, 'layout', reduced_motion=True, window_size=(width, 900)).stdout
+        return cast(object, json.loads(unescape(re.sub(r'<[^>]*>', '', shown))))
+
+    def test_a_narrow_page_shows_the_machines_in_one_column(self) -> None:
+        self.assertEqual(self.layout(1196), {'columns': 1, 'faults': []})
+
+    def test_two_columns_start_when_each_table_fits(self) -> None:
+        self.assertEqual(self.layout(1435), {'columns': 1, 'faults': []})
+        self.assertEqual(self.layout(1436), {'columns': 2, 'faults': []})
 
     def test_page_shows_the_real_hana_limits_and_the_unused_machines(self) -> None:
         folder = self.fixture()
