@@ -12212,7 +12212,7 @@ class MoveNowTests(unittest.TestCase):
                 self.assertIn("send.py", early.resume_command)
             if registers_at is not None:
                 self.assertTrue(saved_move_progress().active)
-                self.assertEqual(clock.elapsed, registers_at)
+                self.assertEqual(ticks[-1], registers_at)  # The delivery thread has its own clock.
                 return herdr.PromptSubmitted(_since)
             return herdr.PromptNotSubmitted("no receipt", state="unknown")
 
