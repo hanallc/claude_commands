@@ -2513,7 +2513,7 @@ def retirement_members(unit: unit_retirement.RetiringUnit, record: staff.StaffSn
     return [unit.staff_member, *record.children(unit.staff_member.id, "worker")]
 
 def retirement_remove(unit: unit_retirement.RetiringUnit, checked: RetirementCheck, *,
-                      close_tabs: Callable[[], str], settings: conf.ConfigRead) -> list[str]:
+                      close_tabs: Callable[[], str], own_shell: Callable[[int], bool], settings: conf.ConfigRead) -> list[str]:
     if checked.refusals:
         return checked.refusals
     if not unit.branch and not os.path.lexists(unit.worktree):
@@ -2570,7 +2570,7 @@ def retirement_remove(unit: unit_retirement.RetiringUnit, checked: RetirementChe
                 if reason := close_tabs():
                     return [reason]
                 if unit.discard is not None and unit.worktree.is_dir():
-                    if failed := retirement_discard.remove_folder(unit, unit.discard, settings=settings):
+                    if failed := retirement_discard.remove_folder(unit, unit.discard, own_shell=own_shell, settings=settings):
                         return failed
                 else:
                     result = unit_retirement.retirement_git(unit, "worktree", "remove", *force, str(unit.worktree), settings=settings)
@@ -3655,7 +3655,7 @@ def retirement_clear_worktree(unit: unit_retirement.RetiringUnit, *, settings: c
                     print(f"anomaly: {tab.client.session}:{tab.pane}: {reason}")
         return ""
 
-    failed = retirement_remove(unit, checked, close_tabs=close_tabs, settings=settings)
+    failed = retirement_remove(unit, checked, close_tabs=close_tabs, own_shell=partial(retirement_idle_shell, pane), settings=settings)
     if failed:
         report_retirement_cleanup(row, "Checkout cleanup is incomplete", ". ".join(failed))
         return RetirementResult.PENDING
@@ -4117,6 +4117,9 @@ def clean_retired_unit(unit: unit_retirement.RetiringUnit, record: staff.StaffSn
             report_retirement_cleanup(row, "Session cleanup is incomplete", ". ".join(dict.fromkeys(reasons)))
             return RetirementResult.PENDING
         retirement_release_reservations(unit, settings=settings)
+        if unit.discard is not None:
+            # An earlier run without the approval can have this reason to keep the folder.
+            _ = saved.pop("kept_work", None)
         if saved.get("kept_work"):
             copies.remove_trees(str(row.id))
         else:

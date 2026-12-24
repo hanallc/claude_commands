@@ -506,13 +506,15 @@ class GitRescueTests(unittest.TestCase):
 
     def test_the_folder_state_changes_with_each_file_that_git_does_not_ignore(self) -> None:
         _ = self.git(self.slot, "update-index", "--assume-unchanged", "tracked.txt")
-        before = self.index_bytes()
         states = [git_rescue.folder_state(self.slot)]
         for name, text in (("tracked.txt", "changed\n"), ("new.txt", "new\n"), ("new.txt", "newer\n")):
             _ = (self.slot / name).write_text(text)
             states.append(git_rescue.folder_state(self.slot))
         (self.slot / "tracked.txt").unlink()
         states.append(git_rescue.folder_state(self.slot))
+        _ = self.git(self.slot, "add", "new.txt")
+        states.append(git_rescue.folder_state(self.slot))
+        before = self.index_bytes()
         self.assertEqual(len(set(states)), len(states))
         self.assertTrue(all(state.startswith(f"{self.base[:12]}-") for state in states))
         (self.slot / "ignored").mkdir()
@@ -522,6 +524,22 @@ class GitRescueTests(unittest.TestCase):
         _ = self.git(self.root, "init", "-q", str(self.slot / "inner"))
         with self.assertRaisesRegex(git_rescue.RescueError, "another Git repository is inside: inner"):
             _ = git_rescue.folder_state(self.slot)
+
+    def test_a_stopped_merge_keeps_the_work_that_git_set_aside(self) -> None:
+        _ = (self.slot / "other.txt").write_text("base\n")
+        base = commit_repository(self.slot, "two files")
+        _ = (self.slot / "tracked.txt").write_text("one\n")
+        side = commit_repository(self.slot, "one side")
+        _ = self.git(self.slot, "checkout", "-q", "--detach", base)
+        _ = (self.slot / "tracked.txt").write_text("two\n")
+        _ = commit_repository(self.slot, "other side")
+        _ = (self.slot / "other.txt").write_text("unsaved\n")
+        merge = subprocess.run(["git", "-C", str(self.slot), "merge", "--autostash", side], capture_output=True, check=False,
+                               timeout=TEST_HANG_GUARD_SECS)
+        self.assertNotEqual(merge.returncode, 0)
+        aside = self.git(self.slot, "rev-parse", "MERGE_AUTOSTASH")
+        self.assertEqual(self.git(self.source, "merge-base", aside, self.saved("merge").ref), aside)
+        self.assertEqual(self.git(self.source, "show", f"{aside}:other.txt"), "unsaved")
 
     def test_retain_head_saves_a_clean_checkout(self) -> None:
         self.assertIsInstance(git_rescue.rescue(self.slot, "clean"), git_rescue.NothingToSave)

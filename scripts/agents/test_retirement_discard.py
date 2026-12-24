@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import final, override
 from unittest import mock
 
-from scripts.agents import retirement_discard, stop_resume, unit_retirement
+from scripts.agents import retirement_discard, shutdown, stop_resume, unit_retirement
 from scripts.agents.shutdown_cli_test_support import (
     DIRECTOR, RetireUnitFixture, SEAT, git, setUpModule as setUpModule,
 )
@@ -79,10 +79,17 @@ class RetireDiscardTests(RetireUnitFixture):
             f"refused: uncommitted work in {self.worktree}: work.txt, new.txt",
             f"State of these files: {state}",
             "A producer can end the team and keep a hidden copy of the files:",
-            f"agents retire alpha --discard {state}",
+            f"agents retire {self.unit_staff_id} --discard {state}",
         ])
         self.assert_team_stays()
         self.assertEqual(git(self.checkout, "for-each-ref", "refs/rescue"), "")
+
+    def test_the_command_uses_the_name_of_the_team_when_only_one_member_has_it(self) -> None:
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        # The showrunner of the fixture has the same name as the unit.
+        self.assertEqual(shutdown.retirement_reference(row, staff.snapshot()), row.id)
+        self.assertEqual(shutdown.retirement_reference(row, staff.StaffSnapshot((row,))), "alpha")
 
     def test_the_yes_of_a_producer_saves_the_files_and_ends_the_team(self) -> None:
         _ = (self.worktree / ".unit.toml").write_text("ignored = true\n", encoding="utf-8")
@@ -121,7 +128,7 @@ class RetireDiscardTests(RetireUnitFixture):
             "Changed files now: work.txt, new.txt",
             f"State of these files: {new}",
             "A producer can approve the new state:",
-            f"agents retire alpha --discard {new}",
+            f"agents retire {self.unit_staff_id} --discard {new}",
         ])
         self.assert_team_stays()
         self.assertEqual(git(self.checkout, "for-each-ref", "refs/rescue"), "")
@@ -135,12 +142,12 @@ class RetireDiscardTests(RetireUnitFixture):
         self.assertEqual(self.draft.read_text(encoding="utf-8"), "late\n")
         self.assertFalse(retirement_discard.second_name(self.worktree).exists())
         new = self.state()
-        self.assertIn(f"agents retire alpha --discard {new}", output)
+        self.assertIn(f"agents retire {self.unit_staff_id} --discard {new}", output)
         with self.subTest("the old yes is not good for the new files"):
-            code, output = self.retire(reference="alpha")
+            code, output = self.retire()
             self.assertIn("changed after the yes", output)
             self.assertTrue(self.draft.exists())
-        code, output = self.retire("--discard", new, reference="alpha")
+        code, output = self.retire("--discard", new)
         self.assertEqual(code, 0, output)
         self.assertIn("alpha retired", output)
         self.assert_team_ended()
@@ -178,7 +185,7 @@ class RetireDiscardTests(RetireUnitFixture):
         self.assertIn(f"live processes remain in {self.worktree}", output)
         self.assertEqual(self.draft.read_text(encoding="utf-8"), "changed\n")
         self.assertFalse(moved.exists())
-        code, output = self.retire(reference="alpha")
+        code, output = self.retire()
         self.assertIn("alpha retired", output)
         self.assert_team_ended()
 
@@ -202,11 +209,61 @@ class RetireDiscardTests(RetireUnitFixture):
                       case.assertRaises(KeyboardInterrupt)):
                     _ = case.retire("--discard", state)
                 case.assertEqual(case.saved(state, "work.txt"), "changed")
-                code, output = case.retire(reference="alpha")
+                code, output = case.retire()
                 case.assertEqual(code, 0, output)
-                case.assertNotIn("Saved the files", output)
                 case.assertIn("alpha retired", output)
                 case.assert_team_ended()
+
+    def test_the_idle_shell_of_the_pane_does_not_stop_the_removal(self) -> None:
+        def inside(folder: Path) -> list[int]:
+            return [4243] if folder.exists() else []
+
+        def idle(_pane: object, pid: int) -> bool:
+            return pid == 4243
+
+        with (mock.patch.object(unit_move, "processes_inside", inside),
+              mock.patch.object(shutdown, "retirement_idle_shell", idle)):
+            code, output = self.retire("--discard", self.state())
+        self.assertEqual(code, 0, output)
+        self.assert_team_ended()
+
+    def test_a_second_run_copies_ignored_files_that_changed(self) -> None:
+        state = self.state()
+        with mock.patch.object(staff, "remove_unit_for_retirement", side_effect=OSError("no staff write")):
+            code, output = self.retire("--discard", state)
+        self.assertEqual(code, 1, output)
+        self.assert_team_stays()
+        _ = (self.worktree / ".unit.toml").write_text("later = true\n", encoding="utf-8")
+        code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assert_team_ended()
+        self.assertEqual(self.saved(f"{state}-2", ".unit.toml"), "later = true")
+
+    def test_the_approval_replaces_a_saved_reason_to_keep_the_folder(self) -> None:
+        _ = git(self.worktree, "checkout", "--", "work.txt")
+        with mock.patch.object(staff, "remove_unit_for_retirement", side_effect=OSError("no staff write")):
+            _ = self.retire()
+        self.assert_team_stays()
+        code, output = self.retire("--discard", self.state())
+        self.assertEqual(code, 0, output)
+        self.assert_team_ended()
+
+    def test_files_that_git_cannot_delete_do_not_keep_the_retire_open(self) -> None:
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
+            _ = exclude.write("/cache/\n")
+        cache = self.worktree / "cache"
+        cache.mkdir()
+        _ = (cache / "file").write_text("ignored\n", encoding="utf-8")
+        state = self.state()
+        cache.chmod(0o500)
+        moved = retirement_discard.second_name(self.worktree)
+        self.addCleanup(lambda: (moved / "cache").chmod(0o700))
+        code, output = self.retire("--discard", state)
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"Kept {moved}: Git could not delete all of its files.", output)
+        self.assertIn("alpha retired", output)
+        self.assertEqual(git(self.checkout, "branch", "--list", "alpha-branch"), "")
+        self.assertEqual(self.saved(state, "cache/file"), "ignored")
 
     def test_only_a_producer_can_use_the_option(self) -> None:
         state = self.state()
@@ -232,7 +289,7 @@ class RetireDiscardTests(RetireUnitFixture):
         code, output = self.retire()
         self.assertEqual(code, 1, output)
         self.assertEqual(output.splitlines()[0], f"refused: unmerged commits on alpha-branch: {commit}")
-        self.assertEqual(output.splitlines()[-1], f"agents retire alpha --discard {state}")
+        self.assertEqual(output.splitlines()[-1], f"agents retire {self.unit_staff_id} --discard {state}")
         code, output = self.retire("--discard", state)
         self.assertEqual(code, 0, output)
         self.assertNotIn("git push", output)
@@ -274,7 +331,7 @@ class RetireDiscardTests(RetireUnitFixture):
         state = self.state()
         code, output = self.retire()
         self.assertEqual(code, 1, output)
-        self.assertIn(f"agents retire alpha --discard {state}", output)
+        self.assertIn(f"agents retire {self.unit_staff_id} --discard {state}", output)
         code, output = self.retire("--discard", "0" * 12 + "-" + "0" * 12)
         self.assertEqual(code, 1, output)
         self.assertIn("changed after the yes", output)

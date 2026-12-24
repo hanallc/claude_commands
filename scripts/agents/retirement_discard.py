@@ -3,7 +3,7 @@
 import os
 import re
 import shlex
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,18 +50,19 @@ def from_json(value: object) -> DiscardApproval | None:
 
 
 def with_journal(unit: RetiringUnit, saved: Mapping[str, object], *, settings: conf.ConfigRead) -> RetiringUnit:
-    """Use the approval in the journal again, so the same files need no second yes."""
+    """Use the approval in the journal again, so the same files need no second yes.
+
+    A folder that is present gets a new copy, because the state does not name the ignored files."""
     match saved:
         case {"discard_state": str(state), "discard_by": str(producer), "discard_copy": str(copy)}:
-            pass
+            approval = DiscardApproval(state, producer, remote.local_machine())
         case _:
             return unit
-    present = os.path.lexists(unit.worktree) or os.path.lexists(second_name(unit.worktree))
-    if unit.discard is not None and unit.discard.state != state and present:
-        return unit
-    machine = remote.local_machine() if unit.discard is None else unit.discard.machine
+    if os.path.lexists(unit.worktree) or _registered(unit, second_name(unit.worktree), settings=settings):
+        return unit if unit.discard is not None else replace(unit, discard=approval)
     found = unit_retirement.retirement_git(unit, "rev-parse", "--verify", "--quiet", f"{copy}^{{commit}}", settings=settings)
-    return replace(unit, discard=DiscardApproval(state, producer, machine, "" if found.returncode else copy))
+    # With no folder and no copy, the usual checks protect the commits of the branch.
+    return replace(unit, discard=None if found.returncode else replace(approval, copy=copy))
 
 
 def journal_facts(approval: DiscardApproval) -> dict[str, object]:
@@ -130,24 +131,42 @@ def _move(unit: RetiringUnit, source: Path, target: Path, *, settings: conf.Conf
         raise OSError(f"cannot move {source} to {target}: {unit_retirement.retirement_failure(result)}")
 
 
+def _registered(unit: RetiringUnit, folder: Path, *, settings: conf.ConfigRead) -> bool:
+    if not os.path.lexists(folder):
+        return False
+    result = unit_retirement.retirement_git(unit, "worktree", "list", "--porcelain", "-z", settings=settings)
+    if result.returncode:
+        raise OSError(unit_retirement.retirement_failure(result))
+    listed = {Path(field.removeprefix("worktree ")).resolve() for field in result.stdout.split("\0") if field.startswith("worktree ")}
+    return folder.resolve() in listed
+
+
 def return_folder(unit: RetiringUnit, *, settings: conf.ConfigRead) -> None:
     """Give the folder its name back after a removal that stopped."""
-    if os.path.lexists(second_name(unit.worktree)):
-        _move(unit, second_name(unit.worktree), unit.worktree, settings=settings)
+    moved = second_name(unit.worktree)
+    if _registered(unit, moved, settings=settings):
+        _move(unit, moved, unit.worktree, settings=settings)
+    elif os.path.lexists(moved):
+        # Git ended the worktree but could not delete each file. The hidden copy has the files.
+        print(f"Kept {moved}: Git could not delete all of its files.")
 
 
-def remove_folder(unit: RetiringUnit, approval: DiscardApproval, *, settings: conf.ConfigRead) -> list[str]:
+def remove_folder(unit: RetiringUnit, approval: DiscardApproval, *, own_shell: Callable[[int], bool],
+                  settings: conf.ConfigRead) -> list[str]:
     """Compare the files under a second name, then remove them.
 
-    A program that uses the old path cannot write to the folder after the move."""
+    A program that uses the old path cannot write to the folder after the move.
+    own_shell permits the idle shell of the unit's pane, which closes after the removal."""
     moved = second_name(unit.worktree)
     _move(unit, unit.worktree, moved, settings=settings)
     try:
-        if unit_move.processes_inside(moved):
+        if any(not own_shell(pid) for pid in unit_move.processes_inside(moved)):
             return [f"live processes remain in {unit.worktree}"]
         if folder_state(moved) != approval.state:
             raise FolderChanged
         result = unit_retirement.retirement_git(unit, "worktree", "remove", "--force", str(moved), settings=settings)
-        return [unit_retirement.retirement_failure(result)] if result.returncode else []
+        if result.returncode and _registered(unit, moved, settings=settings):
+            return [unit_retirement.retirement_failure(result)]
+        return []
     finally:
         return_folder(unit, settings=settings)

@@ -5,6 +5,7 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ _RESCUE_IDENTITY = {
 _OPERATION_HEAD_FILES = (
     "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
     "rebase-merge/orig-head", "rebase-apply/orig-head", "sequencer/head",
+    "MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash",
 )
 
 
@@ -165,7 +167,7 @@ def _commit(work_tree: Path, tree: str, parents: Sequence[str], message: str) ->
 
 
 def folder_state(work_tree: Path) -> str:
-    """Name the HEAD commit and the content of each file that Git does not ignore.
+    """Name the HEAD commit, the staged content and the content of each file that Git does not ignore.
 
     The checkout and its index stay unchanged. A repository inside the checkout is an error, because its changes do not show."""
     work_tree = work_tree.absolute()
@@ -174,16 +176,16 @@ def folder_state(work_tree: Path) -> str:
         if nested := _nested_repositories(work_tree, ()):
             raise RescueError(command, f"another Git repository is inside: {', '.join(map(str, nested))}")
         head = _oid(work_tree, "rev-parse", "HEAD")
+        staged = _git(work_tree, "ls-files", "--stage", "-z").stdout
         with tempfile.TemporaryDirectory(prefix="state-", dir=git_files.at(work_tree).git_dir) as directory:
             index = Path(directory) / "index"
             # New entries have no "assume unchanged" flag, so Git reads each file.
-            _ = _git(work_tree, "update-index", "-z", "--index-info", data=_git(work_tree, "ls-files", "--stage", "-z").stdout,
-                     index=index)
+            _ = _git(work_tree, "update-index", "-z", "--index-info", data=staged, index=index)
             _ = _git(work_tree, "add", "--all", index=index)
             tree = _oid(work_tree, "write-tree", index=index)
     except (OSError, ValueError) as error:
         raise RescueError(command, str(error)) from error
-    return f"{head[:12]}-{tree[:12]}"
+    return f"{head[:12]}-{hashlib.sha256(tree.encode() + staged).hexdigest()[:12]}"
 
 
 def _index_entries(work_tree: Path, index: Path, entries: Sequence[tuple[str, str, bytes]]) -> None:
