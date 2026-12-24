@@ -245,6 +245,8 @@ A page waits a maximum of 0.5 seconds for a new check, then it shows the last kn
 A question on a linked work card uses the same conversation as a question on the List item.
 The List saves the words and the recipient before delivery.
 The recipient uses `the_list.py answer` with the item, keeper and question ID.
+The same command takes the ID of a waiting question on a change that the item holds.
+The same command answers a question from New item with the ID that Studio shows. It needs no reply code. Each agent on the route of the question can answer it, and the command refuses each other agent. The route is the agent that nate asked, its producer, and the holder of the duty `missing-agent-questions`. The List producer takes the last place when no one holds the duty. The first saved answer stays. A second agent gets a refusal that names the agent that answered.
 The conversation gives the recipient the turn until the reply arrives.
 An open question on another card can keep the turn with its recipient.
 
@@ -255,13 +257,15 @@ Mark read with words and Tell use the same recipient in the same box.
 A question stays Working while it waits for the reply.
 The saved recipient can answer from the List command.
 
-A question of Nate with no answer sends two urgent orders. This applies to a question on a List item and to a question on an open change.
+A question of Nate with no answer sends two urgent orders. This applies to a question on a List item, a question from New item and a question on an open change.
 
 - The owner gets the first order after `question_answer.owner_minutes`.
 - The producer of the item gets the second order `question_answer.producer_minutes` after the first one.
 - For a change, the owner is the unit in the Producer cell. If that unit is retired or exited, its showrunner gets the order.
 - For a change with no owner at work, the producer gets the only order, at the time of the first order. If the producer is not at work, the List producer gets it.
 - The wait on a change starts at the hand-over time of the question. Each new question has this time. If the time is absent or bad, the question is old: the first order goes at once and its text shows no time.
+- A question from New item goes along its route. The agent on the route gets the first order, and the next agent gets the second order. An agent that left the staff has no place on the route. When two checks find the session of the agent stopped, the next agent gets the question. The waits then start again, and the orders to the last agent do not count. A session that natedev cannot check counts as live. Each order has the full question and the answer command.
+- After the second order, the item shows Late until the question has an answer. A row on the List page reads the waiting question IDs from `waiting_question_ids` in its saved projection.
 - An answered question gets no order. A question on a List item gets no order when the item is closed or parked.
 - A question on a change gets no order when the change has a verdict or its List item is parked. Feedback on a change gets no order.
 - A change with no List item, or with an item that cannot be read, still gets both orders. The producer then comes from the producer map, else it is the List producer.
