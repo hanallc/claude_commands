@@ -866,7 +866,10 @@ SCRIPT = latest_save.SCRIPT + r'''
      const request = pending.then(() => press === edit.press
       ? requestSettingSave({page:'machines',...fields(next,stored)}) : {result:{replaced:true}});
      pending = request.catch(() => {});
-     const {response,result} = await request.finally(() => { edit.open--; });
+     let reply;
+     // The next save reads the stored value one step after this one ends, so add no step here.
+     try { reply = await request; } finally { edit.open--; }
+     const {response,result} = reply;
      if (result.replaced) return result;
      if (typeof result.live_value === 'string') {
       stored = result.live_value;

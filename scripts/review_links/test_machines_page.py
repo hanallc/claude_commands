@@ -341,7 +341,7 @@ global.requestSettingSave = fields => {
 
  global.CSS = {escape: value => value};
  calls.length = 0;
- const before = {ariaChecked:'false',closest:s=>s==='td,th,.list-actions'?typeCell:null,
+ const before = {ariaChecked:'false',closest:s=>s==='td,th,.list-actions,.trial'?typeCell:null,
                  hasAttribute: key => key === 'data-machine-switch'};
  const remove = {dataset:{},hasAttribute: key => key === 'data-remove'};
  const selected = {dataset:{type:'m7a.4xlarge'},removeAttribute(){},remove(){this.removed=true;}};
