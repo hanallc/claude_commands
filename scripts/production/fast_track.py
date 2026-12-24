@@ -780,24 +780,24 @@ def landed_after_all(runner: GitRunner, copy: Path, commit: str) -> bool:
         return True
 
 
-def _on_natedev(step: str, *arguments: str) -> None:
+def _on_owner(step: str, *arguments: str) -> None:
     """Write the records of a Mac commit on natedev, which holds the List and the change lists."""
     if staff.record_command(__file__, [RECORDS, step, *arguments], main):
-        raise Refused(f"natedev did not complete the {step} step for this commit")
+        raise Refused(f"{staff.OWNER_MACHINE} did not complete the {step} step for this commit")
 
 
-def _natedev_checkout(repo: Path) -> str:
+def _owner_checkout(repo: Path) -> str:
     """Name the main working tree of this repository, which has the same place in both home folders."""
     from scripts.lib import main_push_lock
 
-    return staff.natedev_path(main_push_lock.common_directory(repo).parent)
+    return staff.owner_path(main_push_lock.common_directory(repo).parent)
 
 
 def save_delivery(runner: GitRunner, repo: Path, copy: Path, commit: str, base: str, subject: str) -> None:
     from scripts.production import merge_records
 
     if not staff.is_owner():
-        _on_natedev("delivery", commit, base, _natedev_checkout(repo), f"mac:{copy}")
+        _on_owner("delivery", commit, base, _owner_checkout(repo), f"mac:{copy}")
         return
     try:
         _ = merge_records.record_delivery(copy, merge_records.DeliveryKind.FAST_TRACK, commit, base, commit,
@@ -810,7 +810,7 @@ def add_changes(repo: Path, copy: Path, production: str, commit: str) -> None:
     from scripts.production import production_doc, promotion as publication
 
     if not staff.is_owner():
-        _on_natedev("changes", commit, production, _natedev_checkout(repo))
+        _on_owner("changes", commit, production, _owner_checkout(repo))
         return
     publication.add_changes(copy, production_doc.read_production(production).doc, "main", commit)
 
@@ -849,7 +849,7 @@ def take_back(commit: str, production: str) -> None:
 
     if not staff.is_owner():
         try:
-            _on_natedev("take-back", commit, production)
+            _on_owner("take-back", commit, production)
         except Refused as error:
             print(f"fast-track: {commit[:10]}: its record stays: {error}", file=sys.stderr, flush=True)
         return

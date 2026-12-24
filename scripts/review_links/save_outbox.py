@@ -3,7 +3,7 @@
 from scripts.review_links import send_hold
 
 SCRIPT = r'''window.saveOutbox || (() => {
- const prefix='console-save:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER;
+ const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER;
  const delays=[1000,2000,5000,10000,15000];
  const wakeups=new Set();
  let consoleView=window;
@@ -270,7 +270,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const entry=read(key);
   return entry===unavailable ? undefined : entry;
  }
- function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,hasWords){
+ function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,keepRefusal,hasWords){
   const key=prefix+id;
   const existing=active.get(key) ?? read(key);
   if(existing && existing!==unavailable){staged.delete(id);return existing;}
@@ -280,7 +280,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(batch) headers.set('X-Save-Pictures',String(batch.rows.length));
   const entry={id,key,slot,order:++order,
    path:path.pathname+path.search,headers:[...headers],body,item,button,hasWords,pressedAt:Date.now(),
-   stored:true,timeout:(seconds ?? 30)*1000};
+   stored:true,timeout:(seconds ?? 30)*1000,...(keepRefusal && {keepRefusal})};
   active.set(entry.key,entry);
 
   if(batch){
@@ -334,6 +334,22 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return reply ? new Response(reply.body,reply) :
    Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
  }
+ // The page that shows this refusal can be closed. Only the first window that reads the refusal keeps it.
+ function storeRefusal(entry){
+  const stored=read(entry.key);
+  if(!entry.stored || !stored || stored===unavailable || stored.final) return;
+  try{localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply:entry.final}));}catch{}
+ }
+ function takeRefusals(path){
+  let keys;
+  try{keys=Object.keys(localStorage).filter(key=>key.startsWith(refusedPrefix));}catch{return [];}
+  return keys.flatMap(key=>{
+   const refused=read(key);
+   if(refused?.path!==path) return [];
+   localStorage.removeItem(key);
+   return [{body:refused.body,response:new Response(refused.reply.body,refused.reply)}];
+  });
+ }
  async function finish(entry,response){
   const outcome=response.headers.get('X-Send-Hold-Outcome');
   if(outcome==='undone'){returnPictures(entry);remove(entry);return response;}
@@ -358,6 +374,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   entry.final={status:response.status,headers:[...response.headers],
    body:response.body===null ? null : await response.clone().text()};
   remember(entry.key,entry.final);
+  if(entry.keepRefusal && !response.ok) storeRefusal(entry);
   update(entry);
   void confirm(entry);
   return response;
@@ -463,7 +480,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,active,lastPress,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();

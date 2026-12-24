@@ -1,7 +1,7 @@
 """Read build activity and prepare rows for the Builds page."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field as dataclass_field
 from functools import cached_property
 from enum import Enum
@@ -16,7 +16,6 @@ import subprocess
 import time
 from typing import cast
 
-from scripts.build_queue.admission_alerts import source_observed_program
 from scripts.build_queue.scope_activity import ScopeProcesses, LiveBuildRun, NotServiceSlice
 from scripts.build_queue import admission_protocol as wire, cloud_progress, progress_profile, rustc_cpu
 from scripts.build_queue.admission_wire import ReservedCloudSlot, WaitingForCloudSlot, cloud_queue_time
@@ -24,7 +23,7 @@ from scripts.build_queue.admission_records import (reason_phrase as reason_phras
     eligible_head_position as eligible_head_position)
 from scripts.build_queue.queue_evidence import step_labels as step_labels
 from scripts.build_queue.queue_lines import Line, Span
-from scripts.buildlog.parse import cargo_subcommand
+from scripts.buildlog.parse import CARGO_BUILD_VERBS, cargo_subcommand
 from scripts.lib import cargo_target_config, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import StepNames, command_script, read_step_names
@@ -95,8 +94,6 @@ def parse_gate_label(wire: str) -> MacGateLabel:
 @dataclass(frozen=True)
 class MacScriptSource:
     program: str
-    parent_pid: int
-    parent_command: str
 
 
 @dataclass(frozen=True)
@@ -133,6 +130,7 @@ class MacBuild:
 
 @dataclass(frozen=True)
 class UnplacedMacRun:
+    """One Mac process that compiles with no queue placement."""
     pid: int
     started_at: float
     command: str
@@ -171,24 +169,45 @@ def mac_command_jobs(command: str) -> int | MacJobsUnavailable:
     return int(match[1]) if match and int(match[1]) > 0 else MacJobsUnavailable()
 
 
+def cargo_step(words: Sequence[str]) -> str:
+    """Name the cargo subcommand or the compiler that the words start, or "" for another program."""
+    for index, word in enumerate(words):
+        name = Path(word).name
+        if name == "cargo":
+            return cargo_subcommand(words[index + 1:]) or "cargo"
+        if name == "cargo-nextest":
+            return "nextest"
+        if name == "rustc":
+            return "rustc"
+    return ""
+
+
+def compiles(command: str) -> bool:
+    """Tell a build from a command such as cargo fmt. A direct rustc call compiles when it names a source file."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    step = cargo_step(words)
+    if step == "rustc" and not any(Path(word).name == "cargo" for word in words):
+        return any(word.endswith(".rs") for word in words)
+    return step in CARGO_BUILD_VERBS
+
+
+def runs_to_report(unplaced: Iterable[UnplacedMacRun], builds: Iterable[MacBuild]) -> tuple[UnplacedMacRun, ...]:
+    """Keep each compiling run with no placement, and add each build that a program under launchd started."""
+    scripts = (UnplacedMacRun(build.pid, build.started_at, build.command)
+               for build in builds if build.script_source is not None)
+    runs = {(run.pid, run.started_at): run for run in (*unplaced, *scripts) if compiles(run.command)}
+    return tuple(sorted(runs.values(), key=lambda run: (run.started_at, run.pid)))
+
+
 def mac_command_step(build: MacBuild) -> tuple[str, str]:
     try:
         words = shlex.split(build.command)
     except ValueError:
         words = []
-    step = ""
-    for index, word in enumerate(words):
-        name = Path(word).name
-        if name == "cargo":
-            step = cargo_subcommand(words[index + 1:]) or "cargo"
-            break
-        if name == "cargo-nextest":
-            step = "nextest"
-            break
-        if name == "rustc":
-            step = "rustc"
-            break
-    step = step or command_script(words)
+    step = cargo_step(words) or command_script(words)
     if step in ("", "cargo") and isinstance(build.stage, (MacTesting, MacTestingCounter)):
         step = "test"
     package = ""
@@ -225,8 +244,7 @@ def mac_build_record(build: MacBuild) -> dict[str, object]:
             "recorded_unit": build.recorded_unit, "session": build.session, "origin": build.origin.value,
             "ci_runner": build.ci_runner, "ci_job": build.ci_job, "gate_label": gate_label_text(build),
             "verify_call_id": build.verify_call_id, "terminal": build.terminal,
-            "script_source": {"program": source.program, "parent_pid": source.parent_pid,
-                              "parent_command": source.parent_command} if source is not None else None}
+            "script_source": {"program": source.program} if source is not None else None}
 
 
 def mac_build_from_record(row: dict[str, object]) -> MacBuild:
@@ -242,8 +260,7 @@ def mac_build_from_record(row: dict[str, object]) -> MacBuild:
     if isinstance(counter, progress_profile.ProgressCounter) and counter.phase.startswith("test:"):
         stage = MacTestingCounter(counter)
     source = cast(dict[str, object] | None, row.get("script_source"))
-    script_source = (MacScriptSource(str(source["program"]), int(cast(int, source["parent_pid"])),
-                                    str(source["parent_command"])) if source else None)
+    script_source = MacScriptSource(str(source["program"])) if source else None
     return MacBuild(int(cast(int, row["pid"])), str(row["folder"]), float(cast(float, row["started_at"])),
                     command, str(row["repository"]), stage,
                     resident if resident >= 0 else MacMemoryUnavailable(), mac_command_jobs(command), counter,
@@ -613,10 +630,7 @@ def direct_build_source(pid, processes):
         if cursor != pid and ".app/Contents/MacOS/" in executable:
             return dict(terminal=True)
         if process["parent"] == 1 and executable:
-            parent_pid = processes[pid]["parent"]
-            parent = processes.get(parent_pid, {})
-            return dict(script_source=dict(program=executable, parent_pid=parent_pid,
-                                           parent_command=parent.get("command") or "unavailable"))
+            return dict(script_source=dict(program=executable))
         cursor = process["parent"]
     return {}
 
@@ -664,13 +678,12 @@ def ci_user_id():
 
 
 def unplaced_runs(processes, records, captures):
-    """Name each cargo or rustc root with no placement; a compiler under sccache or a build is not a root."""
-    candidates = {pid for pid, process in processes.items()
-                  if Path(process["executable"]).name in ("cargo", "rustc", "cargo-nextest")}
-    roots = candidates | set(captures)
+    """Name each cargo, rustc or cargo tile root with no placement; a compiler under sccache or a build is not a root."""
+    roots = {pid for pid, process in processes.items()
+             if Path(process["executable"]).name in ("cargo", "rustc", "cargo-nextest")} | set(captures)
     runs = []
     ci_uid = ci_user_id()
-    for pid in candidates:
+    for pid in roots:
         cursor, seen = processes[pid]["parent"], {pid}
         while (cursor in processes and cursor not in seen and cursor not in roots
                and Path(processes[cursor]["executable"]).name != "sccache"):
@@ -679,7 +692,8 @@ def unplaced_runs(processes, records, captures):
         if cursor in processes and cursor not in seen:
             continue
         if gate_label(pid, processes, records, ci_uid) == "unplaced":
-            runs.append(dict(pid=pid, started_at=processes[pid]["started_at"], command=processes[pid]["command"]))
+            runs.append(dict(pid=pid, started_at=processes[pid]["started_at"],
+                             command=captures.get(pid, processes[pid])["command"]))
     return sorted(runs, key=lambda run: (run["started_at"], run["pid"]))
 
 
@@ -823,14 +837,11 @@ def refresh_mac_builds() -> None:
             counter = progress_profile.parse_progress(str(row.pop("progress_tail")))
             row["counter"] = ({"phase": counter.phase, "done": counter.done, "total": counter.total}
                               if isinstance(counter, progress_profile.ProgressCounter) else {})
-            if isinstance(source := row.get("script_source"), dict):
-                evidence = cast(dict[str, object], source)
-                evidence["parent_command"] = source_observed_program(str(evidence.get("parent_command", "")))
             builds.append(mac_build_from_record(row))
         cpu = previous.cpu.update(sample, ((build.pid, build.started_at) for build in previous.builds),
                                   ((build.pid, build.started_at) for build in builds))
         reading = MacBuildReading(now, tuple(sorted(builds, key=lambda build: build.started_at)),
-                                  unplaced_runs=unplaced, home=str(data.get("home", "")), cpu=cpu)
+                                  unplaced_runs=runs_to_report(unplaced, builds), home=str(data.get("home", "")), cpu=cpu)
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired) as error:
         logging.getLogger(__name__).warning("Mac reading unavailable: %s", error)
         reading = MacBuildReading(previous.read_at, previous.builds, "Mac reading unavailable",

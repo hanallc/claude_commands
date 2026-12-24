@@ -54,7 +54,7 @@ from scripts.production.list_records import (
     AwaitingArrival, AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
     Eta, EtaDescription, EtaMoveRequest, EtaRange, EtaStatus, EvidenceCopyRemoved, FeedbackRecipient,
     FieldChange, GoClosedInTab, GoClosedNo, GoDone, GoGiven, GoNotDelivered, GoRefused, GoRequestDetails,
-    GoResult, GoRunning, GoState, GoStateChanged, ImageAnswerChange, IncompleteListScan, ItemChange,
+    GoResult, GoReturned, GoRunning, GoState, GoStateChanged, ImageAnswerChange, IncompleteListScan, ItemChange,
     ItemDelivered, ItemDependency, ItemFieldChanges, ItemMark, ItemOwner, ItemState as ItemState, ItemType,
     KeylessQuestionItem, LegacyEtaWord,
     LegacyFeedbackRecipient, LegacyFieldChange, LegacyWaitState, LinkedChangeDelivered, ListError, ListEvent,
@@ -264,7 +264,7 @@ GO_UNDO_WINDOW = timedelta(seconds=10)
 
 LIST_POST_MAX_BYTES = 100_000
 _IMAGE_ANSWER_NEXT_STEP = "act on nate's answer to picture "
-feedback_claims: set[tuple[Path, str]] = set()
+feedback_claims: dict[tuple[Path, str], threading.Event] = {}
 feedback_claims_lock = threading.Lock()
 
 
@@ -1146,6 +1146,8 @@ def _log_content(content: LogContent) -> dict[str, object]:
         return {"action": action, "ask": _stored_ask(content.ask)}
     if isinstance(content, GoStateChanged):
         return {"action": "Go state changed", "ask": _stored_ask(content.ask)}
+    if isinstance(content, GoReturned):
+        return {"action": "Go returned", "ask": _stored_ask(content.ask), "reason": content.reason}
     if isinstance(content, GoNotDelivered):
         action = "Answer not delivered" if content.ask.kind is AskKind.CHOICE else "Go not delivered"
         return {"action": action, "ask": _stored_ask(content.ask), "recipient": content.recipient}
@@ -12209,7 +12211,7 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
         if unread_reply_times(changed):
             return True
         return bool(answerable_asks(changed, staff.snapshot())) or any(
-            not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged)) for change in unread_changes(changed))
+            not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged, GoReturned)) for change in unread_changes(changed))
 
     def working(item: ListItem, changed: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
         if not _cleared_needs_me(item, changed):
@@ -12305,6 +12307,38 @@ def save_go_result(keeper: staff.StaffId, identity: str, ask_id: str, *, state: 
         return outcome(ask.status.closed, ask.status.go_id, result, moment)
 
     return _change_go(keeper, identity, ask_id, caller.name, expected=GoState.RUNNING, transition=finish)
+
+
+# The state of go-result for a Go whose action did not start. The request then waits for its start again.
+GO_NOT_STARTED = "not-started"
+
+
+def require_go_return(ask: Ask, reason: str, *, caller: staff.StaffRow) -> None:
+    """Refuse the return of a Go that is not running. An older Go has no running state, so its ledger record decides.
+
+    Only the target ran the check, so only the target knows that no part of the action ran.
+    """
+    validate_one_line(reason, "Go result")
+    if caller.id != ask.target:
+        target = staff.snapshot().by_id(ask.target)
+        raise ListError(f"only {target.name if target is not None else ask.target}, the target of this Go, can return it")
+    if ask.kind is not AskKind.GO or not isinstance(ask.status, (GoRunning, AskGiven)):
+        raise ListError(f"{ask.ask_id} is {ask.state}; only a running Go can wait for its start again")
+
+
+def return_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, reason: str, caller: staff.StaffRow) -> Ask:
+    """Give a Go back to its request after the ledger record is free again. The log keeps the reason."""
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        ask = _item_ask(item, ask_id)
+        require_go_return(ask, reason, caller=caller)
+        if ask.go_id != go_id or isinstance(ask.status, AskOpen):
+            raise ListError("the Go id does not match the current grant")
+        # An older Go keeps its state. Clear the update time so that the save always differs; the save sets it again.
+        return replace(_replace_ask(item, replace(ask, status=AskGiven(ask.status.closed, go_id))), updated=NoTimestamp.UNSET)
+
+    saved = _change(keeper, identity, edit, lambda item: GoReturned(_item_ask(item, ask_id), reason), caller.name,
+                    unread=lambda item: isinstance(item.unread_since, datetime))
+    return _item_ask(saved.item, ask_id)
 
 
 def _require_go_team(ask: Ask, caller: staff.StaffRow) -> None:
@@ -13083,8 +13117,20 @@ def open_questions_back(item: ListItem) -> tuple[QuestionRequestReceipt, ...]:
 
 
 def move_question_back(store: record_store.NumberedRecords, item: ListItem, question_id: str) -> staff.StaffId:
+    """Give the open question back to the item's owner."""
+    return _give_open_question(store, item, question_id,
+                               ListQuestionRouting(staff.snapshot()).question_back_receiver(store.owner, item).identity)
+
+
+def move_left_question(store: record_store.NumberedRecords, item: ListItem, question_id: str,
+                       members: staff.StaffSnapshot) -> staff.StaffId | None:
+    """Give the open question of a person who left the staff to the producer, or to the keeper without a producer."""
+    receiver = ListQuestionRouting(members).receiver(store.owner, item.producer).identity
+    return None if receiver not in members.rows_by_id else _give_open_question(store, item, question_id, receiver)
+
+
+def _give_open_question(store: record_store.NumberedRecords, item: ListItem, question_id: str, owner: staff.StaffId) -> staff.StaffId:
     """Update the open question and its send intent under the List lock."""
-    owner = ListQuestionRouting(staff.snapshot()).question_back_receiver(store.owner, item).identity
     questions = tuple(replace(q, recipient=owner) if q.question_id == question_id else q for q in item.questions)
     conversation = item.conversation
     if conversation is not None:
@@ -13305,14 +13351,22 @@ def notice_replaced(item: ListItem, notice: PageFeedback) -> bool:
 
 
 def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
-                     send: Callable[[ListItem, PageFeedback], PageFeedback], *, retry_words: bool = False) -> None:
-    """Claim one request in this process and release the List lock before sending."""
+                     send: Callable[[ListItem, PageFeedback], PageFeedback], *, retry_words: bool = False,
+                     wait: bool = False) -> None:
+    """Claim one request in this process and release the List lock before sending.
+
+    With `wait`, a second call returns after the running send saved its result.
+    """
     store = item_store(keeper)
     claim = store.path(identity), request
     with feedback_claims_lock:
-        if claim in feedback_claims:
-            return
-        feedback_claims.add(claim)
+        running = feedback_claims.get(claim)
+        if running is None:
+            feedback_claims[claim] = threading.Event()
+    if running is not None:
+        if wait:
+            _ = running.wait()
+        return
     try:
         with store.locked():
             item = list_records.load(keeper, identity)
@@ -13358,7 +13412,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             _save(store, replace(current, updated=moment, log=log))
     finally:
         with feedback_claims_lock:
-            feedback_claims.remove(claim)
+            feedback_claims.pop(claim).set()
 
 
 def feedback_notice_time(item: ListItem) -> Timestamp:
@@ -13902,16 +13956,24 @@ def _cli_review_texts(changes: ItemChanges, add_evidence: str) -> list[tuple[str
 
 @dataclass(frozen=True)
 class NewItemDraft:
-    """The refusal draft of one new item, and the file that lets the next call of its caller find it."""
+    """The refusal draft of one new item, and the file that lets the next call of its caller find it.
+
+    The title tells one item from another. A call with another title can be an edit of a refused item or a
+    different item. It uses the earlier refusal, but it takes only the marks that it shares (List 2237).
+    """
     key: review.QuestionKey
     record: Path
     marks: frozenset[str]
-    settings_mark: str
-    shares_text: bool = True
+    # The draft that holds the refusal: this draft, or an earlier one with another title.
+    refused_key: review.QuestionKey
+    refused_record: Path
 
     def keep(self) -> None:
         """Keep the draft after a refusal, so that the edited call uses its one refusal."""
         try:
+            if self.refused_record != self.record:
+                console_text.keep_refusal(console_text.draft_field_key(self.key, "title"))
+                self._take_shared_marks()
             kept = set(self.record.read_text(encoding="utf-8").split()) if self.record.is_file() else set[str]()
             self.record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
@@ -13919,44 +13981,47 @@ class NewItemDraft:
             print(f"Could not keep the List add draft. {error}", file=sys.stderr)
 
     def forget(self, review_keys: list[review.QuestionKey]) -> None:
-        """Clear the refusal after a save. Keep it for the texts of the draft when only the settings matched."""
-        if self.shares_text:
-            for key in review_keys:
-                console_text.clear_refusal(key)
+        """Clear the refusal of this item after its save. The refusal of an item with another title stays."""
+        if self.refused_record != self.record:
+            with suppress(OSError):
+                self._take_shared_marks()
+            return
+        for key in review_keys:
+            console_text.clear_refusal(key)
         with suppress(OSError):
-            if self.shares_text:
-                self.record.unlink(missing_ok=True)
-                return
-            texts = set(self.record.read_text(encoding="utf-8").split()) - {self.settings_mark}
-            write_text_atomic(self.record, "\n".join(sorted(texts)) + "\n", new_file_mode=0o600)
+            self.record.unlink(missing_ok=True)
+
+    def _take_shared_marks(self) -> None:
+        left = set(self.refused_record.read_text(encoding="utf-8").split()) - self.marks
+        write_text_atomic(self.refused_record, "\n".join(sorted(left)) + "\n", new_file_mode=0o600)
 
 
 def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange.Nate, changes: ItemChanges,
                     add_evidence: str) -> NewItemDraft:
     """Find the refused draft that this add edits, or start a new draft (List 2474).
 
-    A draft that shares a text comes before a draft that shares only the settings. A call that shares only
-    the settings can be a full edit or another item, so its save leaves the refusal to the texts of the draft.
+    The same title comes first, then the same status, then another shared text, then equal settings.
     """
     from scripts.notify import review
 
     settings = tuple(str(changes.get(name, "")) for name in ("owner", "unit", "item_type", "requested_by", "related_to"))
     settings_mark = review.question_part_digest(("settings", *settings))
-    texts = {review.question_part_digest(field) for field in _cli_review_texts(changes, add_evidence) if field[1].strip()}
-    marks = frozenset({settings_mark} | texts)
+    texts = {field[0]: review.question_part_digest(field) for field in _cli_review_texts(changes, add_evidence) if field[1].strip()}
+    marks = frozenset({settings_mark, *texts.values()})
     folder = review.state_path() / "console-refusals" / "new-items" / review.question_part_digest(("list-field", keeper, caller))
+
+    def key(record: Path) -> review.QuestionKey:
+        return console_text.draft_key("list-field", keeper, "new", caller, record.name)
+
     saved: list[tuple[Path, set[str]]] = []
-    for record in sorted(folder.glob("*")):
+    for path in sorted(folder.glob("*")):
         with suppress(OSError):
-            saved.append((record, set(record.read_text(encoding="utf-8").split())))
-    for wanted, shares_text in ((texts, True), ({settings_mark}, False)):
-        for record, kept in saved:
-            if wanted & kept:
-                key = console_text.draft_key("list-field", keeper, "new", caller, record.name)
-                return NewItemDraft(key, record, marks, settings_mark, shares_text)
-    identity = review.question_part_digest(sorted(marks))
-    return NewItemDraft(console_text.draft_key("list-field", keeper, "new", caller, identity), folder / identity, marks,
-                        settings_mark)
+            saved.append((path, set(path.read_text(encoding="utf-8").split())))
+    title, status = ({digest for name, digest in texts.items() if name == field} for field in ("title", "latest_status"))
+    record = next((path for path, kept in saved if title & kept), folder / review.question_part_digest(sorted(marks)))
+    refused = next((path for wanted in (title, status, set(texts.values()), {settings_mark})
+                    for path, kept in saved if wanted & kept), record)
+    return NewItemDraft(key(record), record, marks, key(refused), refused)
 
 
 def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
@@ -14451,7 +14516,8 @@ def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentPar
         _ = go.add_argument("id", help="the List item ID, such as L1")
         _ = go.add_argument("ask", help="the ask ID, such as A1")
         if name == "go-result":
-            _ = go.add_argument("--state", required=True, choices=list(GoResultState))
+            _ = go.add_argument("--state", required=True, choices=[*GoResultState, GO_NOT_STARTED],
+                                help="not-started: no part of the action ran, so the Go stays valid")
             _ = go.add_argument("--result", required=True, help="the result or refusal on one line")
     _ = commands.add_parser("move-review-bugs", help="move open Review bugs to the List")
     _ = commands.add_parser("move-review-waits", help="move Waiting and Validating Review records to the List")
@@ -14810,7 +14876,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
         raise ListError(OWNER_REFUSAL)
     draft = _new_item_draft(keeper, caller_id, changes, add_evidence or "")
     try:
-        review_keys = _review_cli_fields(draft.key, changes, add_evidence or "", new_item=True)
+        review_keys = _review_cli_fields(draft.refused_key, changes, add_evidence or "", new_item=True)
     except ListError:
         draft.keep()
         raise
@@ -14966,6 +15032,13 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             if isinstance(result, question_answers.AnswerRefused):
                 raise ListError(result.reason)
             print(f"answered {item.id}")
+            return 0
+        if name == "go-result" and cast(str, args.state) == GO_NOT_STARTED:
+            # The server owns the ledger, so this works from each machine and from a session that cannot write there.
+            identity, ask_id = _cli_item_id(cast(str, args.id)), cast(str, args.ask)
+            give_back = cast(Callable[[str, str, str, staff.StaffId], str],
+                             import_module("scripts.review_links.go_check").give_back)
+            print(f"{identity} {ask_id} {give_back(identity, ask_id, cast(str, args.result), caller.id)}")
             return 0
         list_keeper = record_store.list_keeper_row(conf.read_or_repository("console"), record, ListError)
         list_producer = keeper = list_keeper.id

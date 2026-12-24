@@ -615,20 +615,39 @@ function goDeliveryNotice(result,message){
  return goDeliveryFailed(result) ?
   'Not sent: '+message : message;
 }
+// The server answers after the save and before the send. Report only a send that fails.
+async function followGoDelivery(path,data,check,notice,itemName,buttonName){
+ const body=new URLSearchParams(data);
+ body.set('delivery-mode','status');
+ body.set('delivery',check);
+ try{
+  let result;
+  do{
+   const response=await heldFetch(path,{method:'POST',body,keepalive:false,allowUndo:false,itemName,buttonName,
+    requestTimeoutSeconds:listRequestSeconds()});
+   if(!response.ok) return;
+   result=await response.json();
+  }while(result.words_delivery==='pending');
+  if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure),goDeliveryFailed(result));
+ }catch{
+  // The server continues the send and gives the alert when it fails.
+ }
+}
 async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName,onRequestId){
  hide();
  let response,result;
  try{
   response=await heldFetch(path,{method:'POST',body:data,allowUndo:false,itemName,buttonName,onRequestId,
-   headers:{'X-Review-Delivery-Result':'go'}});
+   requestTimeoutSeconds:listRequestSeconds()});
   result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  }catch(error){
-  restore(error.message || String(error),response?.status<500);
+  // The server can still hold a send whose result it does not find, so a 404 proves no refusal.
+  restore(error.message || String(error),Boolean(response && !response.ok && response.status<500 && response.status!==404));
   return;
  }
   if(result.applied===false) notice('Your '+result.action+' was not applied. '+result.reason);
-  else if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure),goDeliveryFailed(result));
+  else if(result.delivery && !result.words_receipt) void followGoDelivery(path,data,result.delivery,notice,itemName,buttonName);
  return result;
 }
 '''
@@ -863,8 +882,10 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    failure.setAttribute('role','alert');
    card.querySelector('.stop-main').append(failure);
    report(failure,'Not sent: '+reason);
-  },(message,failed)=>report(notice,failed ? message+' The server sends it again until it arrives.' : message),
-     card.querySelector('h2').textContent,form.querySelector('button').textContent);
+  },(message,failed)=>{
+   report(notice,failed ? message+' The server sends it again until it arrives.' : message);
+   drawCards();
+  },card.querySelector('h2').textContent,form.querySelector('button').textContent);
   pending.delete(key);
   if(result && result.applied!==false){
    cleared.add(key);

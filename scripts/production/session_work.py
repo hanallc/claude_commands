@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import TypedDict, cast
 
-from scripts.lib.ssh_command import NatedevSilent
+from scripts.lib.ssh_command import OwnerSilent
 from scripts.production import staff, unit_queue_map
 from scripts.production.development_roles import base_kind
 
@@ -27,7 +27,7 @@ class QueueSource(StrEnum):
     OLD = "old queue"
     LIST = "List"
     UNKNOWN = "unknown"
-    SILENT = "natedev does not answer"
+    SILENT = f"{staff.OWNER_MACHINE} does not answer"
 
 
 @dataclass(frozen=True)
@@ -52,7 +52,7 @@ def text(row: staff.StaffRow | None) -> str:
         return ""
     try:
         return _text(row) if staff.is_owner() else _ask("text", row.id).rstrip("\n")
-    except NatedevSilent:
+    except OwnerSilent:
         return ""
     except Exception as error:
         return f"Cannot read the List ({_one_line(error)}). Run the_list.py queue --owner {row.id}"
@@ -89,7 +89,7 @@ def queue(owner: staff.StaffId) -> QueueWork:
             return _queue(owner)
         answer = cast(_QueueAnswer, json.loads(_ask("queue", owner)))
         return QueueWork(QueueSource(answer["source"]), answer["evidence"], answer["error"])
-    except NatedevSilent as error:
+    except OwnerSilent as error:
         return QueueWork(QueueSource.SILENT, error=_one_line(error))
     except (OSError, ValueError, KeyError, TypeError) as error:
         return QueueWork(QueueSource.UNKNOWN, error=_one_line(error))
@@ -117,9 +117,9 @@ def _queue(owner: staff.StaffId) -> QueueWork:
 
 
 def _ask(command: str, owner: staff.StaffId) -> str:
-    done = staff.natedev_read(__file__, [command, owner])
+    done = staff.owner_read(__file__, [command, owner])
     if done.returncode:
-        raise OSError(f"natedev: {' '.join(done.stderr.split()) or f'exit code {done.returncode}'}")
+        raise OSError(f"{staff.OWNER_MACHINE}: {' '.join(done.stderr.split()) or f'exit code {done.returncode}'}")
     return done.stdout
 
 

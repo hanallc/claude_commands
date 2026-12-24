@@ -785,6 +785,16 @@ class NewItemTests(ServerFixture):
         self.assertEqual(HeldConnection.requests, [("POST", review_page.NEW_ITEM_PATH), ("GET", held), ("GET", held)])
         self.assertIn("waits for the result", shown.getvalue())
 
+    def test_the_mac_forwards_a_codex_filer_as_a_codex_thread(self) -> None:
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "mac-thread", "CLAUDE_CODE_SESSION_ID": ""}),
+              mock.patch.object(new_item, "_filing_words", return_value=new_item_dialog.FilingWords.FILER),
+              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess(
+                  [], 0, "", "")) as ssh, redirect_stdout(io.StringIO())):
+            self.assertEqual(new_item.main(["bug", "models", "Fix the chart.", "Today."]), 0)
+        forwarded = shlex.split(cast(str, ssh.call_args.args[0]))
+        self.assertEqual(forwarded[:3], ["env", "CODEX_THREAD_ID=mac-thread", "CLAUDE_CODE_SESSION_ID="])
+
     def test_a_held_post_with_no_later_answer_has_an_unknown_result(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
         ids: list[object] = []
@@ -890,12 +900,12 @@ class NewItemTests(ServerFixture):
                                            "CLAUDE_SESSION_NAME": caller.name}),
               mock.patch.object(staff, "local_by_current_session", return_value=caller) as local,
               mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")) as authority,
-              mock.patch.object(ssh_command, "run_natedev", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
+              mock.patch.object(ssh_command, "run_owner", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
             self.assertEqual(new_item.main(arguments), 0)
         local.assert_called_once_with(session)
         authority.assert_not_called()
         self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
-            "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
+            "env", f"CODEX_THREAD_ID={session}", "CLAUDE_CODE_SESSION_ID=",
             "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
 
     def test_mac_forwards_an_unnamed_live_caller_without_an_extra_process(self) -> None:
@@ -912,7 +922,7 @@ class NewItemTests(ServerFixture):
                                            "HERDR_PANE_ID": "p1", "STAFF_FILE": str(staff_file)}),
               mock.patch.object(subprocess, "Popen", side_effect=AssertionError("Unexpected subprocess")) as process,
               mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")) as authority,
-              mock.patch.object(ssh_command, "run_natedev", return_value=subprocess.CompletedProcess(
+              mock.patch.object(ssh_command, "run_owner", return_value=subprocess.CompletedProcess(
                   [], 4, "Remote output.\n", "Remote diagnostic.\n")) as ssh,
               redirect_stdout(stdout), redirect_stderr(stderr)):
             self.assertEqual(new_item.main(arguments), 4)
@@ -920,7 +930,7 @@ class NewItemTests(ServerFixture):
         authority.assert_not_called()
         self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("Remote output.\n", "Remote diagnostic.\n"))
         self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
-            "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
+            "env", f"CODEX_THREAD_ID={session}", "CLAUDE_CODE_SESSION_ID=",
             "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
 
     def test_mac_codex_caller_without_pane_metadata_forwards_the_recorded_owner(self) -> None:
@@ -935,7 +945,7 @@ class NewItemTests(ServerFixture):
                                            "CLAUDE_SESSION_NAME": "", "HERDR_SESSION": "",
                                            "HERDR_PANE_ID": "", "STAFF_FILE": str(staff_file)}),
               mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))),
-              mock.patch.object(ssh_command, "run_natedev", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
+              mock.patch.object(ssh_command, "run_owner", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
             self.assertEqual(new_item.main(arguments), 0)
         command = shlex.split(cast(str, ssh.call_args.args[0]))
         self.assertEqual(command[1:3], [f"CODEX_THREAD_ID={thread}", "CLAUDE_CODE_SESSION_ID="])
@@ -955,7 +965,7 @@ class NewItemTests(ServerFixture):
               mock.patch.object(staff, "local_by_current_session", side_effect=record.by_current_session),
               mock.patch.dict(os.environ, {"CODEX_THREAD_ID": thread, "CLAUDE_CODE_SESSION_ID": "",
                                            "CLAUDE_SESSION_NAME": caller.name}),
-              mock.patch.object(ssh_command, "run_natedev", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
+              mock.patch.object(ssh_command, "run_owner", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
             self.assertEqual(new_item.main(arguments), 0)
             live = replace(caller, kind="producer", name="i1716-live-caller")
             with (mock.patch.object(staff, "local_by_current_session", return_value=live),

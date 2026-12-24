@@ -72,7 +72,7 @@ def named_proposals(issues: Iterable[Path]) -> LiveProposals:
     """Read only the proposals at these ledger paths. Without a path, tell only if the List holds the proposals."""
     paths = tuple(issues)
     if not staff.is_owner():
-        return _ask("named", *map(staff.natedev_path, paths))
+        return _ask("named", *map(staff.owner_path, paths))
     return _from_list(lambda: {str(path): supplied(proposal_issue.read_proposal(path)) for path in paths})
 
 
@@ -82,16 +82,16 @@ class ProposalReader:
     def __init__(self, issues: Iterable[Path]) -> None:
         self._fields: Mapping[str, ProposalFields] | ProposalFiles = ProposalFiles.LIVE
         if not staff.is_owner():
-            paths = sorted({staff.natedev_path(path) for path in issues})
+            paths = sorted({staff.owner_path(path) for path in issues})
             self._fields = cast(Mapping[str, ProposalFields] | ProposalFiles, _answer("records", *paths)) if paths else {}
 
     def exists(self, path: Path) -> bool:
-        return path.is_file() if isinstance(self._fields, ProposalFiles) else staff.natedev_path(path) in self._fields
+        return path.is_file() if isinstance(self._fields, ProposalFiles) else staff.owner_path(path) in self._fields
 
     def read(self, path: Path) -> Issue:
         if isinstance(self._fields, ProposalFiles):
             return proposal_issue.read_proposal(path)
-        if (fields := self._fields.get(staff.natedev_path(path))) is None:
+        if (fields := self._fields.get(staff.owner_path(path))) is None:
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
         return Issue(path, _local_fields(fields))
 
@@ -103,7 +103,7 @@ def read_proposal(path: Path) -> Issue:
 def proposal_store_issues(folder: Path, *, owner: staff.StaffId | None = None) -> Iterator[Issue]:
     """Read the proposals of this store without their text."""
     if not staff.is_owner():
-        answer = cast(Mapping[str, ProposalFields] | ProposalFiles, _answer("store", staff.natedev_path(folder), owner or ""))
+        answer = cast(Mapping[str, ProposalFields] | ProposalFiles, _answer("store", staff.owner_path(folder), owner or ""))
         if not isinstance(answer, ProposalFiles):
             return (Issue(Path(path).expanduser(), _local_fields(fields)) for path, fields in answer.items())
     return proposal_issue.proposal_store_issues(folder, owner=owner)
@@ -122,7 +122,7 @@ def decision_files(queries: Iterable[DecisionQuery], *, owner: staff.StaffId | N
     """Find each decision by its key. The Mac asks natedev one time for all of them."""
     queries = tuple(queries)
     if queries and not staff.is_owner():
-        asked = json.dumps([query._replace(path=staff.natedev_path(Path(query.path))) for query in queries])
+        asked = json.dumps([query._replace(path=staff.owner_path(Path(query.path))) for query in queries])
         answer = cast(Mapping[str, str | None] | ProposalFiles, _answer("find", owner or "", asked))
         if not isinstance(answer, ProposalFiles):
             return tuple(DecisionNotFiled(Path(query.path)) if (saved := answer[str(index)]) is None else Path(saved).expanduser()
@@ -146,7 +146,7 @@ def _placed_key(fields: ProposalFields, place: Callable[[Path], str]) -> Proposa
 
 
 def _sent_fields(issue: Issue) -> ProposalFields:
-    return _placed_key(issue.fields, staff.natedev_path)
+    return _placed_key(issue.fields, staff.owner_path)
 
 
 def _local_fields(fields: ProposalFields) -> ProposalFields:
@@ -156,14 +156,14 @@ def _local_fields(fields: ProposalFields) -> ProposalFields:
 def _found_paths(owner: staff.StaffId | None, asked: str) -> dict[str, str | None]:
     queries = [DecisionQuery(*query) for query in cast(list[list[str]], json.loads(asked))]
     found = decision_files((query._replace(path=str(Path(query.path).expanduser())) for query in queries), owner=owner)
-    return {str(index): staff.natedev_path(saved) if isinstance(saved, Path) else None for index, saved in enumerate(found)}
+    return {str(index): staff.owner_path(saved) if isinstance(saved, Path) else None for index, saved in enumerate(found)}
 
 
 def _answer(*arguments: str) -> object:
     """Return the JSON answer of natedev, or LIVE when the proposal files are live."""
-    done = staff.natedev_read(__file__, list(arguments))
+    done = staff.owner_read(__file__, list(arguments))
     if done.returncode:
-        raise OSError(f"natedev: {' '.join(done.stderr.split()) or f'exit code {done.returncode}'}")
+        raise OSError(f"{staff.OWNER_MACHINE}: {' '.join(done.stderr.split()) or f'exit code {done.returncode}'}")
     answer = cast(object, json.loads(done.stdout))
     return ProposalFiles.LIVE if answer is None else answer
 
@@ -186,11 +186,11 @@ def main(argv: list[str]) -> int:
             answer = _sent(named_proposals(_local_paths(paths)))
         case ["records", *paths]:
             reader = ProposalReader(())
-            answer = _from_list(lambda: {staff.natedev_path(path): _sent_fields(reader.read(path))
+            answer = _from_list(lambda: {staff.owner_path(path): _sent_fields(reader.read(path))
                                          for path in _local_paths(paths) if reader.exists(path)})
         case ["store", folder, owner]:
             answer = _from_list(lambda: {
-                staff.natedev_path(issue.path): {name: values for name, values in _sent_fields(issue).items() if name != "body"}
+                staff.owner_path(issue.path): {name: values for name, values in _sent_fields(issue).items() if name != "body"}
                 for issue in proposal_store_issues(Path(folder).expanduser(), owner=staff.StaffId(owner) if owner else None)})
         case ["find", owner, asked]:
             answer = _from_list(lambda: _found_paths(staff.StaffId(owner) if owner else None, asked))
@@ -207,7 +207,7 @@ def _local_paths(paths: Iterable[str]) -> tuple[Path, ...]:
 
 def _sent(proposals: LiveProposals) -> LiveProposals:
     return proposals if isinstance(proposals, ProposalFiles) else {
-        staff.natedev_path(Path(path)): proposal for path, proposal in proposals.items()}
+        staff.owner_path(Path(path)): proposal for path, proposal in proposals.items()}
 
 
 if __name__ == "__main__":

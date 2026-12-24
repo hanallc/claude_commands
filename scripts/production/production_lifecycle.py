@@ -915,6 +915,8 @@ def _running_for_wrap(child: Showrunner, membership: staff.StaffSnapshot) -> boo
     if child["socket"]:
         return True
     address = child.get("address", "")
+    if address.startswith("codex:"):
+        return True
     if not address.startswith("staff:"):
         return False
     owner = staff.resolve_owner(membership, staff.StaffId(address.removeprefix("staff:")))
