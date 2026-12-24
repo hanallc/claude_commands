@@ -1958,13 +1958,15 @@ class MovedSaveTests(ReviewLinksServerFixture):
         failed, pending = (3, "FAILED: no route\n"), (5, "PENDING: no proof\n")
         # The last agent has no next agent, so its order is tried again until its delivery.
         never = [*tries(runner, 10, 19), *tries(producer, 20, 29), *tries(last, 30, 45)]
-        cases: tuple[tuple[str, tuple[int, str], dict[str, int], list[tuple[int, str]]], ...] = (
-            ("each send fails", failed, {}, never),
-            ("each send is pending", pending, {}, never),
+        cases: tuple[tuple[str, tuple[int, str], dict[str, int], list[tuple[int, str]], int], ...] = (
+            ("each send fails", failed, {}, never, 20),
+            ("each send is pending", pending, {}, never, 20),
             ("a later try delivers the order", pending, {producer.id: 25, last.id: 37},
-             [*tries(runner, 10, 19), *tries(producer, 20, 25), *tries(last, 35, 37)]),
+             [*tries(runner, 10, 19), *tries(producer, 20, 25), *tries(last, 35, 37)], 20),
+            ("a later try delivers the order to the asked agent", pending, {runner.id: 15},
+             [*tries(runner, 10, 15), *tries(producer, 25, 34), *tries(last, 35, 45)], 25),
         )
-        for name, (code, output), delivered_at, expected in cases:
+        for name, (code, output), delivered_at, expected, late_at in cases:
             with self.subTest(name=name):
                 shutil.rmtree(store.folder() / ".question-reminders", ignore_errors=True)
                 sent: list[tuple[int, str]] = []
@@ -1994,7 +1996,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     if self.question_is_late(identity, keeper):
                         late.append(minute)
                 self.assertEqual(sent, expected)
-                self.assertEqual(late, list(range(20, 46)))
+                self.assertEqual(late, list(range(late_at, 46)))
                 # Each try of an order has the same words.
                 for agent, reason in ((runner, "it has no answer"), (producer, f"it still has no answer from {runner.name}"),
                                       (last, f"it still has no answer from {producer.name}")):
@@ -2052,6 +2054,41 @@ class MovedSaveTests(ReviewLinksServerFixture):
         assert native.reply is not None
         self.assertEqual((native.reply.sender, native.reply.words), (last.id, "It was hidden."))
 
+    def test_an_order_goes_out_when_its_files_cannot_be_written(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, _ = self.question_agents(saved)
+        waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
+        asked = datetime.fromisoformat(waiting.question.asked_at)
+        stopped: set[staff.StaffId] = set()
+        receivers = self.question_job(saved, identity, keeper, stopped, [])
+        folder = list_records.folder(keeper) / ".question-reminders"
+        with (patch.object(the_list, "write_text_atomic", side_effect=OSError("No space left on device")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(receivers(10), [runner.id])
+            # The first check of a stopped session cannot save its file.
+            stopped.add(runner.id)
+            self.assertEqual(receivers(11), [runner.id])
+            # The record from an old receipt cannot be saved.
+            folder.mkdir(exist_ok=True)
+            _ = (folder / f"{identity}-{saved.id}-owner").write_text((asked + timedelta(minutes=10)).isoformat())
+            self.assertEqual(receivers(20), [producer.id])
+        for name in ("route", f"stopped-{runner.id}"):
+            self.assertIn(f"the_list: {identity}-{saved.id}-{name}: question reminder: No space left", errors.getvalue())
+
+    def test_the_next_run_sends_the_order_when_the_job_stops_before_the_send(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, last = self.question_agents(saved)
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        for minutes, agent in ((10, runner), (21, producer), (32, last)):
+            with self.subTest(agent=agent.name):
+                # The job makes the text after the first save and before the send.
+                with (patch.object(the_list, "_question_order_text", side_effect=KeyboardInterrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    _ = receivers(minutes)
+                route = list_records.folder(keeper) / ".question-reminders" / f"{identity}-{saved.id}-route"
+                self.assertIn(agent.id, route.read_text())
+                self.assertEqual(receivers(minutes + 1), [agent.id])
+                self.assertEqual(receivers(minutes + 2), [])
 
     def test_a_bad_route_file_never_stops_its_question(self) -> None:
         saved, identity, keeper = self.runner_question("Why does the page show unknown?")
@@ -2059,7 +2096,9 @@ class MovedSaveTests(ReviewLinksServerFixture):
         waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
         receivers = self.question_job(saved, identity, keeper, set(), [])
         folder = list_records.folder(keeper) / ".question-reminders"
-        for content in (b"", b"yesterday waiting agent", f"{waiting.question.asked_at} waiting".encode(), b"\xff late agent"):
+        future = (datetime.fromisoformat(waiting.question.asked_at) + timedelta(days=1)).isoformat()
+        for content in (b"", b"yesterday waiting agent", f"{waiting.question.asked_at} waiting".encode(), b"\xff late agent",
+                        f"{future} waiting {runner.id}".encode(), f"9999-12-31T23:59:59+00:00 waiting {runner.id}".encode()):
             with self.subTest(content=content):
                 shutil.rmtree(folder, ignore_errors=True)
                 folder.mkdir()

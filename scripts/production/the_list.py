@@ -7645,12 +7645,22 @@ def _read_holders(path: Path) -> QuestionHolders | None:
                            order_reason.strip())
 
 
+@contextmanager
+def _report_file_fault(path: Path) -> Generator[None]:
+    """Report a fault in a file of a New item question, and go on. The order goes out, and its key stops a second copy."""
+    try:
+        yield
+    except OSError as error:
+        print(f"the_list: {path.name}: question reminder: {error}", file=sys.stderr)
+
+
 def _save_holders(path: Path, holders: QuestionHolders) -> None:
-    path.parent.mkdir(mode=0o700, exist_ok=True)
     mark = _LATE_QUESTION if holders.late else "waiting"
     state = " ".join((holders.since.isoformat(), mark, *holders.agents))
     order_reason = f"{holders.order_reason}\n" if holders.order_reason else ""
-    write_text_atomic(path, f"{state}\n{order_reason}", new_file_mode=0o600)
+    with _report_file_fault(path):
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        write_text_atomic(path, f"{state}\n{order_reason}", new_file_mode=0o600)
 
 
 def _native_question_late(path: Path) -> bool:
@@ -7784,13 +7794,15 @@ def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
 def _available_for_question(member: staff.StaffRow, receipts: Path, subject: str) -> bool:
     """A stopped session must show in two checks, because an account move stops a session for a short time."""
     seen = receipts / f"{subject}-stopped-{member.id}"
-    if not _session_stopped(member):
-        seen.unlink(missing_ok=True)
-        return True
-    if seen.exists():
-        return False
-    receipts.mkdir(mode=0o700, exist_ok=True)
-    write_text_atomic(seen, now().isoformat() + "\n", new_file_mode=0o600)
+    stopped = _session_stopped(member)
+    with _report_file_fault(seen):
+        if not stopped:
+            seen.unlink(missing_ok=True)
+        elif seen.exists():
+            return False
+        else:
+            receipts.mkdir(mode=0o700, exist_ok=True)
+            write_text_atomic(seen, now().isoformat() + "\n", new_file_mode=0o600)
     return True
 
 
@@ -7867,6 +7879,9 @@ def _send_native_question(item: ListItem, native: NativeQuestion, keeper: staff.
     path = _holders_path(receipts, item.id, question_id)
     try:
         saved = _read_holders(path)
+        # One machine writes and reads this file, and an earlier run wrote it. So a later time is damage.
+        if saved is not None and saved.since > moment:
+            raise ValueError(f"The time in {path} is in the future.")
     except (ValueError, OSError) as error:
         # The route starts again. A second copy of an order is better than a question that stops.
         print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
