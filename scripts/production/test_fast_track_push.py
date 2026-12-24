@@ -13,9 +13,10 @@ import json
 import sys
 import unittest
 
-from scripts.lib.checkout_test_support import copy_runtime
+from scripts.lib.checkout_test_support import copy_runtime, moving_checkout
 from scripts.lib.process_supervisor import run as managed_run
 from scripts.lib import conf, main_push_lock
+from scripts.lib.git_test_support import commit_repository
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import checkpoint_gate, fast_track, merge_checkpoint, merge_records, production_doc, promotion, staff
@@ -99,6 +100,34 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
         self.assertEqual(self.git("rev-parse", f"{tip}^", cwd=self.origin), concurrent)
         self.assertEqual(len(self.records()), 1)
+
+    def test_a_checkout_that_moves_during_the_start_starts_the_command_again(self) -> None:
+        installed = moving_checkout(self.root, "scripts/production/fast_track.py",
+                                    "--production, a one-line --why", "new code: --production, a one-line --why")
+        old, new = installed.old, installed.new
+        file_lock = installed.program.parents[1] / "lib/file_lock.py"
+        _ = file_lock.write_text(file_lock.read_text().replace("def recorded(", "def recorded_lock("))
+        renamed = commit_repository(installed.program.parents[2], "new name in the lock module")
+        for steps, starts, text in (
+            ((), 1, "fast-track: --production, a one-line"),
+            # The move is between two first imports, so staff.py needs a name that the old atomic_file.py has not.
+            ((f"scripts.production.staff {new}",), 2, "fast-track: new code: --production, a one-line"),
+            (tuple(f"lock {commit}" for commit in (new, old, new, old)), 4, "moved during each of 4 starts"),
+            (("lock fail",), 1, "fast-track: fixture lock failure"),
+            (("scripts.production.gate fail",), 1, "fast-track: fixture import failure"),
+            ((f"scripts.lib.file_lock {renamed}",), 1, "fast-track: module 'scripts.lib.file_lock' has no attribute 'recorded'"),
+        ):
+            with self.subTest(steps=steps):
+                installed.arrange(*steps)
+                result = managed_run([sys.executable, "-I", *installed.arguments("--unit", "alpha", "two words")],
+                                     cwd=self.unit, env=self.env, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(text, result.stderr)
+                self.assertEqual("Traceback" in result.stderr, text.endswith(("import failure", "'recorded'")), result.stderr)
+                rows = installed.starts.read_text().splitlines()
+                self.assertEqual(len(rows), starts, rows)
+                self.assertEqual(len(set(rows)), 1, "a new start keeps the process id and the arguments")
+        self.assertEqual(self.records(), [])
 
     def test_push_attempt_limit_stops_after_the_configured_number_of_checks(self) -> None:
         self.change_module()
