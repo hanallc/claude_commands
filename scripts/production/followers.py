@@ -28,7 +28,22 @@ def wait_marks(marks: frozenset[ItemMark], *, waits: bool) -> frozenset[ItemMark
 
 
 def has_wait_mark(item: ListItem) -> bool:
-    return wait_marks(item.marks, waits=False) != item.marks
+    return ItemMark.BLOCKED in item.marks
+
+
+def blocked_by_links_only(item: ListItem) -> bool:
+    """Check the marks since the last edit that removed Blocked."""
+    if not has_wait_mark(item) or not item.blocked_by or any(link.condition != AFTER_CONDITION for link in item.blocked_by):
+        return False
+    for entry in reversed(item.log):
+        event = entry.what
+        if not isinstance(event, FieldChange) or "marks" not in event.fields:
+            continue
+        if ItemMark.BLOCKED not in event.fields["marks"]:
+            break
+        if event.action == "Updated" and "next_step" in event.fields:
+            return False
+    return True
 
 
 def before_done(item: ListItem | ListSummary) -> bool:
@@ -124,12 +139,26 @@ def clear_last_delay(before: ListItem, changed: ListItem) -> ListItem:
     return changed
 
 
+def _plan_done(plan: ListItem | ListSummary, members: Iterable[ListItem | ListSummary]) -> bool:
+    return plan_state.counted(plan, members).state in (ItemState.DELIVERED, ItemState.CLOSED)
+
+
+def done_plans(records: Mapping[int, ListItem | ListSummary]) -> frozenset[int]:
+    """Count each Plan once from the records of one folder."""
+    members: dict[int, list[ListItem | ListSummary]] = {}
+    for row in records.values():
+        if isinstance(row.part_of, int):
+            members.setdefault(row.part_of, []).append(row)
+    return frozenset(number for number, plan in records.items()
+                     if item_type(plan) is ItemType.PLAN and _plan_done(plan, members.get(number, ())))
+
+
 def link_done(number: int, befores: Mapping[int, ListItem]) -> bool:
     before = befores.get(number)
     if before is None:
         return False
     if item_type(before) is ItemType.PLAN:
-        return plan_state.counted(before, befores.values()).state in (ItemState.DELIVERED, ItemState.CLOSED)
+        return _plan_done(before, befores.values())
     return before_done(before)
 
 
@@ -140,15 +169,19 @@ def removal_ends_wait(item: ListItem, changed: ListItem, befores: Mapping[int, L
     return any(not link_done(link.number, befores) for link in item.blocked_by) or isinstance(wait_end(item, befores), datetime)
 
 
-def finish(item: ListItem, moment: datetime, start_task: Callable[[ListItem, datetime], ListItem]) -> ListItem:
+def finish(before: ListItem, item: ListItem, moment: datetime,
+           start_task: Callable[[ListItem, datetime], ListItem]) -> ListItem:
     """Only a Queued Task starts automatically."""
-    item = with_marks(item, wait_marks(item.marks, waits=False))
-    if item_type(item) is ItemType.TASK:
-        if item.state is ItemState.QUEUED:
-            return start_task(item, moment)
-    elif item.start_delay_hours:
-        item = replace(item, start_delay_hours=0, not_before=moment + timedelta(hours=item.start_delay_hours))
-    if item.state is ItemState.WORKING:
+    if blocked_by_links_only(before):
+        item = with_marks(item, wait_marks(item.marks, waits=False))
+    if item_type(item) is ItemType.TASK and item.state is ItemState.QUEUED and not has_wait_mark(item):
+        return start_task(item, moment)
+    if item.start_delay_hours:
+        start = moment + timedelta(hours=item.start_delay_hours)
+        if isinstance(item.not_before, datetime):
+            start = max(start, item.not_before)
+        item = replace(item, start_delay_hours=0, not_before=start)
+    if item.state is ItemState.WORKING and not is_question_type(item):
         return replace(item, state=ItemState.QUEUED, work_group="")
     return item
 

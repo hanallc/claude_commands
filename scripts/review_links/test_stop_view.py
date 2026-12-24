@@ -6,6 +6,7 @@ import os
 import threading
 from collections import Counter
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -283,14 +284,14 @@ class StopViewTests(ReviewLinksServerFixture):
 
     def test_held_press_waits_for_the_page_build_after_the_release(self) -> None:
         """The first build after a List stop can take longer than one send of the hold."""
-        case, _, row = self.filed_studio_team_question(changes=2)
+        case, _, row = self.filed_studio_team_question(changes=3)
         _ = write_config_fixture(conf.path("list_stop"), (
             f"drain_limit_seconds=2\nwait_poll_seconds=0.02\nbackup_folder={case.root.parent / 'backups'}\n"
             f"store.list={record_store.state_root()}\n"))
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nsave.retry_seconds=1\n")
         _ = conf.path("workflow").write_bytes((conf.repository_root() / "config/workflow.conf").read_bytes())
         path, production = case.fixture.review_list, case.fixture.production
-        review, studio = "page-owner/C1", "page-owner/C2"
+        review, studio, direct = "page-owner/C1", "page-owner/C2", "page-owner/C3"
         change_review.save_item_link(path, "C2", row.item.id, production)
         _ = the_list.link(row.keeper, row.item.id, (studio,), source="test")
 
@@ -307,6 +308,7 @@ class StopViewTests(ReviewLinksServerFixture):
         fields = review_page.linked_change_fields(change, target, old.get().browser)
         forms = {review: (review_page.PAGE_PATH, case.card_body(old.get(), review, "not works", words)),
                  studio: (list_page.STUDIO_CARD_PATH, urlencode({**fields, "outcome": "not works", "feedback": words}))}
+        direct_form = case.card_body(old.get(), direct, "not works", words)
         holds = {key: send_hold.new_hold_id() for key in forms}
         retained, refused = old.retained, threading.Semaphore(0)
 
@@ -349,6 +351,53 @@ class StopViewTests(ReviewLinksServerFixture):
                     told = Counter(cast(str, call.args[0]) for call in sent.call_args_list)
                     self.assertEqual(set(told.values()), {1})
                     sent.reset_mock()
+            with self.subTest("a press with no Undo"):
+                hold = send_hold.new_hold_id()
+                headers = {send_hold.REQUEST_HEADER: hold, review_page.SAVE_ATTEMPT_HEADER: f"{len(forms):032x}"}
+                status, body = self.post(review_page.PAGE_PATH, direct_form, origin=f"http://127.0.0.1:{self.port}", headers=headers)
+                self.assertEqual((status, json.loads(body)), (503, {"pending": True}))
+                sent.assert_not_called()
+                with patch.object(self.server, "review_cache", build()):
+                    status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{hold}")
+                self.assertEqual(status, 200, result)
+                saved = review_page.read_linked_changes(case.root, {direct}, staff.snapshot(), zone=user_zone())[direct].source
+                assert isinstance(saved, review_items.ChangeSource)
+                self.assertEqual(change_review.current_verdict(saved.row).words, "not works: " + words)
+                self.assertEqual(set(Counter(cast(str, call.args[0]) for call in sent.call_args_list).values()), {1})
+
+    def test_press_applies_after_another_save_adds_a_column(self) -> None:
+        """A new empty column of the table is no change of the row. A new word on the card is a change."""
+        case, _, row = self.filed_studio_team_question(changes=3)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        path, production = case.fixture.review_list, case.fixture.production
+        review, studio, edited = "page-owner/C1", "page-owner/C2", "page-owner/C3"
+        change_review.save_item_link(path, "C2", row.item.id, production)
+        _ = the_list.link(row.keeper, row.item.id, (studio,), source="test")
+        cache = self.server.review_cache
+        words = "The page is empty."
+        change = review_page.read_linked_changes(case.root, {studio}, staff.snapshot(), zone=user_zone())[studio]
+        target = review_actions.read_linked_change_target(f"{row.keeper}/{row.item.id}", change)
+        fields = review_page.linked_change_fields(change, target, cache.get().browser)
+        forms = {key: (review_page.PAGE_PATH, case.card_body(cache.get(), key, "not works", words)) for key in (review, edited)}
+        forms[studio] = (list_page.STUDIO_CARD_PATH, urlencode({**fields, "outcome": "not works", "feedback": words}))
+        self.assertNotIn(change_review.URGENCY, change_review.review_snapshot(path).pending[0])
+        _ = change_review.mark_row(path, "C3", datetime.now(user_zone()), production)
+        self.assertEqual([saved["#"] for saved in change_review.review_snapshot(path).pending if saved[change_review.URGENCY]], ["C3"])
+
+        with (patch.object(self.server, "root", case.root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(change_page, "feature_review_id", return_value=""),
+              patch.object(change_review, "end_row_scratch", return_value=[])):
+            for index, (key, (address, form)) in enumerate(forms.items()):
+                with self.subTest(key=key):
+                    headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id(), review_page.SAVE_ATTEMPT_HEADER: f"{index:032x}"}
+                    status, body = self.post(address, form, origin=f"http://127.0.0.1:{self.port}", headers=headers)
+                    self.assertEqual(status, 200, body)
+                    reply = cast(dict[str, object], json.loads(body))
+                    self.assertEqual(reply.get("applied", True), key != edited, reply)
+                    saved = review_page.read_linked_changes(case.root, {key}, staff.snapshot(), zone=user_zone())[key].source
+                    assert isinstance(saved, review_items.ChangeSource)
+                    self.assertEqual(change_review.current_verdict(saved.row).words, "" if key == edited else "not works: " + words)
 
     def test_delivered_keeps_drafts_for_an_unreadable_record(self) -> None:
         self.prepare_item()
