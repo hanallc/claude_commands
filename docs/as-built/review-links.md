@@ -1212,6 +1212,8 @@ A full disk read selects from the current files.
 New links to Questions and Investigations use the full queue order before publication.
 The deferred cache checks only the links that the snapshot does not cover.
 For a Question without an open copy, this check includes all Git history. A Proposal needs no history search.
+A detail that reads from disk uses the same order: the checkout first, then the history for such a Question only.
+Its List links come from the saved index of each item. It reads another item only when a link shows that item.
 The List dialog opens the source shown in the detail.
 The dialog preserves a source selector from a generated or pasted link.
 For a pasted Review key, the dialog uses the same publication as List detail.
