@@ -6388,6 +6388,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if mode == "retry":
                 with server.list_store_access():
                     if list_page.lost_go_words(server.root, server.store_folder, body):
+                        sending.end()
                         self.json_response(200, LOST_GO_WORDS)
                         return
                     saved_go = list_page.saved_go(server.root, server.store_folder, body)
@@ -6419,20 +6420,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with server.list_store_access(), server.staff_save_scope():
                 go_id, current = list_page.save_go(server.root, server.store_folder, body, client, go_id=self.replay_action_id(),
                                                    review_records=server.list_review_records())
-        except the_list.ActionChanged as error:
-            self.keep_action(fields, str(error))
-            return
-        except conf.Unusable:
-            self.json_response(503, {"pending": True})
-            return
-        except ValueError as error:
-            self.browser_failure(400, str(error), error)
-            return
-        except list_page.GoSavedUnsent as error:
-            self.browser_failure(503, f"The {label} is saved. The server sends it again until it arrives.", error)
-            return
-        except OSError as error:
-            self.browser_failure(503, f"The {label} could not be saved. Try again.", error)
+        except (OSError, ValueError) as error:
+            # The page can load again at the reply, so it must not find a send.
+            sending.end()
+            self.refuse_go(error, fields, label)
             return
         reply: dict[str, object] = {"state": "sent", **({"detail_unavailable": True} if current is None else current)}
         if "answer" in fields:
@@ -6447,6 +6438,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
         self.reply_then_send(reply, send, "List Go", "" if carries_words else f"the {label}",
                              subject=SendSubject.of(fields, "ask"))
+
+    def refuse_go(self, error: OSError | ValueError, fields: dict[str, list[str]], label: str) -> None:
+        """Answer a press that sends nothing now."""
+        match error:
+            case the_list.ActionChanged():
+                self.keep_action(fields, str(error))
+            case conf.Unusable():
+                self.json_response(503, {"pending": True})
+            case ValueError():
+                self.browser_failure(400, str(error), error)
+            case list_page.GoSavedUnsent():
+                self.browser_failure(503, f"The {label} is saved. The server sends it again until it arrives.", error)
+            case _:
+                self.browser_failure(503, f"The {label} could not be saved. Try again.", error)
 
     def go_words_post(self) -> None:
         """Say which of the Go words that a browser keeps are on the server."""

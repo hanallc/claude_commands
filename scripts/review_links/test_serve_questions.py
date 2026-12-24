@@ -13,7 +13,7 @@ import textwrap
 import threading
 import time
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -303,18 +303,37 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 if name != "No":
                     self.assertTrue(page_shows_failure())
                 if name == "Go":
-                    during: list[bool] = []
+                    shown: list[bool] = []
+                    answer = serve.ReviewLinksHandler.json_response
 
-                    def refuse(*_args: object, **_options: object) -> None:
+                    def show_before_reply(handler: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object],
+                                          **hold: send_hold.HoldHeader) -> None:
+                        shown.append(page_shows_failure())
+                        answer(handler, status, fields, hold=hold.get("hold"))
+
+                    def load_page(*_args: object) -> bool:
                         for entry in self.go_ledger_records():
                             entry.touch()
-                        during.append(page_shows_failure())
-                        raise ValueError("The Go has other words.")
+                        shown.append(page_shows_failure())
+                        return True
 
-                    # A press that the save refuses also ends with the text on the page.
-                    with patch.object(list_page, "save_go", side_effect=refuse):
-                        self.assertEqual(self.post(path, body)[0], 400)
-                    self.assertEqual((during, page_shows_failure()), ([False], True))
+                    # A press that sends nothing also ends with the text on the page, before its reply arrives.
+                    # The server repeats a press with a 503 reply on its own, so this test uses no such refusal.
+                    for error, status in ((ValueError("The Go has other words."), 400),
+                                          (the_list.ActionChanged("The ask is closed."), 200)):
+                        def refuse(*_args: object, error: Exception = error, **_options: object) -> None:
+                            _ = load_page()
+                            raise error
+
+                        shown.clear()
+                        with (self.subTest(type(error).__name__), patch.object(list_page, "save_go", side_effect=refuse),
+                              patch.object(serve.ReviewLinksHandler, "json_response", show_before_reply)):
+                            self.assertEqual((self.post(path, body)[0], shown), (status, [False, True]))
+                    shown.clear()
+                    with (patch.object(list_page, "lost_go_words", side_effect=load_page),
+                          patch.object(serve.ReviewLinksHandler, "json_response", show_before_reply)):
+                        self.assertEqual(self.post(*retry["Retry"])[0], 200)
+                    self.assertEqual(shown, [False, True])
                     continue  # Retry needs a Go without a confirmation.
                 for entry in self.go_ledger_records():
                     go_ledger.mark_sent(self.root, entry.stem, map(staff.StaffId, go_ledger.read(self.root, entry.stem)["sent"]), set())

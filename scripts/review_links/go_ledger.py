@@ -205,7 +205,7 @@ def mark_reported(root: Path, go_id: str, recipients: Iterable[staff.StaffId]) -
 class GoSend:
     """Hold one answer from its save to the end of its send, so the pages do not call the send unconfirmed.
 
-    The send leaves the block before the page gets the result. A press without a send leaves it at the end of the request.
+    The send leaves the block before the page gets the result. A press without a send leaves it before its reply.
     """
 
     def __init__(self, root: Path) -> None:
