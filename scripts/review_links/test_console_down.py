@@ -9,6 +9,7 @@ import threading
 import time
 from typing import cast, final, override
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import list_records
@@ -100,9 +101,11 @@ console_down.ask_minutes=15
                     self.reply(STUDIO.encode(), mime="text/html")
                 elif self.path == "/nested":
                     nested = """<button>Go</button><script>""" + page_frame.HELD_SEND_SCRIPT + for_you_page.GO_SCRIPT + """
+const listRequestSeconds=()=>10;
 const native=window.fetch;
 window.fetch=(path,options)=>{
- if(path==='/console/list-go') document.body.dataset.covered=String(top.document.querySelector('#console-down').open);
+ if(path==='/console/list-go' && !new URLSearchParams(options.body).has('delivery-mode'))
+  document.body.dataset.covered=String(top.document.querySelector('#console-down').open);
  return native(path,options);
 };
 document.querySelector('button').onclick=async()=>{
@@ -144,10 +147,12 @@ document.querySelector('button').onclick=async()=>{
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 if self.path == go_ledger.GO_PATH:
                     identity = self.headers[send_hold.REQUEST_HEADER]
-                    case.identities.append(identity)
-                    status, result = case.post(self.path, body.decode(), headers={
-                        send_hold.REQUEST_HEADER: identity, "X-Review-Delivery-Result": "go"})
-                    if len(case.identities) == 1:
+                    # After the Go, the page asks for the result of its send.
+                    is_go = "delivery-mode" not in parse_qs(body.decode())
+                    if is_go:
+                        case.identities.append(identity)
+                    status, result = case.post(self.path, body.decode(), headers={send_hold.REQUEST_HEADER: identity})
+                    if is_go and len(case.identities) == 1:
                         case.disk_down = True
                         self.close_connection = True
                         return
