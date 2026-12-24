@@ -98,7 +98,7 @@ Review retries if neither recipient can receive the alert.
 | `no-worker-mode-notices` | `accounts.conf` `no_worker_mode_fyi` |
 | `go-copies` | Copies of List Go messages |
 | `change-record-alerts` | Reserved for change record alerts |
-| `claude-delivery` | The unit that delivers urgent messages to Claude sessions (List 6211). `agents delivery check` proves the holder, its family, its live process and its `cargo-courier` listener. |
+| `claude-delivery` | The unit that delivers urgent messages to Claude sessions (List 6211). `agents delivery check` proves the holder, its family, its live process and its listener. `cargo-courier listen --check --session <id>` proves the listener. The present `cargo-courier` does not have this command yet, so Claude is "not ready". |
 | `codex-delivery` | The unit that delivers urgent messages to Codex sessions (List 6211). `agents delivery check` proves the holder, its family and its live process, not a listener. |
 | `build-reading-alerts` | The build queue alert for an unreadable memory reading |
 
@@ -358,7 +358,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/adhoc_review/migrate_legacy.py` | read | `local_snapshot` supplies staff IDs and current session IDs for review file migration. |
 | `scripts/adhoc_review/shared_review.py` | read | snapshot supplies the staff names and current sessions for join; lead_identity gives the session of the caller |
 | `scripts/agents/codex_test_support.py` | read | CodexBackend (fixture) |
-| `scripts/agents/delivery_check.py` | read | snapshot, duty_holder, require_delivery_holder, duty_move_command, authority_snapshot, record_path and the delivery duties; `herdr.read_conversation` proves the live process. |
+| `scripts/agents/delivery_check.py` | read | snapshot, duty_holder, require_delivery_holder, duty_move_command, authority_snapshot, record_path and the delivery duties; `herdr.read_conversation` proves the live process, and `courier_index.courier_program` names the program that proves the listener. |
 | `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, supplied_snapshot |
 | `scripts/agents/models_conf_publish_test_support.py` | none | The registry fixture makes no staff calls. |
 | `scripts/agents/restart_support.py` | read | Kind (type only); the continuation send names the recipient kind |

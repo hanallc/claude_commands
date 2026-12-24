@@ -45,7 +45,8 @@ Use the `agents` program.
   Use `--duty-to STAFF` when you retire a holder. That member gets all its duties.
   Use `--duty-to DUTY=STAFF` for one duty, and give the option again for each other duty. No duty moves if one recipient is refused.
 - Use `agents delivery check` on natedev to check the holders of `claude-delivery` and `codex-delivery`.
-  For Claude, it proves the holder, its family, its live process and its `cargo-courier` listener.
+  For Claude, it proves the holder, its family, its live process and its listener. `cargo-courier listen --check` proves the listener.
+  The present `cargo-courier` does not have this command yet, so Claude is "not ready".
   For Codex, it proves the holder, its family and its live process. It does not prove a listener.
   It prints one line for each family, and the repair command when there is one. It exits 0 only when both families pass.
 - Run `agents reboot [--dry-run]` from a terminal outside Herdr. See Reboot below.

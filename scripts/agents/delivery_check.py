@@ -1,22 +1,22 @@
 """Check the holder of each delivery duty and, for Claude, its listener. The check changes no staff state."""
 from __future__ import annotations
 
-import fcntl
 import hashlib
-import json
-import os
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 from scripts.agents import remote
 from scripts.herdr import herdr, herdr_types
 from scripts.lib import conf, file_lock, peer_reach
-from scripts.production import staff
+from scripts.production import courier_index, staff
 
+LISTENER_SECONDS = 5
+# The exit code of `listen --check` for a listener that is not usable. Its stderr line gives the reason.
+LISTENER_NOT_USABLE = 3
 # A copy of the staff record to the Mac takes about a second.
 MAC_COPY_WAIT_SECONDS = 10
 # A copy that has started takes its lock in this time.
@@ -39,15 +39,6 @@ class Fault:
 
     reason: str
     repair: str = ""
-
-
-@dataclass(frozen=True)
-class Endpoint:
-    """The fields of the endpoint file that name its Courier."""
-
-    generation: int
-    session: str
-    pid: int
 
 
 class Check(Enum):
@@ -95,7 +86,7 @@ def _result_text(duty: staff.Duty, result: Proof | Fault) -> str:
 
 
 def _holder_proof(record: staff.StaffSnapshot, duty: staff.Duty) -> Proof | Fault:
-    """Check the holder, its family, its live process and, for Claude, its endpoint."""
+    """Check the holder, its family, its live process and, for Claude, its listener."""
     move = staff.duty_move_command(duty)
     try:
         holder = staff.duty_holder(record, duty)
@@ -126,78 +117,33 @@ def _holder_proof(record: staff.StaffSnapshot, duty: staff.Duty) -> Proof | Faul
     if isinstance(generation, staff.NoDeliveryGeneration):
         return Fault(f"The staff record has no generation for {holder.name}", f"agents duty move {duty} --to {holder.id}")
     if family == "claude":
-        endpoint = _check_endpoint(holder, generation, observed.pids)
-        if isinstance(endpoint, Fault):
-            return endpoint
+        listener = _check_listener(holder)
+        if isinstance(listener, Fault):
+            return listener
     return Proof(holder, generation)
 
 
-def endpoint_path(generation: int) -> Path:
-    """The endpoint file of one generation.
-
-    The rule is `run_root` in `src/constants.rs` and `folder` in `src/transport/claude/endpoint.rs` of cargo-courier.
-    """
-    runtime, state = (Path(os.environ.get(name, "")) for name in ("XDG_RUNTIME_DIR", "XDG_STATE_HOME"))
-    state = state if state.is_absolute() else Path.home() / ".local/state"
-    run_root = runtime / "cargo-courier" if runtime.is_absolute() else state / "cargo-courier/run"
-    return run_root / "claude" / str(generation) / "endpoint.json"
-
-
-def _check_endpoint(holder: staff.StaffRow, generation: int, pids: tuple[int, ...]) -> Fault | Literal[Check.PASSED]:
-    """Compare the endpoint of the generation with the holder and its live process, then require its listener."""
-    path = endpoint_path(generation)
-    name = f"The endpoint of {holder.name} for generation {generation}"
+def _check_listener(holder: staff.StaffRow) -> Fault | Literal[Check.PASSED]:
+    """Let cargo-courier prove the listener of the session. It takes the session ID without a prefix."""
+    unproved = f"The listener of {holder.name} is not proved"
     try:
-        endpoint = _read_endpoint(path)
-    except FileNotFoundError:
-        return Fault(f"{holder.name} has no endpoint for generation {generation}")
-    except OSError as error:
-        return Fault(f"{name} is not readable: {error.strerror or error}")
-    except ValueError:
-        return Fault(f"{name} has a wrong form")
-    if endpoint.generation != generation:
-        return Fault(f"{name} names generation {endpoint.generation}")
-    if endpoint.session != holder.current_session:
-        return Fault(f"{name} names another session")
-    if endpoint.pid not in pids:
-        return Fault(f"{name} names another process than the live Claude process")
-    try:
-        listens = _listener_runs(path.parent)
-    except OSError as error:
-        return Fault(f"{name} is not readable: {error.strerror or error}")
-    return Check.PASSED if listens else Fault(f"No cargo-courier listen process runs for generation {generation} of {holder.name}")
-
-
-def _listener_runs(folder: Path) -> bool:
-    """Tell if a listen process holds its lock on the folder.
-
-    The endpoint file stays after a signal ends the process. The rule is `HeldFolder::is_held` in
-    `src/transport/claude/held_folder.rs` of cargo-courier.
-    """
-    try:
-        descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return False
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
-    finally:
-        # The close releases the lock.
-        os.close(descriptor)
-    return False
-
-
-def _read_endpoint(path: Path) -> Endpoint:
-    """Read the form of `Endpoint` in `src/transport/claude/endpoint.rs`. Raise ValueError for another form."""
-    value = cast(object, json.loads(path.read_text(encoding="utf-8")))
-    fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
-    match fields:
-        case {"generation": int() as generation, "session": str() as session, "pid": int() as pid,
-              "start": str(), "wake_socket": str()} if len(fields) == 5 and bool not in (type(generation), type(pid)):
-            return Endpoint(generation, session, pid)
-        case _:
-            raise ValueError("unknown form")
+        program = courier_index.courier_program()
+        if shutil.which(program) is None:
+            return Fault(f"{unproved}: {program} is not found")
+        done = subprocess.run([program, "listen", "--check", "--session", holder.current_session], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+                              timeout=LISTENER_SECONDS, check=False)
+    except subprocess.TimeoutExpired:
+        return Fault(f"{unproved}: cargo-courier did not end in {LISTENER_SECONDS:g} s")
+    except (OSError, conf.Unusable) as error:
+        return Fault(f"{unproved}: {error}")
+    if done.returncode == 0:
+        return Check.PASSED
+    # cargo-courier prints a line for each settings fault first. The reason is the last line.
+    reason = (done.stderr.strip().splitlines() or ["no reason"])[-1]
+    if done.returncode == LISTENER_NOT_USABLE:
+        return Fault(f"The listener of {holder.name} is not usable: {reason}")
+    return Fault(f"{unproved}: cargo-courier ended with code {done.returncode}: {reason}")
 
 
 def _check_mac_copy() -> Fault | Literal[Check.PASSED]:

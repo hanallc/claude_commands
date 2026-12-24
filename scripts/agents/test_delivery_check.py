@@ -1,16 +1,14 @@
-"""The delivery check on a private staff record, with replaced process lookup and ssh."""
+"""The delivery check on a private staff record, with a replaced process lookup, ssh and cargo-courier."""
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import io
-import json
 import os
 import subprocess
 from collections.abc import Callable
-from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import cast, override
+from typing import override
 from unittest.mock import patch
 
 from scripts.agents import delivery_check, shutdown
@@ -32,7 +30,8 @@ class DeliveryCheckTests(StaffTestCase):
     claude: staff.StaffId = staff.StaffId("")
     codex: staff.StaffId = staff.StaffId("")
     observed: dict[str, herdr.LiveConversation | herdr.StoppedConversation | herdr.UnknownConversation] = {}
-    listener: int = -1
+    courier: Path = Path()
+    courier_log: Path = Path()
     mac: list[peer_reach.Reply | Exception] = []
     mac_reads: int = 0
     during_mac_read: Callable[[], object] = lambda: None
@@ -41,20 +40,19 @@ class DeliveryCheckTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.assertTrue(staff.record_path().is_relative_to(self.root))
-        _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(
-            os.environ, {"XDG_RUNTIME_DIR": str(self.root / "run")})))
         _ = self.enterContext(patch.object(herdr, "read_conversation", self.read_conversation))
         _ = self.enterContext(patch.object(peer_reach, "run", self.read_mac))
         _ = self.enterContext(patch.object(delivery_check, "MAC_COPY_START_SECONDS", 0))
+        # The replaced cargo-courier can start slowly on a machine with a high load.
+        _ = self.enterContext(patch.object(delivery_check, "LISTENER_SECONDS", 60))
         self.runner = fixture_member("showrunner", name="runner").id
         self.claude = self.unit("claude-unit", self.runner, ".claude3", CLAUDE)
         self.codex = self.unit("codex-unit", self.runner, ".codex2", CODEX)
         self.observed = {"claude": herdr.LiveConversation("claude", (PID,)), "codex": herdr.LiveConversation("codex", (PID + 1,))}
         self.mac, self.mac_reads, self.during_mac_read = [], 0, lambda: None
-        self.write_endpoint()
-        self.listener = os.open(delivery_check.endpoint_path(1).parent, os.O_RDONLY)
-        self.addCleanup(os.close, self.listener)
-        fcntl.flock(self.listener, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # This folder is the first one in the PATH of the test.
+        self.courier, self.courier_log = self.root / "bin/cargo-courier", self.root / "courier.log"
+        self.install("exit 0")
 
     def unit(self, name: str, parent: staff.StaffId, home: str, duty: staff.Duty | None = None) -> staff.StaffId:
         row = fixture_member("unit", name=name, parent=parent)
@@ -77,12 +75,10 @@ class DeliveryCheckTests(StaffTestCase):
             raise answer
         return answer
 
-    def write_endpoint(self, **changes: object) -> None:
-        row = staff.require_duty_holder(staff.snapshot(), CLAUDE)
-        path = delivery_check.endpoint_path(1)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fields = {"generation": 1, "session": row.current_session, "pid": PID, "start": "77", "wake_socket": "/fixture/wake"}
-        _ = path.write_text(json.dumps({**fields, **changes}))
+    def install(self, end: str) -> None:
+        """Replace cargo-courier with a script that logs its arguments."""
+        _ = self.courier.write_text(f'#!/bin/sh\necho "$*" >> "{self.courier_log}"\n{end}\n')
+        self.courier.chmod(0o700)
 
     def change_record(self, old: str, new: str) -> None:
         path = staff.record_path()
@@ -106,6 +102,9 @@ class DeliveryCheckTests(StaffTestCase):
             self.assertEqual(shutdown.main(["delivery", "check"]), 0)
         self.assertEqual(output.getvalue(), f"{CLAUDE_PASS}\n{CODEX_PASS}\n")
         self.assertEqual(self.mac_reads, 1)
+        session = staff.require_duty_holder(staff.snapshot(), CLAUDE).current_session
+        # One line: the Codex holder starts no such command.
+        self.assertEqual(self.courier_log.read_text(), f"listen --check --session {session}\n")
 
     def test_the_check_runs_only_on_natedev(self) -> None:
         with patch.object(staff, "is_owner", return_value=False), redirect_stderr(io.StringIO()) as errors:
@@ -168,42 +167,28 @@ class DeliveryCheckTests(StaffTestCase):
         self.assertEqual((code, len(faults)), (1, 1))
         self.assertRegex(faults[0], "The staff record has no generation for (claude|codex)-unit. Run: agents duty move ")
 
-    def test_no_endpoint_for_the_generation(self) -> None:
-        delivery_check.endpoint_path(1).unlink()
-        self.assert_claude_fault("claude-unit has no endpoint for generation 1.")
-
-    def test_a_correct_endpoint_without_a_listen_process(self) -> None:
-        fcntl.flock(self.listener, fcntl.LOCK_UN)
-        self.assert_claude_fault("No cargo-courier listen process runs for generation 1 of claude-unit.")
-        # The check releases its own lock.
-        fcntl.flock(self.listener, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-    def test_an_endpoint_that_does_not_name_the_live_holder(self) -> None:
-        name = "The endpoint of claude-unit for generation 1"
-        changes: tuple[tuple[dict[str, object], str], ...] = (
-            ({"generation": 2}, "names generation 2"),
-            ({"session": "another"}, "names another session"),
-            ({"pid": PID + 1}, "names another process than the live Claude process"),
-            ({"pid": True}, "has a wrong form"),
-            ({"start": 77}, "has a wrong form"),
-            ({"more": 1}, "has a wrong form"),
-        )
-        for change, text in changes:
-            with self.subTest(change=change):
-                self.write_endpoint(**change)
-                self.assert_claude_fault(f"{name} {text}.")
-        _ = delivery_check.endpoint_path(1).write_text("[")
-        self.assert_claude_fault(f"{name} has a wrong form.")
-
-    def test_the_run_root_follows_cargo_courier(self) -> None:
-        end = Path("claude/7/endpoint.json")
-        for changes, root in (
-            ({"XDG_RUNTIME_DIR": "/run/user/1", "XDG_STATE_HOME": "/state"}, Path("/run/user/1/cargo-courier")),
-            ({"XDG_RUNTIME_DIR": "", "XDG_STATE_HOME": "/state"}, Path("/state/cargo-courier/run")),
-            ({"XDG_RUNTIME_DIR": "relative", "XDG_STATE_HOME": ""}, Path.home() / ".local/state/cargo-courier/run"),
+    def test_cargo_courier_does_not_prove_the_listener(self) -> None:
+        for end, text in (
+            ("printf 'a settings fault\\nno `listen` process runs\\n' >&2; exit 3", "usable: no `listen` process runs."),
+            ("exit 3", "usable: no reason."),
+            ("echo 'cargo-courier listen: unknown option `--check`' >&2; exit 2",
+             "proved: cargo-courier ended with code 2: cargo-courier listen: unknown option `--check`."),
+            ("exit 1", "proved: cargo-courier ended with code 1: no reason."),
         ):
-            with self.subTest(changes=changes), patch.dict(os.environ, changes):
-                self.assertEqual(delivery_check.endpoint_path(7), root / end)
+            with self.subTest(end=end):
+                self.install(end)
+                self.assert_claude_fault(f"The listener of claude-unit is not {text}")
+
+    def test_a_cargo_courier_that_does_not_end(self) -> None:
+        self.install("exec sleep 30")
+        with patch.object(delivery_check, "LISTENER_SECONDS", 0.05):
+            self.assert_claude_fault("The listener of claude-unit is not proved: cargo-courier did not end in 0.05 s.")
+
+    def test_an_absent_cargo_courier(self) -> None:
+        self.courier.unlink()
+        # A cargo-courier of this machine must not run.
+        with patch.dict(os.environ, {"PATH": str(self.courier.parent)}):
+            self.assert_claude_fault("The listener of claude-unit is not proved: cargo-courier is not found.")
 
     def test_a_mac_fault_fails_both_families(self) -> None:
         answers: tuple[tuple[peer_reach.Reply | Exception, int, str], ...] = (
