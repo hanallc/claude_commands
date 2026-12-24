@@ -160,118 +160,78 @@ A disk error, a busy lock or an unreadable setting is not of this kind. The requ
 
 **Gotchas:** The key of the message is the request ID, so a repeat makes one message. For a record that is gone and names no owner, the List producer gets the words.
 
-### Phase 6 — The browser keeps the words until the server has them  · status: todo
+### Phase 6 — The browser keeps the words until the server has them  · status: done
 
-**Depends on:** Phase 5
+#### As-built
 
-#### Work Order
+`save_outbox.py` is the one browser store of saves. It writes each request to `localStorage` under `console-save:<id>` before the first POST. The entry has the request ID, path, query, headers, body, item name, button name and first press time. The browser removes it after an Undo, or after the server confirms the result and each picture has its reply.
 
-**Goal:** A page sleep, reload or lost answer loses no words, and nate sees no "Not saved" text.
+The browser sends an entry again after 1, 2, 5 and 10 seconds, then each 15 seconds. It also sends when the browser comes online or the page shows again. There is no last try. After a reload, the outer console frame continues the entries of pages that are not open. Requests in one slot keep their order.
 
-**Spec:** Rules 6 and 8 of the save design, verbatim:
+While an entry waits, the page shows the sent action with no error text. The box clears after the store has the words, and a refused save puts them back with its reason. When the browser cannot store, the page sends at once and keeps the words in the box until the final reply. A button is off while its required box is blank, and no page limits the length of the words.
 
-> 6. **The page keeps the words until the server has them.** The browser stores them, sends the same request id again until the server confirms, and continues after a sleep or a reload. A result has no 10 minute limit. This stops ways 5 and 8.
-> 8. **The boxes prevent a bad input.** A button is off while a required box is blank. Long text is stored in full. A new item gets a short title from its words, by the rule of List 5902.
-
-1. Put the script in a new module `scripts/review_links/save_outbox.py`. `heldFetch` (`HELD_SEND_SCRIPT`, `page_frame.py`) uses it. Keep the Undo display and its times.
-2. Before the first send, store the request id, path, body, item name, button name and time in `localStorage`. Remove the entry after the server confirms its result, or after an Undo.
-3. Send again after 1, 2, 5, 10 and then each 15 seconds, on `online`, on `pageshow`, and when the page becomes visible. There is no last try. `RETRY_LIMIT_MS` and the limit of 30 failures have no use after this. Two tabs can send the same id; the server applies it once.
-4. After a reload, the outer console frame sends all entries that remain, also when their page is not open.
-5. These calls post without the store today. Move each call that carries words or an answer to it: `list_page.py` 7379, 9293, 9949, 10368, 10882, 12247; `for_you_page.py` 537; `new_item_dialog.py` 2384; `review_page.py` 4188, 4655. A call that must not wait for Undo uses a zero wait time.
-6. Settings, Alerts, Accounts and `pause_actions.py` 132 change a setting and carry no words for an item. They use the same store. The recovery reads the saved value, or the saved pause state for Pause and Resume. Account moves, retries and login reads keep their own commands and their progress display. Each new stored action gets a row in the receipt table.
-7. Remove the display of "Not saved", "No answer in N s. The save can still finish." and the save report store `console-page-save-reports` where the outbox covers the call. The texts are in `page_frame.py`, `list_page.py`, `review_page.py`, `change_page.py`, `images.py`, `settings_page.py`, `alerts_page.py` and `accounts_page.py`. While an entry waits, show the present display of a pressed action that is sent, with the words and no error text. Do not show "saved" before the server confirms (rule 1). Add no new word (workqueue, Dec 22).
-8. The page reports the delay of each entry after the send succeeds. The server adds it to the save record once. The entry keeps its request ID and its first press time through a reload. The page reads the final result, then confirms it, then removes the entry.
-9. A button is off while its required box is blank. No page limits the length of typed words. The title rule of List 5902 is on main; prove it with a title source of 319 characters.
-10. If `localStorage` is full or not available, send at once and keep the words in the box until the server confirms.
-11. The outer frame gets the time of the first failed send and the code `console_down` from the outbox. Phase 9 uses both.
+Settings, Alerts, Pause and Resume use the same store with no Undo time. Account moves, move retries and login reads keep their own commands. A queue move on Builds uses neither the browser store nor the hold store. The open page repeats it with the same request ID.
 
 **Files:**
-- `scripts/review_links/save_outbox.py` — new: the browser store and the sends
-- `scripts/review_links/page_frame.py` — the connection and the removed texts
-- `scripts/review_links/console.py` — the send of remaining entries
-- `scripts/review_links/list_page.py`, `review_page.py`, `change_page.py`, `new_item_dialog.py`, `for_you_page.py`, `images.py`, `settings_page.py`, `alerts_page.py`, `accounts_page.py`, `pause_actions.py` — the calls and the removed texts
-- `scripts/review_links/serve.py`, `save_receipts.py`, `send_hold.py`, `test_save_receipts.py`, `test_send_hold.py`, `docs/as-built/review-links.md` — the settings saves and their receipts
-- `scripts/review_links/test_save_outbox.py` — new Firefox tests
-- `scripts/review_links/test_page_save_report.py`, `scripts/review_links/test_page_frame.py` — changed cases
+- `scripts/review_links/save_outbox.py` — the browser store, the sends and the confirmation
+- `scripts/review_links/page_frame.py`, `console.py` — the Undo message and the send of remaining entries
+- `scripts/review_links/list_page.py`, `review_page.py`, `change_page.py`, `new_item_dialog.py`, `for_you_page.py`, `images.py`, `settings_page.py`, `alerts_page.py`, `accounts_page.py`, `pause_actions.py` — the callers
+- `scripts/review_links/serve.py`, `save_receipts.py`, `send_hold.py` — the settings saves, their order and their receipts
+- `scripts/review_links/test_save_outbox.py`, `test_page_save_report.py`, `test_page_frame.py` — tests
+- `docs/as-built/review-links.md` — the sections "Ten rules for Studio saves" and "Undo after Send"
 
-**Workers:** 2 writers
-- `impl` — `save_outbox.py`, `page_frame.py`, `console.py`, `test_save_outbox.py`, `test_page_frame.py`, `test_page_save_report.py`, `serve.py`, `save_receipts.py`, `send_hold.py`, their tests, the receipt table; hub: `page_frame.py`
-- `test` — opens as impl: the page files and `pause_actions.py`
+**Binds later work:** A new button that carries words or an answer uses the outbox and has a receipt. The outer window gets the event `console-save-failed` with the time of the first failed send and the code `console_down`. That event alone shows no view and sends no alert.
 
-**State:** browser entries in `localStorage`
+**Gotchas:** A test server must give the confirm reply and the header `X-Send-Hold-Outcome`, or the page repeats the save. A page that closes is not a failed send. The page token is checked before a save is stored. All alert switches share one order, and all pause commands share one order.
 
-**Constraints from prior phases:** The server stores first, keeps each result until a page confirms it, and never applies one request id two times. An action that no longer fits gives a success answer. A save with no Undo time also goes through the store. When the outer frame repeats a save, it keeps the content type, the action headers, the request ID and the query. The server tells pending, undone, missing and completed results apart.
+**Ruled out:** A limit for the number or the time of the tries. A "Not saved" text for a stored call.
 
-**Acceptance gate:** Firefox tests cover a lost request, a lost answer, a reload, a closed page, a server that is down for a longer time than the old limit, two tabs, and an Undo. In each case the words are present once. A test reads the scripts of all pages and finds no "Not saved" text for a stored call. The changed test files pass.
+### Phase 7 — Pictures do not stop the words  · status: done
 
-### Phase 7 — Pictures do not stop the words  · status: todo
+#### As-built
 
-**Depends on:** Phase 6
+The words go first, and no action waits for a picture. The browser keeps each picture in IndexedDB with the request ID and the picture number, and sends it after the words until the server confirms it. A pasted picture uploads at once and stays with its draft.
 
-#### Work Order
+`picture_saves.receive` joins a late picture to the same message or item one time. Each recipient that has the words gets the line of the late picture. A picture that the server cannot read, or that has a refused type or size, gets a line with its name and the reason in the message to the producer. The words stay saved.
 
-**Goal:** A picture that fails never delays or loses the words that are with it.
-
-**Spec:** Rule 7 of the save design, verbatim:
-
-> 7. **Pictures are separate.** The words are stored even if a picture is not. The browser sends the picture again. A picture that cannot be read is named in the message to the producer. This stops way 7.
-
-1. The New item dialog already keeps its draft pictures in IndexedDB. Use that store for all pictures, with the request id and the picture number. The words request names the pictures that belong to it.
-2. The browser sends the words before it reads or sends a picture. The server stores the words and answers. The identity of a filing includes picture fingerprints today (`review_submissions.py`); a picture that arrives later must not change the identity of a filed request, and the receipts of older drafts stay valid. The browser sends each picture with its own id until the server confirms.
-3. The action does not wait for pictures. When a picture arrives later, the server adds it to the same message or item once.
-4. A picture that the server cannot read, or that has a refused type or size, gets a line with its name and the reason in the message to the producer. nate sees his words as saved.
-5. The refusals today are in `pasted_image.py` 291, `images.py` 1353, 1572, 1640 and `serve.py` 3579 to 3595. The line numbers are of an older main.
+A picture that arrives later does not change the identity of a filed request, and the receipts of older drafts stay valid.
 
 **Files:**
-- `scripts/review_links/save_outbox.py` — the picture store and sends
-- `scripts/review_links/picture_saves.py` — new: receive, join, name a bad picture
-- `scripts/review_links/pasted_image.py`, `images.py`, `new_item_dialog.py` — use the separate send
-- `scripts/review_links/review_submissions.py`, `test_review_submissions.py` — the identity of a filing
-- `scripts/review_links/serve.py` — the route
-- `scripts/review_links/test_picture_saves.py`, `scripts/review_links/test_pasted_image.py` — tests
+- `scripts/review_links/picture_saves.py` — the receipt, the join and the line of a bad picture
+- `scripts/review_links/save_outbox.py`, `image_store.py` — the browser pictures and their sends
+- `scripts/review_links/pasted_image.py`, `images.py`, `new_item_dialog.py` — the callers
+- `scripts/review_links/review_submissions.py`, `serve.py`, `send_hold.py` — the identity, the route and the picture destination
+- `scripts/review_links/test_picture_saves.py`, `test_pasted_image.py`, `test_review_submissions.py` — tests
 
-**Workers:** 2 writers
-- `impl` — `picture_saves.py`, `serve.py`, `pasted_image.py`, `images.py`, `review_submissions.py`, `test_review_submissions.py`, `test_picture_saves.py`; hub: `serve.py`
-- `test` — opens as impl: `save_outbox.py`, `new_item_dialog.py`, `test_pasted_image.py`
+**Binds later work:** A caller with pictures names their count in the words request and sends no picture data in it. An upload uses the hold ID and the picture number.
 
-**State:** stored pictures, browser pictures in IndexedDB
+**Gotchas:** If a page closes before its picture copy is complete, the outbox sends an empty picture, and the producer gets the line of an unreadable picture. After a reload, the picture of a waiting New item is locked when it arrives.
 
-**Constraints from prior phases:** `save_outbox.py` owns the browser entries and their repeat times. The server keeps each result until a page confirms it.
+### Phase 8 — The last false save errors  · status: done
 
-**Acceptance gate:** Tests cover an unreadable picture, a refused size, a lost picture request, a server stop between words and picture, and a repeat of the picture. The words are present once and at once. The changed test files pass.
+#### As-built
 
-### Phase 8 — The last false save errors  · status: todo
+A confirmed message stays confirmed when the disk refuses the write of its delivery result. The saved intent stays, and the recovery clears the failure without a second message.
 
-**Depends on:** Phase 7
+A stale New item token gives status 403 with the code `stale_token`. The browser gets a new token for the same draft and recipient and keeps the request ID.
 
-#### Work Order
+During the first Review build, a JSON or body request of the Studio gets status 503 with the code `starting`, and its script sends it again. A page that opens in that time waits. The next page read starts a build again after a failed first build. The Review page has no loading view.
 
-**Goal:** A confirmed message, a new List stop token and a server start give no false error, and the full save proof passes.
-
-**Spec:**
-
-1. **A lost delivery result.** The message of a review goes out, but the disk refuses the write of the delivery result. The page then shows a false "Review save failed" alert, and the alert stays after a restart. Commit `50c7997465` repairs this in `change_page.deliver_with_outcome` and `ReviewSaveAttempts` (`serve.py:1287`). Take its behavior and its test into the present code. The fixture is `review_save_fault_fixture` in `review_links_test_support.py` now: a confirmed send stays confirmed, the saved intent stays, and the recovery clears the failure.
-2. **A stale New item token in a List stop.** Take the commit `d1a8970a24` (`serve.py` +3, `test_serve_studio.py` +26). It gives the code `stale_token`. Put it into the token check that Phase 4 keeps. The request ID stays when the browser renews the token. Do not merge its branch: its parent is an old 5B tip.
-3. **Server start.** A page that opens before the first Review build waits, as on main. The Review page gets no loading view (nate and simone, Dec 23: the Review page goes away). A JSON or body request of the Studio gets the code `starting`, and its script tries again. A build that failed gives its present error.
-4. **Full proof.** Add `scripts/review_links/save_proof.py`. It runs on a sealed copy and does each way 1 to 10 of the design once.
+`save_proof.py` runs in a sealed copy and does each of the ten save failures one time. It exits with 0 only when each case passes and each set of words is present once.
 
 **Files:**
-- `scripts/review_links/change_page.py`, `scripts/review_links/serve.py` — points 1 to 3
-- `scripts/review_links/review_page.py` — a separate result for "the first build runs"
-- `scripts/review_links/page_frame.py` — the retry for `starting`
-- `scripts/review_links/save_proof.py` — new: the proof on a sealed copy
-- `scripts/review_links/test_serve.py`, `scripts/review_links/test_serve_studio.py`, `scripts/review_links/test_review_page_snapshots.py` — tests
-- `docs/as-built/review-links.md` — the ten rules as they are built
+- `scripts/review_links/change_page.py`, `serve.py` — the delivery result, the token code and the start
+- `scripts/review_links/review_page.py` — the state of the first build
+- `scripts/review_links/page_frame.py`, `save_outbox.py` — the repeat for `starting` and `stale_token`
+- `scripts/review_links/save_proof.py` — the proof
+- `scripts/review_links/test_serve.py`, `test_serve_studio.py`, `test_review_page_snapshots.py` — tests
+- `docs/as-built/review-links.md` — the ten rules and the command of the proof
 
-**Workers:** 2 writers
-- `impl` — `serve.py`, `change_page.py`, `review_page.py`, `page_frame.py` and the three test files; hub: `serve.py`
-- `test` — opens as impl: `save_proof.py`, the as-built text
+**Binds later work:** A change of the save path runs `save_proof.py` in a fresh sealed copy. The first Review build still controls the code `starting`, so the removal of the Review page must move or remove that wait.
 
-**State:** delivery results
+**Gotchas:** A save with no Undo time that comes directly after a List stop also waits for the first Review build. A late read of a refused tag edit must not remove the tag of a newer edit: `saveListTag` checks the queue before it changes the row.
 
-**Constraints from prior phases:** The ten rules except rule 9 are built. Phase 4 has the SIGKILL points. Phase 5 has the note. Phase 7 has the separate pictures.
-
-**Acceptance gate:** The tests of points 1 to 3 pass. `save_proof.py` on a fresh sealed copy shows PASS for each way 1 to 10, and each set of words is present once. The full test passes on the tip with main merged.
+**Ruled out:** A loading view of the Review page, because that page goes away.
 
 ### Phase 9 — The page of a console that is down  · status: todo
 
@@ -653,6 +613,10 @@ The question family has a row in `FAMILY_MOVES`. It covers each `issues/question
 
 Remove the commands `/next efficiency` and `/next proposal` (simone, Dec 23). After Phases 15 and 16 both always show 0, because their cards are on the List. Before this code, workqueue confirms with simone that the approval of nate covers these two commands.
 
+Remove the parts that no code needs after the save design. The keys `new_item.max_words_chars` and `kill.request_bytes` leave `config/review_links.conf` with their comment lines. `_build_move` leaves `save_receipts.py`: it reads only a queue move that an older server stored. Before each removal, search the code of main for the name, and make sure that no stored queue move remains.
+
+The first Review build controls the code `starting` (`serve.py`). Remove that wait together with the Review shell, and keep the Studio requests correct during a server start.
+
 Remove the command `scripts/production/old_changes.py` and its test (simone, Dec 23). First move its constant `WHOLE_ITEM` to `scripts/review_links/list_page.py`: `on_main_cell` reads it for the rows that the command made. Keep the two `on_main_cell` cases of `test_old_changes.py` in `test_list_page.py`. Take its row out of `docs/as-built/staff-accessors.md`.
 
 **Files:**
@@ -660,12 +624,13 @@ Remove the command `scripts/production/old_changes.py` and its test (simone, Dec
 - `scripts/review_links/list_page.py`, `scripts/review_links/test_list_page.py`, `docs/as-built/staff-accessors.md` — the constant, its cases and the row
 - `commands/next.md`, `scripts/production/next_item.py` and `scripts/production/test_next_item.py` — the two commands
 - `config/console.conf`, `scripts/review_links/console.py` — the menu entry and the attention mark
+- `config/review_links.conf`, `scripts/review_links/save_receipts.py`, `test_review_links_conf.py`, `test_save_receipts.py` — the two keys and the old queue move
 - `scripts/review_links/serve.py`, `scripts/review_links/review_page.py` — the shell and its endpoints
 - `scripts/review_links/test_console.py`, `test_review_page.py`, `test_review_page_filters.py`, `test_review_repairs.py`, `test_for_you_page.py`, `test_serve_actions.py`, `test_serve_studio.py`, `scripts/herdr/test_deny_rule_reach.py` — tests
 - `docs/as-built/review-links.md` — the pages of the console
 
 **Workers:** 2 writers
-- `impl` — `serve.py`, `review_page.py`, `console.py`, `config/console.conf`, `commands/next.md`, `next_item.py`, `old_changes.py`, `list_page.py`, the as-built texts; hub: `serve.py`
+- `impl` — `serve.py`, `review_page.py`, `console.py`, `config/console.conf`, `commands/next.md`, `next_item.py`, `old_changes.py`, `list_page.py`, `save_receipts.py`, `config/review_links.conf`, the as-built texts; hub: `serve.py`
 - `test` — opens as impl: the test files
 
 **State:** none
