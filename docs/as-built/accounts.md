@@ -1910,7 +1910,10 @@ The preview binds the member IDs, registry revision, and destination.
 Accounts stores the original request and result in `profile-move-requests` beside the move journal.
 A second listener can read the publication record to recover the request.
 The `profile_publication.peer_timeout_seconds` setting limits that read to five seconds by default.
-If the server does not answer a scheduled save, the row shows **Not saved:** and **Save** sends the choices again.
+If the server does not answer a scheduled save, the row keeps **Saving** and the browser repeats the same request.
+A repeat of a saved request changes nothing. If the server refuses the save, the row shows **Not moved:** and the reason.
+A new Accounts page shows a save that still waits.
+If a different page gets the refusal, the next Accounts page shows it one time.
 Move results stay pending until the controller can verify the destination or record a final result.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.

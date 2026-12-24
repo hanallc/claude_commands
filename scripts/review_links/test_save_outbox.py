@@ -323,6 +323,18 @@ return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failed
         self.check_result()
         self.assertEqual(self.confirmations[0][1], pressed)
 
+    def test_a_refusal_waits_for_the_page_that_shows_it(self) -> None:
+        self.block_first = True
+        self.faults = 1
+        self.open_sender(framed=True, send=SEND.replace("itemName:", "keepRefusal:true,itemName:"))
+        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.assertTrue(self.confirmed.wait(20))
+        self.until("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+        self.assertEqual(self.browser.script("""
+const take=path=>saveOutbox.takeRefusals(path).map(row=>[row.body,row.response.status]);
+return [take('/console'),take('/answer?item=7'),take('/answer?item=7'),localStorage.length];
+""", []), [[], [["words=These+words+must+survive.", 400]], [], 0])
+
     def test_closing_the_frame_retries_the_lost_request(self) -> None:
         self.block_first = True
         for denied in (False, True):

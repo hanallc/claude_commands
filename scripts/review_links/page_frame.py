@@ -2000,7 +2000,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
  });
 }
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          slot,replace,onStored,itemName,buttonName,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
+                          slot,replace,keepRefusal,onStored,itemName,buttonName,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const headers=new Headers(init.headers);
  if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
@@ -2019,7 +2019,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const button=buttonName ?? undoLabel ?? (control?.closest('button')?.textContent.trim() ||
   headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || '');
  const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button || document.title,
-  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body));
+  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),keepRefusal);
  const closing=new AbortController();
  const stop=()=>closing.abort();
  addEventListener('pagehide',stop,{once:true});

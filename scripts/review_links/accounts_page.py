@@ -3491,8 +3491,14 @@ const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveFo
 const movePercent=moveForm.elements.namedItem('percent');
 const servedMoveForm=view.hasAttribute('data-accounts-move-endpoint');
 async function requestMove(action,fields){
- const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+ // The browser keeps a scheduled save and repeats it until the server answers.
+ const send=fields.when ? heldFetch.setting : fetch;
+ const response=await send(location.pathname,{method:'POST',signal:pageRequestSignal(),
+  ...(fields.when && {itemName:'Accounts',buttonName:'Save',keepRefusal:true}),
   headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...fields})});
+ return moveReply(action,response);
+}
+async function moveReply(action,response){
  let result;
  try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
  if(!response.ok){
@@ -4211,7 +4217,7 @@ function memberMoveState(id,move,again){
  return again;
 }
 function moveFailureText(move){
- return (move.state==='pending' ? 'Pending: ' : move.when ? 'Not saved: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');
+ return (move.state==='pending' ? 'Pending: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');
 }
 function moveRowValues({role,member,profile_key}){
  const row=role ? moveEndpoint.roles.find(row=>row.role===role) :
@@ -4849,8 +4855,6 @@ async function refreshMoveReceipts(version){
   }
   for(const [key,move] of pressedMoves){
    if(!move.answered) continue;
-   // An unreadable queue does not show if the server saved a timed move.
-   if(move.when && move.lost && !queued_profiles) continue;
    const known=[...moves,...receipts].some(({request_id})=>request_id===move.request_id) ||
     move.when && moveEndpoint.queued_profiles.some(({id})=>id===move.request_id);
    if(known || move.state==='moving' && !move.lost) pressedMoves.delete(key);
@@ -5255,20 +5259,42 @@ function showMoveFailure(now,busy,focus,reason){
 // The row changes at the press. The server does the move after its reply, and the page refresh reads the result.
 async function startMove(draft,when){
  const {scope,target,preview_id,request_id}=draft;
- const move={scope,target,when,request_id,state:'moving',reason:''};
- pressedMoves.set(moveScopeKey(scope),move);
+ const move=pressMove({scope,target,when,request_id});
  moveDataReading=null;moveDataVersion++;
  closeMoveDialog();renderMemberProfiles();
  runningMove(moveScopeKey(scope))?.focus({preventScroll:true});
+ await finishMove(move,moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})}));
+}
+function pressMove({scope,target,when,request_id}){
+ const move={scope,target,when,request_id,state:'moving',reason:''};
+ pressedMoves.set(moveScopeKey(scope),move);
+ return move;
+}
+// A scheduled save can wait longer than the page that sent it. A new page shows it until the server answers.
+function showWaitingMoves(){
+ for(const entry of saveOutbox.active.values()){
+  if(entry.path!==location.pathname || entry.final || !entry.body?.startsWith('{')) continue;
+  void finishMove(pressMove(JSON.parse(entry.body)),
+   saveOutbox.send(entry).then(response=>moveReply('submit',response)));
+ }
+}
+// A different page can get the refusal of a scheduled save. This page then shows it one time.
+function showRefusedMoves(shown){
+ for(const {body,response} of saveOutbox.takeRefusals(location.pathname)){
+  const request=JSON.parse(body);
+  if(request.request_id!==shown) void finishMove(pressMove(request),moveReply('submit',response));
+ }
+}
+async function finishMove(move,reply){
  try{
-  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})});
-  if(when && result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
+  await reply;
  }catch(error){
   if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;}
   // The server can have this request. The next read of the moves shows if it does.
   else move.lost=error;
  }
  move.answered=true;
+ if(move.when) showRefusedMoves(move.request_id);
  moveDataReading=null;moveDataVersion++;
  renderMemberProfiles();updates.restart();
  if(!hold()) void updates.refresh(true);
@@ -5398,6 +5424,9 @@ quotaClear.addEventListener('click',async()=>{
   if(!hold()) void updates.refresh(true);
  }
 });
+saveOutbox.resume();
+showRefusedMoves();
+showWaitingMoves();
 renderMemberProfiles();
 void readMoveReceipts();
 for(const name of ['resize','scroll']) addEventListener(name,()=>closeQuota(false),{passive:true});
