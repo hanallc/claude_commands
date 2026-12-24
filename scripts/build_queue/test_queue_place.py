@@ -1236,6 +1236,30 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
             self.assertIsNotNone(fixture.children[-1].returncode, "the program still runs")
             fixture.assert_released(self, reservation_id, status=128 + signal.SIGTERM)
 
+    def test_a_program_that_outlives_the_kill_changes_no_status_and_keeps_its_record(self) -> None:
+        for ending, status in ((SystemExit(128 + signal.SIGTERM), 128 + signal.SIGTERM), (RuntimeError("holder failed"), 1)):
+            with self.subTest(ending=ending), QueuePlaceFixture() as fixture:
+                write_memory_config(fixture.config, program_stop_seconds="0.2", program_sample_seconds="0.02",
+                                    **{"program_first_peak_gib.rust-analyzer": "18"})
+                errors = io.StringIO()
+                reservation_id = ""
+                # No signal reaches the program, as when the kernel holds it after SIGKILL.
+                with (mock.patch.object(queue, "signal_tree"), redirect_stderr(errors),
+                      self.assertRaises(type(ending)) as raised,
+                      queue.queue_place("rust-analyzer", fixture.root) as place):
+                    _ = fixture.start_blocked(place)
+                    reservation_id = str(fixture.reservation()[1].get("reservation_id", ""))
+                    raise ending
+                child = fixture.children[-1]
+                self.assertIs(raised.exception, ending)
+                self.assertIn(f"[{child.pid}] still run 0.2 s after SIGKILL", errors.getvalue())
+                assert isinstance(place.program, queue.StartedProgram)
+                self.assertTrue(place.program.record.exists(), "a later start cannot stop the program")
+                place.program.record.unlink()
+                child.kill()
+                _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
+                fixture.assert_released(self, reservation_id, status=status)
+
     def assert_descendant_stopped_before_release(self, *, leader_exits: bool, descendant_detaches: bool = False) -> None:
         with QueuePlaceFixture() as fixture:
             write_memory_config(fixture.config, program_stop_seconds="1", program_sample_seconds="0.02",

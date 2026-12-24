@@ -108,13 +108,19 @@ class ShellWaitTests(unittest.TestCase):
     def test_a_stop_ends_the_wait_for_a_program_that_does_not_publish(self) -> None:
         with TemporaryDirectory() as folder:
             started = Path(folder) / "started"
-            place = ShellPlace(Path(folder), f"touch {shlex.quote(str(started))}; exec sleep 4")
+            pid = shlex.quote(str(started))
+            place = ShellPlace(Path(folder), f"echo $$ > {pid}.tmp; mv {pid}.tmp {pid}; exec sleep {TEST_HANG_GUARD_SECS}")
             with place.start() as holder:
                 deadline = time.monotonic() + TEST_HANG_GUARD_SECS
                 while not started.exists() and time.monotonic() < deadline:
                     time.sleep(0.02)
-                holder.send_signal(signal.SIGTERM)
-                _ = holder.wait(timeout=TEST_HANG_GUARD_SECS)
+                program = int(started.read_text())
+                try:
+                    holder.send_signal(signal.SIGTERM)
+                    _ = holder.wait(timeout=TEST_HANG_GUARD_SECS)
+                finally:
+                    # The stand-in end program does not stop the program.
+                    os.kill(program, signal.SIGKILL)
             self.assertEqual(place.ending(), ["stopped", "TERM"])
 
     def test_the_holder_and_its_sampler_keep_to_the_wait_memory_limit(self) -> None:

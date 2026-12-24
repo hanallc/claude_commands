@@ -97,8 +97,11 @@ class QueuePlaceRefused(Exception):
     """The program cannot acquire or keep its queue place."""
 
 
-class ProgramStillRuns(QueuePlaceRefused):
-    """The program did not end after SIGKILL. The queue then counts its scope as unowned memory."""
+class ProgramStillRuns(Exception):
+    """The program did not end after SIGKILL.
+
+    The end of a place prints it and keeps the program's status. The queue then counts the scope as unowned memory.
+    """
 
 
 StopTiming = admission_records.MemoryConfig | wire.RunnerExecutionTiming
@@ -271,11 +274,10 @@ def cleanup_program_starts(configuration: StopTiming) -> None:
                     tree = ProgramTree(record.program.pid)
                     tree.observed[record.program.pid] = record.program.start_time
                     stop_members(lambda: tree.live_members(set()), signal_tree, configuration)
+            path.unlink(missing_ok=True)
         except ProgramStillRuns as error:
             # The record stays, so the next start tries again.
             print(f"queue place: {error}", file=sys.stderr)
-            continue
-        path.unlink(missing_ok=True)
 
 
 def stop_members[Members: Collection[int]](live: Callable[[], Members],
@@ -522,7 +524,7 @@ class QueuePlace:
             while not record.exists():
                 if process.poll() is not None and not record.exists():
                     raise QueuePlaceRefused("the program exited before it published its ownership")
-                if stop_at == math.inf and signal.sigpending() & set(cancellation.CANCELLATION_SIGNALS):
+                if stop_at == math.inf and cancellation.stop_is_pending():
                     stop_at = time.monotonic() + self.configuration.program_stop_seconds
                 if time.monotonic() >= stop_at:
                     # The blocked signal can end this holder when the block ends, so stop the program first.
@@ -577,6 +579,8 @@ class QueuePlace:
 
         try:
             completed = poll_program()
+            if completed is not None and not failed:
+                self.status = completed
             config = self.configuration
             if isinstance(tracking := program.tracking, ScopedProgram):
                 stop_scoped_program(self.sidecar, leader, config)
@@ -589,9 +593,10 @@ class QueuePlace:
             wait_for_leader(leader, config)
             if self.purpose == ProgramPurpose.RUNNER:
                 reap_exited_children()
-            if completed is not None and not failed:
-                self.status = completed
             program.record.unlink(missing_ok=True)
+        except ProgramStillRuns as error:
+            # The status and a stop in flight stay. The record stays, so a later start tries again.
+            print(f"queue place: {error}", file=sys.stderr)
         finally:
             program.stopped.set()
             if isinstance(program.sampler, threading.Thread) and program.sampler.ident is not None:
@@ -1251,7 +1256,9 @@ def shell_wait_end(argv: Sequence[str]) -> int:
             stop_scoped_program(Path(state["sidecar"]), leader, config)
             wait_for_leader(leader, config)
             Path(state["record"]).unlink(missing_ok=True)
-    except (ProgramStillRuns, OSError, ValueError, KeyError, IndexError, conf.Unusable) as error:
+    except ProgramStillRuns as error:
+        print(f"queue place: {error}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, IndexError, conf.Unusable) as error:
         print(f"queue place: {error}", file=sys.stderr)
         status = 1
     finally:

@@ -1732,10 +1732,10 @@ The hook runs before each attempt and after a grant. An exception after a grant 
 Without a scope, it raises `QueuePlaceRefused` before the fork.
 Only `BUILDLOG_SCOPE=0` enables process-tree sampling for tests.
 `finish()` rereads `cgroup.procs` until empty before release. It sends TERM, then uses `cgroup.kill` after `program_stop_seconds`.
-After the kill, it waits for the same time. Then it raises `ProgramStillRuns` and names the processes that still run.
-The place is then released, and the queue counts the memory of that scope as unowned memory.
+After the kill, it waits for the same time. Then it prints the processes that still run (`ProgramStillRuns`).
+The place is then released with the status that the holder has, and the queue counts the memory of that scope as unowned memory.
 The wait for the program leader and the wait for the memory sampler have the same limit.
-`cleanup_program_starts` keeps the record of a program that still runs, and the next start tries again.
+The record of a program that still runs stays, and `cleanup_program_starts` tries again at a later start.
 The scoped wrapper requires a published sidecar and a live holder before program execution.
 A place that holds a reservation gives `--scope-start` the word `--reserved` (`program_start.ScopeReservation.HELD`).
 For such a place, the scoped wrapper exports `BUILDLOG_STEP_SCOPE`, the published scope folder, before program execution.
@@ -1747,7 +1747,7 @@ No reservation pays for its scope, so its flycheck compilers stay in the global 
 `test_queue_place.test_editor_server_starts_while_builds_wait` proves that the editor server gets no value.
 `QueuePlace.popen` installs no signal handler.
 It masks TERM, INT, and HUP until program publication and the `on_started` callback finish.
-A masked signal gives the program `program_stop_seconds` to publish. Then `popen` stops the program, and the signal ends the holder.
+A masked signal that the holder does not ignore gives the program `program_stop_seconds` to publish. Then `popen` stops the program, and the signal ends the holder.
 Without a signal, the wait for publication has no time limit.
 It then restores the caller's previous signal mask.
 The program wrapper unblocks these signals before exec.
