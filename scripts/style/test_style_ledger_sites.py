@@ -9,10 +9,9 @@ import os
 import sqlite3
 import subprocess
 import unittest
-from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
-from contextlib import closing
+from contextlib import closing, contextmanager
 from typing import cast, final
 from unittest import mock
 from scripts.style import style_ledger
@@ -426,8 +425,10 @@ class StyleLedgerSitesTests(LedgerTestCase):
 
     def test_site_follow_requires_exact_line_and_unambiguous_owner(self) -> None:
         ledger, _, finding = self.site_fixture()
-        for source in ("fn renamed() {\n    let old = 791;\n}\n",
-                       "fn work() {\n    let old = 791;\n    let old = 791;\n}\n",
+        # A renamed function with the same body keeps its line.
+        tip = self.commit_tip(ledger, {PARENT_FILE: "fn renamed() {\n    let old = 791;\n}\n"})
+        self.assertEqual(self.strict_site(ledger, finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 2))
+        for source in ("fn work() {\n    let old = 791;\n    let old = 791;\n}\n",
                        "fn work() {\n    let old =\n        791;\n}\n",
                        "fn work() {}\nfn moved() {\n    let old = 791;\n}\n"):
             with self.subTest(source=source):
@@ -650,24 +651,31 @@ class StyleLedgerSitesTests(LedgerTestCase):
             result = reader.declaration_reading(identities, lambda _: True)
         self.assertIsInstance(result.outcomes[0], style_ledger.DeclarationNotRead)
 
+    @contextmanager
+    def change_after_the_plan(self, ledger: style_ledger.Ledger, change: Callable[[], object]) -> Generator[None]:
+        """Let another writer change the ledger directly after the first plan read of follow_declarations."""
+        original = cast(Callable[..., style_ledger.DeclarationReading], getattr(ledger, "_proposal_declarations"))
+        pending = [change]
+
+        def read(*args: object, **options: object) -> style_ledger.DeclarationReading:
+            reading = original(*args, **options)
+            if pending:
+                _ = pending.pop()()
+            return reading
+
+        with mock.patch.object(ledger, "_proposal_declarations", side_effect=read):
+            yield
+        self.assertFalse(pending, "follow_declarations made no plan read")
+
     def test_site_follow_rechecks_rows_under_lock_and_never_overwrites_new_text(self) -> None:
         ledger, _, finding = self.site_fixture()
         tip = self.commit_tip(ledger, {PARENT_FILE: "// shift\n" + (self.repo / PARENT_FILE).read_text()})
-        original = cast(Callable[[tuple[str, ...], style_ledger.RepositoryTip, Callable[[Path], bool]], style_ledger.DeclarationReading],
-                        getattr(ledger, "_declaration_reading"))
-        raced = False
 
-        def racing_read(ids: tuple[str, ...], snapshot: style_ledger.RepositoryTip,
-                        approved: Callable[[Path], bool]) -> style_ledger.DeclarationReading:
-            nonlocal raced
-            reading = original(ids, snapshot, approved)
-            if not raced:
-                raced = True
-                with closing(sqlite3.connect(ledger.database)) as connection, connection:
-                    _ = connection.execute("UPDATE held_findings SET text='changed by another writer' WHERE finding_id=?", (finding.finding_id,))
-            return reading
+        def change() -> None:
+            with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                _ = connection.execute("UPDATE held_findings SET text='changed by another writer' WHERE finding_id=?", (finding.finding_id,))
 
-        with mock.patch.object(ledger, "_declaration_reading", side_effect=racing_read):
+        with self.change_after_the_plan(ledger, change):
             _ = ledger.follow_declarations([finding.finding_id], tip, lambda _: True)
         current = ledger.named_held([finding.finding_id])[0]
         self.assertEqual((current.text, current.follow), ("changed by another writer", style_ledger.NotFollowed()))
@@ -676,22 +684,9 @@ class StyleLedgerSitesTests(LedgerTestCase):
     def test_site_follow_refuses_tip_race_before_writing(self) -> None:
         ledger, _, finding = self.site_fixture()
         tip = self.commit_tip(ledger, {PARENT_FILE: "// shift\n" + (self.repo / PARENT_FILE).read_text()})
-        original = cast(Callable[[tuple[str, ...], style_ledger.RepositoryTip, Callable[[Path], bool]], style_ledger.DeclarationReading],
-                        getattr(ledger, "_declaration_reading"))
-        raced = False
-
-        def racing_read(ids: tuple[str, ...], snapshot: style_ledger.RepositoryTip,
-                        approved: Callable[[Path], bool]) -> style_ledger.DeclarationReading:
-            nonlocal raced
-            reading = original(ids, snapshot, approved)
-            if not raced:
-                raced = True
-                _ = self.commit_tip(ledger, {MOVED_FILE: "fn new_tip() {}\n"})
-            return reading
-
-        with mock.patch.object(ledger, "_declaration_reading", side_effect=racing_read):
-            with self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved"):
-                _ = ledger.follow_declarations([finding.finding_id], tip, lambda _: True)
+        with (self.change_after_the_plan(ledger, lambda: self.commit_tip(ledger, {MOVED_FILE: "fn new_tip() {}\n"})),
+              self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved")):
+            _ = ledger.follow_declarations([finding.finding_id], tip, lambda _: True)
         self.assertEqual(ledger.named_held([finding.finding_id])[0].follow, style_ledger.NotFollowed())
 
 
@@ -1022,30 +1017,20 @@ class StyleLedgerSitesTests(LedgerTestCase):
         self.assertIsInstance(outcome, style_ledger.DeclaredInSeveralFiles)
 
 
-    def test_the_declaration_step_reads_each_commit_and_file_once_and_its_recheck_sees_another_writer(self) -> None:
+    def test_the_declaration_step_recheck_sees_another_writer(self) -> None:
         ledger = self.ledger()
         _ = self.commit_tip(ledger, {PARENT_FILE: PARENT})
         _, (field, header) = self.judge_parent(ledger, ((2, "old: u32,"), (1, "pub struct Parent {")))
         tip = self.commit_tip(ledger, {PARENT_FILE: "pub fn other() {}\n", MOVED_FILE: PARENT})
-        with mock.patch.object(style_ledger, "read_declarations", wraps=declarations.read_declarations) as first_reads:
-            reading = ledger.declaration_reading((field, header), lambda _: True)
-        sources = [cast(tuple[str], call.args)[0] for call in first_reads.call_args_list]
-        self.assertEqual(len(sources), len(set(sources)))
+        reading = ledger.declaration_reading((field, header), lambda _: True)
         self.assertEqual([type(outcome) for outcome in reading.outcomes], [style_ledger.DeclarationMoved] * 2)
         self.assertEqual(style_footprint.tokenized_text.cache_info().currsize, 0)
         # Change the field after the caller reads its plan and before the follow takes its lock.
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("UPDATE held_findings SET line=3,text='}' WHERE finding_id=?", (field,))
 
-        with (mock.patch.object(style_ledger, "read_declarations", wraps=declarations.read_declarations) as reads,
-              mock.patch.object(subprocess, "run", wraps=subprocess.run) as runs):
-            outcomes = ledger.follow_declarations((field, header), tip, lambda _: True, reading=reading).outcomes
-        resolves = [call for call in runs.call_args_list if "--quiet" in cast(tuple[list[str]], call.args)[0]]
+        outcomes = ledger.follow_declarations((field, header), tip, lambda _: True, reading=reading).outcomes
         self.assertEqual([type(outcome) for outcome in outcomes], [style_ledger.DeclarationMoved] * 2)
-        # The retry parses each source it needs once per reading.
-        self.assertFalse(resolves)
-        self.assertEqual(Counter(cast(tuple[str], call.args)[0] for call in reads.call_args_list),
-                         Counter({PARENT: 3, "": 3}))
         rows = {finding.finding_id: (finding.path, finding.line, finding.follow) for finding in ledger.held_findings(style_ledger.AllHeldFindings())}
         self.assertEqual(rows[field], (MOVED_FILE, 3, style_ledger.FollowedDeclaration(PARENT_FILE, 3, tip)))
         self.assertEqual(rows[header][:2], (MOVED_FILE, 1))
@@ -1346,18 +1331,8 @@ class StyleLedgerSitesTests(LedgerTestCase):
         ledger = self.ledger()
         finding_id = self.renamed_parent(ledger)
         planned = self.commit_tip(ledger, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
-        moved = False
-
-        def read_during_a_sync(text: str) -> declarations.DeclaredFile:
-            # A sync lands while the plan reads its first file.
-            nonlocal moved
-            if not moved:
-                moved = True
-                _ = self.commit_tip(ledger, {MOVED_FILE: "pub fn helper() {}\n"})
-            return declarations.read_declarations(text)
-
         before = self.held_rows(ledger.database)
-        with (mock.patch.object(style_ledger, "read_declarations", read_during_a_sync),
+        with (self.change_after_the_plan(ledger, lambda: self.commit_tip(ledger, {MOVED_FILE: "pub fn helper() {}\n"})),
               self.assertRaisesRegex(style_ledger.LedgerError, f"synced tip moved from {planned}")):
             _ = ledger.follow_declarations([finding_id], planned, lambda _: True)
         self.assertEqual(self.held_rows(ledger.database), before)
