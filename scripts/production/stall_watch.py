@@ -180,6 +180,8 @@ COMMAND_LENGTH = 90
 UNREAD_LINE_LENGTH = 120
 # notifier.sh copies each output line with this mark to the instance's fire.log.
 FIRE_LOG_MARK = "fire-log: "
+ESCAPE_ALREADY_SENT = "Escape already sent"
+REFUSAL_ALREADY_RECORDED = "refusal already recorded"
 FRAME = " \t│┃|╭╮╰╯─"
 # Claude Code's warning under a command that reaches a path outside the session's folders:
 # "<path>, which is outside the allowed working directories".
@@ -1749,13 +1751,19 @@ def log_decision(agent: str, subject: str, decision: str) -> None:
     print(f"{FIRE_LOG_MARK}{agent}: {subject}: {decision}", file=sys.stderr)
 
 
+def log_skip(agent: str, subject: str, reason: str, last: str) -> None:
+    """Log each new reason that keeps a prompt open. A sent Escape has its own line, so its later checks add none."""
+    if reason not in (last, ESCAPE_ALREADY_SENT, REFUSAL_ALREADY_RECORDED):
+        log_decision(agent, subject, f"not refused: {reason}")
+
+
 def save_top_priority_skip(path: Path, attempt: TopPriorityAttempt, reason: str, now: float,
                            *, screen: tuple[str, ...] = (), waiting: bool = False) -> None:
     reason = " ".join(reason.splitlines())
     subject = "delegate" if attempt.get("delegate_to") else "top priority"
     print(f"stall-watch: {attempt['agent']}: {subject} prompt: {reason}", file=sys.stderr)
-    if not waiting and attempt.get("last_skip") != reason:
-        log_decision(attempt["agent"], f"{subject} prompt", f"not refused: {reason}")
+    if not waiting:
+        log_skip(attempt["agent"], f"{subject} prompt", reason, attempt.get("last_skip", ""))
     attempt["last_skip"] = reason
     attempt["last_skip_at"] = now
     if screen:
@@ -1792,7 +1800,7 @@ def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, s
         save_top_priority_skip(path, attempt, "call started before the current Claude process", now)
         return
     if attempt["refused"] or attempt["escaped"]:
-        save_top_priority_skip(path, attempt, "refusal already recorded" if attempt["refused"] else "Escape already sent", now)
+        save_top_priority_skip(path, attempt, REFUSAL_ALREADY_RECORDED if attempt["refused"] else ESCAPE_ALREADY_SENT, now)
         return
     if inspection_error:
         save_top_priority_skip(path, attempt, inspection_error, now)
@@ -2032,8 +2040,7 @@ def save_prompt_skip(watch: WatchedUnit | WatchedShowrunner, prompt: PromptWait,
                      *, screen: tuple[str, ...] = ()) -> None:
     reason = " ".join(reason.splitlines())
     print(f"stall-watch: {watch.name}: permission refusal: {reason}", file=sys.stderr)
-    if prompt.get("last_skip") != reason:
-        log_decision(watch.name, "permission prompt", f"not refused: {reason}")
+    log_skip(watch.name, "permission prompt", reason, prompt.get("last_skip", ""))
     prompt["last_skip"] = reason
     prompt["last_skip_at"] = now
     if screen:
@@ -2082,7 +2089,7 @@ def queue_prompt(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipi
         pending.append(retire_key(watch.prompt_path, prompt["key"]))
         return
     if prompt.get("escaped"):
-        save_prompt_skip(watch, prompt, "Escape already sent", now, screen=screen)
+        save_prompt_skip(watch, prompt, ESCAPE_ALREADY_SENT, now, screen=screen)
         return
     save_prompt(watch.prompt_path, prompt)
     started = claude_started(pid, session_id) if claude and call is not None and screen else None

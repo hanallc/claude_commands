@@ -33,6 +33,11 @@ from scripts.production.stall_watch_test_support import (
 )
 
 
+def warnings(output: str) -> str:
+    """Leave out the decision lines, which each refusal prints for fire.log."""
+    return "".join(line for line in output.splitlines(keepends=True) if not line.startswith(stall_watch.FIRE_LOG_MARK))
+
+
 @final
 class StallWatchTests(StallWatchFixture):
     def owner_messages(self) -> list[dict[str, str]]:
@@ -427,7 +432,7 @@ class StallWatchTests(StallWatchFixture):
         at = START + self.priority_delay()
         with mock.patch.object(herdr, "check_target", wraps=herdr.check_target) as target:
             result = self.tick(at)
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
         self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
         target.assert_called_once()
         self.assertEqual(target.call_args.args, (session,))
@@ -520,7 +525,7 @@ class StallWatchTests(StallWatchFixture):
                     _ = transcript.write(json.dumps(result_entry) + "\n")
                 self.panes["unit-one"].update(pane=PANE, agent_status="idle")
                 result = self.tick(at + 1)
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
                 self.assertEqual(len(self.priority_messages()), previous + (2 if notice else 0))
                 self.assertEqual(self.priority_escapes(), [])
         self.assertEqual(len(self.priority_messages()), 6)
@@ -536,7 +541,7 @@ class StallWatchTests(StallWatchFixture):
         path = self.stage_priority_prompt("priority-producer")
         self.panes["other-producer"].update(pane=PANE, agent_status="idle")
         result = self.tick(START + self.priority_delay())
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
         self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
         rejected_tool(path)
         self.panes["priority-producer"].update(pane=PANE, agent_status="idle")
@@ -562,7 +567,7 @@ class StallWatchTests(StallWatchFixture):
         self.assertEqual(self.priority_escapes(), [])
         self.assertEqual(self.sent(), [])
         result = self.tick(due)
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
         self.assertCountEqual(self.priority_escapes(), [
             ["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"],
             ["--session", "agents", "pane", "send-keys", "w3:p1", "Escape"],
@@ -656,7 +661,7 @@ class StallWatchTests(StallWatchFixture):
                 path = self.stage_priority_prompt(name, command=command, at=start, tool=tool)
                 due = start + self.priority_delay()
                 result = self.tick(due)
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
                 self.assertEqual(len(self.priority_escapes()), index + 1)
                 self.assertEqual(self.sent(), [])
                 records = [(session, start - 1, "delivered"), (unit_session("other-producer"), due, "delivered"),
@@ -668,7 +673,7 @@ class StallWatchTests(StallWatchFixture):
                 rejected_tool(path, tool)
                 self.panes[name].update(pane=PANE, agent_status="idle")
                 result = self.tick(due + 1)
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
                 self.assertEqual(len(self.sent()), 0 if delivered else 2)
 
     def test_other_bash_prompt_keeps_its_normal_owner_notice_and_alert(self) -> None:
@@ -761,8 +766,7 @@ class StallWatchTests(StallWatchFixture):
         self.assertEqual(self.decisions(self.tick(at - 1).stderr), [])
         self.assertEqual(self.decisions(self.tick(at).stderr), ["unit-one: permission prompt: Escape sent"])
         self.assertEqual(len(self.priority_escapes()), 1)
-        repeated = "unit-one: permission prompt: not refused: Escape already sent"
-        self.assertEqual(self.decisions(self.tick(at + 1).stderr), [repeated])
+        self.assertEqual(self.decisions(self.tick(at + 1).stderr), [])
         self.assertEqual(self.decisions(self.tick(at + 2).stderr), [])
         rejected_tool(path)
         self.panes["unit-one"].update(pane=PANE, agent_status="idle")
@@ -1068,7 +1072,7 @@ class StallWatchTests(StallWatchFixture):
                 with (mock.patch.object(stall_watch, "read_place", side_effect=read),
                       mock.patch.object(stall_watch, "visible_permission", return_value=wrapped)):
                     result = self.tick(at + self.priority_delay())
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
                 self.assertEqual(len(self.priority_escapes()), index + 1)
 
     def test_wrapped_bash_approval_choice_is_part_of_the_menu(self) -> None:
@@ -1081,7 +1085,7 @@ class StallWatchTests(StallWatchFixture):
         self.assertFalse(stall_watch.permission_screen(pane + "[Esc] Cancel\n      Other input\n", claude=True))
         self.panes["unit-one"]["pane"] = pane
         result = self.tick(START + self.priority_delay())
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
         self.assertEqual(len(self.priority_escapes()), 1)
 
     def test_top_priority_attempt_keeps_only_the_latest_skip_and_screen(self) -> None:
@@ -1239,7 +1243,7 @@ class StallWatchTests(StallWatchFixture):
                 self.panes["unit-one"].update(pane=layout.format(command=TOP_PRIORITY_COMMAND))
                 with mock.patch.object(herdr, "check_target", wraps=herdr.check_target) as target:
                     result = self.tick(at)
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
                 target.assert_called_once()
                 self.assertEqual(target.call_args.args, (unit_session("unit-one"),))
                 self.assertEqual(target.call_args.kwargs["text"], anchor)
@@ -1337,7 +1341,7 @@ class StallWatchTests(StallWatchFixture):
         self.priority_delivery_hook = after_escape
         at = START + self.priority_delay()
         result = self.tick(at)
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((result.returncode, warnings(result.stderr)), (0, ""))
         self.assertEqual(arguments, [])
         rejected_tool(path)
         self.panes["unit-one"].update(pane=PANE, agent_status="idle")
