@@ -6117,7 +6117,10 @@ After a refusal, the box is open again with the same words.
 After a lost connection, the outbox sends the same request again with the same request ID.
 The box stays closed until the server replies, and the outage page names the press.
 The wanted vCPU amounts do not use the outbox. After a lost connection, their fields open at once with the same amounts.
-A refused Kill keeps its words. The next Kill dialog of that run shows them.
+The Kill dialog stores its words for each run in the `sessionStorage` of the browser tab.
+The next Kill dialog of that run shows typed words, and the words of a Kill that was refused, undone or has no reply.
+This is also true after a reload. The dialog of another run does not show them.
+An accepted Kill removes the words of its run. Other stored words stay until the tab closes.
 A 202 or a server error keeps the entry. Only a marked result ends a result read.
 The page receives the final reply while the outbox confirms it in the background.
 Confirmation ends on success or a 404 with a hold outcome.

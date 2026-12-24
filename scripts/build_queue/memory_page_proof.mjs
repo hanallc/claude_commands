@@ -2318,18 +2318,67 @@ try {
                 return;
               }
               if (row === 'R') {
-                // The browser stores the Kill, and the server refuses it. The next dialog shows the words again.
-                await evaluate(`${cell}.querySelector('.kill-run').click()`);
-                await evaluate(`document.querySelector('#kill-words').value = 'Use the next slot.'`);
+                // Each reload reads the stored words. R1 refuses the Kill; R2 gives no reply before a reload; R3 accepts the Kill.
+                const words = 'Use the next slot.';
+                const openWords = run => evaluate(`(() => {
+                  document.querySelector('td[data-kill-ref="${run}"] .kill-run').click();
+                  return document.querySelector('#kill-words').value;
+                })()`);
+                const cancel = () => evaluate(`document.querySelector('#kill-cancel').click()`);
+                const shownWords = async run => {
+                  const shown = await openWords(run);
+                  await cancel();
+                  return shown;
+                };
+                const reload = async () => {
+                  await navigate('memory_live.html');
+                  await read();
+                };
+                await openWords(killRef);
+                await evaluate(`(() => {
+                  const box = document.querySelector('#kill-words');
+                  box.value = '${words}';
+                  box.dispatchEvent(new Event('input', {bubbles:true}));
+                })()`);
+                if (column === '2') {
+                  await cancel();
+                  await reload();
+                  assert.equal(await openWords(killRef), words, 'A reload keeps the words that are not sent.');
+                }
                 const started = new Promise(resolve => server.once('kill-post', resolve));
                 await evaluate(`document.querySelector('#kill-submit').click()`);
                 await started;
                 assert.equal(await evaluate(`document.querySelector('#kill-dialog').open`), false, name);
-                killPostReply(refusal);
-                await evaluate('window.killSubmit');
-                await evaluate(`${cell}.querySelector('.kill-run').click()`);
-                assert.deepEqual(await evaluate(`[document.querySelector('#kill-words').value,
-                  document.querySelector('#kill-words').readOnly]`), ['Use the next slot.', false], name);
+                if (column === '2') {
+                  const firstReply = killPostReply;
+                  const again = new Promise(resolve => server.once('kill-post', resolve));
+                  await reload();
+                  await again;
+                  firstReply(stoppingResult);
+                  assert.equal(await shownWords(killRef), words, 'A reload keeps the words of a Kill with no reply.');
+                  killPostReply(stoppingResult);
+                  await evaluate(`new Promise(resolve => {
+                    const look = () => sentKillWords.length ? setTimeout(look, 20) : resolve(true);
+                    look();
+                  })`);
+                } else {
+                  killPostReply(column === '1' ? refusal : stoppingResult);
+                  await evaluate('window.killSubmit');
+                }
+                if (column === '1') {
+                  assert.equal(await openWords(killRef), words, name);
+                  assert.equal(await evaluate(`document.querySelector('#kill-words').readOnly`), false, name);
+                  await cancel();
+                  await reload();
+                  assert.equal(await shownWords(killRef), words, 'A reload keeps the words of a refused Kill.');
+                  assert.equal(await shownWords(outsideRef), '', 'The dialog of another run shows no words.');
+                  assert.equal(await shownWords(killRef), words, 'The words stay with their run.');
+                  return;
+                }
+                // The page that sent the Kill shows no Kill button for the run now. A reload shows the button again.
+                await reload();
+                assert.equal(await shownWords(killRef), '', 'A reload shows no words of an accepted Kill.');
+                assert.equal(await evaluate(`sessionStorage.getItem('kill-words:' + location.pathname)`), null, name);
                 return;
               }
               if (row === 'S') {
@@ -2520,6 +2569,8 @@ try {
                 killPostReply = undefined;
                 killHoldSeconds = 0;
                 killUndone = false;
+                // The page stores its words when it closes. Each cell starts with none.
+                await evaluate('killWords.clear(); sentKillWords.length = 0;');
                 await navigate('memory_live.html');
                 try {
                   await checkCell(name);
