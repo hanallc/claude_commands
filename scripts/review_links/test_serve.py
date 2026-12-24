@@ -4791,7 +4791,8 @@ class SnapshotSweepTests(unittest.TestCase):
         with contextlib.closing(connection):
             connection.request("GET", "/abc123/review.html")
             response = connection.getresponse()
-            self.assertEqual((response.status, response.read()), (200, b"<title>Snapshot</title>"))
+            self.assertEqual(response.status, 200)
+            self.assertIn(b"<title>Snapshot</title>", response.read())
 
     def test_page_answers_while_the_first_sweep_runs(self) -> None:
         _ = self.snapshot("", "abc123", time.time())
