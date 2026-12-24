@@ -118,6 +118,7 @@ class MacBuild:
     terminal: bool = False
     script_source: MacScriptSource | None = None
     cpu_seconds: float | MacCpuUnavailable = MacCpuUnavailable()
+    github_run: admission_records.CiGitHubRun = admission_records.GITHUB_RUN_NOT_RECORDED
 
     @property
     def source_name(self) -> str:
@@ -243,6 +244,9 @@ def mac_build_record(build: MacBuild) -> dict[str, object]:
                 if isinstance(build.counter, progress_profile.ProgressCounter) else {},
             "recorded_unit": build.recorded_unit, "session": build.session, "origin": build.origin.value,
             "ci_runner": build.ci_runner, "ci_job": build.ci_job, "gate_label": gate_label_text(build),
+            "github_run": {"repository": build.github_run.repository, "run_id": build.github_run.run_id,
+                           "attempt": build.github_run.attempt}
+                if isinstance(build.github_run, admission_records.GitHubRun) else {},
             "verify_call_id": build.verify_call_id, "terminal": build.terminal,
             "script_source": {"program": source.program} if source is not None else None}
 
@@ -261,6 +265,7 @@ def mac_build_from_record(row: dict[str, object]) -> MacBuild:
         stage = MacTestingCounter(counter)
     source = cast(dict[str, object] | None, row.get("script_source"))
     script_source = MacScriptSource(str(source["program"])) if source else None
+    github_run = cast(dict[str, object], row.get("github_run") or {})
     return MacBuild(int(cast(int, row["pid"])), str(row["folder"]), float(cast(float, row["started_at"])),
                     command, str(row["repository"]), stage,
                     resident if resident >= 0 else MacMemoryUnavailable(), mac_command_jobs(command), counter,
@@ -271,7 +276,9 @@ def mac_build_from_record(row: dict[str, object]) -> MacBuild:
                     str(row.get("gate_label", "")).removeprefix("placement ")
                     if str(row.get("gate_label", "")).startswith("placement ") else "",
                     str(row.get("verify_call_id", "")), row.get("terminal") is True, script_source,
-                    cpu if cpu >= 0 else MacCpuUnavailable())
+                    cpu if cpu >= 0 else MacCpuUnavailable(),
+                    admission_records.parse_github_run(*(str(github_run.get(name, ""))
+                                                         for name in ("repository", "run_id", "attempt"))))
 
 
 def read_mac_builds() -> MacBuildReading:
@@ -543,7 +550,8 @@ def cargo_environment(data):
             break
         key, separator, value = field.partition(b"=")
         if separator and key in (b"CARGO_TARGET_DIR", b"CARGO_BUILD_TARGET_DIR", b"CARGO_HOME", b"HOME",
-                                 b"RUNNER_NAME", b"GITHUB_JOB", b"MAC_PLACEMENT", b"BUILDLOG_CALL_ID",
+                                 b"RUNNER_NAME", b"GITHUB_JOB", b"GITHUB_REPOSITORY", b"GITHUB_RUN_ID",
+                                 b"GITHUB_RUN_ATTEMPT", b"MAC_PLACEMENT", b"BUILDLOG_CALL_ID",
                                  b"CODEX_THREAD_ID", b"CLAUDE_CODE_SESSION_ID", b"HERDR_ENV"):
             selected[os.fsdecode(key)] = os.fsdecode(value)
     return selected
@@ -790,6 +798,9 @@ def read_builds(processes=None, records=None, captures=None, cpu_records=None):
                            recorded_unit=record["recorded_unit"], session=session,
                            origin=origin, ci_runner=ci_environment.get("RUNNER_NAME", ""),
                            ci_job=ci_environment.get("GITHUB_JOB", ""),
+                           github_run=dict(repository=ci_environment.get("GITHUB_REPOSITORY", ""),
+                                           run_id=ci_environment.get("GITHUB_RUN_ID", ""),
+                                           attempt=ci_environment.get("GITHUB_RUN_ATTEMPT", "")),
                            gate_label=gate, verify_call_id=environment.get("BUILDLOG_CALL_ID", ""), **source))
     return sorted(builds, key=lambda build: (build["started_at"], build["pid"]))
 

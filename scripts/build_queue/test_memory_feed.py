@@ -61,19 +61,19 @@ from scripts.herdr import pane_reader
 from scripts.herdr.place import HerdrPlace
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.mac_test import eligibility, mac_cpu
-from scripts.lib import conf, process_start, test_hang_guard, waits
+from scripts.lib import conf, process_start, process_stop, test_hang_guard, waits
 from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
 from scripts.review_links import page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.build_steps import OTHER_COMMAND, command_job, live_process_arguments, read_step_names
 from scripts.message import sessions, unit_labels
-from scripts.production import land_queue, merge_bisect, merge_group_record, staff
+from scripts.production import land_queue, land_runs, merge_bisect, merge_group_record, staff
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import item_links, staff_names
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
-from scripts.mac_test.claim_state import RepositoryScope
+from scripts.mac_test.claim_state import WHOLE_MAC, RepositoryScope
 from scripts.build_queue.test_memory_feed_render import page_proof_fixture
 from scripts.build_queue.memory_feed_test_support import (
     AWS_COST_TIME, FIXTURE_GUEST_START_LIMIT, FIXTURE_MACHINE, FeedStopped, GatePlacementStep,
@@ -146,7 +146,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         group = self.merge_group_fixture(queued=True)
         row = land_queue.LineItem(label="alpha 2", batch="", commits=["d" * 40], added="now",
                                   destination=group.pinned.production, branch=group.pinned.merge_branch)
-        with mock.patch.object(land_queue, "pending_urgents", return_value=[row]):
+        with mock.patch.object(land_queue, "_waiting_urgents", return_value=[land_queue.UrgentClaim(row=row, merged=False)]):
             def reason() -> object:
                 return self.merge_group_json(self.feed_json(captured_reading())["waiters"])["now"]
 
@@ -157,7 +157,8 @@ class MemoryFeedTests(MemoryFeedFixture):
                 row["destination"] = "other"
                 missing = land_queue.LineItem(label="gone", batch="", commits=[], added="now",
                                              destination="missing", branch=group.pinned.merge_branch, order=row["order"])
-                with (mock.patch.object(land_queue, "pending_urgents", return_value=[missing, row]),
+                with (mock.patch.object(land_queue, "_waiting_urgents", return_value=[
+                          land_queue.UrgentClaim(row=waiting, merged=False) for waiting in (missing, row)]),
                       mock.patch.object(staff, "snapshot"),
                       mock.patch.object(land_queue, "merge_unit_of", side_effect=[OSError("missing document"), "unit", "unit"])):
                     self.assertEqual(reason(), f"waits for {title} of alpha 2")
@@ -1807,6 +1808,129 @@ document.getElementById("result").textContent =
                 page = memory_feed.reading()
             row, = [row for row in page["walk"] if not row.get("between_steps")]
             self.assertEqual(row.get("kill_ref"), expected)
+
+    def test_each_running_row_below_a_merge_run_has_the_kill_of_that_run(self) -> None:
+        # List 1010: one Kill stops the whole merge test, so each of its rows has the same reference.
+        inputs = reservation_reading().explanation.decided_from
+        now, policy = inputs.now, admission_policy_fixture()
+        director = staff.StaffRow(staff.StaffId("panes"), "unit", "panes", staff.StaffRoot(),
+                                  current_session=staff.StaffId("director-session"))
+        facts = admission_records.EndedStepFacts("check", admission_records.PackageNotRecorded(),
+            admission_records.EndedStepFactNotRecorded(), "/fixture", director.id)
+        hold = admission_records.BetweenStepsSlot(LiveBuildRun(101, "101", now - 60), "previous",
+                                                  admission_records.GIB, now + 10, facts)
+        reading = with_wait_reason(gate.queue_read_from(replace(inputs, slots=(hold,)), policy),
+                                   admission_records.ReadyForAdmission())
+        aws = aws_gate_step(now)
+        mac = admission_records.RunningStep("mac-session", "fixture", "nextest", "/fixture/hana", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=now - 30, project="hana",
+            owner_run=LiveBuildRun(102, "102", 0.0), assignment_target="mac", assignment_host="mac",
+            mac_placement="episode/attempt", verify=admission_records.VerifyCall("test", "verify test hana", 1, 1),
+            job=StepJob("test"), remote_claim=placement.ProviderClaimReference("mac", "mac", WHOLE_MAC,
+                execution_identity.assigned_claim_id("episode", "attempt"), "episode", "attempt"))
+        extra = tuple(admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
+                      0, 0, 0, owner=step.session_id) for step in (aws, mac))
+        reading = replace(reading, view=replace(reading.view, running=(*reading.view.running, aws, mac)),
+                          explanation=replace(reading.explanation, running=(*reading.explanation.running, *extra)))
+        build = queue_view.MacBuild(710001, "/Users/nate/hana", now - 20, "cargo nextest run", "hana",
+            queue_view.MacBuilding(), gate_label=queue_view.MacGateLabel.PLACEMENT, gate_placement=mac.mac_placement)
+
+        def verify_owner(run: LiveBuildRun, session: str, *_: object) -> kill_action.GateKillTarget:
+            return kill_gate_target(kill_action.GateRunCandidate(run.pid, run.start_time, session, "verify.sh"))
+
+        local = kill_action.candidate(inputs.running[0], inputs.reservations[0], "natedev")
+        assert isinstance(local, kill_action.KillCandidate)
+        own = {
+            "local": local.reference,
+            "hold": kill_action.GateRunCandidate(101, "101", "director-session", "verify.sh").reference,
+            "aws": kill_action.GateRunCandidate(8102, "8102", "runner-session", "test affected").reference,
+            "mac": kill_action.GateRunCandidate(102, "102", "mac-session", "verify.sh").reference,
+        }
+        shared = dict.fromkeys(own, kill_action.MergeTestCandidate(73, "73", "").reference)
+        group = self.merge_group_fixture().begin(merge_group_record.Step.GATING)
+        proc, lands = self.root / "proc", land_runs.lands_dir()
+        self.assertTrue(lands.is_relative_to(self.root))
+        lands.mkdir(parents=True, exist_ok=True)
+        write_process(proc, 73, name="merge_checkpoint")
+
+        def fixture_start(pid: int) -> process_start.ProcessStart:
+            return process_start.proc_table_start(pid, proc)
+
+        for case, group_id, parent, expected in (("a land with a group", group.group_id, 73, shared),
+                                                 ("a land without a group", "", 73, shared),
+                                                 ("rows below no land", "", 1, own)):
+            land: land_runs.LandRecord = {"pid": 73, "start": "73", "commits": ["f" * 40]}
+            if group_id:
+                land["group_id"] = group_id
+            _ = (lands / "73.json").write_text(json.dumps(land), encoding="utf-8")
+            for pid in (50, 101, 102, 200, 8102):
+                write_process(proc, pid, parent=parent)
+            with (self.subTest(case=case),
+                  mock.patch.object(land_runs, "process_start", side_effect=fixture_start),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, (build,))),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+                  mock.patch.object(kill_action, "gate_target", side_effect=kill_gate_target),
+                  mock.patch.object(kill_action, "verify_owner_target", side_effect=verify_owner)):
+                page = memory_feed.reading(merge_archive=self.merge_archive)
+                self.assertEqual({("mac" if row.get("machine") == "mac" else "hold" if row.get("between_steps")
+                                   else "aws" if row.get("scaler_run") else "local"): row.get("kill_ref")
+                                  for row in page["walk"]}, expected)
+                self.assertTrue(page["waiters"])
+                self.assertFalse(any("kill_ref" in waiter for waiter in page["waiters"]))
+
+    def test_the_rows_of_one_github_run_have_the_kill_of_that_run(self) -> None:
+        # List 1010: a local CI step and a Mac CI build of one GitHub run share one Kill.
+        self.assertTrue(land_runs.lands_dir().is_relative_to(self.root))
+        _ = write_config_fixture(self.root / "build_admission.conf", "ci_label=hana CI · {runner} · {job}\n")
+        inputs = reservation_reading(project="hana").explanation.decided_from
+        now = inputs.now
+        github = admission_records.GitHubRun("hanallc/hana", 4242, 2)
+        run = kill_action.CiRunCandidate(50, "", github, "hana-linux-2", "natedev", now - 30)
+        cases: tuple[tuple[admission_records.CiGitHubRun, str | None], ...] = (
+            (github, run.reference), (admission_records.GITHUB_RUN_NOT_RECORDED, None))
+        for recorded, expected in cases:
+            step = replace(inputs.running[0], ci_runner="hana-linux-2", github_run=recorded, started_at=now - 30)
+            reading = gate.queue_read_from(replace(inputs, running=(step,)), admission_policy_fixture())
+            build = queue_view.MacBuild(710001, "/Users/nate/hana", now - 20, "cargo nextest run", "hana",
+                queue_view.MacBuilding(), origin=queue_view.MacBuildOrigin.CI, ci_runner="hana-mac-1", github_run=recorded)
+            with (self.subTest(recorded=recorded),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, (build,))),
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev")):
+                page = memory_feed.reading()
+                self.assertEqual({row["pid"]: row.get("kill_ref") for row in page["walk"]},
+                                 {50: expected, 710001: expected})
+
+    def test_a_cargo_step_of_a_copies_command_has_the_kill_of_that_command(self) -> None:
+        # List 1010: Cargo runs in a shell command of copies.py, so Kill stops copies.py.
+        inputs = reservation_reading().explanation.decided_from
+        step, reservation = inputs.running[0], inputs.reservations[0]
+        caller = staff.StaffRow(staff.StaffId("panes"), "unit", "panes", staff.StaffRoot(),
+                                current_session=staff.StaffId(step.session_id))
+        own = kill_action.candidate(step, reservation, "natedev")
+        assert isinstance(own, kill_action.KillCandidate)
+        copies = kill_action.GateRunCandidate(40, "40", step.session_id, step.step)
+        proc = self.root / "proc"
+        for command, expected in (("run", copies.reference), ("list", own.reference)):
+            for pid, parent, words in (
+                (40, 1, ("/bin/python3", "/fixture/scripts/copies/copies.py", command, "--", "bash", "-c", "cargo nextest run")),
+                (41, 40, ("/bin/bash", "-c", "cargo nextest run")),
+                (reservation["pid"], 41, ("/bin/cargo", "nextest", "run")),
+            ):
+                write_process(proc, pid, parent=parent)
+                _ = (proc / str(pid) / "cmdline").write_text("\0".join(words) + "\0")
+            with (self.subTest(command=command),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                    return_value=fixture_published_view(gate.queue_read_from(inputs, admission_policy_fixture()))),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((caller,))),
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+                  mock.patch.object(process_stop, "supported", return_value=True),
+                  mock.patch.object(kill_action, "PROC", proc)):
+                row, = memory_feed.reading()["walk"]
+                self.assertEqual(row.get("kill_ref"), expected)
 
     def test_guest_gate_progress_comes_from_the_placement_sidecar(self) -> None:
         from scripts.build_queue.placement_test_support import (
@@ -4982,19 +5106,23 @@ def kill_gate_target(run: kill_action.GateRunCandidate, *_: object) -> kill_acti
                                       "builds, a showrunner", "builds", "showrunner")
 
 
-def kill_running_page() -> memory_feed.MemoryPage:
-    inputs = reservation_reading().explanation.decided_from
-    verify = replace(inputs.running[0], verify=admission_records.VerifyCall("final", "verify final", 1, 1))
-    reading = gate.queue_read_from(replace(inputs, running=(verify,)), admission_policy_fixture())
-    now = reading.explanation.now
+def aws_gate_step(now: float) -> GatePlacementStep:
+    """A test run on AWS. The service names its owner run and no local process."""
     aws = placement.CandidateEligibility(placement.PlacementDestination(
         "scaler", "claude-aws", "claude-aws", RepositoryScope("claude_commands")), placement.AllowedHost())
-    remote = GatePlacementStep("runner-session", "fixture gate", "gate", "/fixture/claude_commands", 0,
+    return GatePlacementStep("runner-session", "fixture gate", "gate", "/fixture/claude_commands", 0,
         admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
         pid=admission_records.PidNotRecorded(), started_at=now - 30, assignment_host="claude-aws",
         job=StepJob("test-affected"), owner_run=LiveBuildRun(8102, "8102", 0.0),
         execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", now),
         placement_candidates=(aws,))
+
+
+def kill_running_page() -> memory_feed.MemoryPage:
+    inputs = reservation_reading().explanation.decided_from
+    verify = replace(inputs.running[0], verify=admission_records.VerifyCall("final", "verify final", 1, 1))
+    reading = gate.queue_read_from(replace(inputs, running=(verify,)), admission_policy_fixture())
+    remote = aws_gate_step(reading.explanation.now)
     guest = replace(remote, session_id="guest-session", assignment_host="guest", assignment_target="mac-linux",
                     owner_run=LiveBuildRun(8103, "8103", 0.0), placement_candidates=gate_candidates(placement.AllowedHost()))
     extra = tuple(admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),

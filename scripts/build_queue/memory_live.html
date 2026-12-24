@@ -1165,11 +1165,11 @@ __BUILDS_PAGE_DIALOGS__
     <h2 id="kill-heading">Kill this run?</h2>
     <dl>
       <dt>Run</dt><dd id="kill-name"></dd>
-      <dt>Pid</dt><dd id="kill-pid"></dd>
+      <dt id="kill-pid-label">Pid</dt><dd id="kill-pid"></dd>
       <dt id="kill-progress-label">Progress</dt><dd id="kill-progress"></dd>
       <dt>Started by</dt><dd id="kill-starter"></dd>
     </dl>
-    <p id="kill-warning">The run stops at once and its work is lost. <span id="kill-notice">This message goes to <span id="kill-recipient"></span>:</span></p>
+    <p id="kill-warning"><span id="kill-effect"></span> <span id="kill-notice">This message goes to <span id="kill-recipient"></span>:</span></p>
     <p id="kill-message"></p>
     <label for="kill-words">Your own words, added to the message (optional)</label>
     <textarea id="kill-words" name="words" rows="2" data-paste-image></textarea>
@@ -5138,8 +5138,9 @@ const killTip = Object.assign(document.createElement("dl"), {id: "kill-tip", hid
 killTip.setAttribute("role", "tooltip");
 let killTipHide = 0;
 function killTipPid(control) {
-  const cell = control.closest("td");
-  return String(killInfo?.offers[cell?.dataset.killRef]?.pid ?? cell?.dataset.pid ?? "");
+  const cell = control.closest("td"), offer = killInfo?.offers[cell?.dataset.killRef];
+  // Rows that share one Kill keep their own PID.
+  return String((offer?.warning ? cell.dataset.pid : offer?.pid) ?? cell?.dataset.pid ?? "");
 }
 function showKillTip(control) {
   clearTimeout(killTipHide);
@@ -5263,7 +5264,7 @@ function showKillResults(refit = false) {
       control.type = "button";
       control.setAttribute("aria-label", "Kill this run");
       control.setAttribute("aria-haspopup", "dialog");
-      control.setAttribute("aria-expanded", String(reference === killConfirmation?.reference));
+      control.setAttribute("aria-expanded", String(reference === killConfirmation?.reference && killRowTip(cell) === killConfirmation.rowTip));
       control.innerHTML = KILL_ICON;
       cell.append(control);
     }
@@ -5332,12 +5333,15 @@ function placeOutsideKillDialog() {
   $("outside-queue").style.setProperty("--kill-space", `${dialog.offsetHeight + 8}px`);
 }
 
+const killRowTip = element => element.closest("tr").dataset.tip;
 document.addEventListener("click", event => {
   const control = event.target.closest?.(".kill-run");
   if (!control) return;
   const reference = control.closest("td").dataset.killRef;
   const offer = killInfo?.offers[reference];
-  const running = latest?.walk.find(row => row.kill_ref === reference);
+  // The rows of one merge test share a reference. The first row can name another unit than the pressed row.
+  const rowTip = killRowTip(control);
+  const running = latest?.walk.find(row => row.kill_ref === reference && `row:${row.key}` === rowTip);
   const outside = latest?.outside_queue?.find(row => row.kill_ref === reference);
   if (!offer || (!running && !outside) || killConfirmation) return;
   const unit = running ? queueRowLabels(running).unit : outside.unit;
@@ -5348,6 +5352,9 @@ document.addEventListener("click", event => {
   for (const element of [$("kill-notice"), $("kill-message"), $("kill-words"), document.querySelector('label[for="kill-words"]')]) {
     element.hidden = !notify;
   }
+  $("kill-effect").textContent = offer.warning ?? "The run stops at once and its work is lost.";
+  // The PID and the progress of one row do not describe a Kill that stops more rows.
+  for (const id of ["kill-pid-label", "kill-pid", "kill-progress-label", "kill-progress"]) $(id).hidden = Boolean(offer.warning);
   $("kill-progress-label").textContent = running ? "Progress" : "Age";
   if (running) {
     const duration = running.started_at ? ago(running.started_at, latest.read_at) : "";
@@ -5362,7 +5369,7 @@ document.addEventListener("click", event => {
   $("kill-recipient").textContent = offer.recipient_name;
   $("kill-message").textContent = offer.message;
   $("kill-words").value = "";
-  killConfirmation = {reference, offer, token: killInfo.token, outside: Boolean(outside)};
+  killConfirmation = {reference, rowTip, offer, token: killInfo.token, outside: Boolean(outside)};
   control.setAttribute("aria-expanded", "true");
   hideTip();
   const dialog = $("kill-dialog");
@@ -5376,10 +5383,11 @@ document.addEventListener("click", event => {
   }
 });
 function endKillConfirmation() {
-  const reference = killConfirmation?.reference;
+  const reference = killConfirmation?.reference, rowTip = killConfirmation?.rowTip;
   killConfirmation = null;
   $("outside-queue").style.removeProperty("--kill-space");
-  const button = [...document.querySelectorAll("td[data-kill-ref]")].find(cell => cell.dataset.killRef === reference)?.querySelector("button");
+  const button = [...document.querySelectorAll("td[data-kill-ref]")]
+    .find(cell => cell.dataset.killRef === reference && killRowTip(cell) === rowTip)?.querySelector("button");
   button?.setAttribute("aria-expanded", "false");
   button?.focus({preventScroll: true});
 }
