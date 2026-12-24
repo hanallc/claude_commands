@@ -627,8 +627,10 @@ def _main(argv: list[str], parent_source: Parent) -> int:
                     raise
                 profile = kept.profile
         family = profile.settings.kind
-        mode = (code_mode.start_mode("showrunner", configuration) if family == "claude" and resume is None
-                else NO_CODE_MODE)
+        # A saved start with a conversation keeps its mode, as a resume does.
+        conversation = resume or (identity.session_id if continues and isinstance(identity, ShowrunnerLaunch) else "")
+        mode = (NO_CODE_MODE if family != "claude" else code_mode.resume_mode(None, conversation, {})
+                if conversation else code_mode.start_mode("showrunner", configuration))
         if kept is not None:
             selected = kept_account(kept, starts=isinstance(place, pane_reader.NotInHerdr), resume=continues or resume is not None)
             home = kept.home

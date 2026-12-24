@@ -26,7 +26,7 @@ from scripts.production.owner_mapping import (
     AddOnKeep, AddToPlan, Entry, FoundQuestion, MakePlan, NewItem, NewProposal, NotMoved, NotReviewed, OwnerMapping,
     RemovalQuestion, Result, Source, StyleTeamItem, UseItem,
 )
-from scripts.style import style_item
+from scripts.style import style_item, style_ledger
 
 SOURCE = "Owner move"
 ENDED = (ItemState.CLOSED, ItemState.DELIVERED)
@@ -374,7 +374,10 @@ class Transfer:
         if previous:
             self.reports[key] = EntryReport(self.entries[key], result, previous.items)
         else:
-            item = style_item.publish_in_stop(self.owner)
+            worktree = self.owner.worktree
+            database = (style_ledger.ledger_location(worktree.path).database
+                        if isinstance(worktree, staff.PresentWorktree) else None)
+            item = style_item.publish_in_stop(self.owner.id, database)
             self.reports[key] = EntryReport(self.entries[key], result, (item.number,), made=result.number is None)
 
     def _addition(self, key: str) -> None:

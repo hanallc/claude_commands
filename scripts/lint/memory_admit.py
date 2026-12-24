@@ -2862,7 +2862,8 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                            package=row["package"] if "package" in row else PackageNotRecorded(),
                            job=row.get("job", GATE_JOB_NOT_RECORDED),
                            route=records.waiter_route(row), ci_runner=row.get("ci_runner", ""),
-                           ci_job_start=records.waiter_job_start(row), what=row.get("what", ""),
+                           ci_job_start=records.waiter_job_start(row),
+                           github_run=records.waiter_github_run(row), what=row.get("what", ""),
                            gate_targets=row.get("gate_targets"), item=row.get("item"))
         waiting.append(step)
         if isinstance(candidate, QueuedHead) and records.waiter_owner(row) == records.waiter_owner(candidate.waiter):
@@ -3242,6 +3243,7 @@ def build_queue_inputs(ordered: list[tuple[Path, RankedWaiter]],
                                    package=row["package"] if "package" in row else PackageNotRecorded(),
                                    job=row.get("job", GATE_JOB_NOT_RECORDED),
                                    ci_runner=waiter.get("ci_runner", ""),
+                                   github_run=waiter.get("github_run", records.GITHUB_RUN_NOT_RECORDED),
                                    route=(records.waiter_route(row["queue_waiter"]) if "queue_waiter" in row
                                           else ANY_ELIGIBLE_TARGET),
                                    what=waiter.get("what", ""), gate_targets=waiter.get("gate_targets"),

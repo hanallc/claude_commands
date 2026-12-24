@@ -7,17 +7,19 @@ import os
 import select
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.agents import remote
 from scripts.direct import plan_sequence
 from scripts.lib import conf, file_lock
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
@@ -617,11 +619,26 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
             self.assertIn(ItemMark.BLOCKED, item.marks)
             self.assertIn("After old/page", item.next_step)
 
+    def add_style_ledger(self) -> None:
+        """Give the unit a checkout with a ticket ledger."""
+        checkout = self.root / "style-checkout"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True, timeout=20)
+        self.unit = staff.set_worktree(self.unit.id, staff.PresentWorktree(remote.local_machine(), checkout),
+                                       expected=self.unit.worktree)
+        database = self.root / "style" / checkout.name / "ledger.sqlite"
+        database.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(database)) as connection, connection:
+            _ = connection.execute("CREATE TABLE tickets (unit TEXT, state TEXT)")
+            _ = connection.executemany("INSERT INTO tickets VALUES (?, ?)", [
+                (self.unit.id, "assigned"), (self.unit.id, "checkpointed"), (self.unit.id, "merged"), ("other", "assigned")])
+
     def test_a_style_team_gets_one_item(self) -> None:
         plan = self.plans / "style.md"
         _ = plan.write_text("# Style\n\n> **Standing:** style_plan.py\n\n### Phase 1 — Ticket 7  · status: todo\n")
-        for prior in (False, True):
-            with self.subTest(existing=prior):
+        for prior, ledger in ((False, False), (False, True), (True, True)):
+            with self.subTest(existing=prior, ledger=ledger):
+                if ledger and not prior:
+                    self.add_style_ledger()
                 if prior:
                     previous = the_list.add(self.keeper, "Style tickets", owner=self.unit.id, source="style",
                         changes={"item_type": ItemType.TASK, "tags": (list_records.Tag("style team"),),
@@ -634,7 +651,8 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
                 self.assertEqual(report.documents, ())
                 item, = the_list.records(self.keeper, include_closed=True)
                 self.assertEqual(style_item.style_item_numbers((item,)), {self.unit.id: frozenset({item.number})})
-                self.assertEqual((item.title, item.latest_status), ("Style tickets", "0 open, 0 merged, 0 dropped"))
+                counts = "2 open, 1 merged, 0 dropped" if ledger else "0 open, 0 merged, 0 dropped"
+                self.assertEqual((item.title, item.latest_status), ("Style tickets", counts))
                 row, = (entry for entry in report.entries if entry.entry.source == Source.PLAN)
                 self.assertEqual((row.items, row.made), ((item.number,), not prior))
                 self.assertEqual(item.requested_by, previous.requested_by if previous is not None else self.unit.id)

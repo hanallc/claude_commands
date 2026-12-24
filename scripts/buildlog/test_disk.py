@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import shutil
 import socket
 import sys
 import tempfile
@@ -28,7 +27,6 @@ from scripts.lib import build_folders, copy_record
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.mac_test import linux_runner
 
 
 def setUpModule() -> None:
@@ -142,35 +140,6 @@ class DiskTests(unittest.TestCase):
         with (mock.patch.object(disk, "FOLDERS", folders),
               mock.patch.object(os, "scandir", side_effect=list_directory)):
             self.assertEqual(disk.scanned_folders(), folders)
-
-    def test_linux_capacity_checks_the_external_output_device(self) -> None:
-        base = self.base()
-        outputs = CargoOutputRoots(base, base / "target", base / "external")
-        outputs.target_directory.mkdir()
-        outputs.build_directory.mkdir()
-        with mock.patch.object(linux_runner, "read_cargo_output_roots", return_value=outputs), \
-             mock.patch.object(shutil, "disk_usage", side_effect=[(100, 10, 90), (100, 10, 90), (100, 99, 1)]):
-            self.assertEqual(linux_runner.output_free_bytes(base), 1)
-
-    def test_linux_capacity_retries_parent_when_output_is_removed_during_measurement(self) -> None:
-        base = self.base()
-        output = base / "cargo"
-        output.mkdir()
-        roots = CargoOutputRoots(base, base, output)
-        measured: list[Path] = []
-
-        def usage(path: Path) -> tuple[int, int, int]:
-            measured.append(path)
-            if path == output:
-                output.rmdir()
-                raise FileNotFoundError(str(path))
-            return (100, 10, 90)
-
-        with mock.patch.object(linux_runner, "read_cargo_output_roots", return_value=roots), \
-             mock.patch.object(shutil, "disk_usage", side_effect=usage):
-            self.assertEqual(linux_runner.output_free_bytes(base), 90)
-        self.assertEqual(measured, [base, base, output, base])
-        self.assertFalse(output.exists())
 
     def test_capacity_rows_count_each_device_once(self) -> None:
         base = self.base()

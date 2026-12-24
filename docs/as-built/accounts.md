@@ -1304,8 +1304,8 @@ The busy, idle, and total columns show counts for each role.
 A warning icon after the total names the paused and exited sessions of the role.
 The code mode column follows total.
 It counts live local sessions in Code Mode for each role and for all roles in the total row.
-`scripts/agents/code_mode.py` uses `resume_mode()` to read the staff setting, launch environment, or transcript.
-The page gives the reader the live process environment when available.
+The count shows the real mode of each conversation: `code_mode.live_mode()` reads the environment of its live process, or its launch record when that read fails.
+The staff mark and the role setting give the mode of the next start, so they add no session to the count.
 Focus or hover on a nonzero count to see the names in the same tooltip style as the warning icon.
 `StatusRow.named_sessions_by_role` gives the name, activity, and code mode status of each local session of a role.
 It is filled only for local sessions, and only when the read uses `include_models=True`.
@@ -1917,7 +1917,10 @@ The preview binds the member IDs, registry revision, and destination.
 Accounts stores the original request and result in `profile-move-requests` beside the move journal.
 A second listener can read the publication record to recover the request.
 The `profile_publication.peer_timeout_seconds` setting limits that read to five seconds by default.
-If the server does not answer a scheduled save, the row shows **Not saved:** and **Save** sends the choices again.
+If the server does not answer a scheduled save, the row keeps **Saving** and the browser repeats the same request.
+A repeat of a saved request changes nothing. If the server refuses the save, the row shows **Not moved:** and the reason.
+A new Accounts page shows a save that still waits.
+If a different page gets the refusal, the next Accounts page shows it one time.
 Move results stay pending until the controller can verify the destination or record a final result.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.

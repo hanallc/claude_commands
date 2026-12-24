@@ -11,7 +11,7 @@ from scripts.list_stop import admission
 from scripts.production import list_records, list_settings, owner_work, session_work, staff, the_list, unit_queue_map
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, recorded_unit
 from scripts.production.work_read import WorkAction, WorkCase
-from scripts.style import rules, style_ledger, style_plan
+from scripts.style import rules, style_item, style_ledger, style_plan
 from scripts.style.ledger_test_support import LedgerTestCase, ticket_owner_id
 
 
@@ -85,6 +85,9 @@ class StyleItemTests(LedgerTestCase):
         tickets.ticket_drop("2")
         self.assertEqual([(row.id, row.latest_status) for row in the_list.records(keeper, include_closed=True)],
                          [(item.id, "0 open, 1 merged, 1 dropped")])
+        for database, status in ((None, "0 open, 0 merged, 0 dropped"),
+                                 (style_ledger.ledger_location(self.repo).database, "0 open, 1 merged, 1 dropped")):
+            self.assertEqual(style_item.publish_in_stop(owner, database).latest_status, status)
 
     def test_failed_write_keeps_the_assignment(self) -> None:
         keeper, owner, _, tickets = self.team()

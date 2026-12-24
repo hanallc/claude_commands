@@ -284,6 +284,27 @@ class AtomicFileTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o664)
             self.assertEqual(path.read_text(), "new report")
 
+    def test_a_file_that_goes_away_before_its_permissions_are_read_gets_the_new_text(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report"
+            exists, status = Path.exists, Path.stat
+
+            def exists_then_remove(file: Path) -> bool:
+                found = exists(file)
+                if file == path:
+                    file.unlink()
+                return found
+
+            def remove_then_stat(file: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+                if file == path:
+                    file.unlink(missing_ok=True)
+                return status(file, follow_symlinks=follow_symlinks)
+
+            _ = path.write_text("old report")
+            with patch.object(Path, "exists", exists_then_remove), patch.object(Path, "stat", remove_then_stat):
+                write_text_atomic(path, "new report")
+            self.assertEqual(path.read_text(), "new report")
+
     def test_replacement_uses_permissions_tightened_during_content_sync(self) -> None:
         for binary in (False, True):
             with self.subTest(binary=binary), tempfile.TemporaryDirectory() as directory:

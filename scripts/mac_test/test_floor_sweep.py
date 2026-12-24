@@ -285,7 +285,7 @@ class FloorSweepTests(unittest.TestCase):
         write_shell(shim, FIXTURE_PY)
         script = "osascript() { printf '128849018880\\n'; }\n"
         script += "hostname() { printf 'fake-mac\\n'; }\n"
-        script += offload.probe_script(self.repository)
+        script += offload.probe_script()
         mirror = home / offload.mac_mirror_root().relative / self.repository.name
         answer = subprocess.run(["sh", "-c", script], env={**os.environ, "HOME": str(home)},
                                 capture_output=True, text=True, timeout=10, check=False)
