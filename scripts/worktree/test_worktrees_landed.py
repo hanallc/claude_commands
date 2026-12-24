@@ -705,6 +705,9 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 recorded = self.git(self.repository, "rev-parse", "refs/heads/renamed").strip()
                 _ = self.git(tree, "switch", "-c", "renamed-real")
                 _ = self.on_main(tree, "renamed-real")
+                tip = self.git(tree, "rev-parse", "HEAD").strip()
+                saved = (f"refs/rescue/discarded/renamed-real/{tip[:12]}: git push origin {tip}:refs/heads/renamed-real\n"
+                         if discard else "")
 
                 result = self.finish_worktree(tree, discard=discard)
 
@@ -712,7 +715,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assertEqual(result.stdout, f"{tree}: HEAD is on branch renamed-real, not the recorded branch "
                                                 + "renamed; the record now names renamed-real, and branch renamed stays\n"
                                                 + f"finished {tree}: removed the checkout, its build output and "
-                                                + "branch renamed-real here and on origin\n")
+                                                + f"branch renamed-real here and on origin\n{saved}")
                 self.assert_ended(tree, "renamed-real")
                 self.assertEqual(self.git(self.repository, "rev-parse", "refs/heads/renamed").strip(), recorded)
 

@@ -604,7 +604,7 @@ class RetireUnitTests(RetireUnitFixture):
                     message = (f"The {side} branch changed after the merge check. The checkout is {checkout}. " +
                                f"This attempt removed no branch refs. Run agents retire {row.id} again.")
                     self.assertEqual(code, 1, output)
-                    self.assertEqual(output.splitlines(), [message])
+                    self.assertEqual(output.splitlines(), [*(case.saved_branch_lines(old) if removed else []), message])
                     self.assertIsNone(staff.by_id(row.id))
                     self.assertEqual(git(case.checkout, "rev-parse", branch), new if where == "local" else old)
                     self.assertEqual(git(origin, "rev-parse", branch), old if where == "local" else new)
@@ -729,6 +729,7 @@ class RetireUnitTests(RetireUnitFixture):
                     if failure == "unrelated push error":
                         self.assertEqual(code, 0, output)
                         self.assertEqual(output.splitlines(), [
+                            *case.saved_branch_lines(old),
                             f"Checkout cleanup is incomplete: Kept origin ref {ref}: stderr: permission denied to push. " +
                             f"Cleanup journal retained. Run agents retire {row.id} again.",
                         ])
@@ -737,6 +738,7 @@ class RetireUnitTests(RetireUnitFixture):
                         facts = ("The checkout was already absent. The local ref was already absent" if local_absent
                                  else "This attempt removed the checkout. This attempt removed the local ref")
                         self.assertEqual(output.splitlines(), [
+                            *case.saved_branch_lines(old),
                             f"The origin branch changed after the merge check. {facts}. " +
                             f"Git rejected the origin lease. Run agents retire {row.id} again.",
                         ])
