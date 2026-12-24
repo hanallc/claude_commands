@@ -4742,11 +4742,15 @@ def _check_switch_version(row: StaffRow, expected: StaffRow) -> None:
         raise StaffRefused(f"{row.id}: owner changed")
 
 
-def _switch_ownership(row: StaffRow) -> RecordedOwnership:
+def _refuse_outside_switch(row: StaffRow) -> None:
     if (row.kind not in (*TEST_KINDS, *LIVE_SWITCH_KINDS)
             or (base_kind(row.kind) == "worker" and isinstance(row.role, KnownWorkerRole)
                 and row.role.value in ("astra-designer", "astra-reviewer"))):
         raise StaffRefused(f"{row.id}: the member is outside the profile switch")
+
+
+def _switch_ownership(row: StaffRow) -> RecordedOwnership:
+    _refuse_outside_switch(row)
     if not isinstance(row.ownership, RecordedOwnership):
         raise StaffRefused(f"{row.id}: the switch source has no native owner proof")
     return row.ownership
@@ -4756,8 +4760,7 @@ def record_switch_source(expected: StaffRow, family: NativeFamily, host: str, *,
     """Record the proved owner of the current session before its fence."""
     if is_test_kind(expected.kind):
         return publish_owner(expected, expected.current_session, family, host, started_at=started_at)
-    if expected.kind not in LIVE_SWITCH_KINDS:
-        raise StaffRefused(f"{expected.id}: the member is outside the profile switch")
+    _refuse_outside_switch(expected)
     if not host or host != host.strip() or started_at.utcoffset() is None:
         raise StaffRefused(f"{expected.id}: incomplete native owner proof")
     owner = expected.ownership if isinstance(expected.ownership, RecordedOwnership) else RecordedOwnership(1, family, host)
