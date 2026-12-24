@@ -1037,7 +1037,7 @@ cat "$ANSWER"
             absent = path.with_name("absent.md")
             context = style_plan.RefillContext(ledger)
             context.observe()
-            with mock.patch.object(staff, "is_owner", return_value=False), mock.patch.object(staff, "natedev_read", new=natedev):
+            with mock.patch.object(staff, "is_owner", return_value=False), mock.patch.object(staff, "owner_read", new=natedev):
                 self.assertEqual(live_proposals.read_proposal(path).value("status"), "open")
                 reader = live_proposals.ProposalReader((path, item, absent))
                 self.assertEqual([reader.exists(issue) for issue in (path, item, absent)], [True, True, False])

@@ -85,7 +85,7 @@ def _proposal_changed(*arguments: str) -> bool:
     """Run proposal_issue.py, which writes on natedev. Return true when its answer names a change."""
     if not staff.is_owner():
         # The notes have the same place in both home folders.
-        arguments = tuple(staff.natedev_path(Path(word)) if word.startswith("/") else word for word in arguments)
+        arguments = tuple(staff.owner_path(Path(word)) if word.startswith("/") else word for word in arguments)
     result = subprocess.run(
         [str(SCRIPTS / "lib/py"), str(SCRIPTS / "production/proposal_issue.py"), *arguments],
         capture_output=True, text=True, check=False,
@@ -573,7 +573,7 @@ class DecisionWriter:
                              "--rules", ",".join(self.linker.urls(findings)),
                              "--report-after-style-update")
             if not staff.is_owner():
-                raise style_ledger.LedgerError(f"{issue.name}: natedev has the new decision. "
+                raise style_ledger.LedgerError(f"{issue.name}: {staff.OWNER_MACHINE} has the new decision. "
                                                + "Run this command again when the note is on the Mac.")
             issue = Path(filed_path.read_text(encoding="utf-8"))
         if approval:
@@ -970,7 +970,7 @@ class DecisionFiling:
 def confirm_list_report(issue: Path, folder: Path, *, owner: staff.StaffId | None) -> None:
     """Confirm the List report before any finding changes its state or destination."""
     if not staff.is_owner():
-        proposal_command("list-report", str(issue), "--folder", staff.natedev_path(folder),
+        proposal_command("list-report", str(issue), "--folder", staff.owner_path(folder),
                          *(("--production", owner) if owner is not None else ()))
         return
     try:

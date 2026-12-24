@@ -107,9 +107,9 @@ class SweepArgumentTests(unittest.TestCase):
         build = self.home / "build"
 
         def list_parts(_outputs: Sequence[Path], plan: removal_guard.RemovalList | removal_guard.ListMode,
-                       _cutoff: float, *, removing: bool) -> tuple[int, int]:
+                       _cutoff: float, *, removing: bool, judged: object) -> tuple[int, int]:
             assert isinstance(plan, removal_guard.RemovalList)
-            assert not removing
+            assert not removing and judged is not None
             for name in ("full-a", "full-b"):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, build / name, build, 2,
                                     target_leftovers.Kind.OLD_UNIT.value)

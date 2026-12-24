@@ -48,6 +48,7 @@ import selectors
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -56,8 +57,11 @@ from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, NoReturn, TextIO, TypedDict, cast
-from scripts.production.development_roles import base_kind
+from typing import TYPE_CHECKING, BinaryIO, NoReturn, TextIO, TypedDict, cast
+from scripts.production.development_roles import base_kind, is_test_kind
+
+if TYPE_CHECKING:
+    from scripts.production import staff
 
 DISPATCH_OVERHEAD_SECONDS = 30
 HOOK_SETUP_SECONDS = DISPATCH_OVERHEAD_SECONDS / 3
@@ -618,41 +622,77 @@ def codex_start(fields: dict[str, object]) -> DispatchResult:
     return _run_hooks("session_start", CODEX_START, payload)
 
 
+def director_row(session: str) -> staff.StaffRow | None:
+    """Find the staff row of a session that directs work as a unit or a showrunner."""
+    from scripts.production import staff
+
+    row = staff.local_by_current_session(session)
+    return row if row is not None and base_kind(row.kind) in ("unit", "showrunner") else None
+
+
+def live_director(payload: str) -> bool:
+    """Check that a live unit or a live showrunner sent the hook input. A test member is not live."""
+    session = (hook_input_fields(payload) or {}).get("session_id")
+    try:
+        row = director_row(session) if isinstance(session, str) and session else None
+    except (OSError, ValueError) as error:
+        print(f"Codex role hook: {error}", file=sys.stderr)
+        return False
+    return row is not None and not is_test_kind(row.kind)
+
+
+def follow_new_codex_thread(payload: str, *, live_only: bool) -> None:
+    """Bind a new thread to its director before the staff row decides which role hooks act."""
+    if os.environ.get("HERDR_ENV") != "1":
+        return
+    from scripts.herdr import launch_records
+    from scripts.production import staff
+
+    try:
+        record = launch_records.record_directory() / f"{os.environ.get('HERDR_SESSION') or 'default'}.json"
+        if os.environ.get("HERDR_PANE_ID", "") not in launch_records.read_entries(record):
+            # No launch made this pane, so no member can own it. The next import costs about 60 ms.
+            return
+        from scripts.hooks import staff_session_identity
+
+        staff_session_identity.follow_codex_thread(hook_input_fields(payload) or {}, os.environ, live_only=live_only)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError, staff.StaffRefused, staff.StaffNotFound) as error:
+        print(f"staff identity: {error}", file=sys.stderr)
+
+
 def codex_role_prompt(fields: dict[str, object]) -> None:
     from scripts.hooks import conversation_pause as pause
+    from scripts.hooks import prompt_steps
     from scripts.production import staff
 
     session, prompt = fields.get("session_id"), fields.get("prompt")
     if (fields.get("hook_event_name") != "UserPromptSubmit" or "agent_id" in fields
             or not isinstance(session, str) or not session or not isinstance(prompt, str)):
         return
-    row = staff.local_by_current_session(session)
-    if row is None or base_kind(row.kind) not in ("unit", "showrunner"):
+    row = director_row(session)
+    if row is None:
         return
-    if isinstance(row.paused, staff.Paused):
-        reply = pause.ContextOnly(pause.DIRECTOR_HOLD_CONTEXT)
-    else:
-        source = pause.prompt_source(prompt, pause.scheduled_senders, lambda: pause.read_scheduled_prompts(session))
-        if source is pause.PromptSource.TYPED and prompt.partition("\n")[2].startswith("Sender native id: "):
-            source = pause.PromptSource.PEER
-        if isinstance(row.run, staff.OpenRun):
-            from scripts.direct.progress_history import finish_turn_wait
+    source = pause.prompt_source(prompt, pause.scheduled_senders, lambda: pause.read_scheduled_prompts(session))
+    if source is pause.PromptSource.TYPED and prompt.partition("\n")[2].startswith("Sender native id: "):
+        source = pause.PromptSource.PEER
+    transcript = fields.get("transcript_path")
+    submitted = prompt_steps.SubmittedPrompt(session, prompt, source, transcript if isinstance(transcript, str) else "")
+    prompt_steps.record_arrival(submitted)
+    record, now = staff.StaffSnapshot((row,)), pause.now_epoch()
+    paused = isinstance(row.paused, staff.Paused)
+    if not paused and isinstance(row.run, staff.OpenRun):
+        from scripts.direct.progress_history import finish_turn_wait
 
-            finish_turn_wait(row.run.path, session, source=source.name, prompt=prompt)
-        reply = pause.message_arrived(session, source, prompt, pause.now_epoch(), record=staff.StaffSnapshot((row,)))
-        if source is pause.PromptSource.SCHEDULED:
-            pause.consume_scheduled_prompt(session, prompt)
-    if reply is pause.NoReply.NOTHING:
-        return
-    context = reply.context
+        finish_turn_wait(row.run.path, session, source=source.name, prompt=prompt)
+    prompt_steps.record_user(submitted, record, now)
+    reply = pause.message_arrived(session, source, prompt, now, record=record)
+    if not paused and source is pause.PromptSource.SCHEDULED:
+        pause.consume_scheduled_prompt(session, prompt)
+    context = prompt_steps.reply_context(reply)
     for command in (pause.RESUME_COMMAND, pause.KEEP_COMMAND):
         context = context.replace(command, 'CLAUDE_CODE_SESSION_ID="$CODEX_THREAD_ID" ' + command)
-    result: dict[str, object] = {"hookSpecificOutput": {
-        "hookEventName": "UserPromptSubmit", "additionalContext": context,
-    }}
-    if isinstance(reply, pause.ShownToUser):
-        result["systemMessage"] = reply.system_message
-    print(json.dumps(result))
+    # The shared Codex prompt hook (goal_card.py) gives the goal and the holds.
+    prompt_steps.print_context("\n\n".join(filter(None, (context, prompt_steps.mac_context(submitted)))), reply)
 
 
 def codex_stop_receipts() -> Path:
@@ -752,6 +792,15 @@ def codex_stop(payload: str) -> DispatchResult:
 
 
 def main() -> NoReturn:
+    # The live Codex homes serve each session on the machine. Only a live director gets the role hooks.
+    live_only = sys.argv[2:] == ["directors"]
+    if live_only or sys.argv[1:] == ["codex_role_start"]:
+        payload = sys.stdin.read()
+        if sys.argv[1] == "codex_role_start":
+            follow_new_codex_thread(payload, live_only=live_only)
+        if live_only and not live_director(payload):
+            raise SystemExit(0)
+        sys.argv, sys.stdin = sys.argv[:2], io.StringIO(payload)
     if sys.argv[1:] == ["codex_role_prompt"]:
         try:
             codex_role_prompt(_mapping(cast(object, json.load(sys.stdin))))

@@ -125,8 +125,8 @@ def main(argv: list[str]) -> int:
         return staff.record_command(__file__, argv, _local_main)
     if argv[:1] == ["format"] and not staff.is_owner():
         try:
-            return ssh_command.show(staff.natedev_read(__file__, argv))
-        except ssh_command.NatedevSilent as error:
+            return ssh_command.show(staff.owner_read(__file__, argv))
+        except ssh_command.OwnerSilent as error:
             print(f"plan_tool: {error}", file=sys.stderr)
             return 1
     return _local_main(argv)

@@ -250,6 +250,75 @@ class OldUnitTests(unittest.TestCase):
         os.utime(other / "fingerprint/lib-proof", (2000, 2000))
         self.assert_units_stay(old)
 
+    def judged(self, cutoff: float) -> tuple[list[Path], int | None, bool]:
+        judgment = target_leftovers.judge(self.profile.parent, cutoff)
+        assert not isinstance(judgment, str)
+        return [part.path for part in judgment.parts], judgment.waiting, judgment.complete
+
+    def test_a_judgment_names_the_member_that_becomes_old_first(self) -> None:
+        """List 2901: a skipped output is judged again when this member is older than the cutoff."""
+        first = self.member("incremental/hana-0aaa", 1000)
+        for name, at in (("1bbb", 1500), ("2ccc", 2000)):
+            _ = self.member(f"incremental/hana-{name}", at)
+        self.assertEqual(self.judged(900), ([], 1000 * 10**9, True))
+        self.assertEqual(self.judged(1200), ([first], 1500 * 10**9, True))
+        # The newest member never becomes old, so nothing waits then.
+        self.assertEqual(self.judged(1800)[1:], (None, True))
+
+    def test_a_failed_read_makes_the_judgment_incomplete(self) -> None:
+        old = self.member("build/log/0123456789abcdef", 1000)
+        write_fingerprint(old, 1, (404,))
+        newest = self.member("build/log/fedcba9876543210", 2000)
+        write_fingerprint(newest, 2)
+        self.assertEqual(self.judged(3000), ([old], None, True))
+        _ = (newest / "fingerprint/lib-proof.json").write_text("{")
+        self.assertEqual(self.judged(3000), ([], None, False))
+        newest.chmod(0)
+        self.addCleanup(newest.chmod, 0o755)
+        self.assertFalse(self.judged(3000)[2])
+
+    def test_folder_times_show_a_new_unit_a_new_session_and_a_new_profile(self) -> None:
+        crate = self.member("incremental/hana-0aaa", 1000)
+        _ = self.member("build/log/0123456789abcdef", 1000)
+        target = self.profile.parent
+        times = target_leftovers.folder_times(target)
+        self.assertEqual(target_leftovers.folder_times(target), times)
+        for change in ("build/log/fedcba9876543210", "incremental/hana-0aaa/s-b-2-svh", "../release/build"):
+            with self.subTest(change):
+                (self.profile / change).mkdir(parents=True)
+                if change.startswith(".."):
+                    _ = (target / "release/.cargo-lock").write_text("")
+                self.assertNotEqual(target_leftovers.folder_times(target), times)
+                times = target_leftovers.folder_times(target)
+        crate.parent.chmod(0)
+        self.addCleanup(crate.parent.chmod, 0o755)
+        self.assertEqual(target_leftovers.folder_times(target), "")
+        self.assertEqual(target_leftovers.folder_times(crate), "")
+
+    def test_member_times_show_each_change_that_the_rule_reads(self) -> None:
+        """List 2901: the sweep reads these times before the rule and again under the Cargo lock."""
+        old = self.member("build/log/0123456789abcdef", 1000)
+        write_fingerprint(old, 1, (404,))
+        sibling = self.member("build/log/fedcba9876543210", 2000)
+        other = self.member("build/app/00000000000000bb", 2000)
+        write_fingerprint(other, 3)
+        record = other / "fingerprint/lib-proof"
+        times = target_leftovers.member_times(old)
+        self.assertEqual(target_leftovers.member_times(old), times)
+        # A build that writes in place changes no folder time, so the times of the files count too.
+        changes = {
+            "a file of the part": lambda: (old / "fingerprint/lib-proof").write_text(""),
+            "a Cargo record": lambda: record.write_text("02" * 8),
+            "a new sibling": lambda: self.member("build/log/00000000000000cc", 2000),
+            "a removed sibling": lambda: sibling.rename(self.profile / "gone"),
+            "a new unit with a record": lambda: write_fingerprint(self.member("build/libc/00000000000000aa", 2000), 10),
+        }
+        for name, change in changes.items():
+            with self.subTest(name):
+                _ = change()
+                self.assertNotEqual(target_leftovers.member_times(old), times)
+                times = target_leftovers.member_times(old)
+
 
 if __name__ == "__main__":
     _ = unittest.main()
