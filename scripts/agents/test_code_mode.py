@@ -174,6 +174,24 @@ class CodeModeTests(unittest.TestCase):
         self.assertIsInstance(code_mode.resume_mode(row, self.session, {code_mode.CODE_MODE_ENV: "0"}),
                               staff.CodeMode)
 
+    def test_a_conversation_that_left_code_mode_starts_without_it(self) -> None:
+        self.write_transcript({"type": "repl-mode", "replMode": True}, {"type": "repl-mode", "replMode": True, "left": True},
+                              {"type": "user"})
+        row = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "fixture", staff.STAFF_ROOT,
+                             current_session=staff.StaffId(self.session),
+                             code_mode=staff.CodeMode(), home=staff.SessionHome(self.home))
+        self.assertIsInstance(code_mode.resume_mode(row, self.session, {}), staff.NoCodeMode)
+        self.assertIsInstance(code_mode.resume_mode(None, self.session, {code_mode.CODE_MODE_ENV: "1"}, self.home),
+                              staff.NoCodeMode)
+
+    def test_an_unreadable_transcript_keeps_the_known_mode(self) -> None:
+        self.write_transcript({"type": "repl-mode", "replMode": True})
+        with (patch.object(code_mode, "transcript_lines_from_end", side_effect=PermissionError("fixture denied")),
+              redirect_stderr(io.StringIO()) as errors):
+            mode = code_mode.resume_mode(None, self.session, {code_mode.CODE_MODE_ENV: "1"}, self.home)
+        self.assertIsInstance(mode, staff.CodeMode)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+
     def test_the_setting_of_the_role_never_changes_the_mode_of_a_kept_conversation(self) -> None:
         self.write_transcript({"type": "repl-mode", "replMode": False})
         row = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "fixture", staff.STAFF_ROOT,
