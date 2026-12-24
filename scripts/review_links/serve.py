@@ -80,6 +80,7 @@ from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
 LISTEN_FD = "REVIEW_LINKS_LISTEN_FD"
+STUDIO_PAGE_FD = "REVIEW_LINKS_STUDIO_PAGE_FD"
 QUEUE_MOVE_PATH = "/console/builds/queue-move"
 # The AWS page saves the quota request amounts the user tracks; nothing goes to AWS.
 QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts"
@@ -1912,13 +1913,26 @@ def inherited_listener(address: tuple[str, int]) -> socket.socket | None:
     return listener
 
 
+def inherit_studio_page(cache: studio_cache.StudioPageCache) -> None:
+    """Take the start page that a restart passed on, so a page load does not wait for the first render."""
+    descriptor = os.environ.pop(STUDIO_PAGE_FD, None)
+    if descriptor is None:
+        return
+    try:
+        cache.inherit_page(int(descriptor))
+    except (OSError, ValueError, KeyError) as error:
+        print(f"review-links Studio page of the last server: {error!r}", file=sys.stderr)
+
+
 def restart(server: ReviewLinksServer) -> None:
-    """Run the changed code in this process and keep the listening socket open, so no request is refused."""
+    """Run the changed code in this process. Pass on the listening socket, so no request is refused, and the Studio page."""
     for line in full_cleanup.PAGE_SERVER.short_lines():
         journal_line(line)
     descriptor = server.socket.fileno()
     os.set_inheritable(descriptor, True)
-    os.execve(sys.executable, sys.orig_argv, os.environ | {LISTEN_FD: str(descriptor)})
+    with server.studio_cache.page_for_restart() as page:
+        passed = {LISTEN_FD: str(descriptor)} | ({} if page is None else {STUDIO_PAGE_FD: str(page)})
+        os.execve(sys.executable, sys.orig_argv, os.environ | passed)
 
 
 def reap_children_from_previous_image() -> None:
@@ -8639,6 +8653,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if isinstance(self.source_watcher, studio_cache.SourceWatcher):
                 self.review_cache.watch = self.source_watcher.subscribe()
         self.review_cache.start()
+        inherit_studio_page(self.studio_cache)
         self.studio_cache.start()
         try:
             capture_recovery = threading.Thread(target=self.recover_page_captures, name="Capture recovery", daemon=True)

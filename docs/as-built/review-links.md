@@ -2499,7 +2499,12 @@ A page load does not wait for a render that only brings news from the files.
 - After a save, an answer or an Undo from a browser, a load waits until a kept page includes it.
   It takes the first page whose render started after the save, even if a file changed during that render.
   An item that the user answered does not come back in an old page.
-- The first load after a server start has no kept page, so it waits for the render.
+- After a code restart, a load gets the start page of the server before the restart (List 1128).
+  This page can miss changes by agents until the first refresh. It misses no save.
+  The old server holds the save lock and writes the page to a memory file. The memory file has no path on the disk.
+  The first render of the new server replaces the page.
+  The old server passes on no page if a save runs or if a save is newer than the page.
+- The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
 Reads of a retained query share one render.
@@ -5763,6 +5768,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   When no attempt is live, an exception leaves the serve loop and the listening socket stays open.
   The server prints `review-links: code changed: <path>` and calls `os.execve(sys.executable, sys.orig_argv, …)`.
   It passes the listening socket's descriptor in `REVIEW_LINKS_LISTEN_FD`.
+  It passes the descriptor of the kept Studio page in `REVIEW_LINKS_STUDIO_PAGE_FD`. If the replacement fails, it closes that memory file and releases the save lock.
   The new process keeps the pid, arguments and environment.
   It takes that socket when the socket listens on the same address and port, and binds a new one otherwise.
   The kernel holds connections that arrive during the restart, and the new process answers them, so no request is refused.
