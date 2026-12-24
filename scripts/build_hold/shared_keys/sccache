@@ -27,11 +27,11 @@ content_name() (
         find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum -z --; } | sha256sum | cut -d ' ' -f 1
 )
 
-# Hold a folder with a shared lock. Bash selects a free descriptor, because Cargo can give the compiler open descriptors.
+# Hold the folder in word 2 with a lock: -s to use it, -xn to remove it when no compile uses it. Bash selects a free descriptor, because Cargo can give the compiler open descriptors.
 # Return 1 when another compile removed the folder.
 hold() {
     free_descriptor
-    { exec {held}<"$1"; } 2>/dev/null && flock -s "$held" && [ "$1" -ef "/proc/self/fd/$held" ]
+    { exec {held}<"$2"; } 2>/dev/null && flock "$1" "$held" && [ "$2" -ef "/proc/self/fd/$held" ]
 }
 
 free_descriptor() {
@@ -41,7 +41,7 @@ free_descriptor() {
 
 make_copy() {
     # The lock keeps the unfinished copy from remove_free_copies of another compile.
-    new=$(mktemp -d "$copies/new.XXXXXX") && hold "$new" && cp -rp -- "$OUT_DIR" "$new/files" &&
+    new=$(mktemp -d "$copies/new.XXXXXX") && hold -s "$new" && cp -rp -- "$OUT_DIR" "$new/files" &&
         [ "$(content_name "$new/files")" = "${copy##*/}" ] && find "$new/files" -mindepth 1 -exec chmod a-w {} + || return 1
     # Another compile can make the same copy first. The move then fails, and that one is in use.
     mv -T -- "$new/files" "$copy" 2>/dev/null
@@ -50,15 +50,28 @@ make_copy() {
 
 # Remove each copy that no compile holds, also one that a stopped compile left.
 remove_free_copies() {
-    free_descriptor
     for free in "$copies"/*; do
-        flock -xn "$free" sh -c 'chmod -R u+w -- "$1" && rm -r -- "$1"' sh "$free"
-    done 2>/dev/null
+        hold -xn "$free" && chmod -R u+w -- "$free" && rm -r -- "$free"
+    done
+    free_descriptor
+}
+
+# A signal ends this script as it ends sccache, so no second compile starts after Ctrl-C.
+stop() {
+    remove_free_copies
+    trap - "$1"
+    kill -s "$1" "$$"
+}
+
+# Leave one line for each compile that does not use its copy. Count: journalctl -t sccache-out-dirs
+note() {
+    logger -t sccache-out-dirs -- "$name: $1" 2>/dev/null
+    return 1
 }
 
 # Compile with the copy. Return 1 when the compile must run with the OUT_DIR of the build.
 compile_with_copy() {
-    held='' name='' folder='' suffix='' source='' library='' before=''
+    name='' folder='' suffix='' source='' library='' before=''
     for word in "$@"; do
         case "$before $word" in
             '--crate-name '*) name=$word ;;
@@ -75,12 +88,11 @@ compile_with_copy() {
     only_includes_out_dir "${source%/*}" || return 1
     [ -z "$(find "$OUT_DIR" -mindepth 1 ! -type f ! -type d -print -quit)" ] || return 1
     copy=$(content_name "$OUT_DIR") && copy=$copies/$copy && mkdir -p -- "$copies" || return 1
-    trap remove_free_copies EXIT
-    trap 'exit 1' HUP INT TERM
-    hold "$copy" || { make_copy && hold "$copy"; } || { make_copy && hold "$copy"; } || return 1
+    for signal in HUP INT TERM; do trap "stop $signal" "$signal"; done
+    hold -s "$copy" || { make_copy && hold -s "$copy"; } || { make_copy && hold -s "$copy"; } || note 'copy not made' || return 1
     # sccache can start its server, and the server must not keep the lock.
     said=$(OUT_DIR=$copy sccache "$@" 2>&1 {held}<&-) &&
-        sed -i "s|$copy|$OUT_DIR|g" -- "$folder/$name$suffix.d" || return 1
+        sed -i "s|$copy|$OUT_DIR|g" -- "$folder/$name$suffix.d" || note 'copy compile failed' || return 1
     [ -z "$said" ] || printf '%s\n' "$said" >&2
 }
 
@@ -88,7 +100,10 @@ case "${CARGO_MANIFEST_DIR:-}" in
     "${CARGO_HOME:-$HOME/.cargo}"/registry/* | "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/*)
         # A crate that writes into OUT_DIR fails with the copy, because the copy is read-only. It then compiles as before.
         if [ "${XDG_RUNTIME_DIR:-}" ] && [ -d "${OUT_DIR:-}" ] && command -v flock >/dev/null; then
-            (compile_with_copy "$@") && exit
+            held='' copy=''
+            compile_with_copy "$@" && status=0 || status=1
+            [ -z "$copy" ] || remove_free_copies
+            [ "$status" = 1 ] || exit 0
         fi ;;
 esac
 exec sccache "$@"
