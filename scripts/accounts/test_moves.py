@@ -2168,10 +2168,10 @@ class WorkerGroupPendingTests(StaffTestCase):
                 for row in record.find(kind="worker", parent=parent)]
 
     def stop_worker(self, move: pane_moves.WorkerMove,
-                    hold: worker_panes.WorkerLockHold, claim_renewals: ExitStack, *,
-                    prepared: object = moves.NoAdmittedMemberMove.NONE, idle: bool = False
+                    hold: worker_panes.WorkerLockHold, claim_renewals: ExitStack, idle_save: pane_moves.IdleSave, *,
+                    prepared: object = moves.NoAdmittedMemberMove.NONE
                     ) -> accounts.SessionMoveOutcome | pane_moves.WorkerMoveNeedsAdmission:
-        del hold, claim_renewals, idle
+        del hold, claim_renewals, idle_save
         if move.row.id == self.failed_worker and prepared is moves.NoAdmittedMemberMove.NONE:
             return pane_moves.WorkerMoveNeedsAdmission(move, "claude2")
         self.stop_requests.append(move.row.id)
@@ -2664,6 +2664,50 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
             self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
         self.assertEqual(len(fixture.world.launches), 1)
         self.assertEqual(len([command for command in fixture.world.commands if command[:2] == ("agent", "prompt")]), 1)
+
+    def test_an_account_save_with_a_lost_authority_finish_leaves_no_local_claim(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        worker = fixture.worker(live=False)
+        fixture.dispatch(worker, status="completed")
+        _ = fixture.world.locations.pop("w1:p1")
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture selection.",
+                                                     datetime.now(timezone.utc).isoformat()))
+        authority_store = moves.store_file()
+        serve = self.use_pane_peer(fixture)
+        finish_fails = True
+
+        def send(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
+            del record_timeout
+            if finish_fails and arguments[:2] == ("member-move-claim", "finish"):
+                raise OSError("Fixture lost the authority finish call.")
+            return serve(arguments)
+
+        def save(operation: str) -> accounts.SessionMoveOutcome:
+            return pane_moves.move_worker(worker, staff.local_snapshot(), "claude2", "account move by hand", fixture.run_dir,
+                                          operation=operation, idle_account=accounts.IdleWorkerAccount.SAVE)
+
+        def assert_saved() -> None:
+            self.assertEqual(moves.member_pin(worker.id, "showrunners", test_member=False),
+                             note_file.NumberedAccountLabel("claude", 2))
+            self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
+            self.assertEqual((fixture.world.launches, fixture.world.requests), ([], []))
+            fixture.stop.assert_not_called()
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=send)):
+            self.assertEqual(save("a" * 32), accounts.SessionMoveRefused(worker.id, accounts.UnconfirmedMove.COMPLETION))
+            assert_saved()
+            with patch.object(moves, "store_file", return_value=authority_store):
+                remaining = moves.read_member_move_claims(worker.id).admitted
+            assert isinstance(remaining, moves.MemberMoveClaim)
+            self.assertEqual(remaining.request.operation, "a" * 32)
+            finish_fails = False
+            self.assertEqual(save("b" * 32), accounts.SessionIdlePaneClosed(worker.id))
+            assert_saved()
+        with patch.object(moves, "store_file", return_value=authority_store):
+            self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
 
     def exercise_worker_restart(self, fixture: PaneWorkerMoveTests, module: ModuleType, boundary: str) -> None:
         set_test_account("claude2")

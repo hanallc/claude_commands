@@ -2660,7 +2660,7 @@ def try_quota_member_move(owner: staff.StaffOwner, record: staff.StaffSnapshot,
     target = quota_recovery_target(row, record, family, source, now)
     if not isinstance(target, PickedAccount):
         return False
-    outcome = move_profile_account(row, record, target.label, "", source)
+    outcome = move_profile_account(row, record, target.label, "", source, idle_account=IdleWorkerAccount.LEAVE)
     return isinstance(outcome, (stop_results.ClaudeUp, stop_results.MoveHandedOff,
                                stop_results.ResumePending, SessionIdlePaneClosed))
 
@@ -4845,6 +4845,13 @@ class IdleWorkerPaneClose:
     source: str
 
 
+class IdleWorkerAccount(Enum):
+    """What a move does for a worker that has no task and no pane."""
+
+    SAVE = "save the selected account for its next task"
+    LEAVE = "leave the worker unchanged"
+
+
 @dataclass(frozen=True)
 class SessionIdlePaneClosed:
     session_id: str
@@ -4876,7 +4883,8 @@ class PaneMoves(Protocol):
     def select_workers(self, rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot) -> WorkerMoveSelection: ...
 
     def move_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
-                    why: str, run: Path, *, operation: str = "", restart: bool = False) -> SessionMoveOutcome: ...
+                    why: str, run: Path, *, operation: str = "", restart: bool = False,
+                    idle_account: IdleWorkerAccount = IdleWorkerAccount.LEAVE) -> SessionMoveOutcome: ...
 
     def run_for_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> Path: ...
 
@@ -4925,8 +4933,8 @@ class SessionBatchMove(Protocol):
 
 
 def move_profile_account(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, operation: str,
-                         source: str) -> SessionMoveOutcome:
-    """Move one continuing member through the existing hand move."""
+                         source: str, *, idle_account: IdleWorkerAccount = IdleWorkerAccount.SAVE) -> SessionMoveOutcome:
+    """Move one selected member through the existing hand move."""
     from scripts.production import development_roles
 
     account = note_file.parse_account_label(target)
@@ -4941,7 +4949,8 @@ def move_profile_account(row: staff.StaffRow, record: staff.StaffSnapshot, targe
     reason = "account move by hand"
     if base_kind(row.kind) == "worker":
         pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
-        return pane_moves.move_worker(row, record, target, reason, pane_moves.run_for_worker(row, record), operation=operation)
+        return pane_moves.move_worker(row, record, target, reason, pane_moves.run_for_worker(row, record), operation=operation,
+                                      idle_account=idle_account)
     revision = ""
     previous = moves.FollowMemberGroup()
     if account.tool == "codex" and not development_roles.is_test_kind(row.kind):

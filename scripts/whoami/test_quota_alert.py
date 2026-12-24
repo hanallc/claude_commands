@@ -139,8 +139,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         stopped = stop_results.ResumePending(director.current_session, "codex3", "fixture resume pending")
 
         def move(member: staff.StaffRow, _record: staff.StaffSnapshot, target: str,
-                 _operation: str, source_label: str) -> stop_results.ResumePending:
+                 _operation: str, source_label: str, *, idle_account: accounts.IdleWorkerAccount) -> stop_results.ResumePending:
             self.assertEqual((member.id, source_label, target), (director.id, "codex2", "codex3"))
+            self.assertIs(idle_account, accounts.IdleWorkerAccount.LEAVE)
             self.assert_quota_state_unlocked()
             return stopped
 

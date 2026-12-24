@@ -1147,7 +1147,8 @@ A delivered STOPPED notice permits retirement if no verified late reply exists.
 The close reads no process. It closes the pane at once.
 Closure keeps the staff row and thread.
 The next assign resumes that thread in a new pane.
-An account move resumes an open or stopped worker in its same pane and closes no pane.
+An account move closes the pane of an idle worker after the close check.
+A move resumes any other open worker, and a stopped worker with an active dispatch, in the same pane.
 When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
 The helper starts in `/` so the retirement check sees no helper in the unit worktree.
 The pane shell keeps its working directory.
