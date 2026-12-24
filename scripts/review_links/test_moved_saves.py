@@ -283,7 +283,8 @@ class MovedSaveTests(ReviewLinksServerFixture):
         row = self.link_changes(case, row, keys[1:2])
         forms = {kind: self.old_form(case, row, kind, key, "works", "") for kind, key in zip(kinds, keys, strict=True)}
         self.move_change(case, row, keys)
-        with (patch.object(the_list, "change_item_records", wraps=the_list.change_item_records) as scans,
+        with (patch.object(self.server, "root", case.root),
+              patch.object(the_list, "change_item_records", wraps=the_list.change_item_records) as scans,
               patch.object(list_records, "read_item", wraps=list_records.read_item) as reads,
               patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
               patch.object(change_page, "feature_review_id", return_value="")):
@@ -402,6 +403,9 @@ class MovedSaveTests(ReviewLinksServerFixture):
         words = "The page is empty."
         forms = {key: self.old_form(case, row, kind, key, "not works", words) for key, kind in zip(keys, kinds, strict=True)}
         holds = {key: send_hold.new_hold_id() for key in keys}
+        # A press can publish its result after its reply. The page from before the stop has its own cache, which this cannot change.
+        old = self.server.review_cache
+        retained = old.retained
         with (patch.object(self.server, "root", case.root),
               patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent,
               patch.object(change_page, "feature_review_id", return_value=""),
@@ -413,9 +417,6 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     status, body = self.post(*forms[key], origin=f"http://127.0.0.1:{self.port}", headers=headers)
                     self.assertEqual(status, 202, body)
             self.move_change(case, row, keys)
-            cache = self.server.review_cache
-            old = replace(cache.get(), list_view=record_store.ListView(released=case.root))
-            retained = cache.retained
             for key, kind in zip(keys, kinds, strict=True):
                 with self.subTest(form=kind):
                     refused = threading.Semaphore(0)
@@ -427,7 +428,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                             refused.release()
                             raise
 
-                    with patch.object(cache, "_snapshot", old), patch.object(cache, "retained", read):
+                    with patch.object(self.server, "review_cache", old), patch.object(old, "retained", read):
                         self.assertTrue(self.server.send_holds.send_now(holds[key]))
                         for _ in range(2):
                             self.assertTrue(refused.acquire(timeout=TEST_HANG_GUARD_SECS), "The hold did not send again.")
