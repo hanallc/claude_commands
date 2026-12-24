@@ -58,14 +58,17 @@ A transfer moves one recipient. Each program that can write to that recipient mu
 
 cargo-courier gives `staff:<id>` and `session:<id>` two different mailboxes, also when both name the same person (hermes phase 3). Many programs read the staff row and then send to `session:<current session>`. After a transfer of the staff mailbox, their mail still goes to the old place.
 
-Change these places to `staff:<id>` before the first staff transfer:
+Step 4 (phase `courierstaff`) changes these places to `staff:<id>`. It must be on main before the first staff transfer:
 
-- `bevy_upgrade/upgrade_schedule.py:67`
+- `bevy_upgrade/upgrade_schedule.py:67` and `:89`
 - `production/checkpoint_gate.py:1442`
 - `production/gate.py:4786`
-- `production/showrunners.py:534`, for each caller that gives a session address
-- `production/update_registration.py:993`
+- `production/showrunners.py:310`, the address of a running showrunner
+- `production/stall_watch.py:2499`, the parent of a unit with a prompt
 - `review_links/change_page.py:979`, `2875`, `2878` (rows without a durable owner)
+- `review_links/images.py:1430`, for each recipient that is not a worker
+
+`production/update_registration.py:993` stays as it is. It writes the target of a timer, and many readers compare that text. It sends no message.
 
 Keep `session:<id>` where the exact conversation matters: `direct/claude_worker.py:389`, `agents/stop_resume.py:3301`, `3536`, `5259`, `accounts/refusal_watch.py:1106` and `production/stall_watch.py:2009`.
 
