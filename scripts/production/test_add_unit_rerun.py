@@ -406,8 +406,11 @@ class AddUnitRerunTests(AddUnitTestCase):
         transcript = Path(self.env["HOME"]) / ".claude3/projects/fixture" / f"{first.current_session}.jsonl"
         transcript.parent.mkdir(parents=True, exist_ok=True)
         _ = transcript.write_text('{"type":"user"}\n')
-        kept = self.cli("alpha", "docs/plans/given.md")
-        self.assertNotEqual(kept.returncode, 0, kept.stdout)
+        with patch.object(add_unit, "launch_session", side_effect=RuntimeError("a session opened")) as launch:
+            kept = self.cli("alpha", "docs/plans/given.md")
+        launch.assert_not_called()
+        self.assertEqual((kept.returncode, kept.stderr), (
+            2, "add_unit: alpha: native session conflicts with retained staff identity. Run agents resume alpha.\n"))
         with patch.dict(os.environ, self.env):
             self.assertEqual(unit_membership(self.production_name, "alpha"), first)
         transcript.unlink()

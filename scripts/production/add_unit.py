@@ -739,6 +739,14 @@ def _has_no_conversation(row: staff.StaffRow) -> bool:
     return not has_conversation(row.current_session)
 
 
+def require_no_stopped_conversation(production: Production, unit: str, record: staff.StaffSnapshot) -> None:
+    """Refuse a new Claude session for a stopped unit. Its staff row keeps the earlier conversation."""
+    row = _unit_member(production, unit, record, "")
+    if (row is not None and isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)
+            and has_conversation(row.current_session)):
+        raise Refusal(f"{unit}: native session conflicts with retained staff identity. Run {shlex.join(['agents', 'resume', unit])}.")
+
+
 def replace_start_session(row: staff.StaffRow, native: staff.StaffId, family: member_launch.Family, home: Path) -> staff.StaffRow:
     """Give the staff row of a start without a conversation the session of the new start."""
     if not isinstance(row.ownership, staff.RecordedOwnership):
@@ -3551,6 +3559,9 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                 request = replace(request, session=request.session._replace(handoff=ResumeStoppedSession()))
 
                 ready = preflight(request, unit_account, record=identity_record, director=ready.director)
+            if (isinstance(request.session, NewSession) and isinstance(unit_account, accounts.NamedAccount) and kept is None
+                    and not isinstance(_pending_launch(request), LivePendingOpening)):
+                require_no_stopped_conversation(production, unit, identity_record)
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
             if isinstance(source_cast, UnitCast) and source_cast.saved:
                 if identity_record.by_current_session(native) is None:
