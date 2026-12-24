@@ -683,7 +683,9 @@ class Holds:
             held = self.hold(path, headers, body, 0, request_id=request_id, token_checked=token_checked,
                              immediate=True, identity=identity)
             key = held["hold"]
-            claimed = not (existing or self._stopping) and key in self._timers and self._ready(key)
+            # A press that replaces a damaged file is `applying`. Its release checks the receipt first.
+            claimed = (not (existing or self._stopping) and key in self._timers
+                       and self._active[key]["state"] == "pending" and self._ready(key))
             if claimed:
                 applying: PendingFile = {**self._active[key], "state": "applying"}
                 try:
@@ -741,6 +743,11 @@ class Holds:
             while True:
                 existing = self._active.get(hold_id) or self._existing(hold_id)
                 if isinstance(existing, NoHold):
+                    if existing is NoHold.DAMAGED:
+                        # The action possibly ran. Check its receipt at once, and give no Undo time.
+                        saved["state"] = "applying"
+                        saved["due"] = time.time()
+                        seconds = 0
                     break
                 if existing["state"] == "joined":
                     return self._held_fields(existing["hold"])
@@ -921,8 +928,6 @@ class Holds:
         self._order[hold_id] = self.order_values(hold_id, saved)
         if "failed_since" in saved:
             _ = self._failed_since.setdefault(hold_id, saved["failed_since"])
-        if saved["state"] == "applying":
-            self._recovering.add(hold_id)
         self._start_timer(hold_id, 0 if saved["state"] == "applying" else max(0.0, saved["due"] - time.time()))
 
     def _start_timer(self, hold_id: str, seconds: float) -> None:
@@ -1434,6 +1439,9 @@ class Holds:
                 timer.start()
                 return
             if not isinstance(saved, NoHold) and (saved["state"] == "pending" or saved["state"] == "applying"):
+                if saved["state"] == "applying":
+                    # Only a start has no other action in progress, so only its interrupted actions go first.
+                    self._recovering.add(hold_id)
                 self._schedule(hold_id, saved)
             else:
                 self._track_pictures(hold_id, saved)

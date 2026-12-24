@@ -6181,6 +6181,7 @@ After `save.result_keep_days` (30 days), the sweep replaces an unread applied re
 The sweep removes a confirmation mark or an Undo mark after 30 days from its creation.
 The sweep keeps each file that the server cannot read, and a refusal beside such a file.
 The file can be the only copy of a press, so only a POST with the same request ID replaces it. That POST has the complete press.
+The action possibly ran before the damage, so the server checks its receipt first and gives no Undo time for that POST.
 If a page closes before its POST arrives, its early release writes a `closing` mark only when no file is there.
 The producer gets one alert for a damaged file. See “Receipts for held saves”.
 

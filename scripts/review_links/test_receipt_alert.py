@@ -430,7 +430,7 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
         os.utime(file, (START, START))
         if target.item:
             save_log.record(folder, file.stem, target, "stored", START)
-        holds = send_hold.Holds(file.parent, Replays())
+        holds = send_hold.Holds(file.parent, Replays(), check=lambda path, headers, body, key: send_hold.NotDone())
         self.addCleanup(holds.stop_if_idle)
         holds.recover()
         return holds, file
@@ -461,6 +461,7 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                 alert.assert_not_called()
                 if case == "new POST":
                     _ = holds.hold(page_frame.LIST_PAGE_PATH, {}, body, 86400, request_id=file.stem)
+                    self.assertIsInstance(holds.result(file.stem, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
                 clock.return_value = start + 3600
                 receipt_alert.check_saves(holds, stopped=False)
                 receipt_alert.check_saves(holds, stopped=False)

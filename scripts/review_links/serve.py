@@ -8369,10 +8369,12 @@ class FixtureSendHolds(StudioSendHolds):
         with self._lock:
             other = self._undo_writes.get(hold_id)
             write: Future[send_hold.UndoResult] | None = None
-            if other is None and (timer := self._timers.pop(hold_id, None)) is not None:
+            saved = self._active.get(hold_id)
+            if (other is None and saved is not None and saved["state"] == "pending"
+                    and (timer := self._timers.pop(hold_id, None)) is not None):
                 if timer.finished.is_set():
                     # An early release already canceled the timer. Preserve its time if Undo fails.
-                    self._active[hold_id]["due"] = time.time()
+                    saved["due"] = time.time()
                 timer.cancel()
                 write = Future()
                 self._undo_writes[hold_id] = write
