@@ -3068,6 +3068,7 @@ button.move-failed[data-workers-move]{width:9rem}
 [data-accounts] button.move-failed,.role-profiles button.move-failed,.role-profiles [data-pilot-profiles] button.move-failed{display:block;margin:4px 0 0;
 border:0;padding:0;background:none;color:var(--error);font:inherit;font-size:.82rem;text-align:left;
 white-space:normal;overflow-wrap:anywhere;cursor:pointer}
+[data-accounts] button.move-failed.warning,.role-profiles button.move-failed.warning{color:var(--warning)}
 .move-preview-status{display:flex;justify-content:space-between;gap:8px;margin:0 0 8px}
 .move-preview-status span+span{color:var(--ink-2)}
 .move-preview-rows{min-height:0;max-height:20rem;overflow:auto;scrollbar-gutter:stable;
@@ -4206,11 +4207,11 @@ function memberMoveState(id,move,again){
   return mark;
  }
  again.dataset.moveMemberMark=id;again.className='move-failed '+moveStateTone(move.state);
- again.textContent=moveFailureText(move);
+ again.textContent=moveFailureText(move);again.title=move.short_reason ? move.reason : '';
  return again;
 }
 function moveFailureText(move){
- return (move.state==='pending' ? 'Pending: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');
+ return (move.state==='pending' ? 'Pending: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.short_reason || move.reason || 'The move result is unavailable.');
 }
 function moveRowValues({role,member,profile_key}){
  const row=role ? moveEndpoint.roles.find(row=>row.role===role) :

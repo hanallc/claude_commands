@@ -18,16 +18,30 @@ class MoveRunState(StrEnum):
     FAILED = "failed"
 
 
+# A longer reason makes the row too tall. Its full text is in the title of the reason.
+ROW_REASON_LENGTH = 56
+
+
+def row_reason(reason: str) -> str:
+    """Give a reason that fits in a row."""
+    text = " ".join(reason.split())
+    return text if len(text) <= ROW_REASON_LENGTH else text[:ROW_REASON_LENGTH].rsplit(" ", 1)[0].rstrip(".,:;") + "…"
+
+
 class MoveReply(NamedTuple):
     status: int
     payload: dict[str, object]
 
-    def _member_reasons(self, state: MoveRunState) -> str:
+    def _member_reasons(self, state: MoveRunState, field_name: str = "reason") -> list[str]:
         """Give the reason of each member in this state. Several members need their names."""
         members = cast(list[dict[str, object]], self.payload.get("members", []))
-        reasons = [(member.get("name"), member["reason"]) for member in members
+        reasons = [(member.get("name"), member.get(field_name) or member["reason"]) for member in members
                    if member.get("state") == state and member.get("reason")]
-        return "; ".join(f"{name}: {reason}" if name and len(members) > 1 else str(reason) for name, reason in reasons)
+        return [f"{name}: {reason}" if name and len(members) > 1 else str(reason) for name, reason in reasons]
+
+    def _full_reason(self, state: MoveRunState) -> str:
+        reasons = self._member_reasons(state)
+        return "; ".join(reason.removesuffix(".") for reason in reasons) if len(reasons) > 1 else "".join(reasons)
 
     def failure(self) -> str:
         """Give the reason of a failed move. A pending move is no failure."""
@@ -35,13 +49,20 @@ class MoveReply(NamedTuple):
         if (self.status == 200 and any(member.get("operation_id") for member in members)
                 and all(member.get("state") != MoveRunState.FAILED for member in members)):
             return ""
-        return self._member_reasons(MoveRunState.FAILED) or self._reason()
+        return self._full_reason(MoveRunState.FAILED) or self._reason()
 
     def pending(self) -> str:
         """Give the reason of a move that some members still wait for."""
         if self.payload.get("state") != MoveRunState.PENDING:
             return ""
-        return self._member_reasons(MoveRunState.PENDING) or self._reason()
+        return self._full_reason(MoveRunState.PENDING) or self._reason()
+
+    def short_reason(self, state: MoveRunState, reason: str) -> str:
+        """Give the text that the row shows for this reason. Several reasons give the number of sessions."""
+        reasons = self._member_reasons(state, "short_reason")
+        if len(reasons) > 1:
+            return f"{len(reasons)} sessions wait." if state == MoveRunState.PENDING else f"{len(reasons)} sessions."
+        return row_reason("".join(reasons) or reason)
 
     def _reason(self) -> str:
         return str(self.payload.get("reason") or "The move result is unavailable.")
@@ -56,7 +77,7 @@ class MoveRun:
 
     def entry(self) -> dict[str, object]:
         """Describe this move in the page's own scope and target."""
-        state, reason = MoveRunState.MOVING, ""
+        state, reason, short = MoveRunState.MOVING, "", ""
         if self.reply.done():
             reply = self.reply.result()
             state = MoveRunState.ENDED
@@ -64,7 +85,10 @@ class MoveRun:
                 state = MoveRunState.FAILED
             elif reason := reply.pending():
                 state = MoveRunState.PENDING
-        return {"scope": self.scope, "target": self.target, "request_id": self.request_id, "state": state, "reason": reason}
+            short = reply.short_reason(state, reason)
+        entry: dict[str, object] = {"scope": self.scope, "target": self.target, "request_id": self.request_id,
+                                    "state": state, "reason": reason}
+        return entry if short == reason else {**entry, "short_reason": short}
 
 
 def _row_values(scope: object, members: list[dict[str, object]], roles: list[dict[str, object]]) -> dict[str, str]:
@@ -94,7 +118,8 @@ def _waits_for_result(entry: dict[str, object], receipts: list[dict[str, object]
                       first: dict[str, str], values: dict[str, str]) -> bool:
     """Tell if this pending move is the newest move of its session and has no final result.
 
-    A different move can leave no receipt. The row then has a value that is not its first value and not the target.
+    A different move can leave no receipt. The row then has a value that is not in the target.
+    It is also not the value at the first page read after the move became pending.
     """
     fields = cast(dict[str, str], entry["scope"])
     member = fields.get("member") or fields.get("profile_key") or ""
@@ -138,7 +163,7 @@ class ProfileMoveRuns:
 
             if not start_worker("Accounts profile move", work):
                 return None
-            # A retry has the same request ID. Its row values start again.
+            # A retry has the same request ID. Remove the row values of the first try.
             _ = self._failed_rows.pop(request_id, None)
             self._runs[key] = run
             return run

@@ -16,7 +16,7 @@ from threading import Barrier, Event
 from typing import cast, override
 from unittest.mock import patch
 
-from scripts.accounts import accounts, moves, role_map, test_accounts
+from scripts.accounts import accounts, moves, pane_moves, role_map, test_accounts
 from scripts.agents import detached_runs, member_launch, set_model, stop_results, stop_resume, worker_switch
 from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
@@ -269,8 +269,8 @@ class WorkerSwitchCommandTests(unittest.TestCase):
 
         def waits(name: str, target: moves.ProfileMoveTarget) -> bool:
             start = self.change_start(row, name, target)
-            self.assertIn(start, (console.ChangeStart.NOW, console.ChangeStart.NEXT_TASK))
-            return start == console.ChangeStart.NEXT_TASK
+            self.assertIn(start, (pane_moves.ChangeStart.NOW, pane_moves.ChangeStart.NEXT_TASK))
+            return start == pane_moves.ChangeStart.NEXT_TASK
 
         with self.connected(row):
             self.assertTrue(waits("program", program))
@@ -287,7 +287,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         row = self.worker("claude", open_task=False)
         with self.connected(row), patch.object(worker_switch, "saves_setting_only", side_effect=OSError("Fixture run.")):
             start = self.change_start(row, "unread", moves.ProfileMoveTarget("codex:gpt-test:high", "", "codex1"))
-        self.assertEqual(start, console.ChangeStart.NOT_KNOWN)
+        self.assertEqual(start, pane_moves.ChangeStart.NOT_KNOWN)
 
     def test_the_accounts_preview_promises_no_next_task_during_an_open_move(self) -> None:
         row = self.worker("claude", open_task=False)
@@ -295,13 +295,13 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         account = moves.ProfileMoveTarget("", "", "claude2")
         request = moves.MemberMoveRequest("older-operation", "fixture-revision", "codex1", moves.ProfileFamilyMove.SWITCH)
         with self.connected(row):
-            self.assertEqual(self.change_start(row, "no-claim", program), console.ChangeStart.NEXT_TASK)
+            self.assertEqual(self.change_start(row, "no-claim", program), pane_moves.ChangeStart.NEXT_TASK)
             _ = moves.queue_member_move(row.id, request)
             claim = moves.admit_member_move(row.id, request, "fixture-revision", previous=moves.NoAdmittedMemberMove.NONE,
                                             source_account="claude1")
             self.assertIsInstance(claim, moves.MemberMoveClaim)
-            self.assertEqual(self.change_start(row, "open-claim", program), console.ChangeStart.NOT_KNOWN)
-            self.assertEqual(self.change_start(row, "open-claim-account", account), console.ChangeStart.NOT_KNOWN)
+            self.assertEqual(self.change_start(row, "open-claim", program), pane_moves.ChangeStart.NOT_KNOWN)
+            self.assertEqual(self.change_start(row, "open-claim-account", account), pane_moves.ChangeStart.NOT_KNOWN)
 
     @contextmanager
     def new_split(self) -> Generator[list[herdr.SplitPane]]:
@@ -332,7 +332,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
     def preview_account(self, row: staff.StaffRow, account: str, request: str) -> dict[str, object]:
         """Preview an account for a worker without a task. Give the submit action for that preview."""
         shown, preview_id = self.post_account(row, account, request, {"action": "preview"})
-        self.assertEqual((shown["eligible"], shown["change_start"]), (True, console.ChangeStart.NEXT_TASK), shown)
+        self.assertEqual((shown["eligible"], shown["change_start"]), (True, pane_moves.ChangeStart.NEXT_TASK), shown)
         return {"action": "submit", "preview_id": preview_id}
 
     def submit_account(self, row: staff.StaffRow, account: str, request: str) -> dict[str, object]:

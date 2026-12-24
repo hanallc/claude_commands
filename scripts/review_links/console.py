@@ -22,6 +22,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, pane_moves, refusals
+from scripts.accounts.pane_moves import ChangeStart
 from scripts.herdr import herdr_types
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_footer
 from scripts.production import list_records, list_settings, record_store, staff, the_list, workflow
@@ -29,7 +30,7 @@ from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
-    change_page, console_theme, for_you, new_item_dialog, page_frame, quota_badge, record_table, review_link,
+    change_page, console_theme, for_you, new_item_dialog, page_frame, profile_move_runs, quota_badge, record_table, review_link,
     review_legacy, review_submissions, save_outbox,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
@@ -206,14 +207,6 @@ def _same_profile(left: moves.PreviewProfile, right: moves.PreviewProfile) -> bo
             and session_footer.claude_model_key(left["model"]) == session_footer.claude_model_key(right["model"]))
 
 
-class ChangeStart(StrEnum):
-    """When a saved change starts on a session."""
-
-    NOW = "now"
-    NEXT_TASK = "next task"
-    NOT_KNOWN = "not known"
-
-
 def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", admitted: bool = False,
                         request_id: str = "", target: moves.ProfileMoveTarget | None = None,
                         preview: moves.ModelPreview | None = None,
@@ -264,7 +257,11 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
             row.update(state=state, operation_id=item["operation_id"] or report.get("operation_id", ""),
                        request_id=request_id or report["request_id"], preview_id=preview_id)
             if state == "pending" and status == "confirmed" and not item["reason"]:
-                row["reason"] = "The result does not prove the requested profile and account."
+                row["reason"] = "The page cannot confirm the selected model and account."
+            reason = str(row["reason"])
+            short = profile_move_runs.row_reason(item.get("short_reason", "") or reason)
+            if reason and short != reason:
+                row["short_reason"] = short
             if proved:
                 row["proof"] = dict(profile=desired, account=observed_account, revision=revision)
             if target is not None:
@@ -354,16 +351,10 @@ def _change_start(request: AccountsMoveRequest, report: moves.ModelPreview) -> C
     if row is None or len(members) != 1:
         return ChangeStart.NOT_KNOWN
     [member] = members
-    account = request.target.account
-    program_change = member["actual_profile"]["family"] != member["profile"]["family"]
-    account_change = bool(account) and account != member.get("actual_account")
     try:
-        if (program_change or account_change) and pane_moves.open_move_blocks(row, program_change=program_change):
-            return ChangeStart.NOT_KNOWN
-        waits = pane_moves.changes_at_next_task(row, record, member, account)
+        return pane_moves.change_start(row, record, member, request.target.account)
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError):
         return ChangeStart.NOT_KNOWN
-    return ChangeStart.NEXT_TASK if waits else ChangeStart.NOW
 
 
 def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:

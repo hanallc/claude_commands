@@ -1921,12 +1921,18 @@ For **Remove**, the words are **Removing** and **Not removed:**. Click the reaso
 The text goes away when a different move changes the row.
 A move of all test workers shows these words beside the **Next** button of the workers.
 After a move with **Now**, the row shows **Pending:** and the reason while the controller has no final result.
+**Pending:** has the warning color. **Not moved:** and **Not removed:** have the error color.
+The row shows the short reason of the result if the result has one. If not, it shows the start of the full reason.
+The row shows a maximum of 56 characters of a reason. A longer reason ends with "…".
+If two or more sessions of a move have a reason, the row shows their number, for example **Pending: 2 sessions wait.**
+Point to the reason to see the full text. The command line output always has the full text.
 Click the reason to repeat the same move. A timed move that is pending shows only **Pending**.
 For one session, the reason goes away in each of these cases:
 
 - The saved receipt has a final result.
 - The session has a newer receipt.
-- The row shows a profile or an account that is not the first value and not the target. For **Remove**, only the account counts.
+- The row shows a profile or an account that is not the target.
+  It is also not the value at the first page read after the move became pending. For **Remove**, only the account counts.
 
 If the page got no answer, the next read of the moves shows if the server has the request.
 The server sends a fault to the `save-faults` duty only for an error that is not a refusal. A good move closes the fault.

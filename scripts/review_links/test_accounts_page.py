@@ -7535,10 +7535,15 @@ window.fetch=async(path,options)=>{
   check([...dialog.querySelectorAll('[name=target]')].map(input=>input.value).join()==='codex1,codex2,codex3' &&
    hint()==='Choose an account that can run this model.','A different program changes the account list.');
   field('[data-move-cancel]').click();
+  const sameColor=(shown,name)=>{
+   const sample=document.createElement('i');sample.style.color='var(--'+name+')';shown.after(sample);
+   const same=getComputedStyle(shown).color===getComputedStyle(sample).color;sample.remove();return same;
+  };
   runs=[{scope:{role:'producer'},target:{profile:'claude:opus:high',account:'claude2'},request_id:'pending-role',
    state:'pending',reason:'bob: The resume waits.'}];
   await refreshMoves();
-  check(mark()?.textContent==='Pending: bob: The resume waits.','The role row shows the session that a move waits for.');
+  check(mark()?.textContent==='Pending: bob: The resume waits.' && sameColor(mark(),'warning'),
+   'The role row shows the session that a move waits for.');
   mark().click();await flush();
   check(dialog.open && field('[name=target][value=claude2]').checked,'The pending text opens the same choices.');
   field('[data-move-cancel]').click();
@@ -7552,12 +7557,24 @@ window.fetch=async(path,options)=>{
   field('[data-move-cancel]').click();
   const openMove={scope:{group:'producers',member:'producer-1'},target:{account:'claude2',profile:'claude:sonnet:xhigh'},
    request_id:'open-member',state:'pending'};
-  runs=[{...openMove,reason:'The pane shows a different model.'}];
+  const fullReason='producer-1: move pending: another operation holds this row. Run again: agents move producer-1 claude2';
+  runs=[{...openMove,reason:fullReason,short_reason:'Another operation uses this session now.'}];
   receipts=[{...getRows(openMove)[0],...openMove,preview_id:'open-member-preview',operation_id:'open-member-op'}];
   await refreshMoves();
   document.querySelector('[data-role-toggle=producer]').click();
   const memberMark=()=>document.querySelector('[data-profile-member=producer-1] [data-move-member-mark]');
-  check(memberMark()?.textContent==='Pending: The pane shows a different model.','The session row shows why its move waits.');
+  check(memberMark()?.textContent==='Pending: Another operation uses this session now.' && memberMark().title===fullReason,
+   'The session row shows a short reason. Its title has the full reason.');
+  check(!sameColor(memberMark(),'error') && sameColor(memberMark(),'warning'),'A pending session row has the warning color.');
+  const weight=getComputedStyle(memberMark()).fontWeight;
+  const openRuns=runs, openReceipts=receipts;
+  runs=[{...openMove,state:'failed',reason:'The account is full.'}];
+  await refreshMoves();
+  check(memberMark()?.textContent==='Not moved: The account is full.' && !memberMark().title &&
+   sameColor(memberMark(),'error') && getComputedStyle(memberMark()).fontWeight===weight,
+   'A failed session row has the error color and the same weight.');
+  runs=openRuns;receipts=openReceipts;
+  await refreshMoves();
   const asked=requests.length;
   memberMark().click();await flush();
   check(dialog.open && field('[name=target][value=claude2]').checked,'The pending text of a session opens the same choices.');
