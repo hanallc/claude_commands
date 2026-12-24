@@ -287,16 +287,18 @@ Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
 A scan of all records copies only the records that it can change.
 Send includes all changes in each full write of `keys.json`.
-With `APPEND_KEY_CHANGES` off, Send always writes the full file.
-With this option on, Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.
-Send appends one line under the shared lock.
+Send writes the full file when the base is smaller than `LARGE_KEY_FILE`.
+For a base at or above `LARGE_KEY_FILE`, Send appends one line to `keys.changes` under the shared lock.
+This rule also applies after a full read and when a delivery mark changes.
 Each line contains all edits from one write. A null value removes a key.
 Readers always apply the changes to the current base. The last edit for each key takes precedence.
 If the base changes during a read, the reader tries again up to three reads in total.
 If the base changes during all three reads, the reader takes the shared lock and reads one more time.
 Readers ignore an incomplete final line. The next writer removes that part.
 A strict reader reports damage to a complete line.
-When the changes reach the limit, Send combines both files.
+When the changes reach the limit, Send joins both files.
+The join reads the current base again, because an earlier step under the same lock can replace it.
+If that join fails after the append, Send reports a warning. The next write tries the join again.
 Each full write replaces the base before Send removes the changes. A reader can safely apply the same edits again.
 The same rules apply in `notice-recovery`.
 
@@ -304,6 +306,7 @@ Send uses the caller’s clock to check for old event keys.
 The modification time of the empty file `keys.pruned` beside `keys.json` records the last check.
 Send checks when this file is missing, its time is at least 24 hours old or its time is in the future.
 Send converts large files with the old layout even when the check is not due.
+If Send cannot read the time of `keys.pruned` for another reason, it skips the check and the conversion.
 Only keys with the prefixes `worker-completion:`, `producer-batch:`, `detached-run:` and `switched-input:` can expire.
 Send requires at least one time in `last`. Every time must have a time zone and exceed seven days in age.
 Send permits `pending` only when it contains an empty object. It keeps even resolved entries in `pending`.

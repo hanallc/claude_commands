@@ -206,10 +206,15 @@ def _logged_review_asks(log: Path) -> Generator[str]:
 KEY_HEADER = b"{\n\t\n"
 KEY_FOOTER = b"\n}\n"
 LARGE_KEY_FILE = 1024 * 1024
-APPEND_KEY_CHANGES = False
 KEY_RETENTION = timedelta(days=7)
 EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:", "switched-input:")
 FINISHED_FIELDS = frozenset(("last", "pending", "once_accepted", "once_confirmed"))
+# Match a JSON key at the start of a line, including escaped quotes.
+KEY_PREFIX = re.compile(rb'\n"[^"\\]*(?:\\.[^"\\]*)*":')
+
+
+def _key_prefix(key: str) -> bytes:
+    return b"\n" + json.dumps(key).encode("ascii") + b":"
 
 
 def _key_line(key: str, value: object) -> bytes:
@@ -239,22 +244,18 @@ class MessageKeyRecords(MutableMapping[str, object]):
     def __init__(self, text: bytes, changes: dict[str, object]) -> None:
         self.text: bytes = text
         self.changes: dict[str, object] = changes
-        self.spans: dict[str, tuple[int, int]] = {}
         self.before: dict[str, object] = {}
         self.loaded: dict[str, object] = {}
 
     def _locate(self, key: str) -> None:
         if key in self.before:
             return
-        if key in self.changes:
-            value = self.changes[key]
-        else:
-            prefix = b"\n" + json.dumps(key).encode("ascii") + b":"
+        value = self.changes.get(key)
+        if key not in self.changes:
+            prefix = _key_prefix(key)
             start = self.text.find(prefix)
-            value = None
             if start >= 0:
                 end = self.text.index(b"\n", start + 1)
-                self.spans[key] = (start + 1, end + 1)
                 value = cast(object, json.loads(self.text[start + len(prefix):end].removesuffix(b",")))
         self.before[key] = value
         if value is not None:
@@ -290,63 +291,49 @@ class MessageKeyRecords(MutableMapping[str, object]):
     def __len__(self) -> int:
         return sum(1 for _ in self)
 
-    def _render_base(self) -> bytes:
-        # Each span includes the line separator. Remove the last separator only once.
-        parts: list[bytes | memoryview[int]] = [KEY_HEADER]
-        for key, value in self.loaded.items():
-            parts.extend((_key_line(key, value), b",\n"))
-        view = memoryview(self.text)
-        cursor = len(KEY_HEADER)
-        for start, end in sorted(self.spans.values()):
-            if start:
-                if cursor < start:
-                    parts.append(view[cursor:start])
-                cursor = end
-        if cursor < len(view) - len(KEY_FOOTER):
-            parts.append(view[cursor:-len(KEY_FOOTER)])
-        elif len(parts) > 1:
-            parts[-1] = parts[-1][:-2]
-        parts.append(KEY_FOOTER)
-        return b"".join(parts)
-
     def save(self, directory: Path) -> None:
         updates = {key: self.loaded.get(key) for key, old in self.before.items() if self.loaded.get(key) != old}
-        if not updates and APPEND_KEY_CHANGES:
+        if not updates:
             return
         base = directory / "keys.json"
         path = directory / "keys.changes"
-        # A stop after the rename can leave both files. They must agree on the last edit.
-        pending = APPEND_KEY_CHANGES or path.exists()
-        if not pending and self.text and not self.changes:
-            write_bytes_atomic(base, self._render_base())
-            self.before.update(deepcopy(updates))
-            return
-        size = _append_changes(path, updates) if pending and updates else 0
-        if not APPEND_KEY_CHANGES or size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
-            text = base.read_bytes()
-            changes = _read_changes(path) if pending else updates
-            if text.startswith(KEY_HEADER) and text.endswith(KEY_FOOTER):
-                data = _joined_keys(text, changes)
-                write_bytes_atomic(base, data)
-            else:
-                records = cast(dict[str, object], json.loads(text))
-                _apply_changes(records, changes)
-                write_text_atomic(base, json.dumps(records, separators=(",", ":")) + "\n")
-            if pending:
-                _remove_changes(path)
+        size = _append_changes(path, updates)
         self.before.update(deepcopy(updates))
+        try:
+            if size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
+                # Another write under this lock can replace the base after our read.
+                write_bytes_atomic(base, _joined_keys(base.read_bytes(), _read_changes(path)))
+                _remove_changes(path)
+        except (OSError, ValueError) as error:
+            print(f"Send saved the changes but could not join {path}: {error}", file=sys.stderr)
 
 
 def _joined_keys(text: bytes, changes: dict[str, object]) -> bytes:
-    """Decode only the key on each line. Copy unchanged records intact."""
-    decoder = json.JSONDecoder()
-    rows = [_key_line(key, value) for key, value in changes.items() if value is not None]
-    for line in text[len(KEY_HEADER):-len(KEY_FOOTER)].split(b",\n"):
-        if line:
-            key, _ = cast(tuple[str, int], decoder.raw_decode(line.decode("ascii")))
-            if key not in changes:
-                rows.append(line)
-    return KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
+    """Replace the changed lines. Copy each range of unchanged lines once."""
+    if not (text.startswith(KEY_HEADER) and text.endswith(KEY_FOOTER)):
+        records = cast(dict[str, object], json.loads(text))
+        _apply_changes(records, changes)
+        return KEY_HEADER + b",\n".join(_key_line(key, value) for key, value in records.items()) + KEY_FOOTER
+    parts: list[bytes | memoryview[int]] = [KEY_HEADER]
+    for key, value in changes.items():
+        if value is not None:
+            parts.extend((_key_line(key, value), b",\n"))
+    prefixes = {_key_prefix(key) for key in changes}
+    view = memoryview(text)
+    cursor = len(KEY_HEADER)
+    for match in KEY_PREFIX.finditer(text):
+        if match[0] in prefixes:
+            start = match.start() + 1
+            if cursor < start:
+                parts.append(view[cursor:start])
+            cursor = text.index(b"\n", start) + 1
+    if cursor < len(view) - len(KEY_FOOTER):
+        parts.append(view[cursor:-len(KEY_FOOTER)])
+    elif len(parts) > 1:
+        # Each earlier part ends with a comma and a new line.
+        parts[-1] = parts[-1][:-2]
+    parts.append(KEY_FOOTER)
+    return b"".join(parts)
 
 
 def _apply_changes(records: dict[str, object], changes: dict[str, object]) -> None:
