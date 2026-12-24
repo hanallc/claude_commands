@@ -8017,6 +8017,28 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         terminate.assert_called_once()
         self.assertFalse(outcome.exists())
 
+    def test_the_wait_for_the_box_keeps_no_spending_reads(self) -> None:
+        """List 2697: the waiting run kept the reads of its launch check in memory."""
+        cloud_gate.save(self.folder / 'launch.json', {'instance': 'i-attempt', 'region': 'fixture-region',
+                                                       'arguments': {'InstanceType': 'm7a.8xlarge'}})
+        self.record_running_gate('attempt', 'm7a.8xlarge', 'fixture-region')
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now,
+            pause=mock.Mock(side_effect=KeyboardInterrupt('stop poll')))
+        launch_reads = ledger._gate_spending_cache  # pyright: ignore[reportPrivateUsage]
+        observed: list[tuple[bool, int]] = []
+
+        def observe(*_: object) -> None:
+            kept = ledger._gate_spending_cache is launch_reads  # pyright: ignore[reportPrivateUsage]
+            observed.append((kept, release.call_count))
+
+        with (mock.patch.object(cloud_gate, 'release_free_memory') as release,
+              mock.patch.object(worker, 'observe_box', side_effect=observe),
+              mock.patch.object(worker, 'terminate', side_effect=ledger.LedgerUnavailable('ledger failed')),
+              self.assertRaisesRegex(KeyboardInterrupt, 'stop poll')):
+            _ = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual(observed, [(False, 1)])
+
     def test_poll_interrupt_survives_ledger_failure(self) -> None:
         self.check_cancelled_poll(self.request, ledger.LedgerUnavailable('ledger failed'))
 

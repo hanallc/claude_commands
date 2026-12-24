@@ -138,7 +138,12 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                         "session", "pane", "socket", "pid", "worktree", "unit_type", "launched_at"])
                 return True
 
+            timers = case.root / "notifier"
+            timer = timers / f"showrunner-{case.parent.id}" / "conf"
+            timer.parent.mkdir(parents=True)
+            write_text_atomic(timer, f"TARGET=session:{case.parent.id}\n")
             with (mock.patch.object(unit_lookup, "labeled_session", return_value=pane),
+                  mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", timers),
                   mock.patch.object(production_lifecycle, "require_new_document"),
                   mock.patch.object(add_showrunner, "checked"),
                   mock.patch.object(promote_showrunner, "stop", side_effect=stop_promotion),

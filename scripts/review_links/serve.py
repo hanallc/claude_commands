@@ -1893,6 +1893,8 @@ def inherited_listener(address: tuple[str, int]) -> socket.socket | None:
 
 def restart(server: ReviewLinksServer) -> None:
     """Run the changed code in this process and keep the listening socket open, so no request is refused."""
+    for line in full_cleanup.PAGE_SERVER.short_lines():
+        journal_line(line)
     descriptor = server.socket.fileno()
     os.set_inheritable(descriptor, True)
     os.execve(sys.executable, sys.orig_argv, os.environ | {LISTEN_FD: str(descriptor)})
@@ -5511,7 +5513,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(403, {"reason": "Queue moves require the operator's Tailscale account."})
             return
         server = cast(ReviewLinksServer, self.server)
-        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight})
+        seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
+        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight, "undo_seconds": seconds})
 
     def queue_move_post(self, query: str) -> None:
         settings = conf.read_or_repository("build_queue")

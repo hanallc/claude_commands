@@ -3274,6 +3274,8 @@ LINT_FIX_INCOMPLETE=0
 # The machine where a held clippy failed; only a pass there clears the failure.
 LINT_HELD_CLIPPY_TARGET=""
 LINT_USED_REMOTE_MEND=0
+# The remote target where the last clippy judgment passed; empty for natedev.
+LINT_CLIPPY_HOST=""
 LINT_USED_DUAL_JUDGMENT=0
 LINT_NATEDEV_FOLLOWUP_STATUS=0
 PLACEMENT_FAILED=0
@@ -4075,6 +4077,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ( "$result_word" == passed || "$result_word" == failed ) ]]; then
         LINT_USED_REMOTE_MEND=1
     fi
+    if [[ "$CMD" == lint && "${HANA_GPU_LOCAL_LINT:-0}" == 0 && "$MAC_VERB" == clippy && "$result_word" == passed ]]; then
+        LINT_CLIPPY_HOST=$selected_target
+    fi
     BUILDLOG_MAC="$result_word"
     BUILDLOG_MAC_REASON="$result_reason"
     BUILDLOG_MAC_S="$result_seconds"
@@ -4141,7 +4146,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 return 0
             fi
             if [[ "$selected_is_mac" == 0 ]]; then
-                record_mac_pass "$MAC_LOG_FILE" "$result_seconds"
+                record_remote_pass "$MAC_LOG_FILE" "$result_seconds" "$selected_target"
                 echo "verify.sh: PASS on $selected_target (Linux)."
                 note_event ran "${SECONDS}" 0 "" 0 0
                 finish_hana_gpu_cost
@@ -4160,7 +4165,7 @@ finish_mac_pass() {
     else
         BUILDLOG_MAC=passed_full
     fi
-    record_mac_pass "$1" "$2"
+    record_remote_pass "$1" "$2" mac
     echo "verify.sh: PASS on the Mac (macOS), so nothing ran on natedev."
     note_event ran "${SECONDS}" 0 "" 0 0
     exit 0
@@ -4444,6 +4449,7 @@ route_compiling_step() {
         shift || true
         if [[ "$MAC_VERB" == mend && "${LINT_MAC_FIX:-0}" == 1 ]]; then MAC_VERB=mend-fix
         elif [[ "$MAC_VERB" == mend ]]; then MAC_VERB=mend-check; fi
+        if [[ "$MAC_VERB" == clippy ]]; then LINT_CLIPPY_HOST=""; fi
         if [[ "$command" != cargo || ( "$MAC_VERB" != check && "$MAC_VERB" != doc && "$MAC_VERB" != clippy && "$MAC_VERB" != mend-check && "$MAC_VERB" != mend-fix && "$MAC_VERB" != build && "$MAC_VERB" != nextest ) ]]; then
             build_check_stop 2 'cannot route this compiling step to the Mac'
             return 2
@@ -5742,8 +5748,8 @@ cache_lookup() {
             esac
         done <<< "$record_text"
         if [[ "$kind" == pass ]]; then
-            # Pass records must match the requested host.
-            if [[ ( ( "$LOCAL_ONLY" == 1 || -n "${LOCAL_FACT:-}" ) && "$host" == mac ) || ( "$MAC_ONLY" == 1 && "$host" != mac ) ]]; then
+            # Pass records must match the requested host. A natedev record has no host line.
+            if [[ ( ( "$LOCAL_ONLY" == 1 || -n "${LOCAL_FACT:-}" ) && -n "$host" ) || ( "$MAC_ONLY" == 1 && "$host" != mac ) ]]; then
                 continue
             fi
             outcome=reused word=PASS
@@ -5796,9 +5802,11 @@ build_seconds() {
 # Records a pass, or a lint failure, under the tree its verdict was judged on
 # (VERDICT_KEY; lint's rewrites are part of it), before the token is released
 # so a peer queued on the same call finds it. A record replaces the other kind
-# on the same tree. A third word `mac` marks a pass the Mac ran (`host=mac`),
-# which a natedev-pinned call does not reuse. Fails when there is nothing to record,
-# or when the tree has changed since that verdict.
+# on the same tree. The third word names the remote target of a test pass, or of
+# the clippy judgment of a lint pass (`host=<target>`). A natedev-pinned call
+# reuses no remote pass. A Mac test call reuses only a Mac pass; a Mac lint call
+# reuses no record. Fails when there is nothing to record, or when the tree has
+# changed since that verdict.
 # The time in the user's zone setting, with its label; UTC (labeled) when the setting cannot be read.
 user_clock() {
     TZ="$("$PY" -S "$(dirname "${VERIFY_ENTRY_SCRIPT:-${BASH_SOURCE[0]}}")/../lib/user_zone.py" 2>/dev/null)" date '+%Y-%m-%d %H:%M:%S %Z'
@@ -5833,39 +5841,41 @@ cache_record() {
         verb="failed with status ${EXIT_STATUS}" other=pass
     elif [[ "${host}" == mac ]]; then
         verb="passed on the Mac"
+    elif [[ -n "${host}" ]]; then
+        verb="passed on ${host}"
     fi
     mv -f "${RUN_LOG}" "${CACHE_DIR}/${key}.log"
     {
         printf '`verify.sh %s` %s %s, run by %s\nsaved_s=%d\nstatus=%d\n' \
             "$CMD${VERIFY_PACKAGE:+ $VERIFY_PACKAGE}${COMMAND_ARGS[*]:+ ${COMMAND_ARGS[*]}}" "${verb}" "$(user_clock)" \
             "${UNIT_TEAM_ROLE:-the unit director}" "${repeat}" "${EXIT_STATUS}"
-        if [[ "${host}" == mac ]]; then
-            printf 'host=mac\n'
+        if [[ -n "${host}" ]]; then
+            printf 'host=%s\n' "${host}"
         fi
     } > "${CACHE_DIR}/${key}.${kind}.tmp"
     mv -f "${CACHE_DIR}/${key}.${kind}.tmp" "${CACHE_DIR}/${key}.${kind}"
     rm -f "${CACHE_DIR}/${key}.${other}"
 }
 
-# Records a Mac pass, whose output is in the file $1, as this call's pass
-# record. The tree is read before the Mac run (VERDICT_KEY) and again now, so
-# an edit made while the Mac ran leaves nothing recorded. $2 is the Mac's
-# seconds, what a reuse saves.
-record_mac_pass() {
-    local log=$1 mac_seconds=${2%%.*}
+# Records a pass on the remote target $3, whose output is in the file $1, as this
+# call's pass record. The tree is read before the remote run (VERDICT_KEY) and
+# again now, so an edit made during that run leaves nothing recorded. $2 is the
+# run's seconds, what a reuse saves.
+record_remote_pass() {
+    local log=$1 remote_seconds=${2%%.*} target=$3
     if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
     if [[ -z "${CACHE_DIR}" ]] || ! mkdir -p "${CACHE_DIR}"; then
         rm -f "$log" "${RUN_LOG}"
         RUN_LOG=""
         return 0
     fi
-    # A natedev log from before the Mac took the call has nothing to keep.
+    # A natedev log from before the remote target took the call has nothing to keep.
     if [[ -n "${RUN_LOG}" && "${RUN_LOG}" != "$log" ]]; then
         rm -f "${RUN_LOG}"
     fi
     RUN_LOG="$log"
     EXIT_STATUS=0
-    if ! cache_record pass "${mac_seconds:-0}" mac; then
+    if ! cache_record pass "${remote_seconds:-0}" "$target"; then
         rm -f "$log"
     fi
     RUN_LOG=""
@@ -5887,7 +5897,7 @@ lint_failure_is_the_tree() {
 # Logs the finished run and records a pass or a lint failure. Runs once:
 # INT/TERM and then EXIT both reach it.
 finish_run() {
-    local status=$1 outcome=failed wall build repeat kind="" code="${EXIT_STATUS}"
+    local status=$1 outcome=failed wall build repeat kind="" host="" code="${EXIT_STATUS}"
     [[ -n "${RUN_LOG}" ]] || return 0
     # Admission only prepares a request. It supplies no test result.
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
@@ -5902,13 +5912,13 @@ finish_run() {
         repeat=0
     fi
     case "${status}" in
-        completed) outcome=ran kind=pass ;;
+        completed) outcome=ran kind=pass host=${LINT_CLIPPY_HOST:-} ;;
         interrupted) outcome=interrupted ;;
         cancelled) outcome=cancelled ;;
         error) lint_failure_is_the_tree && kind=fail ;;
     esac
     note_event "${outcome}" "${RUN_STARTED}" "${wall}" "${build:-0}" 0 "${code}"
-    if [[ -z "${kind}" || -z "${CACHE_DIR}" ]] || ! cache_record "${kind}" "${repeat}"; then
+    if [[ -z "${kind}" || -z "${CACHE_DIR}" ]] || ! cache_record "${kind}" "${repeat}" "${host}"; then
         rm -f "${RUN_LOG}"
     fi
     RUN_LOG=""

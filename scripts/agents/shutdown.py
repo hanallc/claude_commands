@@ -63,9 +63,8 @@ def _release_live_director(row: staff.StaffRow) -> int:
 
     result = send.recover_director_groups(row)
     send.report_group_wait(f"director group for {row.id}", result)
-    if isinstance(result, send.DirectorBatchLockBusy):
-        return 1
-    if result.outcome not in ("sent", "queued", "kept", "skipped"):
+    # A busy lock is a normal wait. The report above starts and ends it in the journal.
+    if not isinstance(result, send.DirectorBatchLockBusy) and result.outcome not in ("sent", "queued", "kept", "skipped"):
         raise OSError(result.detail)
     return 0
 
@@ -1001,7 +1000,8 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
                 if isinstance(pause, staff.Paused):
                     takeover_pending = base_kind(row.kind) in ("unit", "showrunner") and isinstance(
                         stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)
-                    if takeover_pending or not _paused_resume_needs_message(row):
+                    if (takeover_pending or stop_resume.has_open_live_switch(row)
+                            or not _paused_resume_needs_message(row)):
                         result = stop_resume.resume(str(row.id), why=why, to=target, keep_workers=pause.keep_workers)
                         code = max(code, _result_code(result))
                         if base_kind(row.kind) in ("unit", "showrunner") or not isinstance(result, stop_resume.ClaudeUp):
@@ -1123,9 +1123,9 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = model_command.add_argument("role", metavar="ROLE")
     _ = model_command.add_argument("model", metavar="MODEL", nargs="?", default="")
     _ = model_command.add_argument("effort", metavar="EFFORT", nargs="?", default="")
-    _ = model_command.add_argument("--member", default="", help="Select a test role or a named test profile for design or review.")
+    _ = model_command.add_argument("--member", default="", help="Select a producer, showrunner, unit or worker, or a named test profile for design or review.")
     _ = model_command.add_argument("--remove-override", action="store_true", help="Remove the selected named override.")
-    _ = model_command.add_argument("--account", help="Check the selected numbered account with --dry-run.")
+    _ = model_command.add_argument("--account", help="Move --member to this numbered account, or check the account with --dry-run.")
     _ = model_command.add_argument("--request-id", default="", help="Identify the request.")
     _ = model_command.add_argument("--preview-id", default="", help="Submit or retry with the same preview ID and request ID.")
     _ = model_command.add_argument("--dry-run", action="store_true", help="Print the preview.")
@@ -1210,19 +1210,20 @@ def _parse_command(arguments: list[str]) -> CommandLine:
             cast_parser.error("A unit needs --showrunner and cannot take --job. Use " + CAST_UNIT)
     if options.command == set_model.COMMAND:
         extended_account = False
-        if options.account and options.member and (not options.model or not options.dry_run):
+        if options.account and (not options.model or not options.dry_run):
             try:
-                if options.dry_run:
+                saved_move = bool(not options.dry_run and options.preview_id and options.request_id)
+                extended_account = saved_move and moves.profile_submission_for_request(options.request_id) is not None
+                if options.member and (saved_move or options.dry_run) and not extended_account:
                     extended_account = set_model.is_account_member(options.role, options.member)
-                elif options.preview_id and options.request_id:
-                    extended_account = (moves.profile_submission_for_request(options.request_id) is not None
-                                        or set_model.is_account_member(options.role, options.member))
             except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
                 model_command.error(str(error))
         if not options.model and not options.remove_override and not extended_account:
             model_command.error("the following arguments are required: MODEL")
-        if options.account is not None and not (options.dry_run or extended_account):
-            model_command.error("--account requires --dry-run")
+        member_move = bool(options.account and options.member and options.model and not options.preview_id)
+        if options.account is not None and not (options.dry_run or extended_account or member_move):
+            model_command.error("Use --account with --dry-run, with --member and MODEL, "
+                                + "or with the --request-id and --preview-id of a saved move")
         if options.remove_override and (not options.member or options.model or options.effort or options.account):
             model_command.error("--remove-override needs --member and accepts no model, effort or account")
     return options
@@ -1727,6 +1728,9 @@ def retirement_proc_start(pid: int) -> str:
         return ""
     return stat.rsplit(")", 1)[-1].split()[19]
 
+def retirement_process_ended(pid: int) -> bool:
+    return isinstance(process_start.process_start(pid), (process_start.Gone, process_start.Zombie))
+
 def retirement_json(path: Path) -> dict[str, object]:
     try:
         value = cast(object, json.loads(path.read_text(encoding="utf-8")))
@@ -1875,6 +1879,8 @@ def retirement_stop_orphan(unit: RetiringUnit, pid: int, recorded_session_id: st
     except ProcessLookupError:
         return []
     except (OSError, ValueError, RetirementRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        if retirement_process_ended(pid):
+            return []
         return [f"{description} works inside {unit.worktree}; stop it first: {error}"]
     deadline = min(time.monotonic() + duration, operation_limit)
     def still_running() -> bool:
@@ -2046,6 +2052,8 @@ def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
         except ProcessLookupError:
             continue
         except (OSError, ValueError, RetirementRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            if retirement_process_ended(pid):
+                continue
             if tab is not None:
                 reason = tab.retained(unit.staff_member)
             else:
@@ -2575,6 +2583,10 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *,
             if unit.branch:
                 require_retirement_branch_tips(unit, checked.branch, settings=settings,
                                                origin_protected=checked.origin_protection is not None)
+                saved = worktrees.save_tips_off_main(unit.production.checkout, unit.branch,
+                                                     tuple(tip for _, tip in checked.branch.commits()), origin.push_url)
+                if saved:
+                    print(f"Saved the commits of {unit.branch} that origin main does not contain.{saved}")
             if unit.worktree.is_dir() or path in registered:
                 if isinstance(unit.staff_member.worktree, staff.RemovedWorktree):
                     raise RetirementDeferred(f"{unit.worktree}: the recorded worktree was removed")
@@ -3932,7 +3944,7 @@ def release_retirement_groups(row: staff.StaffRow) -> bool:
     return True
 
 
-def report_unowned_group(target: str, receipt: str, reason: str, record: staff.StaffSnapshot) -> None:
+def report_unowned_group(target: str, receipt: str, reason: str, saved: Path, record: staff.StaffSnapshot) -> None:
     from scripts.message import send
 
     key = f"missing-recipient:owner:director-group:{target}:{receipt}"
@@ -3940,7 +3952,7 @@ def report_unowned_group(target: str, receipt: str, reason: str, record: staff.S
         return
     reader = staff.require_duty_holder(record, staff.Duty.MESSAGE_OWNER_NOTICES)
     _ = send.queue_reader_notice(reader, record, key, target, "director group scan", reason,
-                                 "Check the saved group and restore its delivery route.")
+                                 f"Check the saved group in {saved} and restore its delivery route.")
     print(f"director group scan: {target}: {reason}", file=sys.stderr, flush=True)
 
 
@@ -3983,7 +3995,7 @@ def report_unowned_session(session: str, record: staff.StaffSnapshot) -> int:
         return 0
     first = saved[0]
     report_unowned_group(f"session:{session}", first.message_id or str(first.sent),
-                         "No current director owns this group.", record)
+                         "No current director owns this group.", key.state_path, record)
     return 1
 
 
@@ -3997,8 +4009,9 @@ def report_missing_journal(identity: staff.StaffId, record: staff.StaffSnapshot)
         pending |= report_unowned_session(session, record)
     mailbox = send.retired_director_mailbox(identity)
     if mailbox:
-        report_unowned_group(send.staff_queue_key(identity), mailbox[0][0],
-                             "The director's retirement journal is unavailable.", record)
+        target = send.staff_queue_key(identity)
+        report_unowned_group(target, mailbox[0][0], "The director's retirement journal is unavailable.",
+                             send.queue_path(target), record)
         return 1
     return pending
 
@@ -4028,13 +4041,14 @@ def scan_director_group_recovery() -> int:
                 row = record.by_current_session(session)
                 if row is not None and row.kind in ("unit", "showrunner"):
                     owners.add(row.id)
-                elif row is None:
-                    try:
-                        with send.recipient_release_budget(deadline):
-                            if report_unowned_session(session, record):
-                                failed = True
-                    except RETIREMENT_IO_ERRORS as error:
-                        report(f"{session}: {error}")
+                    continue
+                try:
+                    with send.recipient_release_budget(deadline):
+                        if report_unowned_session(session, record):
+                            failed = True
+                except Exception as error:
+                    # One bad notice must not stop the scan for the other directors.
+                    report(f"{session}: {error}")
             else:
                 owners.add(owner)
         for folder, pattern, prefix in ((retirement_journal_folder(), "*.json", ""),

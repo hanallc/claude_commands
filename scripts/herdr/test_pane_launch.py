@@ -13,7 +13,7 @@ from typing import Literal, override, cast
 from unittest.mock import patch
 
 
-from scripts.herdr import pane_launch, herdr_types
+from scripts.herdr import launch_records, pane_launch, herdr_types
 from scripts.production import session_labels, staff
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.lib import atomic_file, legacy_identity, models_registry
@@ -26,6 +26,23 @@ from scripts.worktree import worktree_records
 
 
 class LaunchEnvironmentTests(unittest.TestCase):
+    def test_a_saved_launch_names_its_program_without_the_staff_record(self) -> None:
+        saved: pane_launch.StaffPaneLaunch = {
+            "staff_id": "fixture-member", "pane_id": "w1:p1", "model": "", "remote_control": False, "environment": {},
+            "flags_read": True, "written_at": "2026-11-11T00:00:00+00:00"}
+        native: pane_launch.NativePaneLaunch = {
+            "session_id": "fixture-session", "name": "fixture", "cwd": "/fixture", "kind": "codex", "pane_id": "w1:p1",
+            "model": "", "remote_control": False, "environment": {}, "flags_read": True,
+            "written_at": "2026-11-11T00:00:00+00:00"}
+        cases: tuple[tuple[str, pane_launch.PaneLaunch, str], ...] = (
+            ("staff Claude", saved, "claude"),
+            ("staff Codex", {**saved, "codex_policy": []}, "codex"),
+            ("named Codex without a policy", native, "codex"),
+        )
+        for case, entry, program in cases:
+            with self.subTest(case=case):
+                self.assertEqual(launch_records.launched_kind(entry), program)
+
     proc: Path = Path()
 
     @override
