@@ -1885,6 +1885,8 @@ It checks the screen for a permission prompt and uses the same notice delay and 
 For a child showrunner, it sends the prompt notice to the parent and assigns the RCA case to the parent production.
 For a top-level showrunner, it skips the parent notice and opens the RCA case for its own production after the phone alert.
 The phone alert names the blocked showrunner.
+A prompt notice shows the waiting command up to its first secret value.
+For a `REPL` or `Poll` call, the command comes from the screen. If the screen shows none, the notice shows the script description.
 Showrunner RCA cases group by staff ID and commands.
 New prompt alerts use a key that includes the staff ID and host name.
 The watcher sends and retires an older prompt's alert under its saved key.
