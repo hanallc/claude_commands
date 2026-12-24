@@ -132,7 +132,7 @@ const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
 // nate, 12-01 (List 1076): the Pid column is removed; the Kill tip names the pid.
-const runningHeaders = ['Stage','Done','Dur','Step','Machine','Machine','Cost','vCPU','CPU'];
+const runningHeaders = ['Stage','Done','Dur','Step','Machine','Region','Machine','Cost','vCPU','CPU'];
 const queuedHeaders = ['#','Done','Waiting','Step','Machine'];
 // The Machine header shows an icon; its name is the aria-label.
 const headerName = "cell => cell.getAttribute('aria-label') || cell.textContent";
@@ -732,9 +732,13 @@ function capProofTools() {
   };
   const equalParts = (first, second) => first.length === second.length &&
     first.every(([top, bottom], index) => near(top, second[index][0]) && near(bottom, second[index][1]));
-  const a = {...latest, waiters:latest.waiters.map((waiter, index) =>
-    index ? waiter : {...waiter, order_note:'', reason:''})};
+  const gib = 1024**3;
+  // Start with room for the cap to move beside the wider table.
+  const a = {...latest, cap:latest.cap - 4, room:latest.room - 4,
+    ram:{...latest.ram, cap_bytes:latest.ram.cap_bytes - 4*gib, room_bytes:latest.ram.room_bytes - 4*gib},
+    waiters:latest.waiters.map((waiter, index) => index ? waiter : {...waiter, order_note:'', reason:''})};
   render(a);
+  stopCapMotion();
   const style = document.createElement('style');
   const headingLeft = cap().getBoundingClientRect().left - cap().parentElement.getBoundingClientRect().left;
   const waitTip = 'wait:' + a.waiters[0].key;
@@ -744,7 +748,6 @@ function capProofTools() {
     + ' width: 24px; max-width: none; line-height: 8px; left: ' + (headingLeft - 12) + 'px; }';
   document.head.append(style);
   fitLabels();
-  const gib = 1024**3;
   const b = {...a, cap:a.cap + 8, read_at:a.read_at + 1, room:a.room + 8,
     ram:{...a.ram, cap_bytes:a.ram.cap_bytes + 8*gib, room_bytes:a.ram.room_bytes + 8*gib},
     waiters:[{...a.waiters[0], order_note:'Waiting for the next step'}, ...a.waiters.slice(1)]};
@@ -3881,7 +3884,8 @@ try {
           checkButtonEdges(scroll.after, 'After scrolling at 600 px');
           assert.ok(Math.abs(scroll.before.machine - scroll.after.machine - scroll.distance) <= 1);
 
-          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1200,deviceScaleFactor:1,mobile:false});
+          // The table moves with the cap only when the walk has space beside the table.
+          await call('Emulation.setDeviceMetricsOverride', {width:1800,height:1200,deviceScaleFactor:1,mobile:false});
           await call('Emulation.setEmulatedMedia', {features:[
             {name:'prefers-color-scheme',value:'dark'}, {name:'prefers-reduced-motion',value:'no-preference'},
           ]});
@@ -5898,7 +5902,11 @@ try {
                 observer.observe(cell,{childList:true,subtree:true,characterData:true});
               });
               const cases={};
-              const result=(name,key)=>{cases[name]=[status.dataset.state,...pair(key)];};
+              const regions={};
+              const result=(name,key)=>{
+                cases[name]=[status.dataset.state,...pair(key)];
+                regions[name]=costCell(key).parentElement.querySelector('.machine-region').textContent;
+              };
               const afterCostTick=(name,key)=>{
                 refreshRunningCosts();
                 result(name,key);
@@ -5973,7 +5981,7 @@ try {
                   priceLines:costFields.filter(([label])=>label==='Spot price').length};
                 const columns={tokens,costHover,reportResult,
                   headers:[iconHeader.querySelector('svg')!==null,
-                    iconHeader.nextElementSibling.textContent,iconHeader.nextElementSibling.nextElementSibling.textContent],
+                    ...[...iconHeader.parentElement.children].slice(5,8).map(cell=>cell.textContent)],
                   tokenColumns:table.querySelectorAll('th.tokens,td.tokens').length,
                   machine:rows[0].querySelector('.machine-label').textContent,
                   localCost:costCell('cost-local').textContent,
@@ -6094,7 +6102,7 @@ try {
                 await read(move);
                 if(!beginQueueDrag(members[1].row_id,null)) throw new Error('The Cost move did not start.');
                 try {
-                  await read(updateRow(priced(move,'1.20'),{machine_name:'c7a.12xlarge',
+                  await read(updateRow(priced(move,'1.20'),{machine_name:'c7a.12xlarge',aws_region:'us-east-2',
                     launch:{launch_id:'move-replacement',elapsed_seconds:900}}));
                   result('Live replacement during a move');
                   previewQueueMove(queueDrag.items[0]);
@@ -6130,7 +6138,7 @@ try {
                 result('cost rounds to three decimals','cost-precision');
                 result('cost rounds up at the midpoint','cost-rounding');
                 const box=${comparisonImages} ? document.querySelector('.walk-table').getBoundingClientRect() : null;
-                return {...columns,cases,initial,afterTick,afterClockChange,feedReads:tickFeedReads,lateRate,untimed,
+                return {...columns,cases,regions,initial,afterTick,afterClockChange,feedReads:tickFeedReads,lateRate,untimed,
                   clip:box ? {x:Math.floor(box.left)-4,y:Math.floor(box.top+scrollY)-4,
                     width:Math.ceil(box.width)+8,height:Math.ceil(box.height)+8,scale:1} : undefined};
               } finally {
@@ -6144,7 +6152,7 @@ try {
                 queueAccess=accessBefore;
               }
             })()`);
-            assert.deepEqual(runColumns.headers,[true,'Machine','Cost']);
+            assert.deepEqual(runColumns.headers,[true,'Region','Machine','Cost']);
             assert.equal(runColumns.tokenColumns,0);
             assert.deepEqual(runColumns.tokens,['6','—']);
             assert.deepEqual(runColumns.costHover,{ownTip:false,key:'row:cost-aws',
@@ -6183,6 +6191,15 @@ try {
               ['cost rounds to three decimals','Live','c7a.4xlarge','$0.032'],
               ['cost rounds up at the midpoint','Live','c7a.4xlarge','$0.060'],
             ]) assert.deepEqual(runColumns.cases[name],[state,machine,cost],name);
+            for (const [name,region] of [
+              ['Late replacement without a price','eu-south-2'],
+              ['Late replacement','eu-south-2'],
+              ['first row while Late','eu-west-1'],
+              ['Live replacement at the same read_at','eu-west-1'],
+              ['Live replacement during a move','us-east-2'],
+              ['old queue preview','us-east-2'],
+              ['finished run after a preview redraw','us-east-2'],
+            ]) assert.equal(runColumns.regions[name],region,name);
             assert.equal(runColumns.lateRate,'$0.30 / hr');
             assert.deepEqual(runColumns.lateReplacementAws,['eu-south-2','$0.30 / hr']);
             assert.equal(runColumns.untimed,'$0.60 / hr');

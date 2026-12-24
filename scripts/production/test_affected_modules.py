@@ -26,7 +26,7 @@ from weakref import ref
 
 from scripts.buildlog import index as buildlog_index
 from scripts.lib import conf, conf_reads
-from scripts.lib.python_startup.sitecustomize import TEST_STARTUP_FILES
+from scripts.lib.python_startup.sitecustomize import TEST_RUNNER_FILES, TEST_STARTUP_FILES
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
 from scripts.production import source_facts
@@ -430,6 +430,25 @@ class AffectedModulesTests(unittest.TestCase):
         self.write("scripts/component/subject.py", "VALUE = 2\n")
         _ = self.commit()
         self.assertCountEqual([m.name for m in self.selection().modules], ["test_dynamic.py", "test_real.py"])
+
+    def test_each_test_runner_file_selects_all_modules_and_another_file_does_not(self) -> None:
+        other = "scripts/component/subject.py"
+        for path in (*TEST_RUNNER_FILES, other):
+            self.write(path, "VALUE=1\n")
+        self.add_test("checks/test_first.py", "VALUE = 1\n")
+        self.add_test("checks/test_second.py", "VALUE = 1\n")
+        self.certify()
+        for path in (*TEST_RUNNER_FILES, other):
+            with self.subTest(path=path):
+                expected = () if path == other else tuple(self.modules)
+                plain = affected.select_affected(self.repo, self.base, self.modules, {path})
+                explained = affected.select_affected(self.repo, self.base, self.modules, {path}, explain=True)
+                assert isinstance(plain, affected.AffectedSelection) and isinstance(explained, affected.AffectedSelection)
+                self.assertEqual((plain.modules, explained.modules), (expected, expected))
+                for row in explained.evidence:
+                    module = row.module.relative_to(self.repo).as_posix()
+                    self.assertIn(affected.SelectionMatch(affected.EvidenceKind.TEST_RUNNER_FILE, path, module, ""),
+                                  row.matches)
 
     def test_send_doubles_do_not_select_the_real_script(self) -> None:
         self.write("scripts/message/send.py", "VALUE = 1\n")
@@ -904,13 +923,13 @@ FILES = collect(Path(__file__).parent)
             "issue_score/test_experiment.py:config/issue_score.conf",
             "issue_score/test_score_issues.py:config/issue_score.conf",
             "maintenance/test_vault_commit.py:config/agent_notes.conf",
-            "review_links/test_review_link.py:scripts/lib/py",
-            "usage/test_collect.py:scripts/lib/py",
+            "review_links/test_review_link.py:scripts/lib/tool",
+            "usage/test_collect.py:scripts/lib/tool",
         ]
         data_inputs = (
             ("config/issue_score.conf", ("issue_score/test_experiment.py", "issue_score/test_score_issues.py")),
             ("config/agent_notes.conf", ("maintenance/test_vault_commit.py",)),
-            ("scripts/lib/py", ("review_links/test_review_link.py", "usage/test_collect.py")),
+            ("scripts/lib/tool", ("review_links/test_review_link.py", "usage/test_collect.py")),
             ("outside/subject.md", ("agents/test_models_conf_publish.py", "lint/test_style_review.py")),
         )
         for changed, names in data_inputs:

@@ -250,6 +250,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/buildlog/repository.py", "LINT_COPY_ALLOCATION_BYTES",
         "Set the fixed size of a lint copy allocation id.",
     ),
+    ExternalLiteral(
+        "scripts/direct/phase_reservation.py", "CHECK_REQUEST_BYTES",
+        "cargo-berth refuses a request above 16 KiB; the scopes of one check stay below that.",
+    ),
     InternalLiteral(
         "scripts/hooks/context_usage.py", "ANCESTOR_LIMIT",
         "Limit the search for the nearest Claude process to six processes.",

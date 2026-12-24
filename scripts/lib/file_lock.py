@@ -46,6 +46,18 @@ def _inherited_fds() -> dict[str, int]:
     return _inherited
 
 
+def take_inherited_fds() -> None:
+    """Read the inherited descriptors now, so that no child of this process reads them again."""
+    _ = _inherited_fds()
+    _ = os.environ.pop(HELD_FDS_ENV, None)
+
+
+def inherits(path: Path) -> bool:
+    """Return True when an inherited descriptor that nothing has adopted yet holds the lock of the path."""
+    inherited = _inherited_fds()
+    return bool(inherited) and path.exists() and device_key(path) in inherited
+
+
 def _adopted(path: Path) -> int | None:
     inherited = _inherited_fds()
     if inherited and path.exists() and (descriptor := inherited.pop(device_key(path), None)) is not None:
