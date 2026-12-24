@@ -1976,7 +1976,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 detach.assert_not_called()
                 detach.side_effect = subprocess.CalledProcessError(1, ["fixture"], stderr="fixture launch failed\nfixture detail")
                 status, content = self.post(accounts_page.PAGE_PATH, form, origin=origin)
-                self.assertEqual((status, json.loads(content)), (409, words))
+                self.assertEqual((status, json.loads(content)), (409, words | {"fault": True}))
             log_lines = [line for line in errors.getvalue().splitlines() if line.startswith("review-links: could not start")]
             self.assertEqual(log_lines, ["review-links: could not start the move retry: " + detail for detail in (
                 "Open the retry button on this console.",
@@ -3141,7 +3141,8 @@ const choose=async(group,target,when)=>{
                       redirect_stderr(StringIO()) as errors):
                     status, content = self.post(accounts_page.PAGE_PATH, "group=showrunners&clear=first")
                     # The server runs Clear one time, so its failure is final.
-                    self.assertEqual((status, json.loads(content)), (409 if expected == 503 else expected, body))
+                    final = (409, body | {"fault": True}) if expected == 503 else (expected, body)
+                    self.assertEqual((status, json.loads(content)), final)
                     clear.assert_called_once_with("showrunners")
                     if isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
                         self.assertEqual(errors.getvalue().count(f"review-links accounts POST: {result.reason}\n"), 1)
