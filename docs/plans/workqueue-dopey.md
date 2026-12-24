@@ -22,7 +22,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-dopey.md and do i
   - `scripts/production/step_events.py` — `first_step(kind) -> WorkStep | NoStep`.
   - `scripts/production/the_list.py` — `add(..., before_save=)`, `fire_scheduled`, `_fire_scheduled_item`, `_prepare_scheduled_runs`.
   - `scripts/production/list_settings.py` — `read_model(folder)`, `Model`, `Family`, `Route`, `read_routes`.
-  - `scripts/production/family_move.py`, `family_move_proof.py` — the move tool of grumpy, on `origin/grumpy-p12`. The tool is final at `b478a2bc73`. Its general form (`FamilyMove`, `FAMILY_MOVES`) is the same as at `d2a3f86c15`. Not on main yet. This unit makes the changes of `serve.py` and `review_actions.py` on `dopey-p3`, after the join of the next tip of grumpy (workqueue, Dec 22 22:14 +07).
+  - `scripts/production/family_move.py`, `family_move_proof.py` — the move tool of the record families, with its general form (`FamilyMove`, `FAMILY_MOVES`).
   - `scripts/production/change_review.py`, `old_changes.py`, `obsolete_records.py` — the change tables, their old rows and the old key map.
   - `scripts/review_links/change_page.py`, `change_browser.py` — the page and the saves of a change.
 - **Test lanes:** none. Each Python test is beside its source, as `test_<module>.py`.
@@ -41,9 +41,8 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-dopey.md and do i
   - A List stop starts only when nate is here and workqueue says so. Source: `unit-rules.md`.
   - A module that imports `staff` needs a row in `docs/as-built/staff-accessors.md`. Source: the plan of sneezy, Phase 1.
 - **Source documents:** the brief, the rules, `split.md`, `new-record-form.md` and `question-move-contract-review.md` are in `/home/natepiano/rust/hanadocs/showrunners/workqueue/`. "Plan version 7" is `/home/natepiano/rust/hanadocs/morty/work-queue-complete-plan-v7.md`.
-- **Fresh facts:** Phases 3 to 6 use code of other units that is not on main. Before the dispatch of each of these phases, merge main and run `/plan:to_phased_plan` on this file. That run corrects the file facts.
-- **Parallel work:** Phases 1 and 2 share no file and run beside each other. Phase 5 can run beside Phases 3 and 4. A parallel branch does not change this plan.
-- **Merges:** Phase 1 alone. Phase 7 alone, before the stop of the investigations (Dec 24 09:00 +07). Phases 3 and 4 together, after the release of the proposals and efficiency moves (step 14E). Phase 5 alone, after steps 23B and 25. Phase 6 alone.
+- **Fresh facts:** Phase 8 uses code of other units that is not on main. Before its dispatch, merge main and check its file facts.
+- **Merges:** Phases 1 to 7 are on main. Phase 8 goes alone, before the cutover.
 - **Operations (no code, not phases):**
   1. The List stop of the changes, planned for Dec 25 09:00 +07.
   2. Step 37: at the cutover, start the scan. Record each daily result, each Bug and the end.
@@ -74,116 +73,64 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-dopey.md and do i
 
 **Ruled out:** a rule that reads the title or other text of an item (nate, Dec 5).
 
-### Phase 2 — The move contract of the changes (step 14F, contract)  · status: todo
+### Phase 2 — The move contract of the changes (step 14F, contract)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
-
-**Goal:** simone can check one document that says how each old change moves to its item. It is with workqueue before Dec 25 03:00 +07.
-
-**Spec:**
-
-1. Write the contract in the form of `/home/natepiano/rust/hanadocs/showrunners/sdlc-question-move-contract.md`: Source, Destination, Fields, History, Old link, Writers, Release, Way back.
-2. Take all counts from read-only reads of the live stores. Give each count its time and zone. The stop makes them again.
-3. **Source:** the rows of each `change-review - <showrunner>.md` in `/home/natepiano/rust/hanadocs/change-review`, without the `.backup-*` files, and each other store that a change writer uses. The move does not change a source. The checksum is for one row, because many changes are in one file.
-4. **Destination:** the key form is `<owner>/C<number>`. Use the map of `obsolete_records.py`. A withdrawn change opens the item in its Item column. C4136 has an empty column, and its commit `ab8b2583a7` names L5698. A withdrawn change with an empty column and no other destination shows the stored change, read only. C4129 to C4136 open L5685, L5698, L643, L5799, L3153, L643, L5821 and L5698.
-5. **Fields:** use the row "Changes" of `new-record-form.md`. The key of a new change is `change/<owner>/L<n>/<merge hash, 8 characters>`. A moved change keeps its old key. A second change on one item adds one entry to `later_reports` and one to `record_details`. Name the item field and the later writer of the merge, the check steps, the picture, the verdict, the questions, the feedback and the review log.
-6. **Writers:** list each function in `change_review.py`, `change_page.py`, `change_browser.py`, `old_changes.py`, `serve.py` and `review_actions.py` that writes a change. Give each one its result after the move.
-7. Answer findings 1 to 8, 10 and 11 of `question-move-contract-review.md`, one row for each finding.
-8. **Release and way back:** use the commands `map`, `move`, `check` and `release` of `family_move.py`. Say if the backup of the List stop holds each store that the move writes. Say what happens to a change that merges in the stop.
-9. Put each open question for simone in one list at the end.
+- `change-move-contract.md` says how each old change moves to its item: source, destination, fields, history, old link, writers, release and way back. simone approved the text and the move code.
+- A moved change keeps its key `<owner>/C<number>`. A new change has the key `change/<owner>/<item>/<merge hash, 8 characters>`.
+- The move writes nothing to a change table. The tables stay as they are and are read only after the move.
+- A Task in New with an unchecked change goes to Delivered. This is the one state change (simone, Dec 22).
 
 **Files:**
-- `/home/natepiano/rust/hanadocs/showrunners/workqueue/change-move-contract.md` — new
+- `/home/natepiano/rust/hanadocs/showrunners/workqueue/change-move-contract.md` — the contract
 
-**Workers:** 2 writers — the document is one file, so one worker writes it and one worker supplies facts.
-- `impl` — the document
-- `test` — opens as impl: the counts and the list of writers, as notes for `impl`
+**Binds later work:** the section "Times of the stop on 2026-12-25" gives the steps and times of the List stop. The proof programs are only on the local branch `dopey-proof-branch`.
 
-**State:** none
+**Gotchas:** main moves before the stop. The map and the full proof run again on the main of the stop.
 
-**Constraints from prior phases:** none
+### Phase 3 — The move tool has the changes (step 14F, move)  · status: done
 
-**Acceptance gate:** each part of the contract form has text. Each count has its command. Each writer has a file and line. Each named finding of the review has an answer. A reviewer checks each fact in the code before the document goes to workqueue.
+#### As-built
 
-### Phase 3 — The move tool has the changes (step 14F, move)  · status: todo
-
-**Depends on:** the approved text of Phase 2. Outside this plan: the general form of the move tool on `grumpy-p12`.
-The work is on branch `dopey-p3` in `/home/natepiano/worktrees/claude/dopey/p3` (workqueue, Dec 22 22:14 +07). It holds step 16 of sleepy at `0bc778df8c` and the questions tip of grumpy at `8fb2f022a9`. Join each later commit of the two units.
-
-#### Work Order
-
-**Goal:** `family_move.py` can plan, move, check and release the change records on a sealed copy.
-
-**Spec:**
-
-1. Follow the approved contract of Phase 2. Where it and this text differ, the contract is correct.
-2. Add the row `Family.CHANGES` to `FAMILY_MOVES`, with its own source identity, row checksum, history type, comparison and save. Do not add a second move path. Put the family code into the new module `change_move.py`.
-3. Keep the proof, the pictures, the check steps, the questions, the verdict and the feedback of each change, each with its time and author. When more than one change opens the same item, keep one history for each change.
-4. A reply or a verdict that only the item has stays. A conflict of two texts stops the move before the first write.
-5. The move changes no type, owner, queue place, mark or updated time of an item. It sends no message. It changes no state, with one exception of the contract (section 3): a Task in New with a change that has no verdict goes to Delivered (simone, Dec 22).
-6. Extend `family_move_proof.py` to this family: an interrupted move, the recovery, the full move, the release and each FAIL case of the check.
-7. `sweep_change_images` in `serve.py` keeps each picture that a List item names. If it cannot read a List item, it removes nothing. This merges before the move or with it (workqueue, Dec 22 22:14 +07).
-8. Do the work in two parts. Part A is the new module, its test and the map of the withdrawn changes. Part B is the row in the move tool, the proof, the old links and the picture sweep. Phase 4 has the rest of section 7 of the contract: `save_receipts.py`, `review_actions.py` and the pending and Undo rules in `serve.py`.
+- `FAMILY_MOVES[Family.CHANGES]` in `family_move.py` plans, moves, checks and releases the changes with the same commands as each other family. `change_move.py` holds the family code.
+- `change_move.read(key, path, item, members) -> ChangeHistory` reads one row with its proof, picture, check steps, questions, verdict and feedback, each with its time and author. `apply(item, history, moment) -> ListItem` adds it. Two changes on one item keep one history each.
+- `missing(item, history)` gives only the part that the item does not hold, so a second run after an interruption adds nothing twice.
+- A conflict of two texts stops the move before the first write. The move sends no message.
+- `verify` compares each moved change with its source. `verify_released` also permits later work, such as a new reply, a verdict or a transfer.
+- `obsolete_records.py` gives the item of each withdrawn change.
+- The picture sweep keeps each picture that a List item names. It removes nothing when it cannot read a List item.
 
 **Files:**
-- `scripts/production/change_move.py`, `scripts/production/test_change_move.py` — new: the family
-- `scripts/production/family_move.py`, `scripts/production/family_move_proof.py`, `scripts/production/test_family_move.py` — the row and the proof
-- `scripts/production/obsolete_records.py`, `scripts/production/test_obsolete_records.py` — the withdrawn changes
-- `scripts/production/new_records.py` — the details of a moved change
-- `scripts/production/the_list.py` — one save function for a moved item
-- `scripts/review_links/serve.py`, `scripts/review_links/test_list_page.py` — the picture sweep (part B)
-- `scripts/review_links/family_routes.py`, `scripts/review_links/moved_saves.py`, `scripts/review_links/test_moved_saves.py` — the old links (part B)
-- `docs/as-built/review-links.md` — the sweep and the old links
-- `docs/as-built/the-list.md`, `docs/as-built/staff-accessors.md` — the behavior and the accessor row
+- `scripts/production/change_move.py` — the family
+- `scripts/production/family_move.py`, `family_move_proof.py` — the row and the proof
+- `scripts/production/obsolete_records.py`, `new_records.py` — the withdrawn changes and the details of a moved change
+- `scripts/review_links/family_routes.py`, `moved_saves.py`, `serve.py` — the old links and the picture sweep
 
-**Workers:** 2 writers — split by file group.
-- `impl` — part A: `change_move.py`, `obsolete_records.py`, `new_records.py`, `the_list.py` and the documents. Part B: `family_move.py` and `family_move_proof.py`
-- `test` — opens as impl. Part A: `test_change_move.py` and `test_obsolete_records.py`. Part B: `serve.py`, its test and `test_family_move.py`
+**Binds later work:** the List stop of the changes uses `map`, `move`, `check` and `release`. The route of the changes stays at `source` until then.
 
-**State:** `family-moves/changes.json`, the item history, `.routes.json`
+**Ruled out:** a second move path for this family.
 
-**Constraints from prior phases:** the contract gives the counts, the fields and the destination of each group. This unit makes the changes in the files of grumpy, after the join of the next tip of grumpy. grumpy does not make them (workqueue, Dec 22 22:14 +07).
+### Phase 4 — Each change writer follows the route (step 14F, writers)  · status: done
 
-**Acceptance gate:** the proof exits 0 on a fresh sealed copy, with an interrupted move and a restore. C4129 to C4136 open the items of the contract. The changed test files pass.
+#### As-built
 
-### Phase 4 — Each change writer follows the route (step 14F, writers)  · status: todo
-
-**Depends on:** Phase 3. Outside this plan: the commit of sleepy that makes a new change as a List item (step 16).
-
-#### Work Order
-
-**Goal:** with the route at `moved`, each action on a change writes to its item, and Studio does each action. With the route at `source`, nothing changes.
-
-**Spec:**
-
-1. Follow the list of writers in the contract. Test each writer with the route at `moved`: it writes to the item, or it finds no open change. No old row changes.
-2. Take the commit of sleepy into this branch. Do not write a second creation of a change.
-3. Studio does each action of function 12 of the List 2287 table (`/home/natepiano/.local/share/review-links/89b17b/plan.md`).
-4. An old form of a moved change keeps the words of nate through `moved_saves.py`. Do not add a second save.
-5. The request IDs, submission names, attempts, delivery keys and results stay the same. The receipts read the moved item.
-6. Make the changes of `serve.py` and `review_actions.py` on this branch, after the join of the next tip of grumpy (workqueue, Dec 22 22:14 +07).
-7. `feedback_ids` in the details of a change names each feedback entry (Phase 3 writes the 31 old ones). The code that shows or counts a question of a moved change reads it, and a new feedback entry adds its ID. No reader looks in the log for the kind (workqueue, Dec 22 23:03 +07).
+- With the changes route at `moved`, each writer of a change writes to its item through `item_changes.py`, and no old row changes. With the route at `source`, each writer works as before.
+- `item_changes.moved() -> bool` reads the route. `edit_change(path, row, edit)` changes one item under the List lock. `cells(item, key)` gives the row of a change from its item. `transfer(path, row, destination)` moves the report, details, link, events and exchanges together.
+- `item_changes.session` and `press` give one read of the List for one page build and for one press.
+- An old form keeps the words of nate through `moved_saves.py`. A press that cannot apply gives status 409 with a reason, keeps the words and sends one notice.
+- A press applies when the only difference of its form is an empty Review log column that another save added (List 6200).
+- `feedback_ids` in the details names each feedback entry. No reader takes the kind of an entry from the log.
 
 **Files:**
-- `scripts/production/change_review.py`, `scripts/production/item_changes.py`, `scripts/production/test_change_review.py`, `scripts/production/test_item_changes.py` — the one item route of the row writers
-- `scripts/production/the_list.py`, `scripts/production/list_records.py`, `scripts/review_links/answer_sources.py`, `scripts/production/test_the_list_change_links.py` — the readers of a Change report
-- `scripts/review_links/change_page.py`, `scripts/review_links/change_browser.py`, `scripts/review_links/test_change_page.py` — the saves of the page
-- `scripts/review_links/item_links.py`, `scripts/review_links/list_page.py`, `scripts/review_links/review_items.py`, `scripts/review_links/review_page.py`, `scripts/review_links/test_list_page_changes.py` — the actions in Studio
-- `scripts/review_links/save_receipts.py`, `scripts/review_links/test_save_receipts.py` — the receipts
-- `docs/as-built/review-links.md`, `docs/as-built/the-list.md` — the behavior
+- `scripts/production/item_changes.py`, `change_review.py` — the item route of the writers
+- `scripts/production/the_list.py`, `list_records.py`, `scripts/review_links/answer_sources.py` — the readers of a Change report
+- `scripts/review_links/change_page.py`, `change_browser.py`, `review_page.py`, `review_items.py`, `list_page.py`, `item_links.py` — the pages and Studio
+- `scripts/review_links/save_receipts.py`, `moved_saves.py` — the receipts and the old forms
 
-**Workers:** 3 writers — split by the writers, the report readers and the pages. `serve.py`, `review_actions.py` and the proof come in a second part, after the join of the next tip of grumpy.
-- `impl` — `change_review.py`, `item_changes.py`, their tests and `docs/as-built/`; hub: `item_changes.py`
-- `impl4` — opens as impl: `the_list.py`, `list_records.py`, `answer_sources.py` and their tests
-- `impl3` — opens as impl: the other `review_links` files and their tests
+**Binds later work:** a page or a command reads a change through `item_changes` or the review browser, never directly from a table.
 
-**State:** the item history
-
-**Constraints from prior phases:** `FAMILY_MOVES` has the changes. The item fields of a change are those of the contract. Merge main before the gate, because other units change `list_page.py`.
-
-**Acceptance gate:** the proof of Phase 3 passes with these writers. A new change, a verdict, a question and a picture save on the sealed copy after the move. A completed request keeps its result across the move and the restore. A partial request sends only its missing message. The full test passes.
+**Gotchas:** the Changes page replies before it sends its message. A test that counts messages must wait for the end of the post.
 
 ### Phase 5 — The scan as a daily Scheduled item, off (step 28B)  · status: done
 
@@ -200,7 +147,7 @@ The work is on branch `dopey-p3` in `/home/natepiano/worktrees/claude/dopey/p3` 
 - `scripts/production/the_list.py` — the one call
 - `config/the_list.conf` — `workflow_scan.owner` (a staff ID), `workflow_scan.limit_seconds=15`
 
-**Binds later work:** only the cutover (step 31) runs `start` on the real List. The merge waits for step 23B on main, and the affected gate runs on the join with main. After step 37 the owner changes on the word of morty.
+**Binds later work:** only the cutover (step 31) runs `start` on the real List. After step 37 the owner changes on the word of morty.
 
 **Gotchas:** a question that is missing gets a new number, because its old exchange key exists. A missed day settles its due date and does not count as clean.
 
@@ -238,7 +185,7 @@ The work is on branch `dopey-p3` in `/home/natepiano/worktrees/claude/dopey/p3` 
 - `scripts/production/the_list.py` — the projections and the handoff index in the view
 - `scripts/review_links/serve.py`, `studio_cache.py`, `review_page.py` — the installation and the end of the caches
 
-**Binds later work:** a page read of a List store uses `list_root()` or `view_store_path()`, never `state_root()` directly. The commit is on branch `dopey-stop-view` (`da4f755b05`) and must be on main before the investigations stop, Dec 24 09:00 +07.
+**Binds later work:** a page read of a List store uses `list_root()` or `view_store_path()`, never `state_root()` directly.
 
 **Gotchas:** a scan keeps one view from its start to its end; a read of the state for each row made the Studio slower. A server that starts during a stop leaves the reply proofs for its next start.
 
