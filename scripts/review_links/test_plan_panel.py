@@ -462,7 +462,7 @@ class PlanPanelTests(ListPageFixture):
   : save(path,options);
  form.querySelector('[value="tell"]').click();
  await until(()=>!form.dataset.sending && !notice.hidden);
- check(notice.innerText.startsWith('Not saved: The words are refused.'),'The refusal of Tell must stay visible.');
+ check(notice.innerText.startsWith('The words are refused. Your words were not sent.'),'The refusal of Tell must stay visible.');
  check(styles(running)===styles(notice),'Both texts must have one style.');
  checkPending();
  window.fetch=save;
