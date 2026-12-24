@@ -869,7 +869,7 @@ send._bound_relay(message, 2, [], {}, attempt)
             self.assertNotIn("CLAUDE_CODE_SESSION_ID", environment)
             self.assertEqual(list(home.glob(".claude[0-9]*")), [])
 
-    def test_relay_uses_the_caller_account_or_showrunners_without_inheriting_session_identity(self) -> None:
+    def test_relay_uses_the_current_role_account_without_inheriting_session_identity(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             notes = home / "notes"
@@ -911,8 +911,9 @@ send._bound_relay(message, 2, [], {}, attempt)
                     + f"Weekly usage resets at {reset:%Y-%m-%d %H:%M %z}.")
                 cases: tuple[tuple[str, staff.Kind, str | send.RefusedRelayRequest,
                                    tuple[role_map.ClaudeGroup, ...], bool], ...] = (
-                    ("claude1", "session", "claude1", (), True),
+                    ("claude1", "session", "claude3", (), True),
                     ("", "session", "claude3", (), True),
+                    ("claude1", "session", "claude1", ("showrunners",), True),
                     ("claude1", "unit", "claude2", (), True),
                     ("claude1", "showrunner", "claude3", (), True),
                     ("claude1", "producer", "claude2", (), True),
@@ -921,7 +922,7 @@ send._bound_relay(message, 2, [], {}, attempt)
                     ("claude1", "showrunner", "claude1", ("showrunners",), True),
                     ("claude1", "producer", "claude3", ("producers",), True),
                     ("claude1", "producer", "claude1", ("producers", "showrunners"), True),
-                    ("claude1", "worker", "claude1", (), False),
+                    ("claude1", "worker", "claude3", (), False),
                     ("", "worker", "claude3", (), False),
                     ("claude1", "worker", "claude1", ("showrunners",), False),
                     ("", "unit", exhausted_home, ("units",), True),

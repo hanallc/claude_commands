@@ -325,10 +325,11 @@ The relay runs `command claude -p` with Sonnet, auto mode, and only the `SendMes
 It disables MCP, slash commands, and settings sources and removes inherited `CLAUDE_*` variables.
 For a unit, showrunner, producer, or worker, the relay reads the sender's staff role and the current role map.
 The relay uses the workers account while its Claude route is active.
-The relay uses the caller account when the role has no account.
-A sender without a staff role uses the caller account if `CLAUDE_CONFIG_DIR` names one.
-Otherwise, the relay uses the showrunners account from the local role map.
-On the Mac, it reads the saved map without SSH.
+A sender without a staff role uses the showrunners account from the local role map.
+A worker uses the showrunners account when no Claude workers route is active.
+The relay does not use the `CLAUDE_CONFIG_DIR` of the sender for these messages, because a long run can hold an account that its team left.
+The relay uses the caller account only when the role map gives no account for the message.
+For a sender without a staff role, the Mac reads the saved map without SSH.
 An announcement relay uses the staff snapshot from the send.
 If the staff read fails, a Claude announcement relay follows the rule for senders without a staff role.
 A verified Codex worker can receive the announcement through its native thread.
