@@ -289,6 +289,19 @@ def record_revision(item: ReviewItem, assets: Mapping[str, str],
     return revision
 
 
+def change_revision_matches(item: ReviewItem, revision: str, revise: Callable[[ReviewItem], str]) -> bool:
+    """Accept a form from before a save of another row added an empty last column to the table."""
+    while revise(item) != revision:
+        source = item.source
+        if not isinstance(source, review_items.ChangeSource):
+            return False
+        row = dict(source.row)
+        if not row or row.popitem()[1]:
+            return False
+        item = replace(item, source=replace(source, row=row))
+    return True
+
+
 def _matches_feedback_retry(item: ReviewItem, assets: Mapping[str, str], revision: str, token: str, words: str,
                             members: staff.StaffSnapshot) -> bool:
     """Check the revision before the interrupted Send added its log entry."""
@@ -302,12 +315,8 @@ def _matches_feedback_retry(item: ReviewItem, assets: Mapping[str, str], revisio
     row = dict(source.row)
     previous = log[:-1]
     row['Review log'] = review_events.encode(previous) if previous else ''
-    if record_revision(replace(item, source=replace(source, row=row)), assets, members) == revision:
-        return True
-    if previous:
-        return False
-    del row['Review log']
-    return record_revision(replace(item, source=replace(source, row=row)), assets, members) == revision
+    return change_revision_matches(replace(item, source=replace(source, row=row)), revision,
+                                   lambda form: record_revision(form, assets, members))
 
 
 def listed_in_review(item: ReviewItem) -> bool:
@@ -4015,7 +4024,7 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
         item = review_items.read_current(root, retained, current_members, include_filed=True)
         with opened_change(root, item, revision, current_members) as shown:
             current_target = review_actions.read_linked_change_target(address, shown)
-            if revision != linked_change_revision(shown, current_target):
+            if not change_revision_matches(shown, revision, lambda form: linked_change_revision(form, current_target)):
                 raise review_actions.ReviewActionChanged('This change changed. Check it again before saving.')
             if outcome not in linked_change_actions(shown):
                 raise question_record.AnswerRefused('Choose an action on this change.')
@@ -4125,7 +4134,8 @@ def save_snapshot_action(root: Path, snapshot: ReviewSnapshot, fields: dict[str,
             question_route = change_browser.shown_question_route(source.record, members)
         studio_target = review_actions.studio_question_target(current) if studio_open else NoStudioQuestion.ABSENT
         revision = fields.get('revision', [''])[0]
-        if revision != record_revision(current, assets, members, question_route=question_route, studio_target=studio_target) and not (
+        if not change_revision_matches(current, revision, lambda form: record_revision(
+                form, assets, members, question_route=question_route, studio_target=studio_target)) and not (
                 outcome == 'feedback' and _matches_feedback_retry(current, assets, revision, token, words, members)):
             raise review_actions.ReviewActionChanged(
                 'This item changed. Check it again before saving.' if studio_open else REVIEW_REVISION_CHANGED)
