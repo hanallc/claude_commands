@@ -251,24 +251,140 @@ class WorktreeAttributionTests(unittest.TestCase):
                 self.assertEqual(name == first, kept, name)
                 self.assertEqual(work_name.read_work_name(directory), name)
 
+    @staticmethod
+    def git(root: Path, *command: str) -> str:
+        return subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                               *command], check=True, capture_output=True, text=True,
+                              timeout=TEST_HANG_GUARD_SECS).stdout.strip()
+
     def test_changed_paths_leave_out_what_the_target_already_has(self) -> None:
         # List 3085: a baseline kept from an earlier checkout names the target's own history.
-        def git(root: Path, *command: str) -> str:
-            return subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                                   *command], check=True, capture_output=True, text=True,
-                                  timeout=TEST_HANG_GUARD_SECS).stdout.strip()
-
-        baseline = git(self.second, "rev-parse", "HEAD")
+        baseline = self.git(self.second, "rev-parse", "HEAD")
         _ = (self.main / "target.txt").write_text("target\n")
-        _ = git(self.main, "add", "target.txt")
-        _ = git(self.main, "commit", "-q", "-m", "target work")
-        _ = git(self.second, "merge", "-q", "--ff-only", "main")
+        _ = self.git(self.main, "add", "target.txt")
+        _ = self.git(self.main, "commit", "-q", "-m", "target work")
+        _ = self.git(self.second, "merge", "-q", "--ff-only", "main")
         _ = (self.second / "phase.txt").write_text("phase\n")
-        _ = git(self.second, "add", "phase.txt")
-        _ = git(self.second, "commit", "-q", "-m", "phase work")
+        _ = self.git(self.second, "add", "phase.txt")
+        _ = self.git(self.second, "commit", "-q", "-m", "phase work")
         self.assertEqual(phase_reservation.changed_since_baseline(self.second, baseline), ["phase.txt", "target.txt"])
         self.assertEqual(phase_reservation.changed_since_baseline(self.second, baseline, target="refs/heads/main"),
                          ["phase.txt"])
+
+    def reopened_phase(self, count: int, *, on_main: bool) -> phase_reservation.OpenPhase:
+        """A phase with a released reservation and an old baseline, and `count` long paths since that baseline."""
+        phase = next(each for each in self.phases({"1": self.first}) if each.phase == "1")
+        baseline = self.git(self.first, "rev-parse", "HEAD")
+        _ = (phase.directory / phase_reservation.BASELINE_FILE).write_text(baseline + "\n")
+        writer = self.main if on_main else self.first
+        folder = writer / "scripts" / "a_long_folder_name_that_fills_the_request"
+        folder.mkdir(parents=True)
+        for number in range(count):
+            _ = (folder / f"a_file_with_a_long_name_{number:04}.txt").write_text("text\n")
+        _ = self.git(writer, "add", "scripts")
+        _ = self.git(writer, "commit", "-q", "-m", "many files")
+        if on_main:
+            _ = self.git(self.first, "merge", "-q", "--ff-only", "main")
+            # Main changes one of the files again after the merge. That change is not the work of the phase.
+            _ = (folder / "a_file_with_a_long_name_0000.txt").write_text("later\n")
+            _ = self.git(self.main, "commit", "-q", "-a", "-m", "later work")
+        _ = (self.first / "own.txt").write_text("own\n")
+        _ = self.git(self.first, "add", "own.txt")
+        _ = self.git(self.first, "commit", "-q", "-m", "phase work")
+        _ = phase_reservation.enroll(phase.directory, "1", "board_ready")
+        self.assertTrue(phase_reservation.record_active(
+            phase.directory, phase_reservation.Acquisition("old", "c1", baseline)))
+        # The phase belongs to both the many files and its own file.
+        _ = (phase.directory / phase_reservation.FILES_FILE).write_text("own.txt\nscripts/\n")
+        _ = (phase.directory.parent / "2" / phase_reservation.FILES_FILE).write_text("sibling.txt\n")
+        return phase
+
+    def record_again(self, *, target: str = "refs/heads/main", refuse: str = "") -> tuple[int, str, list[list[str]]]:
+        """Run record-active with a berth that has its real request limit; return the paths of each check."""
+        from scripts.lib import berth_board
+
+        checks: list[list[str]] = []
+        original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+        def berth(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[:2] != ["cargo-berth", "check"]:
+                return original(command, **options)
+            arguments = command[2:-1]
+            if arguments[0] == "--reservation":
+                self.assertEqual(arguments[1], "new")
+                arguments = arguments[2:]
+            else:
+                self.assertEqual(checks, [], "a later check must name the reservation of the first one")
+            checks.append(arguments)
+            request = json.dumps([{"kind": "file", "path": path} for path in arguments], separators=(",", ":"))
+            if len(request) > 16 * 1024:
+                return subprocess.CompletedProcess(command, 1, json.dumps(
+                    {"status": "ledger_unreadable", "message": "the record is too large"}), "")
+            if refuse in arguments:
+                return subprocess.CompletedProcess(command, 1, json.dumps(
+                    {"status": "blocked_by_overlap", "message": f"{refuse} is held"}), "")
+            return subprocess.CompletedProcess(command, 0, json.dumps({
+                "status": phase_reservation.CLEAR, "payload": {"data": {"acquisition": {
+                    "reservation_id": "new", "coordination_run_id": "c2", "phase_start_head": "head"}}}}), "")
+
+        board = berth_board.Board((berth_board.Reservation("old", target, self.first, "refs/heads/reservation-home",
+                                                         ("own.txt",), "released", "clear"),))
+        errors = io.StringIO()
+        with (mock.patch.object(phase_reservation, "lifecycle", return_value="released"),
+              mock.patch.object(berth_board, "read_board", return_value=board),
+              mock.patch.object(subprocess, "run", side_effect=berth),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors)):
+            code = phase_reservation.main(["record-active", "--session-dir", str(self.session),
+                                           "--phase", "1", "--repo", str(self.first)])
+        return code, errors.getvalue(), checks
+
+    def recorded(self, phase: phase_reservation.OpenPhase) -> object:
+        state = phase_reservation.read_state(phase.directory)
+        return cast(dict[str, object], state["active_phase_reservation"])["reservation_id"]
+
+    def test_a_phase_that_opens_again_checks_only_its_own_paths(self) -> None:
+        # List 6215: the paths of main since an old baseline made a request above the limit of berth.
+        phase = self.reopened_phase(300, on_main=True)
+        code, errors, checks = self.record_again()
+        self.assertEqual((code, checks), (0, [["own.txt"]]), errors)
+        self.assertEqual(self.recorded(phase), "new")
+
+    def test_a_target_that_git_cannot_read_drops_no_path(self) -> None:
+        phase = self.reopened_phase(300, on_main=True)
+        code, errors, checks = self.record_again(target="refs/heads/absent")
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(len({path for paths in checks for path in paths}), 301)
+        self.assertIn("refs/heads/absent", errors)
+        self.assertEqual(self.recorded(phase), "new")
+
+    def test_many_own_paths_go_in_several_checks_of_one_reservation(self) -> None:
+        phase = self.reopened_phase(300, on_main=False)
+        code, errors, checks = self.record_again()
+        self.assertEqual(code, 0, errors)
+        self.assertGreater(len(checks), 1)
+        paths = [path for part in checks for path in part]
+        self.assertEqual((len(paths), len(set(paths))), (301, 301))
+        self.assertEqual(self.recorded(phase), "new")
+
+    def test_a_refusal_of_one_check_refuses_all(self) -> None:
+        phase = self.reopened_phase(300, on_main=False)
+        last = "scripts/a_long_folder_name_that_fills_the_request/a_file_with_a_long_name_0299.txt"
+        code, errors, checks = self.record_again(refuse=last)
+        self.assertEqual(code, 1)
+        self.assertGreater(len(checks), 1)
+        self.assertIn(f"{last} is held", errors)
+        self.assertEqual(self.recorded(phase), "old")
+
+    def test_the_target_of_a_phase_with_no_reservation_is_the_production_merge_branch(self) -> None:
+        from scripts.lib import berth_board
+
+        phase = next(each for each in self.phases({}) if each.phase == "1")
+        with (mock.patch.object(berth_board, "read_board", return_value=berth_board.Board(())),
+              mock.patch.object(phase_reservation, "_claim_target", return_value=["--target", "production"])):
+            self.assertEqual(phase_reservation._phase_target(self.first, phase, ""), "production")  # pyright: ignore[reportPrivateUsage]
+        with (mock.patch.object(berth_board, "read_board", return_value=berth_board.BoardUnavailable("no board")),
+              mock.patch.object(phase_reservation, "_claim_target", return_value=[])):
+            self.assertEqual(phase_reservation._phase_target(self.first, phase, ""), "")  # pyright: ignore[reportPrivateUsage]
 
     def test_claim_records_the_model_worktree(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "2")
