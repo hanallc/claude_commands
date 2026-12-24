@@ -4,7 +4,7 @@ from scripts.build_queue import kill_action, memory_files
 from scripts.review_links import go_ledger, review_link, review_save_bug, sequence_unlinks, unapplied_saves
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
-    list_destination, list_records, list_exchange, change_review, change_routing, investigation, record_store,
+    list_destination, list_records, list_exchange, list_settings, change_review, change_routing, investigation, new_records, record_store,
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.review_links import (
@@ -1463,7 +1463,7 @@ const listRequestSeconds=()=>1;
 """ + list_page.TAG_SCRIPT + """
 const key='keeper/L1', edit={action:'add-tag',words:'red'};
 tagRequests.set(key,{request:'request',token:'token'});
-tagSaves.set(key,{edits:[edit]});
+tagSaves.set(key,{edits:[edit],latest:edit});
 window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status:202});
 (async()=>{
  await saveListTag(key,edit,{},false);
@@ -1481,6 +1481,54 @@ window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status
 </script>"""
         self.assertEqual(firefox_probe_results(probe.replace("REASON", json.dumps(serve.LIST_STOP_WAIT)).encode()),
                          [[serve.LIST_STOP_WAIT, True, 1, False]])
+
+    def test_an_older_tag_edit_that_fails_late_changes_nothing_after_a_newer_edit_is_saved(self) -> None:
+        probe = """<template id="list-value-picker"></template><script>
+const submit=fetch.bind(window);
+const heldFetch=(url,options)=>window.fetch(url,options);
+const row=document.createElement('div');
+let drawing=false;
+const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>{drawing=true;draw();drawing=false;},apply:()=>{}};
+window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
+</script><script>
+const content=document, rowIn=()=>drawing ? row : null, recordDetails=()=>null, listRequestSignal=()=>undefined;
+const listRequestSeconds=()=>1, startListSave=()=>{saving++;}, refreshAfterListSave=()=>{};
+let saving=0;
+""" + list_page.TAG_SCRIPT + """
+const key='keeper/L1', replies={red:Promise.withResolvers(),blue:Promise.withResolvers(),read:Promise.withResolvers()};
+const reading=Promise.withResolvers();
+tagRequests.set(key,{request:'request',token:'token'});
+window.fetch=(url,options)=>{
+ if(options.method==='POST') return replies[options.body.get('words')].promise;
+ reading.resolve();
+ return replies.read.promise;
+};
+(async()=>{
+ const older=queueTagSave(key,'add-tag','red'), newer=queueTagSave(key,'add-tag','blue');
+ replies.red.resolve(Response.json({reason:'The red tag is refused.'},{status:409}));
+ await reading.promise;
+ replies.blue.resolve(Response.json({tags:['blue']}));
+ const saved=await newer;
+ replies.read.resolve(Response.json({tags:[]}));
+ await older;
+ const late=[tagErrors.get(key) ?? '',row.dataset.tags];
+ replies.red=Promise.withResolvers();
+ replies.red.resolve(Response.json({reason:'The red tag is refused.'},{status:409}));
+ replies.read=Promise.withResolvers();
+ replies.read.resolve(Response.json({tags:['blue']}));
+ await queueTagSave(key,'add-tag','red');
+ const refused=tagErrors.get(key) ?? '';
+ for(const tag of ['red','blue']) replies[tag]=Promise.withResolvers();
+ const slow=queueTagSave(key,'add-tag','red'), quick=queueTagSave(key,'add-tag','blue');
+ replies.blue.resolve(Response.json({tags:['blue']}));
+ await quick;
+ replies.red.resolve(Response.json({tags:['blue','red']}));
+ await slow;
+ await submit('/results',{method:'POST',body:JSON.stringify([saved,...late,refused,row.dataset.tags,saving,tagSaves.size])});
+})().catch(error=>submit('/results',{method:'POST',body:JSON.stringify([String(error)])}));
+</script>"""
+        self.assertEqual(firefox_probe_results(probe.encode()),
+                         [[True, "", '["blue"]', "The red tag is refused.", '["blue","red"]', 0, 0]])
 
     def test_a_list_stop_accepts_a_new_token_for_the_same_draft_once(self) -> None:
         for legacy in (False, True):
@@ -5536,6 +5584,40 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
         notices = [entry.what for entry in saved.log if isinstance(entry.what, list_records.PageFeedback)]
         self.assertEqual([notice.words for notice in notices].count(message), 1)
         self.assertEqual(len(notices), 2)
+
+    def test_later_words_reach_the_asker_while_a_moved_change_waits(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        with capture_sender("send_to_staff") as send:
+            status, reply = self.post(review_page.PAGE_PATH, self.studio_answer(case, key, row, "Use the wide layout."))
+            self.assertEqual(status, 200, reply)
+            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+        change = "sdlc/C1"
+        details: new_records.ChangeDetails = {
+            "merge": "", "live": "2026-12-20", "check": "Press it.", "image": "", "production": "Studio",
+            "producer": row.keeper, "from_record": False, "request": "", "listing": "change-review - sdlc.md", "urgency": ""}
+        store = list_records.item_store(row.keeper)
+        with store.locked():
+            item = list_records.load(row.keeper, row.item.id)
+            asked = list_exchange.Message(change + "/1", list_exchange.Nate.USER, "Which switch?", item.log[-1].time,
+                                          recipient=staff.StaffId(row.item.owner), source_slot="1")
+            item = list_records.with_report(item, list_records.ListReport(list_records.ReportKind.CHANGE, change, "New switch."))
+            assert item.conversation is not None
+            the_list.save_item(store, replace(item, state=list_records.ItemState.WORKING, closed=list_records.NoTimestamp.UNSET, closing_words="",
+                                              record_details={**item.record_details, change: details},
+                                              conversation=item.conversation.append(asked)))
+        list_settings.write_routes(list_records.folder(row.keeper),
+                                   {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        saved = list_records.load(row.keeper, row.item.id)
+        assert saved.conversation is not None
+        self.assertIs(saved.conversation.membership(), list_exchange.ConversationMembership.WAITING)
+        with capture_sender("send_to_staff") as send:
+            status, reply = self.post(review_page.PAGE_PATH, case.body(key, "answer", "Use the compact layout.") + "&revision=old")
+            self.assertEqual(status, 200, reply)
+            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+        recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
+        self.assertEqual(recipient, row.item.owner)
+        self.assertIn("Use the compact layout.", message)
+        self.assertIn("These words came after the saved answer: Use the wide layout.", message)
 
     def test_later_words_keep_their_action_in_the_message(self) -> None:
         case, key, row = self.filed_studio_team_question()

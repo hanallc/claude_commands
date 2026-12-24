@@ -180,7 +180,7 @@ def move_to_end(kind: str, production: Path | None, below: bool = False, *, key:
     key = key or urgency.pinned(queue.name)
     if not key or key not in present:
         raise NextError(f"no {kind} that /next showed is waiting; show one first")
-    if kind == CHANGE and item_changes.native(key):
+    if kind == CHANGE and item_changes.native(key) and not item_changes.moved():
         raise NextError(f"{key} is a List change. The queue command cannot move it.")
     urgency.move_to_end(queue.name, key, datetime.now(user_zone()).replace(tzinfo=None))
     if kind == CHANGE:

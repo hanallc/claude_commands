@@ -266,7 +266,7 @@ A question of Nate with no answer sends two urgent orders. This applies to a que
 - A change with no List item, or with an item that cannot be read, still gets both orders. The producer then comes from the producer map, else it is the List producer.
 - A fault in the change read does not stop the orders for List items.
 - `.question-reminders/<item>-<question id>-<owner or producer>` in the List folder records each sent order. A change uses the number of its List item. A change with no item uses its key, for example `linus-C12`.
-- When `.routes.json` has `changes` as moved, the job does not read the change tables. The move keeps the question ID and puts the question in the conversation of the same item. The receipt name stays the same, so no second order comes after the move. If a question is open on a change with no item, the move must rename its receipts to the number of the new item. The job does not read questions in a conversation.
+- When `.routes.json` has `changes` as moved, the job does not read the change tables. The move keeps the question ID and puts the question in the conversation of the same item. The receipt name stays the same, so no second order comes after the move. The job then reads each open question on a change from that conversation. An answer, a cancel or a verdict ends its orders. A parked item gets none. A close of the item gives each of its open changes a verdict, and that ends their questions. A question that still waits on a change of a Closed item keeps its orders. The job copies the receipts also when the change has no owner at work. If a change had no item in its table, its receipts have the change key. The job copies them to the name of the item, so no second order comes.
 
 The producer starts work in Working.
 After testing, the producer sets Delivered and records one line on how to check the result.
@@ -277,7 +277,33 @@ A record from before item 941 reads Repaired as Delivered and Done as Closed at 
 **Not fixed** sets Working and sends the user's words to the owner and producer.
 A producer records Not fixed said outside the Studio with `the_list.py not-fixed`. The latest status quotes the user's words.
 
-Review files a Change when the user sends feedback or returns the change to a team.
+With the changes route at `moved`, a Change report holds the publication text.
+The item stores the link in `reviews` and the change details in `record_details` under the same key.
+The details include the check, picture ID, urgency, original producer and verdict.
+The optional `routing_producer` field supplies the Producer cell after a transfer of responsibility.
+The `earlier_verdicts` field keeps each previous pair of verdict words and date once.
+The `earlier_validations` field keeps all the facts for each previous validation attempt by ID.
+The `result` field of a validation keeps the words of a failed check.
+Each new change stores the full merge hash, request ID and original entry number.
+The writer uses these values to resume a publication after an interruption.
+Reports from one request share a submission scope.
+The report kind and key identify each report.
+The item log keeps review events by key.
+Review reads verdicts from the details and the item log.
+A receipt and its verdict identify one attempt, even when Review also recorded that attempt.
+An unchecked or failed change keeps the item open when nate finishes another report.
+The item keeps questions and replies in filed exchanges and the conversation.
+The producer of the item is the recipient of a waiting change question. The conversation turn follows the usual List rule.
+Each validation keeps its own attempt ID and result. A repeat of a validation gives that saved result.
+A completed publication deletes the file of its own request. An older file of the same request stays with the mark `complete`.
+A transfer moves the report, details, link, events, exchanges and read marks together.
+A join or rename keeps the original key and list name for retries.
+A withdrawal keeps the history and destination.
+If a merge never reaches main, Review withdraws its eligible changes and keeps their links, reports, details and history.
+Review keeps a change with a verdict or a pending verdict message.
+The old changes command writes nothing on this route.
+
+With the changes route at `source`, Review files a Change when the user sends feedback or returns the change to a team.
 **Ask showrunner to check** files a Validation with the showrunner as owner.
 The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
@@ -646,9 +672,11 @@ The first report sets the item type, description and Delivered check. Studio sho
 The List rejects later reports without a first report.
 The List searches all reports by key, scope or kind. An exact key takes priority over a shared scope.
 Review uses the current key and submission scope for handoff. Saved links also keep the original key.
-A failed change verdict adds its report after the existing reports unless another item holds it.
-A linked failure with words adds a report only if the item already has a report.
-A linked failure leaves a matching first report unchanged. It updates only the words of a matching later report.
+On the moved route, a failed change keeps its publication report and records the fault in the log.
+A verdict cell with a later date than the fault replaces the fault.
+On the source route, a failed change adds its report after the existing reports unless another item holds it.
+On the source route, a linked failure with words adds a report only if the item already has a report.
+On that route, a linked failure leaves a matching first report unchanged. It updates only the words of a matching later report.
 An update replaces the report with the same kind and key in its original position.
 The log keeps the verdicts in order. Review and Studio omit report words from their summary records.
 
@@ -1354,6 +1382,82 @@ The hook has no delivery implementation yet.
 Its contract calls for a notice on `open` and retirement on `given`, `closed_in_tab`, `closed_no`, and `withdrawn`.
 
 The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it.
+
+## Change history on List items
+
+`scripts/production/change_move.py` reads both sections of each change table.
+It indexes each row by the original owner and number, including the hana A and D numbers.
+The SHA-256 checksum covers the row bytes without the line ending.
+The reader uses the resolved table path and row number to find the delivery file.
+
+`obsolete_records.py` ranks the links to each item.
+For a withdrawn change, the Item cell takes priority.
+With no cell or link, the reader checks the second parent of the merge for `Change-Review-Item`.
+A withdrawn change without an item or a recorded merge stays in the table for reading only.
+The same rule applies when the second parent has no item.
+The reader uses the commands checkout at `~/.claude`.
+An unreadable merge or a missing item leaves the key unresolved. The plan reports the key and stops.
+The plan also stops if an old form would open a different item.
+
+Each change keeps its own report, submission scope, review link and entry in `record_details`.
+A Validation report can keep the same key as a Change report.
+The details keep the original merge text, check, picture ID, build, validation, verdict date and names of blank fields.
+The item log keeps the source order, time, author, change key and request ID.
+For a note with several lines, the log also keeps the original words in `extra_keys`.
+The reader compares replies by source and exchange ID before the save.
+A conflict stops the comparison. A reply or verdict that only the item has stays on the item.
+The writer keeps each validation field that only the item has.
+The writer keeps earlier `feedback_ids` and adds the question ID once when the delivery slot specifies `feedback`.
+It closes a prompt without a verified reply or an open slot. The item log keeps the reply text.
+
+The writer combines the histories for one item in one save.
+It keeps the item type, owner, queue position, update time and original log entries.
+Only a Task in New with an unjudged change moves to Delivered.
+Delivery clears marks and the Needs me sentence only for Tasks on the delivery list.
+The writer sets the ETA to Delivered and records the state change.
+The next step gives the newest pending check on one line. A dated change takes priority over an undated change.
+The move leaves saved answers for the normal writer after release.
+The save sends no message. The release can mark these deliveries as seen in Studio.
+The comparison checks the original item and the evidence for each change separately.
+
+### Move the changes
+
+Use a private map file outside the stores.
+Start a live stop only with nate present and permission from workqueue.
+Use the family release command for this move.
+
+1. Run `scripts/lib/py scripts/production/family_move.py plan changes` to read the counts without a write.
+2. Run `scripts/lib/py scripts/production/family_move.py map changes --out "$MAP"`.
+3. Give simone the map and the list of Tasks that go to Delivered for approval.
+4. Run `scripts/lib/py scripts/production/family_move.py move changes --map "$MAP"`.
+5. Run `scripts/lib/py scripts/production/family_move.py check changes` during the stop.
+6. Give simone the private report for the release or restore decision.
+7. For release, run `scripts/lib/py scripts/production/family_move.py release changes`.
+8. For a restore before release, run `scripts/lib/py scripts/list_stop/list_stop.py recover`.
+
+The map gives the keeper, each row key, path, checksum, review state, destination and group.
+The plan lists the picture IDs that lack a manifest. The proof compares the bytes of each available picture file.
+It lists the writes and the items that go to Delivered.
+For each write, it gives the count and SHA-256 checksum of the added log lines in order.
+The checksum excludes the final Delivered entry. The writer records its time during the move.
+The map also holds a checksum of the added history of each item, of each delivery slot and of each picture folder.
+The check during the stop compares the slots and the pictures again.
+The tool compares the map again under the stop before the first item write.
+
+The tool saves the plan, inventory and report under `family-moves` in the showrunner state folder.
+During the stop, the check compares each original body byte for byte and verifies the added log lines.
+Only a Task on the delivery list can change its next step, state and ETA.
+Its last log entry must record the delivery.
+Each other item outside the writes keeps its entire body.
+After release, the check follows transfers and checks the saved history on each current item.
+
+The release checks the items again, sets the route to `moved` and checks the route.
+It adds the new delivery keys to the Studio seen file before it releases the stop.
+A repeat keeps all previous keys. Recovery leaves the seen file intact, including items that nate opens during the stop.
+If release fails after `mark_seen`, the new keys stay. Each key includes the delivery time and affects only that delivery.
+
+Run `scripts/production/family_move_proof.py changes` only inside a fresh sealed copy.
+The copy needs the change tables. For each merge that proves a destination, include the commit objects for the merge and its second parent.
 
 ## Move old questions to List items
 
