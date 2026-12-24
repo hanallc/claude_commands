@@ -24,6 +24,7 @@ from scripts.list_stop.admission import admitted
 from scripts.production import session_staff, staff, unit_config
 from scripts.lib import build_folders, conf, git_files, git_merge_tree, land_main, main_push_lock, main_sync, merged_branch, origin_deletion
 from scripts.herdr import herdr
+from scripts.agents import unit_retirement
 from scripts.agents.remote import local_machine
 from scripts.lib.git_exclude import ExcludeRefused, ensure_excluded, require_untracked_ignored
 
@@ -50,7 +51,6 @@ from scripts.worktree import worktree_records, worktrees
 from scripts.worktree.worktrees import main_checkout, release_worktree_pair
 
 if TYPE_CHECKING:
-    from scripts.agents import shutdown
     from scripts.production.merge_checkpoint import MergedCheckpoint
     from scripts.production.update_registration import QuestionStaff
 
@@ -346,15 +346,14 @@ class UnmergedRetirementTips(NamedTuple):
     main_error: str = ""
 
 
-def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.BranchTips, fetch_url: str,
+def unmerged_retirement_tips(unit: unit_retirement.RetiringUnit, tips: merged_branch.BranchTips, fetch_url: str,
                              *, settings: conf.ConfigRead) -> UnmergedRetirementTips:
-    from scripts.agents import shutdown
     from scripts.production.merge_checkpoint import good
 
     remaining = {tip for _, tip in tips.commits()}
     if not remaining:
         return UnmergedRetirementTips(set())
-    run = partial(shutdown.retirement_git, unit, settings=settings)
+    run = partial(unit_retirement.retirement_git, unit, settings=settings)
     target_ref = f"refs/heads/{unit.production.merge_branch}"
     unmerged: set[str] = set()
     errors: list[str] = []
@@ -377,7 +376,7 @@ def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.Br
 
     local_target: merged_branch.PresentTip | merged_branch.AbsentTip = merged_branch.AbsentTip()
     try:
-        local_target = shutdown.retirement_local_tip(unit, target_ref, settings=settings)
+        local_target = unit_retirement.retirement_local_tip(unit, target_ref, settings=settings)
         if isinstance(local_target, merged_branch.PresentTip):
             compare(local_target.commit)
     except RETIREMENT_BRANCH_ERRORS as error:
@@ -411,10 +410,8 @@ def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.Br
     return UnmergedRetirementTips(set())
 
 
-def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRead, *,
+def retirement_branch_state(unit: unit_retirement.RetiringUnit, settings: conf.ConfigRead, *,
                             protect_origin: bool = False, wrap_proof: WrapBranchProof | None = None) -> RetirementBranch:
-    from scripts.agents import shutdown
-
     branch = unit.branch
     ref = f"refs/heads/{branch}"
     tips = merged_branch.BranchTips()
@@ -424,7 +421,7 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
     push_tip: merged_branch.TipState = merged_branch.AbsentTip()
     protection = origin_deletion.protected_ref(ref) if protect_origin else None
     try:
-        run = partial(shutdown.retirement_git, unit, settings=settings)
+        run = partial(unit_retirement.retirement_git, unit, settings=settings)
         if wrap_proof is not None:
             run = merged_branch.main_proof_git(run)
         if run("check-ref-format", ref).returncode:
@@ -435,11 +432,11 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
         except RETIREMENT_BRANCH_ERRORS as error:
             tips = replace(tips, local=merged_branch.UnreadableTip(str(error)))
         try:
-            url = shutdown.retirement_origin_url(unit.production.checkout, settings=settings)
+            url = unit_retirement.retirement_origin_url(unit.production.checkout, settings=settings)
             resolved = run("ls-remote", "--get-url", "--", url)
             if resolved.returncode or resolved.stdout.removesuffix("\n") != url:
                 raise ValueError("Git rewrites the checked origin fetch URL")
-            fetch_identity = shutdown.retirement_origin_identity(unit.production.checkout, url)
+            fetch_identity = unit_retirement.retirement_origin_identity(unit.production.checkout, url)
             fetch_url = url
             if not protection or wrap_proof is not None:
                 tips = replace(tips, origin=fetch_retirement_tip(run, fetch_url, ref, tips.local))
@@ -457,7 +454,7 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
         if failures := tips.failures():
             raise ValueError(failures[0][1])
         if wrap_proof is not None:
-            origin = shutdown.retirement_origin(unit, settings=settings)
+            origin = unit_retirement.retirement_origin(unit, settings=settings)
             if not origin.push_url or origin.identity != fetch_identity:
                 raise ValueError("the push destination does not match the checked fetch origin")
             push_url = origin.push_url
@@ -471,7 +468,7 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
                     merged_branch.require_on_main(run, evidence)
             except merged_branch.NotReached as error:
                 return RetirementBranch(branch, BranchMergeState.UNMERGED, tips, f"{branch}: {error}")
-        if (rebasing := shutdown.retirement_rebase(unit, settings=settings)) is not None:
+        if (rebasing := unit_retirement.retirement_rebase(unit, settings=settings)) is not None:
             raise ValueError(f"branch {branch} is rebasing in {rebasing}")
     except RETIREMENT_BRANCH_ERRORS as error:
         return RetirementBranch(branch, BranchMergeState.UNKNOWN, tips, f"{branch}: {error}")
@@ -483,8 +480,6 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
 def retirement_branches(production: Production, row: staff.StaffRow, *, checkout_branch: str = "",
                         protect_origin: bool = False, wrap_proof: WrapBranchProof | None = None) -> RetirementBranches:
     """Read all branch names and check each branch in the production repository."""
-    from scripts.agents import shutdown
-
     location = row.worktree
     if isinstance(location, staff.WorktreeUnfilled):
         return RetirementBranches((), ("worktree is unfilled",))
@@ -501,10 +496,10 @@ def retirement_branches(production: Production, row: staff.StaffRow, *, checkout
         local = location.machine == local_machine()
         if not local:
             try:
-                local = shutdown.unit_machine_is_local(location.machine)
+                local = unit_retirement.unit_machine_is_local(location.machine)
             except conf.Unusable:
                 pass
-        saved = shutdown.saved_retirement(row) if local else {}
+        saved = unit_retirement.saved_retirement(row) if local else {}
         if saved:
             branch, checkout = str(saved["branch"]), Path(str(saved["checkout"]))
             if (not checkout.is_absolute()
@@ -525,7 +520,7 @@ def retirement_branches(production: Production, row: staff.StaffRow, *, checkout
                                           f"{name}: {error}") for name in unique)
         return RetirementBranches(branches, tuple(problems), wrap_branch)
     branches = tuple(retirement_branch_state(
-        shutdown.RetiringUnit(production, row.name, location.path, name, row), settings,
+        unit_retirement.RetiringUnit(production, row.name, location.path, name, row), settings,
         protect_origin=protect_origin, wrap_proof=wrap_proof) for name in unique)
     return RetirementBranches(branches, tuple(problems), wrap_branch)
 
@@ -1082,9 +1077,7 @@ def require_unused_wrap_branch(production: Production, unit: UnitRow, branch: st
 
 
 def checked_wrap_branch(production: Production, unit: UnitRow, proof: WrapBranchProof
-                        ) -> tuple[RetirementBranch, shutdown.RetirementOrigin]:
-    from scripts.agents import shutdown
-
+                        ) -> tuple[RetirementBranch, unit_retirement.RetirementOrigin]:
     evidence = require_wrap_branches(production, unit, proof, checkout_branch=unit.branch)
     branch = evidence.branches[0]
     if unit.branch and (not isinstance(branch.tips.local, merged_branch.PresentTip)
@@ -1092,7 +1085,7 @@ def checked_wrap_branch(production: Production, unit: UnitRow, proof: WrapBranch
         raise LifecycleStop("retire", "held", f"{unit.name}: the worktree branch conflicts with the recorded branch")
     require_unused_wrap_branch(production, unit, branch.name,
                                removing=unit.worktree.resolve() if unit.branch else None)
-    return branch, shutdown.RetirementOrigin(branch.fetch_identity, branch.push_url)
+    return branch, unit_retirement.RetirementOrigin(branch.fetch_identity, branch.push_url)
 
 
 def prepare_wrap_units(production: Production, rows: tuple[UnitRow, ...]) -> tuple[PreparedWrapUnit, ...]:
@@ -1130,7 +1123,7 @@ def prepare_wrap_units(production: Production, rows: tuple[UnitRow, ...]) -> tup
 
 
 def clean_wrap_unit(production: Production, item: PreparedWrapUnit, record: staff.StaffSnapshot,
-                    initial_branch: RetirementBranch, initial_origin: shutdown.RetirementOrigin) -> None:
+                    initial_branch: RetirementBranch, initial_origin: unit_retirement.RetirementOrigin) -> None:
     """Remove the unit's checkout and branches before the phase note archive."""
     from scripts.agents import stop_resume
     from scripts.herdr import worker_panes
@@ -1205,7 +1198,7 @@ def wrap_origin_pending(branch: str) -> str:
 
 
 def retire_wrap_branch(production: Production, unit: UnitRow, checked_branch: RetirementBranch,
-                       origin: shutdown.RetirementOrigin) -> None:
+                       origin: unit_retirement.RetirementOrigin) -> None:
     branch = checked_branch.name
     ref = f"refs/heads/{branch}"
     checkout = production.checkout
@@ -1312,7 +1305,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     if running:
         ci_steps(production, tip, no_ci, ci_green, smoke_passed)
     proof = WrapBranchProof(tip if running else "")
-    checked_branches: list[tuple[RetirementBranch, shutdown.RetirementOrigin]] = []
+    checked_branches: list[tuple[RetirementBranch, unit_retirement.RetirementOrigin]] = []
     for unit in rows:
         if unit.worktree.exists():
             worktree_status = checked(unit.worktree, "worktree", "status", "--short")

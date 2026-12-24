@@ -71,7 +71,7 @@ from scripts.usage import agents_log
 from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_launch
 from scripts.worktree import worktree_links
 from scripts.herdr.test_herdr import codex_foreground_cases
-from scripts.agents import pane_record, shutdown
+from scripts.agents import pane_record, shutdown, unit_retirement
 from scripts.message import codex_daemon, failed_lookup, review_hold, roster, send, session_records, sessions
 from scripts.message import sessions as runtime_sessions
 from scripts.notify import pushover
@@ -1024,7 +1024,9 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(limit["kind"], "while link alive")
             reply = io.StringIO()
             with (patch.object(shutdown, "local_machine", return_value="mac"),
+                  patch.object(unit_retirement, "local_machine", return_value="mac"),
                   patch.object(shutdown, "other_machine", return_value="natedev"),
+                  patch.object(unit_retirement, "other_machine", return_value="natedev"),
                   patch.object(remote, "local_machine", return_value="mac"),
                   patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(mac_state)}),
                   patch.object(sys, "stdin", io.StringIO(stdin)), redirect_stdout(reply)):
@@ -1041,7 +1043,9 @@ class StopResumeTests(unittest.TestCase):
 
         with (patch.dict(os.environ, {"USER_ZONE": "UTC"}),
               patch.object(shutdown, "local_machine", return_value="natedev"),
+              patch.object(unit_retirement, "local_machine", return_value="natedev"),
               patch.object(shutdown, "other_machine", return_value="mac"),
+              patch.object(unit_retirement, "other_machine", return_value="mac"),
               patch.object(shutdown, "run_remote", side_effect=remote_stop) as run,
               patch.object(stop_resume, "_stop", side_effect=stop_on_mac) as stop,
               redirect_stdout(io.StringIO()) as output):

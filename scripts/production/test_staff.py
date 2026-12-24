@@ -35,7 +35,7 @@ from uuid import UUID, uuid4
 from scripts.production import demote_showrunner, production_lifecycle, promote_showrunner, staff
 from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.accounts import role_map
-from scripts.agents import pane_record, producer_creation, remote, shutdown, status_entry, stop_resume, restart_support, worker_lifecycle
+from scripts.agents import pane_record, producer_creation, remote, shutdown, status_entry, stop_resume, restart_support, worker_lifecycle, unit_retirement
 from scripts.agents.remote import local_machine
 from scripts.agents.inventory import Inventory
 from scripts.agents.stop_results import ClaudeStartState, shutdown_state_root
@@ -3536,7 +3536,7 @@ class StaffTests(StaffCommandTestCase):
                     self.assertEqual(staff.retire_pending(), (unit.id,))
                 self.assertIn("unmerged commits on models", errors.getvalue())
                 self.assertEqual(staff.by_id(unit.id), unit)
-        journal = shutdown.retirement_journal(unit)
+        journal = unit_retirement.retirement_journal(unit)
         journal.parent.mkdir(parents=True, exist_ok=True)
         _ = journal.write_text(json.dumps({
             "session": unit.current_session, "worktree": str(tree), "checkout": str(checkout),
