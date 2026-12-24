@@ -2071,6 +2071,7 @@ class ReviewSnapshotCache:
     _stop: threading.Event = field(default_factory=threading.Event,init=False)
     _busy: bool = field(default=False,init=False)
     _first_build_failed: bool = field(default=False, init=False)
+    _news_waits_for_first_build: bool = field(default=False, init=False)
     _initialization_requested: bool = field(default=False,init=False)
     _generation: int = field(default=0,init=False)
     readers: PageReaders = field(default_factory=PageReaders, init=False)
@@ -2142,18 +2143,27 @@ class ReviewSnapshotCache:
         return self.retained()
 
     def read_news(self) -> None:
-        """Wait for the check that ends a quiet period."""
+        """Wait for the check that ends a quiet period. Only one request at a time waits for the first build."""
         reader = self.readers.review
         with self._condition:
             reader.read()
             resumed = reader.resumed
             if reader.checked >= resumed or not self._thread.is_alive():
                 return
-            if not self._initialization_requested and isinstance(self._snapshot, SnapshotUnavailable):
-                self._initialization_requested = True
-                self._request_check()
-            _ = self._condition.wait_for(
-                lambda: reader.checked >= resumed or self._stop.is_set(), timeout=10)
+            first_build = isinstance(self._snapshot, SnapshotUnavailable)
+            if first_build:
+                if self._news_waits_for_first_build:
+                    return
+                self._news_waits_for_first_build = True
+            try:
+                if first_build and not self._initialization_requested:
+                    self._initialization_requested = True
+                    self._request_check()
+                _ = self._condition.wait_for(
+                    lambda: reader.checked >= resumed or self._stop.is_set(), timeout=10)
+            finally:
+                if first_build:
+                    self._news_waits_for_first_build = False
 
     def current(self) -> ReviewSnapshot:
         """Wait for one source check after a save before listing open items."""

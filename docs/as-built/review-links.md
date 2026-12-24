@@ -883,6 +883,7 @@ An open console with another version loads again at its address, so the open pag
 It waits while a page in a frame, or a frame in that page, holds typed words, an open dialog or a send without a result.
 It loads one time for each new version.
 The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
+It does not share a collection while a page has no result yet. The next request collects again.
 A change to the configured pages starts a new collection.
 Concurrent news requests wait for the same collection.
 The server records the open page's item keys in the private `console/.review-link-seen.json`.
@@ -894,6 +895,11 @@ A page with no record takes its present keys, so the first visit marks nothing.
 Opening a page clears its icon at once.
 An item that leaves a page and comes back after the user opens the page shows as new again.
 An items function that fails writes one line to the server log, and its page shows no icon.
+While Review has no snapshot, for example during the first build after a restart, the answer also holds `"not_read": ["review"]` (List 5924).
+The open tab then keeps the Review icon that it has, until an answer has a result for Review. It asks again at its normal time.
+Such an answer does not change the record of Review, also when Review is the open page.
+If the user opens Review during its first build and leaves it before a complete answer, the icon can show again until the next visit to Review.
+The server saves no icons. A tab that opens or loads again during the build thus shows no Review icon until the build ends and the tab asks again.
 In the open sidebar the icon's center lines up with the status dots of unavailable pages.
 In the collapsed rail the icon sits at the top right of the page icon.
 At phone width the menu button shows the icon while any page holds new items.
@@ -1546,6 +1552,7 @@ The worker checks a changed path on its next pass.
 If a shared read fails, the worker keeps the current snapshot.
 The worker logs the failure once until a build succeeds.
 After a quiet period, each news request waits up to 10 seconds for the same Review check.
+Before the first snapshot, only one news request at a time waits. The other requests get `not_read` for Review at once.
 The wait ends when the check succeeds or fails.
 The server waits before it takes the List, staff or news locks.
 After that check, news requests use the kept snapshot immediately, even after a save.
