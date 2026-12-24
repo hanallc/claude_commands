@@ -1920,7 +1920,15 @@ That script removes the folder, route and session variables and starts sccache, 
 With no `sccache` on PATH, it starts the compiler directly.
 Cargo and the tests keep the variables. A wrapper that the caller chose stays, also an empty one.
 `test_cargo_wrapper.test_worktrees_give_sccache_the_same_cargo_variables` proves the variables and the choice of the wrapper.
-A crate that includes a file from its `OUT_DIR`, such as `serde_core`, still has a result for each worktree, and so do the crates that use it.
+sccache also puts the value of `OUT_DIR` into its key. A library of the registry or of Git that includes a file from `OUT_DIR`, such as `serde_core`, gets a copy of this folder.
+The copy is in `$XDG_RUNTIME_DIR/sccache-out-dirs`, and the hash of its content is its name, so the same generated files give the same key in each worktree.
+A copy stays only while a compile holds a shared lock on it. The end of each compile removes the copies with no lock, also those of a stopped compile. The cleanup removes a path only while it is the folder that it locked. The script writes the `OUT_DIR` of the build back into the `.d` file.
+A signal such as Ctrl-C ends the script with the same signal, and no second compile starts.
+These crates compile with their own `OUT_DIR`: a workspace crate, a proc macro, a crate that uses `OUT_DIR` for more than `include!`, `include_str!` or `include_bytes!`, and a crate that writes into the folder. The copy is read-only, so such a write fails and the crate compiles again.
+Each compile that cannot use its copy leaves one journal line with the crate name and the reason `copy not made` or `copy compile failed`. Count the lines with `journalctl -t sccache-out-dirs`.
+`test_cargo_wrapper.test_worktrees_give_sccache_the_same_generated_files_folder` proves this.
+The wrapper removes the `-rpath` words that end in `/outputs/out/lib` from `NIX_LDFLAGS`. A Nix development shell adds them, and they name the worktree in each proc macro.
+The content of a proc macro is a part of the key of each crate that uses it. `test_cargo_wrapper.test_a_build_links_with_no_run_path_into_the_worktree` proves this.
 A call already in `builds.slice` runs at once, unless it runs under `builds-detached.slice`.
 Such a call comes from a queued step or an editor scope, so it has no second queue place.
 A queued step or a reserved `queue_place` program of a detached run also runs its calls at once.
