@@ -136,7 +136,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function changed(){window.dispatchEvent(new Event('console-save-changed'));}
  function lastPress(){
   // Only the open page keeps a press that the browser cannot store.
-  const presses=[...active.values()].filter(entry=>!entry.stored && !entry.confirmed && !canceled.has(entry));
+  const presses=[...active.values()].filter(entry=>!entry.stored && !entry.confirmed);
   try{
    presses.push(...Object.keys(localStorage).filter(key=>key.startsWith(prefix)).map(read).filter(entry=>entry?.stored));
   }catch{}
