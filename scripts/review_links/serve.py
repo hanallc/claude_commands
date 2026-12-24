@@ -263,6 +263,7 @@ CONSOLE_DOCUMENTS = {
 
 # Keep the old action path for open tabs and held sends.
 LIST_ACTION_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
+HOLD_ID_HEADER = "X-Send-Hold-Id"
 STORED_LIST_FIELDS = frozenset((b"failure_attempt", list_page.PICTURE_DELETE_SOURCE.encode()))
 FOLLOW_HOLD_PATHS = LIST_ACTION_PATHS | NEW_ITEM_PATHS | frozenset((
     go_ledger.GO_PATH, go_ledger.GO_NO_PATH, images.PAGE_PATH, kill_action.PATH, console_tune.PAGE_PATH))
@@ -2345,6 +2346,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     close_connection: bool
     rfile: BufferedIOBase
     direct_save: send_hold.DirectSave | None = None
+    # The hold of this save. Its ID differs from the ID of the request when an earlier save already has that ID.
+    named_hold: str = ""
     error_message_format: str = page_frame.complete_detail(SimpleHTTPRequestHandler.error_message_format.encode()).decode()
 
     @override
@@ -2352,6 +2355,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if self.direct_save is not None:
             self.direct_save.reply_started = True
         super().send_response(code, message)
+        if self.named_hold:
+            self.send_header(HOLD_ID_HEADER, self.named_hold)
 
     @override
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
@@ -2374,7 +2379,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             identity = (parse_qs(route.query).get("hold", [""])[0] if picture
                         else route.path.removeprefix(send_hold.HOLD_PATH + "/").partition("/")[0])
             if send_hold.valid_hold_id(identity) and server.send_holds.has_hold(identity):
-                return False
+                owner = cast(MacSendHolds, server.send_holds).picture_owner(identity) if picture else ""
+                if not owner:
+                    return False
+                fields = parse_qsl(route.query, keep_blank_values=True)
+                route = route._replace(query=urlencode([(name, owner if name == "hold" else value) for name, value in fields]))
         post = self.command == "POST"
         required = post and (hold or picture or route.path in (pasted_image.PATH, for_you_page.CLEAR_PATH, settings_page.PAGE_PATH,
                             page_frame.PAGE_SAVE_REPORT_PATH, review_page.SAVE_FAILURE_PATH)
@@ -7312,6 +7321,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         else:
                             direct = work.enter_context(holds.direct(self.path, headers, body, key,
                                                                    token_checked=token_checked, identity=original_body))
+                        self.named_hold = direct.hold if isinstance(direct, send_hold.DirectSave) else direct["hold"]
                         if isinstance(direct, send_hold.DirectSave):
                             direct.follow_hold = follow and (server.mode is ServerMode.LIVE or bool(request))
                             direct.repeats_failure = direct.follow_hold or bool(request)
@@ -7347,6 +7357,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.saved_reply(held)
         finally:
+            self.named_hold = ""
             self.rfile = original
 
     def list_signature(self, route: SplitResult, body: bytes) -> ListSignature:
@@ -7859,9 +7870,12 @@ class StudioSendHolds(send_hold.Holds):
             return receipt
 
         super().__init__(folder, replay, record_replay=records.record_hold_replay, tracked_paths=tracked_paths | CARD_SAVE_PATHS,
-                         other_paths=OUTSIDE_LIST, check=check, picture_receipt=partial(picture_saves.batch, folder.parent))
+                         other_paths=OUTSIDE_LIST, check=check, picture_receipt=self.picture_batch)
         self._held_unlinks: dict[str, HeldSequenceUnlink] = {}
         self.admission_lock: threading.Lock = threading.Lock()
+
+    def picture_batch(self, count: str, saved: send_hold.PendingFile, response: send_hold.HeldResponse) -> send_hold.PictureBatch:
+        return picture_saves.batch(self._folder.parent, count, saved, response)
 
     @override
     def shared_values(self, saved: send_hold.PendingFile) -> frozenset[str]:
@@ -8054,6 +8068,23 @@ class MacSendHolds(StudioSendHolds):
         super().__init__(forward.root / send_hold.HOLD_FOLDER, replay, attempts=attempts, tracked_paths=tracked_paths)
 
     @override
+    def picture_batch(self, count: str, saved: send_hold.PendingFile, response: send_hold.HeldResponse) -> send_hold.PictureBatch:
+        """natedev saves the pictures of a record press. Keep the address of its hold as their destination."""
+        if not record_address(urlsplit(saved["path"])):
+            return super().picture_batch(count, saved, response)
+        target = send_hold.UnknownDestination(kind="unknown", path=f'{send_hold.HOLD_PATH}/{saved.get("request_id", "")}')
+        return send_hold.PictureBatch(count=int(count) if count.isdecimal() else 0, target=target, results={})
+
+    def picture_owner(self, hold_id: str) -> str:
+        """Return the natedev hold that has the words of this press, or "" when the Mac keeps the pictures."""
+        try:
+            target = self.pictures(hold_id)["target"]
+        except send_hold.StoreError:
+            return ""
+        prefix = send_hold.HOLD_PATH + "/"
+        return target["path"].removeprefix(prefix) if target["kind"] == "unknown" and target["path"].startswith(prefix) else ""
+
+    @override
     def _send(self, hold_id: str) -> bool:
         saved = self._active[hold_id]
         route = urlsplit(saved["path"])
@@ -8072,11 +8103,11 @@ class MacSendHolds(StudioSendHolds):
             # One signed delete removes the picture, so its other items need no field.
             form = b"&".join(part for part in form.split(b"&") if part.partition(b"=")[0] not in STORED_LIST_FIELDS)
         try:
-            result, hold = self._ask("POST", route, headers, form)
+            result, hold, held = self._ask("POST", route, headers, form)
             if hold:
                 # natedev has the press now. The hold that it names has the result.
-                held = cast(dict[str, object], json.loads(result.body)).get("hold", hold_id)
-                result, hold = self._ask("GET", urlsplit(f"{send_hold.HOLD_PATH}/{held}"), [], b"")
+                held = str(cast(dict[str, object], json.loads(result.body)).get("hold", hold_id))
+                result, hold, _ = self._ask("GET", urlsplit(f"{send_hold.HOLD_PATH}/{held}"), [], b"")
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
             return self._keep(hold_id, "No answer from natedev.")
         if hold or result.needs_retry():
@@ -8085,11 +8116,13 @@ class MacSendHolds(StudioSendHolds):
         if result.status >= 400:
             print(f"review-links: natedev refused a stored press with HTTP {result.status}. The Mac kept its words.",
                   file=sys.stderr)
+        # The picture receipt reads the ID that natedev uses.
+        self._active[hold_id] = {**saved, "request_id": held or hold_id}
         self._record_replay(hold_id, result)
         return True
 
-    def _ask(self, method: str, route: SplitResult, headers: Headers, form: bytes) -> tuple[send_hold.HeldResponse, bool]:
-        """Return the answer of natedev, and whether natedev still works on the press."""
+    def _ask(self, method: str, route: SplitResult, headers: Headers, form: bytes) -> tuple[send_hold.HeldResponse, bool, str]:
+        """Return the answer of natedev, whether natedev still works on the press, and the hold that it names."""
         status, received, body = self.forward.send(method, route, headers, form)
         fields = {name.lower(): value for name, value in received}
         try:
@@ -8102,7 +8135,9 @@ class MacSendHolds(StudioSendHolds):
         # The hold address answers without the X-Save-Kept header.
         kept = isinstance(answer, dict) and cast(dict[str, object], answer).get("kept") is True
         result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""), kept)
-        return result, status == 202 and fields.get("x-send-hold") in ("held", "pending")
+        named = fields.get(HOLD_ID_HEADER.lower(), "")
+        return (result, status == 202 and fields.get("x-send-hold") in ("held", "pending"),
+                named if send_hold.valid_hold_id(named) else "")
 
     @override
     def _write(self, hold_id: str, saved: send_hold.HoldFile) -> None:

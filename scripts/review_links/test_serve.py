@@ -50,7 +50,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    change_browser, for_you, for_you_page, new_item_dialog, review_submissions, console_tune, page_frame, pasted_image, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
+    change_browser, for_you, for_you_page, new_item_dialog, review_submissions, console_tune, page_frame, pasted_image, picture_saves, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
     list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
@@ -295,7 +295,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         self.assertIn((send_hold.REQUEST_HEADER, key), cast(serve.Headers, call.args[2]))
                 self.assertNotIn("refused", errors.getvalue())
                 self.assertEqual(json.loads((folder / f"{key}.json").read_bytes())["state"], "released")
-                self.assertEqual([path for path in folder.rglob(f"{key}.json") if path.parent != folder], [])
+                self.assertEqual([path for path in mac.root.rglob(f"{key}.json") if path.parent != folder], [])
 
     def test_mac_sends_a_picture_to_the_machine_that_has_its_words(self) -> None:
         mac = self.mac_server(self.root.parent / "mac")
@@ -309,6 +309,68 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 path = pasted_image.PICTURE_PATH + "?" + urlencode({"hold": hold, "number": 1, "name": "a.png"})
                 self.assertEqual(self.held_http("POST", path, b"picture", headers={"Content-Type": "image/png"})[::2], expected)
                 self.assertEqual(send.call_count, sends)
+
+    def test_mac_stored_press_gives_its_picture_to_the_item(self) -> None:
+        """The words of an old press are on natedev, so its picture goes there, also when natedev names another hold."""
+        from scripts.review_links.test_review_submissions import PNG
+
+        _, form, _ = self.joined_picture_delete_forms()
+        mac = self.mac_server(self.root.parent / "mac")
+        holds = mac.send_holds
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}",
+                   send_hold.PICTURES_HEADER: "1"}
+        folder = mac.root / send_hold.HOLD_FOLDER
+
+        def picture_path(hold: str, name: str) -> str:
+            return pasted_image.PICTURE_PATH + "?" + urlencode({"hold": hold, "number": 1, "name": name})
+
+        def press(words: str, *, valid: bool = True) -> str:
+            request = uuid4().hex
+            token = list_page.request_token(mac.root, staff.StaffId(form["keeper"]), form["id"], request) if valid else "0" * 64
+            fields = {**form, "action": "tell", "words": words, "request": request, "token": token}
+            return holds.hold(studio_page.PAGE_PATH, headers, urlencode(fields).encode(), 60)["hold"]
+
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)),
+              patch.object(picture_saves, "receive", wraps=picture_saves.receive) as receive):
+            for name, other in (("same.png", False), ("other.png", True)):
+                with self.subTest(name=name):
+                    receive.reset_mock()
+                    key = press(f"Words of {name}")
+                    if other:
+                        # natedev already has different words with this ID, so it makes a hold with another ID.
+                        _ = self.server.send_holds.hold(studio_page.PAGE_PATH, {}, b"words=other", 60, request_id=key)
+                    self.assertEqual(self.held_http("POST", picture_path(key, name), base64.b64decode(PNG),
+                                                    headers={"Content-Type": "image/png"})[0], 503)
+                    self.assertTrue(holds.send_now(key))
+                    self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{key}")[0], 200)
+                    self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{key}/confirm", b"")[0], 200)
+                    receive.reset_mock()
+
+                    def send_picture() -> tuple[int, dict[str, object]]:
+                        code, _, reply = self.held_http("POST", picture_path(key, name), base64.b64decode(PNG),
+                                                        headers={"Content-Type": "image/png"})
+                        return code, reply
+
+                    # natedev writes the picture list after its answer, so the browser can need a second attempt.
+                    deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                    while (first := send_picture())[0] == 503:
+                        self.assertLess(time.monotonic(), deadline, "natedev did not accept the picture.")
+                    self.assertEqual((first[0], first[1]["result"]), (200, "stored"))
+                    self.assertEqual(send_picture(), first)
+                    self.assertTrue(all(call.args[1] is self.server.send_holds for call in receive.call_args_list))
+                    self.assertEqual({call.args[2] == key for call in receive.call_args_list}, {not other})
+                    item = list_records.load(staff.StaffId(form["keeper"]), form["id"])
+                    self.assertIn(f"Words of {name}", str(item))
+                    line = f"Picture 1 ({name}) {first[1]['path']}"
+                    self.assertEqual(sum(line in saved.words for saved in the_list.feedback_requests(item).values()), 1)
+            # A refused press has no picture list. The page gets the refusal and sends no picture.
+            with redirect_stderr(StringIO()):
+                key = press("Refused words", valid=False)
+                self.assertTrue(holds.send_now(key))
+                self.assertGreaterEqual(self.held_result(f"{send_hold.HOLD_PATH}/{key}")[0], 400)
+            refusal, = (path for path in mac.root.rglob(f"{key}.json") if path.parent != folder)
+            self.assertNotIn("pictures", cast(dict[str, object], json.loads(refusal.read_bytes())))
+            self.assertIn("body", cast(dict[str, object], json.loads((folder / f"{key}.json").read_bytes())))
 
     def test_mac_save_log_names_a_press_that_natedev_kept(self) -> None:
         mac = self.mac_server(self.root.parent / "mac")
