@@ -3814,7 +3814,7 @@ For the kept Hana CPU box, the feed reads the type from the setup record for the
 The Machine cell shows `—` when these records give no type.
 
 The hand command runs the same `gpu_setup` check before its preparation.
-Its folder is the exported trial source under `~/.local/state/gpu-size-trial`.
+Its folder is the exported trial source under `<build root>/claude/.aws`.
 Its need reads only `build` peaks whose folder is under that root, so Cargo build peaks never size it.
 Without such a peak, it uses `program_first_peak_gib.test-affected` (4 GiB) as its first need.
 The row carries no verify call, so it holds no verify place and no `claude_commands` test place.
