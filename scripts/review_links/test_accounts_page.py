@@ -7471,6 +7471,44 @@ window.fetch=(path,options)=>{
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_a_new_page_shows_one_time_a_refusal_that_a_different_page_got(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=JSON.parse(sessionStorage.failures ?? '[]'),check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const mark=()=>document.querySelector('[data-pilot-role=producer] [data-move-member-mark]')?.textContent;
+ const visit=Number(sessionStorage.visit ?? 0);
+ try{
+  releaseMoveData();await flush();await flush();
+  if(visit===0){
+   // This send has no row on the page, as a send from a different page.
+   const entry=saveOutbox.start('left',location.pathname,new Headers({'Content-Type':'application/json'}),
+    JSON.stringify({action:'submit',scope:{role:'producer'},target:{profile:'claude:opus:high',account:'claude1'},
+     preview_id:'p',request_id:'timed',when:{source:'claude3',percent:7,measure:'all-models'}}),
+    'Accounts','Save',undefined,undefined,undefined,undefined,true);
+   await saveOutbox.send(entry);
+   check(mark()===undefined,'The first page does not show the refusal.');
+  }else if(visit===1) check(mark()==='Not moved: The account is full.','The next page shows the reason: '+mark());
+  else check(mark()===undefined,'A later page does not show it again: '+mark());
+ }catch(error){failures.push(String(error));}
+ if(visit<2){
+  sessionStorage.failures=JSON.stringify(failures);sessionStorage.visit=visit+1;location.reload();return;
+ }
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        refuse = """<script>
+const fixtureFetch=window.fetch;
+window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(options.body).when
+ ? Promise.resolve(Response.json({state:'refused',reason:'The account is full.'},{status:409}))
+ : fixtureFetch(path,options);
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        first, last = page.split("</script>", 1)
+        page = first + "</script>" + refuse + last
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_a_live_unit_or_showrunner_offers_only_claude_models(self) -> None:
         probe = r"""<script>
 (async()=>{

@@ -3494,7 +3494,7 @@ async function requestMove(action,fields){
  // The browser keeps a scheduled save and repeats it until the server answers.
  const send=fields.when ? heldFetch.setting : fetch;
  const response=await send(location.pathname,{method:'POST',signal:pageRequestSignal(),
-  ...(fields.when && {itemName:'Accounts',buttonName:'Save'}),
+  ...(fields.when && {itemName:'Accounts',buttonName:'Save',keepRefusal:true}),
   headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...fields})});
  return moveReply(action,response);
 }
@@ -5284,6 +5284,13 @@ function showWaitingMoves(){
    saveOutbox.send(entry).then(response=>moveReply('submit',response)));
  }
 }
+// A different page can get the refusal of a scheduled save. This page then shows it one time.
+function showRefusedMoves(shown){
+ for(const {body,response} of saveOutbox.takeRefusals(location.pathname)){
+  const request=JSON.parse(body);
+  if(request.request_id!==shown) void finishMove(pressMove(request),moveReply('submit',response));
+ }
+}
 async function finishMove(move,reply){
  try{
   await reply;
@@ -5293,6 +5300,7 @@ async function finishMove(move,reply){
   else move.lost=error;
  }
  move.answered=true;
+ if(move.when) showRefusedMoves(move.request_id);
  moveDataReading=null;moveDataVersion++;
  renderMemberProfiles();updates.restart();
  if(!hold()) void updates.refresh(true);
@@ -5423,6 +5431,7 @@ quotaClear.addEventListener('click',async()=>{
  }
 });
 saveOutbox.resume();
+showRefusedMoves();
 showWaitingMoves();
 renderMemberProfiles();
 void readMoveReceipts();
