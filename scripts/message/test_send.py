@@ -4773,8 +4773,8 @@ class SendTests(SendFixture):
             self.assertEqual(launch.call_args.kwargs["stdin"], lock.fileno())
             self.assertEqual(launch.call_args.args[0][-2:], ["release-worker", "confirm"])
             self.assertEqual(channels[0].recv(1), b"G")
-            self.assertEqual(self.log()[-1]["summary"], "Release worker past lifetime")
-            self.assertEqual(self.log()[-1]["outcome"], "measured")
+            # The successor can start before the last request logs its wait.
+            self.assertEqual([row["outcome"] for row in self.log() if row["summary"] == "Release worker past lifetime"], ["measured"])
             select.assert_not_called()
             self.assertFalse(request.exists())
             self.assertTrue(pending.exists())
