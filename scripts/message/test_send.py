@@ -43,6 +43,7 @@ from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, folder_publication, operation_deadline, session_folder, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import ShortUnixSocket, shared_socket_directory, short_socket_directory
+from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed
 from scripts.message import review_hold, send
 from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
@@ -6581,6 +6582,23 @@ with open(sys.argv[1], "a") as log:
                 report = cast(send.Message, enqueue.call_args.args[0])
                 self.assertEqual(report.message_kind, review_hold.SessionMessageKind.ORDINARY)
                 self.assertFalse(send.batch_sources((batch,)))
+
+    def test_the_mac_decides_a_parked_transfer_although_ssh_ends_with_zero(self) -> None:
+        identity = staff.StaffId("peer:" + "b" * 32)
+        send.enqueue(send.Message("session:recipient", "session:author", "", "Report", None), "parked", send.now(),
+                     recipient=send.StableRecipient(identity), peer_host="mac", kept_after_busy=True)
+        path = send.queue_path(identity)
+        parked, = send.read_queue(path)
+        _ = parked.pop("kept_after_busy", None)
+        _ = path.write_text(json.dumps(parked) + "\n")
+        parked, = send.read_queue(path)
+        stored = "PARKED " + parked.get("kept_id", "")
+        for name, reply, moved in (("failed", printed(1, stored), False), ("no exit code", stored, False),
+                                   ("stored", printed(0, stored), True)):
+            with (self.subTest(name=name), hidden_exit_codes(),
+                  mock.patch.object(send, "run", return_value=(0, reply, ""))):
+                self.assertEqual(send.transfer_parked_peer(identity), moved)
+                self.assertEqual(send.read_queue(path), [] if moved else [parked])
 
     def test_default_sender_gets_a_notice(self) -> None:
         thread = self.warning_target()

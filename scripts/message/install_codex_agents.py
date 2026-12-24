@@ -66,19 +66,21 @@ def install_agents(agents_file: Path, text: bytes) -> bool:
 
 def install_remote(host: str, text: bytes, arguments: list[str]) -> int:
     """Run the same installer on the host without needing a remote checkout."""
+    # The host runs this file as text, so only this function can import from the checkout.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from scripts.lib import peer_reach
+
     source = Path(__file__).read_text(encoding="utf-8")
     command = ('"$HOME/.claude/scripts/lib/py" -c ' + shlex.quote(source)
                + " " + shlex.join(["--from-stdin", *arguments]))
     try:
-        done = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", host, command],
-            input=text, capture_output=True, timeout=20, check=False,
-        )
+        done = peer_reach.confirmed_process(host, ("ssh", "-o", "BatchMode=yes", host), command, lambda argv: subprocess.run(
+            argv, input=text.decode("utf-8"), capture_output=True, encoding="utf-8", timeout=20, check=False))
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"install_codex_agents.py: ssh {host}: {error}", file=sys.stderr)
         return 1
-    _ = sys.stdout.buffer.write(done.stdout)
-    _ = sys.stderr.buffer.write(done.stderr)
+    print(done.stdout, end="")
+    print(done.stderr, end="", file=sys.stderr)
     return 0 if done.returncode == 0 else 1
 
 

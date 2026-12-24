@@ -34,6 +34,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.hooks import conversation_pause
 from scripts.lib.stop_injection_test_support import stop_in_child
 from scripts.lib.socket_test_support import shared_socket_directory
+from scripts.mac_test.mac_ssh_test_support import real_exit_codes
 from scripts.message import escalate, review_hold, send
 from scripts.message import failed_lookup
 from scripts.message.relay_test_support import write_relay_record
@@ -394,6 +395,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
     def setUp(self) -> None:
         _ = self.enterContext(mock.patch.object(names, "load_names", return_value=fixture_names()))
         super().setUp()
+        _ = self.enterContext(real_exit_codes())
         self.staff_rows: dict[str, staff.StaffRow] = {}
         def read_membership() -> staff.StaffSnapshot:
             return staff.StaffSnapshot(tuple(self.staff_rows.values()))

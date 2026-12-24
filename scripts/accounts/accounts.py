@@ -53,7 +53,7 @@ from scripts.production.development_roles import base_kind
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, boot_identity, claude_flags, conf, file_lock, machines, models_registry, operation_deadline, process_start, registry_rows, session_folder, session_footer  # noqa: E402
+from scripts.lib import atomic_file, boot_identity, claude_flags, conf, file_lock, machines, models_registry, operation_deadline, peer_reach, process_start, registry_rows, session_folder, session_footer  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -1668,13 +1668,14 @@ def _update_codex(options: list[str], *, account_config: conf.ConfigRead | ReadC
     machine = remote.other_machine()
     command = 'CODEX_HOME="$HOME/.codex" "$HOME/.local/bin/codex" update >&2 && "$HOME/.local/bin/codex" --version'
     try:
-        updated = subprocess.run(["ssh", "-o", "BatchMode=yes", machine, command],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=account_config.whole("codex_update_timeout_seconds"), check=False)
+        updated = peer_reach.confirmed_process(machine, ("ssh", "-o", "BatchMode=yes", machine), command, lambda argv: subprocess.run(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=account_config.whole("codex_update_timeout_seconds"), check=False))
     except (subprocess.TimeoutExpired, OSError):
         print(f"{machine}: unreachable; run codex update there")
         return 1
-    if updated.returncode == 255:
-        print(f"{machine}: unreachable; run codex update there")
+    if updated.returncode == peer_reach.SSH_NOT_CONNECTED:
+        reason = "the update result is not known" if peer_reach.NO_EXIT_CODE in updated.stderr else "unreachable"
+        print(f"{machine}: {reason}; run codex update there")
         return 1
     if updated.returncode:
         print(f"{machine}: update failed (exit {updated.returncode})")
@@ -2412,10 +2413,10 @@ def _run_queued_profile_move(entry: next_moves.ProfileNextMove) -> subprocess.Co
 def run_profile_on_registry_host(host: str, *arguments: str) -> subprocess.CompletedProcess[str]:
     seconds = conf.read("accounts").whole("role_map_timeout_seconds")
     command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
-    return subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={seconds}", "-o", f"ServerAliveInterval={seconds}",
-         "-o", "ServerAliveCountMax=1", host, command],
-        stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False)
+    ssh = ("ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={seconds}", "-o", f"ServerAliveInterval={seconds}",
+           "-o", "ServerAliveCountMax=1", host)
+    return peer_reach.confirmed_process(host, ssh, command, lambda argv: subprocess.run(
+        argv, stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False))
 
 
 def _run_profile_with_registry(entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:

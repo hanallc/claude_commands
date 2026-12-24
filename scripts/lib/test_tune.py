@@ -590,6 +590,15 @@ class TuneTests(PublicationTestCase):
         self.assertIn("amount=3", repo.git(repo.origin, "show", "main:config/example.conf"))
         self.assertEqual(self.waiting(), [])
 
+    def test_a_mac_write_that_fails_behind_an_ssh_exit_of_zero_is_not_live(self) -> None:
+        for output, error, reason in (("\nrc=2\n", "live_settings: no key\n", "live_settings: no key"),
+                                      ("\nrc=2\n", "", "exit 2"), ("", "", "the exit code is missing")):
+            reply = subprocess.CompletedProcess(["ssh"], 0, output, error)
+            with (self.subTest(output=output, error=error), mock.patch.dict(os.environ, self.repository.env, clear=True),
+                    mock.patch.object(main_publish, "ssh", return_value=reply)):
+                self.assertEqual(live_settings.write_mac("example", "amount", "3", order=1),
+                                 f"mac: not live yet ({reason}); the Mac pull brings it")
+
     def test_a_change_is_live_here_and_on_the_mac_while_main_is_locked_and_main_gets_it_after(self) -> None:
         repo = self.repository
         lock = (repo.checkout / ".git/main-push.lock").open("a")

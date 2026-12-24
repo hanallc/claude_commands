@@ -14,7 +14,7 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 import errno
 import fcntl
 import hashlib
@@ -35,7 +35,7 @@ from functools import cached_property, partial
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
+from typing import IO, TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 
 from scripts.buildlog.repository import checkout_git_environment
@@ -81,6 +81,7 @@ from scripts.worktree.worktree_records import (
 if TYPE_CHECKING:
     from scripts.lib import git_merge_tree, land_main, removal_guard, scratch
     from scripts.lint import tmp_sweep
+    from scripts.mac_test import mac_transport
     from scripts.production import staff
 
 
@@ -995,6 +996,7 @@ def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = Fal
 def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
     """Read the saved branches from the machine that holds the worktrees."""
     from scripts.agents import remote
+    from scripts.lib import peer_reach
 
     if machine != remote.other_machine():
         raise OSError(f"machine {machine} has no configured connection")
@@ -1004,10 +1006,10 @@ def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
         "print(json.dumps([record.branch if (record := checkout_record(Path(path))) else '' "
         "for path in json.load(sys.stdin)]))"
     )
-    result = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", machine, "~/.claude/scripts/lib/py -B -c " + shlex.quote(code)],
-        input=json.dumps([str(path) for path in paths]), capture_output=True, text=True, check=False, timeout=30,
-    )
+    result = peer_reach.confirmed_process(
+        machine, ("ssh", "-o", "BatchMode=yes", machine), "~/.claude/scripts/lib/py -B -c " + shlex.quote(code),
+        lambda argv: subprocess.run(argv, input=json.dumps([str(path) for path in paths]), capture_output=True,
+                                    text=True, check=False, timeout=30))
     if result.returncode:
         raise OSError(failure_detail(result))
     branches = cast(object, json.loads(result.stdout))
@@ -4959,18 +4961,42 @@ def migrate_on_mac(repo: str, *, dry_run: bool) -> int:
 def _run_on_mac(command: str) -> int:
     """Run the command on the Mac with the configured SSH keepalive."""
     from scripts.build_targets import gate_targets, target_config
-    from scripts.mac_test import eligibility
+    from scripts.mac_test import eligibility, mac_transport
 
     connection = eligibility.read_connection_settings(target_config.configured_ssh_target("mac").settings)
-    return _run_ssh(("ssh", *gate_targets.SSH_OPTIONS, "-o", f"ConnectTimeout={gate_targets.SSH_CONNECT_TIMEOUT_SECONDS}",
-                     *eligibility.server_alive_options(connection.unreachable_wait_s), connection.host, command))
+    ssh = ("ssh", *gate_targets.SSH_OPTIONS, "-o", f"ConnectTimeout={gate_targets.SSH_CONNECT_TIMEOUT_SECONDS}",
+           *eligibility.server_alive_options(connection.unreachable_wait_s), connection.host)
+    result = mac_transport.run_mac_command(ssh, command, _run_ssh)
+    if isinstance(result, mac_transport.MacCommandExited):
+        return result.status
+    print(f"migrate on {connection.host}: {mac_transport.failure_line(result)}", file=sys.stderr)
+    return result.ssh_status or 1
 
 
-def _run_ssh(command: tuple[str, ...]) -> int:
-    """Run ssh with stops deferred until it ends, so the claim lasts while the Mac command runs."""
+def _run_ssh(command: Sequence[str]) -> mac_transport.CommandOutput:
+    """Run ssh with stops deferred until it ends, so the claim lasts while the Mac command runs.
+
+    Print each line at once, but not the exit code and the empty line before it.
+    """
+    from scripts.mac_test import mac_transport
+
+    lines: list[str] = []
+    empty = ""
     # ssh runs in its own session, so a terminal or pane signal reaches only this process, which waits.
-    with cancellation.defer_cleanup_signals():
-        return subprocess.run(command, stdin=subprocess.DEVNULL, start_new_session=True, check=False).returncode
+    with (cancellation.defer_cleanup_signals(),
+          subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True,
+                           text=True, errors="replace") as process):
+        assert process.stdout is not None
+        for line in cast(IO[str], process.stdout):
+            lines.append(line)
+            if line == "\n" and not empty:
+                empty = line
+                continue
+            if not line.startswith(mac_transport.MacStatusMarker.RC.value):
+                print(empty + line, end="", flush=True)
+            empty = ""
+        status = process.wait()
+    return mac_transport.CommandOutput(status, "".join(lines), "")
 
 
 def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *, dry_run: bool,
