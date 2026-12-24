@@ -1235,6 +1235,7 @@ The move saves the words of nate from the mapping as the approval of the new rev
 It saves no approval without his words, or if the earlier lines of the document have none.
 A move without his words into an approved document makes a revision that he did not approve.
 The log and the message to the former owner name the move as the source of a conversion.
+The log line that stores this message has the source "nate via Studio". The record format accepts no other source for a Studio message.
 The command preserves existing files and reports a name conflict for review.
 It stores a new or converted Plan as Queued. An existing Plan keeps its state unless it is New.
 The List calculates the displayed state from the lines.
