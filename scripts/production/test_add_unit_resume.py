@@ -460,7 +460,7 @@ class AddUnitResumeTests(AddUnitTestCase):
                     owner = models_registry.prospective_unit_owner(name, intent.parent_id, intent.intent_id, record)
                 else:
                     assert isinstance(member, staff.StaffRow)
-                    accounts.validate_unit_launch_account(intent, record=record, member=member)
+                    _ = accounts.validate_unit_launch_account(intent, record=record, member=member)
                     self.assertEqual(member_launch.configured_launch(member.id, intent=intent), configured)
                     owner = models_registry.resolve_profile_owner("unit", member.id, record)
                     assert isinstance(owner, models_registry.EnrolledProfileOwner)
@@ -531,6 +531,7 @@ class AddUnitResumeTests(AddUnitTestCase):
             _ = stack.enter_context(patch.object(herdr.Herdr, "readiness", return_value={"agent_status": herdr.AgentStatus.DONE, "interactive_ready": True}))
             _ = stack.enter_context(patch.object(herdr.Herdr, "_visible_screen", return_value=screen))
             _ = stack.enter_context(patch.object(accounts, "select_unit_codex_account", return_value=selected))
+            _ = stack.enter_context(patch.object(accounts, "checked_codex_account", return_value=selected))
             _ = stack.enter_context(patch.object(herdr, "read_conversation", side_effect=observe))
             _ = stack.enter_context(patch.object(sessions, "session_liveness", side_effect=liveness))
             def attach(session: str, pid: int) -> add_unit.RunningSessionHandoff:
@@ -751,8 +752,9 @@ class AddUnitResumeTests(AddUnitTestCase):
         identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
         prepared = add_unit.prepare_unit_profile
 
-        def other_profile(*args: object) -> add_unit.UnitProfilePreparation | None:
-            result = cast(Callable[..., add_unit.UnitProfilePreparation | None], prepared)(*args)
+        def other_profile(*args: object, family: models_registry.ProfileFamily) -> add_unit.UnitProfilePreparation | None:
+            self.assertEqual(family, "assigned")
+            result = cast(Callable[..., add_unit.UnitProfilePreparation | None], prepared)(*args, family=family)
             assert result is not None
             settings = models_registry.LaunchSettings("claude", "sonnet", "high", "")
             return result._replace(profile=result.profile._replace(settings=settings))

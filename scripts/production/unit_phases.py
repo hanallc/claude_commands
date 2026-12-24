@@ -343,6 +343,8 @@ def _checked_activity(unit: live_units.LiveUnit) -> str:
               | unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
                   claude=unit_lookup.LiveClaude(activity=activity)))):
             return activity
+        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(process=session_staff.ProvedCodexPaneProcess())):
+            return unit.codex_activity
         case _:
             return ""
 

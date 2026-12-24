@@ -4721,6 +4721,33 @@ class StopResumeTests(unittest.TestCase):
                 key=hold.continuation_key, recipient_kind=None, once_per_key=True)
         self.assertEqual(staff.by_id(row.id), replace(paused, paused=staff.Active()))
 
+    def test_resume_continues_a_live_codex_director_after_the_default_pause(self) -> None:
+        parent = fixture_member("showrunner", name="demo")
+        for kind, name in (("unit", "alpha"), ("showrunner", "demo")):
+            with self.subTest(kind=kind):
+                row = (parent if kind == "showrunner" else
+                       fixture_member("unit", name=name, parent=parent.id, runtime_id=self.entry["session_id"],
+                                      worktree=staff.PresentWorktree(remote.local_machine(), self.root)))
+                _ = staff.set_home(row.id, staff.SessionHome(self.root / ".codex2"))
+                paused = staff.pause(str(row.id), "review")
+                assert isinstance(paused.paused, staff.Paused)
+
+                with (patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({row.current_session: (456,)}, ())),
+                      patch.object(account, "process_codex_home",
+                                   return_value=account.ProcessCodexHome(self.root / ".codex2")),
+                      patch.object(stop_resume, "member_machine", return_value=remote.local_machine()),
+                      patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send_message,
+                      patch.object(quota_state, "no_worker_mode", return_value=False),
+                      redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(shutdown.main(["resume", row.name]), 0)
+                self.assertEqual(staff.by_id(row.id), replace(paused, paused=staff.Active()))
+                self.assertIn(f"{row.name}: active", output.getvalue())
+                self.start.assert_not_called()
+                send_message.assert_called_once()
+                self.assertEqual(send_message.call_args.args[2],
+                                 "Continue where you stopped. Resume your existing workers. Do not open new workers.")
+                self.assertEqual(send_message.call_args.kwargs["key"], paused.paused.resume_key(row.id))
+
     def test_resume_keeps_a_running_test_director_paused_until_its_profile_publishes(self) -> None:
         parent = fixture_member("test_showrunner", name="i1716-fixture-parent")
         row = fixture_member("test_unit", name="i1716-fixture-director", parent=parent.id,
@@ -7471,10 +7498,11 @@ class StopResumeTests(unittest.TestCase):
             self.addCleanup(os.close, descriptor)
             _ = os.write(descriptor, b"1")
 
-        for platform in ("linux", "darwin"):
-            with (self.subTest(platform=platform),
-                  patch.object(moves, "store_file", return_value=self.root / platform / "moves.jsonl"),
-                  patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.entry["session_id"], "CODEX_THREAD_ID": "thread-caller"}),
+        caller = self.entry["session_id"]
+        for platform, session, thread in (("linux", caller, ""), ("darwin", caller, ""), ("linux", "inherited", caller)):
+            with (self.subTest(platform=platform, thread=thread),
+                  patch.object(moves, "store_file", return_value=self.root / f"{platform}-{session}" / "moves.jsonl"),
+                  patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session, "CODEX_THREAD_ID": thread}),
                   patch.object(stop_resume, "_detach", wraps=self.real_detach),
                   patch.object(models_registry, "producer_launch_settings",
                                return_value=models_registry.LaunchSettings("claude", "opus", "high", "")),
@@ -9501,10 +9529,10 @@ class StopResumeTests(unittest.TestCase):
 
     def test_detached_move_keeps_the_requester_for_its_stay_observation(self) -> None:
         log = self.root / "requested-batch.log"
-        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sid-requester"}):
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sid-requester", "CODEX_THREAD_ID": "sid-requester"}):
             result = stop_resume.main(["batch", "--requester", "requester", "--target", "claude4",
                                        "--why", "limit", "--log", str(log), "alpha"])
-            self.assertEqual(os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "")
+            self.assertEqual(staff.caller_identity(), "")
         self.assertEqual(result, 0)
         self.confirm.assert_called_once_with(stop_resume.ClaudeUp(self.entry["session_id"], "w1:p2", "claude4"),
                                              "requester", "limit")
@@ -13985,6 +14013,26 @@ class MoveNowTests(unittest.TestCase):
             _ = self.group_holder(child, age=5)
             self.assertEqual(self.moves_at_the_limit("alpha", stuck_seconds=60), [self.up("alpha")])
             self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+
+    def test_a_group_move_hands_off_the_codex_session_that_calls_it(self) -> None:
+        identity = str(uuid4())
+        operation = uuid4().hex
+        signals: list[int] = []
+        with ExitStack() as stack:
+            sources = self._scheduled_sources(stack, (identity,), signals)
+            parent = fixture_member("showrunner", name="linus")
+            _ = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=identity,
+                               worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+            _ = cast(object, stack.enter_context(patch.dict(os.environ, {
+                "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": identity})))
+            _ = stack.enter_context(patch.object(stop_resume, "running_on_account", return_value=sources[identity]))
+            detach = stack.enter_context(patch.object(stop_resume, "_detach"))
+            _ = stack.enter_context(patch.object(stop_resume, "_resume_move", return_value=self.up(identity)))
+            result = stop_resume.move_sessions([identity], "claude3", why="weekly limit", cause="auto",
+                                               intent=moves.SelectedGroupMove("units", operation, operation))
+        self.assertEqual(result, [stop_resume.MoveHandedOff(identity)])
+        self.assertEqual(signals, [])
+        detach.assert_called_once()
 
     @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
     def test_scheduled_move_ends_the_proved_holder_at_the_limit_then_moves_the_row(self) -> None:

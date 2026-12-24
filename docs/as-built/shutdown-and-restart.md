@@ -280,6 +280,8 @@ The command changes to the saved folder before the account launch.
 The pane receives one opening message after identity confirmation.
 
 Resume, restart and account moves start a session in its own pane.
+Each start of a producer, a showrunner or a unit on Codex sets `STAFF_ID` for the process. This includes a resume that a member runs in its own pane, and a program change.
+The first start of a new member does not set it, because the staff row takes its id from the thread that the start makes. `agents cast --attach` does not set it before the next start.
 The own pane is a pane that runs the member, else the newest pane whose launch record names the member and no other member runs in.
 `herdr.saved_row_tab` waits within `own_pane_shell_seconds` (`config/shutdown.conf`) for that pane to reach the shell, then reuses it.
 When the wait ends first, the start is refused with one line.
@@ -349,7 +351,7 @@ A selected caller hands off the batch before any signal.
 Linux uses a user systemd service.
 macOS uses a detached process.
 An optional warning lasts for the requested duration.
-The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff.
+The detached batch clears `CODEX_THREAD_ID` and `CLAUDE_CODE_SESSION_ID` to prevent another handoff.
 The shutdown state folder's `logs` directory stores one final line per member.
 
 A move changes an ordinary conversation of a unit or showrunner on Claude to Code Mode, as a restart does.
@@ -1613,7 +1615,7 @@ The record holds only rows that a restart starts:
   An unavailable transcript keeps the conversation and prints one anomaly line. The start continues.
   The `accounts.py exec` command and terminal relaunch use plain resume.
   A director on Codex needs no takeover and keeps its conversation.
-  A cast, a promote and a demote keep their conversation. The session and its staff row keep the mode of the conversation. An ordinary conversation changes to Code Mode at its next restart or account move.
+  A cast, a promote, a demote and a repeat of a saved start keep their conversation. The session and its staff row keep the mode of the conversation. An ordinary conversation changes to Code Mode at its next restart or account move.
   A clone of a Claude session keeps the mode of its source.
   The `set-code-mode` and `clear-code-mode` verbs of `staff.py` set and remove the mark.
 - The SessionStart hook saves the mode of each Claude session in its launch record: `1` with Code Mode, `0` without it. A resume or a move reads the transcript for the mode only when the staff row has no mark and the record has no value. The value `0` never reaches the Claude process. In a pane that restores its conversation, the mode that the start selects replaces the saved mode.

@@ -208,7 +208,7 @@ def move_questions(request: Demotion) -> None:
 
 def launch(request: Demotion) -> int:
     record = staff.snapshot()
-    row = record.by_id(request.child.owner.id) if is_test_kind(request.child.owner.kind) else None
+    row = record.by_id(request.child.owner.id)
     session = row.current_session if row is not None else request.native.session_id
     codex = isinstance(request.native, promote_showrunner.BoundCodexDirector)
     match live_session(session, record):
@@ -301,7 +301,7 @@ def restore(path: Path) -> int:
             member = staff.authority_snapshot().by_id(source.id)
             if member is not None:
                 session = member.current_session
-        codex = tracked and fields.get("family") == "codex"
+        codex = fields.get("family") == "codex"
         if codex and "restore_pane" in fields:
             pending = cast(PendingCodexRestore, fields["restore_pane"])
             if pending["native"] != session:
