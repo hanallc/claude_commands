@@ -52,13 +52,13 @@ class Diagnostic(TypedDict):
     file: str
     severity: str  # "error" | "warning" | "information"
     message: str
-    range: Range
+    range: NotRequired[Range]  # absent when the diagnostic is about the whole file
     rule: NotRequired[str]
 
 class Summary(TypedDict):
-    filesAnalyzed: int
-    errorCount: int
-    warningCount: int
+    filesAnalyzed: object  # parse_basedpyright_output checks that the three counts are integers
+    errorCount: object
+    warningCount: object
     informationCount: int
     timeInSec: float
 
@@ -143,7 +143,12 @@ def build_hold_in_force() -> bool:
         # Start the check. If a hold then stops it, the hook says "not checked".
         return False
 
-def exit_reason(exit_code: int) -> str:
+def stderr_detail(stderr: str) -> str:
+    """The first line of text, in the form that follows a reason."""
+    text = stderr.strip()
+    return f": {text.splitlines()[0]}" if text else ""
+
+def exit_reason(exit_code: int, stderr: str) -> str:
     """Tell why basedpyright ended without a check result."""
     # A shell wrapper exits with 128 + signal. The installed Python wrapper calls
     # sys.exit(-signal), which gives 256 - signal. 255 is also a usual error code.
@@ -156,7 +161,7 @@ def exit_reason(exit_code: int) -> str:
     try:
         return f"{signal.Signals(number).name} stopped basedpyright"
     except ValueError:
-        return f"basedpyright ended with exit code {exit_code}{FAULT_EXIT_CODES.get(exit_code, '')}"
+        return f"basedpyright ended with exit code {exit_code}{FAULT_EXIT_CODES.get(exit_code, '')}{stderr_detail(stderr)}"
 
 def parse_basedpyright_output(output_json: str) -> CheckResult | NotChecked:
     """Read the counts and the diagnostics from the basedpyright JSON output."""
@@ -166,12 +171,12 @@ def parse_basedpyright_output(output_json: str) -> CheckResult | NotChecked:
         return NotChecked("the basedpyright output is not JSON")
     try:
         summary = output['summary']
-        no_file_analyzed = summary['filesAnalyzed'] < 1
-        error_count = summary['errorCount']
-        warning_count = summary['warningCount']
+        file_count, error_count, warning_count = summary['filesAnalyzed'], summary['errorCount'], summary['warningCount']
     except (KeyError, TypeError):
         return NotChecked("the basedpyright output has no valid summary")
-    if no_file_analyzed:
+    if not (isinstance(file_count, int) and isinstance(error_count, int) and isinstance(warning_count, int)):
+        return NotChecked("the basedpyright output has no valid summary")
+    if file_count < 1:
         return NotChecked("basedpyright analyzed no file")
 
     error_lines: list[str] = []
@@ -179,9 +184,9 @@ def parse_basedpyright_output(output_json: str) -> CheckResult | NotChecked:
 
     for diag in output['generalDiagnostics']:
         file_base = Path(diag['file']).name
-        line_num = diag['range']['start']['line']
+        location = f"{file_base}:{diag['range']['start']['line']}" if 'range' in diag else file_base
         message = diag['message']
-        line_text = f"  {file_base}:{line_num}: {message}"
+        line_text = f"  {location}: {message}"
 
         if diag['severity'] == 'error':
             error_lines.append(f"❌ {line_text}")
@@ -225,9 +230,9 @@ def check_file(target: Path) -> CheckResult | NotChecked:
         return NotChecked(f"basedpyright did not start ({error})")
 
     if process.returncode not in CHECKED_EXIT_CODES:
-        return NotChecked(exit_reason(process.returncode))
+        return NotChecked(exit_reason(process.returncode, process.stderr))
     if not process.stdout.strip():
-        return NotChecked(f"basedpyright gave no output (exit code {process.returncode})")
+        return NotChecked(f"basedpyright gave no output (exit code {process.returncode}){stderr_detail(process.stderr)}")
 
     result = parse_basedpyright_output(process.stdout)
     # Unconfigured directories run at default strictness, so their warnings

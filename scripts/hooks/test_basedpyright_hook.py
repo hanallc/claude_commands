@@ -60,8 +60,9 @@ class HookFixture(unittest.TestCase):
         _ = self.program.write_text(f"#!{interpreter}\nopen({str(self.started)!r}, 'w').close()\n{body}\n")
         self.program.chmod(0o755)
 
-    def install_output(self, stdout: str, exit_code: int = 0) -> None:
-        self.install(f"print({stdout!r}, end='')\nraise SystemExit({exit_code})")
+    def install_output(self, stdout: str, exit_code: int = 0, *, stderr: str = "") -> None:
+        self.install(f"import sys\nprint({stdout!r}, end='')\nprint({stderr!r}, end='', file=sys.stderr)\n"
+                     + f"raise SystemExit({exit_code})")
 
     def run_hook(self, payload: str | None = None, *, time_limit: float = 600) -> dict[str, object]:
         """Run the hook file. The test folder is below a temp root, so the hook gets no temp roots."""
@@ -91,7 +92,7 @@ class NotCheckedTests(HookFixture):
         self.assert_not_checked("SIGTERM stopped basedpyright")
 
     def test_shell_wrapper_exit_code_names_the_signal(self) -> None:
-        self.install_output("", 128 + 9)
+        self.install_output("", 128 + 9, stderr="Killed\n")
         self.assert_not_checked("SIGKILL stopped basedpyright")
 
     def test_python_wrapper_exit_code_names_the_signal(self) -> None:
@@ -115,13 +116,18 @@ class NotCheckedTests(HookFixture):
         self.install_output(report(), 4)
         self.assert_not_checked("basedpyright ended with exit code 4 (wrong arguments)")
 
+    def test_exit_code_reason_has_the_first_stderr_line(self) -> None:
+        self.install_output("", 4, stderr="\n  File or directory edited.py does not exist\nsecond line\n")
+        self.assert_not_checked("basedpyright ended with exit code 4 (wrong arguments): "
+                                + "File or directory edited.py does not exist")
+
     def test_unknown_exit_code(self) -> None:
         self.install_output(report(), 255)
         self.assert_not_checked("basedpyright ended with exit code 255")
 
     def test_crash_without_output(self) -> None:
         self.install("raise RuntimeError('crash')")
-        self.assert_not_checked("basedpyright gave no output (exit code 1)")
+        self.assert_not_checked("basedpyright gave no output (exit code 1): Traceback (most recent call last):")
 
     def test_empty_output(self) -> None:
         self.install_output("\n")
@@ -148,6 +154,16 @@ class NotCheckedTests(HookFixture):
             '{"generalDiagnostics": [], "summary": {"filesAnalyzed": null, "errorCount": 0, "warningCount": 0}}')
         self.assert_not_checked("the basedpyright output has no valid summary")
 
+    def test_summary_with_null_error_count(self) -> None:
+        self.install_output(
+            '{"generalDiagnostics": [], "summary": {"filesAnalyzed": 1, "errorCount": null, "warningCount": 0}}')
+        self.assert_not_checked("the basedpyright output has no valid summary")
+
+    def test_summary_with_null_warning_count(self) -> None:
+        self.install_output(
+            '{"generalDiagnostics": [], "summary": {"filesAnalyzed": 1, "errorCount": 0, "warningCount": null}}')
+        self.assert_not_checked("the basedpyright output has no valid summary")
+
     def test_no_file_analyzed(self) -> None:
         self.install_output(report(files=0))
         self.assert_not_checked("basedpyright analyzed no file")
@@ -161,8 +177,8 @@ class NotCheckedTests(HookFixture):
         self.assert_not_checked(f"basedpyright did not start ([Errno 2] No such file or directory: '{self.program}')")
 
     def test_other_error(self) -> None:
-        self.install_output(report({"file": "edited.py", "severity": "error", "message": "no range"}), 1)
-        self.assert_not_checked("the hook had an error (KeyError: 'range')")
+        self.install_output(report({"file": "edited.py", "severity": "error"}), 1)
+        self.assert_not_checked("the hook had an error (KeyError: 'message')")
 
 
 class CheckedTests(HookFixture):
@@ -185,6 +201,19 @@ class CheckedTests(HookFixture):
             "hookSpecificOutput": {
                 "hookEventName": "PostToolUse",
                 "additionalContext": "\n❌   edited.py:3: wrong type\n⚠️   edited.py:3: unused\n1 errors, 1 warnings\n",
+            },
+        })
+
+    def test_error_without_range_keeps_each_diagnostic(self) -> None:
+        """basedpyright gives no range for a diagnostic about a whole file."""
+        whole_file: dict[str, object] = {"file": "/project/edited.py", "severity": "error", "message": "import cycle"}
+        self.install_output(report(whole_file, diagnostic("error", "wrong type"), diagnostic("warning", "unused")), 1)
+        self.assertEqual(self.run_hook(), {
+            "systemMessage": "💥 basedpyright failed",
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": "\n❌   edited.py: import cycle\n❌   edited.py:3: wrong type\n"
+                                     + "⚠️   edited.py:3: unused\n2 errors, 1 warnings\n",
             },
         })
 
