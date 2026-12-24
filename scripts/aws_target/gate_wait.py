@@ -201,8 +201,7 @@ class BoxWait:
                     and now - watch.last_answer >= watch.unreachable_wait_s):
                 return True
             if (log_etag and log_etag != watch.downloaded_log_etag
-                    and self.artifacts.download(watch.bucket, prefix + 'gate.log', self.folder / 'gate.log',
-                                                region=watch.region)):
+                    and self.artifacts.download(watch.bucket, prefix + 'gate.log', self.folder / 'gate.log')):
                 log = page.publish_log(self.folder, self.clock())
                 if log.final or log.notice:
                     return True
@@ -215,7 +214,9 @@ class BoxWait:
             watch.last_answer = now
         except AwsUnavailable as error:
             watch.last_answer = now
-            return not watch.s3_outage.retry_after_failure(error, self.clock())
+            if not watch.s3_outage.retry_after_failure(error, self.clock()):
+                print(f'Cloud gate wait: the controller continues after this S3 failure: {error}', flush=True)
+                return True
         return False
 
     def wait(self) -> None:

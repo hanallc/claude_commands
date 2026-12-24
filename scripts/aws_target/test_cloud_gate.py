@@ -49,7 +49,7 @@ from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_avail
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fetch_account_charges
 from scripts.aws_target.cloud_gate_test_support import FakeGateAws
 from scripts.aws_target.config import AwsOn, CloudGateDisabled, SpotPolicy, gate_spot_policy, read_settings
-from scripts.aws_target import launch_watch, machines
+from scripts.aws_target import gate_wait, launch_watch, machines
 from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.controller_lock import account_stack_lock, control_lock
@@ -9129,8 +9129,8 @@ class GateDispatchJournalTests(unittest.TestCase):
             command = ['cloud_gate.py', '--worker', str(folder), '--sidecar', str(progress),
                        '--placement-journal', str(dispatch.journal.path)]
 
-            def execute(registered: Path, worker: Callable[[], cloud_gate.GateWorker]) -> int:
-                self.assertEqual(registered, folder)
+            def execute(registered: Path, worker: Callable[[], cloud_gate.GateWorker], handoff: object) -> int:
+                self.assertEqual((registered, handoff), (folder, gate_wait.LOOP_IN_PROCESS))
                 instance = worker()
                 self.assertEqual(instance.book.directory, dispatch.binding.directory)
                 self.assertEqual(instance.settings_path, dispatch.binding.account_settings)
