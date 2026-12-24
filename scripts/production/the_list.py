@@ -12986,6 +12986,7 @@ def _mark_request_time(item: ListItem) -> Timestamp:
 def nate_waits_for_team(item: ListItem) -> bool:
     """Tell if nate's open question is newer than each ask, mark and question that waits for him.
 
+    Equal words select the open question again, so the time of the last ask counts.
     Needs me, its Go rows and all its counts use this rule. A request after his question shows at once.
     A request with no recorded time also shows.
     """
@@ -13001,6 +13002,9 @@ def nate_waits_for_team(item: ListItem) -> bool:
               and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN and isinstance(exchange.asked_at, datetime)]
     if not asked:
         return False
+    opened = open_question_ids(item)
+    asked += [entry.time for entry in item.log
+              if isinstance(entry.what, QuestionRequestReceipt) and entry.what.question_id in opened]
     requests: list[Timestamp | list_exchange.TimeNotRecorded] = [ask.opened for ask in open_asks(item)]
     if _marked_for_nate(item):
         requests.append(_mark_request_time(item))

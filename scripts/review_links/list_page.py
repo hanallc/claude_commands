@@ -9248,6 +9248,12 @@ function releaseFromShow(item){
  delete item.dataset.keptShow;
  delete item.dataset.keptMatch;
 }
+// An answer to a request in Needs me leaves the list. Other words keep the item in its place.
+// All shows each item, so a question keeps its item there.
+function sendKeepsRow(item,view,asksQuestion){
+ return !['needs-me','question'].includes(listRowChip(item.dataset)) ||
+  asksQuestion && view===tableView && closedRowsSelection?.active.show==='all';
+}
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
  const chip=listRowChip(data);
@@ -9888,6 +9894,12 @@ function refreshAfterListSave(needed){
  if(listOverlayBlocksRefresh()){refreshAfterOverlayPark();return;}
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
+}
+// A check found the save. End only the reason that the page could not confirm it.
+function endUnconfirmedSave(notices){
+ for(const notice of document.querySelectorAll(notices))
+  if(notice.textContent===reviewUnconfirmedSave) showActionFailure(notice);
+ refreshAfterListSave(true);
 }
 let parkExpiryTimer,parkExpiryOwed=false;
 const parkExpiryObserver=new MutationObserver(refreshAfterParkExpiry);
@@ -10649,6 +10661,7 @@ function bindLinkedChange(card,view){
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
+   foundSaved:()=>endUnconfirmedSave('[data-studio-change="'+CSS.escape(key)+'"] [data-change-notice]'),
    finished:()=>{
     saving--;
     pendingChangeVerdicts.delete(key);
@@ -11065,28 +11078,32 @@ function bindStudioQuestion(item,card,form,view){
   const submittedDraft=rememberReviewDraft(form,true);
   const asks=action==='question',closes=action==='answer' || asks;
   const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
-  const preview=closes && resultItem!==item ? holdCard(resultItem,()=>tableView.applyAction()) : null;
-  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{undoPressed(){
+  const staysInPlace=asks && sendKeepsRow(resultItem,tableView,true);
+  const preview=closes && !staysInPlace && resultItem!==item ? holdCard(resultItem,()=>tableView.applyAction()) : null;
+  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!staysInPlace,undoPressed(){
    if(!asks) return;
    stops.askEnded(key,false);
    preview?.restore();
    tableView.applyAction();
    return ()=>{stops.ask(key);preview?.hide();};
   }});
+  startListSave();
+  // The item closes at the press. Its row shows the result of the save.
+  if(asks) view.closeCard(key);
   const submission=tableView.startAction(resultItem,{questionKey});
   let saved=false;
-  startListSave();
   showNotice('');
   if(asks){
-   // The item closes at the press. Its row shows the result of the save.
    stops.ask(key);
-   (preview ?? hold).hide();
-   view.closeCard(key);
+   if(!staysInPlace) (preview ?? hold).hide();
    focusAfterAsk(key);
   }
   const refuse=async reason=>{
    // A failed question shows above the rows, because the item is closed.
-   tableView.showActionResult(resultItem,asks ? submission : undefined,'Item '+item.dataset.number,{kind:'failure',message:reason,questionKey});
+   // Its reason stays there after an action on a different item.
+   const label='Item '+item.dataset.number;
+   tableView.showActionResult(resultItem,asks ? submission : undefined,label,
+    {kind:'failure',message:reason,questionKey,hiddenMessage:asks ? label+': '+reason : undefined});
    if(view!==tableView && !asks){
     showNotice(reason);
     await refreshRefusedListOverlay(item,view,{questionKey});
@@ -11094,7 +11111,7 @@ function bindStudioQuestion(item,card,form,view){
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',
-   sending:stored=>{setCardSubmitting(form,true);if(stored){hold.preview();preview?.hide();}},
+   sending:stored=>{setCardSubmitting(form,true);if(stored && !staysInPlace){hold.preview();preview?.hide();}},
    confirmedSave:result=>{
     saved=true;
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
@@ -11112,6 +11129,12 @@ function bindStudioQuestion(item,card,form,view){
     showNotice(message);form.elements.feedback.focus({preventScroll:true});
    },
    displayFailed:()=>showNotice('Saved; the item could not refresh.'),
+   foundSaved:result=>{
+    if(asks && !result.words_saved) return;
+    tableView.clearQuestionNotice(resultItem,questionKey,reviewUnconfirmedSave);
+    if(asks){stops.ask(key);void stops.askEnded(key,true);}
+    endUnconfirmedSave('[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]');
+   },
    recover:async reason=>{
     if(view===tableView && !asks) await loadStudioQuestion(item,card,view);
     await refuse(reason);
@@ -11120,7 +11143,7 @@ function bindStudioQuestion(item,card,form,view){
     hold.restore();
     // An answered question stays off the page until the next refresh brings its saved state.
     if(!saved) preview?.restore();
-    else if(closes && !preview) holdCard(resultItem).hide();
+    else if(closes && !staysInPlace && !preview) holdCard(resultItem).hide();
     saving--;
     view.preserveRecordRowTop(()=>{
      if(saved && closes && !asks){
@@ -12557,12 +12580,17 @@ function bindFeedbackForm(form,view=tableView){
     if(releasesLink) restoreLink=view.releaseLink(key);
     return view.startAction(item,{redraw:!changesPriority});
    };
-   // An answer to a request in Needs me leaves the list. Other words keep the item in its place.
-   // All shows each item, so a question keeps its item there.
    const keepChoiceDraft=action==='tell' && recordDetails(item).querySelector('.list-ask [name="answer"]');
-   const staysInPlace=keepChoiceDraft || (action==='tell' || asksQuestion) && !['needs-me','question'].includes(listRowChip(item.dataset)) ||
-    asksQuestion && view===tableView && closedRowsSelection?.active.show==='all';
+   const staysInPlace=keepChoiceDraft || (action==='tell' || asksQuestion) && sendKeepsRow(item,view,asksQuestion);
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
+   // A question closes its item. Without a row, the reason of a failed save shows above the rows.
+   const resultView=asksQuestion ? tableView : view;
+   const showUnsaved=(message,undone,shownSubmission)=>{
+    const label='Item '+item.dataset.number;
+    // The reason of a question stays above the rows after an action on a different item.
+    resultView.showActionResult(item,shownSubmission,label,{kind:undone ? 'undone' : 'failure',message,
+     hiddenMessage:asksQuestion && !undone ? label+': '+message : undefined});
+   };
 ''', WorkPreview(r'''   if(action==='approve-plan'){
     if(view===tableView) keepInShow(item);
     startRunningPlan(notice,submitter.textContent);
@@ -12985,9 +13013,10 @@ function bindFeedbackForm(form,view=tableView){
     const unknownRead=questionRead && !saved && !refused && !undone;
     if(!latestRequest()){
      if(unknownRead) reportReadFailure(error);
-     if(staysInPlace && !saved){
-      hold.restore();restoreAnswering();
-      view.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:undone ? 'undone' : 'failure',message:error.message});
+     if((staysInPlace || asksQuestion) && !saved){
+      hold.restore();
+      if(staysInPlace) restoreAnswering();
+      showUnsaved(error.message,undone);
      }
      return;
     }
@@ -13077,14 +13106,9 @@ function bindFeedbackForm(form,view=tableView){
       if(!refreshQuestionUpdate || linkedAnswerChanged || refusedWords?.trim() ||
        error.message===''' + json.dumps(the_list.QUESTION_CHANGED_REFUSAL) + r'''){
        const prefix=repairRequests.get(key)?.accepted && rejectsRepair && !refused ? 'Delivery not confirmed: ' : '';
-       const label='Item '+item.dataset.number;
        if(!unknownRead){
         const reason=refused ? unsentListWords(error.message,refusedWords) : error.message;
-        const message=undone ? error.message : prefix+reason;
-        // A question closed its item. Without a row, the reason shows above the rows.
-        const [resultView,resultSubmission]=asksQuestion && view!==tableView ?
-         [tableView,tableView.startAction(item,{redraw:false})] : [view,submission];
-        resultView.showActionResult(item,resultSubmission,label,{kind:undone ? 'undone' : 'failure',message});
+        showUnsaved(undone ? error.message : prefix+reason,undone,submission);
        }
       }
      }
@@ -14846,7 +14870,11 @@ function listOverlayView(item,source){
   installOwnItemResult:(saved,_revision,render)=>{if(current() && request===saved) update(render);},
   startItemRequest:key=>(request={key}),
   currentItemRequest:saved=>current() && request===saved,
-  startAction:()=>notice(''),
+  // The rows can show an old reason of the item.
+  startAction:()=>{
+   notice('');
+   return tableView.startAction(rowIn(content,item.dataset.key) ?? item,{redraw:false});
+  },
   showActionResult:(_item,_submission,_label,result)=>{if(current()) notice(result.message);},
   savedItemError:()=>notice('Saved; the item could not refresh.'),
   closeCard:()=>{if(current()) closeListCard();},

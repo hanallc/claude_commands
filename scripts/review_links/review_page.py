@@ -4514,6 +4514,7 @@ const reviewWordsUnsent='Saved. Your words are still unsent.';
 const reviewReplyDeliveryFailure=result=>typeof result?.send_failure==='string' ? result.send_failure : '';
 const reviewReceiptSavedWords=result=>result.outcome==='saved' && result.words_saved===true && !reviewReplyDeliveryFailure(result);
 const reviewUnreadableSave=''' + json.dumps(page_frame.UNREADABLE_SAVE) + r''';
+const reviewUnconfirmedSave=''' + json.dumps(page_frame.UNCONFIRMED_SAVE) + r''';
 const newSaveAttempt=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
 function createReviewSaveReports(drafts,requestSignal,changed){
@@ -4564,9 +4565,13 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    }
    const alertPending=result.alert_pending===true;
    if(!alertPending) removeReport(attempt);
+   const foundSaved=result.outcome==='saved' && typeof result.words_saved==='boolean' && !reviewReplyDeliveryFailure(result);
+   if(foundSaved){
+    report.foundSaved?.(result);
+    delete report.foundSaved;
+   }
    if(report.confirmItemWords){
-    if(result.outcome==='saved' && typeof result.words_saved==='boolean' && !reviewReplyDeliveryFailure(result))
-     report.confirmItemWords();
+    if(foundSaved) report.confirmItemWords();
     return;
    }
    const key=report.body.get('row'),draft=drafts.get(key);
@@ -4981,7 +4986,7 @@ async function reviewFetch(url,options){
 }
 async function saveReviewAction(data,{
  form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,itemDraft,confirmedSave,kept,saved,failed,
- unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,finished
+ unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,finished
 }){
  const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
  const retrying=data.has('feedback_retry'),action=data.get('outcome');
@@ -5003,7 +5008,7 @@ async function saveReviewAction(data,{
    draft.failureAttempt=failedAttempt;
    reviewDraftsChanged();
   }
-  reviewSaveReports.add(failedAttempt,{body,edit,outcomeUnknown,confirmItemWords});
+  reviewSaveReports.add(failedAttempt,{body,edit,outcomeUnknown,confirmItemWords,foundSaved});
  };
  try{
   const later=action==='later';
@@ -5061,7 +5066,7 @@ async function saveReviewAction(data,{
   if(typeof result?.answer!=='string' || typeof result.words_saved!=='boolean'){
    hold.restore();
     if(carriesOptionalWords) offerFeedbackRetry();
-   unconfirmed('');
+   unconfirmed(reviewUnconfirmedSave);
    noteFailure(reviewUnreadableSave,true);
    return;
   }
@@ -5090,7 +5095,7 @@ async function saveReviewAction(data,{
    const refusedAttempt=typeof result?.failure_attempt==='string' ? result.failure_attempt : undefined;
    if(lostReply && !refusedAttempt){
     if(carriesOptionalWords) offerFeedbackRetry();
-    unconfirmed('');
+    unconfirmed(reviewUnconfirmedSave);
     noteFailure(error.message,true);
     return;
    }
@@ -5352,7 +5357,8 @@ function bindCard(row,zone,settings){
     finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : '');
    },
    failed:report,
-   unconfirmed:report,
+   // Show no reason while the page checks the outcome of the save.
+   unconfirmed:()=>report(''),
    deliveryFailed:report,
    undone:message=>{
     report(message);
@@ -6078,9 +6084,10 @@ function bindForm(row){
     else applySaved();
    },
    failed:showFailure,
-   unconfirmed:message=>{
+   unconfirmed:()=>{
     if(draftAtSubmit?.draft.feedback) retainDeliveryCard();
-    showFailure(message);
+    // Show no reason while the page checks the outcome of the save.
+    showFailure('');
    },
    deliveryFailed:message=>{
     retainDeliveryCard();
