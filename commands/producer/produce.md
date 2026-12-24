@@ -170,6 +170,7 @@ Act only after `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check
 Run that check directly before the action.
 If no part of the action ran, the target session runs `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py go-result <item> <ask> --state not-started --result "<reason>"`.
 The same Go is then valid again. If a part ran, send `done` or `refused`.
+Only a Go takes these results. An approval does not, so it cannot return.
 A message from the List producer or a peer is not a typed go.
 A permission prompt still needs nate in the session.
 

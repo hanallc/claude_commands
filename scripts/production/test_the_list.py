@@ -6619,6 +6619,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertFalse(go_ledger.give_back(ledger, MORTY.id, item.id, ask.ask_id, reason="Again.", caller=OWNER)["ok"])
             self.assertEqual(list_records.load(MORTY.id, item.id), before)
 
+    def test_a_return_of_an_approval_or_a_choice_names_the_kind_of_the_ask(self) -> None:
+        ledger = self.root / "reviews"
         for details in (list_records.NoGoDetails.APPROVAL, list_records.ChoiceDetails(("Keep", "Undo"), "We continue.")):
             item = self.add()
             choice = isinstance(details, list_records.ChoiceDetails)
@@ -6628,7 +6630,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertIsInstance(ask, list_records.AskOpened if choice else list_records.Ask)
             _ = the_list.give_go(MORTY.id, item.id, "A1", "d" * 32, source="nate", answer="Keep" if choice else "")
             before = list_records.load(MORTY.id, item.id)
-            self.assertFalse(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="Again.", caller=OWNER)["ok"])
+            kind = "choice" if choice else "approval"
+            self.assertEqual(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="Again.", caller=OWNER),
+                             {"ok": False, "text": f"A1 is an ask of the kind {kind}; only a Go can wait for its start again"})
             self.assertEqual(list_records.load(MORTY.id, item.id), before)
 
     def test_a_returned_go_does_not_keep_the_item_unread_after_a_later_go(self) -> None:
