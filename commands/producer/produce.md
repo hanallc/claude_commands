@@ -145,6 +145,7 @@ Use Delivered only when the whole item is done and nate can check it. Use Workin
 Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
+A question from New item has a different answer command, with a reply code, in its first message. If you do not have that message, run `the_list.py answer` with the ID that Studio shows. The error gives the command that sends the message again.
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 The answer saves at the first call. When the text fails the reply check, the reader's simple form saves in its place. A repeat of the same words saves nothing more.
 When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. `question_answer.producer_minutes` after the owner order, the item producer gets the same order, and the item shows Late on the List page. A Closed or Parked item gets no order. A question on an open change gets the same two orders: its unit first, then the producer of its List item.

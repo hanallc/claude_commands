@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import os
 import threading
 from collections import Counter
 from collections.abc import Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -1715,6 +1717,89 @@ class MovedSaveTests(ReviewLinksServerFixture):
             _ = change_page.resend_submission_reply(saved.key)
         with self.assertRaisesRegex(Exception, "no longer accepts this reply"):
             _ = review_submissions.answer(saved.key, "Use the wide one.", saved.reply_token)
+
+    def test_a_waiting_new_item_question_gets_both_orders_and_the_late_mark(self) -> None:
+        """List 5816: the first message to the producer was lost, and no reminder found the question for three days."""
+        words = "Why does the page show unknown?"
+        saved, identity, keeper = self.moved_submission(words)
+        store, members = list_records.item_store(keeper), staff.snapshot()
+        item = list_records.load(keeper, identity)
+        waiting, = the_list.waiting_native_questions(item)
+        self.assertEqual((waiting.question.question_id, waiting.key), (saved.id, saved.key))
+        asked = datetime.fromisoformat(waiting.question.asked_at)
+        reply = change_page.reply_command(saved.key, saved.reply_token)
+        sent: list[tuple[staff.StaffId, str]] = []
+
+        def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
+            self.assertTrue(urgent and once_key)
+            self.assertTrue(text.startswith(f"URGENT: nate asked a question on List item {item.number} at "))
+            self.assertTrue(text.endswith(f"nate's question: {words}"))
+            sent.append((recipient.id, text))
+
+        def remind(minutes: int) -> None:
+            with patch.object(the_list, "now", return_value=asked + timedelta(minutes=minutes)):
+                the_list.remind_unanswered_questions(store, members)
+
+        def shown_late() -> bool:
+            _ = the_list.refresh_list_projections()
+            rows = the_list.display_projected_list_records(lambda row: row.studio.display, lambda _keeper, full, _row: full)
+            row, = (row for row in rows if row.number == item.number)
+            self.assertTrue(row.display_only)
+            late = the_list.question_late(list_records.load(keeper, identity), keeper)
+            self.assertEqual(the_list.question_late(row, keeper), late)
+            return late
+
+        with (patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+              patch.object(the_list, "_send_assignment_notice", side_effect=record) as send):
+            remind(9)
+            self.assertEqual(sent, [])
+            send.side_effect = list_records.ListError(f"failed: {reply}")
+            with redirect_stderr(io.StringIO()) as errors:
+                remind(10)
+            self.assertIn("[reply token]", errors.getvalue())
+            self.assertNotIn(saved.reply_token, errors.getvalue())
+            send.side_effect = record
+            remind(11)
+            remind(12)
+            self.assertEqual([recipient for recipient, _ in sent], [waiting.owner])
+            self.assertIn(reply, sent[0][1])
+            self.assertFalse(shown_late())
+            # Another producer gets the second order. The reply code stays with the owner of the question.
+            other = next(row.id for row in members.rows if row.id != waiting.owner)
+            the_list.save_item(store, replace(list_records.load(keeper, identity), producer=other))
+            parked = replace(list_records.load(keeper, identity), parked_until=asked + timedelta(days=9))
+            receipts = store.folder() / ".question-reminders"
+            _ = (receipts / f"{identity}-{saved.id}-owner").write_text(asked.isoformat())
+            with patch.object(list_records, "load", return_value=parked):
+                remind(30)
+            self.assertEqual(len(sent), 1)
+            remind(30)
+            remind(300)
+            self.assertEqual([recipient for recipient, _ in sent], [waiting.owner, other])
+            self.assertIn(f"new_item.py resend-reply {saved.key}\n", sent[1][1])
+            self.assertNotIn(saved.reply_token, sent[1][1])
+            self.assertTrue(shown_late())
+            self.assertTrue(review_submissions.answer(saved.key, "The model line was hidden.", saved.reply_token))
+            self.assertEqual(the_list.waiting_native_questions(list_records.load(keeper, identity)), ())
+            self.assertFalse(shown_late())
+            for receipt in receipts.iterdir():
+                receipt.unlink()
+            remind(600)
+            self.assertEqual(len(sent), 2)
+
+    def test_the_answer_command_names_the_working_command_for_a_new_item_question(self) -> None:
+        saved, identity, keeper = self.moved_submission("Why does the page show unknown?")
+        path = list_records.item_store(keeper).path(identity)
+        before = path.read_bytes()
+        member = staff.snapshot().by_id(keeper)
+        assert member is not None
+        for question in (saved.id, "Q99999"):
+            with (self.subTest(question=question), redirect_stderr(io.StringIO()) as errors,
+                  patch.dict(os.environ, {"CODEX_THREAD_ID": member.current_session})):
+                self.assertEqual(the_list.main(["answer", identity, "--question", question, "--text", "It was hidden."]), 1)
+            self.assertIn("This question came from New item, and its answer needs a reply code.", errors.getvalue())
+            self.assertIn(f"new_item.py resend-reply {saved.key}", errors.getvalue())
+        self.assertEqual(path.read_bytes(), before)
 
     def test_reply_and_resend_agree_for_a_stored_question(self) -> None:
         case, _, row = self.filed_studio_team_question()

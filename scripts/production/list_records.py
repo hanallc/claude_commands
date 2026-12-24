@@ -1164,6 +1164,8 @@ class ListItem:
     proofs: tuple[ListProof, ...] = ()
     agent_questions: tuple[AgentQuestion, ...] = ()
     display_only: bool = data_field(default=False, compare=False, repr=False)
+    # A display row has no messages. It names the questions of nate that wait in its conversation here.
+    waiting_question_ids: tuple[str, ...] = data_field(default=(), compare=False, repr=False)
     unknown_fields: tuple[tuple[str, str], ...] = ()
     unknown_sections: tuple[tuple[str, str], ...] = ()
 

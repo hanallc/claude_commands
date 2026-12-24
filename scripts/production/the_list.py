@@ -1752,7 +1752,7 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 11
+_LIST_PROJECTION_VERSION = 12
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
@@ -1972,6 +1972,7 @@ def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListPr
                     list_exchange.ConversationTurn(turn) if turn in list_exchange.ConversationTurn else staff.StaffId(turn), ())
                     if direction and turn else None)
     return replace(item, state=ItemState(fields["state"]), conversation=conversation, display_only=True, unknown_fields=(),
+                   waiting_question_ids=tuple(cast(list[str], json.loads(fields.get("waiting_question_ids", "[]")))),
                    marks=read_marks(cast(object, json.loads(fields["marks"]))))
 
 
@@ -2125,6 +2126,8 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
     if item.conversation is not None:
         fields["conversation_origin"] = item.conversation.origin
         fields["conversation_turn"] = item.conversation.turn
+    if native := waiting_native_questions(item):
+        fields["waiting_question_ids"] = json.dumps([waiting.question.question_id for waiting in native])
     return fields
 
 
@@ -7380,17 +7383,60 @@ class QuestionReminder(StrEnum):
     PRODUCER = "producer"
 
 
-_QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state"})
+_QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state", "question_registration"})
+
+
+@dataclass(frozen=True)
+class NativeQuestion:
+    """A question of nate that waits only in the conversation of a question item (List 5816).
+
+    The question ID is the ID that Studio shows. The key names the question for its answer command.
+    """
+    question: question_record.Question
+    owner: staff.StaffId
+    key: str
+    source_slot: str
+
+    @property
+    def needs_reply_code(self) -> bool:
+        """Tell if the question came from New item. Only the reply code of its first message can answer it."""
+        return self.key.startswith(new_item_dialog.KEY_PREFIX)
+
+    def resend_command(self) -> str:
+        return f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/new_item.py resend-reply {shlex.quote(self.key)}"
+
+
+def waiting_native_questions(item: ListItem) -> tuple[NativeQuestion, ...]:
+    """Return the waiting questions of nate that are not in item.questions and not on a change."""
+    conversation, origin = item.conversation, item.native_question
+    if conversation is None or not item.question_registration or not isinstance(origin, NativeQuestionItem):
+        return ()
+    asks = [message for message in conversation.messages
+            if message.action is list_exchange.ConversationAction.ASK and message.sender == list_exchange.Nate.USER
+            and not message.local_question
+            and not (message.source_slot and message.id.rpartition("/")[0] in item.record_details)]
+    waiting = {message.id for message in conversation.waiting()}
+    if conversation.turn is list_exchange.ConversationTurn.CLOSED or waiting.isdisjoint(ask.id for ask in asks):
+        return ()
+    owner, _, fields = update_registration.read_question_metadata(item.id, item.question_registration)
+    shown = str(fields.get("review_id", item.id))
+    key = origin.source_key
+    if "review_submission" in fields:
+        request = cast(dict[str, str], fields["review_submission"])["request_id"]
+        key = new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION, owner, shown, request)
+    return tuple(NativeQuestion(
+        question_record.Question(shown if number == 1 else f"{shown}-{number}",
+                                 ask.time.isoformat() if isinstance(ask.time, datetime) else "", ask.words),
+        owner, key, ask.source_slot) for number, ask in enumerate(asks, 1) if ask.id in waiting)
 
 
 def _question_receipts(keeper_folder: Path) -> Path:
     return keeper_folder / ".question-reminders"
 
 
-def _question_receipt(receipts: Path, subject: str, question: question_record.Question,
-                      reminder: QuestionReminder) -> Path:
+def _question_receipt(receipts: Path, subject: str, question_id: str, reminder: QuestionReminder) -> Path:
     """The subject is the List item number, also for a question on a change that names an item."""
-    return receipts / f"{subject}-{question.question_id}-{reminder.value}"
+    return receipts / f"{subject}-{question_id}-{reminder.value}"
 
 
 def _stored_moment(text: str) -> datetime | None:
@@ -7416,7 +7462,7 @@ def _question_reminder_due(subject: str, question: question_record.Question, rec
     so the owner always gets its full wait.
     """
     owner_minutes, producer_minutes = question_wait_minutes()
-    owner_receipt = _question_receipt(receipts, subject, question, QuestionReminder.OWNER)
+    owner_receipt = _question_receipt(receipts, subject, question.question_id, QuestionReminder.OWNER)
     try:
         owner_sent = _stored_moment(owner_receipt.read_text())
     except FileNotFoundError:
@@ -7424,7 +7470,7 @@ def _question_reminder_due(subject: str, question: question_record.Question, rec
         if asked is None or moment < asked + timedelta(minutes=owner_minutes):
             return None
         return QuestionReminder.OWNER
-    if _question_receipt(receipts, subject, question, QuestionReminder.PRODUCER).exists():
+    if _question_receipt(receipts, subject, question.question_id, QuestionReminder.PRODUCER).exists():
         return None
     if owner_sent is None:
         # An unreadable receipt starts the wait at its file time.
@@ -7436,12 +7482,12 @@ def _question_reminder_due(subject: str, question: question_record.Question, rec
 
 def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
     """List 2495: a question of nate is Late after its producer order was sent, until it has an answer."""
-    if item.state is ItemState.CLOSED or not any(question.answer is None for question in item.questions):
+    if item.state is ItemState.CLOSED:
         return False
+    waiting = (*open_question_ids(item), *(item.waiting_question_ids or
+               (native.question.question_id for native in waiting_native_questions(item))))
     receipts = _question_receipts(folder(keeper))
-    return any(question.answer is None
-               and _question_receipt(receipts, item.id, question, QuestionReminder.PRODUCER).exists()
-               for question in item.questions)
+    return any(_question_receipt(receipts, item.id, identity, QuestionReminder.PRODUCER).exists() for identity in waiting)
 
 
 def _question_owner(item: ListItem, question: question_record.Question, keeper: staff.StaffId) -> staff.StaffId:
@@ -7453,7 +7499,10 @@ def _question_owner(item: ListItem, question: question_record.Question, keeper: 
 
 @dataclass(frozen=True)
 class QuestionOrder:
-    """One urgent order for a question of nate. The subject names its receipt."""
+    """One urgent order for a question of nate. The subject names its receipt.
+
+    A question from New item has a submission key. Its answer command has a reply code, which goes only to its owner.
+    """
     subject: str
     place: str
     question: question_record.Question
@@ -7461,14 +7510,47 @@ class QuestionOrder:
     owner: staff.StaffId | None
     producer: staff.StaffId
     answer_command: str
+    submission: str = ""
+
+    @property
+    def sends_reply_code(self) -> bool:
+        return bool(self.submission) and (self.reminder is QuestionReminder.OWNER or self.producer == self.owner)
 
 
-def _question_order_text(order: QuestionOrder, asked: datetime | None, owner_name: str) -> str:
+class _ReplyCommand(Protocol):
+    @property
+    def text(self) -> str: ...
+    def redact(self, error: str) -> str: ...
+
+
+class _WaitingReply(Protocol):
+    @property
+    def command(self) -> _ReplyCommand: ...
+
+
+@contextmanager
+def _order_command(order: QuestionOrder) -> Generator[str]:
+    """Give the command of the order. An error never shows the reply code."""
+    if not order.sends_reply_code:
+        yield order.answer_command
+        return
+    waiting_reply = cast(Callable[[str], AbstractContextManager[_WaitingReply]],
+                         import_module("scripts.review_links.change_page").waiting_submission_reply)
+    with waiting_reply(order.submission) as reply:
+        try:
+            yield reply.command.text
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            raise ListError(reply.command.redact(str(error))) from None
+
+
+def _question_order_text(order: QuestionOrder, command: str, asked: datetime | None, owner_name: str) -> str:
     waited = ("has no answer" if order.reminder is QuestionReminder.OWNER or order.owner is None
               else f"still has no answer from {owner_name}")
     asked_at = f" at {shown_time(asked, labeled=True)}" if asked is not None else ""
-    return (f"URGENT: nate asked a question on {order.place}{asked_at}, and it {waited}. Answer it now. Run this command:\n"
-            f"{order.answer_command}\n"
+    task = (f"Only {owner_name} can answer it. Run this command to send the answer command to {owner_name} again:"
+            if order.submission and not order.sends_reply_code else "Answer it now. Run this command:")
+    return (f"URGENT: nate asked a question on {order.place}{asked_at}, and it {waited}. {task}\n"
+            f"{command}\n"
             f"nate's question: {order.question.words}")
 
 
@@ -7478,10 +7560,11 @@ def _send_question_order(order: QuestionOrder, receipts: Path, members: staff.St
     target = owner if order.reminder is QuestionReminder.OWNER else members.by_id(order.producer)
     if target is None:
         return
-    receipt = _question_receipt(receipts, order.subject, order.question, order.reminder)
-    text = _question_order_text(order, _stored_moment(order.question.asked_at),
-                                owner.name if owner is not None else "its owner")
-    _ = _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
+    receipt = _question_receipt(receipts, order.subject, order.question.question_id, order.reminder)
+    with _order_command(order) as command:
+        text = _question_order_text(order, command, _stored_moment(order.question.asked_at),
+                                    owner.name if owner is not None else "its owner")
+        _ = _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
     receipts.mkdir(mode=0o700, exist_ok=True)
     write_text_atomic(receipt, now().isoformat() + "\n", new_file_mode=0o600)
 
@@ -7504,13 +7587,23 @@ def question_headers(store: record_store.NumberedRecords) -> QuestionHeaders:
     return found
 
 
+def _timed_question(question: question_record.Question) -> question_record.Question:
+    """A question with no readable time is old, so its first order is due now."""
+    return (question if _stored_moment(question.asked_at) is not None
+            else replace(question, asked_at=datetime.min.replace(tzinfo=UTC).isoformat()))
+
+
+type DueQuestion = tuple[ListItem, question_record.Question | NativeQuestion, QuestionReminder]
+
+
 def due_question_reminders(store: record_store.NumberedRecords, moment: datetime, headers: QuestionHeaders | None = None
-                           ) -> list[tuple[ListItem, question_record.Question, QuestionReminder]]:
+                           ) -> list[DueQuestion]:
     """Return the orders that are due now. A Closed or Parked item gets no order."""
     receipts = _question_receipts(store.folder())
-    due: list[tuple[ListItem, question_record.Question, QuestionReminder]] = []
+    due: list[DueQuestion] = []
     for identity, fields in (question_headers(store) if headers is None else headers).items():
-        if fields.get("state") == ItemState.CLOSED or "null" not in fields.get("questions", ""):
+        if fields.get("state") == ItemState.CLOSED or not (
+                "null" in fields.get("questions", "") or fields.get("question_registration")):
             continue
         operation_deadline.check()
         try:
@@ -7519,6 +7612,9 @@ def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
                 continue
             due.extend((item, question, reminder) for question in item.questions if question.answer is None
                        for reminder in (_question_reminder_due(item.id, question, receipts, moment),)
+                       if reminder is not None)
+            due.extend((item, native, reminder) for native in waiting_native_questions(item)
+                       for reminder in (_question_reminder_due(item.id, _timed_question(native.question), receipts, moment),)
                        if reminder is not None)
         except (ListError, ValueError, OSError) as error:
             print(f"the_list: {identity}: question reminder: {error}", file=sys.stderr)
@@ -7529,6 +7625,34 @@ def _at_work(identity: staff.StaffId, members: staff.StaffSnapshot) -> bool:
     """Tell if this member is in the current staff and has no exit request."""
     member = members.by_id(identity)
     return member is not None and not isinstance(member.exited, staff.Exited) and member in staff.active(members, member.kind)
+
+
+def _other_question_key(item: ListItem, question_id: str) -> tuple[str, str] | None:
+    """Find a waiting question that change_page.py answers with no reply code: on a change, or on a question of staff."""
+    from scripts.production import item_changes
+    if any(question.question_id == question_id for question in item.questions):
+        return None
+    return next(((key, question.question_id) for key, question in item_changes.open_questions(item)
+                 if question.question_id == question_id),
+                next(((native.key, native.source_slot) for native in waiting_native_questions(item)
+                      if native.question.question_id == question_id and not native.needs_reply_code), None))
+
+
+def _answer_refusal(item: ListItem, question_id: str, reason: str) -> str:
+    """Name the command that works for each question that waits on the item."""
+    from scripts.production import item_changes
+    natives = waiting_native_questions(item)
+    coded = next((native for native in natives if native.needs_reply_code
+                  and (native.question.question_id == question_id or not open_question_ids(item))), None)
+    if coded is not None:
+        return ("This question came from New item, and its answer needs a reply code. "
+                + f"Run this command. It sends the answer command to the owner of the question:\n{coded.resend_command()}")
+    others = [question.question_id for _, question in item_changes.open_questions(item)]
+    others += [native.question.question_id for native in natives if not native.needs_reply_code]
+    if any(question.question_id == question_id for question in item.questions) or not others:
+        return reason
+    return "Unknown question. Use " + " or ".join(
+        f"--question {identity}" for identity in (*sorted(open_question_ids(item)), *others)) + "."
 
 
 def _change_question_owner(row: Mapping[str, str], members: staff.StaffSnapshot) -> staff.StaffId | None:
@@ -7572,10 +7696,8 @@ def change_question_order(store: record_store.NumberedRecords, key: str, item_id
         return None
     subject = item_id or key.replace("/", "-")
     receipts = _question_receipts(store.folder())
-    waiting = (question if _stored_moment(question.asked_at) is not None
-               else replace(question, asked_at=datetime.min.replace(tzinfo=UTC).isoformat()))
-    reminder = _question_reminder_due(subject, waiting, receipts, moment)
-    if reminder is None or _question_receipt(receipts, subject, question, QuestionReminder.PRODUCER).exists():
+    reminder = _question_reminder_due(subject, _timed_question(question), receipts, moment)
+    if reminder is None or _question_receipt(receipts, subject, question.question_id, QuestionReminder.PRODUCER).exists():
         return None
     if owner is None or not _at_work(owner, members):
         owner, reminder = None, QuestionReminder.PRODUCER
@@ -7603,8 +7725,8 @@ def _delivery_question_order(store: record_store.NumberedRecords, key: str, row:
 def _keep_change_receipts(receipts: Path, key: str, item_id: str, question: question_record.Question) -> None:
     """Copy the receipts that name the change to the name of its item. The old files stay."""
     for reminder in QuestionReminder:
-        earlier = _question_receipt(receipts, key.replace("/", "-"), question, reminder)
-        receipt = _question_receipt(receipts, item_id, question, reminder)
+        earlier = _question_receipt(receipts, key.replace("/", "-"), question.question_id, reminder)
+        receipt = _question_receipt(receipts, item_id, question.question_id, reminder)
         if earlier.exists() and not receipt.exists():
             write_text_atomic(receipt, earlier.read_text(), new_file_mode=0o600)
 
@@ -7678,6 +7800,19 @@ def _send_question_orders(orders: Iterable[QuestionOrder], receipts: Path, membe
             print(f"the_list: {order.subject}: question reminder: {error}", file=sys.stderr)
 
 
+def _item_question_order(item: ListItem, waiting: question_record.Question | NativeQuestion, reminder: QuestionReminder,
+                         keeper: staff.StaffId) -> QuestionOrder:
+    place, producer = f"List item {item.number}", item.producer or keeper
+    if isinstance(waiting, NativeQuestion) and waiting.needs_reply_code:
+        return QuestionOrder(item.id, place, waiting.question, reminder, waiting.owner, producer,
+                             waiting.resend_command(), waiting.key)
+    question = waiting.question if isinstance(waiting, NativeQuestion) else waiting
+    owner = waiting.owner if isinstance(waiting, NativeQuestion) else _question_owner(item, question, keeper)
+    return QuestionOrder(item.id, place, question, reminder, owner, producer,
+                         f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer {item.id} "
+                         + f"--keeper {keeper} --question {question.question_id} --text '<your answer>'")
+
+
 def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
     """Send the urgent orders for a question of nate with no answer, on a List item or on a change (List 2495).
 
@@ -7689,11 +7824,8 @@ def remind_unanswered_questions(store: record_store.NumberedRecords, members: st
     receipts = _question_receipts(store.folder())
     moment = now()
     headers = question_headers(store)
-    answer = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer"
-    orders = [QuestionOrder(item.id, f"List item {item.number}", question, reminder,
-                            _question_owner(item, question, store.owner), item.producer or store.owner,
-                            f"{answer} {item.id} --keeper {store.owner} --question {question.question_id} --text '<your answer>'")
-              for item, question, reminder in due_question_reminders(store, moment, headers)]
+    orders = [_item_question_order(item, waiting, reminder, store.owner)
+              for item, waiting, reminder in due_question_reminders(store, moment, headers)]
     _send_question_orders(orders, receipts, members)
     try:
         changes = due_change_question_orders(store, members, moment, headers)
@@ -15033,6 +15165,9 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             answerer = _QuestionAnswerer(caller, answer_keeper)
             text = new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item), keeper=keeper)
             item = list_records.load(keeper, identity)
+            if (key := _other_question_key(item, question)) is not None:
+                answer_change = cast(Callable[[list[str]], int], import_module("scripts.review_links.change_page").main)
+                return answer_change(["answer-question", "--item", key[0], "--question", key[1], "--text", text])
             if item.conversation is not None:
                 prior = next((message for message in item.conversation.messages
                               if message.request == f"reply/{question}"), None)
@@ -15042,7 +15177,7 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
                     return 0
             result = question_answers.answer(ListQuestionStore(keeper, answerer=answerer), identity, question, text)
             if isinstance(result, question_answers.AnswerRefused):
-                raise ListError(result.reason)
+                raise ListError(_answer_refusal(item, question, result.reason))
             print(f"answered {item.id}")
             return 0
         if name == "go-result" and cast(str, args.state) == GO_NOT_STARTED:

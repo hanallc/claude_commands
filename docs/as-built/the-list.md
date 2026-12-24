@@ -217,6 +217,8 @@ A page waits a maximum of 0.5 seconds for a new check, then it shows the last kn
 A question on a linked work card uses the same conversation as a question on the List item.
 The List saves the words and the recipient before delivery.
 The recipient uses `the_list.py answer` with the item, keeper and question ID.
+The same command takes the ID of a waiting question on a change that the item holds.
+A question from New item needs the reply code of its first message. For its ID, or for an unknown ID when only that question waits, the command names `new_item.py resend-reply` with the full key. That command sends the answer command to the owner of the question again.
 The conversation gives the recipient the turn until the reply arrives.
 An open question on another card can keep the turn with its recipient.
 
@@ -227,13 +229,15 @@ Mark read with words and Tell use the same recipient in the same box.
 A question stays Working while it waits for the reply.
 The saved recipient can answer from the List command.
 
-A question of Nate with no answer sends two urgent orders. This applies to a question on a List item and to a question on an open change.
+A question of Nate with no answer sends two urgent orders. This applies to a question on a List item, a question from New item and a question on an open change.
 
 - The owner gets the first order after `question_answer.owner_minutes`.
 - The producer of the item gets the second order `question_answer.producer_minutes` after the first one.
 - For a change, the owner is the unit in the Producer cell. If that unit is retired or exited, its showrunner gets the order.
 - For a change with no owner at work, the producer gets the only order, at the time of the first order. If the producer is not at work, the List producer gets it.
 - The wait on a change starts at the hand-over time of the question. Each new question has this time. If the time is absent or bad, the question is old: the first order goes at once and its text shows no time.
+- A question from New item gets the same two orders. The first order has the answer command with its reply code. When the producer of the item is not the owner of the question, the second order has the `new_item.py resend-reply` command. The reply code goes only to the owner of the question.
+- After the second order, the item shows Late until the question has an answer. A row on the List page reads the waiting question IDs from `waiting_question_ids` in its saved projection.
 - An answered question gets no order. A question on a List item gets no order when the item is closed or parked.
 - A question on a change gets no order when the change has a verdict or its List item is parked. Feedback on a change gets no order.
 - A change with no List item, or with an item that cannot be read, still gets both orders. The producer then comes from the producer map, else it is the List producer.
