@@ -1774,11 +1774,11 @@ class AwsCombinedTableTests(PageCostFixture):
     const settle = async () => { for (let step = 0; step < 20; step += 1) await null; };
     Object.defineProperty(window, "localStorage", {get() { throw new Error("Storage unavailable."); }});
     data.quota_amounts = {standard: {}, gpu: {}};
-    let posts = 0, reply;
+    let posts = 0, reply, lose;
     window.fetch = async (path, options) => {
       if (options?.method !== "POST") return {ok: true, json: async () => ({token: "fixture"})};
       posts += 1;
-      return new Promise(resolve => { reply = resolve; });
+      return new Promise((resolve, reject) => { reply = resolve; lose = reject; });
     };
     document.querySelector("#price-table .amount-edit button").click();
     field("us-east-1").value = "256";
@@ -1797,6 +1797,15 @@ class AwsCombinedTableTests(PageCostFixture):
     await settle();
     check(!field("us-east-1").readOnly && field("us-east-1").value === "256"
           && buttons().every(button => !button.disabled), "A refusal opens the fields with the same amounts");
+    save().click();
+    await settle();
+    check(posts === 2 && closed(), "The next save closes the fields again");
+    lose(new TypeError("The connection broke."));
+    await settle();
+    check(!field("us-east-1").readOnly && field("us-east-1").value === "256"
+          && buttons().every(button => !button.disabled), "A lost connection opens the fields with the same amounts");
+    check(data.quota_amounts.gpu["us-east-1"] === undefined && data.quota_amounts.standard["us-east-1"] === undefined,
+          "No amount shows as saved without a reply");
 """)
 
     def test_empty_price_table_names_the_region_filter_and_restores_all(self) -> None:

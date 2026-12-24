@@ -136,17 +136,13 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  function changed(){window.dispatchEvent(new Event('console-save-changed'));}
  function lastPress(){
-  let last;
+  // Only the open page keeps a press that the browser cannot store.
+  const presses=[...active.values()].filter(entry=>!entry.stored && !entry.confirmed && !canceled.has(entry));
   try{
-   for(const key of Object.keys(localStorage)){
-    if(!key.startsWith(prefix)) continue;
-    const entry=read(key);
-    if(!entry?.stored || entry.final || !entry.pressedAt) continue;
-    if(!last || entry.pressedAt>last.pressedAt ||
-       entry.pressedAt===last.pressedAt && entry.order>last.order) last=entry;
-   }
+   presses.push(...Object.keys(localStorage).filter(key=>key.startsWith(prefix)).map(read).filter(entry=>entry?.stored));
   }catch{}
-  return last;
+  return presses.filter(entry=>entry.pressedAt && !entry.final)
+   .sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
  }
  function returnPictures(entry){
   returns.get(entry)?.();
@@ -291,7 +287,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    for(const row of batch.rows) writes.set(row,keepPicture(row,batch.pictures[row.number-1]).catch(()=>{}));
   }
   entry.stored=existing!==unavailable && write(entry);
-  if(entry.stored) changed();
+  changed();
   if(slot && replace){
    for(const older of active.values()){
     if(older!==entry && older.slot===slot && !older.sent && (!older.stored || entry.stored && read(older.key)!==unavailable)){
@@ -459,6 +455,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    }
   }
   return promise.then(response=>{
+   changed();
    const copy=response.clone();
    if(entry.failedAt!==undefined) retried.add(copy);
    return copy;

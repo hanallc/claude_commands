@@ -40,6 +40,7 @@ from uuid import uuid4
 
 from scripts.review_links.browser_test_support import (
     UNDO_ACTION_SCRIPT, source_retry_results, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
+    outage_view_script,
 )
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_staff_names import without_role_colors
@@ -6466,6 +6467,48 @@ class ChangePageTests(unittest.TestCase):
   reply(Response.json({answer:''}));
   await again;
   if(current===row || waiting().includes(row)) failures.push('The answer did not advance after the reply.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        markup = self.browser("changes")[2].replace('</body>', probe+'</body>')
+        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_an_answer_without_a_reply_waits_under_the_outage_page(self) -> None:
+        probe = "<script>" + outage_view_script() + r"""
+(async()=>{
+ const failures=[],realFetch=window.fetch.bind(window);
+ const until=async(ready,reason)=>{
+  for(const end=performance.now()+8000;!ready();await new Promise(resolve=>setTimeout(resolve,10)))
+   if(performance.now()>end) throw new Error(reason);
+ };
+ Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
+ try{
+  const row=current,form=row.querySelector('form'),field=form.elements.feedback,sent=[];
+  const buttons=()=>[...form.querySelectorAll('button[name=outcome]')];
+  field.value='Keep my words.';
+  let reply;
+  window.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+   sent.push(new Headers(options.headers).get('X-Undo-Request'));
+   return consoleDown ? Promise.reject(new TypeError('The connection broke.')) : new Promise(resolve=>{reply=resolve;});
+  };
+  const saving=save(row,form,'feedback');
+  await until(shownPress,'The outage page does not name the press.');
+  if(!/^Send feedback on “.+”, with your words, at \d\d:\d\d \+07\.\s+This browser keeps it and sends it when the console is back\.$/.test(shownPress()))
+   failures.push(shownPress());
+  const waits=()=>current===row && !form.hidden && field.readOnly && field.value==='Keep my words.' && buttons().every(button=>button.disabled);
+  if(!waits()) failures.push('The box does not wait with its words.');
+  consoleDown=false;
+  await until(()=>reply && !document.getElementById('console-down').open,'The page did not send the answer again.');
+  if(!waits()) failures.push('The box does not wait for the reply.');
+  if(!sent[0] || new Set(sent).size!==1) failures.push('A repeat has a different request number.');
+  reply(Response.json({reason:'The server refused it.'},{status:409}));
+  await saving;
+  if(current!==row || form.hidden || field.readOnly || field.value!=='Keep my words.' || buttons().every(button=>button.disabled))
+   failures.push('The box did not open again with the same words.');
+  if(saveOutbox.lastPress()) failures.push('A press with a reply is still the last press.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();

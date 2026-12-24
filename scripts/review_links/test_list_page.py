@@ -44,7 +44,7 @@ from scripts.review_links import (
     change_browser, change_page, new_item_dialog, page_version, review_events, review_items, review_link,
     review_page,
 )
-from scripts.review_links.browser_test_support import Chrome, firefox_probe_results
+from scripts.review_links.browser_test_support import Chrome, firefox_probe_results, outage_view_script
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.list_page_test_support import (
@@ -896,6 +896,40 @@ class ListPageTests(ListPageFixture):
  check(requests.at(-1).get('words')==='Use dark blue.','The next press sends the changed words.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>!field.readOnly);
+""", add_item=False, open_number=item.number)
+
+    def test_browser_answer_without_a_reply_waits_under_the_outage_page(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.browser_action_sequence(outage_view_script() + r"""
+ const reply=recordDetails(row).querySelector('[data-agent-reply]'),field=reply.elements.words;
+ const buttons=()=>[...reply.querySelectorAll('button[value]')];
+ Object.defineProperty(window,'localStorage',{get(){throw new Error('Storage unavailable.');}});
+ const respond=window.fetch,sent=[];
+ window.fetch=(path,options={})=>{
+  const answer=respond(path,options);
+  if(options.method!=='POST' || String(path).endsWith('/confirm')) return answer;
+  sent.push(new Headers(options.headers).get('X-Undo-Request'));
+  return consoleDown ? Promise.reject(new TypeError('The connection broke.')) : answer;
+ };
+ field.value='Use blue.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply);
+ await waitForAction(shownPress);
+ check(/^Answer on “Check the colors”, with your words, at \d\d:\d\d \+07\.\s+This browser keeps it and sends it when the console is back\.$/.test(shownPress()),shownPress());
+ const waits=()=>reply.getClientRects().length && field.readOnly && field.value==='Use blue.' && buttons().every(button=>button.disabled)
+  && !recordDetails(row).textContent.includes('You answered');
+ check(waits(),'The box waits with the words, and nothing shows as saved.');
+ const before=sent.length;
+ consoleDown=false;
+ await waitForAction(()=>!document.getElementById('console-down').open && sent.length>before);
+ check(waits(),'The box waits until the server replies.');
+ check(new Set(sent).size===1 && sent[0],'Each repeat has the same request number.');
+ finishPost({reason:'Cannot save.'});
+ await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Cannot save.');
+ check(!field.readOnly && field.value==='Use blue.' && buttons().every(button=>!button.disabled),'The box opens again with the same words.');
+ check(!saveOutbox.lastPress(),'A press with a reply is no longer the last press.');
 """, add_item=False, open_number=item.number)
 
     def test_work_buttons_by_model_type_state_and_owner(self) -> None:

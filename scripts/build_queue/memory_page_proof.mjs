@@ -1188,6 +1188,9 @@ try {
     'from scripts.lib.user_zone import user_zone',
     'print(datetime.fromisoformat("2026-11-19T00:41:00+00:00").astimezone(user_zone()).strftime("%H:%M %Z"))',
   ].join('\n')], {cwd:repo, encoding:'utf8'}).trim() : '';
+  const outageView = killCellProof?.includes('S3') ? execFileSync(process.env.PYTHON || 'python3', ['-c',
+    'from scripts.review_links.browser_test_support import outage_view_script; print(outage_view_script())'],
+    {cwd:repo, encoding:'utf8'}) : '';
   const killMessage = (step, pid) => `nate killed your run "${step}" (pid ${pid}) from the Builds page at ${killTime}.`;
   const killWarning = name => `The run stops at once and its work is lost. This message goes to ${name}:`;
   const killWordsLabel = 'Your own words, added to the message (optional)';
@@ -1224,6 +1227,7 @@ try {
   let killPost;
   let killPostReply;
   let killRequest;
+  let killAttempt;
   const incompleteReply = Symbol('incomplete reply');
   let killResults = [];
   let retainedKillResults = [];
@@ -1423,6 +1427,7 @@ try {
         req.on('end', () => {
           killPost = Object.fromEntries(new URLSearchParams(fields.join('')));
           killRequest = req.headers['x-undo-request'];
+          killAttempt = req.headers['x-attempt'];
           if (killHoldSeconds && req.headers['x-undo-hold'] === '1') {
             res.writeHead(202, {'X-Send-Hold':'held'})
               .end(JSON.stringify({hold:req.headers['x-undo-request'], seconds:killHoldSeconds}));
@@ -2628,7 +2633,7 @@ try {
                 return;
               }
               if (row === 'S') {
-                // The browser stores no copy. S1 refuses the Kill; S2 accepts it.
+                // The browser stores no copy. S1 refuses the Kill; S2 accepts it; S3 loses each reply, and then refuses it.
                 await evaluate(`Storage.prototype.setItem = () => {throw new DOMException('Full', 'QuotaExceededError');}`);
                 await evaluate(`${cell}.querySelector('.kill-run').click()`);
                 await evaluate(`document.querySelector('#kill-words').value = 'Use the next slot.'`);
@@ -2640,14 +2645,51 @@ try {
                     await call('Input.dispatchKeyEvent', {type, key:'Escape', code:'Escape', windowsVirtualKeyCode:27});
                   }
                 };
+                if (column === '3') await evaluate(`(() => {
+                  // The outage page reads the health address again at an interval.
+                  window.setInterval = window.proofSetInterval;
+                  ${outageView}
+                  const send = window.fetch;
+                  window.fetch = (path, options) => {
+                    if (options?.method !== 'POST') return send(path, options);
+                    const headers = {...Object.fromEntries(new Headers(options.headers)), 'X-Attempt':consoleDown ? 'down' : 'after'};
+                    const answer = send(path, {...options, headers});
+                    return consoleDown ? Promise.reject(new TypeError('The connection broke.')) : answer;
+                  };
+                })()`);
                 const started = new Promise(resolve => server.once('kill-post', resolve));
                 await evaluate(`document.querySelector('#kill-submit').click()`);
                 await started;
+                if (column === '3') {
+                  const [firstPost, firstRequest] = [killPost, killRequest];
+                  const press = await evaluate(`new Promise(resolve => {
+                    const look = () => shownPress() ? resolve(shownPress()) : setTimeout(look, 20);
+                    look();
+                  })`);
+                  assert.match(press, /^Kill the run on “Builds”, with your words, at \d\d:\d\d \+\d\d\.\s+This browser keeps it and sends it when the console is back\.$/);
+                  assert.deepEqual(await dialog(), [true, 'Use the next slot.', true, true, true], name);
+                  // Only the request after the return of the console can get a reply.
+                  const again = new Promise(resolve => {
+                    server.on('kill-post', function repeated() {
+                      if (killAttempt !== 'after') return;
+                      server.off('kill-post', repeated);
+                      resolve();
+                    });
+                  });
+                  await evaluate('window.consoleDown = false');
+                  await again;
+                  assert.ok(firstRequest);
+                  assert.deepEqual([killPost, killRequest], [firstPost, firstRequest], 'The page sends the same Kill again.');
+                  await evaluate(`new Promise(resolve => {
+                    const look = () => document.querySelector('#console-down').open ? setTimeout(look, 20) : resolve(true);
+                    look();
+                  })`);
+                }
                 for (let press = 0; press < 3; press += 1) await escape();
                 assert.deepEqual(await dialog(), [true, 'Use the next slot.', true, true, true], name);
-                killPostReply(column === '1' ? refusal : stoppingResult);
+                killPostReply(column === '2' ? stoppingResult : refusal);
                 await evaluate('window.killSubmit');
-                if (column === '1') {
+                if (column !== '2') {
                   assert.deepEqual(await dialog(), [true, 'Use the next slot.', false, false, false], name);
                   await escape();
                   assert.equal((await dialog())[0], false, 'Escape closes the dialog after the refusal.');
