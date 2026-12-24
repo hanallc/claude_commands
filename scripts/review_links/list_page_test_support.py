@@ -36,7 +36,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, list_settings, record_store,
                                 repeat_rule, staff, the_list, update_registration, workflow)
 from scripts.review_links import list_question_delivery
-from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
+from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
@@ -321,6 +321,7 @@ class ListPageFixture(unittest.TestCase):
         config = cls.browser_root / "config"
         config.mkdir()
         _ = write_config_fixture(config / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
+        _ = write_config_fixture(config / "send.conf")
         _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
         write_workflow_fixture(config)
         _ = (config / "statusline.conf").write_text(
@@ -3229,7 +3230,8 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
         markup = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', markup, count=1)
         markup = re.sub(r'data-park-retry-seconds="[^"]+"', 'data-park-retry-seconds="0"', markup, count=1)
         setup = '<script>' + DELIVERED_SEEN_FETCH_STUB + '''
-const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
+const requests=[],wordsStatusRequests=[],goWordsReads=[],itemSnapshots=new Map();
+let goWordsState=()=>undefined,goItemClosed=()=>false;
 const initialCards=new Map();
 let replies=0,results=0;
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
@@ -3275,6 +3277,11 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   pageReads++;
   if(typeof deliveryPending==='boolean') headers.set('X-Item-Delivery-Pending',String(deliveryPending));
   return {ok:true,headers,text:async()=>refreshMarkup};
+ }
+ if(path===''' + json.dumps(go_ledger.GO_WORDS_PATH) + '''){
+  const asked=options.body.getAll('go-words').map(text=>new URLSearchParams(text));
+  goWordsReads.push(asked);
+  return {ok:true,status:200,json:async()=>({go_words:asked.map(goWordsState),closed:asked.map(goItemClosed)})};
  }
  const hold=new Headers(options.headers).get('X-Undo-Request');
  if(lostHold && hold===lostHold && !options.keepalive){
@@ -3326,6 +3333,13 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   const ended=()=>{results++;};
   saveOutbox.send=(...values)=>{const answer=send(...values);answer.then(ended,ended);return answer;};
  }
+ // The server cannot answer this request, so the outbox sends it again.
+ const repeatPost=async()=>{
+  const count=requests.length;
+  top.addEventListener('console-save-failed',()=>queueMicrotask(()=>dispatchEvent(new Event('online'))),{once:true});
+  finishPost({status:503,reason:'Try again.'});
+  await waitForAction(()=>requests.length!==count);
+ };
  const waitForAction=async ready=>{
   const deadline=performance.now()+8000;
   while(!ready()){
@@ -3541,6 +3555,16 @@ function until(condition,message,handled){
     reportProgress();
     return response;
    }
+   const sentRetry=url.searchParams.has('words-status') &&
+    retries.find(attempt=>attempt.delivery && attempt.delivery===url.searchParams.get('delivery'));
+   if(sentRetry){
+    // Retry answers before its send. The page reads the result here.
+    const response=await fetch(path,options);
+    sentRetry.status=response.status;
+    sentRetry.result=(await response.clone().json()).words_delivery;
+    reportProgress();
+    return response;
+   }
    if(url.searchParams.has('words-status')){
     if(firstDeliveryToken && url.searchParams.get('request')===topRequests.at(-1)){
      url.searchParams.set('delivery',firstDeliveryToken);
@@ -3575,7 +3599,7 @@ function until(condition,message,handled){
    if(data?.get?.('action')==='retry-words'){
     const response=await fetch(path,options);
     const result=await response.clone().json();
-    retries.push({request:data.get('request'),status:response.status,
+    retries.push({request:data.get('request'),status:response.status,delivery:result.delivery,
      result:result.words_receipt ? result.words_delivery : result.priority_outcome});
     reportProgress();
     return response;

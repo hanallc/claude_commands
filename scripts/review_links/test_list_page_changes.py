@@ -1441,6 +1441,58 @@ class ListPageTests(ListPageFixture):
 """)
         self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_refresh_keeps_the_status_of_a_removed_proposal(self) -> None:
+        removed = f"proposal/{self.root / 'removed proposal.md'}"
+        path = record_store.default_question_folder(MORTY.id) / f"question-{DWIGHT.id}-width.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        parts = update_registration.QuestionParts(ask="Which width fits?", context="The card has two widths.",
+                                                  items=[], choices=[], recommend="")
+        record = update_registration.QuestionRecord(path, MORTY.id, DWIGHT.id, update_registration.OutstandingItem(
+            since=NOW.strftime("%Y-%m-%dT%H:%M"), text=parts["ask"], question=update_registration.question_text(parts),
+            asked_by=DWIGHT.id, parts=parts), "open")
+        update_registration.write_question_record(record)
+        item = self.add("Open work with two reviews")
+        _ = the_list.link(MORTY.id, item.id, (removed, review_items.question_record_key(record)), source="morty")
+        replied = self.add("Closed work with an unread reply")
+        _ = the_list.link(MORTY.id, replied.id, (f"proposal/{self.root / 'another removed proposal.md'}",), source="morty")
+        closed = the_list.close(MORTY.id, replied.id, "The check is complete.", source="morty")
+        assert isinstance(closed.updated, datetime)
+        reply = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/closed-review",
+            "followup:1", list_exchange.Direction.ANSWER_TO_NATE, "Which height?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Keep the height.", closed.updated + timedelta(minutes=1),
+                                         list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(reply.source_key) as source:
+            _ = the_list.file_exchanges(source, (reply,), reply.question,
+                                        linked=list_destination.ListDestination(MORTY.id, replied.number),
+                                        owner=OWNER.id, members=staff.snapshot())
+        steps = r"""
+ const status=number=>row(number).querySelector('[data-list-review-summary]').textContent;
+ const late=()=>new Promise(resolve=>setTimeout(()=>resolve('The status is '+status(1)+' and '+status(2)),8000));
+ let release=()=>{};
+ if(window.statusRow){
+  const fetchPage=window.fetch,held=new Promise(resolve=>{release=resolve;});
+  window.closedReads=0;
+  window.fetch=async(url,options)=>{
+   if(new URL(url,location.href).searchParams.has('closed-reviews')){window.closedReads++;await held;}
+   return fetchPage(url,options);
+  };
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ }
+ await until(()=>row(1)!==window.statusRow && status(1)===EXPECTED && status(2)==='Reviews done',late());
+ check(window.closedReads!==0,'The read of the open rows ends while the read of the Closed rows runs.');
+ release();
+ window.statusRow=row(1);
+ check(row(2).dataset.state==='Closed' && !row(2).dataset.listReviewVersion && row(2).dataset.closedReviewVersion,
+  'The Closed row takes its status from the read of the Closed rows.');
+"""
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(steps.replace("EXPECTED", json.dumps("1 review for you")))
+            update_registration.write_question_record(replace(record, status="closed"))
+            _ = the_list.update(MORTY.id, item.id, {"title": "Open work with two complete reviews"}, source="morty")
+            self.studio_review_check(steps.replace("EXPECTED", json.dumps("Reviews done — decide: close, keep or park")))
+
     def test_closed_question_keeps_mark_read_for_a_linked_change_answer(self) -> None:
         prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f'question/{OWNER.id}/checked.md',
             'initial', list_exchange.Direction.QUESTION_TO_NATE, 'Which width?', NOW, OWNER.id, list_exchange.Nate.USER,
