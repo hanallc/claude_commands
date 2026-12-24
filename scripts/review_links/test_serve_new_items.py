@@ -1097,6 +1097,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_shared_dialog_opens_from_all_served_console_pages(self) -> None:
         from scripts.disks import disks_page
+        from scripts.review_links import machines_page as console_machines_page
         from scripts.review_links.test_new_item_dialog import DialogFixture, capture_dialogs
 
         _ = write_config_fixture(conf.path("workflow"))
@@ -1127,6 +1128,7 @@ addEventListener('DOMContentLoaded', async () => {
             "images": images.PAGE_PATH,
             "jack_panel": placement_disk.JACK_PANEL_PATH,
             "list": list_page.PAGE_PATH,
+            "machines": console_machines_page.PAGE_PATH,
             "placement_disk": placement_disk.PAGE_PATH,
             "rebuilds": f"/console/{change_page.REBUILDS_NAME}",
             "review": review_page.PAGE_PATH,
@@ -1157,6 +1159,7 @@ addEventListener('DOMContentLoaded', async () => {
         documents: dict[int, bytes] = {}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(document, 0, 0)),
+              patch.object(console_machines_page, "render", return_value=document),
               patch.object(change_browser, "render_rebuilds", return_value=document)):
             for index, (page, path) in enumerate(pages.items(), start=800):
                 with self.subTest(page=page):
@@ -1347,7 +1350,9 @@ addEventListener('DOMContentLoaded', async () => {
     def test_configured_and_server_only_owner_controls_read_the_current_test_owner(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
 
-        _ = write_config_fixture(conf.path("workflow"))
+        for stem in ("workflow", "aws_target", "cloud_gate", "build_targets", "machines"):
+            _ = write_config_fixture(conf.path(stem))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root / "targets")})))
         # Each opened form starts a page capture. A real Firefox waits its full limit when the server stops first.
         _ = self.enterContext(patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)))
         shared = set(page_frame.OWNER_PAGES)
