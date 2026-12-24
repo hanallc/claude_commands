@@ -4572,7 +4572,7 @@ function describePilotMove(preview){
  const nextTask=Boolean(destination?.next_task);
  if(pilotEntry.member?.live && pilotEntry.member.group==='workers'){
   pilotEntry.nextTask=nextTask;moveWhen.hidden=nextTask;
-  showMoveTaskNote(nextTask ? name+' has no task now. Save keeps the change, and its next task starts with it.' : '');
+  showMoveTaskNote(nextTask ? name+' has no task now. Save makes the change, and its next task starts with it.' : '');
  }
  const noChange=unchangedRoleAccount(preview);
  const when=profileWhen();
