@@ -32,7 +32,7 @@ from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.lib import conf_fixture, models_registry, nix_env, registry_rows, session_footer
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
-from scripts.lib.test_models_registry import write_registry
+from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint import memory_test_support
 from scripts.message import codex_daemon, process_identity, sessions
 from scripts.production import session_staff, staff, unit_lookup
@@ -1195,8 +1195,12 @@ unit.director=flex
                     with (patch.object(set_model, "_account_process_home", return_value=destination.dir),
                           patch.object(stop_resume, "move_sessions", return_value=[moved]),
                           patch.object(pane_moves, "move_worker", return_value=moved),
-                          patch.object(set_model, "_account_pane_profile", return_value=preview["actual_profile"])):
+                          patch.object(set_model, "verify_live_pane_profile") as verified):
                         result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=account, pilot=True)
+                    verified.assert_called_once()
+                    self.assertEqual(verified.call_args.args[1:],
+                                     ("w1:p1", row.current_session, set_model.settings_from_profile(preview["profile"])))
+                    self.assertEqual(result.report.get("observed_profile"), preview["profile"])
                     self.assertEqual((result.exit_code, result.report.get("observed_account")), (0, "claude2"), result)
                     self.assertEqual(self.registry.read_bytes(), before)
                     request = uuid4().hex
@@ -3664,6 +3668,8 @@ class AccountProfileRetryTests(unittest.TestCase):
         _ = write_registry(registry, {"roles": {"worker.implement": "claude:opus:high"}},
                            base_text=registry.read_text() + conf_fixture.APPROVED_MODEL_PROFILES)
         WorkerGroupAdmissionTests.record_pane_receipts(fixture, worker, "claude2")
+        catalog = claude_catalog_environment(fixture.account_home("claude2"), {"opus": "claude-opus-4-8"})
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"PATH": catalog["PATH"]})))
         source = fixture.account_home("claude1")
         _ = staff.set_home(worker.id, staff.SessionHome(source))
         _ = staff.set_home(fixture.owner.id, staff.SessionHome(source))

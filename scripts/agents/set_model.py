@@ -1756,7 +1756,8 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                     observed_home = _account_process_home(client, pane, applied_id, family)
                     if observed_home.resolve() != home.resolve():
                         raise ValueError("the destination native account is unproved")
-                    result["observed_profile"] = _account_pane_profile(client, pane, applied_id, family, observed_home)
+                    verify_live_pane_profile(client, pane, applied_id, settings_from_profile(item["profile"]))
+                    result["observed_profile"] = item["profile"]
                     result["observed_account"] = destination.label
                     result["status"], result["reason"] = "confirmed", ""
             except (OSError, ValueError, staff.StaffRefused, accounts.AccountsError, HerdrFailure) as error:

@@ -7051,7 +7051,7 @@ const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 let submitReply, failSubmit='', runs=[];
 const queuedProfiles=[], timedSaves=new Set();
-let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={}, changeStart='now';
+let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={}, changeStart='now', canMove=true, failPreview='';
 let releaseMoveData, failMoveData=false;
 let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
@@ -7063,7 +7063,7 @@ function getRows({scope,target}){
    desired_profile:target.profile || (target.remove_override ?
     roles.find(role=>role.role===member.role).profile : member.profile),
    actual_account:member.account,desired_account:target.account || member.account,
-   eligible:true,reason:'',revision:'fixture-revision',change_start:changeStart,
+   eligible:canMove,reason:'',revision:'fixture-revision',change_start:changeStart,
   }));
  // The server gives one role row when no session moves with the role.
  return rows.length || !scope.role ? rows : [{member_id:'role:'+scope.role,name:scope.role,actual_profile:'',
@@ -7086,6 +7086,7 @@ window.fetch=async(path,options)=>{
  const request=JSON.parse(options.body);
  requests.push(request);
  if(request.action==='preview'){
+  if(failPreview) throw new Error(failPreview);
   const data={preview_id:'preview-'+requests.length,members:getRows(request),...previewFields};
   if(delayPreview) return new Promise(resolve=>previews.push(()=>resolve(reply(data))));
   return reply(data);
@@ -7413,7 +7414,6 @@ window.fetch=async(path,options)=>{
   field('[data-move-cancel]').click();
   await open('worker-1');await pick('opus');
   check(!shown(note()) && promises(),'A worker with a task changes now.');
-  const readPreview=moveEndpoint.preview_move;
   for(const start of ['now','next task']){
    changeStart=start;
    field('[name=target][value=claude1]').click();await flush();
@@ -7425,20 +7425,15 @@ window.fetch=async(path,options)=>{
    delayPreview=false;previews.pop()();await flush();
    check(!field('[data-move-submit]').disabled && shown(field('[data-move-when]'))===(start==='now') &&
     shown(note())===(start==='next task'),'Show the start of the new preview: '+start);
-   moveEndpoint.preview_move=async()=>{throw new Error('Fixture preview failed.');};
+   failPreview='Fixture preview failed.';
    field('[name=target][value=claude2]').click();await flush();
    check(shown(field('[data-move-error]')) && !shown(note()) && !promises(),'Promise no time after a failed preview: '+start);
-   moveEndpoint.preview_move=readPreview;
+   failPreview='';
   }
-  moveEndpoint.preview_move=async fields=>{
-   const result=await readPreview(fields);
-   result.members[0].eligible=false;
-   return result;
-  };
+  canMove=false;
   field('[name=target][value=claude1]').click();await flush();
   check(hint()==='No member can move.' && !shown(note()) && !shown(field('[data-move-when]')),
    'Promise no start for a worker that cannot move: '+hint());
-  moveEndpoint.preview_move=readPreview;
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -7555,6 +7550,21 @@ window.fetch=async(path,options)=>{
   check(field('[data-pilot-model]').value.includes('opus') && !hint().includes('sonnet'),
    'A new window shows the current default, not the target of an open move.');
   field('[data-move-cancel]').click();
+  const openMove={scope:{group:'producers',member:'producer-1'},target:{account:'claude2',profile:'claude:sonnet:xhigh'},
+   request_id:'open-member',state:'pending'};
+  runs=[{...openMove,reason:'The pane shows a different model.'}];
+  receipts=[{...getRows(openMove)[0],...openMove,preview_id:'open-member-preview',operation_id:'open-member-op'}];
+  await refreshMoves();
+  document.querySelector('[data-role-toggle=producer]').click();
+  const memberMark=()=>document.querySelector('[data-profile-member=producer-1] [data-move-member-mark]');
+  check(memberMark()?.textContent==='Pending: The pane shows a different model.','The session row shows why its move waits.');
+  const asked=requests.length;
+  memberMark().click();await flush();
+  check(dialog.open && field('[name=target][value=claude2]').checked,'The pending text of a session opens the same choices.');
+  field('[data-move-submit]').click();await flush();
+  check(requests.length===asked+1 && submits.at(-1).request_id==='open-member' &&
+   submits.at(-1).preview_id==='open-member-preview','Save repeats the open move and starts no second move.');
+  await flush();
   receipts=[];
   previewFields={actual_account:'codex2'};
   await open('impl');
