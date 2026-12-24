@@ -2985,7 +2985,7 @@ background:radial-gradient(circle,var(--accent) 0 3.2px,transparent 3.8px)}
 .move-all{width:calc(5.2 * .86rem);text-align:right}.move-fable{width:calc(4.2 * .86rem);text-align:right}
 .move-choice .move-all{margin-left:auto}.move-choice .move-fable{margin-left:0}
 .move-reason{margin:0 0 4px 23px;color:var(--ink-2)}
-.move-task{margin:0 0 12px}
+.move-task{margin:0 0 12px;color:var(--ink-2);text-wrap:balance}
 /* The dialog grows to fit a choice line; the text paragraphs wrap and add no width. */
 .move-choice,.move-head{white-space:nowrap}
 .move-current,.move-hint,.move-error,.move-reason,.move-task{contain:inline-size}
