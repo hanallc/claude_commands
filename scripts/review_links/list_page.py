@@ -12727,7 +12727,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   unresolvedActionWords.set(key,previousRecords);
   if(retry || typedTell) bindOpenActionWordsRetries(key);
  }
- const ask=retry=>{
+ const readResult=retry=>{
   const options={signal:listRequestSignal()};
   if(go || retry){
    const request=new URLSearchParams(data);
@@ -12744,8 +12744,8 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  };
  let result={},error='',neverSaved=false;
  try{
-  let response=await ask(retry);
-  for(;;response=await ask(false)){
+  let response=await readResult(retry);
+  for(;;response=await readResult(false)){
    const payload=await response.json();
    if(!payload || typeof payload!=='object' || Array.isArray(payload))
     throw new Error('The saved words status is unavailable.');

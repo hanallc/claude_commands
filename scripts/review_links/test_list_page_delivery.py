@@ -2506,7 +2506,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                             with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY,))),
                                   change_page.retry_saved_words()):
                                 _ = list_page.deliver_go(root, go_id, retry_words=True)
-                            self.assertEqual(alert.call_count, 2)
+                            self.assertEqual(alert.call_count, 0, "The producer has the words, so a retry sends no alert.")
                         log.assert_called_once_with(MORTY.id, item.id, go_id, OWNER.id)
                     with (patch.object(change_page, "send_to_staff") as wire, patch.object(list_page, "NOTICE_LOCK_SECONDS", 0),
                           go_ledger.delivery_lock(root, go_id)):
