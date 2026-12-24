@@ -3,18 +3,22 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 from typing import override
 import unittest
 
-from scripts.lib.helper_tree_test_support import LeftOutFiles, TRAP_ROOT, copy_helpers, helper_files, with_imports
+from scripts.lib.helper_tree_test_support import LeftOutFiles, SOURCE, TRAP_ROOT, VERIFY_HELPERS, copy_helpers, helper_files, with_imports
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 COPIED = "scripts/lib/conf.py"
 PYTHON = "scripts/lib/atomic_file.py"
 SHELL = "scripts/lib/wait.sh"
+DOC_LIST = SOURCE / "scripts/direct/verify_doc_helper_files.txt"
+# A shell program names a folder in a variable or a substitution, then the program: "$ROOT/lib/dev_shell.py".
+PROGRAM_PATH = re.compile(r"""(?:\$\w+|[)}])"?((?:/[\w.-]+)*/[\w-]+\.(?:py|sh))\b""")
 
 
 class LeftOutFilesTests(unittest.TestCase):
@@ -69,6 +73,27 @@ class LeftOutFilesTests(unittest.TestCase):
 
     def test_a_read_of_the_text_fails(self) -> None:
         self.assert_names(self.result(lambda: (self.installed / SHELL).read_text()), SHELL)
+
+    def test_the_doc_list_names_each_program_that_a_shell_program_opens_by_path(self) -> None:
+        # Without its line, such a program is in the copy only while another program imports it.
+        files = helper_files(VERIFY_HELPERS)
+        listed = frozenset(map(Path, DOC_LIST.read_text(encoding="utf-8").splitlines()))
+        copied = with_imports(listed, files)
+        found: set[str] = set()
+        for shell in copied:
+            if shell.suffix == ".py" or not (SOURCE / shell).is_file():
+                continue
+            for line in (SOURCE / shell).read_text(encoding="utf-8").splitlines():
+                if line.lstrip().startswith("#"):
+                    continue
+                for match in PROGRAM_PATH.finditer(line):
+                    opened: str = match.group(1)
+                    # The last folder and the name find the program; a path with no folder gives only the name.
+                    tail = "/" + "/".join(part for part in opened.split("/")[-2:] if part.strip("."))
+                    found.update(f"{program}: {shell} opens it by path" for program in copied - listed
+                                 if f"/{program}".endswith(tail))
+        if found:
+            self.fail("\n".join((f"Add each program to {DOC_LIST}:", *sorted(found))))
 
     def test_a_name_of_no_file_is_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "scripts/lib/no_such_file.py"):
