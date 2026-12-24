@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import replace
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -367,6 +368,94 @@ print(sys.argv[1:], sorted((name, value) for name, value in os.environ.items()
             self.env = plain.copy()
             done = self.invoke("build")
             self.assertEqual((done.returncode, done.stdout), (0, "plain ['--crate-name', 'a b']\n"), done.stderr)
+
+    def test_worktrees_give_sccache_the_same_generated_files_folder(self) -> None:
+        copies = self.runtime / "sccache-out-dirs"
+        log = self.root / "out_dirs"
+        crate = self.home / ".cargo/registry/src/index/demo-1.0.0"
+        source = crate / "src/lib.rs"
+        source.parent.mkdir(parents=True)
+        includes = 'include!(concat!(env!("OUT_DIR"), "/made.rs"));\n'
+        # A crate that writes into OUT_DIR or needs another folder fails with the copy.
+        self.write_program(self.tools / "sccache", """import os, sys
+from pathlib import Path
+folder = os.environ['OUT_DIR']
+with Path(os.environ['OUT_DIR_LOG']).open('a') as log:
+    _ = log.write(folder + '\\n')
+if 'writes' in os.environ['CARGO_PKG_NAME']:
+    (Path(folder) / 'new').touch()
+made = Path(folder, 'made.rs')
+target = Path(sys.argv[sys.argv.index('--out-dir') + 1])
+_ = (target / 'demo-1a.d').write_text(f'{target}/demo-1a.d: {made}\\n{made.read_text()}# env-dep:OUT_DIR={folder}\\n')
+print('warning', file=sys.stderr)
+""")
+
+        def compile_crate(worktree: str, name: str = "demo", kind: str = "lib", manifest: Path = crate) -> list[str]:
+            out_dir = self.root / worktree / "build/demo/out"
+            target = self.root / worktree / "deps"
+            target.mkdir(parents=True, exist_ok=True)
+            log.unlink(missing_ok=True)
+            done = subprocess.run(
+                [str(SCRIPTS / "shared_keys/sccache"), "rustc", "--crate-name", "demo", str(source), "--crate-type", kind,
+                 "-C", "extra-filename=-1a", "--out-dir", str(target)],
+                env=self.env | {
+                    "PATH": f"{self.tools}{os.pathsep}{os.environ['PATH']}", "OUT_DIR": str(out_dir),
+                    "OUT_DIR_LOG": str(log), "CARGO_MANIFEST_DIR": str(manifest), "CARGO_PKG_NAME": name,
+                }, capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False,
+            )
+            self.assertEqual((done.returncode, done.stderr), (0, "warning\n"))
+            made = out_dir / "made.rs"
+            self.assertEqual((target / "demo-1a.d").read_text(),
+                             f"{target}/demo-1a.d: {made}\n{made.read_text()}# env-dep:OUT_DIR={out_dir}\n")
+            return log.read_text().splitlines()
+
+        for worktree, text in (("one", "a"), ("two", "a"), ("other", "b")):
+            out_dir = self.root / worktree / "build/demo/out"
+            out_dir.mkdir(parents=True)
+            _ = (out_dir / "made.rs").write_text(f"// {text}\n")
+        own = str(self.root / "one/build/demo/out")
+        _ = source.write_text(includes)
+        shared, = compile_crate("one")
+        self.assertEqual(Path(shared).parent, copies)
+        self.assertEqual(compile_crate("two"), [shared])
+        self.assertNotIn(shared, compile_crate("other"))
+        self.assertEqual(list(copies.iterdir()), [])
+        with self.subTest(name="a copy stays while a compile holds it"):
+            for path in (Path(shared), copies / "new.stopped"):
+                path.mkdir()
+                _ = (path / "made.rs").write_text("// a\n")
+            holder = os.open(shared, os.O_RDONLY)
+            try:
+                fcntl.flock(holder, fcntl.LOCK_SH)
+                self.assertEqual(compile_crate("two"), [shared])
+                self.assertEqual(list(copies.iterdir()), [Path(shared)])
+            finally:
+                os.close(holder)
+            _ = compile_crate("other")
+            self.assertEqual(list(copies.iterdir()), [])
+        with self.subTest(name="a crate that writes into the folder"):
+            self.assertEqual(compile_crate("one", name="writes"), [shared, own])
+        with self.subTest(name="a proc macro"):
+            self.assertEqual(compile_crate("one", kind="proc-macro"), [own])
+        with self.subTest(name="a crate of the workspace"):
+            self.assertEqual(compile_crate("one", manifest=self.cwd), [own])
+        with self.subTest(name="a library that keeps the path"):
+            _ = source.write_text(includes + 'pub const PLACE: &str = env!("OUT_DIR");\n')
+            self.assertEqual(compile_crate("one"), [own])
+        self.assertEqual(list(copies.iterdir()), [])
+
+    def test_a_build_links_with_no_run_path_into_the_worktree(self) -> None:
+        self.write_program(self.real_cargo, "import os\nprint(os.environ.get('NIX_LDFLAGS', 'absent').split())\n")
+        for given, expected in (
+            (None, ["absent"]), ("-L/a -rpath /nix/store/x/lib", ["-L/a", "-rpath", "/nix/store/x/lib"]),
+            ("-rpath /tree/one/outputs/out/lib  -L/a -rpath /tree/one/outputs/out/lib", ["-L/a"]),
+        ):
+            with self.subTest(given=given):
+                _ = self.env.pop("NIX_LDFLAGS", None)
+                if given is not None:
+                    self.env["NIX_LDFLAGS"] = given
+                done = self.invoke("build")
+                self.assertEqual((done.returncode, done.stdout), (0, f"{expected}\n"), done.stderr)
 
     def test_a_build_starts_sccache_service_when_it_is_loaded_and_not_active(self) -> None:
         self.write_program(self.tools / "systemctl", SYSTEMCTL_STUB)

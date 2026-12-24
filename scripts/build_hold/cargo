@@ -394,6 +394,17 @@ share_sccache_keys() {
 }
 share_sccache_keys "$@"
 
+# Nix gives each linked file a run path into the worktree of the shell. A proc macro is a linked file, and its content
+# is a part of the sccache key of each crate that uses it. The folder never exists, so the run path has no use.
+remove_worktree_run_path() {
+    local flags=${NIX_LDFLAGS-} run_path='-rpath [^[:space:]]*/outputs/out/lib([[:space:]]|$)'
+    while [[ "$flags" =~ $run_path ]]; do
+        flags=${flags/"${BASH_REMATCH[0]}"/ }
+        export NIX_LDFLAGS=$flags
+    done
+}
+remove_worktree_run_path
+
 if (( in_build_scope )); then
     # A fast-path miss must not start Python or send this step to the queue.
     if [[ "$subcommand" != install ]]; then
