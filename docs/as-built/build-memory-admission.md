@@ -4081,7 +4081,8 @@ The workspace fallback uses `FILTERED_FLOOR` when its estimate is below 1 GiB or
 A full-suite estimate does not cap this compile estimate.
 The recorded package, filters, and scope take priority over values recovered from argv.
 
-Each new test row in `anon_peaks.jsonl` stores its Cargo build profile in `cargo_profile`.
+A test row in `anon_peaks.jsonl` stores the Cargo build profile of its command in `cargo_profile`.
+The row has no such field when the command does not prove a profile.
 `test_cargo_profile` reads the profile from the arguments before `--`.
 For nextest, `--cargo-profile`, `--release`, and `-r` select it. The nextest `--profile` and `-P` do not.
 For `cargo test`, `--profile`, `--release`, and `-r` select it.
@@ -4092,6 +4093,8 @@ All other test runs read `NormalTestHistory`, which leaves out the release rows.
 This applies to exact-filter, package, full-scope, fresh, indexed, workspace, and test-phase history.
 Without a release row, a release test run uses the normal need times `release_headroom`.
 A release row of the workspace can raise that first need for a filtered nextest run, but it cannot lower it.
+A release run that ended before its tests ran, for example on a compile error, proves only a lower limit.
+Its peak can raise the first need, but it cannot lower it: `in_peak_history`.
 Release rows of other repositories do not supply or cap the need of a release run.
 Compile rows do not change.
 

@@ -276,6 +276,19 @@ def in_test_history(profile: str, tests: TestHistory) -> bool:
     return (profile == "release") == isinstance(tests, ReleaseTestHistory)
 
 
+# The nextest exit statuses of a run that built its tests and ran them: all passed, or some failed.
+TESTS_RAN_STATUSES = (0, 100)
+
+
+def in_peak_history(profile: str, status: object, peak_bytes: int, tests: TestHistory) -> bool:
+    """Keep the test peaks that can set the need of a run.
+
+    A release run that did not run its tests proves only a lower limit, so its peak cannot lower the first need.
+    """
+    return in_test_history(profile, tests) and (
+        isinstance(tests, NormalTestHistory) or status in TESTS_RAN_STATUSES or peak_bytes >= tests.first_need.bytes)
+
+
 def release_need_bytes(normal: int, config: MemoryConfig) -> int:
     """Add the release headroom to the normal need of a test run without release history."""
     return shape_headroom_bytes(normal, ReleaseHeadroom(config.release_headroom))
@@ -504,7 +517,8 @@ def full_history_peak(repository: RepositoryIdentity, step: str, host: str, now:
     before = store.utc_iso(now.timestamp())
     rows: list[dict[str, object]] = []
     for item, evidence in compiling_history(history)[step]:
-        if step in TEST_STEPS and not in_test_history(history_cargo_profile(item, evidence.arguments), tests):
+        if step in TEST_STEPS and not in_peak_history(history_cargo_profile(item, evidence.arguments),
+                                                      item.get("status"), cast(int, item["anon_peak_bytes"]), tests):
             continue
         if package and step in TEST_STEPS:
             selection = history_selection(item, evidence)
@@ -528,17 +542,19 @@ def full_history_peak(repository: RepositoryIdentity, step: str, host: str, now:
         try:
             with step_index(file_marks.read_path_in(root)) as (connection, columns):
                 argv_column = "argv" if "argv" in columns else "NULL"
+                status_column = "status" if "status" in columns else "NULL"
                 compile_clause = " AND crates_compiled > 0" if "crates_compiled" in columns else ""
-                indexed = cast(list[tuple[int, str | None]], connection.execute(
-                    f"SELECT peak_mem_bytes, {argv_column} FROM steps WHERE host=? AND repo=? AND step=? "
+                indexed = cast(list[tuple[int, str | None, int | None]], connection.execute(
+                    f"SELECT peak_mem_bytes, {argv_column}, {status_column} FROM steps WHERE host=? AND repo=? AND step=? "
                     + "AND started_at>=? AND started_at<? AND peak_mem_bytes>0" + compile_clause,
                     (host, repository.legacy_name, step, cutoff, before),
                 ).fetchall())
-                for value, raw_argv in indexed:
+                for value, raw_argv, status in indexed:
                     arguments = history_arguments(raw_argv)
                     selection = test_selection(arguments)
                     if (selection.scope == scope
-                            and (step not in TEST_STEPS or in_test_history(test_cargo_profile(arguments), tests))
+                            and (step not in TEST_STEPS or in_peak_history(
+                                test_cargo_profile(arguments), status, int(value * ANON_SHARE), tests))
                             and (step not in TEST_STEPS or not package or selection.package == package)
                             and (step != "check" or same_check_targets(arguments, targets))):
                         peaks.append(value)
@@ -817,7 +833,8 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
     histories = compiling_history(history, include_build_arguments=True)
     for sample_step, joined in histories.items():
         samples = [(item, evidence) for item, evidence in joined if sample_step not in TEST_STEPS
-                   or in_test_history(history_cargo_profile(item, evidence.arguments), tests)]
+                   or in_peak_history(history_cargo_profile(item, evidence.arguments),
+                                      item.get("status"), cast(int, item["anon_peak_bytes"]), tests)]
         selected = repository_history([entry[0] for entry in samples], repository)
         selected_ids = {id(item) for item in selected}
         for item, evidence in samples:
@@ -852,6 +869,7 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
         try:
             with step_index(file_marks.read_path_in(root)) as (connection, columns):
                 argv_column = "argv" if "argv" in columns else "NULL"
+                status_column = "status" if "status" in columns else "NULL"
                 compile_clause = " AND crates_compiled > 0" if "crates_compiled" in columns else ""
                 repository_clause = "repo = ? AND repo != ''"
                 repository_parameters: tuple[str, ...] = (repository.legacy_name,)
@@ -859,15 +877,16 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
                     repository_clause = (f"(repo_identity = ? OR ({repository_clause} "
                                          + "AND (repo_identity IS NULL OR repo_identity IN ('', ?))))")
                     repository_parameters = (repository.key, repository.legacy_name, store.UNKNOWN_IDENTITY)
-                rows = cast(list[tuple[int, str | None, str]], connection.execute(
-                    f"SELECT peak_mem_bytes, {argv_column}, step FROM steps "
+                rows = cast(list[tuple[int, str | None, str, int | None]], connection.execute(
+                    f"SELECT peak_mem_bytes, {argv_column}, step, {status_column} FROM steps "
                     + f"WHERE host = ? AND {repository_clause} AND step IN (?, 'check', 'build') "
                     + "AND started_at >= ? AND started_at < ? AND peak_mem_bytes > 0" + compile_clause,
                     (host, *repository_parameters, step, cutoff, before),
                 ).fetchall())
-                for value, raw_argv, sample_step in rows:
+                for value, raw_argv, sample_step, status in rows:
                     arguments = history_arguments(raw_argv)
-                    if sample_step in TEST_STEPS and not in_test_history(test_cargo_profile(arguments), tests):
+                    if sample_step in TEST_STEPS and not in_peak_history(
+                            test_cargo_profile(arguments), status, int(value * ANON_SHARE), tests):
                         continue
                     selection = test_selection(arguments)
                     sample_package = selection.package

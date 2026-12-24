@@ -16,7 +16,7 @@ from scripts.build_queue import admission_records as records, admission_service 
 from scripts.build_queue import admission_protocol as wire, snapshot_codec as codec
 from scripts.build_queue import admission_state
 from scripts.build_queue.admission_records import ExpectedPeak, GIB, RepositoryIdentity
-from scripts.build_queue.admission_test_support import AdmissionFixture, only_admitted
+from scripts.build_queue.admission_test_support import AdmissionFixture, InjectedCrash, only_admitted
 from scripts.buildlog import index, store
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_configuration_fixture
@@ -58,17 +58,17 @@ class ReleaseTestNeedTests(unittest.TestCase):
             store.append_line(self.root / "admission/anon_peaks.jsonl", {
                 "host": HOST, "repo": repository.name, "repo_identity": repository.key, "step": step,
                 "package": selection.package, "test_scope": selection.scope, "filters": list(selection.filters),
-                "anon_peak_bytes": int(peak * GIB), "ended_at": ENDED, "call_id": call_id, **fields})
+                "anon_peak_bytes": int(peak * GIB), "ended_at": ENDED, "call_id": call_id, "status": 0, **fields})
 
     def index_sample(self, arguments: list[str], gib: int, *, step: str = "nextest", call_id: str = "",
-                     crates: int = 2) -> None:
+                     crates: int = 2, status: int = 0) -> None:
         with closing(sqlite3.connect(index.index_path_in(self.root))) as database, database:
             _ = database.execute("CREATE TABLE IF NOT EXISTS steps(host TEXT, repo TEXT, step TEXT, started_at TEXT, "
                                  + "ended_at TEXT, peak_mem_bytes INTEGER, argv TEXT, crates_compiled INTEGER, "
                                  + "repo_identity TEXT, call_id TEXT, status INTEGER, tests_run INTEGER)")
-            _ = database.execute("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)", (
+            _ = database.execute("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)", (
                 HOST, REPOSITORY.name, step, ENDED, ENDED, gib * GIB, json.dumps(arguments), crates,
-                REPOSITORY.key, call_id))
+                REPOSITORY.key, call_id, status))
 
     def estimate(self, arguments: list[str]) -> ExpectedPeak:
         config = admission_configuration_fixture()
@@ -137,6 +137,32 @@ class ReleaseTestNeedTests(unittest.TestCase):
         self.assertEqual(self.estimate(release), ExpectedPeak(int(30 * GIB * step_estimator.ANON_SHARE), "buildlog", 1))
         self.assertEqual(self.estimate(nextest()), ExpectedPeak(dev_need, "buildlog", 1))
 
+    def test_a_release_run_that_stopped_before_its_tests_cannot_lower_the_first_need(self) -> None:
+        first_need = headroom(17 * GIB)
+        for expression in (EXACT, PACKAGE):
+            with self.subTest(expression=expression):
+                self.sample(nextest(expression=expression), 17, cargo_profile="dev")
+                release = nextest("--release", expression=expression)
+                self.sample(release, 1, cargo_profile="release", status=101)
+                self.index_sample(release, 1, status=101)
+                self.assertEqual(self.estimate(release), ExpectedPeak(first_need, "measured", 1))
+                self.sample(release, 30, cargo_profile="release", status=101)
+                self.assertEqual(self.estimate(release), ExpectedPeak(30 * GIB, "measured", 1))
+                self.sample(release, 6, cargo_profile="release", status=100)
+                self.assertEqual(self.estimate(release), ExpectedPeak(30 * GIB, "measured", 2))
+
+    def test_an_indexed_release_run_that_stopped_before_its_tests_cannot_lower_the_first_need(self) -> None:
+        for expression in (EXACT, PACKAGE):
+            with self.subTest(expression=expression):
+                self.index_sample(nextest(expression=expression), 10)
+                release = nextest("--release", expression=expression)
+                self.index_sample(release, 1, status=101)
+                first_need = headroom(int(10 * GIB * step_estimator.ANON_SHARE))
+                self.assertEqual(self.estimate(release), ExpectedPeak(first_need, "buildlog", 1))
+                self.index_sample(release, 30, status=101)
+                self.assertEqual(self.estimate(release),
+                                 ExpectedPeak(int(30 * GIB * step_estimator.ANON_SHARE), "buildlog", 1))
+
     def test_a_new_package_uses_the_release_peak_of_the_workspace(self) -> None:
         workspace = ["cargo", "nextest", "run", "--workspace"]
         self.sample(["cargo", "build"], 9, step="build")
@@ -201,10 +227,14 @@ class ReleaseTestNeedTests(unittest.TestCase):
         self.sample(nextest(), 11, test_phase_peak_bytes=4 * GIB, test_threads=8, cargo_profile="dev")
         with self.subTest("no release history"):
             self.assertEqual(need(cargo_profile="release"), expected(6 * GIB))
+            self.assertEqual(need(cargo_profile="release", test_threads=16),
+                             records.TestPhaseNeed(12 * GIB, 1, 16, 8, "scaled_up", margin=1.2))
         self.sample(nextest("--release"), 27, test_phase_peak_bytes=20 * GIB, test_threads=8, call_id="old")
         self.index_sample(nextest("--release"), 30, call_id="old")
         with self.subTest("release history"):
             self.assertEqual(need(cargo_profile="release"), expected(20 * GIB))
+            self.assertEqual(need(cargo_profile="release", test_threads=16),
+                             records.TestPhaseNeed(40 * GIB, 1, 16, 8, "scaled_up", margin=1.2))
         for fields in ({"cargo_profile": "dev"}, {}):
             with self.subTest(fields=fields):
                 self.assertEqual(need(**fields), expected(4 * GIB))
@@ -212,8 +242,12 @@ class ReleaseTestNeedTests(unittest.TestCase):
 
 @final
 class RecordedCargoProfileTests(unittest.TestCase):
-    def finish(self, argv: tuple[str, ...], step: str = "nextest", *, forget_profile: bool = False) -> dict[str, object]:
-        """Run one step through a service restart and return its history row."""
+    def finish(self, argv: tuple[str, ...], step: str = "nextest", *, forget_profile: bool = False,
+               crash: bool = False) -> dict[str, object]:
+        """Run one step through a service restart and return its history row.
+
+        With crash, the service stops after it saved the end of the step and before it wrote the row.
+        """
         with AdmissionFixture() as fixture:
             request = fixture.request(step=step)
             request = replace(request, argv=argv, sidecar=str(fixture.scope(request.owner)))
@@ -225,8 +259,14 @@ class RecordedCargoProfileTests(unittest.TestCase):
                 self.assertIn('"cargo_profile"', saved)
                 _ = state.write_text(saved.replace('"cargo_profile"', '"field_of_another_version"'))
                 self.assertEqual(admission_state.read_state(fixture.state_dir).reservations[request.episode].cargo_profile, "")
+            release = wire.ReleaseRequest("end", grant.reservation, 0)
+            if crash:
+                fixture.fault.stage = "after_finalization_intent"
+                with self.assertRaises(InjectedCrash):
+                    _ = fixture.server.handle_request(release)
+                self.assertFalse(fixture.history())
             fixture.restart()
-            self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("end", grant.reservation, 0)), [wire.Ok()])
+            self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
             row, = fixture.history()
             return row
 
@@ -234,6 +274,10 @@ class RecordedCargoProfileTests(unittest.TestCase):
         for options, profile in (((), "dev"), (("--release",), "release"), (("--cargo-profile", "fast"), "fast")):
             with self.subTest(profile=profile):
                 self.assertEqual(self.finish(("cargo", "nextest", "run", *options)).get("cargo_profile"), profile)
+
+    def test_a_row_written_after_a_crash_carries_its_cargo_profile(self) -> None:
+        row = self.finish(("cargo", "nextest", "run", "--release"), crash=True)
+        self.assertEqual((row.get("cargo_profile"), row["status"]), ("release", 0))
 
     def test_a_compile_row_carries_no_test_profile(self) -> None:
         self.assertNotIn("cargo_profile", self.finish(("cargo", "check", "--release"), "check"))
