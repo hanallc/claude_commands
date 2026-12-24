@@ -325,10 +325,12 @@ The relay runs `command claude -p` with Sonnet, auto mode, and only the `SendMes
 It disables MCP, slash commands, and settings sources and removes inherited `CLAUDE_*` variables.
 For a unit, showrunner, producer, or worker, the relay reads the sender's staff role and the current role map.
 The relay uses the workers account while its Claude route is active.
-The relay uses the caller account when the role has no account.
-A sender without a staff role uses the caller account if `CLAUDE_CONFIG_DIR` names one.
-Otherwise, the relay uses the showrunners account from the local role map.
-On the Mac, it reads the saved map without SSH.
+A sender without a staff role uses the showrunners account from the local role map.
+A worker uses the showrunners account when no Claude workers route is active.
+The relay does not use the `CLAUDE_CONFIG_DIR` of the sender for these messages, because a long run can hold an account that its team left.
+The relay uses the caller account only when the role map gives no account for the message.
+It also uses the caller account when a sender without a staff role cannot read the role map.
+For a sender without a staff role, the Mac reads the saved map without SSH.
 An announcement relay uses the staff snapshot from the send.
 If the staff read fails, a Claude announcement relay follows the rule for senders without a staff role.
 A verified Codex worker can receive the announcement through its native thread.
@@ -348,8 +350,7 @@ The log limits the target length, shows short excerpts at the first difference f
 The `SENT` line reports when the guard set the approved input for a changed call.
 If the model makes several calls, the `SENT` line gives the call count and reports one proxy forward.
 The relay saves the tool stream in `STATE/relay/<to>.jsonl` unless it uses the Mac fallback token.
-If another process holds the session folder name, the relay writes a `session_folder` record before the tool stream.
-This record contains the lock warning. The send command omits this warning from its output.
+The relay session has its own temporary folder, which is removed when the relay ends.
 `--timeout` defaults to 40 s for every transport.
 If `~/.config/claude/oauth-token.gpg` exists, the relay decrypts it for authentication.
 A cold GPG agent causes queueing with `gpg-agent is cold on <machine>: run github-warmup there`.
@@ -814,10 +815,16 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
   For a later delivery, Send queues one arrival warning per message for the sender or designated owner.
   The director gets the warning for a detached result. Send skips messages without a sender address or owner.
   An arrival warning cannot cause another arrival warning. Other notices follow the usual delivery rules.
-- Arrival warnings have three limits.
-  1. An interruption after acceptance can remove a kept message before Send saves its warning.
-  2. The separate `once-receipt` query confirms acceptance but gives no arrival state.
-  3. On macOS, a new command that mentions a Codex executable can cause an uncertain result without an interactive client.
+- Send saves the arrival warning of a kept message before the message leaves the queue.
+  It saves the uncertain arrival with the receipt before the acceptance.
+  After a stop or a failed save, the next try sends no second copy and saves the warning.
+  Until then, a mailbox read, a pause transfer, a newer message with the same key or the removal of the recipient does not remove the row.
+  A manual retirement of the message removes the row and its warning.
+  After three failures or 15 minutes, the holder of the notice duty gets the warning. With no holder, the archive keeps it.
+  If this save also fails, the message or the group stays, and Send tries again.
+- Arrival warnings have two limits.
+  1. The separate `once-receipt` query confirms acceptance but gives no arrival state.
+  2. On macOS, a new command that mentions a Codex executable can cause an uncertain result without an interactive client.
 - Send checks the client again after daemon initialization, before the queue write.
   The check takes at most two seconds and reserves at least half the remaining time for transport.
 - The `SessionStart` and `PostToolUse` hooks give the conversation its messages without a client check or an arrival warning.
@@ -836,7 +843,7 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
   A group retries every 30 seconds by default.
   If Send cannot save a sender notice after acceptance, it retries only the notice.
   The receipt prevents a second delivery of the group.
-  Send logs the failure and stops at the notice deadline or the delivery copy limit.
+  At the notice deadline or the delivery copy limit, the holder of the notice duty gets the notice.
 - Codex 0.179.0 source for resume and hooks
   1. https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4257-L4278
   2. https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/session/session.rs#L2389-L2426

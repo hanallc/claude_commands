@@ -159,6 +159,8 @@ class UnitCast(NamedTuple):
     path: Path
     saved: dict[str, object]
     home: Path
+    terminal: str
+    close_source: Callable[[str], None]
 
 
 type LaunchSource = OrdinaryLaunch | UnitCast
@@ -2369,6 +2371,7 @@ def _finish_cast(request: UnitLaunchConfiguration, source: UnitCast) -> int:
     request.opening.unlink(missing_ok=True)
     record(request)
     _clear_unit_intent(request.production, request.unit_id)
+    source.close_source(pane)
     source.path.unlink()
     print(f"Unit {request.unit_id} under {request.production.name}, tab {request.unit_id}, pane {pane}")
     print(f"Same conversation {request.session.session_id}, folder {request.session_cwd}, worktree {request.worktree}")
@@ -3511,7 +3514,8 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                     "identity": native, "folder": str(launch.session_cwd), "showrunner": production.name,
                     "unit": unit, "unit_type": launch.unit_type, "plan": str(explicit_plan or ""),
                     "kind": source_cast.settings.kind, "model": model, "effort": effort,
-                    "tab": source_cast.tab, "pane": source_cast.pane, "home": str(source_cast.home),
+                    "tab": source_cast.tab, "pane": source_cast.pane, "terminal": source_cast.terminal,
+                    "home": str(source_cast.home),
                     "account": source_cast.account, "intent_id": intent_id})
                 _ = source_cast.save_profile(cast_edit)
             if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):

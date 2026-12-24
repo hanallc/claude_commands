@@ -26,6 +26,7 @@ from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_targets import target_config
+from scripts.buildlog import treekey
 from scripts.mac_test import eligibility, linux_runner, offload, slot_processes
 from scripts.mac_test.offload_test_commands import WORKSPACE_SWEEP_SETTINGS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
@@ -812,6 +813,22 @@ class LinuxCopyTests(unittest.TestCase):
         self.assertIsInstance(copied, offload.CopiedTree, controller.copy_failure_detail)
         received = remote_home / offload.remote_mirror(identity, "linux", 1) / "src/lib.rs"
         self.assertEqual(received.read_text(), "first source\n")
+
+    def test_a_copy_keeps_its_key_when_one_git_read_is_too_slow(self) -> None:
+        request = offload.OffloadRequest(self.source, "hana", "copy", offload.NO_RESULT_FILE, (), owner="verify", target="linux", holder_session="fixture-session")
+        identity = eligibility.KnownRepository("source", "https://example.invalid/team/hana")
+        slow = treekey.KeyUnread("git status --porcelain did not end in 10 s")
+        same = offload.CopiedTree(offload.KnownTreeKey("same"))
+        for reads, expected in (([slow, "same", "same"], same),
+                                (["same", slow, "same"], same),
+                                ([slow, "same", "changed"], offload.CopiedTree(offload.UnavailableTreeKey(
+                                    "the key changed during the copy from same to changed"))),
+                                ([slow, slow, "same"], offload.CopiedTree(offload.UnavailableTreeKey(
+                                    f"before the copy: first read: {slow.reason}; second read: {slow.reason}")))):
+            with (self.subTest(reads=reads), mock.patch.object(offload, "copy_tree", return_value=True),
+                  mock.patch.object(treekey, "read_tree_key", side_effect=reads) as read):
+                self.assertEqual(offload.copy_tree_with_key(offload.ProcessController(), self.config(), request, identity), expected)
+                self.assertEqual(read.call_count, len(reads))
 
     def test_second_copy_removes_deleted_files_sends_new_files_and_excludes_ignored_files(self) -> None:
         _ = self.write_source(".gitignore", "private/\n.env\n")

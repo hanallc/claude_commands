@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import ContextVar, copy_context
@@ -63,7 +63,7 @@ from scripts.agents.profile_switch_journal import (
 )
 from scripts.herdr import launch_records, pane_launch
 from scripts.production import staff
-from scripts.production.development_roles import base_kind, is_test_kind
+from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
 from scripts.production.staff import member_machine as member_machine
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.lib.resume_message import (
@@ -1232,13 +1232,17 @@ class MoveTurn:
                     return True
         return False
 
+    def for_session(self, identity: str) -> MoveTurn:
+        """Read the copied session when the move continued in a copy."""
+        transcript = self.cursor.transcript
+        if identity == transcript.session_id:
+            return self
+        copied = herdr.SessionTranscript(transcript.config_dir, identity)
+        return replace(self, cursor=herdr.TranscriptCursor(copied, self.cursor.since))
+
     def observe(self, result: ClaudeUp, deadline: float, requester: str, why: str) -> str:
         live = self.live
-        turn = self
-        transcript = self.cursor.transcript
-        if result.session_id != transcript.session_id:
-            copied = herdr.SessionTranscript(transcript.config_dir, result.session_id)
-            turn = replace(self, cursor=herdr.TranscriptCursor(copied, self.cursor.since))
+        turn = self.for_session(result.session_id)
         try:
             generation = live.started if isinstance(live.started, str) else session_records.process_start_before(
                 live.pid, deadline)
@@ -1287,6 +1291,8 @@ class MoveStopAttempt:
     names: LaunchNames | None = None
     turn: MoveTurn | None = None
     opening: Callable[[], moves.MoveResumeMessage] | None = None
+    # Reads the first answer while `opening` still delivers the resume message.
+    opening_turn: MoveTurn | None = None
     resume_command: str = ""
     late_resume: moves.LateResume | None = None
     retry_command: str = ""
@@ -3403,6 +3409,31 @@ def _wait_for_move_registration(client: herdr.Herdr, pane: str, identity: str, a
         f"{name}: {status}. The session did not register within {max(0.0, deadline - returned):g} s. Run {command}")
 
 
+def _start_delivery(opening: Callable[[], moves.MoveResumeMessage]) -> Future[moves.MoveResumeMessage]:
+    """Deliver the resume message beside the check for the first answer."""
+    deadline = worker_lifecycle.effective_deadline()
+
+    def deliver() -> moves.MoveResumeMessage:
+        with operation_deadline.within(deadline):
+            return opening()
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    delivery = pool.submit(copy_context().run, deliver)
+    pool.shutdown(wait=False)
+    return delivery
+
+
+def _answer_before_delivery(delivery: Future[moves.MoveResumeMessage], turn: MoveTurn) -> MoveTurn | None:
+    """Return the answered turn when another message starts the session before the resume message arrives."""
+    while not wait((delivery,), timeout=1.0).done:
+        try:
+            if turn.answered_or_compacting():
+                return replace(turn, submitted_at=monotonic())
+        except (OSError, ValueError):
+            _ = wait((delivery,))  # The check after delivery reports the error.
+    return None
+
+
 def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, account: str, message: str, *,
                    configuration: models_registry.LaunchModelConfiguration | None = None) -> sessions.LiveSessionProcess:
     """Run the account command in the session's own pane, with one resume message."""
@@ -3474,6 +3505,9 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
 
     if attempt is not None:
         attempt.opening = deliver
+        if isinstance(cursor, herdr.TranscriptCursor):
+            attempt.opening_turn = MoveTurn(
+                herdr.TranscriptCursor(transcript, cursor.since, dict(cursor.offsets), dict(cursor.sizes)), live, monotonic())
         attempt.resume_command = _resume_send_command(entry["session_id"], message)
     else:
         _ = deliver()
@@ -4543,8 +4577,9 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             with moves.time_step(moves.MoveStep.PANE_OPEN):
                 space = herdr.row_workspace(row or STAFF_ROOT, names.tab_record, entry["name"])
                 with herdr.restore_staff(names.tab_record, labels=names.labels):
-                    pane = client.open_tab(space,
-                        entry["name"] or identity, entry["cwd"], entry["environment"])
+                    environment = entry["environment"]
+                    pane = client.open_tab(space, entry["name"] or identity, entry["cwd"],
+                        code_mode.launch_environment(code_mode.live_mode(None, environment), environment))
                 entry = entry.copy()
                 entry["pane_id"] = pane
                 attempt_pane = pane
@@ -5059,8 +5094,46 @@ def observe_restart_stay(identity: str, pane: str, kind: Literal["claude", "code
         print(f"{identity}: could not schedule the restart stay: {error}", file=sys.stderr)
 
 
+def _is_test_session(identity: str, name: str) -> bool:
+    """Read the test name first. A removed row or a replaced conversation has no staff row for the identity.
+
+    An unreadable record keeps the phone alert of a session without a test name.
+    """
+    if is_test_role(name):
+        return True
+    try:
+        row = staff.snapshot().by_member_reference(identity)
+    except (staff.StaffUnreadable, ValueError) as error:
+        print(f"{identity}: staff anomaly: {error}", file=sys.stderr)
+        return False
+    return row is not None and is_test_kind(row.kind)
+
+
+def _send_test_notice(text: str, key: str) -> bool:
+    """Tell the producer of account faults. A live producer never owns a test session."""
+    from scripts.production import duty_alert, unrouted_alert
+
+    try:
+        recipient = duty_alert.recipient(staff.Duty.ACCOUNT_FAULTS)
+        unrouted_alert.send_message(recipient.address, "accounts", recipient.message(text), key=key)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"accounts: could not send the test session notice: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        return False
+    return True
+
+
+def _test_restart_text(name: str, account: str, quota: accounts.ExhaustedAccount | accounts.AccountHasQuota) -> str:
+    text = f"The test session {name} did not start on {account}."
+    if isinstance(quota, accounts.ExhaustedAccount):
+        text += f" {account} has 0% of its usage left until {quota.until}."
+    return text
+
+
 def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
-    """Deliver one alert for the active failure. A switched-off alert counts as sent."""
+    """Deliver one alert for the active failure. A switched-off alert counts as sent.
+
+    The alert of a test session goes to a producer. Only other sessions send a phone alert.
+    """
     from scripts.alerts import switch
     from scripts.notify.push_texts import render
 
@@ -5070,6 +5143,8 @@ def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
     def send(key: str) -> bool:
         account, session = notice["account"], notice["session"]
         exhausted = accounts.exhausted_account(account, datetime.now(timezone.utc))
+        if _is_test_session(identity, session):
+            return _send_test_notice(_test_restart_text(session or identity, account, exhausted), key)
         if isinstance(exhausted, accounts.ExhaustedAccount):
             return _send_move_push(render("accounts.restart_waits_for_quota", account=account, session=session,
                                           identity=identity, reset=exhausted.until), key)
@@ -6119,6 +6194,7 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
 
     probes = {pane_launch.reference_id(entry) for entry in entries.values() if entry["environment"].get(PROBE_ENV) == "1"}
     pending: dict[str, str] = {}
+    tests: dict[str, str] = {}
     for session, result in batch.results.copy().items():
         if session in batch.alerted or (finished is not None and session not in finished):
             continue
@@ -6135,14 +6211,21 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
         except (OSError, ValueError):
             continue
         if isinstance(current, moves.LatestMoveRequest) and current.request_id == batch.request_id:
-            pending[session] = member.name or "unnamed session"
-    if not pending:
-        return
-    names = list(pending.values())
+            test = member.test_member or is_test_role(member.name.rsplit("/", 1)[-1])
+            (tests if test else pending)[session] = member.name or "unnamed session"
     machine = remote.local_machine()
     group = batch.intent.group if isinstance(batch.intent, moves.FollowGroupAccount) else ""
     destination = f"for {group}" if group else f"to {batch.target}"
-    push = render("alert.decision", sender="shutdown", title="Some sessions still need to move",
+    if tests:
+        text = (f"These test sessions did not finish their move {destination}: {', '.join(tests.values())}. "
+                + f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.")
+        members = sha256("\0".join(sorted(tests)).encode()).hexdigest()
+        if _send_test_notice(text, f"account-move:{batch.request_id}:{members}"):
+            batch.alerted.update(tests)
+    if not pending:
+        return
+    names = list(pending.values())
+    push = render("alert.decision", sender="accounts", title="Some sessions still need to move",
                   action=f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.",
                   body=f"These sessions did not finish their move {destination}: " + ", ".join(names) + ".")
     try:
@@ -7343,6 +7426,17 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 if isinstance(pending, ResumePending):
                     _ = _early_exit(pending.session_id, "", target, 0.0, requester=requester, why=why, failure=pending.reason)
 
+    def delivered_message(identity: str, attempt: MoveStopAttempt,
+                          delivery: Future[moves.MoveResumeMessage]) -> moves.MoveResumeMessage:
+        try:
+            message = delivery.result()
+        except Exception as error:
+            print(f"{identity}: {error}. Run {attempt.resume_command}", file=sys.stderr)
+            return moves.MoveResumeMessage.UNCONFIRMED
+        if message is moves.MoveResumeMessage.UNCONFIRMED:
+            print(f"{identity}: resume message unconfirmed. Run {attempt.resume_command}", file=sys.stderr)
+        return message
+
     def move_member(session: str, attempt: MoveStopAttempt, stopped: StopResult,
                     reporting: ReportMoveFailureNow | DeferredUnitMoveFailure, defer_workers: bool,
                     policies: Mapping[StaffId, worker_panes.CheckedRolePolicy]) -> None:
@@ -7385,18 +7479,17 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             except Exception as error:
                 print(f"{session}: could not record the move: {error}", file=sys.stderr)
         message = None
+        turn: MoveTurn | None = None
+        delivery: Future[moves.MoveResumeMessage] | None = None
         if attempt.opening is not None or (isinstance(outcome, ClaudeUp) and attempt.turn is not None):
             locked.lock.close()
         if attempt.opening is not None:
             _write_move_progress(batch, session, MemberStopConfirmed(), resume_command=attempt.resume_command)
-            try:
-                message = attempt.opening()
-            except Exception as error:
-                print(f"{identity}: {error}. Run {attempt.resume_command}", file=sys.stderr)
-                message = moves.MoveResumeMessage.UNCONFIRMED
-            else:
-                if message is moves.MoveResumeMessage.UNCONFIRMED:
-                    print(f"{identity}: resume message unconfirmed. Run {attempt.resume_command}", file=sys.stderr)
+            delivery = _start_delivery(attempt.opening)
+            if isinstance(outcome, ClaudeUp) and attempt.opening_turn is not None:
+                turn = _answer_before_delivery(delivery, attempt.opening_turn.for_session(outcome.session_id))
+            if turn is None:
+                message = delivered_message(identity, attempt, delivery)
         director = deferred_workers.get(session)
         if isinstance(outcome, ClaudeUp) and director is not None:
             from scripts.agents import restart
@@ -7406,7 +7499,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 restart.restore_profile_move_workers(director.id)
             except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
                 outcome = ResumePending(identity, target, str(error))
-        turn = attempt.turn
+        turn = turn or attempt.turn
         observed_turn = isinstance(outcome, ClaudeUp) and turn is not None
         if isinstance(outcome, ClaudeUp) and turn is not None:
             failure = turn.observe(outcome, move_deadline, requester, why)
@@ -7460,6 +7553,9 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                     print(f"{identity}: could not tell showrunner: {error}", file=sys.stderr)
         elif not observed_turn and session in units and isinstance(outcome, ResumePending) and not prompt_refused:
             batch.recovering.add(session)
+        if delivery is not None and message is None:
+            # The session answered first. Its move already counts, and its resume message still follows.
+            _record_resume_message(batch, session, delivered_message(identity, attempt, delivery))
 
     launch_names_seconds = 0.0
 

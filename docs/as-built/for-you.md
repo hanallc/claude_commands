@@ -24,6 +24,7 @@ scripts/lib/py -m scripts.for_you.action add \
 ```
 
 The add refuses tab directions in the command and sentences that fail the text check.
+The three sentences get one refusal by the model in total. After it, only the fixed text rules refuse a sentence.
 The Needs me row shows the three sentences above Clear.
 When the action names a tab, the row shows its name above the command.
 Older actions without the three sentences show their reason.
