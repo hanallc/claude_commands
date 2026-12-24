@@ -41,7 +41,7 @@ from scripts.production.production_doc import read_production
 from scripts.production.staff import StaffId
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, StaffTestCase, fixture_runtime_id
 from scripts.agents import (
-    shutdown, remote, stop_resume, restart, pane_record, producer_lifecycle, producer_transfer,
+    shutdown, remote, stop_resume, restart, unit_retirement, pane_record, producer_lifecycle, producer_transfer,
 )
 from scripts.agents.stop_results import StopResult
 from scripts.worktree import worktree_links, worktree_records, worktrees
@@ -70,7 +70,7 @@ class AgentsUsageTests(unittest.TestCase):
 
         def row_operation(identity: str) -> nullcontext[None]:
             self.assertEqual(identity, row.id)
-            self.assertTrue(shutdown.unit_machine_is_local(host))
+            self.assertTrue(unit_retirement.unit_machine_is_local(host))
             return nullcontext()
 
         def run_ssh(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
@@ -79,7 +79,9 @@ class AgentsUsageTests(unittest.TestCase):
             self.assertEqual(command[-6:],
                 ["resume", "--here", "--why=retry after exit", "--to=claude 4", "--", row.id])
             with (mock.patch.object(shutdown, "local_machine", return_value=host),
-                  mock.patch.object(shutdown, "other_machine", return_value="natedev")):
+                  mock.patch.object(unit_retirement, "local_machine", return_value=host),
+                  mock.patch.object(shutdown, "other_machine", return_value="natedev"),
+                  mock.patch.object(unit_retirement, "other_machine", return_value="natedev")):
                 code, output, errors = self.invoke(command[2:])
             self.assertEqual((code, errors), (0, ""))
             return subprocess.CompletedProcess(argv, 0, output + f"rc={code}\n", "")
@@ -87,7 +89,9 @@ class AgentsUsageTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as folder,
               mock.patch.dict(os.environ, shutdown_fixture_configuration(Path(folder))),
               mock.patch.object(shutdown, "local_machine", return_value="natedev"),
+              mock.patch.object(unit_retirement, "local_machine", return_value="natedev"),
               mock.patch.object(shutdown, "other_machine", return_value="mac"),
+              mock.patch.object(unit_retirement, "other_machine", return_value="mac"),
               mock.patch.object(remote, "other_machine", return_value="mac"),
               mock.patch.object(staff, "initial_snapshot", return_value=record),
               mock.patch.object(staff, "row_operation", side_effect=row_operation) as operation,
@@ -111,7 +115,9 @@ class AgentsUsageTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as folder,
               mock.patch.dict(os.environ, shutdown_fixture_configuration(Path(folder))),
               mock.patch.object(shutdown, "local_machine", return_value="natedev"),
+              mock.patch.object(unit_retirement, "local_machine", return_value="natedev"),
               mock.patch.object(shutdown, "other_machine", return_value="mac"),
+              mock.patch.object(unit_retirement, "other_machine", return_value="mac"),
               mock.patch.object(remote, "other_machine", return_value="mac"),
               mock.patch.object(herdr, "reboot_lock", return_value=nullcontext()),
               mock.patch.object(stop_resume, "resume") as resume):
@@ -142,7 +148,9 @@ class AgentsUsageTests(unittest.TestCase):
                 with (tempfile.TemporaryDirectory() as folder,
                       mock.patch.dict(os.environ, shutdown_fixture_configuration(Path(folder))),
                       mock.patch.object(shutdown, "local_machine", return_value="natedev"),
+                      mock.patch.object(unit_retirement, "local_machine", return_value="natedev"),
                       mock.patch.object(shutdown, "other_machine", return_value="mac"),
+                      mock.patch.object(unit_retirement, "other_machine", return_value="mac"),
                       mock.patch.object(remote, "other_machine", return_value="mac"),
                       mock.patch.object(herdr, "reboot_lock", return_value=nullcontext()),
                       mock.patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((parent, child))),
@@ -710,6 +718,7 @@ class RetiredTestStateTests(StaffTestCase):
                 shutdown_record.save([unit.id, worker.id])
                 with (mock.patch.object(role_map, "is_role_map_host", return_value=available),
                       mock.patch.object(shutdown, "other_machine", return_value="mac"),
+                      mock.patch.object(unit_retirement, "other_machine", return_value="mac"),
                       redirect_stderr(io.StringIO()) as errors):
                     self.assertEqual(staff.retire(worker.id), worker)
                 self.assertIsNone(staff.by_id(worker.id))
@@ -851,7 +860,7 @@ class RetiredTestStateTests(StaffTestCase):
               mock.patch.object(role_map, "groups_file", return_value=groups),
               mock.patch.object(role_map, "is_role_map_host", return_value=True),
               mock.patch.object(shutdown, "release_retirement_groups", return_value=True),
-              mock.patch.object(shutdown, "retirement_run", return_value=subprocess.CompletedProcess([], 0)),
+              mock.patch.object(unit_retirement, "retirement_run", return_value=subprocess.CompletedProcess([], 0)),
               mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
             for row in (removed, shared):
@@ -1106,12 +1115,12 @@ class ShowrunnerStateTests(unittest.TestCase):
                 _ = shutdown_failures.reserve_notice_key(row.current_session)
             with (mock.patch.object(staff, "authority_snapshot", side_effect=[record, staff.StaffSnapshot((neighbour,))]),
                   mock.patch.object(shutdown, "showrunner_retirement_machine", return_value="natedev"),
-                  mock.patch.object(shutdown, "unit_machine_is_local", return_value=True),
+                  mock.patch.object(unit_retirement, "unit_machine_is_local", return_value=True),
                   mock.patch.object(shutdown, "release_retirement_groups", return_value=True),
                   mock.patch.object(shutdown, "cleanup_retired_test_state"),
                   mock.patch.object(staff, "is_owner", return_value=True),
                   mock.patch.object(showrunners, "timer_name", return_value="timer"),
-                  mock.patch.object(shutdown, "retirement_run", return_value=subprocess.CompletedProcess([], 0)),
+                  mock.patch.object(unit_retirement, "retirement_run", return_value=subprocess.CompletedProcess([], 0)),
                   mock.patch.object(staff, "finish_unit_retirement") as finish):
                 if case == "valid":
                     self.assertTrue(shutdown.finish_showrunner_retirement(saved, record))
@@ -1283,7 +1292,7 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertFalse(folder.exists())
         self.assertFalse(timer.exists())
         self.assertNotIn(owner.id, staff.authority_snapshot().retirement_cleanup)
-        self.assertFalse(shutdown.retirement_journal(owner).exists())
+        self.assertFalse(unit_retirement.retirement_journal(owner).exists())
 
     def test_retry_completes_test_showrunner_retirement(self) -> None:
         owner, timer = self.interrupted_showrunner_retirement()
@@ -1296,17 +1305,17 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertFalse(timer.exists())
         self.assertTrue(folder.exists())
         self.assertIn(owner.id, staff.authority_snapshot().retirement_cleanup)
-        self.assertTrue(shutdown.retirement_journal(owner).exists())
+        self.assertTrue(unit_retirement.retirement_journal(owner).exists())
         code, output = self.retire(reference=owner.id)
         self.assertFalse(folder.exists())
         self.assertEqual(code, 0, output)
         self.assertNotIn(owner.id, staff.authority_snapshot().retirement_cleanup)
-        self.assertFalse(shutdown.retirement_journal(owner).exists())
+        self.assertFalse(unit_retirement.retirement_journal(owner).exists())
         self.assertFalse(timer.exists())
 
     def test_only_an_absent_retirement_journal_reports_missing_facts(self) -> None:
         owner, timer = self.interrupted_showrunner_retirement()
-        journal = shutdown.retirement_journal(owner)
+        journal = unit_retirement.retirement_journal(owner)
         other = staff.by_id(self.unit_staff_id)
         assert other is not None
         for text, reason in (
@@ -1400,7 +1409,7 @@ class RetireUnitTests(RetireUnitFixture):
                 workers = record.find(kind="worker", parent=unit.id)
                 branch_refusals = shutdown.retired_branch_refusals
 
-                def rename_before_removal(checked: shutdown.RetiringUnit, tips: merged_branch.BranchTips,
+                def rename_before_removal(checked: unit_retirement.RetiringUnit, tips: merged_branch.BranchTips,
                                           targets: merged_branch.BranchTips, *,
                                           settings: conf.ConfigRead, proof: merged_branch.RetirementTargets) -> list[str]:
                     reasons = branch_refusals(checked, tips, targets, settings=settings, proof=proof)
@@ -1729,7 +1738,7 @@ class RetireUnitTests(RetireUnitFixture):
                                 if Path(argv[0]).name == "notifier.sh":
                                     raise OSError("fixture timer removal failed")
                                 return self.fake_run(argv, cwd, settings=settings)
-                            _ = failures.enter_context(mock.patch.object(shutdown, "retirement_run", side_effect=fail_timer))
+                            _ = failures.enter_context(mock.patch.object(unit_retirement, "retirement_run", side_effect=fail_timer))
                         code, output = self.retire(reference=owner.name)
                     code_before_retry, output_before_retry = code, output
                     self.assertNotEqual(code_before_retry, 0, output_before_retry)
@@ -1794,7 +1803,7 @@ class RetireUnitTests(RetireUnitFixture):
                 self.assertNotEqual(code, 0, output)
                 self.assertIn("fixture pane close failed", output)
                 self.assertIn(owner.id, staff.authority_snapshot().retirement_cleanup)
-                journal = shutdown.retirement_journal(owner)
+                journal = unit_retirement.retirement_journal(owner)
                 before_journal = journal.read_bytes()
                 terminal = str(world.locations[old]["terminal_id"])
                 shell = world.shells[old]
@@ -2101,7 +2110,7 @@ class RetireUnitTests(RetireUnitFixture):
         before = self.staff.staff_file.read_bytes()
         for name in (row.name, str(row.id), row.current_session):
             with (self.subTest(name=name), mock.patch.object(stop_resume, "resume") as start,
-                  mock.patch.object(shutdown, "unit_machine_is_local", return_value=False),
+                  mock.patch.object(unit_retirement, "unit_machine_is_local", return_value=False),
                   mock.patch.object(shutdown, "run_remote") as forward):
                 output = io.StringIO()
                 with redirect_stderr(output):
@@ -2217,8 +2226,8 @@ class RetireUnitTests(RetireUnitFixture):
                     origin = case.root / "origin.git"
                     tip = git(origin, "rev-parse", ref)
                     advanced = git(origin, "commit-tree", "main^{tree}", "-p", tip, "-m", "Unmerged origin work")
-                    run = shutdown.retirement_git
-                    def advance_after_local_delete(unit: shutdown.RetiringUnit, *args: str,
+                    run = unit_retirement.retirement_git
+                    def advance_after_local_delete(unit: unit_retirement.RetiringUnit, *args: str,
                                                    settings: conf.ConfigRead) -> subprocess.CompletedProcess[str]:
                         result = run(unit, *args, settings=settings)
                         if args[:3] == ("update-ref", "-d", ref):
@@ -2227,7 +2236,7 @@ class RetireUnitTests(RetireUnitFixture):
                             _ = git(origin, "update-ref", ref, advanced, tip)
                         return result
 
-                    with mock.patch.object(shutdown, "retirement_git", side_effect=advance_after_local_delete):
+                    with mock.patch.object(unit_retirement, "retirement_git", side_effect=advance_after_local_delete):
                         code, output = case.retire()
                     case.assertEqual(code, 1, output)
                     case.assertIn("retirement is pending", output)
@@ -2238,6 +2247,7 @@ class RetireUnitTests(RetireUnitFixture):
 
     def test_remote_retirement_settles_origin_after_checkout_removal(self) -> None:
         _ = self.enterContext(mock.patch.object(shutdown, "other_machine", return_value="mac"))
+        _ = self.enterContext(mock.patch.object(unit_retirement, "other_machine", return_value="mac"))
         for removal in ("kept", "removed", "advanced", "protected", "protected with work"):
             with self.subTest(removal=removal):
                 case = RetireUnitTests()
@@ -2259,9 +2269,9 @@ class RetireUnitTests(RetireUnitFixture):
                         _ = fixture_member("showrunner", name="peer", doc=staff.LiveDoc("natedev", peer_doc))
                         case.remote_protection_document = peer_doc
 
-                    run = shutdown.retirement_git
+                    run = unit_retirement.retirement_git
 
-                    def finish_checkout(unit: shutdown.RetiringUnit, *args: str,
+                    def finish_checkout(unit: unit_retirement.RetiringUnit, *args: str,
                                         settings: conf.ConfigRead) -> subprocess.CompletedProcess[str]:
                         removing = args[:2] == ("worktree", "remove")
                         if removing:
@@ -2276,7 +2286,7 @@ class RetireUnitTests(RetireUnitFixture):
                             _ = git(origin, "update-ref", ref, advanced, tip)
                         return result
 
-                    with mock.patch.object(shutdown, "retirement_git", side_effect=finish_checkout):
+                    with mock.patch.object(unit_retirement, "retirement_git", side_effect=finish_checkout):
                         code, output = case.retire()
                     journal = case.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
                     case.assertIsNone(staff.by_id(row.id))
@@ -2375,7 +2385,7 @@ class RetireUnitTests(RetireUnitFixture):
                     renamed = "renamed-alpha"
                     branch_refusals = shutdown.retired_branch_refusals
 
-                    def change_local_authority(unit: shutdown.RetiringUnit, tips: merged_branch.BranchTips,
+                    def change_local_authority(unit: unit_retirement.RetiringUnit, tips: merged_branch.BranchTips,
                                                targets: merged_branch.BranchTips, *,
                                                settings: conf.ConfigRead, proof: merged_branch.RetirementTargets) -> list[str]:
                         reasons = branch_refusals(unit, tips, targets, settings=settings, proof=proof)
@@ -2703,7 +2713,7 @@ class RetireUnitTests(RetireUnitFixture):
                         unlink(path, missing_ok=missing_ok)
 
                     with ExitStack() as checks:
-                        _ = checks.enter_context(mock.patch.object(shutdown, "retirement_run", side_effect=run))
+                        _ = checks.enter_context(mock.patch.object(unit_retirement, "retirement_run", side_effect=run))
                         if scenario == "peer journal unlink fails":
                             _ = checks.enter_context(mock.patch.object(Path, "unlink", fail_journal_unlink))
                         if peer_checkout:
@@ -2797,7 +2807,7 @@ class RetireUnitTests(RetireUnitFixture):
                 return subprocess.CompletedProcess(argv, 128, f"worktree {self.root}\0\0", "scan failed")
             return self.fake_run(argv, cwd=cwd, settings=settings)
 
-        with mock.patch.object(shutdown, "retirement_run", side_effect=fail_scan):
+        with mock.patch.object(unit_retirement, "retirement_run", side_effect=fail_scan):
             code, output = self.retire()
         self.assertEqual(code, 1, output)
         self.assertEqual(output.splitlines(), [

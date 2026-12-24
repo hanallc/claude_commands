@@ -49,14 +49,14 @@ from scripts.production.staff import StaffId
 from scripts.production.staff_test_support import (
     foreign_hostname, fixture_member, SharedStaffOwner, StaffTestCase, fixture_runtime_id,
 )
-from scripts.agents import shutdown, remote, stop_resume, pane_record as staff_pane_record, pane_record
+from scripts.agents import shutdown, remote, stop_resume, pane_record as staff_pane_record, pane_record, unit_retirement
 from scripts.worktree import worktree_links, worktrees
 
 
 DIRECTOR = "11111111-1111-1111-1111-111111111111"
 
 
-RUN_COMMAND = shutdown.retirement_run
+RUN_COMMAND = unit_retirement.retirement_run
 
 
 SEAT = "22222222-2222-2222-2222-222222222222"
@@ -508,7 +508,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         row = staff.by_id(self.unit_staff_id)
         assert row is not None
         _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
-        journal = shutdown.retirement_journal(row)
+        journal = unit_retirement.retirement_journal(row)
         journal.parent.mkdir(parents=True)
         write_text_atomic(journal, json.dumps({
             "session": row.current_session, "worktree": str(self.worktree), "checkout": str(self.checkout),
@@ -626,7 +626,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
 
         def slow_origin(checkout: Path, branch: str) -> str | staff.OriginBranchAbsent:
             with (mock.patch.object(subprocess, "run", side_effect=slow_reply),
-                  mock.patch.object(shutdown, "retirement_run", new=RUN_COMMAND)):
+                  mock.patch.object(unit_retirement, "retirement_run", new=RUN_COMMAND)):
                 return read_origin(checkout, branch)
 
         def slow_peer(args: list[str], stdin: str = "", limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT, *,
@@ -819,7 +819,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
                                                        "BUILD_HOLD_DIR": str(holds)}))
         _ = self.enterContext(mock.patch.object(shutdown, "MAC_CLAIMS", self.root / "claims"))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_production_of", production_of))
-        _ = self.enterContext(mock.patch.object(shutdown, "retirement_run", self.fake_run))
+        _ = self.enterContext(mock.patch.object(unit_retirement, "retirement_run", self.fake_run))
         _ = self.enterContext(mock.patch.object(shutdown, "read_peer_retirement_mirrors", side_effect=self.peer_mirror_call))
         _ = self.enterContext(mock.patch.object(stop_resume, "stop", self.stop_session))
         _ = self.enterContext(mock.patch.object(unit_move, "processes_inside", nothing_inside))
@@ -933,9 +933,11 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
 
         with (mock.patch.object(sys, "stdin", io.StringIO(stdin)),
               mock.patch.object(shutdown, "local_machine", return_value=receiver),
+              mock.patch.object(unit_retirement, "local_machine", return_value=receiver),
               mock.patch.object(remote, "local_machine", return_value=receiver),
               mock.patch.object(production_doc, "_remote_protection_command", side_effect=read_protection),
               mock.patch.object(shutdown, "other_machine", return_value="natedev"),
+              mock.patch.object(unit_retirement, "other_machine", return_value="natedev"),
               mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "remote-shutdown")}),
               redirect_stdout(output)):
             code = shutdown.main(args)
@@ -995,7 +997,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
             self.assertIsInstance(record.retirement_cleanup.get(row.id), staff.RetiredUnitCopyCleanup)
         else:
             self.assertNotIn(row.id, record.retirement_cleanup)
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIn(f"removed {tree}", output)
@@ -1039,13 +1041,13 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         ])
         self.assertTrue(journal.exists())
         self.assertNotIn('"cleanup_complete": true', journal.read_text())
-        self.assertTrue(shutdown.retirement_journal(row).exists())
+        self.assertTrue(unit_retirement.retirement_journal(row).exists())
         self.assertIn(row.id, staff.authority_snapshot().retirement_cleanup)
         code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIn("alpha retired", output)
         self.assertFalse(journal.exists())
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
 
     def orphan_child(self, session_id: str) -> ManagedProcess[bytes]:
@@ -1093,7 +1095,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         self.assertIn(f"Run agents retire {row.id} again.", output)
         self.assertIsNone(staff.by_id(row.id))
         self.assertTrue(tree.is_dir())
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertFalse((self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json").exists())
         old_request, = delayed
         old_record = staff.authority_snapshot()
@@ -1228,7 +1230,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         self.assertEqual(staff.authority_snapshot().retirement_cleanup, staff_before.retirement_cleanup)
         self.assertEqual(self.claude, sessions_before)
         self.assertEqual(self.stops(), [])
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertTrue(self.worktree.exists())
         self.assertTrue(remote_copy_records.remote_record_path(mirror).exists())
         move_items.assert_not_called()
