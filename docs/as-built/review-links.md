@@ -3730,6 +3730,7 @@ The command `send.py reopen KEY` clears the key for the next send.
 A saved question follows the same rule while its send is unconfirmed.
 The name stays until the recipient receives each missing notice that contains the user's words.
 A newer receipt for the same item clears the name only for notices without the user's words.
+A Tell record without `typed_words` counts as a notice without the user's words.
 The server skips old parking notices that a newer action replaces, unless the old notice carries nate's words.
 It skips start notices for closed items.
 After an owner leaves the staff, the timer checks receipts for that staff ID in the current group and earlier groups.
@@ -3943,6 +3944,7 @@ Studio shows a separate notice when the sender keeps a message for later deliver
 Without an open choice, Studio sends typed words only to the usual recipients.
 When a choice stays open, Tell, Mark read, Make top priority, Park, Unpause and Not fixed send a reminder with nate's words.
 The usual recipient, the item owner and each open choice target receive the words once per staff member.
+A Tell on a closed item goes only to the usual recipients. It keeps the name and **Retry words** until the words arrive.
 Studio saves the recipients with the words.
 If someone leaves staff, Studio skips that send and shows the last known name when available.
 Send shows a pending message while delivery runs. A second press with the same words does not send them again.
@@ -6270,12 +6272,13 @@ At a refresh, one `POST /console/list-go-words` sends each kept Go with its word
 
 The page shows `other` and `unsaved` after two reads, because another tab can still send the Go. The notice goes away when a later read finds the Go.
 During a List stop, the tab that sent the Go waits for the reply. It shows no state of these words until the stop ends.
-The same answer says for each kept Go if its item is closed. A closed item has no words field. The loaded card of an item that waits for an answer can also have none.
+The same answer says for each kept Go if its item is closed and if it has a words field. A closed item has no words field. An item that waits for an answer can also have none. The page uses the loaded card only when the server says that the item has no field. When the server cannot read the item, the staff or a linked change, it says that the item has a words field. The words then stay with nate. The server writes the error to its log, but not for a removed item.
 For these items, the page sends the words of `other` and `unsaved` with `delivery-mode=unsent`. The server reads the state again and refuses words that it has.
 The server keeps the words in a note and sends one `not-applied` message to the producer. The words never count as a Go or an answer.
 The note says that the words are not in the saved Go, or that the server did not save the Go. Each unsent text has its own note. The note has no time, because the server does not know the time of the press.
 The browser then forgets the words. If the send fails, the notice shows all unsent words of the ask, and the page sends them again after the next read. After a refusal, it sends them again only after a page load.
 An open item keeps its words with nate, also when the page has no row or an old row of it. Without a row, the notice above the list shows the words. A card body from before the item opened again does not count. An item that the server cannot read counts as `unknown`.
+When the server says that the item has a words field and the page has an old card, the words stay with nate. The notice shows them until the new card loads and its field takes them. The notice then keeps only the reason. A newer notice of the same ask stays.
 Each read decides again where the words go. When an item opens again after a failed send, its words return to the field.
 A removed item cannot take a note, so its words stay in the browser and in the notice.
 When the page has no words of a lost Go, the card shows the same note without words at its next load. A missing folder is no loss.

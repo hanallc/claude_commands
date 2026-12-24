@@ -26,7 +26,7 @@ from scripts.production import (
     merge_records, record_store, repeat_rule, staff, the_list, update_registration, waiting_why, workflow,
 )
 from scripts.review_links import (
-    console_paths, list_question_delivery, console, image_store, item_links, list_draft, list_page, picture_links, serve,
+    console_paths, go_ledger, list_question_delivery, console, image_store, item_links, list_draft, list_page, picture_links, serve,
     settings_page, staff_names, studio_cache, studio_page, answer_sources, change_browser, change_page, images,
     new_item_dialog, page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
     review_submissions,
@@ -1631,6 +1631,39 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(state.get('change_answer_time'), 0)
             change = review_page.read_linked_changes(status.root, {'sdlc/C1'}, staff.snapshot(), zone=user_zone())['sdlc/C1']
             self.assertIsNone(review_page.linked_change_answer(change))
+
+    def test_go_words_field_of_a_waiting_question_follows_a_linked_answer(self) -> None:
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f'question/{OWNER.id}/width.md', 'initial',
+            list_exchange.Direction.QUESTION_TO_NATE, 'Which width fits?', NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            row = the_list.file_exchanges(source, (prompt,), prompt.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        self.assertEqual(row.keeper, MORTY.id)
+        identity = f'L{row.number}'
+        path = list_records.folder(MORTY.id) / f'{identity}.md'
+        # While the question is open, only a Working item gets a words field from an unread answer.
+        _ = path.write_text(re.sub(r'^state: ".*"$', 'state: "Working"', path.read_text(), count=1, flags=re.MULTILINE))
+        _, page, status = self.linked_change_records(list_records.load(MORTY.id, identity))
+        token = list_page.signed_token(list_page.form_secret(status.root), MORTY.id, identity, go_ledger.token_prefix('A1'))
+        signed = urlencode({'keeper': MORTY.id, 'id': identity, 'ask': 'A1', 'token': token, 'page': list_page.PAGE_PATH})
+        for answered in (False, True):
+            with self.subTest(answered=answered):
+                if answered:
+                    with patch.object(change_review, '_commit'):
+                        change_review.record_review_log(page.review_list, 'C1', 'Answer: The window stays open.',
+                                                        page.production, OWNER.id, event_time=NOW)
+                item = list_records.load(MORTY.id, identity)
+                self.assertIn(list_records.ItemMark.NEEDS_ME, item.marks)
+                self.assertFalse(list_records.unread_answer_ids(item))
+                card = list_page.render_item_detail(status.root, list_page.ListRecord(MORTY.id, item), status=status,
+                                                    review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+                form = card.partition('data-feedback-form')[2].split('</form>', 1)[0]
+                shown = re.search(r'<textarea[^>]*name="words"', form) is not None
+                self.assertEqual((list_page.go_words_fields(status.root, [signed]), shown), ([answered], answered))
+        with patch.object(review_page, 'read_linked_changes',
+                          side_effect=change_review.ChangeReviewError('The change list has no table.')):
+            self.assertEqual(list_page.go_words_fields(status.root, [signed]), [True], 'A failed read keeps the words with nate.')
 
     def test_mark_read_clears_replies_through_the_detail_cutoff(self) -> None:
         item = self.add('Check the layout')

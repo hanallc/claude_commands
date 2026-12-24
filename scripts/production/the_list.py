@@ -12679,7 +12679,7 @@ def save_words_recipients(item: ListItem, feedback: PageFeedback) -> PageFeedbac
     if feedback.typed_words or feedback.origin is PageNoticeOrigin.CLI:
         return feedback
     closed = item.state is ItemState.CLOSED
-    if closed and feedback.action not in ("remove", "action-words", "read"):
+    if closed and feedback.action not in ("remove", "action-words", "read", "tell"):
         return feedback
     if feedback.action == "action-words":
         request = _page_requests(item).get(feedback.request.removesuffix("-words"))
@@ -12696,7 +12696,9 @@ def save_words_recipients(item: ListItem, feedback: PageFeedback) -> PageFeedbac
         return feedback
     if not words.strip():
         return feedback
-    choices = tuple(ask for ask in open_asks(item) if ask.kind is AskKind.CHOICE)
+    # A close makes each choice inactive, so a Tell on a closed item goes only to its usual recipients.
+    choices = (() if closed and feedback.action == "tell"
+               else tuple(ask for ask in open_asks(item) if ask.kind is AskKind.CHOICE))
     if not choices and feedback.action == "tell" and feedback.origin is PageNoticeOrigin.LIST_PAGE:
         return feedback
     targets = tuple(ask.target for ask in choices)

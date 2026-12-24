@@ -1942,8 +1942,8 @@ def notice_failures(notices: Iterable[list_records.PageFeedback]) -> dict[staff.
         for person in notice.confirmed_recipients:
             if person not in missing_words:
                 _ = missing.pop(person, None)
-        # An older Tell and a List page Tell without an open choice have no typed_words. A later message that arrives
-        # clears their names from the row. The server still sends each failed Tell again.
+        # An older Tell has no typed_words. A later message that arrives clears its names from the row.
+        # The server still sends each failed Tell again.
         if notice.has_user_words or notice.goes_to_producer and notice.action != "tell":
             missing_words.update(notice.failed_recipients)
         names = dict(notice.recipient_names)
@@ -4062,6 +4062,19 @@ def plan_item_cells(row: the_list.ListProjection, today: datetime, members: staf
     return plan_panel.cells(row.summary, badge, item_link_target(row.summary.keeper, row.summary).fragment())
 
 
+def waits_for_nate(item: list_records.ListItem) -> bool:
+    return (the_list.question_item(item) is list_records.QuestionItemKind.TO_NATE
+            and list_records.ItemMark.NEEDS_ME in item.marks)
+
+
+def has_words_field(item: list_records.ListItem, replies: UnreadItemReplies) -> bool:
+    """Say if the card of this item has a field for nate's words."""
+    if item.state is list_records.ItemState.CLOSED:
+        return False
+    return not waits_for_nate(item) or the_list.question_can_ask_followup(
+        item, replies.list_ids, shown_linked_answer=bool(replies.linked))
+
+
 def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisplay,
             names: staff_names.StaffNames, visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
             replies: UnreadItemReplies, *, parking_label: str, schedule: DisplayedSchedule, mark: TopPriorityMark,
@@ -4106,11 +4119,8 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
                                     show_unread=False, show_pending=item.question_kind is not list_records.QuestionItemKind.TO_NATE)
     if waiting:
         questions = '<div data-waiting-questions>' + questions + '</div>'
-    waits_for_answer = (the_list.question_item(item) is list_records.QuestionItemKind.TO_NATE
-                        and list_records.ItemMark.NEEDS_ME in item.marks)
     change_read = replies.read_data()
-    if waits_for_answer and not the_list.question_can_ask_followup(
-            item, replies.list_ids, shown_linked_answer=bool(replies.linked)):
+    if not has_words_field(item, replies):
         can_read = the_list.question_can_mark_read(item, replies.list_ids, shown_linked_answer=bool(replies.linked))
         form = waiting_feedback_form(entry, secret, "", names.members, unread=can_read,
                                      mark=TopPriorityMark.HIDDEN, change_read=change_read,
@@ -5344,6 +5354,27 @@ def closed_go_items(root: Path, goes: Sequence[str]) -> list[bool]:
             # go_words_states names this failure in the log.
             closed.append(False)
     return closed
+
+
+@change_store.session
+def go_words_fields(root: Path, goes: Sequence[str]) -> list[bool]:
+    """Say for each signed Go if the card of its item has a words field. A failed read gives True, so the words stay with nate."""
+    found: list[bool] = []
+    for signed in goes:
+        item: list_records.ListItem | None = None
+        try:
+            keeper, identity, *_ = _signed_go(root, signed)
+            item = list_records.load(keeper, identity)
+            linked: ReviewRecords = (review_page.read_linked_changes(root, set(item.reviews), staff.snapshot(), zone=user_zone())
+                                     if waits_for_nate(item) else {})
+            replies = unread_item_replies(item, item_changes(ListRecord(keeper, item), linked))
+            found.append(has_words_field(item, replies))
+        except (OSError, ValueError, change_review.ChangeReviewError) as error:
+            if item is not None:
+                # go_words_states names a failed read of the item. This error is from the staff or a linked change.
+                print(f"review-links List Go words: {error}", file=sys.stderr)
+            found.append(True)
+    return found
 
 
 def _go_words_state(root: Path, ledger: Path, signed: str, stored: Sequence[SentGo], *, token_checked: bool = False
@@ -13350,24 +13381,27 @@ function openWordsDetail(key){
  return [rowIn(content,key),tableView.openItem,activeListCard()?.item].filter(item=>item?.dataset.key===key)
   .map(recordDetails).find(detail=>detail?.querySelector('[data-edit-description]'));
 }
-// A closed item has no words field. An item that waits for an answer can also have none.
-// The server says if the item is closed, because the page can have no row of it, or an old row.
-function noWordsField(item,record){
- if(record.closed) return true;
- const detail=openWordsDetail(item.dataset.key);
+function cardWithoutField(key){
+ const detail=openWordsDetail(key);
  return Boolean(detail) && !detail.querySelector('[data-feedback-form] textarea[name="words"]');
 }
-// Without a row or a words field, the notice shows all unsent words of the ask.
+// A closed item has no words field. An item that waits for an answer can also have none.
+// The server says if the item is closed and if it has a words field, because the page can have no row of it, or an old card.
+function noWordsField(item,record){
+ return record.closed || !record.wordsField && cardWithoutField(item.dataset.key);
+}
+// Without a row or a words field on the shown card, the notice shows all unsent words of the ask.
 function unsentGoNotice(item,record,reason){
  const {key,questionItem}=item.dataset,ask=record.data.get('ask');
  const waits=!openWordsDetail(key) && (!item.isConnected || questionItem!==undefined && questionItem!==questionFromNate);
- const words=!noWordsField(item,record) && !waits ? [] : [...(unresolvedActionWords.get(key)?.values() ?? [])]
+ const words=!record.closed && !cardWithoutField(key) && !waits ? [] : [...(unresolvedActionWords.get(key)?.values() ?? [])]
   .filter(other=>other===record || other.go && other.data.get('ask')===ask && (other.unsaved || other.lost==='unsent'))
   .map(other=>'“'+other.data.get('words').trim()+'”');
+ record.reason=reason;
  answerNotice(item,'Not sent: '+reason+(words.length ? ' You wrote: '+words.join(' and ') : ''),true,ask,true);
 }
-// An empty words field gets the unsent words back.
-function returnGoWords(records,field){
+// An empty words field gets the unsent words back. Their notice then keeps only the reason. A newer notice stays.
+function returnGoWords(item,records,field){
  if(!field) return;
  for(const [id,record] of [...(records ?? [])]){
   const words=record.unsaved && record.data.get('words');
@@ -13375,6 +13409,8 @@ function returnGoWords(records,field){
   if(!field.value.trim()){field.value=words;field.dispatchEvent(new Event('input'));}
   forgetGoWords(record.data);
   records.delete(id);
+  const ask=record.data.get('ask'),message='Not sent: '+record.reason;
+  if(answerNotices.get(item.dataset.key)?.get(ask)?.message.startsWith(message)) answerNotice(item,message,true,ask,true);
  }
 }
 function bindActionWordsRetries(item,view){
@@ -13385,7 +13421,7 @@ function bindActionWordsRetries(item,view){
  const source=detail?.querySelector('[data-saved-words-retries]');
  const host=detail?.querySelector('[data-feedback-form]') ?? source?.parentElement;
  if(!host) return;
- returnGoWords(records,host.querySelector('textarea[name="words"]'));
+ returnGoWords(rowHost,records,host.querySelector('textarea[name="words"]'));
  const previous=host.querySelector('[data-action-words-retries]');
  const works=source?.dataset.worksRetryRequests?.split(' ');
  const closed=item.dataset.state==='Closed' || Boolean(works);
@@ -13658,12 +13694,13 @@ async function checkGoWords(){
   readingGoWords=true;
   try{
    const response=await fetch(goWordsPath,{method:'POST',body,signal:listRequestSignal()});
-   const {go_words:states=[],closed=[]}=response.ok ? await response.json() : {};
-   const read=held.map((entry,index)=>({...entry,state:states[index],closed:closed[index]===true})).filter(({key,id,record})=>
+   const {go_words:states=[],closed=[],words_field:fields=[]}=response.ok ? await response.json() : {};
+   const read=held.map((entry,index)=>({...entry,state:states[index],closed:closed[index]===true,
+    wordsField:fields[index]===true})).filter(({key,id,record})=>
     unresolvedActionWords.get(key)?.get(id)===record && !record.sending);
    // Remove the delivered words first. A failure of other words of the same ask then stays on the page.
-   for(const {key,item,id,record,state,closed} of read){
-    Object.assign(record,{closed,read:false});
+   for(const {key,item,id,record,state,closed,wordsField} of read){
+    Object.assign(record,{closed,wordsField,read:false});
     if(state==='delivered'){
      dropGoWords(item,id,record,key);
      record.confirmed?.();

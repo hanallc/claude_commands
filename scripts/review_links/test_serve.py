@@ -186,7 +186,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with (patch.object(mac.forward, "send", wraps=mac.forward.send) as send,
               patch.object(list_page, "go_words_states", wraps=list_page.go_words_states) as states):
             status, reply = self.post(go_ledger.GO_WORDS_PATH, urlencode({"go-words": "keeper=x"}))
-            self.assertEqual((status, json.loads(reply)), (200, {"go_words": ["unknown"], "closed": [False]}))
+            self.assertEqual((status, json.loads(reply)),
+                             (200, {"go_words": ["unknown"], "closed": [False], "words_field": [True]}))
             self.assertEqual(states.call_args.args[:2], (self.server.root, self.server.store_folder))
             self.assertEqual(self.request(f"{go_ledger.GO_RETURN_PATH}?{no_caller}").status, 403)
             for path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):

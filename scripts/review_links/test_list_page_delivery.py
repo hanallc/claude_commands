@@ -2672,6 +2672,35 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             list_page.recover_notices(root)
         self.assertNotIn("Not sent to morty.", list_page.render(root).decode())
 
+    def test_a_tell_on_a_closed_item_keeps_the_name_until_the_words_arrive(self) -> None:
+        _ = write_config_fixture(conf.path("send"))
+        root = self.root / "reviews"
+        item = self.add("Check the total", owner=MORTY.id)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id, what="Set the width.",
+                             why="Choose the layout.", config=False, requester=MORTY.id, source="morty",
+                             details=list_records.ChoiceDetails(("Wide", "Narrow"), "Set the width."))
+        # An old page can still show the open card.
+        fields = self.fields(list_records.load(MORTY.id, item.id), "tell", words="Check the total.")
+        _ = the_list.close(MORTY.id, item.id, "Done.", source="morty")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed(
+                held=True, not_arrived="The copy limit ended.")):
+            list_page.deliver(list_page.submit(root, urlencode(fields)))
+        closed = list_records.load(MORTY.id, item.id)
+        self.assertIs(closed.state, list_records.ItemState.CLOSED)
+        notice = the_list.feedback_requests(closed)[fields["request"]]
+        self.assertEqual((notice.typed_words, notice.choice_ids, notice.additional_recipients, notice.failed_recipients),
+                         (True, (), (), (MORTY.id,)))
+        newer = self.fields(closed, "tell", words="Check the total again.")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            list_page.deliver(list_page.submit(root, urlencode(newer)))
+        self.assertIn("Not sent to morty.", list_page.render_closed_rows(root).decode())
+        saved = list_page.saved_words_retries(root, root, {k: [v] for k, v in fields.items()})
+        self.assertEqual([(retry["kind"], retry["fields"]["request"]) for retry in saved.retries], [("tell", fields["request"])])
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as wire:
+            list_page.recover_notices(root)
+        self.assertEqual([call.args[0] for call in wire.call_args_list], [MORTY.id])
+        self.assertNotIn("Not sent to morty.", list_page.render_closed_rows(root).decode())
+
     def test_timer_alerts_once_for_each_person_and_waits_for_every_recipient(self) -> None:
         root = self.root / "reviews"
         held = change_page.DeliveryUnconfirmed(held=True)
