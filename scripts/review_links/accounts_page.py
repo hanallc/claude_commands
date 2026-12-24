@@ -380,7 +380,8 @@ def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | Mo
     except accounts.AccountsError as error:
         return Refused(str(error))
     try:
-        if any(move.active for move in moves.read_move_progress()):
+        # A workers move can run for more than an hour, and it changes no other group.
+        if any(move.active and move.group != "workers" for move in moves.read_move_progress()):
             return MoveInProgress()
         if (move_group is not None and directory is not None
                 and (refusal := accounts.stored_hand_move_capacity_refusal(move_group, target, directory))):
@@ -2261,6 +2262,7 @@ def _group_move_budget_seconds(move: moves.MoveProgress, history: Sequence[moves
     previous = [past for past in history
                 if past.group == move.group and past.machine == move.machine and past.cause == move.cause
                 and (past.selection_id or past.batch_id) != selection and not past.retry_of
+                and past.scope is moves.MoveScope.GROUP
                 and not past.writer_dead and past.stopped is None and not past.active
                 and past.ended_at is not None and past.ended_at <= move.started
                 and not any(row.retry_batch for row in past.members)]

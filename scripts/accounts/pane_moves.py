@@ -224,10 +224,12 @@ class WorkerMoveNeedsRollback:
     journal: moves.MoveCommon
 
 
-def _rollback_result(needed: WorkerMoveNeedsRollback, outcome: str, *, runs_on: str = "") -> accounts.SessionMoveRefused:
+def _rollback_result(needed: WorkerMoveNeedsRollback, outcome: str, *, runs_on: str = "",
+                     stopped: bool = False) -> accounts.SessionMoveRefused:
+    """Give the refusal after a rollback. Set stopped only with proof that no session of the worker runs."""
     reason = f"{needed.failure.reason}; {outcome}"
     moves.append_move(moves.FailedMove(**needed.journal, kind="failed", reason=reason))
-    return replace(needed.failure, reason=reason, runs_on=runs_on, stopped=not runs_on)
+    return replace(needed.failure, reason=reason, runs_on=runs_on, stopped=stopped)
 
 
 def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMoveRefused:
@@ -243,10 +245,11 @@ def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMo
                 source = moves.test_member_account(move.account_role).label
             elif not moves.pin_member(move.row.id, move.account_role, source, action=moves.MemberPinAction.ROLLBACK,
                                       test_member=test_member, expected_revision=claim.request.revision):
-                return _rollback_result(needed, f"source not started; cannot pin {source}: the account selection changed")
+                return _rollback_result(needed, f"source not started; cannot pin {source}: the account selection changed",
+                                        stopped=True)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         detail = " ".join(str(error).splitlines())
-        return _rollback_result(needed, f"source not started; cannot pin {source}: {detail}")
+        return _rollback_result(needed, f"source not started; cannot pin {source}: {detail}", stopped=True)
     name = staff.WorkerName.parse(move.row.name)
     with worker_panes.worker_lock(move.parent, name) as hold:
         if isinstance(hold, worker_panes.Kept):
@@ -258,7 +261,8 @@ def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMo
             rollback = worker_panes.start_or_resume(move.parent, name, needed.role,
                         account=worker_panes.DestinationWorkerAccount(source), lock=hold, policy=needed.policy)
         if not isinstance(rollback, worker_panes.OpenWorker):
-            return _rollback_result(needed, _failed(move.row, rollback).reason)
+            refused = isinstance(rollback, (worker_panes.StartRefused, worker_panes.AdmissionRefused))
+            return _rollback_result(needed, _failed(move.row, rollback).reason, stopped=refused)
         _ = _continue_pass(move, rollback, move.target, source)
     if claim.authority_generation:
         if not finish_worker_authority_claim(move.row.id, move.target, operation=claim.request.operation):
