@@ -909,7 +909,8 @@ class StaffKindTests(StaffTestCase):
 
     def test_a_live_worker_start_on_codex_records_no_owner(self) -> None:
         machine, started = remote.local_machine(), datetime.now(timezone.utc)
-        unit = fixture_member("unit", name="live-unit")
+        runner = fixture_member("showrunner", name="live-runner")
+        unit = fixture_member("unit", name="live-parent", parent=runner.id)
         worker = fixture_member("worker", name="live-worker", parent=unit.id)
         before = self.staff_file.read_bytes()
         self.assertEqual(staff.publish_owner(worker, worker.current_session, "codex", machine, started_at=started), worker)
