@@ -1305,10 +1305,9 @@ def isolated_unread_requests(root: Path) -> Generator[None]:
         yield
 
 
-def save_unread_request(identity: staff.StaffId, previous: staff.StaffId, host: str = "") -> None:
+def save_unread_request(identity: staff.StaffId, previous: staff.StaffId, host: str = "", restarted: str = "") -> None:
     """Save the release request that request_unread_delivery saves, without its worker."""
-    path, payload = review_hold.release_request(
-        [*review_hold.kept_command(identity), "--unread", previous, *([host] if host else [])])
+    path, payload = review_hold.release_request(review_hold.unread_command(identity, previous, host, restarted))
     write_text_atomic(path, payload)
 
 
