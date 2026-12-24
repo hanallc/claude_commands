@@ -10015,7 +10015,7 @@ function itemHasWords(itemKey){
 function releaseDraftRows(){
  for(const key of retainedRows){
   const row=rowIn(content,key);
-  if(rowHasWords(row)) continue;
+  if(rowHasWords(row) || row && hasUnsavedPicture(row)) continue;
   retainedRows.delete(key);
   if(tableView.openItem===row) tableView.closeCard(key);
   row?.remove();
@@ -10122,6 +10122,23 @@ document.addEventListener('input',event=>{
  const row=!event.isTrusted && recordFromDetail(event.target);
  if(row && row===tableView.openItem && keepsOldCard(row) && !hasUnsavedPicture(row)) refreshNeeded=true;
 });
+// An upload stops when its card leaves the page. The new row takes the old detail, and the current detail replaces it after the upload.
+function moveUnsavedPicture(old,row){
+ if(old===tableView.openItem || !hasUnsavedPicture(old)) return;
+ const detail=recordDetails(row);
+ detail.replaceChildren(...recordDetails(old).childNodes);
+ detail.firstElementChild.dataset.oldDetail='';
+ row.dataset.detailRevision=old.dataset.detailRevision;
+}
+function replaceRow(old,row){
+ // The old card of a closed item stays until its pictures are saved. loadDraftRows then reads the closed row.
+ if(row.dataset.state==='Closed' && old.dataset.state!=='Closed' && old!==tableView.openItem && hasUnsavedPicture(old)){
+  retainedRows.add(old.dataset.key);
+  return;
+ }
+ moveUnsavedPicture(old,row);
+ old.replaceWith(row);
+}
 function loadDraftRows(){
  for(const key of new Set(draftKeys())){
   const row=rowIn(content,key);
@@ -11107,7 +11124,7 @@ function releaseClosedQuestionUpdate(){
  if(!item.isConnected || tableView.openItem===item || item.dataset.detailRevision!==revision) return;
  const focused=item.contains(document.activeElement);
  latest.hidden=item.hidden;
- item.replaceWith(latest);
+ replaceRow(item,latest);
  if(focused) latest.querySelector('.list-toggle').focus({preventScroll:true});
  queueMicrotask(()=>{if(latest.isConnected) tableView.apply();});
 }
@@ -11328,7 +11345,7 @@ async function replaceOldDetail(key,view,old){
   return row?.dataset.key===key && view.openSession===session && old.hasAttribute('data-old-detail') &&
    recordDetails(row).contains(old) ? row : null;
  };
- const inUse=row=>saving || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || sequenceFieldInUse(row);
+ const inUse=row=>saving || hasUnsavedPicture(row) || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || sequenceFieldInUse(row);
  try{
   while(shown()){
    const version=shown().dataset.listCardVersion,saveVersion=listSaveVersion;
@@ -11875,6 +11892,10 @@ function trackParkMenu(menu,onClose=()=>{}){
  });
  observer.observe(menu,{attributes:true,attributeFilter:['hidden']});
 }
+// Empty words end an upload. The picture prefix shows an empty box and keeps the upload.
+function showWords(box,text){
+ box.value=text || (document.hasUnresolvedImagePaste?.(box) ? ''' + json.dumps(pasted_image.LINE_PREFIX.rstrip()) + r''' : '');
+}
 function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  const panel=form.querySelector('[data-schedule-template]').content.firstElementChild.cloneNode(true);
  const words=panel.querySelector('[data-schedule-words]');
@@ -11919,9 +11940,11 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
    if(Object.keys(changes).length) return {revision,number,...changes};
   },
   restore:draft=>{
-   words.value=draft.words ?? savedWords;
-   if(draft.until!==undefined) until.value=pickerUntil=editedUntil=draft.until;
-   recurrence.restore(draft.repeat);
+   showWords(words,draft?.words ?? savedWords);
+   const date=draft?.until;
+   // Keep the date that an open picker shows when neither draft has a date.
+   if(date!==undefined || draftUntil()!==undefined){until.value=pickerUntil=date ?? start;editedUntil=date;}
+   recurrence.restore(draft?.repeat);
   },
   clearWords:()=>{words.value=savedWords;recurrence.update();},
   retainDate:()=>{pickerUntil=editedUntil=until.value;},
@@ -12278,14 +12301,22 @@ function bindFeedbackForm(form,view=tableView){
   // An item can open again from the same page text, so each new send has its own number, also the first one.
   const newRequest=()=>({...signed,request:freshListRequest(signed.request)});
   let fresh=newRequest();
-  const draft=drafts.get(key);if(draft) words.value=draft.words;
+  const draft=drafts.get(key);if(draft) showWords(words,draft.words);
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
   const parkSettings=()=>JSON.parse(content.dataset.parking);
+  // A card and its dialog show the same draft.
+  const showDraftInCopies=()=>{
+   for(const copy of studioCopies(key)){
+    const other=recordDetails(copy).querySelector('[data-feedback-form]');
+    if(other!==form) other?.restoreWords?.(drafts.get(key));
+   }
+  };
   const edit=()=>{
    words.removeAttribute('data-send-pending');
    draftStamp=Math.max(draftStamp,drafts.get(key)?.stamp ?? 0)+1;
    retain();persistDraft();
+   showDraftInCopies();
    if(!words.value.trim()) queueMicrotask(releaseDraftRows);
   };
   const onParkClose=view===tableView ? undefined : refreshAfterOverlayPark;
@@ -12332,9 +12363,10 @@ function bindFeedbackForm(form,view=tableView){
   form.retainDraft=retainDraft;
   form.restoreWords=latest=>{
    draftStamp=latest.stamp;
-   words.value=latest.words;
-   if(latest.schedule) scheduleEditor?.restore(latest.schedule);
-   showActionFailure(notice,latest.error);
+   showWords(words,latest.words);
+   scheduleEditor?.restore(latest.schedule);
+   // An edit in one copy keeps the reason of the last refusal in the other copy.
+   if(latest.error) showActionFailure(notice,latest.error);
    syncTell();
   };
   if(draft?.error) showActionFailure(notice,draft.error);
@@ -12352,7 +12384,7 @@ function bindFeedbackForm(form,view=tableView){
   form.clearSentWords=(stamp,sent)=>{
    // The server removes outer spaces from the words that it sends.
    if(words.value.trim()!==sent?.trim() || (stamp!==undefined && draftStamp!==stamp)) return;
-   words.value='';syncTell();
+   showWords(words,'');syncTell();
   };
   const clearSentDraftFields=(stamp,sent)=>{
    form.clearSentWords(stamp,sent);
@@ -12551,6 +12583,7 @@ function bindFeedbackForm(form,view=tableView){
     if(clearWords) words.value='';
     drafts.set(key,{...latest,words:clearWords ? '' : latest.words,
      schedule:clearSchedule ? undefined : latest.schedule});
+    showDraftInCopies();
     retiredDraft=true;
     if(clearWords) persistDraft();
    };
@@ -14300,7 +14333,7 @@ function installStudioRows(list){
 function patchStudioList(fresh){
  const table=studioTable(content),incoming=studioTable(fresh);
  const wrapper=table.parentNode,placeholder=incoming.parentNode;
- for(const [old,row] of fresh.studioUpdates) old.replaceWith(row);
+ for(const [old,row] of fresh.studioUpdates) replaceRow(old,row);
  table.tHead.replaceWith(incoming.tHead);
  wrapper.querySelector('[data-empty]').replaceWith(placeholder.querySelector('[data-empty]'));
  const top=content.querySelector('.page-top');
@@ -14497,7 +14530,7 @@ function replaceListRows(fresh){
  if(fresh.sameShell && fresh.studioUpdates && !clearsAwaitingSnapshot.size &&
     !fresh.querySelector('[data-closed-row]') && fresh.studioUpdates.every(([old,row])=>
      old && old!==tableView.openItem && !old.contains(document.activeElement) && old.dataset.ownerName===row.dataset.ownerName)){
-  for(const [old,row] of fresh.studioUpdates) old.replaceWith(row);
+  for(const [old,row] of fresh.studioUpdates) replaceRow(old,row);
   content.dataset.rowSearchVersion=fresh.dataset.rowSearchVersion;
   tableView.apply(false);
   loadDraftRows();
@@ -14548,9 +14581,10 @@ function replaceListRows(fresh){
   keepClosedRows(fresh);
   for(const row of content.querySelectorAll('[data-list-item]')){
    const key=row.dataset.key;
-   if(!rowHasWords(row)) continue;
+   if(!rowHasWords(row) && !hasUnsavedPicture(row)) continue;
    const next=rowIn(fresh,key);
    if(next && next.dataset.state!=='Closed'){
+    moveUnsavedPicture(row,next);
     retainedRows.delete(key);
     continue;
    }
@@ -15153,9 +15187,12 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}
  }
  if(source){
   const item=source.cloneNode(true),detail=recordDetails(item);
-  item.querySelector('.go-failure')?.remove();
   const openDetails=source.openDetails;
   if(openDetails) detail.replaceChildren(...[...openDetails.childNodes].map(node=>node.cloneNode(true)));
+  // placeListNotices moves each current failure to the dialog.
+  for(const line of item.querySelectorAll('.go-failure')) line.remove();
+  // The buttons of a copied picture do nothing. The form draws its saved pictures again.
+  document.restorePastedImagePreviews?.(detail);
   // Only the row keeps the words of its open add box.
   closeSequencePicker(detail);
   if(!detail.querySelector('[data-list-item-content]')){

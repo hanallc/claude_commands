@@ -1815,6 +1815,25 @@ window.reloadRetries=async row=>{
   failuresAbove().filter(line=>line.innerText.includes('(item 2)')).length===1,'Keep one failure after removal.');
 """, add_item=False, reduced_motion=True)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the notice in the item dialog.")
+    def test_item_dialog_shows_only_the_last_refusal_of_an_open_card(self) -> None:
+        _ = self.add("Review totals", number=1)
+        _ = self.request(1)
+        self.mark(1)
+        self.browser_action_sequence(r"""
+ show('needs-me');
+ const refuse=async(detail,reason)=>{
+  detail.querySelector('[data-ask] [data-go-form] button').click();
+  finishPost({reason});await flush();
+  return [...detail.querySelectorAll('.go-failure,[data-answer-notice]')].map(line=>line.textContent).join(' | ');
+ };
+ const first=await refuse(recordDetails(row),'First refusal.');
+ check(recordIsOpen(row) && first==='Not sent: First refusal.','The open card does not show the first refusal. It shows: '+first);
+ row.querySelector('[data-wait-answer]').click();await flush();
+ const last=await refuse(document.querySelector('[data-list-linked-overlay]'),'Second refusal.');
+ check(last==='Not sent: Second refusal.','The dialog does not show only the second refusal. It shows: '+last);
+""", add_item=False, reduced_motion=True)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the order and the visible controls.")
     def test_waiting_search_order_and_focus(self) -> None:
         for number in range(1, 25):

@@ -2726,7 +2726,7 @@ addEventListener('load',async()=>{
  window.postMessage('console-shown',location.origin);
  await until(()=>row(2)?.dataset.state==='Closed',limit(()=>'The collapsed row does not become Closed. '+JSON.stringify([
   row(2)?.dataset.state,collapsed.isConnected,recordDetails(row(2))?.querySelector('[data-send-status]')?.textContent,
-  keepsOldCard(row(2)),hasUnsavedPicture(row(2)),refreshNeeded,recordDetails(row(2)).querySelectorAll('[data-upload]').length,
+  recordDetails(row(2))?.querySelectorAll('[data-upload]').length,
   document.querySelectorAll('[data-upload]').length,document.querySelectorAll('[data-list-item][data-number="2"]').length,
   performance.getEntriesByType('resource').map(read=>new URL(read.name).search).filter(Boolean)])));
  check(document.querySelectorAll('[data-list-item][data-number="2"]').length===1,'Show the item once.');
@@ -2740,6 +2740,217 @@ addEventListener('load',async()=>{
  check(!form.querySelector('[value=remove]'),'A closed item has no Close item button.');
  check(!form.querySelector('[value=tell]').disabled,'The words can go.');
 """)
+
+    def upload_picture_in_collapsed_card(self) -> None:
+        """Leave a picture upload in the collapsed card of item 2. The test ends it with savePicture."""
+        self.studio_review_check(r"""
+ window.within=(work,message)=>Promise.race([work,
+  new Promise((_,fail)=>setTimeout(()=>fail(new Error(message())),4500))]);
+ const field=(await within(openRow(row(2)),()=>'The card of item 2 does not open.')).querySelector('textarea[name=words]');
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const original=window.fetch;
+ window.fetch=(path,options)=>path!=='/console/pasted-image' ? original(path,options) : new Promise(done=>uploadStarted(done));
+ // Paste a picture, and return the function that ends its upload.
+ window.pastePicture=async(box,path='/pictures/0123456789abcdef0123.png')=>{
+  const started=new Promise(ready=>{window.uploadStarted=ready;});
+  const clipboardData=new DataTransfer();
+  clipboardData.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
+  box.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+  const end=await within(started,()=>'The upload does not start.');
+  return ()=>end({ok:true,json:async()=>({path})});
+ };
+ window.savePicture=await pastePicture(field);
+ window.picture=recordDetails(row(2)).querySelector('[data-upload=pending]');
+ row(2).querySelector('.list-toggle').click();
+ await within(until(()=>!recordIsOpen(row(2)) && picture.isConnected),
+  ()=>'The collapsed card does not keep the upload. Open: '+recordIsOpen(row(2))+'. Picture: '+picture?.isConnected);
+ // Open the card again as a user does, and compare the draft with the words and the saved picture.
+ // A refresh can replace the row, so each step reads the row again.
+ window.savedPictureFailure=async(expected='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n')=>{
+  if(!recordIsOpen(row(2))) row(2).querySelector('.list-toggle').click();
+  const box=()=>recordDetails(row(2))?.querySelector('textarea[name=words]');
+  await within(until(()=>recordIsOpen(row(2)) && box() && !recordDetails(row(2)).querySelector('[data-old-detail]')),
+   ()=>'The card of item 2 does not open again with its current detail.');
+  const words=box().value;
+  return words===expected ? '' :
+   'The draft lost the picture. The draft is '+JSON.stringify(words)+'.';
+ };
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_studio_keeps_an_upload_when_the_row_of_its_collapsed_card_changes(self) -> None:
+        item = self.add("Keep the picture", number=2)
+        # The kept parts of the page name the refresh path. Focus in the row stops the short path, and a new row stops both patches.
+        for path, focus, adds_row, kept in (("the short path", False, False, "list and header"),
+                                            ("patchStudioList", True, False, "list"),
+                                            ("the full replacement", False, True, "nothing")):
+            with self.subTest(path=path), self.studio_review_server() as origin:
+                self.open_studio_review_fixture(origin)
+                self.upload_picture_in_collapsed_card()
+                self.studio_review_check("""
+ window.shownList=document.querySelector('[data-list]');
+ window.shownHeader=shownList.querySelector('table[aria-label="The List"]').tHead;
+ document.activeElement.blur();
+ if(FOCUS) row(2).querySelector('.list-toggle').focus();
+""".replace("FOCUS", json.dumps(focus)))
+                title = f"Changed by {path}"
+                _ = the_list.update(MORTY.id, item.id, {"title": title}, source="morty")
+                if adds_row:
+                    _ = self.add("Change the row order", number=3)
+                self.studio_review_check("""
+ window.postMessage('console-shown',location.origin);
+ const title=()=>row(2)?.querySelector('[data-label="Item"] strong').textContent;
+ await within(until(()=>title()===TITLE),()=>'The row does not change. Its title is '+title()+'.');
+ const kept=!shownList.isConnected ? 'nothing' : shownHeader.isConnected ? 'list and header' : 'list';
+ check(kept===KEPT,'The refresh used another path. It kept '+kept+'.');
+ if(kept==='nothing'){
+  // The page reads the current detail before the save.
+  const send=window.fetch;
+  const read=new Promise(done=>{window.fetch=async(path,options)=>{
+   const response=await send(path,options),query=new URL(path,location.href).searchParams;
+   if(query.get('item')===row(2).dataset.key && query.get('detail')==='1' && response.status===200)
+    void response.clone().text().then(()=>setTimeout(done));
+   return response;
+  };});
+  row(2).querySelector('.list-toggle').click();
+  await within(read,()=>'The open card does not read the current detail.');
+  await paint();
+  check(picture.isConnected && recordDetails(row(2)).querySelector('[data-old-detail]'),'The open card did not keep the old detail for the upload.');
+ }
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+ if(kept==='nothing') await within(until(()=>!recordDetails(row(2)).querySelector('[data-old-detail]')),
+  ()=>'The old detail stays after the save.');
+ const failure=await savedPictureFailure();
+ check(!failure,failure);
+""".replace("TITLE", json.dumps(title)).replace("KEPT", json.dumps(kept)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_studio_keeps_an_upload_when_a_closed_row_arrives(self) -> None:
+        item = self.add("Keep the picture", number=2)
+
+        def reply(number: int, answered: datetime) -> None:
+            # An unread reply keeps the Closed row in the normal rows of the List.
+            exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/closed-picture",
+                f"followup:{number}", list_exchange.Direction.ANSWER_TO_NATE, "Which height?", NOW, list_exchange.Nate.USER, OWNER.id,
+                list_exchange.ExchangeAnswer(f"Reply {number}.", answered, list_exchange.AnswerRead.UNREAD))
+            with the_list.lock_exchange_source(exchange.source_key) as source:
+                _ = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                            linked=list_destination.ListDestination(MORTY.id, item.number),
+                                            owner=OWNER.id, members=staff.snapshot())
+
+        remember = """
+ document.activeElement.blur();
+ window.shownRow=row(2);
+ window.shownVersion=document.querySelector('[data-list]').dataset.rowSearchVersion;
+"""
+        arrive = """
+ window.postMessage('console-shown',location.origin);
+ await within(until(()=>document.querySelector('[data-list]').dataset.rowSearchVersion!==shownVersion),
+  ()=>'The changed item does not arrive.');
+"""
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.upload_picture_in_collapsed_card()
+            self.studio_review_check(remember)
+            closed = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            assert isinstance(closed.updated, datetime)
+            reply(1, closed.updated + timedelta(minutes=1))
+            self.studio_review_check(arrive + """
+ check(row(2)===shownRow && row(2).dataset.state!=='Closed' && picture.isConnected,'The Closed row did not wait for the upload.');
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+ window.postMessage('console-shown',location.origin);
+ await within(until(()=>row(2)?.dataset.state==='Closed'),()=>'The row does not become Closed after the save.');
+ const failure=await savedPictureFailure();
+ check(!failure,failure);
+ // The words keep the message box in the Closed card, so it can take one more picture.
+ window.savePicture=await pastePicture(recordDetails(row(2)).querySelector('textarea[name=words]'),'/pictures/1123456789abcdef0123.png');
+ window.picture=recordDetails(row(2)).querySelector('[data-upload=pending]');
+ row(2).querySelector('.list-toggle').click();
+ await within(until(()=>!recordIsOpen(row(2)) && picture?.isConnected),()=>'The Closed card does not keep the upload.');
+""" + remember)
+            reply(2, closed.updated + timedelta(minutes=2))
+            self.studio_review_check(arrive + r"""
+ check(row(2)!==shownRow && row(2).dataset.state==='Closed' && picture.isConnected,'The new Closed row did not take the upload.');
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+ const failure=await savedPictureFailure('Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\nImage: /pictures/1123456789abcdef0123.png\n');
+ check(!failure,failure);
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_item_dialog_shows_no_dead_picture_while_the_card_uploads_it(self) -> None:
+        source = self.add("Open the linked item", number=1)
+        _ = self.add("Keep the picture", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        for action in ("close", "later", "tell", "remove"):
+            with (self.subTest(action=action), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  self.studio_review_server() as origin):
+                self.open_studio_review_fixture(origin)
+                self.upload_picture_in_collapsed_card()
+                self.studio_review_check("""
+ const field=recordDetails(row(2)).querySelector('textarea[name=words]');
+ field.value+='\\nImage: /pictures/aaaaaaaaaaaaaaaaaaaa.png';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const detail=await within(openRow(row(1)),()=>'The card of item 1 does not open.');
+ detail.querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const shown=dialog.querySelector('[data-list-item]');
+ check(dialog.open && shown?.dataset.number==='2' &&
+  recordDetails(shown).querySelector('textarea[name=words]')?.value.startsWith('Keep the delivery note.'),
+  'The dialog does not show the draft of item 2. It shows item '+shown?.dataset.number+'.');
+ const buttons=[...shown.querySelectorAll('button[aria-label="Delete image"]')];
+ check(buttons.length===1,'The dialog shows '+buttons.length+' picture tiles, not only the saved picture.');
+ for(const button of buttons) button.click();
+ const dead=buttons.filter(button=>button.isConnected).length;
+ check(!dead,'The dialog shows '+dead+' picture tiles with a delete button that does nothing.');
+ check(recordDetails(shown).querySelector('textarea[name=words]').value==='Keep the delivery note.',
+  'The dialog does not keep only the words after the delete.');
+ const words=recordDetails(shown).querySelector('textarea[name=words]');
+ const type=text=>{words.value=text;words.dispatchEvent(new Event('input',{bubbles:true}));};
+ type('');
+ check(!field.textLength && picture.isConnected,'The card did not delete only the words. It shows '+JSON.stringify(field.value)+'.');
+ type('Keep the delivery note.');
+ check(field.value==='Keep the delivery note.' && picture.isConnected,'The card lost its upload while the dialog was open.');
+ const action=ACTION,image='Image: /pictures/0123456789abcdef0123.png\\n';
+ if(action==='later'){
+  const form=words.form;
+  form.querySelector('[data-later-toggle]').click();
+  if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
+  const instruction=form.querySelector('[data-schedule-words]');
+  // The first words hide the calendar. The picker closes if the focus is still there.
+  instruction.focus();
+  const saveInstruction=await pastePicture(instruction);
+  const tile=form.querySelector('[data-upload=pending]');
+  savePicture();
+  await new Promise(done=>setTimeout(done));
+  check(!picture.isConnected && words.value==='Keep the delivery note.\\n'+image,'The dialog does not show the picture of the card.');
+  check(tile?.isConnected,'The end of the card upload deleted the picture in the instruction box.');
+  saveInstruction();
+  await new Promise(done=>setTimeout(done));
+  check(instruction.value===image,'The instruction box does not keep its picture. It has '+JSON.stringify(instruction.value)+'.');
+  return failures;
+ }
+ if(action==='tell' || action==='remove'){
+  words.form.querySelector('[value='+action+']').click();
+  const unsent=()=>field.textLength || Object.keys(localStorage).some(key=>key.startsWith('console-save:'));
+  const deadline=performance.now()+10000;
+  while(unsent() && performance.now()<deadline) await paint();
+  if(action==='remove'){
+   check(!unsent(),'Close item did not clear the words in the card. The card shows '+JSON.stringify(field.value)+'.');
+   return failures;
+  }
+  check(!unsent() && picture.isConnected,'The Tell did not clear only the words. The card shows '+JSON.stringify(field.value)+'.');
+ }
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+ const returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
+ close();
+ await within(returned,()=>'The page does not return from the dialog. The dialog is open: '+dialog.open+'.');
+ const failure=await savedPictureFailure(action==='tell' ? image : undefined);
+ check(!failure,failure);
+""".replace("ACTION", json.dumps(action)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
     def test_studio_sends_the_draft_after_a_closed_item_reload(self) -> None:

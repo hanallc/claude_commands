@@ -6013,6 +6013,10 @@ If another session closes the item, its row stays until the user sends or delete
 An open row then says who closed the item and when. **Tell** can send the words. **Ask question** is disabled.
 If the page cannot show the closed card yet, the old card stays and says only "This item is closed."
 The old card also stays while it has a picture that is not saved.
+An open card does not stay if its closed item has an unread reply and the row order is the same. The page then stops the upload.
+A new row for a collapsed open item keeps the old detail while a picture is not saved.
+When the user opens the card, the page reads the current detail. It replaces the old detail after the picture is saved, sent or removed.
+A card and its dialog show the same draft. The dialog shows only the saved pictures of the card.
 The user can collapse the row and open it again to edit the words.
 After a reload, the form follows the original request ID until the outbox receives the result.
 A confirmed save clears only the submitted draft. A refusal keeps the words and shows the reason.

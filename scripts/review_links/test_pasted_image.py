@@ -243,6 +243,10 @@ Image: __PATH__
        'The draft gets the saved path before Send: ' + JSON.stringify(draft));
  words.value = draft;
  check(previews.querySelector('img')?.src.includes('b'.repeat(20)), 'A restored draft shows the picture.');
+ words.setRangeText('\n\n', words.textLength, words.textLength, 'end');
+ words.value = draft;
+ check(words.textLength === 'Keep this.'.length + 2 && words.selectionStart === words.textLength && words.value === draft,
+       'A restored draft keeps the line breaks that the user typed at the end.');
  words.value = 'Keep this.';
  upload();
  const early = words.value, choiceBeforeSave = selectPastedPictures(words);
