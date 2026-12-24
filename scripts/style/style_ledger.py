@@ -5562,7 +5562,7 @@ class Ledger:
                 reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database),
                                            request=request)
         except (OSError, sqlite3.Error, style_reader.ReaderError, json.JSONDecodeError) as error:
-            raise LedgerError(str(error)) from error
+            raise CheckCouldNotRun(str(error)) from error
         if reply.get("status") == "changed":
             raise ChangedBeforeLock(text(reply["message"]))
         return reply
@@ -6695,9 +6695,11 @@ class Ledger:
         try:
             reply = style_finding.rename_proofs(self.repo, self.database, ids, commit,
                                                 ticket=self._proof_read if self._ticket_writer is not None else None)
-        except ChangedBeforeLock:
+        except (ChangedBeforeLock, CheckCouldNotRun):
             raise
-        except (KeyError, ValueError, style_reader.ReaderError) as error:
+        except style_reader.ReaderError as error:
+            raise CheckCouldNotRun(str(error)) from error
+        except (KeyError, ValueError) as error:
             raise LedgerError(str(error)) from error
         self._check_finding_reply(reply, revision)
         if self._requested_findings(ids) != findings:
@@ -13079,7 +13081,7 @@ class Ledger:
                 reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database),
                                            request=request)
             except OSError as error:
-                raise LedgerError(str(error)) from error
+                raise CheckCouldNotRun(str(error)) from error
             if reply.get("status") == "changed":
                 raise ChangedBeforeLock(text(reply["message"]))
             if endpoints is not None:
@@ -13094,9 +13096,11 @@ class Ledger:
                                                 recheck=recheck, follow=follow if self._ticket_writer is not None else None,
                                                 scope="batch" if endpoints is not None or changes is not None else "rows",
                                                 changed=ChangedBeforeLock)
-        except ChangedBeforeLock:
+        except (ChangedBeforeLock, CheckCouldNotRun):
             raise
-        except (KeyError, ValueError, style_reader.ReaderError) as error:
+        except style_reader.ReaderError as error:
+            raise CheckCouldNotRun(f"cannot read cargo style finding declaration proofs: {error}") from error
+        except (KeyError, ValueError) as error:
             raise LedgerError(f"cannot read cargo style finding declaration proofs: {error}") from error
         try:
             self._check_finding_reply(reply, revision)
@@ -15050,7 +15054,7 @@ class Ledger:
                                                checkout=str(checkout), global_root=global_root,
                                                selection=selection, workspace=workspace)
             except (OSError, ValueError, style_reader.ReaderError) as error:
-                raise LedgerError(str(error)) from error
+                raise CheckCouldNotRun(str(error)) from error
             if "git_failure" in reply:
                 action, status, detail = cast(tuple[str, int, str], reply["git_failure"])
                 raise GitReadFailed(("git", "-C", str(self.repo), action), status, detail)
@@ -15147,9 +15151,13 @@ class Ledger:
             publications.append({"cell": asdict(cell), "ids": row["ids"], "verdict": verdict or "",
                                  "scope": scope, "blob": tip.blobs.get(path), "pin": component.blob,
                                  "judgment": component.judgment_identity})
-        if cells.facts.rust:
-            _ = cells.facts.rust("save-history", cells.facts.object_store, history["tip"], result["ancestors"],
-                                 cells.facts.catalog, JUDGMENT_READER_VERSION, publications)
+        facts = cells.facts
+        request = facts.rust
+        if request:
+            def save() -> None:
+                _ = request("save-history", facts.object_store, history["tip"], result["ancestors"],
+                            facts.catalog, JUDGMENT_READER_VERSION, publications)
+            facts.publish(save)
         return answers
 
     def _locked_members(self, writer: style_reader.TicketWriter, tip: RepositoryTip, rule: str | None,
@@ -15315,8 +15323,14 @@ class Ledger:
             self._flush_refill_writes()
         return report
 
+    def _reports_coverage(self, rule_id: str | None) -> bool:
+        """The Rust report reads outside a transaction. It refuses the name of an unclassified rule."""
+        return (self._ticket_source is style_config.ReaderSource.RUST and not self._connection.in_transaction
+                and (rule_id is None or not any(rule.rule_id == rule_id and rule.tier == "unclassified"
+                                                for rule in self._load_rules())))
+
     def cells(self, rule: str | None = None, crate: str | None = None) -> Iterator[Cell]:
-        if self._ticket_source is style_config.ReaderSource.RUST and not self._connection.in_transaction:
+        if self._reports_coverage(rule):
             report = self._coverage_report(rule, crate, cells=True)
             for data in cast(list[dict[str, object]], report["cells"]):
                 yield Cell(style_reader.json_text(data["rule"]), style_reader.json_text(data["path"]),
@@ -15331,7 +15345,9 @@ class Ledger:
 
     def _rule_counts(self, scope: CoverageScope, rule_id: str | None) -> tuple[RuleCounts, ...]:
         crate = _crate_filter(scope)
-        if self._ticket_source is style_config.ReaderSource.RUST and not self._connection.in_transaction:
+        # The report counts the whole rule when a caller names one part of it.
+        whole_rule = rule_id is None or not rule_id.endswith(UNCOVERED_SUFFIX)
+        if whole_rule and self._reports_coverage(rule_id):
             report = self._coverage_report(rule_id, crate, cells=False)
             return tuple(RuleCounts(style_reader.json_text(row["rule_id"]), cast(Tier, row["tier"]),
                                     style_reader.json_integer(row["current"]), style_reader.json_integer(row["stale"]),
@@ -15880,7 +15896,7 @@ def _reopen_hint(ledger: Ledger, finding: HeldFinding) -> None:
                     proof = "unproved"
             proposal = cast(Built, finding.state).proposal
             hint = _decision(writer, "finding-reopen-hint", proof, tip, str(proposal))
-        except GitReadFailed:
+        except CheckCouldNotRun:
             raise
         except LedgerError:
             return
