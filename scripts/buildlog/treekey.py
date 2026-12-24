@@ -34,6 +34,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import os
+from pathlib import Path
 import subprocess
 import time
 
@@ -203,6 +204,20 @@ def read_tree_key(directory: str, *, checkout_programs: bool = True) -> str | Ke
     except OSError as error:
         return KeyUnread(f"a changed file cannot be read: {error}")
     return key.hexdigest()
+
+
+def read_source_key(source: Path) -> str | KeyUnread:
+    """The key of the checkout, or the two reasons when a second read fails too.
+
+    A failed read says nothing about the files: git can pass its time limit while the disk is busy.
+    """
+    first = read_tree_key(str(source))
+    if not isinstance(first, KeyUnread):
+        return first
+    second = read_tree_key(str(source))
+    if not isinstance(second, KeyUnread):
+        return second
+    return KeyUnread(f"first read: {first.reason}; second read: {second.reason}")
 
 
 def worktree(directory: str) -> str | None:
