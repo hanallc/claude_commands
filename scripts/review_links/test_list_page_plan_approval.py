@@ -443,8 +443,9 @@ class PlanStopTests(ListPageFixture):
                 admission.write(admission.StopRecord("test", admission.StopState.RELEASED, self.root / "backup"))
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             if damaged:
-                with patch.object(plan_press, "read", side_effect=plan_press.read) as read:
-                    while read.call_count < 2:
+                # A page render also reads the press file, also before the server starts the press.
+                with patch.object(plan_approval, "approve", side_effect=plan_approval.approve) as approve:
+                    while approve.call_count < 2:
                         self.assertLess(time.monotonic(), deadline, "The server did not repeat the press.")
                         time.sleep(0.01)
                 hold_file = self.root / "reviews" / send_hold.HOLD_FOLDER / f"{held['hold']}.json"
