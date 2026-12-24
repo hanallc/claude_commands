@@ -132,6 +132,8 @@ A Courier stays a unit in the roster (`message/roster.py:1654-1662`) and in a br
 
 A row gets the `mailbox` field only when both programs of the refusal are new: `session_send.py --refuse` has a member ID and a text since phase 3.
 
+Install phase 3 on both machines before a row gets a delivery duty. An older staff writer ignores the new family in the fence, and then only the check before the change protects the holder. The refusal “changes its program now” must stay: a change that continues after its fence has no other check. If iris removes it, put the check after the fence back.
+
 Install phase 1 on both machines before a row gets a delivery duty. An old copy keeps the duty name, but it refuses the retirement of the holder (`_require_known_retirement_duties`, 7117).
 
 ## Exit test
