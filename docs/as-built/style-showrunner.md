@@ -822,8 +822,10 @@ It skips both the ledger command and the acknowledgment.
 - Delivery state is computed from git each run, never stored: `NotMerged | MergedNotPushed(merge_head) | MergedAndPushed(merge_head)`. A marker in Git’s `checkpoint-tests-pending/<checkpoint>` is written before merging and removed only after tests pass, so an interrupted merge reruns its tests before pushing. A pushed hand-off retries configured promotion until `checkpoint-completed/<merge>/handoff-promotion` records success; this receipt is written only after all promotion destinations finish. The completion log is restored without duplicating its entry. A retry pushes an unpushed merge before any acknowledgment; an already merged hand-off prints `hand-off <hash7> already merged as <merge7>` and acknowledges again (exit 0). `undo_failed_push` aborts a half merge and resets only when origin is unchanged.
 - Git ancestry identifies a merged hand-off. The receipt stores its merge commit. Unit checkpoint records supply CI counts.
 - Wrap: `production_lifecycle.wrap` detaches running style children (`refuse_running_children -> RunningStyleChildren`, `detach_style_children`) only after promotion, unit retirement and notifier removal, and tells each `<parent> wrapped, so you are a root now: run style_sync.py resume and merge your own hand-offs (docs/style_production.md, Merging back).` Any other running child holds the wrap. `retire_reservations` reads `read_board`, prints `retire skipped: board unavailable (<reason>)` on `BoardUnavailable`, and releases nothing for an unconfigured repo.
-  Unit retirement requests normal release for all Berth reservations of the checkout and checks the corresponding phase records.
-  An unavailable board or a release error stops retirement before checkout removal. An unconfigured repository needs no release.
+  Unit retirement requests normal release for all Berth reservations of the checkout. It then removes the checkout.
+  For each reservation that stays open, it prints the ID, the reason of cargo-berth and the machine and command that end it after the merge.
+  The command is `cargo-berth resolve` in the main checkout. With an unknown target branch, retirement prints no command.
+  An unreadable board gives one line. A rerun prints the lines again. Neither case stops retirement. A repository without cargo-berth prints nothing.
 
 ### Style report
 

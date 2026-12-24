@@ -1755,14 +1755,18 @@ def retirement_holds(holder_ids: set[str]) -> tuple[str, ...]:
     """Find the build holds kept under the retiring members' fixed staff IDs."""
     return tuple(sorted(key for key in holder_ids if key and (retirement_hold_directory() / key).is_file()))
 
-def retirement_reservations(worktree: Path) -> tuple[str, ...]:
-    if not unit_move.exists(worktree):
-        return ()
-    board = berth_board.read_board(worktree)
+def retirement_reservations(unit: RetiringUnit) -> tuple[berth_board.Reservation, ...] | berth_board.BoardUnavailable:
+    """The reservations of the unit's checkout that have not ended; none in a repository without cargo-berth.
+
+    Each checkout of a repository reads the same board, so the production checkout answers for an absent one."""
+    board = berth_board.read_board(retirement_berth_folder(unit))
     if isinstance(board, berth_board.BoardUnavailable):
-        return ()
-    return tuple(item.reservation_id for item in board.reservations()
-                 if item.holder_worktree_root.resolve() == worktree.resolve())
+        return () if board.ledger_missing else board
+    return tuple(item for item in board.reservations()
+                 if item.lifecycle != "released" and item.holder_worktree_root.resolve() == unit.worktree.resolve())
+
+def retirement_berth_folder(unit: RetiringUnit) -> Path:
+    return unit.worktree if unit_move.exists(unit.worktree) else unit.production.checkout
 
 def retirement_mac_claims(worktree: Path) -> tuple[MacClaim, ...]:
     found: list[MacClaim] = []
@@ -2677,11 +2681,46 @@ def require_retirement_branch_tips(unit: RetiringUnit, tips: merged_branch.Branc
 
 
 def retirement_release_reservations(unit: RetiringUnit, *, settings: conf.ConfigRead) -> None:
-    for key in retirement_reservations(unit.worktree):
-        result = retirement_run(["cargo-berth", "release", key, "--json"], cwd=unit.worktree, settings=settings)
-        if (result.returncode not in (0, berth_release.RELEASE_OPEN, berth_release.RELEASE_BLOCKED)
-                and not berth_release.ended_before(result.returncode, result.stdout, result.stderr)):
-            print(f"anomaly: {retirement_failure(result)}")
+    """End the unit's reservations, and name each one that stays open with the command that ends it (List 3093)."""
+    folder = retirement_berth_folder(unit)
+    held = retirement_reservations(unit)
+    if isinstance(held, berth_board.BoardUnavailable):
+        reason = " ".join(held.reason.split()).rstrip(".")
+        print(f"The cargo-berth board of {folder} is not readable: {reason}. The retire cannot name the open reservations of this unit.")
+        return
+    for reservation in held:
+        result = retirement_run(["cargo-berth", "release", reservation.reservation_id, "--json"], cwd=folder, settings=settings)
+        if result.returncode == 0 or berth_release.ended_before(result.returncode, result.stdout, result.stderr):
+            continue
+        expected = result.returncode in (berth_release.RELEASE_OPEN, berth_release.RELEASE_BLOCKED)
+        opening = "Reservation" if expected else "anomaly: Reservation"
+        print(f"{opening} {reservation.reservation_id} stays open after this retire. cargo-berth: {retirement_open_reason(result)}")
+        if command := retirement_resolve_command(folder, reservation, settings=settings):
+            print(f"When the work is on {reservation.target.removeprefix('refs/heads/')}, end it on {remote.local_machine()} with: {command}")
+
+
+def retirement_open_reason(result: subprocess.CompletedProcess[str]) -> str:
+    """Berth's reason without its next step: that step needs the checkout that the retire removes."""
+    message = berth_release.read_reply(result.stdout).get("message")
+    reason = message if isinstance(message, str) and message else retirement_failure(result)
+    return " ".join(re.sub(r"(?:Restore access|Run `[^`]*`)[^.`]*\.", "", reason).split())
+
+
+def retirement_resolve_command(folder: Path, reservation: berth_board.Reservation, *, settings: conf.ConfigRead) -> str:
+    """The command that ends the reservation after the merge, or empty when Git cannot read its target.
+
+    `cargo-berth release` cannot judge a reservation whose checkout is gone. This command refuses a commit
+    without the work. It runs in the main checkout of the repository, which no retire removes."""
+    try:
+        checkout = worktree_records.main_checkout(folder)
+    except (OSError, worktree_records.Refused):
+        return ""
+    if retirement_run(["git", "-C", str(checkout), "rev-parse", "--verify", "--quiet", "--end-of-options",
+                       f"{reservation.target}^{{commit}}"], settings=settings).returncode:
+        return ""
+    here = shlex.quote(str(checkout))
+    commit = f'"$(git -C {here} rev-parse {shlex.quote(reservation.target)})"'
+    return f"env -C {here} cargo-berth resolve {reservation.reservation_id} --integrated-as {commit}"
 
 class LocalUnitOutcome(TypedDict):
     code: int
@@ -3588,7 +3627,6 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
         result = retirement_run([sys.executable, str(hold_script), "release", "--holder", key], settings=settings)
         if result.returncode:
             print(f"anomaly: {retirement_failure(result)}")
-    retirement_release_reservations(unit, settings=settings)
     claims = retirement_live_claims(retirement_mac_claims(unit.worktree))
     for reason in retirement_terminate([claim.pid for claim in claims], {claim.pid: claim.what for claim in claims}, settings=settings):
         print(f"anomaly: {reason}")
@@ -4127,6 +4165,7 @@ def clean_retired_unit(unit: RetiringUnit, record: staff.StaffSnapshot, saved: d
         if reasons:
             report_retirement_cleanup(row, "Session cleanup is incomplete", ". ".join(dict.fromkeys(reasons)))
             return RetirementResult.PENDING
+        retirement_release_reservations(unit, settings=settings)
         if saved.get("kept_work"):
             copies.remove_trees(str(row.id))
         else:
@@ -4140,6 +4179,9 @@ def clean_retired_unit(unit: RetiringUnit, record: staff.StaffSnapshot, saved: d
                     return result
         saved["checkout_cleanup_complete"] = True
         save_retirement_completion(unit, saved)
+    else:
+        # An earlier run removed the checkout. Its lines can be lost, so name the open reservations again.
+        retirement_release_reservations(unit, settings=settings)
     if not retirement_close_idle_shell(pane, row, record, mode=RetirementPaneCleanup.ACTIVE):
         return RetirementResult.PENDING
     unit_config.discard_parked(row.id)
