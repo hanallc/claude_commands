@@ -877,7 +877,7 @@ A live worker uses the steps of [Program change](#program-change) with these dif
 A retry of the assignment ignores a saved model of the other program.
 A paused worker does not start. If it has an open task, `agents resume <worker>` ends the pause and does this change.
 `agents resume <worker>` checks no-worker mode and the holds on worker starts first. Then it ends the pause or the exit, and starts the worker.
-This order applies to each worker: one with a program change, one with a task, one without a task, and one that waits for a detached run.
+This order applies to each worker, with or without a task or a program change. It also applies to a worker that waits for a detached run.
 If one of these checks refuses the start, the pause or the exit stays, and the command prints the reason and exits 2.
 A change that starts and then fails can leave the pause ended.
 

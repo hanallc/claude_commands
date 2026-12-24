@@ -3788,7 +3788,7 @@ class WorkerHold(Enum):
 
 def _end_hold(row: staff.StaffRow, worker_hold: WorkerHold) -> staff.StaffRow:
     """End the pause or the exit of a worker that passed the start checks."""
-    if worker_hold is WorkerHold.KEEP or not (isinstance(row.paused, staff.Paused) or isinstance(row.exited, staff.Exited)):
+    if worker_hold is WorkerHold.KEEP or not staff.is_paused_or_exited(row):
         return row
     return staff.resume(str(row.id))
 
@@ -3824,7 +3824,8 @@ def current_parked_restore_request() -> ParkedRestoreRequest | RestoreFromRunEve
 
 @worker_panes.defer_worker_anomalies()
 def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_panes.WorkerLockHold, *,
-                          request: ParkedRestoreRequest | RestoreFromRunEvent = RestoreFromRunEvent.CURRENT) -> Literal[True] | str:
+                          request: ParkedRestoreRequest | RestoreFromRunEvent = RestoreFromRunEvent.CURRENT
+                          ) -> Literal[True] | ParkedStartRefused | str:
     """Return True for an open pane or the reason that prevents a safe resume."""
     record = staff.snapshot()
     current = record.by_id(row.id)
@@ -3841,9 +3842,12 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
     if not isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
         return state.reason if state is not None else "the pane scan omitted the worker"
     row = state.row
-    if not isinstance(_program_switch().worker_change_start(row), Enum):
+    start = _program_switch().worker_change_start(row)
+    if isinstance(start, stop_results.ResumeFailed):
+        return start.reason
+    if not isinstance(start, Enum):
         # The restore of this worker finishes the change, and then the worker gets its queued result.
-        return f"the worker has an open program change. Run `agents resume {row.name}`"
+        return f"the worker has a program change that is not finished. Run `agents resume {row.name}`"
     run = worker_panes.worker_run(row, record=record)
     passed = worker_panes.worker_pass(row, run, record=record)
     policy = worker_panes.parked_launch_policy(row, passed)

@@ -6627,6 +6627,10 @@ def _pause_storage() -> _PauseStorage:
     return cast(_PauseStorage, cast(object, import_module("scripts.message.review_hold")))
 
 
+def is_paused_or_exited(row: StaffRow) -> bool:
+    return isinstance(row.paused, Paused) or isinstance(row.exited, Exited)
+
+
 def _hold_row(rows: Sequence[StaffRow], reference: str) -> StaffRow:
     row = _lookup(rows, reference)
     if row is None:

@@ -683,7 +683,7 @@ def _resume_worker(row: staff.StaffRow, options: CommandLine) -> int:
     code = worker.restore(parent.id, only=frozenset({row.id}), worker_hold=worker.WorkerHold.END)
     if code == worker.ExitCode.OK:
         current = staff.initial_snapshot().by_id(row.id)
-        if ((isinstance(row.paused, staff.Paused) or isinstance(row.exited, staff.Exited)) and current is not None
+        if (staff.is_paused_or_exited(row) and current is not None
                 and (current.paused, current.exited) == (row.paused, row.exited)):
             # The worker needed no start, so its pause or its exit is still there.
             _ = staff.resume(str(row.id))

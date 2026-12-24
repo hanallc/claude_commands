@@ -521,7 +521,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 assert isinstance(hold, worker_panes.WorkerLockHold)
                 reason = detached_runs.resume_result_worker(self.current(source), hold, run,
                                                             detached_runs.ResultSubmissionPass(instance, instance))
-            self.assertEqual(reason, f"the worker has an open program change. Run `agents resume {source.name}`")
+            self.assertEqual(reason, f"the worker has a program change that is not finished. Run `agents resume {source.name}`")
             # The park marker stays, so the next restore still finds the parked pass.
             self.assertTrue(progress_history.parked_worker_pass(self.task(source)))
             self.assertEqual(self.fixture.world.requests, [])
@@ -558,7 +558,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             with worker_panes.worker_lock(source.parent.id, staff.WorkerName.parse(source.name)) as hold:
                 assert isinstance(hold, worker_panes.WorkerLockHold)
                 reason = worker.restore_parked_worker(self.current(source), source.parent.id, hold)
-            self.assertEqual(reason, f"the worker has an open program change. Run `agents resume {source.name}`")
+            self.assertEqual(reason, f"the worker has a program change that is not finished. Run `agents resume {source.name}`")
             self.assertEqual(self.fixture.world.requests, [])
             delivery.assert_not_called()
             self.check_resume_changes_the_program(source, "codex")
