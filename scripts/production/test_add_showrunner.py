@@ -500,7 +500,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         if transcript_exists:
             transcript = identity.config_dir / "projects/fixture" / f"{identity.session_id}.jsonl"
             transcript.parent.mkdir(parents=True, exist_ok=True)
-            write_text_atomic(transcript, '{}\n')
+            write_text_atomic(transcript, '{"type":"user"}\n')
         recovered = self.run_command(name)
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
         starts = self.claude_arguments()
@@ -582,7 +582,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                 completion_receipt.write_receipt(self.root / "showrunner" / owner.id / "add_showrunner.json", owner.id, fields)
                 if conversation:
                     transcript.parent.mkdir(parents=True, exist_ok=True)
-                    write_text_atomic(transcript, '{}\n')
+                    write_text_atomic(transcript, '{"type":"user"}\n')
                 else:
                     transcript.unlink()
                 with patch.object(add_showrunner, "launch", side_effect=OSError("fixture launch")) as launch:
@@ -652,7 +652,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                 self.assertEqual((launch.session_id, launch.config_dir), (current, home))
                 self.assertEqual(json.loads(receipt_path.read_text()), saved.fields)
         transcript = home / "projects/fixture" / f"{current}.jsonl"
-        write_text_atomic(transcript, '{}\n')
+        write_text_atomic(transcript, '{"type":"user"}\n')
         with patch.object(self, "doc", return_value=document):
             self.starts(current, registers="renamed-kid")
             recovered = self.run_command("renamed-kid")

@@ -1497,6 +1497,15 @@ def pending_publication(purpose: str, names: Collection[PublicationName], *,
         return pending
 
 
+def held_publications() -> tuple[PublicationReservation, ...]:
+    """Find the journals of other requests when the caller holds each of their names."""
+    hold = folder_publication.publication_hold.get()
+    if not isinstance(hold, LockedPublicationHold):
+        raise ValueError("reading the held staff publications requires a hold")
+    return tuple(pending for pending in _publication_index(hold.state).entries
+                 if pending.operation not in _parent_publication.get() and all(map(hold.covers, pending.names)))
+
+
 def publication_removal_use(names: Collection[PublicationName]) -> str:
     """Check the indexed journals again after obtaining the removal leases."""
     keys = tuple(folder_publication.verify_publication_name(name).key for name in names)

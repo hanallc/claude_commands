@@ -3544,6 +3544,9 @@ class _PublicationReservation(Protocol):
     def operation(self) -> UUID: ...
 
     @property
+    def purpose(self) -> str: ...
+
+    @property
     def protected_names(self) -> tuple[_PublicationName, ...]: ...
 
 
@@ -3560,6 +3563,7 @@ class _PublicationFiles(Protocol):
                             destination_is_managed: bool = True) -> _PublicationReservation: ...
     def pending_publication(self, purpose: str, names: tuple[_PublicationName, ...], /, *,
                             operation: UUID | None = None) -> _PublicationReservation | None: ...
+    def held_publications(self) -> tuple[_PublicationReservation, ...]: ...
     def settle_publication(self, reservation: _PublicationReservation, /) -> None: ...
     def publication_proof(self, operation: UUID, purpose: str, destination: _PublicationName,
                           names: tuple[_PublicationName, ...], /, *,
@@ -3679,6 +3683,20 @@ def _recover_committed_location(purpose: str, pending: _PublicationReservation |
         return result
 
 
+def _settle_finished_publications(files: _PublicationFiles, purpose: str) -> None:
+    """Remove the journals of interrupted changes that the staff authority finished. The same change resumes its own."""
+    others = [pending for pending in files.held_publications() if pending.purpose != purpose]
+    if not others:
+        return
+    record = authority_snapshot()
+    if record.completeness is StaffCompleteness.INCOMPLETE:
+        raise StaffUnreadable("the staff authority snapshot is incomplete")
+    for pending in others:
+        receipt = record.publication_receipts.get(pending.operation)
+        if receipt is not None and receipt.purpose == pending.purpose:
+            files.settle_publication(pending)
+
+
 def _cancel_publication(publication: StaffPublication) -> None:
     _staff_transaction(lambda rows, pending, cleanup, proofs: None, publication=publication,
                        publication_outcome=PublicationOutcome.CANCELLED, report_unchanged=False)
@@ -3741,6 +3759,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
         if names != _names_for_paths(files, paths):
             raise StaffRefused("the managed output changed during staff publication")
         destination_name, managed = _destination_name(files, destination.path)
+        _settle_finished_publications(files, purpose)
         operation = uuid4()
         reservation = files.reserve_publication(operation, purpose, names, destination_name,
                                                  destination_is_managed=managed)

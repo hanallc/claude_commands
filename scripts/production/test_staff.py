@@ -20,7 +20,7 @@ from collections import deque
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from contextvars import Context, ContextVar
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from multiprocessing.connection import Connection
@@ -2803,6 +2803,50 @@ class StaffTests(StaffCommandTestCase):
                 self.assertIsNotNone(row)
                 self.assertIn("remains unresolved", build_folders.publication_removal_use(names))
                 self.assertEqual(admit(), row)
+                self.assertEqual(build_folders.publication_removal_use(names), "")
+
+    def test_new_location_settles_only_the_finished_publications_of_other_changes(self) -> None:
+        machine = remote.local_machine()
+        store = cast(Callable[..., None], getattr(staff, "_store"))
+        cancel = cast(Callable[[staff.StaffPublication], None], getattr(staff, "_cancel_publication"))
+
+        for outcome in ("committed", "cancelled", "absent", "different"):
+            with self.subTest(outcome=outcome):
+                path = build_folders.build_root() / "project" / "unit" / outcome
+                names = build_folders.checkout_publication_names(path)
+
+                def lose_reply(*args: object, **kwargs: object) -> None:
+                    if outcome == "committed":
+                        store(*args, **kwargs)
+                    raise staff.StaffUnreadable("the owner reply was lost")
+
+                with (mock.patch.object(staff, "_store", side_effect=lose_reply),
+                      self.assertRaisesRegex(staff.StaffUnreadable, "the owner reply was lost")):
+                    _ = staff.create_session(f"first-{outcome}", fixture_runtime_id(f"first-{outcome}"),
+                                             staff.SessionLaunchFolder(machine, path), staff.SessionHome(self.root / "account"))
+                self.assertIn("remains unresolved", build_folders.publication_removal_use(names))
+                with build_folders.hold_publication_names(names):
+                    [pending] = build_folders.held_publications()
+                if outcome in ("cancelled", "different"):
+                    cancel(staff.StaffPublication(pending.operation, pending.purpose if outcome == "cancelled" else "other"))
+
+                def admit() -> staff.StaffRow:
+                    return staff.create_session(f"next-{outcome}", fixture_runtime_id(f"next-{outcome}"),
+                                                staff.SessionLaunchFolder(machine, path), staff.SessionHome(self.root / "account"))
+
+                if outcome in ("absent", "different"):
+                    with self.assertRaisesRegex(ValueError, "remains unresolved"):
+                        _ = admit()
+                    self.assertIn("remains unresolved", build_folders.publication_removal_use(names))
+                    continue
+                with ThreadPoolExecutor(1) as pool:
+                    free = copy_context()
+                    with build_folders.hold_publication_names(names):
+                        second = pool.submit(free.run, admit)
+                        with self.assertRaises(TimeoutError):
+                            _ = second.result(0.2)
+                        self.assertEqual(build_folders.held_publications(), (pending,))
+                    self.assertEqual(second.result(TEST_HANG_GUARD_SECS).name, f"next-{outcome}")
                 self.assertEqual(build_folders.publication_removal_use(names), "")
 
     def test_native_id_migration_refuses_location_bearing_additions(self) -> None:
