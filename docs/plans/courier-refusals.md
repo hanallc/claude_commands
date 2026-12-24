@@ -16,7 +16,7 @@ A Courier is the unit that delivers urgent mail for one family. `hermes` deliver
 
 Notes:
 
-- Refusals 3, 4 and 5 belong to the two new duties, so they come with the duties in phase 1. Nobody holds the duties yet. Refusals 1, 2, 6 and 7 come in phase 2.
+- iris agreed on December 24 that refusals 3, 4 and 5 come with the two new duties in phase 1. Nobody holds the duties yet. Refusals 1, 2, 6 and 7 stay off until nate approves them.
 - An exit of the whole tree above a Courier also stops at the Courier. The other members exit.
 - A pause works as today. The Courier stops its own work and still delivers urgent mail.
 - A retirement of a holder with no new holder is refused today for each duty. That does not change.

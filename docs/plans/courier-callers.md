@@ -84,7 +84,7 @@ Keep `session:<id>` where the exact conversation matters: `direct/claude_worker.
 2. Review delivery, run results and repeat keys stay with their present owners for the first release.
 3. `pending` gets no new command. The session start of a transferred recipient runs `cargo-courier wake --mailbox`, and the mail arrives as input.
 4. A session without a staff row uses its native ID and machine as its address. The rule texts change from `uds:` to “reply to the address in the `Reply to:` line”.
-5. `received` is open. iris decides with the number of calls.
+5. `received` stays in `send.py` with its present owner for the first release. The crate gets no new command for it now. Condition: `send.py received NAME HH:MM` also shows a message that went through the Rust route to a transferred recipient. The source is the record that `send.py` writes when it passes the mail, or a read of the mailbox. The unit `postmaster` selects one and tells iris the way and its cost before the first staff transfer. The exception ends when the Python route is removed.
 
 ## Group 1. Move first: 29 places
 
