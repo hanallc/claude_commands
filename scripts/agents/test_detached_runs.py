@@ -2891,7 +2891,7 @@ elif sys.argv[1] == 'over':
             self.assertEqual(worker_lifecycle.read_json_object(path).get("status"), "finished")
 
     def test_the_stop_of_a_command_that_is_gone_ends_at_once(self) -> None:
-        command = subprocess.Popen(["true"], start_new_session=True)
+        command = subprocess.Popen(["true"])
         identity = process_start.process_start(command.pid)
         self.assertEqual(command.wait(timeout=TEST_HANG_GUARD_SECS), 0)
         assert isinstance(identity, (process_start.Started, process_start.Zombie))
