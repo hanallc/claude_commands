@@ -103,7 +103,6 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str, ti
     """Only a List send supplies a limit when the caller omits one."""
     urgent = options[-1:] == ("--urgent",)
     arguments = options[:-1] if urgent else options
-    command = session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *arguments, urgent=urgent)
     limit = timeout
     if limit is None:
         remaining = operation_deadline.remaining()
@@ -112,8 +111,8 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str, ti
             remaining = min(remaining, settings.number("delivery_timeout") + settings.number("caller_margin_seconds"))
         limit = None if math.isinf(remaining) else remaining
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=limit,
-                                env=session_send.notice_environment())
+        result = session_send.send_words(message, "--to", recipient, "--from", sender, *arguments, urgent=urgent,
+                                         timeout=limit, environment=session_send.notice_environment())
     except subprocess.TimeoutExpired:
         if timeout is not None or not _list_send.get():
             raise

@@ -746,9 +746,7 @@ The page renders these controls with the following functions.
 Go reads the request token from `GET /console/tune`.
 `POST /console/tune` accepts the fields `page`, `key`, `value`, and `token`.
 The POST requires a same-origin Origin header and the current request token.
-A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
-The console saves a held request when the hold ends. Undo cancels it before the save.
-The console refuses a held request from any other page with HTTP 400.
+A setting save has no Undo. The console refuses a request to hold one with HTTP 400.
 The server checks the token before it stores a request that waits for an earlier save. Clear in For you and Kill use the same check.
 A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
@@ -1638,7 +1636,9 @@ A retry after the wait ends returns the existing item without sending another me
 
 Both `/new_item` and the New item window send the reply command to the owner through Review delivery.
 The CLI and browser return the public filing receipt. Keep the reply command in the owner session.
-Use the delivered `change_page.py answer-question` command for every New item type.
+Use the delivered `change_page.py answer-question` command for a Proposal, Investigation or Bug.
+A Question on the List has the `the_list.py answer` command, which needs no reply token.
+A `change_page.py answer-question` command with a token from an earlier message still saves the answer.
 
 Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
 Use the native item ID or the full submission key. The command sends to the current owner session.
@@ -2451,6 +2451,12 @@ The page then reads the current detail without `copy=1`. The `X-Detail-Revision`
 The server sends no kept detail that can miss a save of the user or a held Sequence unlink.
 Each sent detail has new form values, so saves from two devices never count as one save.
 A press on an old detail passes the same checks as a press on a current detail.
+The cursor stays in the words field and in the field of "Question to you" when the current detail arrives.
+The row and the linked card show the same words in "Question to you" while the user types.
+In the Sequence section, the shown detail stays while the cursor is in the add box or the custom wait, or while the "Starts" menu is open.
+The page shows the new detail as soon as the user finishes. This applies to an old detail, an open row and a linked card.
+A new Sequence section keeps the open add box with its words and its cursor, and the text of a refusal.
+A linked card that opens as a copy of the open row starts with a closed, empty add box.
 If no kept detail is available, the read follows the `202` rule below.
 A detail that takes more than one second writes one line to the server log, with its source: kept copy, kept records, disk or still reading.
 A read gets the kept page while these inputs stay the same.
@@ -2499,6 +2505,14 @@ A page load does not wait for a render that only brings news from the files.
   The old server holds the save lock and writes the page to a memory file. The memory file has no path on the disk.
   The first render of the new server replaces the page.
   The old server passes on no page if a save runs or if a save is newer than the page.
+- With this start page, the start jobs of the new server let the item reads of the user run first (`start_order.py`, List 5924).
+  - The jobs are the first Review build, the first Studio render and the check of the List index. They run in this order, one at a time.
+  - They wait until no item read runs and 2 seconds passed without one. They run 15 seconds after the start at the latest.
+  - A Review visit starts the Review build at once. A save starts the Review build and the Studio render at once.
+    A Studio load that needs a new page starts the Studio render at once.
+  - The refresh of an open tab waits with the first Studio render, because the tab shows the page before the restart.
+  - A stop of the server ends each wait, and the job does not run.
+  - Without a start page from the server before the restart, no job waits. The recovery of open sends never waits.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
@@ -3825,7 +3839,7 @@ After a lost Park or Close response, the List reads the current item before it r
 It checks the receipt for the exact request, including a Close that saved without a notice.
 Changed feedback uses the fresh signed request from the page.
 Each new send adds a random part to the signed request ID, also the first send. A second send from the same page text thus has its own ID.
-If the server refuses an ID because a different send used it, the page sends the words one time again with a new ID.
+If the server refuses an ID because a different send used it, the page shows the reason and keeps the words. The next press uses a new ID.
 A successful send clears the saved request ID and only the text that the user sent.
 The page checks the current text even when the user edits the words and then restores them.
 A complete read keeps the names of all missing recipients, including those for notices without words.
@@ -5732,7 +5746,7 @@ The server returns 403 when the host or origin check fails.
 
 The Builds Kill action uses `GET /console/build-kill` for current handles and stop results.
 `POST /console/build-kill` requires the matching Origin and request token.
-The server limits the form to `kill.request_bytes`, initially 4096 bytes.
+The form has the same size limit as each other save: the size of the largest New item.
 Both requests require the Tailscale login in `operator_login`.
 The default admits the user ID that owns the untagged local Tailscale node.
 The server checks the socket peer with Tailscale WhoIs.
@@ -5752,7 +5766,7 @@ After restart, the server restores saved results and resumes pending actions.
 The server retries pending actions in its existing maintenance cycle.
 The Builds page reads these results at `page_refresh_seconds` intervals through its existing refresh cycle.
 
-- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. A background worker then repairs the List index. The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
+- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index; after a code restart it runs last of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
@@ -5766,6 +5780,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   When no attempt is live, an exception leaves the serve loop and the listening socket stays open.
   The server prints `review-links: code changed: <path>` and calls `os.execve(sys.executable, sys.orig_argv, …)`.
   It passes the listening socket's descriptor in `REVIEW_LINKS_LISTEN_FD`.
+  It passes the time of the exec in `REVIEW_LINKS_EXEC_NS`.
   It passes the descriptor of the kept Studio page in `REVIEW_LINKS_STUDIO_PAGE_FD`. If the replacement fails, it closes that memory file and releases the save lock.
   The new process keeps the pid, arguments and environment.
   It takes that socket when the socket listens on the same address and port, and binds a new one otherwise.
@@ -6071,6 +6086,7 @@ Undo returns to a skipped question if the user stays at the next question.
 The page tracks the request from the first POST until the server confirms the result or Undo.
 The action POST uses `keepalive` for bodies of 64 KiB or less. Larger bodies use a regular POST.
 After a failed `keepalive` POST, the page retries without `keepalive` with the same request ID.
+The first `keepalive` POST can end after its page closes.
 When the console page or the card frame closes, the page removes the toast and posts `/send-hold/<id>/send`.
 The server sends the request at once. If the release arrives first, the server records it until the POST arrives.
 A failed Undo leaves release on close active.
@@ -6096,8 +6112,16 @@ The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
+While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
 The browser removes the entry after Undo or after confirmation and any picture uploads.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
+The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
+Cancel, Escape and "Close without saving" do nothing during the wait.
+After a refusal, the box is open again with the same words.
+After a lost connection, the outbox sends the same request again with the same request ID.
+The box stays closed until the server replies, and the outage page names the press.
+The wanted vCPU amounts do not use the outbox. After a lost connection, their fields open at once with the same amounts.
+A refused Kill keeps its words. The next Kill dialog of that run shows them.
 A 202 or a server error keeps the entry. Only a marked result ends a result read.
 The page receives the final reply while the outbox confirms it in the background.
 Confirmation ends on success or a 404 with a hold outcome.
@@ -6160,10 +6184,13 @@ After confirmation of an applied result, a read returns 404 and a repeated POST 
 Another tab uses the stored reply or reports success without details. It does not send the action again.
 After `save.result_keep_days` (30 days), the sweep replaces an unread applied result with a confirmation mark. It removes a refusal after two such periods.
 The sweep removes a confirmation mark or an Undo mark after 30 days from its creation.
+The sweep keeps each file that the server cannot read.
 
 ### Pictures after the words
 
 The browser sends the picture count in `X-Save-Pictures` with the words.
+A picture that the server refuses stays in the browser. The outbox sends it again. A later save does not wait for it.
+These tries use the same waits as the words and have no limit. The page shows no notice, and the server sends no alert.
 The server files the words and starts delivery before any picture arrives.
 The hold keeps the count, destination and results by picture number after the browser confirms the words.
 The same sweep removes missing picture entries and completed receipts with the hold.
@@ -6379,7 +6406,7 @@ journalctl --user -u review-links -n 30
 systemctl --user restart review-links
 ```
 
-The journal shows the start line `review-links: serving <root> on <address>:8765` and one access line per request. It shows a `review-links sweep:` line for each entry that the sweep skips on an error, and a `review-links: tailscale address ...` line before each exit on an address loss.
+The journal shows the line `review-links: serving <root> on <address>:8765`, then the `review-links start:` line with the start times, and one access line per request. It shows a `review-links sweep:` line for each entry that the sweep skips on an error, and a `review-links: tailscale address ...` line before each exit on an address loss.
 
 Mac (from natedev, put each command in `ssh mac '...'`; the single quotes make `$(id -u)` run on the Mac):
 
@@ -6745,7 +6772,8 @@ A slow server or a short restart can thus finish without an outage page.
 
 The page shows the outage time and tells the user that builds repairs the console.
 It adds `console_down.ask_minutes` (15 minutes) to the outage time to show when to ask builds in Herdr.
-If the browser has a stored press, the page shows its button, item, time and whether it includes words.
+The page shows the button, item and time of the last press without a final reply, and whether it includes words.
+The last press comes from the browser store. A press that the browser cannot store comes from the open page, and a reload loses it.
 The browser checks health every `frame_retry_seconds` (2 seconds) during the outage.
 After HTTP 200, it sends the stored entries and restores the page with its boxes and scroll position.
 

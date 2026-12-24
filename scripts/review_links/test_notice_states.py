@@ -12,15 +12,37 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qsl, urlencode
 from uuid import uuid4
 
 from scripts.lib import conf
-from scripts.message import review_hold, send, send_result, test_send_batches
+from scripts.message import review_hold, send, send_result, session_send, test_send_batches
 from scripts.message.send_test_support import write_send_config
 from scripts.production import list_records, staff, the_list, unrouted_alert
 from scripts.production.staff_test_support import duty_holder_fixture
-from scripts.review_links import change_page, list_page, notice_alerts, serve
+from scripts.review_links import change_page, list_page, new_item_dialog, notice_alerts, serve
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, setUpModule as setUpModule
+
+
+LONG_WORDS_SENDER = """import json
+import os
+import sys
+
+sys.path.insert(0, {source!r})
+_ = os.environ.pop("TEST_SENDER_GUARD", None)
+from scripts.message import send
+
+
+def accept(options):
+    words = send.body_text(options)
+    with open({sent!r}, "a") as stream:
+        print(json.dumps(dict(to=options.to, size=len(words), end=words.rstrip()[-20:])), file=stream)
+    return send.Result("sent", "The fixture has the words.")
+
+
+send.send = accept
+raise SystemExit(send.main(sys.argv[1:]))
+"""
 
 
 class NoticeStates(ReviewLinksServerFixture):
@@ -125,11 +147,11 @@ class NoticeStates(ReviewLinksServerFixture):
 
     @staticmethod
     def go_bridge(key: str, person: str) -> Mock:
-        def bridge(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        def bridge(command: list[str], *, input: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
             if key not in command or person not in command:
                 return subprocess.CompletedProcess(command, 0, "SENT: ok", "")
             with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
-                code = send.main(command[2:])
+                code = send.main([*command[2:], "--text", input])
             return subprocess.CompletedProcess(command, code, output.getvalue(), errors.getvalue())
 
         return Mock(run=Mock(side_effect=bridge), TimeoutExpired=subprocess.TimeoutExpired)
@@ -137,7 +159,7 @@ class NoticeStates(ReviewLinksServerFixture):
     def test_worker_copy_count_continues_in_the_next_queue_row(self) -> None:
         _, worker, key, go_id = self.worker_go()
         with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
-              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(session_send, "subprocess", self.go_bridge(key, worker.id)),
               patch.object(send, "resolve_recipient", return_value=send.PaneWorkerRecipient(worker)),
               patch.object(send, "deliver_worker_text", return_value=send.WorkerMessageUnconfirmed("pending", "No receipt.")) as copies,
               patch.object(send, "send_director_handoff", return_value=send.DirectorHandoff.ACCEPTED) as parent,
@@ -162,7 +184,7 @@ class NoticeStates(ReviewLinksServerFixture):
     def test_a_new_worker_session_starts_the_copy_count_again(self) -> None:
         fixture, worker, key, go_id = self.worker_go()
         with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
-              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(session_send, "subprocess", self.go_bridge(key, worker.id)),
               patch.object(send, "resolve_recipient") as route,
               patch.object(send, "deliver_worker_text", return_value=send.WorkerMessageUnconfirmed("pending", "No receipt.")) as copies,
               patch.object(send, "send_director_handoff", side_effect=self.accept_alert()) as parent,
@@ -184,7 +206,7 @@ class NoticeStates(ReviewLinksServerFixture):
     def test_each_worker_session_gets_at_most_three_copies(self) -> None:
         fixture, worker, key, go_id = self.worker_go()
         with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
-              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(session_send, "subprocess", self.go_bridge(key, worker.id)),
               patch.object(send, "resolve_recipient") as route,
               patch.object(send, "deliver_worker_text", return_value=send.WorkerMessageUnconfirmed("pending", "No receipt.")) as copies,
               patch.object(send, "send_director_handoff", side_effect=self.accept_alert()) as parent):
@@ -240,7 +262,7 @@ class NoticeStates(ReviewLinksServerFixture):
         _, worker, key, go_id = self.worker_go()
         record = notice_alerts.group_path(key, worker.id)
         with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
-              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(session_send, "subprocess", self.go_bridge(key, worker.id)),
               patch.object(send, "resolve_recipient", return_value=send.PaneWorkerRecipient(worker)),
               patch.object(send, "deliver_worker_text", return_value=send.WorkerMessageUnconfirmed("pending", "No receipt.")),
               patch.object(send, "send_director_handoff", side_effect=self.accept_alert()) as parent,
@@ -273,7 +295,7 @@ class NoticeStates(ReviewLinksServerFixture):
     def test_the_deadline_sends_the_holder_alert_that_failed(self) -> None:
         _, worker, key, go_id = self.worker_go()
         with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
-              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(session_send, "subprocess", self.go_bridge(key, worker.id)),
               patch.object(send, "resolve_recipient", return_value=send.PaneWorkerRecipient(worker)),
               patch.object(send, "deliver_worker_text", return_value=send.Result("retry", "The pane is closed.")),
               patch.object(send, "keep_for_reader", return_value=send.Result("failed", "No reader.")),
@@ -290,7 +312,7 @@ class NoticeStates(ReviewLinksServerFixture):
         fixture, worker, key, go_id = self.worker_go()
         mailbox = send.queue_path(send.staff_queue_key(worker.id))
         with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
-              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(session_send, "subprocess", self.go_bridge(key, worker.id)),
               patch.object(send, "resolve_recipient", return_value=send.PaneWorkerRecipient(worker)),
               patch.object(send, "deliver_worker_text", return_value=send.Result("retry", "The pane is closed.")),
               patch.object(send, "send_director_handoff", return_value=send.DirectorHandoff.ACCEPTED) as parent,
@@ -317,6 +339,36 @@ class NoticeStates(ReviewLinksServerFixture):
         logs = [cast(dict[str, str], json.loads(line)) for line in (fixture.root / "log.jsonl").read_text().splitlines()]
         self.assertEqual({row["outcome"] for row in logs if row["key"] == key} - {"skipped", "retry"}, {"kept"})
 
+    def test_long_words_start_the_real_sender_command(self) -> None:
+        """One command argument cannot hold 128 KiB. The real sender command reads the words; nothing is delivered."""
+        from scripts.alerts import switch
+        from scripts.build_queue import kill_action
+
+        keeper, owner, item, _, body = self.go_fixture()
+        _ = write_send_config(conf.path("send"), "")
+        sent = self.root / "sent.jsonl"
+        sender = self.root / "sender.py"
+        _ = sender.write_text(LONG_WORDS_SENDER.format(source=str(Path(send.__file__).resolve().parents[2]), sent=str(sent)))
+        limit = new_item_dialog.read_new_item_limits().body_read_bytes
+        with patch.object(session_send, "SEND_SCRIPT", sender), patch.object(switch, "allowed", return_value=True):
+            tell = uuid4().hex
+            _ = the_list.save_feedback(keeper.id, item.id, list_records.PageFeedback(
+                tell, "w" * 200_000 + "tell", recipient=owner.id, typed_words=True))
+            list_page.deliver(list_page.ListFeedbackDelivery(keeper.id, item.id, tell))
+            go = dict(parse_qsl(body), words="w" * 200_000 + "go")
+            go_id, _ = list_page.save_go(self.root, self.root, urlencode(go), "192.0.2.2")
+            _ = list_page.deliver_go(self.root, go_id)
+            action = Mock(spec=kill_action.SavedKillAction, id=uuid4().hex, recipient=owner.id, message="w" * 200_000 + "kill")
+            self.assertIs(kill_action.deliver(action), kill_action.DeliveryState.SENT)
+            _ = the_list._send_assignment_notice(owner, "w" * 200_000 + "assignment")  # pyright: ignore[reportPrivateUsage]
+            outcome, error = unrouted_alert.message_outcome(f"staff:{owner.id}", "nate", "w" * limit + "limit")
+        assert isinstance(outcome, send_result.ConfirmedSendOutcome), error
+        self.assertEqual(outcome.header.outcome, "sent")
+        rows = [cast(dict[str, object], json.loads(line)) for line in sent.read_text().splitlines()]
+        ends = [end for end in ("tell", "go", "kill", "assignment", "limit")
+                if any(cast(int, row["size"]) >= 200_000 and str(row["end"]).endswith(end) for row in rows)]
+        self.assertEqual(ends, ["tell", "go", "kill", "assignment", "limit"], rows)
+
     def test_worker_deadlines(self) -> None:
         from scripts.alerts import switch
         from scripts.build_queue import kill_action
@@ -334,10 +386,10 @@ class NoticeStates(ReviewLinksServerFixture):
                   patch.object(send, "now", return_value=send.now()) as clock):
                 wire = self.go_bridge(key, person)
                 if kind == "Kill":
-                    with patch.object(switch, "allowed", return_value=True), patch.object(kill_action, "subprocess", wire):
+                    with patch.object(switch, "allowed", return_value=True), patch.object(session_send, "subprocess", wire):
                         _ = kill_action.deliver(action)
                 else:
-                    with patch.object(unrouted_alert, "subprocess", wire):
+                    with patch.object(session_send, "subprocess", wire):
                         _ = list_page.deliver_go(self.root, go_id)
                 entry, = send.read_queue(send.queue_path(address))
                 self.assertEqual(entry["reason"], send.WORKER_UNCONFIRMED)
@@ -428,14 +480,14 @@ class NoticeStates(ReviewLinksServerFixture):
             missing = kind == "D" or place == "B3-stop" or action.endswith("fail")
             self.assertEqual(saved.failed_recipients, (owner.id,) if missing else ())
 
-        def bridge(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        def bridge(command: list[str], *, input: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
             if stop and key in command:
                 raise subprocess.TimeoutExpired(command, 55)
             if refuse and key in command:
                 command = [*command, "--unknown-option"]
             with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
                 try:
-                    code = send.main(command[2:])
+                    code = send.main([*command[2:], "--text", input])
                 except SystemExit as error:
                     self.assertEqual(error.code, 2)
                     code = 2
@@ -447,7 +499,7 @@ class NoticeStates(ReviewLinksServerFixture):
             self.assertEqual(send.review_copies(key, owner.id), copies)
             self.assertEqual(len(fixture.relayed), alerts, responses)
 
-        with (patch.object(unrouted_alert, "subprocess", Mock(run=bridge, TimeoutExpired=subprocess.TimeoutExpired)),
+        with (patch.object(session_send, "subprocess", Mock(run=bridge, TimeoutExpired=subprocess.TimeoutExpired)),
               patch.object(send, "now", return_value=at) as clock,
               patch.object(review_hold, "time", side_effect=lambda: send.now().timestamp())):
             if kind == "reserved" or kind == "lost" and action:

@@ -3146,14 +3146,39 @@ def read_attached_page_screenshot(target: ScopedSubmissionKey, request: new_item
     return new_item_dialog.PageScreenshot(image, new_item_dialog.PageViewport(request.width, request.height, request.dark))
 
 
-def current_reply_proof(key: str) -> reply_tokens.ReplyTokenProof:
-    """Find the current native note and get its proof for a saved delivery."""
+def _located_reply(key: str) -> LocatedSubmission:
+    """Find the current native note for a saved delivery."""
     scoped = read_submission_key(key)
     address = _request_address(scoped.kind, scoped.recipient_id, scoped.request_id)
     located = locate_native_submission(address, _request_hint(address))
     if not isinstance(located, LocatedSubmission) or located.destination.id != scoped.item_id:
         raise reply_tokens.UnavailableReplyToken("Cannot find the note for this reply token.")
-    proof = located.details.reply_proof
+    return located
+
+
+@dataclass(frozen=True)
+class QuestionReply:
+    """The first agent that can answer a New item question, and its answer command. It has no reply code."""
+    receiver: staff.StaffId
+    command: str
+
+
+def list_question_reply(key: str) -> QuestionReply | None:
+    """Return the reply of a question that waits on the List. Each other item type keeps its reply code."""
+    if read_submission_key(key).kind is not SubmissionKind.QUESTION:
+        return None
+    path = _located_reply(key).destination.path
+    if not update_registration.list_question_path(path):
+        return None
+    newest_reply = cast(Callable[[Path], tuple[staff.StaffId, str] | None],
+                        import_module("scripts.production.the_list").newest_question_reply)
+    found = newest_reply(path)
+    return QuestionReply(*found) if found is not None else None
+
+
+def current_reply_proof(key: str) -> reply_tokens.ReplyTokenProof:
+    """Get the proof of the current native note."""
+    proof = _located_reply(key).details.reply_proof
     if not isinstance(proof, reply_tokens.ReplyTokenProof):
         raise reply_tokens.UnavailableReplyToken("The item has no proof for delivery.")
     return proof

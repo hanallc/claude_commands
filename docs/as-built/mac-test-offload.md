@@ -354,8 +354,9 @@ It releases the lock when no live claim remains.
   The original boot and unavailable boot evidence use the existing release rules.
 - A claim without a saved root or identity uses the Mac idle rule.
   An identity mismatch also uses the idle rule.
-  A complete zero count with a missing fence uses the idle rule.
-  When the owner ended and the fence stays missing for `kept_run_cleanup_minutes` (30), the watcher releases the claim also while the Mac is active (L3119).
+  A complete zero count with a missing fence releases the claim at once, also while other runs use the Mac.
+  The owner ended and a start without its fence exits, so no build of the claim can come.
+  The rule is the same for each Mac.
   A held fence, a nonzero count, or a failed or partial check keeps the claim.
 - `MacActive` clears `idle_since`. The first `MacIdle` records `idle_since`.
   The idle rule permits release after `claim_idle_minutes` (15) minutes with no Mac activity.

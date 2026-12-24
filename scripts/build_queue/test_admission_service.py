@@ -6309,6 +6309,72 @@ class PassReadTests(unittest.TestCase):
 
 
 class ReplyPublicationTests(unittest.TestCase):
+    def view(self, fixture: AdmissionFixture) -> tuple[wire.ViewReply, records.LocalAdmissionOccupancy]:
+        reply, = fixture.server.handle_request(wire.ViewRequest())
+        assert isinstance(reply, wire.ViewReply)
+        occupancy = reply.reading.explanation.local_occupancy
+        assert occupancy is not None
+        return reply, occupancy
+
+    def test_a_view_keeps_its_reservations_after_a_release_and_a_replacement(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=2\n")
+            released = only_admitted(fixture.server.handle_request(fixture.request(need=0, step="gate")))
+            fixture.allow_next_start()
+            retained = only_admitted(fixture.server.handle_request(fixture.request(need=0, step="gate")))
+            granted_reply, _ = self.view(fixture)
+            self.assertNotIn(retained.reservation, [row.get("reservation_id")
+                             for row in granted_reply.reading.explanation.decided_from.reservations])
+            third = fixture.request(need=0, step="gate")
+            wait, = fixture.server.handle_request(third)
+            self.assertIsInstance(wait, wire.Wait)
+            _, before = self.view(fixture)
+            fixture.release(released)
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            _, after = self.view(fixture)
+            replacement = fixture.server.reservations[third.episode].reservation_id
+            for occupancy, expected in ((before, released.reservation), (after, replacement)):
+                self.assertEqual({row.get("reservation_id") for row in occupancy.reservations},
+                                 {expected, retained.reservation})
+
+    def test_a_view_after_the_last_release_has_no_waiter_and_no_reservation(self) -> None:
+        with AdmissionFixture() as fixture:
+            grant = only_admitted(fixture.server.handle_request(fixture.request(need=0, step="gate")))
+            before, _ = self.view(fixture)
+            fixture.release(grant)
+            self.assertEqual(fixture.server.handle_request(wire.ViewRequest()), [before])
+            _ = fixture.run_pass()
+            reply, occupancy = self.view(fixture)
+            self.assertIsInstance(reply.reading.explanation.head, records.NoWaiter)
+            self.assertEqual(reply.reading.explanation.decided_from.reservations, ())
+            self.assertEqual(occupancy.reservations, ())
+
+    def test_a_new_grant_keeps_the_build_run_of_its_waiter_after_reparenting(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=1\n")
+            run = fixture.run_owner()
+            _ = (fixture.proc.path / str(run.pid) / "environ").write_bytes(
+                f"BUILDLOG_RUN={run.pid}:{run.start_time}\0".encode())
+            first = fixture.request(need=0, step="gate")
+            write_process(fixture.proc.path, first.owner.pid, parent=run.pid, start=first.owner.start_time)
+            _ = only_admitted(fixture.server.handle_request(first))
+            fixture.allow_next_start()
+            fixture.hold_starts()
+            second = fixture.request(need=0, step="test-affected")
+            write_process(fixture.proc.path, second.owner.pid, parent=run.pid, start=second.owner.start_time)
+            wait, = fixture.server.handle_request(second)
+            self.assertIsInstance(wait, wire.Wait)
+            write_process(fixture.proc.path, second.owner.pid, start=second.owner.start_time)
+            fixture.free(60 * GIB)
+            _ = fixture.run_pass()
+            self.assertIn(second.episode, fixture.server.reservations)
+            _, occupancy = self.view(fixture)
+            row = next(row for row in occupancy.reservations if row["pid"] == second.owner.pid)
+            build_run = row.get("build_run")
+            assert isinstance(build_run, LiveBuildRun)
+            self.assertEqual((build_run.pid, build_run.start_time), (run.pid, run.start_time))
+
     def test_a_move_publishes_order_at_once_and_updates_reasons_on_the_next_pass(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.configure(waiting_pass_seconds=30, min_pass_gap_seconds=1)
@@ -16237,6 +16303,10 @@ class VerifyRunSlotTests(unittest.TestCase):
             step, = view.reading.view.waiting
             self.assertEqual(step.pid, peer.owner.pid)
             self.assertIn(text, memory_feed.wait_why(step.reason))
+
+    def test_a_step_on_a_lane_of_zero_names_the_closed_lane(self) -> None:
+        self.assertEqual(records.run_limit_text(records.RunLimitWait(0, 0, "bevy_brp", "natedev")),
+                         "the bevy_brp lane on natedev is 0")
 
     def test_returned_local_grant_releases_only_an_unused_run_slot(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate

@@ -947,7 +947,7 @@ function updateItemDetail(item,update){
  if(at>=0 && !field.isConnected){
   const next=detail.querySelectorAll(selector)[at];
   (next ?? detailFocus()).focus({preventScroll:true});
-  if(typeof start==='number' && next?.setSelectionRange) next.setSelectionRange(start,end,direction);
+  if(typeof start==='number' && typeof next?.selectionStart==='number') next.setSelectionRange(start,end,direction);
  }
 }
 function drawDetailStatus(){

@@ -2316,6 +2316,28 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertNotIn(earlier.id, current.conversation.replies())
         self.assertEqual((reply.reply_to, reply.words), (prompt.id, "Two minutes."))
 
+    def test_the_list_answer_command_replies_to_a_question_on_a_staff_question(self) -> None:
+        """List 5816: nate asks about a question of staff. The List command answers him with the ID in the order."""
+        saved = self.registered_staff_question()
+        asked = review_actions.list_question_action(saved, "question", "What is the cost?",
+            change_page.DeliveryStatus(self.review), OWNER.id, request="review-ask", verify_revision=lambda: None)
+        assert asked is not None
+        send = asked[0]
+        if isinstance(send, change_page.PageQuestionSend) and isinstance(send.job, change_page.QuestionJob):
+            send.job.release()
+        item, = the_list.records(KEEPER.id)
+        question, = item.questions
+        self.assertEqual(the_list.waiting_native_questions(item), ())
+        with (patch.object(staff, "caller_identity", return_value=OWNER.current_session), accepting_console_text(),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(the_list.main(["answer", item.id, "--question", question.question_id,
+                                            "--text", "It costs nothing."]), 0, errors.getvalue())
+        current = list_records.load(KEEPER.id, item.id)
+        assert current.conversation is not None
+        _, prompt, reply = current.conversation.messages
+        self.assertEqual((prompt.words, reply.reply_to, reply.words), ("What is the cost?", prompt.id, "It costs nothing."))
+        self.assertEqual(the_list.open_question_ids(current), set())
+
     def test_keyed_staff_ask_retry_files_the_existing_question(self) -> None:
         request = reply_proofs.StaffQuestionRequestKey("the-same-request")
         key = self.native("keyed", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",

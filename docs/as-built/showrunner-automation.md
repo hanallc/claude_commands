@@ -943,7 +943,8 @@ Supply a new start if the pending start is in the past.
 Use scoped `update --state Working --eta <date>`, `park`, or `close` to remove a repeat schedule.
 A manual state change, including reopening, settles all runs awaiting confirmation in one save.
 The same save clears their deadlines.
-Runs awaiting the owner instruction keep their delivery state.
+Runs awaiting the owner instruction keep their delivery state. A close also settles a run whose instruction the List sends at that time.
+A close does not stop the instruction of a saved run whose send did not start. The next check sends it, and the run then awaits its confirmation.
 The next run stays scheduled.
 The record keeps its earlier log entries when the schedule changes or ends.
 A producer can change its own schedules. The List producer can change all schedules.
@@ -975,13 +976,17 @@ If a file cannot open, the notice stays ready for the next check.
 The List calls the sender after it saves the notice as sending.
 If the deadline prevents the sender from starting, the List restores the notice to ready.
 If the List cannot confirm acceptance, it records one uncertainty entry.
+If another process has the List when the result is due, the next check finds the notice as sending.
+That check saves an owner instruction as held if the sender's records say that the copy waits or are unreadable. Otherwise it records the uncertainty.
 The List calls `send.py` at most once per notice, except for a held instruction.
 The sender can hold an instruction, for example while its owner is paused or offline.
 The List then saves the notice as held. The sender keeps one copy.
 At each check, the List reads the sender's delivery records. While they show that the copy still waits, the List starts no `send.py`.
-When the copy no longer waits, or the record is gone, the List starts `send.py` once with the same key.
+When the copy no longer waits, or the record is gone, the List starts `send.py` with the same key.
 If the sender answers that it holds the instruction again, the notice stays held and the same rule applies.
-If that call fails, the List marks the delivery uncertain.
+If that call fails and the records on natedev name only a direct send to the owner, the List marks the delivery uncertain.
+If they name none, or the copy entered the queue to the Mac, the notice stays held and the next check calls again.
+The other notices of the item go before such a call.
 If the List cannot read the sender's records, each held instruction stays held and the check prints one line.
 An arrival, a confirmation with the run key, a closed item or a change by hand ends the hold.
 With 10 held instructions, one check reads the records once: 0.23 s of CPU on natedev, plus about 0.45 s to load `send.py`.
@@ -989,7 +994,7 @@ The sender on natedev has no record of a copy that waits on the Mac, so such an 
 A List version from before this rule cannot read an item with the word "held" in its `run_deliveries` field.
 Before you go back to such a version, confirm each such run with `the_list.py confirm --id L<n> --run <run ID>`, or wait until its confirmation time ends.
 A finished run leaves that field.
-If the instruction is still held after `confirm_wait_minutes`, the producer gets one message that says so.
+If the instruction is still held after `confirm_wait_minutes`, the producer gets one message that says so. A producer who is the owner gets none.
 The List starts runs due within two upkeep intervals in order of their saved start times.
 It keeps the latest due run even after an outage.
 The same save records the other runs older than two intervals as missed.
@@ -1000,7 +1005,7 @@ The owner saved for that run or the List producer can confirm.
 On the Mac, the command forwards the confirmation to natedev.
 The confirmation time starts when the sender delivers the owner's instruction or the List marks its delivery uncertain.
 For a held instruction, it starts at the first check after the arrival.
-A confirmation with the run key of a held instruction is accepted, because only the instruction gives the key.
+A confirmation with the run key is accepted while the instruction is held or the sender still runs, because only the instruction gives the key.
 If the confirmation time passes, the List sends one message to the producer and logs "No confirmation" on the item.
 It sends no phone text to nate.
 A run saved before this change can still hold a phone notice; the List never sends it.
@@ -1880,6 +1885,8 @@ It checks the screen for a permission prompt and uses the same notice delay and 
 For a child showrunner, it sends the prompt notice to the parent and assigns the RCA case to the parent production.
 For a top-level showrunner, it skips the parent notice and opens the RCA case for its own production after the phone alert.
 The phone alert names the blocked showrunner.
+A prompt notice shows the waiting command up to its first secret value.
+For a `REPL` or `Poll` call, the command comes from the screen. If the screen shows none, the notice shows the script description.
 Showrunner RCA cases group by staff ID and commands.
 New prompt alerts use a key that includes the staff ID and host name.
 The watcher sends and retires an older prompt's alert under its saved key.

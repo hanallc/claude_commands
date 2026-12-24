@@ -42,7 +42,7 @@ durable before dispatch. The verbs:
 | Unbound checkpoint release | `phase_reservation.py release` calls `cargo-berth release` under the phase's work name. If `Active` names the requested reservation and the open instance's checkpoint event names `HEAD`, the wrapper writes Pending first. A failed release keeps Pending for the next invocation. The wrapper returns the exit code of Berth: 0 = the reservation has ended, 8 = it stays open for the merge, 9 = it stays open because Berth cannot judge it. A cargo-berth before output contract 7 gives 0 for all three. |
 | Missing checkout | For an `Active` record, read the lifecycle from a surviving checkout. For `outstanding` or `released_after_checkpoint`, run the printed `committed` and `clear --released` commands with the protected tip. For `released_without_checkpoint`, run `clear`. For `active`, tell your showrunner and run the orphan retirement command only on its word. Then run `clear`. |
 | Held reservation released at ticket merge | `style_ledger.py ticket merge` runs `phase_reservation.py release-held --session-dir <run> --phase <id> --ticket <ticket> --merged <style branch tip>`: it releases an `active` reservation from the recorded worktree at the checkpoint, confirms on the board a release whose protected tip is the checkpoint, or a later commit that descends from it and that the merged commit contains, and clears the record as `clear --released` does; a record not held for that ticket is a no-op, and a moved worktree or an unconfirmed release exits 2 and keeps it |
-| Reservation ended, commit on the target | `phase_reservation.py clear --session-dir "${SESSION_DIR}" --phase <id> --repo <checkout>` closes the record without `--released`. Berth must show that the reservation ended, or the board of the phase's own repository must not know it. Git must show the recorded commit on `origin/<target>`, or on the local target and the default branch of `origin` together. A repository with no remote needs only the local target. The reservation names the target, else the merge branch of the production. For an `Active` record, the commit comes from the phase history. Without both proofs, the record stays and the refusal gives the reason. If the commit is merged, run `git fetch origin` and repeat. The removal of a checkout uses the same rule. |
+| Reservation ended, commit on the target | `phase_reservation.py clear --session-dir "${SESSION_DIR}" --phase <id> --repo <checkout>` closes the record without `--released`. Berth must show that the reservation ended, or the board of the phase's own repository must not know it. Git must show the recorded commit on `origin/<target>`, or on the local target and the default branch of `origin` together. A repository with no remote needs only the local target. The reservation names the target, else the merge branch of the production. For an `Active` record, the commit comes from the phase history. An `Active` record needs no proof on the target in three cases. Berth reports `released_without_checkpoint`. Berth reports a release with proved integration. A merge receipt of the phase confirms the release of its checkpoint. In all other cases, the record stays if one proof is missing, and the refusal gives the reason. If the commit is merged, run `git fetch origin` and repeat. |
 | Pending release confirmed | `phase_reservation.py clear --session-dir "${SESSION_DIR}" --phase <id> --released <checkpoint commit>` leaves `reservation_released` with the commit; the phase leaves edit attribution while its plan review finishes. |
 | Inactive state at phase end | `progress_history.py finish-phase --status completed` |
 | A finished phase reopened | `progress_history.py start-phase` on that phase id restores its enrolled state from the board answer that `enroll` kept |
@@ -206,7 +206,7 @@ Do not dispatch until this contract reaches one of its four persisted states.
    A stop only for an overlap with another holder is a notice, and the worker continues.
    The hook reads the causes in `berth.stop_causes`. For an older cargo-berth without that field, it reads the text.
    The notice has the report of cargo-berth first, then the result of a new check of each changed path.
-   A refusal in that check stops the turn. A stop with a cause that the hook does not know also stops it.
+   A refusal in that check stops the turn, except for a free path beside an overlap. A stop with a cause that the hook does not know also stops it.
    When cargo-berth has nothing to report, the hook claims nothing for a read.
    A newer cargo-berth then sets `berth.stop` to false with no message. An older one exits 0 and prints nothing.
    It still applies the refusals of `check_edit` that need no claim to each new changed path.
@@ -231,12 +231,17 @@ Do not dispatch until this contract reaches one of its four persisted states.
    When the board is not readable, each new changed path goes to `cargo-berth check`.
    When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
    A refusal of that check stops the turn. An overlap is a notice here too.
+   When `cargo-berth check` refuses a group of paths for an overlap, its free paths get one more check, which claims them.
+   When that check is not clear, the notice names these paths and the reason, and the turn continues.
    Both berth hooks set `CARGO_BERTH_NO_REMOTE_READ=1` for each cargo-berth command that they start, so none makes a network read. Set it nowhere else: the merge and a release by hand need that read.
    Codex ends each berth hook after 30 seconds. The edit hook ends its steps after 25 seconds and refuses the edit.
    For a Claude edit, the edit hook has 90 seconds.
    Wait one minute, then make the same edit again. The same edit records a claim that the limit left unrecorded.
    The shell hook also ends its steps after 25 seconds and tells the worker.
    The next shell command does the check again. After a fault in its check, the hook does the same and names the fault.
+   For this, the hook clears its record of the checked paths. This clear has a limit of 2 seconds.
+   When this clear does not end or fails, the text says that the next command can skip a file.
+   A failed write of the record after the check gives the same text.
    The worker gets the answer of cargo-berth in each case, and a stop stays a stop.
    At this limit, cargo-berth can hold a claim that the run state does not record.
    That claim is valid. The next check that asks cargo-berth finds it under the work name, records it and makes no second claim.
@@ -249,5 +254,5 @@ Do not dispatch until this contract reaches one of its four persisted states.
 6. Run a probe of phase or berth state only with
    `~/.claude/scripts/lib/py ~/.claude/scripts/direct/closed_copy.py --session-dir <run> --repo <repo> -- <program>`.
    The probe reads the real paths. Its writes end with it and change no live run.
-   `phase_reservation.py` from a worktree refuses a live run folder outside the closed copy. The refusal gives the correct command.
+   `phase_reservation.py` from a worktree refuses a live run folder and its phase folders outside the closed copy. The refusal gives the correct command.
 </CoordinatePhaseReservation>

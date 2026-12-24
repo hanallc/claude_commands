@@ -1,7 +1,8 @@
-"""Sample link delay, load and battery for the Build limits machine columns.
+"""Sample the link delay, load and battery of each machine.
 
 `buildlog sample` calls `sample_once` each minute on natedev. The pass probes natedev, the Mac and
-the running AWS gate box in parallel threads and saves one state file that the Builds feed reads.
+the running AWS gate box in parallel threads and saves one state file.
+The Mac Linux placement reads the Mac load from that file.
 """
 from __future__ import annotations
 

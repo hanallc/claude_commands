@@ -2357,7 +2357,7 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
             + signed_form_fields(entry, secret, ask_signature=signature)
             + f'<input type="hidden" name="question_id" value="{question.question_id}">'
             + '<input type="hidden" name="until" value="">'
-            + f'<textarea class="list-composer" name="words" rows="3" placeholder="Your words" '
+            + f'<textarea class="list-composer" id="words-{heading}" name="words" rows="3" placeholder="Your words" '
             + f'aria-label="Your words for {question.question_id}"></textarea>'
             + buttons + '<span role="alert" hidden></span></form></section>')
 
@@ -6384,10 +6384,11 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
         elif answer:
             raise question_record.AnswerRefused("Only a choice takes an answer.")
         previous = saved.go_id if saved else ""
-        if previous and (previous == go_id or words or answer):
+        if previous:
+            # A press after a reload has another request ID, so the words alone show that it repeats the Go.
             entry = go_ledger.read(ledger, previous)
-            if words and entry.get("feedback") != words:
-                raise the_list.ActionChanged("Retry with the words saved for this ask.")
+            if (words or not answer) and entry.get("feedback", "") != words:
+                raise the_list.ActionChanged("Retry with the words saved for this ask." if words else "This ask is no longer open.")
         else:
             members = staff.snapshot()
             ask = next((ask for ask in the_list.answerable_asks(item, members) if ask.ask_id == ask_id), None)
@@ -9847,6 +9848,27 @@ function refreshAfterOverlayPark(){
  overlayParkRefreshes.delete(item);
  void pageRefresh.refresh(true);
 }
+// The "Starts" menu can keep the focus after it closes, so only an open menu is in use.
+const startMenuInUse='[data-start-delay-choice]'+(CSS.supports('selector(:open)') ? ':open' : ':focus');
+function sequenceFieldInUse(item){
+ const sequence=item && recordDetails(item)?.querySelector('[data-sequence]');
+ if(!sequence) return false;
+ return sequence.contains(document.activeElement?.closest('[data-link-add],[data-start-delay-custom]') ?? null) ||
+  Boolean(sequence.querySelector(startMenuInUse));
+}
+const heldSequenceViews=new WeakSet();
+function sequenceFieldHoldsRefresh(view){
+ if(!sequenceFieldInUse(view.openItem)) return false;
+ if(!heldSequenceViews.has(view)) void refreshAfterSequenceField(view);
+ return true;
+}
+async function refreshAfterSequenceField(view){
+ heldSequenceViews.add(view);
+ do await new Promise(resolve=>setTimeout(resolve,200));
+ while(saving || sequenceFieldInUse(view.openItem));
+ heldSequenceViews.delete(view);
+ void pageRefresh.refresh(true);
+}
 // A failed batch needs the complete page even if an editor holds the first retry.
 const recoveryEditor=new MutationObserver(()=>{
  if(listEditorOpen()) return;
@@ -10425,7 +10447,7 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
   if(listSearchQuery) markListItem(item);
   const form=detail.querySelector('[data-feedback-form]');
   const sequence=detail.querySelector('[data-sequence]');
-  if(sequence) installSequenceHolds(sequence);
+  if(sequence){installSequenceHolds(sequence);keepSequenceState(item,view);}
   if(!form){
    bindActionWordsRetries(item,view);
    const notice=detail.querySelector('[data-send-status]');
@@ -10446,6 +10468,34 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
   view.showDraftCopy(drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
   const old=detail.querySelector('[data-old-detail]');
   if(old) void replaceOldDetail(key,view,old);
+}
+const shownSequences=new WeakMap();
+/** A new Sequence section takes the refusal text and the open add box, with its words, from the section it replaces. */
+function keepSequenceState(item,view,typing={}){
+ if(item!==view.openItem) return;
+ const section=recordDetails(item).querySelector('[data-sequence]'),session=view.openSession;
+ const previous=shownSequences.get(view);
+ shownSequences.set(view,{section,session});
+ if(!previous || previous.session!==session || previous.section===section) return;
+ const error=previous.section.querySelector('[data-unlink-error]');
+ if(!error.hidden) sequenceError(section,error.textContent);
+ const add=previous.section.querySelector('[data-link-add]');
+ if(add.hidden) return;
+ const button=previous.section.querySelector('[data-sequence-add][aria-expanded="true"]');
+ const numbers=control=>[...control.closest('.sequence-step').querySelectorAll('[data-sequence-number]')]
+  .map(card=>card.dataset.sequenceNumber);
+ const shown=numbers(button),places=[...section.querySelectorAll(
+  '.sequence-step:not([hidden]) [data-sequence-add="'+button.dataset.sequenceAdd+'"]')];
+ const place=places.find(next=>numbers(next).some(number=>shown.includes(number))) ?? places.at(-1);
+ if(!place) return;
+ const words=add.querySelector('[data-link-add-input]'),input=openSequencePicker(place,words.value);
+ if(typing.field!==words) return;
+ input.focus({preventScroll:true});
+ input.setSelectionRange(...typing.cursor);
+ // The new list keeps the match that nate selected.
+ const matches=box=>box.querySelector('[data-link-add-matches]');
+ matches(section).replaceChildren(...matches(add).childNodes);
+ showLinkMatches(input,true);
 }
 
 const linkedChangeLoads=new WeakMap();
@@ -10686,12 +10736,12 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    refreshQueuedWork(item,snapshot);
    return;
   }
-  const deferForPark=()=>{
-   if(!dateTimePickerOpen(shown)) return false;
+  const deferForField=()=>{
+   if(!dateTimePickerOpen(shown)) return sequenceFieldHoldsRefresh(view);
    overlayParkRefreshes.add(item);
    return true;
   };
-  if(deferForPark()) return;
+  if(deferForField()) return;
   if(next && (replaceDetails || changesChanged)){
    const opened=openLinkedChanges(previous);
    // Keep the current fields editable until the refreshed cards are ready.
@@ -10701,7 +10751,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     }));
   }
   await waitForStudioPointerHold();
-  if(!current() || !view.currentItemRequest(request) || deferForPark()) return;
+  if(!current() || !view.currentItemRequest(request) || deferForField()) return;
   const focused=document.activeElement;
   const readFocused=replaceDetails && focused===form?.querySelector('[value="read"]');
   const focusChanged=replaceDetails ? shown.contains(focused) :
@@ -11181,7 +11231,7 @@ async function replaceOldDetail(key,view,old){
   return row?.dataset.key===key && view.openSession===session && old.hasAttribute('data-old-detail') &&
    recordDetails(row).contains(old) ? row : null;
  };
- const inUse=row=>saving || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row));
+ const inUse=row=>saving || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || sequenceFieldInUse(row);
  try{
   while(shown()){
    const version=shown().dataset.listCardVersion,saveVersion=listSaveVersion;
@@ -11806,8 +11856,12 @@ function bindAgentReply(form,item,view){
  boundAgentReplies.add(form);
  const key=item.dataset.key+'/'+form.dataset.agentReply;
  const field=form.elements.words,notice=form.querySelector('[role=alert]');
+ // While an answer waits for its reply, its words cannot change and no second press is possible.
  const sync=()=>{
-  for(const button of form.querySelectorAll('[data-needs-words]')) button.disabled=!field.value.trim();
+  const waiting=Boolean(agentDrafts.get(key)?.sending);
+  field.readOnly=waiting;
+  for(const button of form.querySelectorAll('button[value]'))
+   button.disabled=waiting || (button.hasAttribute('data-needs-words') && !field.value.trim());
  };
  form.restoreReply=()=>{
   const draft=agentDrafts.get(key);
@@ -11817,10 +11871,18 @@ function bindAgentReply(form,item,view){
   sync();
  };
  form.restoreReply();
+ // The row and an open item window can both show this form.
+ // The copy that nate types in keeps its cursor, because it does not change.
+ const showDraft=typed=>{
+  const shown=studioCopies(item.dataset.key).map(copy=>recordDetails(copy)
+   .querySelector('[data-agent-reply="'+CSS.escape(form.dataset.agentReply)+'"]'));
+  for(const copy of new Set([form,...shown])) if(copy!==typed) copy?.restoreReply?.();
+ };
  field.addEventListener('input',()=>{
   sync();
   if(field.value) agentDrafts.set(key,{words:field.value});
   else {agentDrafts.delete(key);queueMicrotask(releaseDraftRows);}
+  showDraft(form);
  });
  form.addEventListener('submit',async event=>{
   event.preventDefault();
@@ -11838,26 +11900,23 @@ function bindAgentReply(form,item,view){
   data.set('request',request);
   const pending={words:field.value,answer,request,token:data.get('token'),sending:true};
   agentDrafts.set(key,pending);
+  showDraft();
   const requestState=view.startItemRequest(item.dataset.key);
   startListSave();
   let saved=false;
   try{
    const {response,result}=await postListAction(data,{hasWords:Boolean(field.value.trim()),
     buttonName:button.getAttribute('aria-label') || button.textContent.trim(),
-    onRequestId:id=>{pending.requestId=id;},onStored:stored=>{pending.stored=stored;form.hidden=stored;}});
-   if(result.applied===false && !result.words_saved){pending.sending=false;form.hidden=false;return;}
+    onRequestId:id=>{pending.requestId=id;},onStored:stored=>{pending.stored=stored;showDraft();}});
+   if(result.applied===false && !result.words_saved){pending.sending=false;showDraft();return;}
    if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
    saved=true;
    if(agentDrafts.get(key)===pending) agentDrafts.delete(key);
    queueMicrotask(releaseDraftRows);
    const visible=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]');
    if(!visible) return;
-   if(button.value==='question'){
-    visible.elements.words.value='';
-    visible.elements.words.dispatchEvent(new Event('input'));
-    visible.querySelector('[role=alert]').hidden=true;
-    visible.hidden=false;
-   }else visible.closest('section').remove();
+   if(button.value==='question') showDraft();
+   else visible.closest('section').remove();
    if(!view.currentItemRequest(requestState)) return;
    const composer=recordDetails(item).querySelector('[data-feedback-form]');
    composer?.retainDraft?.();
@@ -11872,6 +11931,7 @@ function bindAgentReply(form,item,view){
    }
    pending.sending=false;
    pending.error=error.message;
+   showDraft();
    const current=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]') ?? form;
    current.hidden=false;
    const failure=current.querySelector('[role=alert]');
@@ -12670,7 +12730,7 @@ function bindFeedbackForm(form,view=tableView){
     }
     linkedReviewSaveReports.add(saveAttempt,{body,edit,outcomeUnknown:true});
    };
-   const post=async(again=false)=>{
+   const post=async()=>{
     if(repair){
      const outcome=await repairRequests.send(key,actionPath,hold,repair.resume,previewSave);
      if(outcome.refusal){refused=true;throw new Error(outcome.refusal);}
@@ -12695,7 +12755,7 @@ function bindFeedbackForm(form,view=tableView){
 '''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,onStored:previewSave,
      itemName:listItemName(key),buttonName:submitter?.getAttribute('aria-label') || submitter?.textContent.trim() || action,
      hasWords:Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim()),
-     allowUndo:!again && Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
+     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
       (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
@@ -12705,12 +12765,6 @@ function bindFeedbackForm(form,view=tableView){
      if(questionRead) throw new Error(reviewUnreadableSave);
      throw error;
     });
-    if(!again && response.status===400 && result?.reason===''' + json.dumps(list_records.REQUEST_USED_REFUSAL) + r'''){
-     // The number belongs to a different send, so the server saved nothing. Send one time again with a new number.
-     attempt.request=newRequest().request;
-     data.set('request',attempt.request);
-     return post(true);
-    }
     const holdRefused=response.headers?.get('X-Send-Hold')==='refused';
     if(holdRefused) refused=true;
     if(listHoldMissing(response,result)) refused=false;
@@ -13042,7 +13096,8 @@ function bindFeedbackForm(form,view=tableView){
     const submitted=drafts.get(key);
     if(submitted?.stamp===stampAtSubmit){
      if(action==='schedule' && submitted.schedule) delete submitted.schedule.requestId;
-     else delete submitted.requestId;
+     // A reload must still follow a Tell that waits for its delivery.
+     else if(!saved || !typedTell) delete submitted.requestId;
     }
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     view.preserveRecordRowTop(()=>{
@@ -13345,7 +13400,7 @@ function confirmTell(key,record){
   if(clear) detail?.querySelector('[data-review-draft]')?.closest('label')?.remove();
  }
  if(!clear) return;
- drafts.set(key,{...draft,words:''});
+ drafts.set(key,{...draft,words:'',requestId:undefined});
  // The unsent words kept this row on the page.
  queueMicrotask(()=>{releaseDraftRows();tableView.apply(false);});
  try{repairRequests.rememberDraft(key,drafts.get(key));}
@@ -14190,7 +14245,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(!current()) return;
  await applyDelivery(response);
  if(!current() || pageRefresh.pageHidden()) return;
- const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioPointerHold || listEditorOpen());
+ const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioPointerHold || listEditorOpen() ||
+  sequenceFieldInUse(tableView.openItem));
  if(newer || !saveAllowsApply()) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
  let rows;
@@ -14235,7 +14291,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  }
  const held=()=>!saveAllowsApply() || editorHoldsRefresh() ||
   document.querySelector('.schedule-dialog[open]') ||
-  parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
+  parkPickerBlocksRefresh() || listOverlayBlocksRefresh() || sequenceFieldHoldsRefresh(tableView) ||
   (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
    !hasStudioQuestionUpdate(tableView.openItem,fresh && tableView.openItem &&
     rowIn(fresh,tableView.openItem.dataset.key)));
@@ -14958,6 +15014,8 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}
   item.querySelector('.go-failure')?.remove();
   const openDetails=source.openDetails;
   if(openDetails) detail.replaceChildren(...[...openDetails.childNodes].map(node=>node.cloneNode(true)));
+  // Only the row keeps the words of its open add box.
+  closeSequencePicker(detail);
   if(!detail.querySelector('[data-list-item-content]')){
    const cached=linkedListDetails.get(source);
    detail.innerHTML=cached && cached.version===source.dataset.listCardVersion ? cached.text : '';
@@ -15430,12 +15488,16 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
   }
   if(typeof result.sequence_html!=='string') throw new Error('The saved Sequence could not be displayed.');
   saved=true;
-  if(reading && view.currentItemRequest(reading)) view.updateItemDetail(view.openItem,detail=>{
-   const current=detail.querySelector('[data-sequence]');
-   const template=document.createElement('template');template.innerHTML=result.sequence_html;
-   if(current) current.replaceWith(...template.content.childNodes);
-   else detail.querySelector('.list-item-fields')?.after(template.content);
-  });
+  if(reading && view.currentItemRequest(reading)){
+   const field=document.activeElement,cursor=[field?.selectionStart,field?.selectionEnd,field?.selectionDirection];
+   view.updateItemDetail(view.openItem,detail=>{
+    const current=detail.querySelector('[data-sequence]');
+    const template=document.createElement('template');template.innerHTML=result.sequence_html;
+    if(current) current.replaceWith(...template.content.childNodes);
+    else detail.querySelector('.list-item-fields')?.after(template.content);
+   });
+   keepSequenceState(view.openItem,view,{field,cursor});
+  }
  }catch(error){if(!(error instanceof SendUndone)) showError?.(error.message,error.sequenceRestoreFailed);}
  finally{
   linkedItemSaves.delete(key);
@@ -15636,17 +15698,30 @@ async function previewSequenceEdit(editor,label,save){
  try{await save();}
  finally{preview.remove();editor.hidden=false;}
 }
-function toggleSequencePicker(button){
- const section=button.closest('[data-sequence]'),add=section.querySelector('[data-link-add]');
- if(sequenceIsSaving(section,recordFromDetail(button).dataset.key)) return;
- const previous=section.querySelector('[data-sequence-add][aria-expanded="true"]');
- previous?.setAttribute('aria-expanded','false');
- add.hidden=previous===button;
- if(add.hidden){hideLinkMatches(add);return;}
+function openSequencePicker(button,words=''){
+ const add=button.closest('[data-sequence]').querySelector('[data-link-add]'),input=add.querySelector('[data-link-add-input]');
+ add.hidden=false;
  button.setAttribute('aria-expanded','true');
  button.closest('.sequence-step').querySelector('.sequence-tools').before(add);
- const input=add.querySelector('[data-link-add-input]');
- input.value='';input.focus({preventScroll:true});
+ input.value=words;
+ return input;
+}
+/** Close the open add box and give its button. */
+function closeSequencePicker(detail){
+ const button=detail.querySelector('[data-sequence-add][aria-expanded="true"]');
+ if(!button) return null;
+ const section=button.closest('[data-sequence]'),add=section.querySelector('[data-link-add]');
+ button.setAttribute('aria-expanded','false');
+ add.hidden=true;add.querySelector('[data-link-add-input]').value='';
+ hideLinkMatches(add);sequenceError(section,'');
+ return button;
+}
+function toggleSequencePicker(button){
+ const section=button.closest('[data-sequence]');
+ if(sequenceIsSaving(section,recordFromDetail(button).dataset.key)) return;
+ if(closeSequencePicker(section)===button) return;
+ const input=openSequencePicker(button);
+ input.focus({preventScroll:true});
  showLinkMatches(input);
 }
 /** Item 1089: show the page rows that match the typed number or words, without the item and its links. */
@@ -15707,8 +15782,13 @@ async function linkListItem(add,picked=null){
  const column=[...add.closest('.sequence-step').querySelectorAll('[data-sequence-number]')]
   .map(card=>Number(card.dataset.sequenceNumber));
  sequenceError(section,'');hideLinkMatches(add);
- await previewSequenceEdit(add,'#'+number,()=>saveLinkedItem(key,signed,'sequence-add',JSON.stringify([number,order,column]),
-  freshListRequest(signed.request),message=>sequenceError(section,message)));
+ let saved=false;
+ await previewSequenceEdit(add,'#'+number,async()=>{
+  saved=await saveLinkedItem(key,signed,'sequence-add',JSON.stringify([number,order,column]),
+   freshListRequest(signed.request),message=>sequenceError(section,message));
+ });
+ // This section can stay until the next refresh, which must not find an open box or the saved words.
+ if(saved) closeSequencePicker(section);
 }
 document.addEventListener('input',event=>{
  const input=event.target instanceof Element && event.target.closest('[data-link-add-input]');

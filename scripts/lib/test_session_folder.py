@@ -750,6 +750,10 @@ with (patch.object(session_records, "read_registry", return_value=session_record
                 self.assertEqual(session_folder.in_session_folder(path), expected)
         self.assertTrue(session_folder.is_unit_folder(folder / "unit"))
         self.assertFalse(session_folder.is_unit_folder(temporary / "unit"))
+        # The session root is read only in a closed copy.
+        with patch.object(os, "access", return_value=False):
+            self.assertIsNone(session_folder.session_root())
+            self.assertTrue(session_folder.is_unit_folder(folder / "unit"))
 
     def test_a_link_at_the_temporary_folder_is_refused(self) -> None:
         folder = self.root / "verify"

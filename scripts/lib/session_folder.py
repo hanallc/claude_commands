@@ -141,12 +141,20 @@ def in_session_folder(path: Path) -> bool:
 
 
 def is_unit_folder(path: Path) -> bool:
-    """Check whether the path is the run folder of a unit that has no run level."""
-    return path.name == UNIT and path.parent.parent == session_root()
+    """Check whether the path is the run folder of a unit that has no run level.
+
+    The session root is read only in a closed copy, so this check does not require a writable root.
+    """
+    return path.name == UNIT and path.parent.parent == configured_root()
 
 
-def live_run(path: Path) -> Path | None:
-    """The live run folder that holds the path. The temporary folder of a run is not a part of it.
+def copy_layer(run: Path) -> Path:
+    """The folder of a run that a closed copy can change. The phase folders of a `unit` run are beside it."""
+    return run.parent if run.name == UNIT else run
+
+
+def live_root() -> Path | None:
+    """The live session root.
 
     The repository configuration gives the root, so the private session root of a test does not change the answer.
     """
@@ -156,9 +164,16 @@ def live_run(path: Path) -> Path | None:
     configured = conf.read(settings).text("roots.session")
     if configured.startswith("~/"):
         configured = pwd.getpwuid(os.getuid()).pw_dir + configured[1:]
-    root = Path(configured).resolve()
+    return Path(configured).resolve()
+
+
+def live_run(path: Path) -> Path | None:
+    """The live run folder that holds the path. The temporary folder of a run is not a part of it."""
+    root = live_root()
     resolved = path.resolve()
-    parts = resolved.relative_to(root).parts if resolved.is_relative_to(root) else ()
+    if root is None or not resolved.is_relative_to(root):
+        return None
+    parts = resolved.relative_to(root).parts
     length = {UNIT: 2, RUN: 3}.get(parts[1], 0) if len(parts) > 1 else 0
     if not length or len(parts) < length or parts[length:length + 1] == (TEMP,):
         return None
