@@ -2406,7 +2406,7 @@ Regions that meet the offer rules remain eligible regardless of these estimated 
 
 ## Hana placement adapter
 
-`hana_placement.py` exports the GPU route: `read_execution_transport`, `gpu_setup`, `gpu_step` and `run_gpu_assignment`.
+`hana_placement.py` exports the GPU route: `read_execution_transport`, `gpu_setup`, `open_setup`, `gpu_step` and `run_gpu_assignment`.
 `hana_placement_adapter.py` implements them, with the GPU claims, lane limits, Spot caps and evidence reads.
 `target_config.read_execution_transport()` selects the transport before any connection settings or provider probes.
 
@@ -2453,6 +2453,8 @@ The target accepts the repository in `hana_gpu_repository`.
 `lanes.hana-gpu.hana` limits all Hana work on this target.
 `lanes.hana-gpu.hana.gpu_tests` also limits GPU tests.
 A GPU test counts in both lanes.
+When `lanes.hana-gpu.hana.gpu_tests` is 0, the machine watch and the target status read the setup of the Hana checks.
+A GPU test on this target stays refused.
 `hana_gpu_runs_per_region` limits concurrent runs in each region.
 The queue records the job and pinned target on the remote step.
 Without a recorded job, the queue uses the Verify verb or the request kind, in that order.

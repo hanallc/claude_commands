@@ -91,10 +91,10 @@ class MachineWatchTests(NotificationGuardedTestCase):
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.fake_run))
         _ = self.enterContext(mock.patch.object(send_budget, "seconds", return_value=30.0))
-        _ = self.enterContext(mock.patch.object(hana_placement, "gpu_setup", side_effect=self.gpu_setup))
+        _ = self.enterContext(mock.patch.object(hana_placement, "open_setup", side_effect=self.open_setup))
         _ = self.enterContext(mock.patch.object(targets, "ssh_target_state", side_effect=self.read_ssh_state))
 
-    def gpu_setup(self, _transport: object) -> tuple[str, ...] | hana_placement.HanaStepRefused:
+    def open_setup(self, _transport: object) -> tuple[str, ...] | hana_placement.HanaStepRefused:
         return self.gpu
 
     def read_ssh_state(self, _target: object) -> targets.TargetState:
