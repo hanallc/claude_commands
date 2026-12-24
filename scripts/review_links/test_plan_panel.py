@@ -280,6 +280,7 @@ class PlanPanelTests(ListPageFixture):
             self.assertTrue(version(source))
 
     def test_a_result_gives_the_short_title_with_each_item_number(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "max_chars.plan_result_title=30\n")
         plan = self.add("Package", ItemState.NEW, item_type=ItemType.PLAN)
         first = self.add("Draft the plan", item_type=ItemType.BUG)
         second = self.add("One operation approves a plan and makes its items", item_type=ItemType.BUG)
@@ -292,7 +293,7 @@ class PlanPanelTests(ListPageFixture):
         press = plan_press.read(MORTY.id, plan.id)
         assert isinstance(press, plan_press.CompletePress)
         self.assertEqual(press.texts, {third.number: f"Rank 1. After #{first.number} Draft the plan and "
-                                       + f"#{second.number} One operation approves a plan and makes…"})
+                                       + f"#{second.number} One operation approves a plan…"})
 
     def test_approval_buttons_follow_the_document_revision(self) -> None:
         plan = self.add("Release", ItemState.NEW, item_type=ItemType.PLAN)

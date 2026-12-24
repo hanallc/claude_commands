@@ -2,18 +2,17 @@
 
 from collections.abc import Callable, Mapping, Sequence
 
+from scripts.lib import conf
 from scripts.production import list_records, plan_press, staff, the_list, work_read, workflow
 from scripts.production.list_records import ItemState, ListSummary
 from scripts.review_links import review_submissions
 
 
-# The result column is narrow on a phone.
-_TITLE_CHARS = 40
-
-
 def _titled(numbers: Sequence[int], items: Mapping[int, ListSummary]) -> str:
     """Name items in the form that the page uses: "#5 Draft the plan and #6 Read the proof"."""
-    names = [f"#{number} {review_submissions.submission_title(items[number].title, limit=_TITLE_CHARS)}"
+    settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+    limit = settings.whole("max_chars.plan_result_title")
+    names = [f"#{number} {review_submissions.submission_title(items[number].title, limit=limit)}"
              if number in items else f"#{number}" for number in numbers]
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + f" and {names[-1]}"
 

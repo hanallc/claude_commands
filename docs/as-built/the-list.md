@@ -1062,7 +1062,7 @@ In a window of 620 pixels or less, each result is below its item.
 
 - **Started** identifies an item that the press started.
 - **Rank** shows the queue position at completion and any unfinished After items, as in **Rank 1. After #531 Draft the plan**.
-  A title has at most 40 characters. A longer title ends at a word with "…".
+  `max_chars.plan_result_title` in `config/review_links.conf` limits each title. A longer title ends at a word with "…".
   If the queue has no rank for the item, the result uses the configured word for its present state.
 - **No change** identifies an item already Working or an existing Queued item that **Add to queue** leaves in place.
 - **Did not start:** or **Not added:** gives the state as the page shows it or says the item has no owner.
