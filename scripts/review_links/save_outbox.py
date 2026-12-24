@@ -270,7 +270,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const entry=read(key);
   return entry===unavailable ? undefined : entry;
  }
- function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,hasWords,keepRefusal){
+ function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,keepRefusal,hasWords){
   const key=prefix+id;
   const existing=active.get(key) ?? read(key);
   if(existing && existing!==unavailable){staged.delete(id);return existing;}

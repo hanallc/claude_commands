@@ -2035,7 +2035,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const button=buttonName?.trim() || pressed?.getAttribute('aria-label') || pressed?.textContent.trim() ||
   undoLabel || headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || 'Save';
  const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button,
-  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),hasWords ?? includesTypedWords(init.body,control),keepRefusal);
+  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),keepRefusal,hasWords ?? includesTypedWords(init.body,control));
  const closing=new AbortController();
  const stop=()=>closing.abort();
  addEventListener('pagehide',stop,{once:true});
