@@ -744,10 +744,15 @@ def _replaced_brief_record(request: UnitLaunch) -> Path:
     return _unit_state_folder(request.production, "add-unit-replaced-briefs", request.unit_kind) / f"{request.unit_id}.session"
 
 
+def _holds_replaced_brief(request: UnitLaunch, row: staff.StaffRow) -> bool:
+    """Tell whether this staff row still names the brief conversation that the plan replaced."""
+    record = _replaced_brief_record(request)
+    return record.exists() and record.read_text(encoding="utf-8").strip() == row.current_session
+
+
 def _gives_row_to_start(request: UnitLaunch, row: staff.StaffRow) -> bool:
     """Tell whether a new start takes this staff row: its session has no conversation, or its brief became a plan."""
-    record = _replaced_brief_record(request)
-    return (record.exists() and record.read_text(encoding="utf-8").strip() == row.current_session) or _has_no_conversation(row)
+    return _holds_replaced_brief(request, row) or _has_no_conversation(row)
 
 
 def _require_stopped_brief(row: staff.StaffRow) -> None:
@@ -3591,7 +3596,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                          else kept is not None or isinstance(_pending_launch(request), LivePendingOpening))
             member = _unit_member(production, unit, identity_record, "") if isinstance(request.session, NewSession) else None
             replaced = (member if member is not None and not continues
-                        and (isinstance(ready.plan_transition, BriefToPlanTransition) or _gives_row_to_start(ready.launch, member)) else None)
+                        and (isinstance(ready.plan_transition, BriefToPlanTransition) or _holds_replaced_brief(ready.launch, member)) else None)
             if member is not None and not continues and replaced is None:
                 require_no_stopped_conversation(member)
             if replaced is not None and isinstance(unit_account, accounts.CodexWorkersAccount):
