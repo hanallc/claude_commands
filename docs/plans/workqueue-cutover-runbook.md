@@ -183,3 +183,27 @@ scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value se
 Expect one daily Scheduled item and a send result of `SENT`.
 If the start fails, repair it and repeat the start. A second start keeps one item.
 Send the result only after the scan starts. Repair later faults on the new model.
+
+## 9. Show the changes that nate can check now
+
+Do this after row 8 is complete. nate can see four changes of the Plan and of the step only after the cutover.
+Run each command alone. Stop on an error.
+
+```sh
+scripts/lib/py scripts/production/change_review.py live --merged 9ab86b80bc --step cutover --repo ~/.claude --production workqueue
+scripts/lib/py scripts/production/change_review.py show --production workqueue
+```
+
+Find the row “A Plan row says why an item did not start” in the result of `show`.
+Copy its `--row` argument as ROW. Attach the correct image at once.
+
+```sh
+scripts/lib/py scripts/production/change_review.py edit --production workqueue --row "$ROW" --image d8f5d799569a
+```
+
+Then withdraw the old row C4993, which says that nate has nothing to check before the cutover.
+Copy its `--row` argument from `show`. The command requires a reason.
+
+```sh
+scripts/lib/py scripts/production/change_review.py withdraw --production workqueue --row linus/C4993 --reason "Superseded: the List changed to its new form, and each change now has its own row."
+```
