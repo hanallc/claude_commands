@@ -206,7 +206,7 @@ Do not dispatch until this contract reaches one of its four persisted states.
    A stop only for an overlap with another holder is a notice, and the worker continues.
    The hook reads the causes in `berth.stop_causes`. For an older cargo-berth without that field, it reads the text.
    The notice has the report of cargo-berth first, then the result of a new check of each changed path.
-   A refusal in that check stops the turn. A stop with a cause that the hook does not know also stops it.
+   A refusal in that check stops the turn, except for a free path beside an overlap. A stop with a cause that the hook does not know also stops it.
    When cargo-berth has nothing to report, the hook claims nothing for a read.
    A newer cargo-berth then sets `berth.stop` to false with no message. An older one exits 0 and prints nothing.
    It still applies the refusals of `check_edit` that need no claim to each new changed path.
@@ -231,6 +231,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    When the board is not readable, each new changed path goes to `cargo-berth check`.
    When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
    A refusal of that check stops the turn. An overlap is a notice here too.
+   When `cargo-berth check` refuses a group of paths for an overlap, its free paths get one more check, which claims them.
+   When that check is not clear, the notice names these paths and the reason, and the turn continues.
    Both berth hooks set `CARGO_BERTH_NO_REMOTE_READ=1` for each cargo-berth command that they start, so none makes a network read. Set it nowhere else: the merge and a release by hand need that read.
    Codex ends each berth hook after 30 seconds. The edit hook ends its steps after 25 seconds and refuses the edit.
    For a Claude edit, the edit hook has 90 seconds.
