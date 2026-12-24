@@ -543,11 +543,8 @@ The watcher keeps result collection and loser stopping.
 `CloudQueueRead` extends the local queue reading with cloud rows and the slot limit.
 Local queue readings keep their existing wire form when no cloud row exists.
 
-Linux target steps set `BUILDLOG_CALLER=verify-linux`.
-`memory_gate.sh` grants these steps without a local admission socket or a natedev hold check.
-Target slots and the target build budget provide admission there.
-AWS admission still requires the spending guard.
-Other Linux callers keep the local admission and hold checks.
+AWS admission requires the spending guard.
+Each Linux caller except `verify-mac` uses the local admission and hold checks.
 
 ### Temporary build folders
 
@@ -2156,7 +2153,7 @@ Slice lines use the snapshots nearest each edge within `SNAPSHOT_DISTANCE_S` (12
 ### Mac sync pause (`scripts/buildlog/sync.py`)
 
 The hourly task exchanges records with every configured SSH peer.
-After a completed Linux offload run, natedev releases the slot claim before it calls `sync_target(target)`.
+`sync_target(target)` exchanges records with one target. No program calls it.
 This exchange contacts only that target and preserves its configured host paths, including `aws-build/`.
 It skips a paused sync and never waits for the sync lock.
 It uses the configured connection, reach, and rsync timeouts.

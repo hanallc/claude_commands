@@ -304,7 +304,7 @@ class SweepCase(unittest.TestCase):
             "BUILD_HOLD_DIR": str(state / "hold"),
             copy_record.ROOT_ENV: str(state / "scratch"),
         })))
-        # A run inside a build slot carries that slot's Cargo cache; a test gate must lease its own.
+        # A run inside a build folder carries the Cargo cache of that folder; a test gate must lease its own.
         _ = os.environ.pop("CARGO_BUILD_BUILD_DIR", None)
         _ = self.enterContext(mock.patch.object(staff, "snapshot",
             return_value=staff.StaffSnapshot((FLOOR_HOLDER, OUTAGE_HOLDER))))

@@ -507,7 +507,7 @@ def _parent(parent: BuildFolderParent) -> Path:
     return parent.path
 
 
-BuildFolderKind = Literal["temporary", "gate", "standing", "editable", "main", "mirror", "target",
+BuildFolderKind = Literal["temporary", "gate", "standing", "editable", "main", "target",
                           "scratch", "legacy-unique", "legacy-stable", "tool", "copy", "fixed-repository"]
 
 
@@ -2452,8 +2452,6 @@ def build_folder_path(spec: BuildFolderSpec) -> Path:
         pattern = "{showrunner}-{unit}/{work}-{purpose}"
     elif spec.kind == "editable":
         pattern = settings.text("patterns.editable")
-    elif spec.kind == "mirror":
-        pattern = "{repository}/{owner}-s{number}"
     else:
         pattern = settings.text(f"patterns.{spec.kind}")
     for field, value in (("repository", spec.repository), ("owner", spec.owner), ("purpose", spec.purpose)):
@@ -4478,7 +4476,7 @@ def _request_spec(request: _AllocationRequest) -> BuildFolderSpec:
 
 
 def _stable_folder(spec: BuildFolderSpec) -> bool:
-    return spec.kind in ("standing", "editable", "main", "mirror", "target", "legacy-stable", "copy",
+    return spec.kind in ("standing", "editable", "main", "target", "legacy-stable", "copy",
                          "fixed-repository")
 
 
