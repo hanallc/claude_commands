@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -12,8 +13,9 @@ import shutil
 import stat
 import subprocess
 import sys
+from unittest import mock
 
-from scripts.lib import build_folders, conf, conf_fixture, removal_approval
+from scripts.lib import build_folders, conf, conf_fixture, removal_approval, removal_proof
 from scripts.lib.git_test_support import fixture_git_environment
 
 LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
@@ -21,6 +23,15 @@ LINUX_CHECKOUT = Path("/home/removal-source")
 MAC_BACKEND = Path("/usr/bin/sandbox-exec")
 CONFIG_ROOT_KEYS = frozenset(("sweep_floor_roots", "sweep_ci_targets", "folder_state_dir", "holds_file"))
 ROOT_CONFIGS = ("build_folders.conf", "lint.conf", "mac_test.conf", "scratch.conf")
+
+
+def proved_build_output() -> AbstractContextManager[object]:
+    """Let a test in this process remove build output, as if the live proof record exists."""
+    from scripts.lint import sweep
+
+    rule = mock.Mock(spec=removal_proof.RemovalProof)
+    rule.attach_mock(mock.Mock(return_value=True), "proved")
+    return mock.patch.object(sweep, "BUILD_OUTPUT_RULE", rule)
 
 
 def inventory(root: Path) -> dict[Path, tuple[int, bytes | str]]:
@@ -156,6 +167,13 @@ class RemovalSandbox:
         ]}))
         _ = self.outside.write_text("outside the removal fixture\n")
         self.approve(*removal_approval.RemovalKind)
+        self.write_proof(f"{removal_approval.RemovalKind.BUILD_OUTPUT.value}-removal-proof.json")
+
+    def write_proof(self, record: str) -> None:
+        """Write the proof record of one sweep rule, with three list names."""
+        path = self.host_path(self.home / "sweep" / record)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps({"removal_lists": [f"sweep-{index:032x}.jsonl" for index in range(3)]}))
 
     def approve(self, *kinds: removal_approval.RemovalKind) -> None:
         """Write the sandbox approval record of each kind. In a user namespace the sweep trusts its own user."""

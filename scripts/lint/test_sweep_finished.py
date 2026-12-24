@@ -36,7 +36,7 @@ from scripts.lib import build_copies, build_folder_lock, build_folders, conf, fi
 from scripts.lib import removal_approval, target_leftovers
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
+from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, proved_build_output
 from scripts.lint import sweep, tmp_sweep
 from scripts.message import session_send
 from scripts.lib.berth_test_support import write_unconfigured_berth
@@ -111,6 +111,7 @@ class FinishedFolderTests(unittest.TestCase):
         _ = self.enterContext(private_mac_process_reads())
         _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
         _ = self.enterContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
+        _ = self.enterContext(proved_build_output())
 
     def test_removal_log_reports_a_non_utf8_folder_without_stopping(self) -> None:
         folder = os.fsdecode(b"/scratch/name-\xff")
@@ -942,6 +943,7 @@ class FinishedWorktreeTests(unittest.TestCase):
     def setUp(self) -> None:
         _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
         _ = self.enterContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
+        _ = self.enterContext(proved_build_output())
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktrees-"))).resolve()
         self.workspace = self.base / "worktrees"
         self.source = self.base / "source"
@@ -1321,6 +1323,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
     def setUp(self) -> None:
         _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
         _ = self.enterContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
+        _ = self.enterContext(proved_build_output())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-copies-"))).resolve()
         configuration = private_copy_config(self.root)
         self.settings = configuration.settings
@@ -2350,6 +2353,90 @@ class LeftoverPartProofTests(unittest.TestCase):
         self.assertEqual(records.count('"leftover part"'), 3, records)
 
 
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class BuildOutputProofTests(unittest.TestCase):
+    """List 2828: with its proof record, the build-output kind removes the listed rows of its four reasons only."""
+
+    def sweep(self, sandbox: RemovalSandbox, *arguments: str) -> Path:
+        """Run one sweep that only lists. Give its removal list."""
+        result = sandbox.script("scripts/lint/sweep.py", *arguments)
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        [listing] = [line.removeprefix("removal list: ") for line in result.stdout.splitlines()
+                     if line.startswith("removal list: ")]
+        return Path(listing)
+
+    def rows(self, sandbox: RemovalSandbox, listing: Path) -> list[removal_guard.ListedEntry]:
+        return [removal_guard.ListedEntry.parse(line) for line in sandbox.host_path(listing).read_text().splitlines()]
+
+    def remove(self, sandbox: RemovalSandbox, listing: Path) -> str:
+        digest = hashlib.sha256(sandbox.host_path(listing).read_bytes()).hexdigest()
+        result = sandbox.script("scripts/lib/removal_guard.py", "remove", "--list", str(listing), "--sha256", digest)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_only_unchanged_free_rows_of_the_four_reasons_go(self) -> None:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-build-output-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        proof = sandbox.host_path(sandbox.home / "sweep" / sweep.BUILD_OUTPUT_RULE.record)
+        proof.unlink()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "report")
+        outside = sandbox.outside.read_bytes()
+        build = sandbox.host_path(Path("/build"))
+        finished = {name: output(build, name) for name in ("gone", "gone-busy", "gone-changed", "gone-other")}
+        for name in ("idle", "live", "live-busy", "live-changed"):
+            sandbox.host_path(sandbox.home / "worktrees/proof/unit" / name).mkdir(parents=True)
+        idle = output(build, "idle")
+        live = {name: cargo_output(build, name) for name in ("live", "live-busy", "live-changed")}
+        parts = {PRIVATE / name / "debug" / part for name in live
+                 for part in ("deps", ".fingerprint", "incremental/proof-0abc/s-a-1-svh")}
+
+        listing = self.sweep(sandbox, "--unused-folders")
+        # The proof record names three lists. Copies of one list stand for the other two report runs.
+        lists = [listing, *(listing.with_name(f"sweep-{index:032x}.jsonl") for index in range(2))]
+        for copied in lists[1:]:
+            _ = shutil.copyfile(sandbox.host_path(listing), sandbox.host_path(copied))
+        rows = self.rows(sandbox, listing)
+        self.assertEqual({row.path for row in rows}, {*parts, *(PRIVATE / name for name in finished)})
+        rows += self.rows(sandbox, self.sweep(sandbox, "--target-dir", str(PRIVATE / "idle")))
+        self.assertEqual({row.reason for row in rows}, sweep.BUILD_OUTPUT_REASONS)
+        self.assertEqual({sweep.row_kind(row) for row in rows}, {removal_approval.RemovalKind.BUILD_OUTPUT})
+        other = "expired build folder"
+        rows = [replace(row, reason=other) if row.path == PRIVATE / "gone-other" else row for row in rows]
+        reviewed = listing.with_name("reviewed.jsonl")
+        _ = sandbox.host_path(reviewed).write_text("".join(f"{row.line()}\n" for row in rows))
+
+        before = inventory(build)
+        printed = self.remove(sandbox, reviewed)
+        self.assertEqual(printed.count("old build output waits for the build-output proof record"), len(rows) - 1, printed)
+        self.assertEqual(inventory(build), before, printed)
+
+        proved = sandbox.script("scripts/lint/sweep.py", "prove", "build-output", *map(str, lists))
+        self.assertEqual(proved.returncode, 0, proved.stdout + proved.stderr)
+        self.assertTrue(proof.is_file())
+        for folder in (finished["gone-changed"] / "debug", *(live["live-changed"][key] for key in ("deps", "fingerprint", "older"))):
+            _ = (folder / "new-output").write_text(CANARY)
+        before = inventory(build)
+        with ExitStack() as builds:
+            # A build in another process namespace holds these leases.
+            for name in ("gone-busy", "live-busy"):
+                fcntl.flock(builds.enter_context((build / "proof/unit" / f"{name}.lock").open("w")), fcntl.LOCK_EX)
+            printed = self.remove(sandbox, reviewed)
+
+        removed = {finished["gone"], idle, *(live["live"][key] for key in ("deps", "fingerprint", "older"))}
+        for folder in removed:
+            self.assertFalse(folder.exists(), f"{folder}: {printed}")
+        after = inventory(build)
+        stays = {path: entry for path, entry in before.items()
+                 if not any((build / path).is_relative_to(folder) for folder in removed)}
+        self.assertEqual({path: after.get(path) for path in stays}, stays, printed)
+        self.assertEqual(len(re.findall(r"^removed ", printed, re.M)), len(removed), printed)
+        self.assertIn(f"kept {str(PRIVATE / 'gone-other')!r}: the reason {other!r} is in no approved kind", printed)
+        self.assertEqual(printed.count("holds a lease"), 4, printed)
+        self.assertEqual(printed.count("contents changed since the list was written"), 4, printed)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+
 
 def unit_profile(profile: Path) -> dict[str, Path]:
     """Write one profile folder with two crate folders and two build units of one name. Give them by name."""
@@ -2428,10 +2515,7 @@ class OldUnitProofTests(unittest.TestCase):
         live = unit_profile(build / "proof/unit/live/debug")
         held = unit_profile(build / "proof/unit/held/debug")
         if proved:
-            record = sandbox.host_path(sandbox.home / "sweep" / target_leftovers.OLD_UNIT_RULE.record)
-            record.parent.mkdir(parents=True, exist_ok=True)
-            names = [f"sweep-{index:032x}.jsonl" for index in range(3)]
-            _ = record.write_text(json.dumps({"removal_lists": names}))
+            sandbox.write_proof(target_leftovers.OLD_UNIT_RULE.record)
         with ExitStack() as locks:
             # A merge copy holds the lease of its output for most of each day; kind 3 does not wait for it.
             lease = locks.enter_context((build / "proof/unit/live.lock").open("w"))
@@ -2504,9 +2588,7 @@ class OldUnitProofTests(unittest.TestCase):
         for name in ("first", "second"):
             sandbox.host_path(sandbox.home / "worktrees/proof/unit" / name).mkdir(parents=True)
             _ = unit_profile(build / f"proof/unit/{name}/debug")
-        record = sandbox.host_path(sandbox.home / "sweep" / target_leftovers.OLD_UNIT_RULE.record)
-        record.parent.mkdir(parents=True, exist_ok=True)
-        _ = record.write_text(json.dumps({"removal_lists": [f"sweep-{index:032x}.jsonl" for index in range(3)]}))
+        sandbox.write_proof(target_leftovers.OLD_UNIT_RULE.record)
         result = sandbox.python("-c", LEFTOVER_PROOF, str(LINUX_CHECKOUT))
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
@@ -2542,9 +2624,7 @@ class OldUnitProofTests(unittest.TestCase):
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
         sandbox.host_path(sandbox.home / "worktrees/proof/unit/live").mkdir(parents=True)
         live = unit_profile(sandbox.host_path(Path("/build")) / "proof/unit/live/debug")
-        record = sandbox.host_path(sandbox.home / "sweep" / target_leftovers.OLD_UNIT_RULE.record)
-        record.parent.mkdir(parents=True, exist_ok=True)
-        _ = record.write_text(json.dumps({"removal_lists": [f"sweep-{index:032x}.jsonl" for index in range(3)]}))
+        sandbox.write_proof(target_leftovers.OLD_UNIT_RULE.record)
         prepare(live)
         result = sandbox.python("-c", script, str(LINUX_CHECKOUT), *extra)
         printed = result.stdout + result.stderr
