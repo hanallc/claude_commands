@@ -2068,8 +2068,7 @@ class ChangePageTests(unittest.TestCase):
     def test_bare_command_prints_the_console_link_and_old_changes_address_redirects(self) -> None:
         configuration = self.temporary / "config"
         _ = write_config_fixture(configuration / "console.conf",
-            "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"
-            + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
+            "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
         _ = (configuration / "memory_feed.conf").write_text(f"output_folder={self.root / 'builds'}\n")
         result = self.command(change_page, change_page.main, [])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2078,7 +2077,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(self.command(change_page, change_page.main, []).stdout, result.stdout)
         console = self.request(url.path, {})
         self.assertEqual(console.status, 200)
-        self.assertIn('data-url="/console/review.html" data-title="Review"', console.body)
+        self.assertNotIn('data-page="review"', console.body)
         self.assertIn('data-url="/console/rebuilds.html" data-title="Rebuilds needed"', console.body)
         manifest = self.root / change_page.CONSOLE_FOLDER / change_page.BROWSER_MANIFEST
         token = manifest.read_bytes()

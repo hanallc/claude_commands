@@ -3542,7 +3542,12 @@ const until=async(test,message)=>{
 
     def test_console_news_records_the_open_page_and_names_pages_with_new_items(self) -> None:
         configuration = conf.path("console")
-        _ = configuration.write_text(re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M))
+        source = re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M)
+        # The test needs a second page with an items function.
+        _ = configuration.write_text(source
+            + "\npage.review.label=Review\npage.review.icon=inbox\npage.review.title=Review\n"
+            + "page.review.url=python:scripts.review_links.review_page:page_url\n"
+            + "page.review.items=python:scripts.review_links.review_page:waiting_items\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
             "STAFF_FILE": str(self.root.parent / "staff.json")})))

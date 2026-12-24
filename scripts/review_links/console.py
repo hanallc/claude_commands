@@ -22,12 +22,12 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_footer
-from scripts.production import list_records, list_settings, record_store, staff, the_list, workflow
+from scripts.production import list_records, record_store, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
-    change_page, console_down, console_theme, for_you, new_item_dialog, page_frame, quota_badge, record_table, review_link,
+    change_page, console_down, console_theme, for_you, new_item_dialog, page_frame, quota_badge, review_link,
     review_legacy, review_submissions, save_outbox,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
@@ -1032,10 +1032,8 @@ def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Una
     content = content.replace("<!-- CLOSE -->", icon_svg("panel-left-close"))
     content = content.replace("<!-- OPEN -->", icon_svg("panel-left-open"))
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
-    if any(map(list_settings.is_moved, list_settings.Family)):
-        content = content.replace('/* resolve old addresses */',
-                                  "if (identity === 'review' || legacyTypes.has(identity)) return;")
-    content = content.replace('<script>', '<script>'+save_outbox.SCRIPT+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
+    content = content.replace('<script>', '<script>'+save_outbox.SCRIPT+page_frame.DETAIL_END_SCRIPT, 1)
+    content = content.replace("__NEEDS_ME_QUERY__", json.dumps(FOR_YOU_QUERY))
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
     content = content.replace("/* Phone query */", PHONE_QUERY)
     return content.replace("<!-- NEEDS ME LABEL -->", html.escape(definition.word(list_records.ItemMark.NEEDS_ME)))
@@ -1260,12 +1258,6 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <script>
 <!-- NAV BADGES SCRIPT -->
 (() => {
-  // A direct request in the Review frame can follow the server redirect here.
-  if (window.frameElement?.dataset.consolePage === 'review' && location.search === needsMeQuery) {
-    window.frameElement.openNeedsMe?.();
-    location.replace(window.frameElement.dataset.reviewPath || '/console/review.html');
-    return;
-  }
   const shell = document.getElementById('console-shell');
   /* Outage script. */
   const toggle = document.getElementById('nav-toggle');
@@ -1318,8 +1310,6 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const frames = new Map();
   const frameNavigation = new WeakMap();
   const placeKey = identity => 'at.' + identity;
-  const legacyTypes = new Map([['changes','change'],['questions','question'],['investigations','investigation']]);
-  const reviewEntry = entries.find(entry => entry.dataset.page === 'review');
   const studioEntry = entries.find(entry => entry.dataset.page === 'studio');
   const storageKey = 'admin-console.navigation-collapsed';
   let desktopCollapsed = false;
@@ -1348,8 +1338,6 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       // Accept the page path and the Studio card path for Studio.
       const path = new URL(base, location.href).pathname;
       if (target.origin === location.origin && (target.pathname === path || target.pathname === oldPath)) {
-        // Let Review handle an action link without loading the console in its frame.
-        if (entry === reviewEntry && actionPlace(target.searchParams)) return path + '#' + target.searchParams;
         return path + target.search + target.hash;
       }
       if (target.origin === location.origin && entry.dataset.page === 'studio' &&
@@ -1380,22 +1368,18 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     return true;
   }
   function record(entry) {
-    let place, state = history.state;
+    let place;
     try {
       const frame = frames.get(entry.dataset.page);
       if (!frameNavigation.get(frame)?.canRecord()) return;
       const child = frame.contentWindow;
       const at = child.location;
       place = placeOf(entry, at.pathname + at.search + at.hash);
-      if (entry.dataset.page === 'review') {
-        const table = child.history.state?.recordTable;
-        state = table ? {reviewPlace: {place, table}} : null;
-      }
     } catch (_) { return; }
     const url = new URL(location.href);
     if (place === entry.dataset.url) url.searchParams.delete(placeKey(entry.dataset.page));
     else url.searchParams.set(placeKey(entry.dataset.page), place);
-    history.replaceState(state, '', url);
+    history.replaceState(history.state, '', url);
   }
   function frameFor(entry) {
     let frame = frames.get(entry.dataset.page);
@@ -1404,14 +1388,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     frame.dataset.consolePage = entry.dataset.page;
     frame.hidden = true;
     frame.consoleLinkHandler = openFrameLink;
-    if (entry === reviewEntry && studioEntry) {
-      frame.dataset.reviewPath = entry.dataset.url;
-      frame.openNeedsMe = () => openConsolePlace(studioEntry, new URL(mobileNeedsMe.href));
-    }
     const savedPlace = () => placeOf(entry, new URL(location.href).searchParams.get(placeKey(entry.dataset.page)));
     const target = savedPlace();
-    const restored = history.state?.reviewPlace;
-    if (entry.dataset.page === 'review' && restored?.place === target) frame.reviewPlace = restored;
     let pendingPlace, readyDocument, retry;
     let reloading = false;
     const recordPlace = () => record(entry);
@@ -1587,17 +1565,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     }
     showNews();
   }
-  function select(identity, navigate = false, destination) {
-    const kind = legacyTypes.get(identity);
-    if (kind && reviewEntry) {
-      const url=new URL(location.href);
-      const previous=new URL((destination ?? url).searchParams.get(placeKey(identity)) || '/console/changes.html',location.origin);
-      const filters=recordPlaceParams(reviewPlaceOptions,previous);
-      filters.set('type',kind);legacyReviewPlace(filters,kind);
-      url.searchParams.set('at.review','/console/review.html#'+filters);
-      openConsolePlace(reviewEntry, url, navigate);
-      return;
-    }
+  function select(identity, navigate = false) {
     const selected = pages.find(entry => entry.dataset.page === identity) || entries.find(entry => !entry.hidden);
     if (!selected) return;
     pageLinks.forEach(entry => {
@@ -1649,12 +1617,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     if (url.origin !== location.origin || url.pathname !== '/console/') return;
     studioPlace(url);
     const identity = url.searchParams.get('page');
-    /* resolve old addresses */
-    if (reviewEntry && legacyTypes.has(identity)) {
-      event.preventDefault();
-      select(identity, true, url);
-      return;
-    }
+    // The server opens an address whose page has no entry, such as an old Review link.
     const entry = pages.find(page => page.dataset.page === identity);
     if (!entry) return;
     event.preventDefault();
@@ -1718,7 +1681,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const start = new URL(location.href);
   // The For you page left the console. Its old links open the Needs me list of the Studio (List 3193).
   if (start.searchParams.get('page') === 'for-you' && studioEntry) {
-    const needsMe = new URLSearchParams(needsMeQuery);
+    const needsMe = new URLSearchParams(__NEEDS_ME_QUERY__);
     for (const [name, value] of needsMe) start.searchParams.set(name, value);
     history.replaceState(history.state, '', start);
   }
