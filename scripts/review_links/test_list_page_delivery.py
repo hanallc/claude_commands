@@ -3247,7 +3247,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertIn(seen, list_page.SCRIPT)
         self.assertIn(apply, list_page.SCRIPT)
         script = list_page.SCRIPT.replace(ready, """
- await new Promise(resolve=>{window.releaseRedraw=resolve;});
+ if(window.holdRedraw) await new Promise(resolve=>{window.releaseRedraw=resolve;});
  """ + ready, 1)
         timer = "setTimeout(()=>clearStudioPointerHold(hold),duration)"
         self.assertIn(timer, script)
@@ -3278,7 +3278,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     _ = the_list.update(MORTY.id, item.id, {
                         "latest_status": " ".join(["Read the current result."] * (index * 12)),
                     }, source="morty")
+                    # A page load can show a kept page first. Its own refresh must not wait for a release.
                     _ = self.studio_evaluate("""
+ window.holdRedraw=true;
  window.releaseRedraw=null;
  window.hoverExpired=false;
  window.redrawApplied=false;
