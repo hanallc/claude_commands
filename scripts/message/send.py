@@ -17068,18 +17068,22 @@ GROUP_ENTRY = re.compile(r"^(?=\d+\. [^\n]*\n   Sent: )", re.MULTILINE)
 
 
 def received_messages(session: str, sender: str, at: str) -> list[str]:
-    """Find each message that the session read from this sender at this Sent time. A group gives only its entry."""
+    """Find each message that the session read from this sender at this Sent time. A group gives only its entry.
+
+    The Sent time has no date. The first line of each result gives the time of the transcript line.
+    """
     name = re.compile(rf"(?<![\w-]){re.escape(sender)}(?![\w-])", re.IGNORECASE)
     sent = re.compile(rf"^\s*Sent: {re.escape(at)}\b", re.MULTILINE)
-    found: dict[str, None] = {}
+    found: dict[str, str] = {}
     for source in unread_sources(session):
         for line in transcripts.transcript_lines(source):
             if b"cross-session-message" not in line or f"Sent: {at}".encode() not in line:
                 continue
             match transcripts.transcript_fields(line):
-                case {"type": "attachment", "attachment": {"type": "queued_command", "prompt": object() as content}}:
+                case {"type": "attachment", "attachment": {"type": "queued_command", "prompt": object() as content},
+                      "timestamp": str() as read_at}:
                     pass
-                case {"type": "user", "message": {"content": object() as content}}:
+                case {"type": "user", "message": {"content": object() as content}, "timestamp": str() as read_at}:
                     pass
                 case _:
                     continue
@@ -17096,8 +17100,9 @@ def received_messages(session: str, sender: str, at: str) -> list[str]:
                     entries = [body] if header and name.search(header[3] or "") else []
                 else:
                     entries = [entry.strip() for entry in entries if name.search(entry.partition("\n")[0])]
-                found.update(dict.fromkeys(entry for entry in entries if sent.search(entry)))
-    return list(found)
+                for entry in filter(sent.search, entries):
+                    _ = found.setdefault(entry, shown_time(datetime.fromisoformat(read_at), labeled=True))
+    return [f"Read: {read_at}\n{entry}" for entry, read_at in found.items()]
 
 
 def print_received(sender: str, at: str) -> int:

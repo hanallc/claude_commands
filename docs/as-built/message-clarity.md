@@ -568,6 +568,7 @@ At each saved deadline, the worker attempts one notice to the sender if the row 
 The same rule for late group messages prevents repeated attempts.
 The command `send.py received NAME HH:MM` prints again a message that the calling Claude session read.
 It reads the transcript of that session and changes nothing. For a group, it prints only the entry of that sender.
+The Sent time has no date, so the first line of each result gives the date and time when the session read it.
 The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
 It releases the conversation lock before it waits for shared state.
 It releases both locks before it prints the messages.
