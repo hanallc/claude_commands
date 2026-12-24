@@ -2033,8 +2033,8 @@ def send_merge_wake(member: staff.StaffId, text: str, *, key: str = "") -> bool:
     from scripts.message import session_send
 
     try:
-        command = [*session_send.session_send_argv(member, urgent=True, sender="land_queue"),
-                   "--key", key or f"merge-line-{member}"]
+        command = session_send.session_send_argv(member, "--key", key or f"merge-line-{member}",
+                                                 urgent=True, sender="land_queue")
         result = subprocess.run(command, input=text, capture_output=True, text=True, check=False,
                                 env=session_send.notice_environment())
     except OSError as error:

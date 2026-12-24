@@ -756,10 +756,10 @@ class MacReading:
 
 
 def mac_snapshot(snapshots: target_availability.Snapshots) -> targets.TargetSnapshot | None:
-    if isinstance(snapshots, tuple):
-        return next((snapshot for snapshot in snapshots
-                     if isinstance(snapshot.target, target_config.SshTarget) and snapshot.target.platform == "macos"), None)
-    return None
+    if isinstance(snapshots, target_availability.SnapshotsUnreadable):
+        return None
+    snapshot = target_availability.macos_snapshot(snapshots)
+    return None if isinstance(snapshot, target_availability.NoMacTarget) else snapshot
 
 
 def read_mac(snapshot: targets.TargetSnapshot) -> MacReading:

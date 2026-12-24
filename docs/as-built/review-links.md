@@ -674,8 +674,8 @@ A reload or a shared link opens each page at its recorded place.
 The console takes a recorded place only when its path is the configured path of that page; otherwise it opens the configured URL.
 A place equal to the configured URL removes its `at.<id>` key.
 The console reads a frame's place when the frame loads and at each `hashchange` in the frame.
-A frame load that fails, such as a refused connection, shows the browser's error page.
-The console then loads the frame's last place again after `frame_retry_seconds` in `config/review_links.conf`, which starts at 2 seconds.
+If a frame fails to load, the console retries its last place after `frame_retry_seconds` (2 seconds).
+The console checks its health before it shows the outage page.
 A page that changes its place with `history.replaceState` posts `console-place` to its parent, so the console reads the place again.
 
 A page in a hidden frame can pause its refresh: `window.frameElement?.hidden === true` while the frame is hidden.
@@ -6591,13 +6591,18 @@ If that holder is the failed recipient or is absent, the time limit starts again
 Each open save uses the same time limit, which starts when the server stores the save.
 Saves that must keep their order give one alert, for the oldest open save.
 A save that waited behind another starts its time limit when it becomes the oldest.
+The limit is `save.failed_alert_minutes` (5 minutes) when the server fails to apply the save.
+It starts at the first failed try. A reply that only waits for a delivery ends it.
+That alert names the item with its title, the button and the count of the later saves that wait behind the save.
+Each save gives one alert, so the later limit gives no second alert.
 The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
 Kill and settings are such saves.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.
-An open save gets no added write before its alert. The end of a List stop starts a new hour for it.
+An open save gets no added write before its alert, except the time of its first failed try.
+A restart keeps that time. The end of a List stop starts each limit again.
 The hold keeps the alert key across a restart. The server continues to retry the save.
 
 `scripts/review_links/save_receipts.check(path, headers, body, request_id)` reads the stored request and the published records.
@@ -6711,3 +6716,56 @@ A later change can remove that evidence.
 The first Start write has the same limit until the feedback write.
 The check cannot reconstruct an expired receipt or the original page detail.
 A recovered List reply can set `detail_unavailable` so the page can read the item again.
+
+## Console outage page and alert
+
+### Health check
+
+The browser and the watch use `GET /console/health` without a token.
+The server replaces `.review-link-holds/health` and syncs the file and its folder.
+It returns HTTP 200 with `{"ok": true}` on success.
+If the write or sync fails, it returns HTTP 503 with `{"code": "console_down"}`.
+The check runs independently of page builds, saves and List stops.
+
+### Outage page
+
+A tab that already has the console can show the outage page without the server.
+A new tab shows the browser error page if it cannot reach the server.
+A slow page request starts a health check.
+A pending save or a List stop alone does not show the outage page.
+
+The browser counts consecutive health failures from the first refused connection, broken connection or `console_down` reply.
+For a connected request without an answer, the browser waits `console_down.no_answer_seconds` (60 seconds) before it starts the count.
+It keeps that request open and starts another check.
+After `console_down.after_seconds` (10 seconds) of failures, the outage page covers the console.
+Any HTTP 200 health reply clears the count, even if it arrives late.
+A slow server or a short restart can thus finish without an outage page.
+
+The page shows the outage time and tells the user that builds repairs the console.
+It adds `console_down.ask_minutes` (15 minutes) to the outage time to show when to ask builds in Herdr.
+If the browser has a stored press, the page shows its button, item, time and whether it includes words.
+The browser checks health every `frame_retry_seconds` (2 seconds) during the outage.
+After HTTP 200, it sends the stored entries and restores the page with its boxes and scroll position.
+
+### Outage alert
+
+Every 15 seconds, the notifier starts `console_watch.py` on the console machine if the previous watch has stopped.
+The watch allows two seconds to connect.
+It requests `/console/health` and waits up to `console_down.no_answer_seconds` (60 seconds) for an answer.
+If the read times out, the watch sends the alert immediately. The outage starts when the read starts.
+HTTP 200 clears the outage without a message, even after a slow answer.
+HTTP 404 also clears it because an older server has no health check.
+HTTP 503 with `code=console_down` means that the disk refuses writes.
+The watch treats other failures as no answer.
+
+The watch saves the first failure time and delivery state in `$XDG_RUNTIME_DIR/alerts/console-down`.
+The user runtime folder uses memory so a full disk does not block the watch.
+The default runtime folder is `/run/user/<uid>`.
+For refused or broken connections and disk errors, the watch waits `console_down.alert_after_seconds` (30 seconds) from the first failure.
+Alert 81 sends one urgent message to the holder of the duty in `console_down.alert_recipient` (`build-queue-alerts`, held by builds).
+The message gives the first failure time in the user zone, the cause and the state of the console service.
+The watch retries on each tick until the sender delivers or keeps the message.
+Each outage has one message key, so the sender accepts its alert one time.
+The Alerts page switch controls this alert.
+If the watch cannot save the first failure time, it prints the error and sends the alert immediately, one time each UTC day.
+If it cannot save the receipt, it prints the error. The message key prevents a second copy.

@@ -33,6 +33,9 @@ An exit keeps the duties on their current row. An exited row cannot receive duti
 
 `DELIVERY_FAMILY` names the family of each delivery duty. `staff.can_take_duty` and `staff.move_duty` allow only a unit that runs on that family.
 `models_registry.member_family` gives the family of the unit. An unknown family is refused.
+The holder keeps its family. Each staff write that moves it to the other family is refused, and the model commands refuse before they stop a session.
+A model change for all units leaves the holder out when it would change its family, and names it.
+`agents exit` of a holder works and prints that urgent mail of the family waits.
 The JSON row of a holder has the integer `delivery_generation`. The staff writer sets it in the same transaction as each staff edit.
 The first holder gets 1. The number grows by 1 when the duty moves, or when the session, family, account home, machine or exit state of the holder changes.
 Other changes keep the number. A row without a delivery duty has no `delivery_generation`.
@@ -637,6 +640,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/change_browser.py` | read | QuestionStaff.read resolves question answer recipients; the shared routing record supplies question owners |
 | `scripts/review_links/change_page.py` | read | snapshot resolves Review owners; QuestionStaff.read resolves saved questions during delivery recovery and owner answers; source_name names each source |
 | `scripts/review_links/console.py` | read | local_snapshot gives the staff rows for the page owner controls in the unavailable view; StaffRow (type) checks the shown owner |
+| `scripts/review_links/console_watch.py` | read | `duty_alert.configured` finds the holder of the duty in `console_down.alert_recipient` when alert 81 goes out |
 | `scripts/review_links/decision_items.py` | read | snapshot routes each moved record to its List owner and names the new owner in an Approve record |
 | `scripts/review_links/for_you.py` | read | snapshot names each For you action owner and finds the open run of a waiting worker's unit |
 | `scripts/review_links/for_you_rows.py` | read | Requesters resolves each sender through the staff snapshot and producer map. |

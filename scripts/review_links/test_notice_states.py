@@ -403,7 +403,7 @@ class NoticeStates(ReviewLinksServerFixture):
         group = review_hold.BatchRecipientKey(owner.id)
         source = list_records.folder(keeper.id) / f"{item.id}.md"
         key = change_page.review_delivery_key(source, item.id, request)
-        address = "session:" + owner.current_session
+        address = "staff:" + owner.id
         responses: list[str] = []
         stop = place.startswith("A")
 
@@ -498,7 +498,7 @@ class NoticeStates(ReviewLinksServerFixture):
                         return
                     for count in (2, 3):
                         tick.return_value = send.now() + timedelta(minutes=1)
-                        _ = send.deliver_kept(staff.StaffId(address))
+                        _ = send.deliver_kept(owner.id)
                         self.server.resend_list_words()
                         check(count == 3, count if count < 3 else 0, count)
                     self.assertTrue(send.read_key_states()[key].get("missed_reviews", {})[owner.id].get("copies_exhausted"))
@@ -596,14 +596,14 @@ class NoticeStates(ReviewLinksServerFixture):
                     clock.return_value = at + timedelta(minutes=minute)
                     if minute != 1 or place != "lost":
                         self.server.resend_list_words()
-                    _ = send.deliver_kept(staff.StaffId(address))
+                    _ = send.deliver_kept(owner.id)
                     self.assertEqual(send.review_copies(key, owner.id), 0, minute)
                     if place == "C":
                         send.report_overdue_messages(group)
                         alerts = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
                         self.assertEqual(len(alerts), int(minute >= 16), minute)
                     else:
-                        _ = send.check_kept_notices(send.kept_member(staff.StaffId(address)))
+                        _ = send.check_kept_notices(send.kept_member(owner.id))
                         self.assertEqual(len(fixture.relayed), int(place == "B") + int(minute >= 15), minute)
             else:
                 clock.return_value = at + timedelta(minutes=31)
@@ -617,10 +617,10 @@ class NoticeStates(ReviewLinksServerFixture):
                 self.assertIn(words, send.pending(send.staff_queue_key(reader.id)))
             elif place == "A":
                 # The List alert also covers the sender.
-                _ = send.check_kept_notices(send.kept_member(staff.StaffId(address)))
+                _ = send.check_kept_notices(send.kept_member(owner.id))
                 self.assertEqual(len(fixture.relayed), 1)
             elif place in ("B", "lost"):
-                member = send.kept_member(staff.StaffId(address))
+                member = send.kept_member(owner.id)
                 _ = send.check_kept_notices(member)
                 _ = send.check_kept_notices(member)
                 alert = fixture.relayed[-1]
@@ -644,7 +644,7 @@ class NoticeStates(ReviewLinksServerFixture):
                              kept_after_busy=True)
                 clock.return_value = send.now() + timedelta(minutes=16)
                 with patch.object(send, "queued_review_arrived", side_effect=AssertionError("Repeated receipt scan")):
-                    _ = send.check_kept_notices(send.kept_member(staff.StaffId(address)))
+                    _ = send.check_kept_notices(send.kept_member(owner.id))
                 self.assertTrue(send.review_delay(send.read_key_states(), saved.message_id))
                 self.server.resend_list_words()
                 check(True, 0, 0)
@@ -656,7 +656,7 @@ class NoticeStates(ReviewLinksServerFixture):
             elif place in ("A", "B", "lost"):
                 fixture.session(owner.current_session, owner.name)
                 fixture.staff_rows[owner.current_session] = owner
-                self.assertEqual(send.deliver_kept(staff.StaffId(address)), 0)
+                self.assertEqual(send.deliver_kept(owner.id), 0)
                 self.assertIn(words, fixture.relayed[-1].text)
             else:
                 return

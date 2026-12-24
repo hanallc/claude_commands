@@ -1433,7 +1433,7 @@ class ListPageTests(ListPageFixture):
                 thread.join()
         send.assert_called_once()
         assert send.call_args is not None
-        self.assertEqual(send.call_args.args[0], f"session:{DWIGHT.current_session}")
+        self.assertEqual(send.call_args.args[0], f"staff:{DWIGHT.id}")
         self.assertIn("Which check passed?", cast(str, send.call_args.args[2]))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -2530,7 +2530,7 @@ class ListPageTests(ListPageFixture):
             list_page.deliver(delivery)
             send.assert_called_once()
             self.assertEqual(send.call_args.args,
-                             (f"session:{moved.current_session}", change_page.SENDER,
+                             (f"staff:{moved.id}", change_page.SENDER,
                               f"Studio: nate's words for item {item.number}\nKeep these words."))
             self.assertEqual(send.call_args.kwargs["recipient_key"], DWIGHT.id)
         saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[fields["request"]]
@@ -2581,7 +2581,7 @@ class ListPageTests(ListPageFixture):
         with patch.object(change_page, "send_message") as send, redirect_stderr(io.StringIO()):
             list_page.deliver(delivery)
             send.assert_called_once()
-            self.assertEqual(send.call_args.args[0], f"session:{OWNER.current_session}")
+            self.assertEqual(send.call_args.args[0], f"staff:{OWNER.id}")
             alert = cast(str, send.call_args.args[2])
             list_page.recover_notices(root)
             send.assert_called_once()

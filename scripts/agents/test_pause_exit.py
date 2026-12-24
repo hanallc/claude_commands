@@ -9,6 +9,7 @@ import time
 from dataclasses import replace
 from functools import cached_property, partial
 from contextlib import redirect_stdout
+from pathlib import Path
 from typing import Literal, cast, final, override
 from unittest import mock
 
@@ -293,6 +294,17 @@ class PauseExitTests(StaffTestCase):
                         self.assertEqual(staff.by_id(self.child.id), self.child)
                         every = unit_lookup.LabeledProductions({}, {self.owner.name: (self.unit.name,)})
                         self.assertEqual(live_units.units_in(self.owner.name, every)[0].status, "exited")
+
+    def test_the_exit_of_a_delivery_holder_says_what_waits(self) -> None:
+        _ = staff.set_home(self.unit.id, staff.SessionHome(Path("/fixture/.claude3")))
+        _ = staff.move_duty(staff.Duty.CLAUDE_DELIVERY, self.unit.id)
+        name = self.unit.name
+        paused = self.agents("pause", name, "--why", "maintenance")
+        exited = self.agents("exit", name, "--why", "maintenance")
+        self.assertEqual((paused.returncode, exited.returncode), (0, 0), paused.stderr + exited.stderr)
+        self.assertNotIn("Urgent mail", paused.stdout)
+        self.assertIn(f"{name}: exited\nUrgent mail for Claude waits until {name} runs again or the duty moves: "
+                      + "agents duty move claude-delivery --to STAFF.\n", exited.stdout)
 
     def test_finish_step_waits_for_the_current_worker_task_before_stopping(self) -> None:
         for command in ("pause", "exit"):

@@ -920,7 +920,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                          ["started kid: herdr session attach agents, workspace kid, tab kid", "kid now reports to top"])
         self.assertEqual(self.parent_of("kid"), "top")
         # The parent ran the command and reads its output; only the child is told.
-        self.assertEqual(self.sent_to(), ["session:cfc4564d-fed3-5803-9a4c-e3119733bb53"])
+        self.assertEqual(self.sent_to(), ["staff:cfc4564d-fed3-5803-9a4c-e3119733bb53"])
         calls = self.herdr_calls()
         self.assertIn(["--user", "start", "herdr-agents.service"], calls)
         opened = self.opened()
