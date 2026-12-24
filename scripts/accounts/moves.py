@@ -580,6 +580,12 @@ def member_move_revision(group: role_map.Role, *, member: str, target: str = "",
         return _pin_revision(selection)
 
 
+def has_open_family_switch(member: staff.StaffId) -> bool:
+    """Check for a change between Claude and Codex that did not end."""
+    claim = read_member_move_claims(member).admitted
+    return isinstance(claim, MemberMoveClaim) and claim.request.driver is ProfileFamilyMove.SWITCH
+
+
 def _profile_switch_owns_account(member: staff.StaffId, target: str) -> bool:
     claim = read_member_move_claims(member).admitted
     return (isinstance(claim, MemberMoveClaim) and claim.request.driver is ProfileFamilyMove.SWITCH
@@ -1504,6 +1510,8 @@ class ConfirmedMove(MoveCommon):
     config_dir: NotRequired[str]
     worker: NotRequired[str]
     run: NotRequired[str]
+    # The members that a confirmed group move left on their account, with the reason.
+    unmoved: NotRequired[dict[str, str]]
 
 
 class FailedMove(MoveCommon):

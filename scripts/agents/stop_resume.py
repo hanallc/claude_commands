@@ -1767,9 +1767,14 @@ def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
         command = ["resume", row.name]
         for saved in moves.profile_submissions():
             # A paused move has a result. Only a resume of the member continues it.
-            if saved.operation_id != request.operation or saved.result:
+            if saved.operation_id != request.operation or saved.result or isinstance(row.paused, staff.Paused):
                 continue
             scope, target = saved.request_target()
+            member = _move_member(saved, row.id)
+            if not isinstance(member, NoOpenProfileMove) and member["account"] != request.account:
+                # An account move gave the switch another account, so only a move to that account finishes it.
+                command = ["move", row.name, request.account]
+                continue
             command = ["set-model", scope.role, *(word for word in (target.model, target.effort) if word)]
             for option, value in (("--member", scope.member), ("--account", target.account),
                                   ("--request-id", saved.request_id), ("--preview-id", saved.preview_id)):
@@ -2016,6 +2021,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
         if is_test_kind(row.kind):
             _ = moves.test_member_account(group, requested=account)
         launch = restart.prepare_profile_switch(row, record, settings, account, operation, configuration=configuration,
+                                                started=bool(journal.destination),
                                                 mode=restart.destination_code_mode(row, journal.source_mode))
         if journal.needs_preflight and not preflight_checked:
             preflight_profile_switch((row.id,))
@@ -4036,6 +4042,71 @@ def resume_worker_program(row: StaffRow, record: StaffSnapshot,
         return move
     with worker_switch.use_task_lock(hold):
         return _resume_profile_switch(row, record, move, to="", began=monotonic())
+
+
+class WorkerSwitchCleared(Enum):
+    CURRENT = "the switch did not change the worker"
+
+
+def _use_move_account(row: StaffRow, move: OpenProfileMove, claim: moves.MemberMoveClaim, target: str) -> OpenProfileMove:
+    """Start the new session of a switch on the target of the account move, if both use the same program."""
+    label = note_file.parse_account_label(target)
+    if (isinstance(move.settings, SourceProgram) or target == claim.request.account
+            or not isinstance(label, note_file.NumberedAccountLabel) or label.tool != move.settings.kind):
+        return move
+    group = role_map.member_account_role(moves.member_group(row), move.settings.kind)
+    test_member = is_test_kind(row.kind)
+    revision = moves.member_move_revision(group, member=row.id, target=target, test_member=test_member)
+    if not revision or not moves.pin_member(row.id, group, target, expected_revision=revision, test_member=test_member):
+        raise ValueError(f"the account selection does not permit {target}")
+    request = replace(claim.request, account=target)
+    moves.replace_admitted_member_move_request(row.id, claim, request)
+    return replace(move, request=request)
+
+
+def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_panes.WorkerLockHold, target: str
+                         ) -> ClaudeUp | ResumeFailed | WorkerSwitchCleared:
+    """End the open program change of a worker before its account move. A rollback returns `ResumeFailed`.
+
+    The caller holds the worker lock. A change that cannot end raises the refusal with its command."""
+    from scripts.agents import worker_switch
+
+    claim = moves.read_member_move_claims(row.id).admitted
+    if not isinstance(claim, moves.MemberMoveClaim):
+        raise ValueError(f"{row.name}: the open switch changed")
+    try:
+        if isinstance(row.paused, staff.Paused):
+            raise ValueError("the worker is paused")
+        move = _open_profile_move(row, None)
+        if isinstance(move, NoOpenProfileMove) or not isinstance(saved := move.submission, moves.ProfileSubmission):
+            raise ValueError("the request of the switch is not saved")
+        journal = ProfileSwitchJournal.read(_profile_switch_path(claim.request.operation, row.id), row)
+        fenced = isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.fenced
+        # The submission claim refuses while the process of the switch still runs.
+        with (moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview)
+              if not saved.result else nullcontext()):
+            if journal.step is ProfileSwitchStep.ADMITTED and not fenced:
+                _ = staff.end_live_switch(row)
+                if not moves.finish_member_move(row.id, claim):
+                    raise ValueError("the claim of the switch changed")
+                return WorkerSwitchCleared.CURRENT
+            if journal.step in (ProfileSwitchStep.FENCED, ProfileSwitchStep.STOPPED, ProfileSwitchStep.EXPORTED):
+                move = _use_move_account(row, move, claim, target)
+        # The resume takes the submission claim itself. The worker lock covers the time between the two.
+        with worker_switch.use_task_lock(hold):
+            result = _resume_profile_switch(row, record, move, to="", began=monotonic())
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        reason = " ".join(str(error).splitlines())
+    else:
+        if isinstance(result, ClaudeUp):
+            return result
+        if (isinstance(result, ResumeFailed)
+                and isinstance(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove)):
+            return result
+        reason = result.reason if isinstance(result, ResumeFailed) else "the worker session was not found"
+    request = _open_switch_request(row)
+    refusal = open_move_refusal(row, claim.request if isinstance(request, NoOpenProfileMove) else request)
+    raise ValueError(f"{refusal} The account move could not finish it: {reason}")
 
 
 def _open_producer_switch(row: StaffRow) -> moves.MemberMoveRequest | NoOpenProfileMove:
