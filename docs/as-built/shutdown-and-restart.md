@@ -439,6 +439,7 @@ Python replaces itself with that Bash, which starts Claude as its direct child a
 Its memory stays below `wait_memory_limit_kb` in `config/waits.conf`.
 When Claude ends with a restart request or a hold, Bash replaces itself with `relaunch.py run`, which reads it.
 Without them, Bash ends with the exit code of Claude.
+A failed start of Claude follows the same rule: a restart request or a hold still applies, because the next start can succeed.
 Claude gets the environment and the signal state of a start without this Bash.
 A saved launch keeps its conversation marks but cannot replace an explicit destination account.
 A failed unit stay observation names the unit by its full staff name.
