@@ -40,7 +40,7 @@ class CiRunsTests(unittest.TestCase):
     def test_a_row_belongs_to_the_one_job_that_ran_before_and_after_its_start(self) -> None:
         later = ci_runs.RunnerJob(RUN, "hana-linux-2", "natedev", ROW_START + 1)
         other = ci_runs.RunnerJob(RUN, "hana-linux-1", "natedev", ROW_START - 10)
-        cases: tuple[tuple[str, float, tuple[ci_runs.RunnerJob, ...], ci_runs.CiMachine, str, ci_runs.RunnerJob | None], ...] = (
+        cases: tuple[tuple[str, float, tuple[ci_runs.RunnerJob, ...], str, str, ci_runs.RunnerJob | None], ...] = (
             ("the runner of the row", ROW_START, (LINUX, other, MAC), "natedev", "hana-linux-2", LINUX),
             ("the Mac row has no runner name", ROW_START, (LINUX, MAC), "mac", "", MAC),
             ("the answer is older than the row", ROW_START - 1, (LINUX,), "natedev", "hana-linux-2", None),
@@ -81,7 +81,7 @@ class CiRunsTests(unittest.TestCase):
         with redirect_stderr(StringIO()):
             self.assertEqual(ci_runs.saved_answer(), ci_runs.RunnerJobs())
 
-    def test_github_is_asked_only_for_a_missing_run_and_not_before_the_wait_ends(self) -> None:
+    def test_github_is_not_asked_again_before_the_wait_ends(self) -> None:
         reads: list[Future[None]] = []
 
         def start(_read: object, _name: str) -> Future[None]:
@@ -91,17 +91,13 @@ class CiRunsTests(unittest.TestCase):
         refresh = ci_runs.RunnerJobsRefresh()
         with (patch.object(background_read, "start", new=start),
               patch.object(queue_view, "mac_activity_refresh_seconds", return_value=30), redirect_stderr(StringIO())):
-            refresh.update(False, 100)
-            self.assertEqual(len(reads), 0)
-            refresh.update(True, 100)
-            refresh.update(True, 200)
+            refresh.update(100)
+            refresh.update(200)
             self.assertEqual(len(reads), 1)
             reads[0].set_exception(ci.GhError("no answer"))
-            refresh.update(True, 129)
+            refresh.update(129)
             self.assertEqual(len(reads), 1)
-            refresh.update(False, 130)
-            self.assertEqual(len(reads), 1)
-            refresh.update(True, 130)
+            refresh.update(130)
             self.assertEqual(len(reads), 2)
 
 

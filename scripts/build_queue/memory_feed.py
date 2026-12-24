@@ -6358,7 +6358,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         ci_rows = [kill_action.ci_candidate(step, runner_jobs) for step in parsed.view.running]
         if not mac_status:
             ci_rows.extend(kill_action.mac_ci_candidate(build, runner_jobs) for build in mac_reading.builds)
-        ci_jobs_refresh.update(any(isinstance(row, kill_action.CiRunMissing) for row in ci_rows), time.monotonic())
+        if any(isinstance(row, kill_action.CiRunMissing) for row in ci_rows):
+            ci_jobs_refresh.update(time.monotonic())
     if mac_status:
         name = QueueRowName.fixed(QueueKind.MAC)
         work_rows.append({"kind": "mac-unavailable", "key": "mac-unavailable", **queue_row_labels(name, name), "unit": "—",

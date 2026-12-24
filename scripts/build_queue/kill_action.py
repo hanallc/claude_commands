@@ -130,7 +130,7 @@ class CiRunCandidate:
     row_start: str
     github_run: admission_records.GitHubRun
     runner: str
-    machine: ci_runs.CiMachine
+    machine: Literal["natedev", "mac"]
     started_at: float
 
     @property
@@ -341,7 +341,7 @@ class CiRunMissing:
     """A CI row that records no GitHub run, and no running job at GitHub is known to own it."""
 
 
-def ci_row_candidate(pid: int, recorded: admission_records.CiGitHubRun, runner: str, machine: ci_runs.CiMachine,
+def ci_row_candidate(pid: int, recorded: admission_records.CiGitHubRun, runner: str, machine: Literal["natedev", "mac"],
                      started_at: float, jobs: ci_runs.RunnerJobs) -> CiRunCandidate | CiRunMissing:
     if runner and isinstance(recorded, admission_records.GitHubRun):
         return CiRunCandidate(pid, "", recorded, runner, machine, started_at)

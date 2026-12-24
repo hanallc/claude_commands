@@ -1930,7 +1930,7 @@ document.getElementById("result").textContent =
                   mock.patch.object(ci_runs.RunnerJobsRefresh, "update") as update,
                   mock.patch.object(memory_feed, "host_name", return_value="natedev")):
                 page = memory_feed.reading(ci_jobs_refresh=ci_runs.RunnerJobsRefresh())
-                update.assert_called_once_with(asks, mock.ANY)
+                self.assertEqual(update.called, asks)
                 if expected:
                     self.assertEqual({entry["pid"]: entry.get("kill_ref") for entry in page["walk"]}, expected)
 

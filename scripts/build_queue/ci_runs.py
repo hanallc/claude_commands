@@ -12,16 +12,14 @@ import json
 from pathlib import Path
 import sys
 import time
-from typing import Literal, TypedDict, cast, final
+from typing import TypedDict, cast, final
 
 from scripts.build_queue import queue_view
 from scripts.build_queue.admission_records import GitHubRun
 from scripts.buildlog import ci
-from scripts.lib import background_read
+from scripts.lib import background_read, machines
 from scripts.lib.atomic_file import write_text_atomic
 
-# A plain alias, because the saved Kill record cannot read a `type` alias.
-CiMachine = Literal["natedev", "mac"]
 HOSTED_RUNNERS = "GitHub Actions"
 
 
@@ -30,7 +28,7 @@ class RunnerJob:
     """A running GitHub job on one of our runners."""
     run: GitHubRun
     runner: str
-    machine: CiMachine
+    machine: str
     started_at: float
 
 
@@ -40,7 +38,7 @@ class RunnerJobs:
     read_at: float = 0.0
     jobs: tuple[RunnerJob, ...] = ()
 
-    def owner(self, machine: CiMachine, runner: str, started_at: float) -> RunnerJob | None:
+    def owner(self, machine: str, runner: str, started_at: float) -> RunnerJob | None:
         """The one job that ran before and after the row started. An empty runner name matches each runner of the machine."""
         if self.read_at < started_at:
             return None
@@ -52,7 +50,7 @@ class RunnerJobs:
 class _JobRecord(TypedDict):
     run: dict[str, str | int]
     runner: str
-    machine: CiMachine
+    machine: str
     started_at: float
 
 
@@ -61,8 +59,10 @@ class _JobsRecord(TypedDict):
     jobs: list[_JobRecord]
 
 
-def job_machine(job: ci.GhJob) -> CiMachine:
-    return "mac" if any("macos" in label.casefold() for label in job["labels"]) else "natedev"
+def job_machine(job: ci.GhJob) -> str:
+    """The configured alias of the machine whose runner has the job."""
+    platform = "darwin" if any("macos" in label.casefold() for label in job["labels"]) else "linux"
+    return next(workstation.alias for workstation in machines.workstations() if workstation.platform == platform)
 
 
 def answer_path() -> Path:
@@ -107,13 +107,13 @@ def refresh() -> None:
 
 @final
 class RunnerJobsRefresh:
-    """Ask GitHub beside the feed loop, and only for a CI row whose run is not known."""
+    """Ask GitHub beside the feed loop. The feed calls update only for a CI row whose run is not known."""
 
     def __init__(self) -> None:
         self._pending: Future[None] | None = None
         self._next_at: float = 0.0
 
-    def update(self, run_missing: bool, now: float) -> None:
+    def update(self, now: float) -> None:
         if self._pending is not None:
             if not self._pending.done():
                 return
@@ -122,6 +122,6 @@ class RunnerJobsRefresh:
             except (ci.GhError, OSError, ValueError, KeyError, TypeError) as error:
                 print(f"Builds: cannot read the GitHub jobs: {error}", file=sys.stderr)
             self._pending = None
-        if run_missing and now >= self._next_at:
+        if now >= self._next_at:
             self._next_at = now + queue_view.mac_activity_refresh_seconds()
             self._pending = background_read.start(refresh, "github-jobs-refresh")
