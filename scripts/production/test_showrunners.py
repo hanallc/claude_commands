@@ -650,15 +650,15 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
             # A timer whose check names no production doc is not a showrunner's: it is left out.
             f"show\tshow\t{LOS_ANGELES}\t{self.doc}"])
         self.assertEqual(self.successful("name", "show"), "show\n")
-        # A unit messages the showrunner's session on this machine, whoever else has its name.
-        self.assertEqual(self.successful("address", "show"), f"session:{fixture_runtime_id('live-id')}\n")
-        # The staff rename changes each display without changing the native recipient.
+        # A unit messages the showrunner by its staff ID, whoever else has its name.
+        self.assertEqual(self.successful("address", "show"), f"staff:{showrunners.owner_for('show').id}\n")
+        # The staff rename changes each display without changing the address.
         _ = self.record("unrelated registry name", "live-id", pid=pid)
         owner = showrunners.owner_for("show")
         _ = staff.rename(owner.id, "renamed")
         self.assertIn("renamed\trenamed\t", self.successful("list"))
         self.assertEqual(self.successful("name", "renamed"), "renamed\n")
-        self.assertEqual(self.successful("address", "renamed"), f"session:{fixture_runtime_id('live-id')}\n")
+        self.assertEqual(self.successful("address", "renamed"), f"staff:{owner.id}\n")
         self.assertFalse(self.config.exists())
 
     def test_address_follows_current_session_after_clear_while_timer_keeps_fixed_owner(self) -> None:
@@ -670,7 +670,7 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         _ = self.record("still-demo", current)
         configuration = self.notifier / f"showrunner-{row.id}" / "conf"
         before = configuration.read_bytes(), configuration.stat().st_mtime_ns
-        self.assertEqual(self.successful("address", "demo"), f"session:{current}\n")
+        self.assertEqual(self.successful("address", "demo"), f"staff:{row.id}\n")
         self.assertEqual(self.successful("name", "demo"), "demo\n")
         self.assertEqual((configuration.read_bytes(), configuration.stat().st_mtime_ns), before)
         self.assertIn("TARGET=session:" + row.id, configuration.read_text())

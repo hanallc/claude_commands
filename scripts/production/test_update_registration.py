@@ -233,7 +233,7 @@ class ProducerQuestionTests(RegistrationFixture):
                         change_page.recover_question_answers(change_page.DeliveryStatus(self.root / "links"))
                     else:
                         change_page.deliver(delivery, status)
-                self.assertEqual([recipient for recipient, _ in calls], [f"session:{replacement}"])
+                self.assertEqual([recipient for recipient, _ in calls], [f"staff:{self.producer.id}"])
                 self.assertTrue(all("Choose the first project." in message for _, message in calls))
                 self.assertEqual(status.slots(delivery.page, delivery.row).intents(), ())
                 self.assertEqual(registration.question_records_for_document(self.producer, registration.QuestionStaff.read())[-1].status,
@@ -257,7 +257,7 @@ class ProducerQuestionTests(RegistrationFixture):
             del name
             alert = "delivery needs attention" in message
             target = runner if alert else self.producer
-            self.assertEqual((recipient, recipient_key), (f"session:{target.current_session}", target.id))
+            self.assertEqual((recipient, recipient_key), (f"staff:{target.id}", target.id))
             calls.append(message)
             keys.append(key)
             if not alert:

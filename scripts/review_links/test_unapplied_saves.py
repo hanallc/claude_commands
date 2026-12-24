@@ -386,7 +386,7 @@ class UnappliedTests(ReviewLinksServerFixture):
                     with capture_sender("send_message") as send:
                         restarted = self.restart_server(case.root)
                         restarted.retry_review_words()
-                    messages = self.sent_messages(send).get(f"session:{note.producer}", [])
+                    messages = self.sent_messages(send).get(f"staff:{note.producer}", [])
                     self.assertEqual(len(messages), 0 if durable else 1, messages)
                     self.assertTrue(all("Keep the old note." in message for message in messages))
                     self.assertTrue(unapplied_saves.finish(note, list_page.deliver))

@@ -2699,7 +2699,7 @@ class ImageQuestionTests(ImagesFixture):
         self.assertEqual(images.waiting_images(console.NewsRequest(self.root)), frozenset())
         self.assertEqual(console.news(self.root, pages, 'changes'), ())
         assert self.owner is not None
-        self.assertEqual(self.sent[0][0], 'session:'+self.owner.current_session)
+        self.assertEqual(self.sent[0][0], f"staff:{self.owner.id}")
         self.assertIn(f"Images {record['id']}: Ask question", self.sent[0][2])
         self.assertIn("Check <the> table\nLook for:\n- Check the first row.\n"
                       + f"{change_page.PICTURE_CHANGE_LINE}\nWhich check passed?\n", self.sent[0][2])
