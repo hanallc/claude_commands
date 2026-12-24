@@ -485,7 +485,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         # Such a post gets its answer at once, not after half the page limit.
         result_wait = send_hold.result_wait
 
-        def wait_during_the_test(page_limit_seconds: float) -> float:
+        def wait_during_the_test(page_limit_seconds: float | None = None) -> float:
             return 0 if self.test_ended.is_set() else result_wait(page_limit_seconds)
 
         _ = self.enterContext(patch.object(send_hold, "result_wait", wait_during_the_test))
