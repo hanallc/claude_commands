@@ -1092,20 +1092,22 @@ def wait_for_metadata(root: Path) -> None:
 def start_browser_read(root: Path) -> threading.Thread:
     """Read the files of the first Chromium start in the background.
 
-    A new disk loads each block from its snapshot at the first read. Four readers leave disk time for the source copy.
+    A new disk loads each block from its snapshot at the first read.
+    Each thread is a daemon, so the guest can end during the read. An executor joins its threads at the exit.
     """
-    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import suppress
     import shutil
     import signal
-    import threading
 
     part_bytes = 8 * 1024 ** 2
+    sizes: list[int] = []
 
-    def read_part(part: tuple[Path, int]) -> int:
-        path, start = part
-        with path.open('rb', buffering=0) as source:
-            _ = source.seek(start)
-            return len(source.read(part_bytes))
+    def read_parts(parts: list[tuple[Path, int]]) -> None:
+        with suppress(OSError):
+            for path, start in parts:
+                with path.open('rb', buffering=0) as source:
+                    _ = source.seek(start)
+                    sizes.append(len(source.read(part_bytes)))
 
     def read_files() -> None:
         started = time.monotonic()
@@ -1116,11 +1118,14 @@ def start_browser_read(root: Path) -> threading.Thread:
                 return
             files = [Path(program[0]).with_name(name) for name in ('chromium', 'resources.pak', 'icudtl.dat')]
             parts = [(path, start) for path in files for start in range(0, path.stat().st_size, part_bytes)]
-            with ThreadPoolExecutor(max_workers=4) as readers:
-                size = sum(readers.map(read_part, parts))
+            readers = [threading.Thread(target=read_parts, args=(parts[first::4],), daemon=True) for first in range(4)]
+            for reader in readers:
+                reader.start()
+            for reader in readers:
+                reader.join()
             with (root / 'boot.log').open('a') as log:
                 _ = log.write(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-                              + f' browser files read: {size // 1024 ** 2} MiB in {time.monotonic() - started:.1f} s\n')
+                              + f' browser files read: {sum(sizes) // 1024 ** 2} MiB in {time.monotonic() - started:.1f} s\n')
         except (OSError, ValueError):
             pass
 
@@ -1199,7 +1204,7 @@ try:
             for name, version in zip(names, tools.map(tool_version, names)):
                 result['tools'][name] = version
         stage('tools checked')
-        if links.get('production') and links['step'] == 'size' and gate_request.get('task') != 'cargo':
+        if links.get('production') and gate_request.get('task') != 'cargo':
             start_browser_read(root)
         result['tools']['python_sqlite'] = sqlite3.sqlite_version
     if links['step'] == 'start':
