@@ -3584,6 +3584,11 @@ window.fetch=(url,options)=>{
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ // The page reads each reply in its own time. Wait for the result, not for a number of frames.
+ const until=async(test,label)=>{
+  for(const end=performance.now()+300000;performance.now()<end;await paint()) if(test()) return;
+  throw Error(label);
+ };
  try{
   const off=document.querySelector('[data-credit-account=codex1]');
   const on=document.querySelector('[data-credit-account=codex2]');
@@ -3602,14 +3607,18 @@ window.fetch=(url,options)=>{
    'the second request names the account and off');
   requests[1].reply(Response.json({state:'saved'}));await paint();
   check(on.getAttribute('aria-checked')==='false','success keeps the requested state');
-  requests[0].reply(Response.json({reason:'first failure',credit_use:false},{status:400}));await paint();
+  requests[0].reply(Response.json({reason:'first failure',credit_use:false},{status:400}));
+  await until(()=>requests.length===3,'the last press follows the first save');await paint();
   check(status.hidden && off.getAttribute('aria-checked')==='true','the result of an older press changes nothing');
-  check(requests.length===3 && requests[2].form.credit_use==='on','the last press follows and the press between is replaced');
-  requests[2].reply(Response.json({reason:'fixture failure',credit_use:false},{status:400}));await paint();
+  check(requests[2].form.credit_use==='on','the last press follows and the press between is replaced');
+  requests[2].reply(Response.json({reason:'fixture failure',credit_use:false},{status:400}));
+  await until(()=>!status.hidden,'the page shows the second failure');
   check(off.getAttribute('aria-checked')==='false','failure shows the live state');
-  check(!status.hidden && status.textContent.startsWith('codex1: fixture failure'),'the page shows the save error');
+  check(status.textContent.startsWith('codex1: fixture failure'),'the page shows the save error');
   off.click();
-  requests[3].reply(Response.json({reason:'no live state'},{status:400}));await paint();
+  await until(()=>requests.length===4,'the press after a failure sends a request');
+  requests[3].reply(Response.json({reason:'no live state'},{status:400}));
+  await until(()=>!status.hidden,'the page shows the last failure');
   check(off.getAttribute('aria-checked')==='false','the switch keeps the previous state without a live state');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
