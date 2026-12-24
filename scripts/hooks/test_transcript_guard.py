@@ -173,6 +173,43 @@ class TranscriptGuardTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command), "")
 
+    def test_a_quoted_greater_than_sign_is_no_redirection(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        search = ("import sys,json\nfor l in open(sys.argv[1]):\n    o=json.loads(l)\n"
+                  + "    if o.get(\"timestamp\",\"\")>\"2026-12-24T06:02\" and len(l)<9000: print(l[:3800])")
+        for command in (
+            f"python3 -c '{search}' '{self.conversation}'",
+            f"env -C /tmp ~/.claude/scripts/lib/py -I -c '{search}' {path}",
+            f"grep -o 'check.py --map[^|>]*' {path} | sort",
+            f"jq 'select(.size > 5)' {path}",
+            f"rg a\\>b {path}",
+            f"python3 -c '{search}' {path} > /tmp/found.txt",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command), "")
+
+    def test_a_redirection_in_quoted_code_or_after_a_quoted_word_stays_refused(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        for command in (
+            f"bash -c 'echo x > {path}'",
+            f"sh -c 'echo x >> {path}'",
+            f"zsh -lc \"echo x > {path}\"",
+            f"bash -c 'cat > \"$0\"' {path}",
+            f"timeout 5 bash -c 'cat > \"$0\"' {path}",
+            f"eval 'echo x >' {path}",
+            f"ssh host 'cat >' {path}",
+            f"awk '{{print > ARGV[1]}}' {path}",
+            f"perl -e 'open(F, \">$ARGV[0]\")' {path}",
+            f"python3 -c 'import os,sys; os.system(\"cat > \" + sys.argv[1])' {path}",
+            f"python3 -c 'import sys; open(sys.argv[1], \"w\").write(\"a>b\")' {path}",
+            f"python3 -c 'print(1 > 0)' > {path}",
+            f"python3 -c 'print(1 > 0)' 2>> {path}",
+            f"echo x &> {path}",
+            f"echo \"$(echo x > {path})\"",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.bash(command), "")
+
     def test_codex_patch_refuses_each_change_to_a_conversation_file(self) -> None:
         path = f"~/.claude/projects/{PROJECT}/session.jsonl"
         for header in ("Add File", "Update File", "Delete File"):
@@ -274,7 +311,8 @@ class TranscriptGuardTests(unittest.TestCase):
     def test_each_refusal_writes_one_record_line_with_no_file_content(self) -> None:
         output, lines = self.run_hook("Write", "on", file_path=str(self.conversation), content="SECRET-CONTENT")
         self.assertIn('"deny"', output)
-        self.assertIn("Or copy the file out with cp, then work on the copy.", output)
+        self.assertIn("send.py received NAME HH:MM", output)
+        self.assertNotIn(" cp", output)
         self.assertEqual(len(lines), 1)
         time, session, tool, reason = lines[0].split("\t")
         self.assertRegex(time, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$")

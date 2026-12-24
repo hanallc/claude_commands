@@ -39,6 +39,11 @@ IN_PLACE_EDITORS = frozenset({"sed", "perl"})
 SHELLS = frozenset({"sh", "bash", "zsh", "dash"})
 INTERPRETER = re.compile(r"python[\d.]*|py|pypy\d*|perl|ruby|node|awk|gawk|mawk")
 PYTHON = re.compile(r"python[\d.]*|py|pypy\d*")
+# Programs that run a quoted argument as shell code, and languages whose own code redirects with ">".
+QUOTED_CODE_RUNNERS = SHELLS | {"ksh", "eval", "ssh", "su", "runuser", "watch", "xargs", "parallel", "flock", "script",
+                                "trap", "tmux", "perl", "ruby", "node", "awk", "gawk", "mawk"}
+# Python code that starts a shell command.
+SHELL_CALL = re.compile(r"\b(?:system|popen|subprocess|exec|spawn|pty)", re.IGNORECASE)
 HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?:\n|$)", re.DOTALL)
 # Python methods that change the path they are called on. A write method's arguments are the content, not a path.
 PATH_METHODS = frozenset({"write_text", "write_bytes", "touch", "unlink", "rmdir", "mkdir", "symlink_to", "hardlink_to"})
@@ -460,8 +465,14 @@ def names_projects(text: str, cwd: Path, roots: Sequence[Path]) -> bool:
 
 
 def redirection_refusal(words: Sequence[str], cwd: Path, roots: Sequence[Path]) -> str:
+    """The refusal for a redirection to a conversation file.
+
+    Only an operator redirects in the outer shell. A ">" inside a word counts when a program can run that word as code.
+    """
+    runs_quoted_code = any(shell_word_text(word).rsplit("/", 1)[-1] in QUOTED_CODE_RUNNERS for word in words)
     for index, word in enumerate(words[:-1]):
-        if ">" in word and not word.startswith("<<"):
+        if ">" in word and not word.startswith("<<") and (
+                word.startswith(("<", ">")) or runs_quoted_code or SHELL_CALL.search(word)):
             destination = shell_word_text(words[index + 1])
             if target(expanded(destination, cwd), roots) is Target.CONVERSATION:
                 return f"redirection to {destination}"
