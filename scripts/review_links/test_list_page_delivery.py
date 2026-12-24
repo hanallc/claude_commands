@@ -30,7 +30,7 @@ from scripts.lib import conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import review_hold, send as message_send, send_result, sessions
+from scripts.message import review_hold, send as message_send, send_result, session_send, sessions
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (
@@ -504,12 +504,15 @@ class ListPageDeliveryTests(ListPageFixture):
             self.studio_review_check(r"""
  const detail=await openRow(row(2));
  detail.querySelector('[data-list-linked-card]').click();
- const overlay=dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
- const form=()=>recordDetails(overlay).querySelector('[data-studio-question-card] [data-review-form]');
+ const overlay=()=>dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
+ const form=()=>overlay() && recordDetails(overlay())?.querySelector('[data-studio-question-card] [data-review-form]');
  await until(form);
  const original=form(),words=original.elements.feedback;
  words.value='Does this layout fit on a phone?';words.dispatchEvent(new Event('input'));
  original.querySelector('[value="question"]').click();
+ await until(()=>!dialog.open);
+ await openRow(row(2));
+ recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
  await until(()=>form() && form()!==original);
  const status=form().querySelector('[data-send-status]');
  check(dialog.open && status.hidden,'The new form shows no delivery failure.');
@@ -1715,7 +1718,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     with patch.object(unrouted_alert, "message_outcome", return_value=question_outcome(outcome)) as send:
                         list_page.deliver(asked)
                     send.assert_called_once()
-                    self.assertEqual(send.call_args.args[0], f"session:{MORTY.current_session}")
+                    self.assertEqual(send.call_args.args[0], f"staff:{MORTY.id}")
 
                 edited = the_list.update(MORTY.id, item.id, {"title": "New title"}, source="morty")
                 target = change_page.list_question_target(Path(claimed.source.path), edited.id, edited.number,
@@ -1785,7 +1788,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const missing=snapshot.cloneNode(true);
  item(missing).remove();
  applyListSnapshot(missing);
- check(recordIsOpen(item(document)),'The refresh keeps the row until the server confirms its words.');
+ check(item(document) && recordIsOpen(item(document))===(action==='tell'),
+  'The refresh keeps the row until the server confirms its words.');
  const replacement=snapshot.cloneNode(true);
  item(replacement).dataset.detailRevision='replacement';
  if(readonly) item(replacement).querySelector('[data-feedback-form]').remove();
@@ -1839,6 +1843,58 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 """, add_item=False, reduced_motion=True, markup=markup)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_a_failed_status_read_leaves_no_error_after_the_delivery(self) -> None:
+        item = self.add("Check the totals", number=1)
+        source = self.add("Read the linked item", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                self.browser_action_sequence("const linked=" + json.dumps(linked) + r""";
+ if(linked){
+  refreshMarkup=listSnapshot();
+  recordDetails(row).querySelector('[data-list-linked-card]').click();
+ }
+ const card=()=>linked ? document.querySelector('[data-list-linked-overlay] [data-list-item]') : row;
+ const field=()=>recordDetails(card())?.querySelector('[data-feedback-form] textarea[name="words"]');
+ await waitForAction(()=>card() && field());
+ field().value='Keep the first total.';field().dispatchEvent(new Event('input'));
+ submit('tell',field().form);
+ const fields={};
+ for(const name of ['keeper','id','request','token']) fields[name]=requests.at(-1).get(name);
+ const saved={kind:'tell',fields,preview:{words:'Keep the first total.',recipients:['sdlc']},delivery:'again'};
+ readback=()=>({complete:true,words_retries:[saved]});
+ finishPost({words_receipt:true,delivery:'check'});await flush();
+ const error=()=>document.body.innerText.includes('The saved words status is unavailable.');
+ for(const read of [1,2]){
+  await waitForAction(()=>wordsStatusRequests.length===read);
+  finishWordsStatus(null);await flush();
+  check(!error() && recordDetails(card()).innerText.includes('The sender has not confirmed delivery.'),
+   'The page reads the status again and shows no error for read '+read+'.');
+ }
+ submit('tell',field().form);
+ finishPost({words_receipt:true,words_delivery:'pending',delivery:'again'});
+ await waitForAction(()=>wordsStatusRequests.length===3);
+ finishWordsStatus(null);await flush();
+ check(!error(),'A saved Retry shows no error of its status read.');
+ submit('tell',field().form);
+ finishPost({reason:'The server refused the Retry.'});await flush();
+ check(card().innerText.includes('The server refused the Retry.'),'A refused Retry shows its error.');
+ readback=()=>({complete:true,words_retries:[]});
+ await waitForAction(()=>!field().value);
+ check(!error(),'The card shows no error after the delivery.');
+ if(linked) document.querySelector('[data-list-review-dialog]').close();
+ else row.querySelector('.list-toggle').click();
+ await flush();
+ check(!error(),'The List shows no error after the card closes.');
+ if(linked){
+  const first=document.querySelector('[data-list] [data-number="1"]');
+  first.querySelector('.list-toggle').click();
+  await waitForAction(()=>recordDetails(first).querySelector('[data-feedback-form]'));
+  check(!error(),'The item in the List shows no error.');
+ }
+""", add_item=False, reduced_motion=True, open_number=2 if linked else 1)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_shows_saved_actions_and_refreshes_until_delivery_ends(self) -> None:
         item = self.add("Own actions", number=1)
         self.check_studio_saved_actions(item)
@@ -1856,8 +1912,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def check_studio_saved_actions(self, item: list_records.ListItem) -> None:
         steps = r'''
- const view=document.querySelector('[data-record-inline-view]');
- const detail=()=>view.querySelector('[data-record-inline-detail]');
+ const detail=()=>document.querySelector('[data-record-inline-view] [data-record-inline-detail]');
  const list=()=>document.querySelector('[data-list]');
  const refresh=async()=>{
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
@@ -1883,6 +1938,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const result={item_state:'Working',unread:'false',detail_revision:'saved',delivery_pending:true,delivery:'fixture-delivery'};
  if(!ask) result.detail_html=body(savedBody);
  finishPost(result);await flush();
+ if(ask) await openItem();
  check(detail().textContent.includes(savedBody),'The confirmed save appears immediately.');
  const shown=list(),reads=pageReads;
  refreshMarkup=fresh('during','Delivery in progress.');
@@ -2130,7 +2186,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         arrived = "SKIPPED: postmaster confirmed delivery of entry fixture"
                     for output, missing in (*steps, (arrived, False)):
                         result = subprocess.CompletedProcess(["send.py"], 1 if output == queued else 0, output + "\n", "")
-                        with (patch("scripts.production.unrouted_alert.subprocess.run", return_value=result) as wire,
+                        with (patch("scripts.message.session_send.subprocess.run", return_value=result) as wire,
                               patch.object(change_page, "alert_delivery_failures") as alert):
                             list_page.recover_notices(root)
                             alert.assert_not_called()
@@ -2148,7 +2204,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         if action == "tell" and (late, True) in steps:
                             card = list_page.saved_words_retries(root, root, {k: [v] for k, v in fields.items()})
                             self.assertEqual(card.missing, ("morty",) if missing else ())
-                    with patch("scripts.production.unrouted_alert.subprocess.run") as wire:
+                    with patch("scripts.message.session_send.subprocess.run") as wire:
                         list_page.recover_notices(root)
                         wire.assert_not_called()
 
@@ -2340,7 +2396,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         notice = list_records.PageFeedback(uuid4().hex, "Check the total.", recipient=MORTY.id, typed_words=True)
         _ = the_list.save_feedback(MORTY.id, item.id, notice)
         wire = mock.Mock(side_effect=subprocess.TimeoutExpired("send.py", 55))
-        with patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
+        with patch.object(session_send, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
             for count in (1, 2):
                 list_page.deliver(list_page.ListFeedbackDelivery(MORTY.id, item.id, notice.request))
                 self.assertEqual(wire.call_count, count)
@@ -2351,7 +2407,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         question = list_page.submit(root, urlencode(self.fields(list_records.load(MORTY.id, item.id), "question", words="Which check is next?")),
                                     change_page.DeliveryStatus(root))
         wire.reset_mock()
-        with patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
+        with patch.object(session_send, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
             list_page.deliver(question)
         self.assertEqual({cast(float, call.kwargs["timeout"]) for call in wire.call_args_list}, {55})
 
@@ -2365,7 +2421,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         exhausted = subprocess.CompletedProcess([], 6, "RETRY: waiting\nSEND_NOT_ARRIVED: limit", "")
         wire = mock.Mock(side_effect=[stopped, stopped, stopped, exhausted, stopped, stopped, stopped, stopped, stopped,
                                       subprocess.CompletedProcess([], 0, "SENT: ok", "")])
-        with (patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
+        with (patch.object(session_send, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
               patch("scripts.message.send.read_key_states", return_value={}) as reads,
               patch("scripts.message.send.set_list_alert") as mark,
               patch("scripts.message.send.review_copies", side_effect=[1, 2, 3] + [0] * 10) as copies,
@@ -2408,7 +2464,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
                 def deliver(code: int, output: str) -> tuple[str, bool]:
                     result = subprocess.CompletedProcess([], code, output.format(key=key), "")
-                    with (patch.object(unrouted_alert, "subprocess",
+                    with (patch.object(session_send, "subprocess",
                                        mock.Mock(run=mock.Mock(return_value=result), TimeoutExpired=subprocess.TimeoutExpired)),
                           patch.object(change_page, "alert_delivery_failures", return_value=True),
                           redirect_stderr(io.StringIO()) as errors):
@@ -3796,6 +3852,51 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertEqual([parse_qs(body)["ask"] for body in saves], [[ask.ask_id]])
             finally:
                 release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_reload_follows_the_words_of_a_tell_that_waits_for_delivery(self) -> None:
+        words = "Check the date too."
+        item = self.add("Run the check", number=1)
+        delivered, reads = threading.Event(), threading.Event()
+        reads.set()
+        saved_words_retries = list_page.saved_words_retries
+
+        def unconfirmed(*_args: object, **_options: object) -> change_page.DeliveryUnconfirmed:
+            delivered.set()
+            return change_page.DeliveryUnconfirmed()
+
+        def wait_then_read(root: Path, ledger: Path, fields: dict[str, list[str]],
+                           sends: Mapping[str, str] | None = None) -> list_page.SavedWordsRetries:
+            _ = reads.wait(TEST_HANG_GUARD_SECS)
+            return saved_words_retries(root, ledger, fields, sends)
+
+        field = """recordDetails(document.querySelector('[data-list-item][data-number="1"]'))
+ .querySelector('[data-feedback-form]').elements.words.value"""
+        with (patch.object(change_page, "send_to_staff", side_effect=unconfirmed),
+              patch.object(list_page, "saved_words_retries", wait_then_read),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all#show=all")
+            self.studio_review_check("""
+ const detail=await openRow(row(1)),form=detail.querySelector('[data-feedback-form]'),field=form.elements.words;
+ field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="tell"]').click();
+""".replace("WORDS", json.dumps(words)))
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+            self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+            self.studio_wait(field + "===" + json.dumps(words))
+            reads.clear()
+            try:
+                self.reload_studio()
+                self.studio_review_check("""
+ const detail=await openRow(row(1));
+ check(detail.querySelector('[data-feedback-form]').elements.words.value==='','The browser does not keep the sent words as a draft.');
+""")
+            finally:
+                reads.set()
+            # The server gives the words back while their delivery waits.
+            self.studio_wait(field + "===" + json.dumps(words))
+            saved, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
+            self.assertEqual(saved.words, words)
 
     def test_signed_feedback_logs_words_and_uses_the_shared_sender(self) -> None:
         root = self.root / "reviews"

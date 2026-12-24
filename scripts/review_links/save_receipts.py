@@ -21,7 +21,7 @@ from scripts.production import (
 )
 from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger,
-    image_store, images, list_page, list_question_delivery, moved_saves, new_item, new_item_dialog, org_chart, pause_actions, question_record,
+    image_store, images, list_page, list_question_delivery, machines_page, moved_saves, new_item, new_item_dialog, org_chart, pause_actions, question_record,
     review_actions, review_events, review_items, review_link, review_page, review_save_bug, review_submissions, send_hold, serve,
     settings_page, settings_zone, studio_page, unapplied_saves,
 )
@@ -739,8 +739,14 @@ def _clear(card: str) -> Receipt:
 
 def _setting(fields: dict[str, str]) -> Receipt:
     page, key, value = fields["page"], fields["key"], fields["value"]
-    if page == console_tune.BUILDS_PAGE:
-        live = console_tune.build_setting_value(conf.read(limits_view.LANE_SETTINGS_DOCUMENT), key)
+    if page == machines_page.PAGE and not key.startswith(("lanes.", "switch.")):
+        applied = machines_page.save_applied(key, value, machines_page.state_directory())
+        return Done({"state": "saved", "live_value": None}) if applied else NotDone()
+    if page == machines_page.PAGE:
+        registry = conf.read(limits_view.LANE_SETTINGS_DOCUMENT)
+        if key.startswith("switch."):
+            key = f"enabled.{machines_page.switch_targets(registry)[key.removeprefix('switch.')]}"
+        live = console_tune.build_setting_value(registry, key)
         expected = console_tune.build_value_reader(key)(value)
     else:
         setting = console_tune.SETTINGS.get((page, key))
@@ -825,6 +831,9 @@ def _account(root: Path, fields: dict[str, str]) -> Receipt:
         window = windows.windows.get(role, 0)
         if fields["context_tokens"] == (str(window - accounts_page.CONTEXT_RESERVE) if window else autocompact.AUTO):
             return Done({"state": "saved", "window": window, "notice": accounts_page.context_notice(role, window)})
+    elif accounts_page.runs_once({name: [value] for name, value in fields.items()}):
+        # No record tells if the action ran, so the server does not run it again.
+        return Done({"reason": accounts_page.UNFINISHED_ACTION, "fault": True}, status=409)
     return NotDone()
 
 

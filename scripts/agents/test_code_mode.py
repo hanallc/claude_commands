@@ -54,6 +54,8 @@ class CodeModeTests(unittest.TestCase):
             ("no value for a showrunner", "showrunner", "", False, claude, staff.NoCodeMode(), switch),
             ("true", "unit", "unit=true", False, claude, staff.NoCodeMode(), switch),
             ("already in Code Mode", "unit", "", True, claude, staff.NoCodeMode(), keep),
+            ("left Code Mode", "showrunner", "", True, claude, staff.NoCodeMode(), switch),
+            ("left Code Mode with a mark", "showrunner", "", True, claude, marked, switch),
             ("false", "unit", "unit=false", False, claude, staff.NoCodeMode(), keep),
             ("false for the other role", "unit", "showrunner=false", False, claude, staff.NoCodeMode(), switch),
             ("false with a mark", "unit", "unit=false", False, claude, marked, switch),
@@ -64,7 +66,7 @@ class CodeModeTests(unittest.TestCase):
         for name, kind, setting, running, home, mark, expected in cases:
             with self.subTest(name=name), patch.object(models_registry, "optional_launch_snapshot",
                     return_value=self.configuration(f"[code_mode]\n{setting}\n")):
-                self.write_transcript({"type": "repl-mode", "replMode": running})
+                self.write_transcript({"type": "repl-mode", "replMode": running, "left": name.startswith("left")})
                 row = staff.StaffRow(staff.StaffId("fixture"), kind, "fixture", staff.STAFF_ROOT, home=home,
                                      current_session=staff.StaffId(self.session), code_mode=mark)
                 self.assertEqual(code_mode.switch_for(row, home), expected)
@@ -129,6 +131,10 @@ class CodeModeTests(unittest.TestCase):
                 self.assertIsInstance(code_mode.transcript_mode(self.transcript),
                                       staff.CodeMode if enabled else staff.NoCodeMode)
 
+    def test_a_conversation_that_left_code_mode_is_ordinary(self) -> None:
+        self.write_transcript({"type": "repl-mode", "replMode": True}, {"type": "repl-mode", "replMode": True, "left": True})
+        self.assertIsInstance(code_mode.transcript_mode(self.transcript), staff.NoCodeMode)
+
     def test_last_repl_tool_selects_code_mode_without_a_mode_entry(self) -> None:
         self.write_transcript({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "name": "Read"},
@@ -167,6 +173,24 @@ class CodeModeTests(unittest.TestCase):
         self.assertIsInstance(code_mode.resume_mode(row, self.session, {}), staff.CodeMode)
         self.assertIsInstance(code_mode.resume_mode(row, self.session, {code_mode.CODE_MODE_ENV: "0"}),
                               staff.CodeMode)
+
+    def test_a_conversation_that_left_code_mode_starts_without_it(self) -> None:
+        self.write_transcript({"type": "repl-mode", "replMode": True}, {"type": "repl-mode", "replMode": True, "left": True},
+                              {"type": "user"})
+        row = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "fixture", staff.STAFF_ROOT,
+                             current_session=staff.StaffId(self.session),
+                             code_mode=staff.CodeMode(), home=staff.SessionHome(self.home))
+        self.assertIsInstance(code_mode.resume_mode(row, self.session, {}), staff.NoCodeMode)
+        self.assertIsInstance(code_mode.resume_mode(None, self.session, {code_mode.CODE_MODE_ENV: "1"}, self.home),
+                              staff.NoCodeMode)
+
+    def test_an_unreadable_transcript_keeps_the_known_mode(self) -> None:
+        self.write_transcript({"type": "repl-mode", "replMode": True})
+        with (patch.object(code_mode, "transcript_lines_from_end", side_effect=PermissionError("fixture denied")),
+              redirect_stderr(io.StringIO()) as errors):
+            mode = code_mode.resume_mode(None, self.session, {code_mode.CODE_MODE_ENV: "1"}, self.home)
+        self.assertIsInstance(mode, staff.CodeMode)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
 
     def test_the_setting_of_the_role_never_changes_the_mode_of_a_kept_conversation(self) -> None:
         self.write_transcript({"type": "repl-mode", "replMode": False})

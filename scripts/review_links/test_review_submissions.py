@@ -3638,19 +3638,19 @@ class PageOwnerReasonTests(unittest.TestCase):
             self.assertTrue(all("label" not in choice for choice in choices if choice["id"] != owner.id))
 
     def test_reason_names_the_showrunner_of_a_unit_owner(self) -> None:
-        route = self.route("aws_machines", self.aws.id, self.members)
-        self.assertEqual((route.row, route.reason), (self.builds, "(why builds? because aws owns the Aws Machines page"
+        route = self.route("aws", self.aws.id, self.members)
+        self.assertEqual((route.row, route.reason), (self.builds, "(why builds? because aws owns the Aws page"
                                                      + " and builds is its showrunner!)"))
         worker = staff.StaffRow(staff.StaffId("worker-staff"), "worker", "fixer", staff.ReportsTo(self.aws.id),
                                 current_session=staff.StaffId("worker-session"))
-        route = self.route("aws_machines", worker.id, replace(self.members, rows=(*self.members.rows, worker)))
-        self.assertEqual((route.row, route.reason), (self.builds, "(why builds? because fixer owns the Aws Machines page"
+        route = self.route("aws", worker.id, replace(self.members, rows=(*self.members.rows, worker)))
+        self.assertEqual((route.row, route.reason), (self.builds, "(why builds? because fixer owns the Aws page"
                                                      + " and builds is the nearest showrunner above it!)"))
 
     def test_reason_names_the_owner_that_is_not_available_and_the_parent_that_takes_the_item(self) -> None:
         retired = replace(self.members, pending_retire=(self.builds.id,))
         expected = "(why natedev? because builds is not available and natedev is the nearest available showrunner above it!)"
-        for page, owner in (("builds", self.builds), ("aws_machines", self.aws)):
+        for page, owner in (("builds", self.builds), ("aws", self.aws)):
             with self.subTest(page=page):
                 route = self.route(page, owner.id, retired)
                 self.assertEqual((route.row, route.reason), (self.natedev, expected))
@@ -3674,7 +3674,7 @@ class PageOwnerReasonTests(unittest.TestCase):
     def test_reason_names_the_default_owner_when_a_unit_owner_has_no_showrunner(self) -> None:
         orphan = replace(self.aws, parent=staff.StaffRoot())
         members = staff.StaffSnapshot((self.natedev, self.sdlc, self.builds, orphan, self.morty))
-        route = self.route("aws_machines", orphan.id, members)
+        route = self.route("aws", orphan.id, members)
         self.assertEqual((route.row, route.reason),
                          (self.sdlc, "(why sdlc? because aws has no showrunner and sdlc is the default owner!)"))
 

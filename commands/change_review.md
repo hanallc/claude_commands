@@ -247,7 +247,7 @@ A hash outside `origin/main` takes the same refusal as `add --merged`.
 ## add-changes
 
 Each merge tool adds the entries of its main push.
-This command adds them again by hand, for example after a withdraw with `--off-item`:
+This command adds a missing entry by hand:
 
 ```sh
 … add-changes --repo <checkout> --production <showrunner> --merged <tip>
@@ -281,7 +281,7 @@ A delivery that already has a record is not listed.
 At the end of each merge tool (merge_checkpoint, gate.py and fast_track), and in the nightly run, `change_record_alert.py` counts the deliveries to main.
 The count starts on `change_record_count_since` in `config/change_review.conf`.
 A finished change counts when it has a visible Change-Review line and no entry on its List item.
-A record that waits for its reviewer does not count. A delivery that needs no entry does not count: all lines say none, it names no item, or an outer merge to main has its entry.
+A record that waits for its reviewer does not count. An entry that a person withdrew does not count. A delivery that needs no entry does not count: all lines say none, it names no item, or an outer merge to main has its entry.
 The number counts changes: one change for two items counts once.
 The holder of the duty in `change_record_alert_recipient` gets alert 72 once, and again only for a new missing change.
 A change that clears and comes back sends no second alert. With no duty holder, nothing is sent and stderr names the duty.
@@ -571,13 +571,16 @@ The row moves to Reviewed with the verdict `withdrawn`.
 The Review log keeps the user's words, the withdrawal time and any previous verdict.
 A repeat with the same words leaves the history unchanged.
 Like a verdict, it ends the row's scratch task and sends the row's try folder to removal.
-The row stays on its List item as withdrawn.
+Without `--off-item`, the row stays on its List item as withdrawn.
 Wait for any pending verdict message before you withdraw the row.
 
 An entry that a merge added from its delivery record can be on the wrong item.
-move-item refuses such an entry, so withdraw it with `--off-item` to repair it.
-`--off-item` also takes the row's link off its List item.
-The delivery record keeps its item, so add-changes for that merge adds the entry to the same item again.
+move-item refuses such an entry, so withdraw it with `--off-item`.
+While the changes are in the change tables, `--off-item` also takes the row's link off its List item.
+When the changes are on the List items, `--off-item` has no more effect: the entry stays on its item as withdrawn.
+The withdrawn row is the answer for its item and merge: no tool adds the entry again, and the change record alert does not name it.
+To put the entry back, use `reopen`.
+An entry that a merge tool took back because its merge did not reach main is no answer. The next push of that merge adds it again.
 
 ## Validate
 

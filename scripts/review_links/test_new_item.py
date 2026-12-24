@@ -1750,7 +1750,7 @@ class NewItemServerTests(unittest.TestCase):
         def capture(recipient: str, _sender: str, message: str, **_options: str) -> None:
             command = message.splitlines()[-1]
             with delivered:
-                if " answer-question --item " in command:
+                if " answer-question --item " in command or "/the_list.py answer " in command:
                     received.append((recipient, command))
                 else:
                     copies.append((recipient, message))
@@ -1760,7 +1760,7 @@ class NewItemServerTests(unittest.TestCase):
             with delivered:
                 self.assertTrue(delivered.wait_for(lambda: bool(received and copies), TEST_HANG_GUARD_SECS))
                 copy, = copies
-                self.assertEqual(copy[0], f"session:{assignee.current_session}")
+                self.assertEqual(copy[0], f"staff:{assignee.id}")
                 self.assertIn(words, copy[1])
                 copies.clear()
                 return received.pop()
@@ -1780,13 +1780,13 @@ class NewItemServerTests(unittest.TestCase):
                         outcome = new_item.main([item_type, assignee.name, "Check the command filing."])
                     self.assertEqual((outcome, errors.getvalue()), (new_item.Outcome.FILED, ""))
                     command_owner, command = next_delivery("Check the command filing.")
-                    self.assertEqual(command_owner, f"session:{owner.current_session}")
+                    self.assertEqual(command_owner, f"staff:{owner.id}")
                     self.assertIn("List item ", output.getvalue())
                     self.assertTrue(output.getvalue().endswith(f". Reply command goes to {owner.name}, this session.\n"))
                     if item_type == new_item.ItemType.QUESTION:
                         finish_posts()
                         self.assertEqual(len(published), 1)
-                    token = self.run_reply_command(command, "The command reply works.")
+                    token = self.run_reply_command(command, "The command reply works.", owner)
                     self.assertNotIn(token, output.getvalue())
 
                     kind = new_item.FILED_KINDS[item_type]
@@ -1802,8 +1802,8 @@ class NewItemServerTests(unittest.TestCase):
                     row = list_records.load(morty.id, f"L{receipt['list_number']}")
                     self.assertEqual((row.owner, row.producer), (assignee.id, owner.id))
                     window_owner, command = next_delivery(request.words)
-                    self.assertEqual(window_owner, f"session:{owner.current_session}")
-                    token = self.run_reply_command(command, "The window reply works.")
+                    self.assertEqual(window_owner, f"staff:{owner.id}")
+                    token = self.run_reply_command(command, "The window reply works.", owner)
                     self.assertNotIn(token.encode(), reply.body)
 
             output, errors = io.StringIO(), io.StringIO()
@@ -1815,8 +1815,8 @@ class NewItemServerTests(unittest.TestCase):
             server.finish_new_item_posts()
             self.assertNotIn("this session", output.getvalue())
             command_owner, command = next_delivery("Check the caller identity.")
-            self.assertEqual(command_owner, f"session:{owner.current_session}")
-            token = self.run_reply_command(command, "Only the owner received the command.")
+            self.assertEqual(command_owner, f"staff:{owner.id}")
+            token = self.run_reply_command(command, "Only the owner received the command.", owner)
             self.assertNotIn(token, output.getvalue())
             self.assertEqual(received, [])
 
@@ -2242,7 +2242,9 @@ function storedRecipient(id) {
                     request = replace(case.submission_request(filed_kind, owner.id), kind=kind)
                     saved = review_submissions.submit(request)
                     token = saved.details.reply_token
-                    expected = change_page.reply_command(saved.key, token)
+                    question = review_submissions.list_question_reply(saved.key)
+                    self.assertEqual(question is not None, item_type == new_item.ItemType.QUESTION)
+                    expected = question.command if question is not None else change_page.reply_command(saved.key, token)
                     output, errors = io.StringIO(), io.StringIO()
                     with redirect_stdout(output), redirect_stderr(errors):
                         result = new_item.main(["resend-reply", saved.id])
@@ -2252,13 +2254,14 @@ function storedRecipient(id) {
                     send.assert_called_once_with(owner.id, change_page.SENDER,
                                                  f"Reply command for {saved.id}.\n\n{expected}", action_key=mock.ANY)
                     send.reset_mock()
-                    if item_type == new_item.ItemType.QUESTION:
+                    if item_type == new_item.ItemType.INVESTIGATION:
                         with (mock.patch.object(change_page, "send_to_staff", side_effect=RuntimeError(token)),
                               redirect_stderr(errors)):
                             self.assertEqual(new_item.main(["resend-reply", saved.key]), new_item.Outcome.REFUSED)
                         self.assertEqual(errors.getvalue(), "new_item: [reply token]\n")
                         errors = io.StringIO()
-                    self.assertEqual(self.run_reply_command(expected, "The resent reply works."), token)
+                    self.assertEqual(self.run_reply_command(expected, "The resent reply works.", owner),
+                                     expected if question is not None else token)
                     if item_type == new_item.ItemType.BUG:
                         closed = investigation.mark_read(owner.id, saved.id)
                         self.assertEqual(closed.state, investigation.InvestigationState.READ)
@@ -2287,7 +2290,7 @@ function storedRecipient(id) {
             return items
 
         def send(address: str, sender: str, message: str) -> None:
-            self.assertEqual((address, sender), (f"session:{successor}", change_page.SENDER))
+            self.assertEqual((address, sender), (f"staff:{successor}", change_page.SENDER))
             self.assertEqual(message.splitlines()[-1], change_page.reply_command(saved.key, saved.reply_token))
             self.assertFalse(saved.path.exists())
             lock = case.root / "state" / "investigation-locks" / (successor + ".lock")
@@ -2298,8 +2301,18 @@ function storedRecipient(id) {
             self.assertEqual(change_page.resend_submission_reply(saved.id), saved.id)
         delivered.assert_called_once()
 
-    def run_reply_command(self, command: str, words: str) -> str:
+    def run_reply_command(self, command: str, words: str, owner: staff.StaffRow) -> str:
+        """Run the answer command as its owner. Return the reply token, or the command of a question, which has none."""
         arguments = shlex.split(command)
+        if arguments[1] == "~/.claude/scripts/production/the_list.py":
+            self.assertEqual((arguments[2], arguments[-2:]), ("answer", ["--text", "<your answer>"]))
+            output, errors = io.StringIO(), io.StringIO()
+            with (mock.patch.object(staff, "is_owner", return_value=True),
+                  mock.patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
+                  redirect_stdout(output), redirect_stderr(errors)):
+                result = the_list.main([*arguments[2:-1], words])
+            self.assertEqual((result, output.getvalue(), errors.getvalue()), (0, f"answered {arguments[3]}\n", ""))
+            return command
         self.assertEqual(arguments[:3], ["~/.claude/scripts/lib/py",
                                          "~/.claude/scripts/review_links/change_page.py", "answer-question"])
         self.assertEqual(arguments[-2:], ["--text", "<your answer>"])

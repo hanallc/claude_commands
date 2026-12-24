@@ -784,7 +784,7 @@ let openItem=null,openNeedsRecord=false,focusShowOnClose=false;
 // Changes when a row opens or closes; never on a remount, a snapshot or a link to the open row.
 let openSession=0;
 let shownRevision,statusError='',savedDisplayFailed=false;
-let linkedReadError='',missingLinkNotice='';
+let missingLinkNotice='';
 let itemRequest=null;
 const measured=new Map(),mounted=new Map(),windowGaps=[];
 const resize=typeof ResizeObserver==='function' ? new ResizeObserver(()=>scheduleWindow()) : null;
@@ -947,7 +947,7 @@ function updateItemDetail(item,update){
  if(at>=0 && !field.isConnected){
   const next=detail.querySelectorAll(selector)[at];
   (next ?? detailFocus()).focus({preventScroll:true});
-  if(typeof start==='number' && next?.setSelectionRange) next.setSelectionRange(start,end,direction);
+  if(typeof start==='number' && typeof next?.selectionStart==='number') next.setSelectionRange(start,end,direction);
  }
 }
 function drawDetailStatus(){
@@ -957,10 +957,6 @@ function drawDetailStatus(){
  detailError.textContent=error;
 }
 function itemError(message){statusError=message;drawDetailStatus();}
-function itemLinkError(message){
- linkedReadError=message;
- if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
-}
 function queueItemUpdate(item,update){
  if(item!==openItem){update?.(item,recordDetails(item));return;}
  if(update){
@@ -1032,7 +1028,6 @@ function returnItemDetail(){
  itemRequest=null;
  savedDisplayFailed=false;
  statusError='';
- linkedReadError='';
  missingLinkNotice='';
  delete openItem.openDetails;
  recordDetails(openItem).replaceChildren(...viewDetail.childNodes);
@@ -1586,7 +1581,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   const inside=openItem && message;
   showActionFailure(missingItem,inside ? '' : message);
   missingLinkNotice=inside || '';
-  if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
+  if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice);
  }
  const group=content.querySelector('[data-clear-linked-reviews]');
  if(group) group.hidden=!hasFilterKeys();
@@ -1845,7 +1840,7 @@ function bind(){
 }
 return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updateItemDetail,presentItemRevision,
  preserveRecordRowTop,holdLog,restoreLog,
- startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,itemLinkError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
+ startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
  canSubmit(form,key){
   return openItem && !openItem.hidden && location.hash===placeHash && openItem.dataset.key===key &&
    opened.has(key) && detailMissing.hidden && viewDetail.contains(form);

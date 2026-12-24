@@ -4,9 +4,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
+from hashlib import sha256
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 
 from scripts.lib import conf
@@ -126,7 +128,7 @@ def _select_sender(arguments: Sequence[str], python: list[str]) -> list[str]:
             program = conf.read("send").value("courier.program", str, default="cargo-courier")
             return [program, "send", "--to", f"staff:{member.id}", *form.others]
         case staff.UnknownMailboxOwner(value):
-            return [python[0], str(Path(__file__).resolve()), REFUSE,
+            return [python[0], str(Path(__file__).resolve()), REFUSE, member.id,
                     f"{member.name} ({member.id}): the staff row names an unknown mailbox owner: {value!r}"]
 
 
@@ -139,35 +141,69 @@ def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredVa
     return [str(python_interpreter), str(send_script), *selected]
 
 
+def send_words(words: str, *arguments: str, urgent: bool, timeout: float | None = None,
+               environment: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run the sender and give it the words on stdin. One command argument cannot hold 128 KiB."""
+    return subprocess.run(send_argv(*arguments, urgent=urgent), input=words, capture_output=True, text=True,
+                          errors="replace", check=False, timeout=timeout, env=environment)
+
+
 def installed_sender_command(*arguments: str, urgent: bool) -> str:
     """Build the remote shell command for the installed sender."""
     options = shlex.join(send_arguments(*arguments, urgent=urgent))
     return '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/send.py" ' + options
 
 
-def session_send_argv(to: str, *,
+def session_send_argv(to: str, *options: str,
     urgent: bool,
     sender: str = "disk_floor",
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     once_key: str = "",
 ) -> list[str]:
-    """Build the session message command. Read the message text from stdin."""
+    """Build the session message command. Read the message text from stdin.
+
+    Give each more option here. An option that a caller adds to the command can go to a program that refuses it.
+    """
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    command = send_argv("--to", to, "--from", sender,
-                        "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}", urgent=urgent)
+    key: tuple[str, ...] = ()
     if once_key:
         # send.py refuses --once-per-key with --urgent (List 2893), so an urgent send keeps a plain key.
-        command.extend(("--key", once_key) if urgent else ("--key", once_key, "--once-per-key"))
-    return command
+        key = ("--key", once_key) if urgent else ("--key", once_key, "--once-per-key")
+    return send_argv("--to", to, "--from", sender,
+                     "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}", *options, *key, urgent=urgent)
+
+
+def _report_unknown_mailbox(member: str, reason: str) -> None:
+    """Tell the holder of the message notices one time about each wrong value. The sender cannot correct the row."""
+    from scripts.message import send
+    from scripts.production import staff
+
+    key = f"missing-recipient:owner:mailbox:{sha256(reason.encode()).hexdigest()}"
+    target = f"staff:{member}"
+    if send.once_accepted(key):
+        return
+    record = staff.snapshot()
+    reader, _role = send.notice_reader(record, target)
+    _ = send.queue_reader_notice(reader, record, key, target, "session_send.py", f"REFUSED: {reason}.",
+                                 "Each send to this member is refused. Correct the mailbox field of its staff row.")
+
+
+def _refuse(member: str, reason: str) -> None:
+    """Refuse the send, and report the wrong staff row. No fault in the notice changes the exit code of a refusal."""
+    print(f"REFUSED: {reason}", flush=True)
+    try:
+        _report_unknown_mailbox(member, reason)
+    except Exception as error:
+        print(f"session_send: no notice about {member}: {error}", file=sys.stderr)
+    raise SystemExit(2)
 
 
 def main() -> None:
     """Run the sender with the urgency selected by a shell caller."""
     arguments = sys.argv[1:]
-    if len(arguments) == 2 and arguments[0] == REFUSE:
-        print(f"REFUSED: {arguments[1]}")
-        raise SystemExit(2)
+    if len(arguments) == 3 and arguments[0] == REFUSE:
+        _refuse(arguments[1], arguments[2])
     if not arguments or arguments[0] not in {"--routine", "--urgent"}:
         raise SystemExit("usage: session_send {--routine|--urgent} SENDER_ARGUMENTS...")
     command = send_argv(*arguments[1:], urgent=arguments[0] == "--urgent", python_interpreter=PYTHON_LAUNCHER)

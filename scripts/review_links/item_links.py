@@ -381,6 +381,10 @@ def reference_tags(markup: str) -> Iterator[str]:
         yield reference.tag
 
 
+# A link with this attribute opens only the question box of its item.
+ASK_LINK = " data-list-ask"
+
+
 def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "", review_overlay: bool = False) -> str:
     """Render a link that opens a Studio item in a dialog."""
     hook = 'data-review-item-link=""' if review_overlay else 'data-list-linked-card'

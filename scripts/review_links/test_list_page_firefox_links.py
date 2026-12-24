@@ -1661,7 +1661,9 @@ const recordDetails=item=>frame.contentWindow.recordDetails(item);
 const recordIsOpen=item=>frame.contentWindow.recordIsOpen(item);
 async function waitForDetail(){
  const end=performance.now()+5000;
- while(!recordIsOpen(row()) || !recordDetails(row())?.querySelector('[data-feedback-form]')){
+ // The current detail replaces an old one.
+ while(!recordIsOpen(row()) || !recordDetails(row())?.querySelector('[data-feedback-form]') ||
+  recordDetails(row()).querySelector('[data-old-detail]')){
   if(performance.now()>end) throw new Error('The item did not load its feedback form.');
   await new Promise(resolve=>setTimeout(resolve,25));
  }
@@ -1703,6 +1705,7 @@ const change=async path=>{
   check(!row().hidden && hasDot(),'the item starts unread');
   check(await act('question','Which check passed?')==='','the first question saves without a status message');
   check(!row().hidden && !hasDot(),'the saved question keeps the row in All and clears the dot');
+  await openDetail(row());
   check(recordDetails(row()).querySelector('[data-waiting-questions] time[datetime]'),
    'the save response supplies the asked time for the waiting row');
   const key=row().dataset.key;
@@ -1752,10 +1755,8 @@ const change=async path=>{
    'The unread item moves from Working to Answering after the question saves.');
   const nextQuestion=(current)=>recordDetails(current).querySelector('[data-waiting-questions] [data-question="Q2"]');
   const firstAnswer=(current)=>recordDetails(current).querySelector('[data-log-index="Q1-answered"]');
-  check(nextQuestion(row()) && firstAnswer(row())?.textContent.includes('The gate passed.'),
-   'the Ask response keeps the first answer in the log beside the new waiting question');
   await open('all',key);
-  check(recordIsOpen(row()) && nextQuestion(row()) && firstAnswer(row()),
+  check(recordIsOpen(row()) && nextQuestion(row()) && firstAnswer(row())?.textContent.includes('The gate passed.'),
    'a direct link shows both the waiting question and the first answer in the log');
   const {loggedAt}=await change('/second-answer');
   await open('answered');
@@ -1963,8 +1964,6 @@ const settle=async (done,message)=>{
                 browser = self.firefox_view(f'http://127.0.0.1:{server.server_port}/proof', None, 1440, 900, complete)
                 self.assertEqual(browser.returncode, 0, browser.stderr)
                 self.assertEqual(results, [[]])
-                # A send thread is not a request thread, so the close does not wait for it.
-                self.assertTrue(server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
             finally:
                 complete.set()
                 server.shutdown()

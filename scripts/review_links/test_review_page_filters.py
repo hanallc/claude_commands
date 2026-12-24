@@ -83,7 +83,10 @@ class ReviewPageTests(ReviewPageFixture):
                 card = for_you_page.card(row, names=snapshot.names)
                 self.assertIn(f'<dt>Asked by</dt><dd><span class="stop-owner">{expected}</span>', card)
                 self.assertNotIn("Producer ", card)
-                self.assertIn(f'<p class="stop-chain">{expected} · no List item</p>', card)
+                self.assertIn(f'<p class="stop-chain">{expected}</p>', card)
+                self.assertEqual(card.count('<dt>Item</dt>'), 1)
+                self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
+                self.assertEqual(card.casefold().count('no list item'), 1)
 
     def test_for_you_cards_show_the_units_chain_for_each_worker_role(self) -> None:
         lead = fixture_member('showrunner', name='Release lead')
@@ -105,8 +108,12 @@ class ReviewPageTests(ReviewPageFixture):
         for role, row in zip(roles, rows, strict=True):
             with self.subTest(role=role):
                 card = for_you_page.card(row, names=snapshot.names)
-                self.assertIn(f'Unit {unit.name} · Showrunner {lead.name} · Producer {producer.name} · no List item</p>',
+                self.assertIn(f'Unit {unit.name} · Showrunner {lead.name} · Producer {producer.name}</p>',
                                       re.sub('<(?!/p>)[^>]+>', '', card))
+                self.assertEqual(card.count('<dt>Item</dt>'), 1)
+                self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
+                self.assertEqual(card.casefold().count('no list item'), 1)
+
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_owner_chip_moves_the_selected_legacy_key_after_refresh(self) -> None:
         question_key = self.question()

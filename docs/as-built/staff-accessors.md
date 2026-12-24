@@ -29,11 +29,29 @@ The staff writer permits one current row per known duty. `staff.duty_holder` fin
 It lists each unknown duty and its holder after the known duties.
 Retirement of a row with unknown duties requires a copy that recognizes those duties.
 An exit keeps the duties on their current row. An exited row cannot receive duties.
-`staff.can_take_duty(row, duties)` allows a unit, showrunner or producer. A duty in `SHOWRUNNER_DUTIES` allows only a showrunner.
+`staff.can_take_duty(row, duties)` allows a unit, showrunner or producer. `DUTY_KINDS` names each duty that only one kind of staff can hold.
+
+`DELIVERY_FAMILY` names the family of each delivery duty. `staff.can_take_duty` and `staff.move_duty` allow only a unit that runs on that family.
+`models_registry.member_family` gives the family of the unit. An unknown family is refused.
+The holder keeps its family. Each staff write that moves it to the other family is refused, and the model commands refuse before they stop a session.
+A model change for all units leaves the holder out when it would change its family, and names it.
+Each program change checks the duty before it starts. The fence checks it again in the same staff transaction, before the session stops. A refused change sets no fence. A fenced unit cannot take a delivery duty.
+A start or a resume of the holder uses the family of the duty. A saved program change waits until the duty moves.
+A change to an unknown family is also refused.
+`agents exit` of a holder works and prints that urgent mail of the family waits.
+The JSON row of a holder has the integer `delivery_generation`. The staff writer sets it in the same transaction as each staff edit.
+The first holder gets 1. The number grows by 1 when the duty moves, or when the session, family, account home, machine or exit state of the holder changes.
+Other changes keep the number. A row without a delivery duty has no `delivery_generation`.
+
+After each staff transaction, the staff writer runs `cargo-courier staff-index build --staff <record>` in the staff lock. The program name is `courier.program` in `send.conf`.
+A transaction with no change runs it also, so the next staff call repairs a stopped run. If the program is not installed, nothing runs. A private record (`STAFF_FILE`) gets no index.
+A failure prints one line to stderr and keeps the staff write. `cargo-courier` refuses the old index as stale.
+The Mac copy runs the same command on the Mac after it replaces the record there.
 
 `StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). No program writes it yet.
 An absent field means `send.py`. The value `cargo-courier` means that cargo-courier owns the mail for `staff:<id>` of that row.
 Another value gives `UnknownMailboxOwner`, and `session_send.send_argv` then refuses each send that cargo-courier could take, and names the row.
+The holder of `MESSAGE_OWNER_NOTICES` gets one notice for each wrong value. If the notice fails, the send stays refused and stderr gives the cause.
 The lock check in `send.py` comes before the first row gets the field. It covers the sends with an option that only `send.py` accepts.
 
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
@@ -61,6 +79,7 @@ Review retries if neither recipient can receive the alert.
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
 | `sample-alert-message-agent` | `push_samples`: the holder's name fills the agent values of push text examples (List 3021). Only a showrunner can hold it. |
+| `missing-agent-questions` | A New item question of nate goes to the holder when its agent and that agent's producer are not available (`the_list.question_route`). Only a producer can hold it. |
 | `vault-save-alerts` | Vault save stops (`scripts/maintenance/vault_save.py`, Alerts row 78) |
 | `account-launch-warnings` | Accounts page launch warnings |
 | `build-folder-sweep-alerts` | Build folder notices and nightly sweep failures |
@@ -74,6 +93,8 @@ Review retries if neither recipient can receive the alert.
 | `no-worker-mode-notices` | `accounts.conf` `no_worker_mode_fyi` |
 | `go-copies` | Copies of List Go messages |
 | `change-record-alerts` | Reserved for change record alerts |
+| `claude-delivery` | The unit that delivers urgent messages to Claude sessions (List 6211). No program reads it before the Rust route is on. |
+| `codex-delivery` | The unit that delivers urgent messages to Codex sessions (List 6211). No program reads it before the Rust route is on. |
 | `build-reading-alerts` | The build queue alert for an unreadable memory reading |
 
 `Kind` is `Literal["showrunner", "unit", "worker", "producer", "session"]`.
@@ -472,7 +493,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/message/roster.py` | read | initial_snapshot, runtime_id, supplied_snapshot |
 | `scripts/message/send.py` | write | Resolves recipients and checks receipts. Reserves, starts, and settles test deliveries through the staff authority. |
 | `scripts/message/send_test_support.py` | write | The fixture supplies staff snapshots, publishes a test owner, and checks delivery receipts in a private staff file. |
-| `scripts/message/session_send.py` | read | local_recipient, MailboxOwner, UnknownMailboxOwner and UnresolvedStaffName select the sender program for a staff recipient. |
+| `scripts/message/session_send.py` | read | local_recipient, MailboxOwner, UnknownMailboxOwner and UnresolvedStaffName select the sender program for a staff recipient. snapshot finds the reader of the notice about an unknown mailbox owner. |
 | `scripts/message/sessions.py` | read | current_session_target |
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
@@ -628,6 +649,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/change_browser.py` | read | QuestionStaff.read resolves question answer recipients; the shared routing record supplies question owners |
 | `scripts/review_links/change_page.py` | read | snapshot resolves Review owners; QuestionStaff.read resolves saved questions during delivery recovery and owner answers; source_name names each source |
 | `scripts/review_links/console.py` | read | local_snapshot gives the staff rows for the page owner controls in the unavailable view; StaffRow (type) checks the shown owner |
+| `scripts/review_links/console_watch.py` | read | `duty_alert.configured` finds the holder of the duty in `console_down.alert_recipient` when alert 81 goes out |
 | `scripts/review_links/decision_items.py` | read | snapshot routes each moved record to its List owner and names the new owner in an Approve record |
 | `scripts/review_links/for_you.py` | read | snapshot names each For you action owner and finds the open run of a waiting worker's unit |
 | `scripts/review_links/for_you_rows.py` | read | Requesters resolves each sender through the staff snapshot and producer map. |
@@ -658,6 +680,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/save_receipts.py` | read | `snapshot`, `by_id` and `delivery_recorded` find the record and the owner message of a stored save. `StaffId` and `TopItem` (types) name the keeper and the top item. |
 | `scripts/review_links/sequence_unlinks.py` | read | StaffId (type) names the keeper of the Sequence in a held unlink. |
 | `scripts/review_links/unapplied_saves.py` | read | `snapshot` finds the destination and the reply target of words that did not apply. `StaffId` (type) names the keeper and the producer. |
+| `scripts/review_links/item_details.py` | read | StaffId names the List folder of an item. |
 | `scripts/review_links/serve.py` | read | snapshot supplies the recipients for the New item dialog. |
 | `scripts/review_links/staff_names.py` | read | snapshot gives the staff rows; StaffRow kind and name pick each staff name's role color for the console pages |
 | `scripts/review_links/list_draft.py` | read | StaffId identifies the List producer and the notice recipients. |
@@ -676,6 +699,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/prove_list_conversation.py` | read | `local_snapshot` resolves staff on the copied Question records. |
 | `scripts/review_links/list_page_test_support.py` | write | StaffRow, StaffId, StaffRoot and StaffSnapshot build the List page fixture staff; snapshot reads it; set_producer_top_item, clear_producer_top_item and settle_priority_request change the private fixture staff file. |
 | `scripts/review_links/studio_cache.py` | read | The kept Studio page stores the staff snapshot of its render; a changed snapshot renders the page again. |
+| `scripts/review_links/machines_page.py` | read | snapshot supplies the staff to `record_store.list_keeper_row`, which finds the producer that receives the deploy Task. |
 | `scripts/review_links/studio_page.py` | read | Active producers get Studio tabs. The snapshot comes from `list_page.render`. |
 | `scripts/agents/cast.py` | read | Cast checks the native ID with `native_id` and reads the owner with `initial_snapshot`. It holds `row_operation` during stop and resume. `stop_resume` writes the producer record. |
 | `scripts/agents/clone_session.py` | write | create_session adds the clone with its distinct native ID. |
@@ -694,12 +718,12 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/set_model.py` | read | `initial_snapshot` and `active` select members by role. `by_id` checks the conversation on the peer. Live changes apply during a turn or while idle. |
 | `scripts/agents/profile_switch_journal.py` | read | StaffRow.from_json reads the saved source and rollback owner of a profile switch journal. |
 | `scripts/agents/profile_switch_pane.py` | read | NativeFamily types the agent family of a saved pane. |
-| `scripts/agents/member_launch.py` | read | local_snapshot finds the staff row for the requested session, staff ID or exact unit worktree. |
+| `scripts/agents/member_launch.py` | read | local_snapshot finds the staff row for the requested session, staff ID or exact unit worktree. delivery_locks keeps a delivery holder on the family of its duty. |
 | `scripts/agents/shutdown.py` | write | begin_resume, confirm_retired_copy_cleanup, exit, finish_resume, finish_retired_copy_cleanup, finish_unit_retirement, pause, remove_retired_unit, remove_showrunner_for_retirement, remove_unit_for_retirement, rename, resume, set_hold |
 | `scripts/agents/shutdown_record.py` | read | snapshot, read and write staff rows in a profile switch journal |
 | `scripts/agents/unit_retirement.py` | read | StaffRow, WorktreeUnfilled, operation_fds |
 | `scripts/agents/stop_results.py` | read | StaffRow and backend types (type check only) |
-| `scripts/agents/stop_resume.py` | write | initial_snapshot, row_operation, slot_operation, ensure, native_id, set_home, resume, set_hold, child_environment, update_current_session, record_switch_source, fence_switch_owner, publish_switch_owner, end_live_switch |
+| `scripts/agents/stop_resume.py` | write | initial_snapshot, row_operation, slot_operation, ensure, native_id, set_home, resume, set_hold, child_environment, update_current_session, record_switch_source, fence_switch_owner, publish_switch_owner, end_live_switch, require_delivery_family |
 | `scripts/agents/unit_staff_test_support.py` | read | staff.json path |
 | `scripts/agents/worker_switch.py` | read | StaffRow, StaffSnapshot.parent_of, WorkerName, RecordedOwnership, backend; worker.dispatch_receipt, forget_session_receipts; worker_admission.transcript_source |
 | `scripts/statusline/adhoc_items.py` | read | local_by_current_session; keys the open review count file by the staff ID |

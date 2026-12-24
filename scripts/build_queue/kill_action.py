@@ -31,7 +31,7 @@ from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.alerts import switch
 from scripts.aws_target import gpu_trial_records
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity
-from scripts.build_queue import placement, queue_view
+from scripts.build_queue import ci_runs, placement, queue_view
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.buildlog import ci, store
@@ -336,17 +336,31 @@ class CiKillTarget:
     recipient_role: str = ""
 
 
-def ci_candidate(step: admission_records.RunningStep) -> CiRunCandidate | NoKillCandidate:
-    if (not step.ci_runner or not isinstance(step.github_run, admission_records.GitHubRun)
-            or not isinstance(step.pid, int) or step.started_at <= 0):
-        return NoKillCandidate()
-    return CiRunCandidate(step.pid, "", step.github_run, step.ci_runner, "natedev", step.started_at)
+@dataclass(frozen=True)
+class CiRunMissing:
+    """A CI row that records no GitHub run, and no running job at GitHub is known to own it."""
 
 
-def mac_ci_candidate(build: queue_view.MacBuild) -> CiRunCandidate | NoKillCandidate:
-    if not build.ci_runner or not isinstance(build.github_run, admission_records.GitHubRun) or build.started_at <= 0:
+def ci_row_candidate(pid: int, recorded: admission_records.CiGitHubRun, runner: str, machine: Literal["natedev", "mac"],
+                     started_at: float, jobs: ci_runs.RunnerJobs) -> CiRunCandidate | CiRunMissing:
+    if runner and isinstance(recorded, admission_records.GitHubRun):
+        return CiRunCandidate(pid, "", recorded, runner, machine, started_at)
+    job = jobs.owner(machine, runner, started_at)
+    return CiRunMissing() if job is None else CiRunCandidate(pid, "", job.run, job.runner, machine, started_at)
+
+
+def ci_candidate(step: admission_records.RunningStep,
+                 jobs: ci_runs.RunnerJobs) -> CiRunCandidate | CiRunMissing | NoKillCandidate:
+    if not step.ci_runner or not isinstance(step.pid, int) or step.started_at <= 0:
         return NoKillCandidate()
-    return CiRunCandidate(build.pid, "", build.github_run, build.ci_runner, "mac", build.started_at)
+    return ci_row_candidate(step.pid, step.github_run, step.ci_runner, "natedev", step.started_at, jobs)
+
+
+def mac_ci_candidate(build: queue_view.MacBuild,
+                     jobs: ci_runs.RunnerJobs) -> CiRunCandidate | CiRunMissing | NoKillCandidate:
+    if not (build.ci_runner or mac_ci(build)) or build.started_at <= 0:
+        return NoKillCandidate()
+    return ci_row_candidate(build.pid, build.github_run, build.ci_runner, "mac", build.started_at, jobs)
 
 
 def ci_job_runs(run: CiRunCandidate) -> bool:
@@ -354,7 +368,7 @@ def ci_job_runs(run: CiRunCandidate) -> bool:
     github = run.github_run
     jobs = [job for job in ci.running_jobs(github.repository, github.run_id, github.attempt)
             if job["runner_name"] == run.runner and job["started_at"] is not None
-            and any("macos" in label.casefold() for label in job["labels"]) == (run.machine == "mac")
+            and ci_runs.job_machine(job) == run.machine
             and datetime.fromisoformat(job["started_at"]).timestamp() <= run.started_at]
     return len(jobs) == 1
 
@@ -1300,9 +1314,10 @@ def live_ci_targets(reads: LiveReads) -> dict[str, CiKillTarget]:
     """Offer one Kill for each GitHub run with a running row. The press checks the job at GitHub."""
     if store.host_name() != "natedev":
         return {}
-    runs = [mac_ci_candidate(build) for build in reads.mac_builds]
+    jobs = ci_runs.saved_answer()
+    runs = [mac_ci_candidate(build, jobs) for build in reads.mac_builds]
     with suppress(OSError, ValueError, admission_wire.AdmissionUnavailable):
-        runs.extend(ci_candidate(entry.step) for entry in reads.view.explanation.running)
+        runs.extend(ci_candidate(entry.step, jobs) for entry in reads.view.explanation.running)
     result: dict[str, CiKillTarget] = {}
     for run in runs:
         if isinstance(run, CiRunCandidate):
@@ -1629,10 +1644,8 @@ def deliver(action: SavedKillAction) -> DeliveryState | RetryNotice:
     if not switch.allowed(KILL_NOTICE_ALERT):
         return DeliveryState.OFF
     options = review_send_options(f"builds-kill:{action.id}", f"staff:{action.recipient}")
-    response = subprocess.run(session_send.send_argv("--to", f"staff:{action.recipient}", "--from", "nate",
-                                                     *options, "--text", action.message, urgent=False),
-                              capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
-                              timeout=send_budget.seconds(), check=False)
+    response = session_send.send_words(action.message, "--to", f"staff:{action.recipient}", "--from", "nate",
+                                       *options, urgent=False, timeout=send_budget.seconds())
     output = response.stdout
     if response.returncode == 0 and (output.startswith("SENT:") or
             output.startswith("SKIPPED:") and "postmaster confirmed delivery" in output):

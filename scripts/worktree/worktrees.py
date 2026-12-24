@@ -2149,9 +2149,28 @@ def _expected_branch(path: Path, snapshot: staff.StaffSnapshot) -> str:
     return extra_unit_branch(layout.unit, layout.short_name)
 
 
-def _check_land_queue(path: Path, tip: str, main: str, items: object) -> None:
-    from scripts.production import land_queue
+class _QueuedCommit(Protocol):
+    @property
+    def commit(self) -> str: ...
 
+
+class _LandQueue(Protocol):
+    HASH: re.Pattern[str]
+
+    def line_path(self) -> Path: ...
+
+    def edited(self, *, skip_unchanged: bool = False) -> AbstractContextManager[object]: ...
+
+    def batch_commits(self, batch: str, *, require_all: bool = False) -> Sequence[_QueuedCommit]: ...
+
+
+def _land_queue() -> _LandQueue:
+    """Load land_queue at the time of use: its merge step imports this module."""
+    return cast(_LandQueue, cast(object, import_module("scripts.production.land_queue")))
+
+
+def _check_land_queue(path: Path, tip: str, main: str, items: object) -> None:
+    land_queue = _land_queue()
     if not isinstance(items, list):
         raise ValueError("invalid land queue")
     if not items:
@@ -2269,8 +2288,7 @@ class _OriginRename:
 
 
 def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
-    from scripts.production import land_queue
-
+    land_queue = _land_queue()
     names = checkout_publication_names(path, UnassignedOutput())
     busy = BlockingIOError(f"{path}: checkout lock is held")
     lock = build_folder_lock.hold_named_lock(path, path.parent, mode=fcntl.LOCK_EX, create=not check,
