@@ -34,6 +34,18 @@ class SigningKey:
     token: str = ''
 
 
+def signing_key(row: dict[str, object]) -> SigningKey:
+    """Read the reply of export-credentials."""
+    match row:
+        case {'AccessKeyId': str(access), 'SecretAccessKey': str(secret)} if access and secret:
+            token = row.get('SessionToken', '')
+            if isinstance(token, str):
+                return SigningKey(access, secret, token)
+        case _:
+            pass
+    raise AwsUnavailable('export-credentials: invalid reply')
+
+
 def presign(method: str, host: str, key: str, region: str, credentials: SigningKey,
             at: datetime, expires: int, *, query_fields: tuple[tuple[str, str], ...] = ()) -> str:
     """Sign one S3 object URL with the documented SigV4 query algorithm."""
