@@ -11242,6 +11242,24 @@ class StopResumeTests(unittest.TestCase):
         assert request["kind"] == "requested"
         self.assertEqual(request["from"], moves.HomeAccountUnresolved(self.root / ".claude"))
 
+    def test_restart_stops_and_resumes_a_session_on_the_target_account(self) -> None:
+        identity = self.entry["session_id"]
+        row = staff.StaffRow(staff.StaffId("fixed-alpha"), "producer", "alpha", staff.StaffRoot(),
+                             current_session=staff.StaffId(identity))
+        up = stop_resume.ClaudeUp(identity, "w1:p2", "claude3")
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(herdr, "check_native_target", return_value=True),
+              patch.object(stop_resume, "resume", return_value=up) as resumed):
+            unchanged, = stop_resume.move_sessions(["alpha"], "claude3", why="move")
+            self.assertIsInstance(unchanged, stop_resume.ClaudeUp)
+            self.kill.assert_not_called()
+            resumed.assert_not_called()
+            self.assertEqual(stop_resume.move_sessions(["alpha"], "claude3", why="the default changed", restart=True), [up])
+        self.kill.assert_called_once_with(123, signal.SIGTERM)
+        resumed.assert_called_once()
+
     def test_move_already_on_the_target_does_not_write_the_log(self) -> None:
         identity = self.entry["session_id"]
         up = stop_resume.ClaudeUp(identity, "w1:p2", "claude4")

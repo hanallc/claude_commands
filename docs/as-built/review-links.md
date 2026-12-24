@@ -1919,12 +1919,15 @@ If the page got no answer, the next read of the moves shows if the server has th
 The server sends a fault to the `save-faults` duty only for an error that is not a refusal. A good move closes the fault.
 The page service does not restart for new code while a move runs. A stop of the service ends the move.
 The row then shows **Pending** if the controller has the request, or the old values.
-For a scheduled move, the row shows **Pending** until the server answers.
-If the save fails, the window opens again with the choices and the reason.
+A scheduled save closes the window at once, and the row shows **Saving**.
+If the save fails, the row shows **Not saved:** and the reason. Click it to open the window with the saved choices.
 Select **Remove** to restore the role default.
 A later group move replaces the account pin.
 A role default change keeps each member’s own profile.
-The pilot registry keeps role moves for test members.
+**Move** on a role row changes the role default, names each session that restarts and offers the three times.
+The role row shows **Moving**, then the new default, or **Not moved:** and the reason.
+It shows **Pending:** and the reason while a session of the role did not confirm its restart.
+On the pilot registry, a role move changes only test members.
 Test members keep both model families and the timing choices.
 
 The **GitHub access** card shows one line per machine that needs attention.
