@@ -8555,6 +8555,10 @@ window.fetch=async(path,options)=>{
    preview.textContent.includes('Cannot move: The peer is stale.') &&
    preview.textContent.includes('Cannot move: The unit is stopped.') && submit.disabled,'The preview shows refusals.');
   check(preview.innerText.split('The peer is stale.').length===2,'The preview shows each reason one time.');
+  check(field('[data-move-hint]').textContent==='Save is not available, because 2 members cannot move.','The line tells why Save is disabled.');
+  previewRows[2].eligible=true;
+  target('claude1').click();target('claude2').click();await flush();
+  check(field('[data-move-hint]').textContent==='Save is not available, because 1 member cannot move.','The line counts one member.');
   check([...dialog.querySelectorAll('.move-group legend,.move-head span')].every(
    heading=>getComputedStyle(heading).textTransform==='none'),'The headings use normal case.');
   const canvas=document.createElement('canvas'),context=canvas.getContext('2d');
