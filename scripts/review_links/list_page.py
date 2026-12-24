@@ -4998,7 +4998,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: list_records.Page
         if receipt is None:
             return list_question_delivery.ask_question(keeper, identity, request, status, shown=shown, seen=seen, route=route)
         if not receipt.request.matches(request):
-            raise list_records.ListError("this request already has a different action or words")
+            raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
         message = list_question_delivery.saved_question(item, request.request)
         if message is not None and message.intent is not None:
             question = next((q for q in item.questions if q.question_id == message.local_question), None)
@@ -5007,7 +5007,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: list_records.Page
                 with status.locked():
                     if not status.path(saved.page(), saved.source.row).exists():
                         if message.words != request.words:
-                            raise list_records.ListError("this request already has a different action or words")
+                            raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
                         return list_question_delivery.claim_saved_question(keeper, item, message, status)
         return _replay_ask(keeper, item, receipt, status)
 
@@ -12094,11 +12094,9 @@ function bindFeedbackForm(form,view=tableView){
    changeRead:form.elements.change_read?.value,
    tellLabel:tell?.textContent,askReceiver:sendReceiver(ask),
    showAskName:form.hasAttribute('data-studio-question')};
-  let fresh=signed;
-  const newRequest=()=>({
-   ...signed,
-   request:signed.request+'.'+Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join(''),
-  });
+  // An item can open again from the same page text, so each new send has its own number, also the first one.
+  const newRequest=()=>({...signed,request:freshListRequest(signed.request)});
+  let fresh=newRequest();
   const draft=drafts.get(key);if(draft) words.value=draft.words;
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
@@ -12652,7 +12650,7 @@ function bindFeedbackForm(form,view=tableView){
     }
     linkedReviewSaveReports.add(saveAttempt,{body,edit,outcomeUnknown:true});
    };
-   const post=async()=>{
+   const post=async(again=false)=>{
     if(repair){
      const outcome=await repairRequests.send(key,actionPath,hold,repair.resume,previewSave);
      if(outcome.refusal){refused=true;throw new Error(outcome.refusal);}
@@ -12676,7 +12674,7 @@ function bindFeedbackForm(form,view=tableView){
 ''', WorkPreview(r'''    if(action==='approve-plan') options.onPending=pendingPlan;
 '''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,onStored:previewSave,
      itemName:listItemName(key),buttonName:submitter?.textContent.trim() || action,
-     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
+     allowUndo:!again && Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
       (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
@@ -12686,6 +12684,12 @@ function bindFeedbackForm(form,view=tableView){
      if(questionRead) throw new Error(reviewUnreadableSave);
      throw error;
     });
+    if(!again && response.status===400 && result?.reason===''' + json.dumps(list_records.REQUEST_USED_REFUSAL) + r'''){
+     // The number belongs to a different send, so the server saved nothing. Send one time again with a new number.
+     attempt.request=newRequest().request;
+     data.set('request',attempt.request);
+     return post(true);
+    }
     const holdRefused=response.headers?.get('X-Send-Hold')==='refused';
     if(holdRefused) refused=true;
     if(listHoldMissing(response,result)) refused=false;
