@@ -794,8 +794,8 @@ holds.result("f"*24, wait=10)
             Holds(self.folder, Replays()).recover()
             holds.expire()
         self.assertIn("unknown state", stderr.getvalue())
-        # The sweep deletes each bad hold and each old file that is not a hold; the pending hold stays.
-        self.assertEqual(self.held_files(), [f"{hold_id}.json"])
+        # A bad hold can keep the only copy of the words. The sweep deletes only the old file that is not a hold.
+        self.assertEqual(self.held_files(), sorted(f"{key}.json" for key in ("1" * 24, "2" * 24, hold_id)))
         self.assertFalse(stale.exists())
         self.assertIs(holds.result("1" * 24, wait=0), HoldState.MISSING)
 

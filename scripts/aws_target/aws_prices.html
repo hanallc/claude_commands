@@ -374,6 +374,8 @@ let types = query.get("types") === "gpu" ? "gpu" : "standard";
 // amountDrafts maps each region of the selected types to the text in its field.
 const QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts";
 let amountDrafts = null;
+// While the amounts wait for the reply, the fields cannot change and no second press is possible.
+let amountsWait = false;
 // By default the price table hides a region with no Spot offer for any type.
 let offeredOnly = query.get("offers") !== "all";
 let scope = query.get("runs");
@@ -948,6 +950,13 @@ function showAmountStatus(text) {
   status.hidden = !text;
 }
 
+function showAmountsWait(waiting) {
+  amountsWait = waiting;
+  for (const field of document.querySelectorAll("#price-table .wanted input")) field.readOnly = waiting;
+  const controls = [...document.querySelectorAll("#price-table .amount-edit button"), ...typesChips.children];
+  for (const control of controls) control.disabled = waiting;
+}
+
 function editAmounts() {
   const quota = data.quotas[types === "gpu" ? 1 : 0];
   amountDrafts = amountDrafts ? null
@@ -957,6 +966,7 @@ function editAmounts() {
 }
 
 async function saveAmounts() {
+  if (amountsWait || !amountDrafts) return;
   const group = {...data.quota_amounts?.[types]};
   for (const [region, text] of amountDrafts) {
     if (!text) {
@@ -971,6 +981,7 @@ async function saveAmounts() {
     group[region] = vcpus;
   }
   const amounts = {standard: {}, gpu: {}, ...data.quota_amounts, [types]: group};
+  showAmountsWait(true);
   try {
     const access = await fetch(QUOTA_AMOUNTS_PATH, {cache: "no-store"});
     const {token, reason} = await access.json();
@@ -986,6 +997,8 @@ async function saveAmounts() {
   } catch (error) {
     showAmountStatus(error?.message || "The amounts were not saved.");
     return;
+  } finally {
+    showAmountsWait(false);
   }
   updatePriceFilters();
 }
@@ -1158,6 +1171,7 @@ function drawPrices() {
     if (!filtered) content = element("p", shown.size ? NOTHING_SHOWN : NO_REGION, "note");
   }
   holder.replaceChildren(content);
+  showAmountsWait(amountsWait);
   content.scrollLeft = scrollLeft;
   document.getElementById("gpu-gate-note").hidden = group === 0 || sources.length > 0 || !measures.has("cost");
   document.getElementById("snapshot").replaceChildren(...data.snapshot.filter(line => !line.region || shown.has(line.region))
