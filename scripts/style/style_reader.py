@@ -157,9 +157,6 @@ class BlobFacts:
     archived_words: bytes
     archived_kinds: bytes
     token_starts: array[int]
-    token_lines: array[int]
-    archived_declarations: bytes
-    archived_name_sites: bytes
     archived_modules: bytes | UnreadableFact
     code: CodeIdentity | UnreadableFact
 
@@ -172,27 +169,10 @@ class BlobFacts:
         return tuple(style_footprint.TokenSpan(style_footprint.Token(word, kind), start, start + len(word))
                      for word, kind, start in zip(words, kinds, self.token_starts, strict=True))
 
-    def declared_file(self, text: str) -> declarations.DeclaredFile:
-        """Restore the existing declaration type from the reader's compact facts."""
+    def source_tokens(self) -> declarations.SourceTokens:
+        """Give the compact tokens of the reader to the source site reader."""
         from scripts.style import declarations
-        try:
-            value = json_object(cast(object, json.loads(zlib.decompress(self.archived_declarations))))
-            return declarations.decode_reader_fact(text, value, self.archived_words, self.archived_kinds,
-                                                   self.token_starts, self.token_lines)
-        except (KeyError, TypeError, ValueError) as error:
-            raise ReaderError(f"the reader returned invalid declaration facts: {error}") from error
-
-    def name_sites(self, file: declarations.DeclaredFile) -> tuple[declarations.NameSites | declarations.UnreadableBody, ...]:
-        """Restore body name sites in the declaration order."""
-        try:
-            from scripts.style import declarations
-            readings: list[declarations.NameSites | declarations.UnreadableBody] = []
-            values = json_list(cast(object, json.loads(zlib.decompress(self.archived_name_sites))))
-            for item, value in zip(file.declared_items, values, strict=True):
-                readings.append(_name_site(value, declarations.item_body(file, item)))
-            return tuple(readings)
-        except (KeyError, IndexError, TypeError, ValueError) as error:
-            raise ReaderError(f"the reader returned invalid name sites: {error}") from error
+        return declarations.decode_source_tokens(self.archived_words, self.archived_kinds, self.token_starts)
 
     def module_scan(self) -> ModuleScanFact | UnreadableFact:
         """Decode module declarations without importing the refill scheduler."""
@@ -212,44 +192,29 @@ class BlobFacts:
             raise ReaderError(f"the reader returned invalid module declarations: {error}") from error
 
 
-def _name_site(value: object, body: declarations.ReadableBody | declarations.UnreadableBody
-               ) -> declarations.NameSites | declarations.UnreadableBody:
-    from scripts.style import declarations
-
-    if value == "unreadable" or isinstance(body, declarations.UnreadableBody):
-        return declarations.UnreadableBody()
-    sites = tuple((json_integer(pair[0]), json_integer(pair[1]))
-                  for pair in (json_list(site) for site in json_list(json_object(value)["sites"])))
-    return declarations.NameSites("\n".join(body.lines), sites)
-
-
 class SourceFactCache:
     """Share compact reader facts in one temporary database."""
 
     def __init__(self, connection: sqlite3.Connection) -> None:
         self.connection: sqlite3.Connection = connection
-        cache_size, = cast(tuple[int], connection.execute("PRAGMA cache_size").fetchone())
-        page_size, = cast(tuple[int], connection.execute("PRAGMA page_size").fetchone())
-        self.memory_budget: int = cache_size * page_size if cache_size > 0 else -cache_size * 1024
         _ = connection.execute("CREATE TABLE blob_facts (blob TEXT PRIMARY KEY, words BLOB, kinds BLOB, starts BLOB, "
-                               + "lines BLOB, declarations BLOB, names BLOB, modules, code) WITHOUT ROWID")
+                               + "modules, code) WITHOUT ROWID")
 
     def blob(self, blob: str) -> BlobFacts | None:
-        row = cast(tuple[bytes, bytes, bytes, bytes, bytes, bytes, bytes | str, bytes | str] | None,
-                   self.connection.execute("SELECT words,kinds,starts,lines,declarations,names,modules,code "
+        row = cast(tuple[bytes, bytes, bytes, bytes | str, bytes | str] | None,
+                   self.connection.execute("SELECT words,kinds,starts,modules,code "
                                            + "FROM blob_facts WHERE blob=?", (blob,)).fetchone())
         if row is None:
             return None
-        words, kinds, starts, lines, items, names, modules, code = row
-        return BlobFacts(words, kinds, array("I", starts), array("I", lines), items, names,
+        words, kinds, starts, modules, code = row
+        return BlobFacts(words, kinds, array("I", starts),
                          UnreadableFact(UnreadableReason(modules)) if isinstance(modules, str) else modules,
                          UnreadableFact(UnreadableReason(code)) if isinstance(code, str) else CodeIdentity(code))
 
     def store_blob(self, blob: str, facts: BlobFacts) -> None:
         modules, code = facts.archived_modules, facts.code
-        _ = self.connection.execute("INSERT OR IGNORE INTO blob_facts VALUES (?,?,?,?,?,?,?,?,?)",
+        _ = self.connection.execute("INSERT OR IGNORE INTO blob_facts VALUES (?,?,?,?,?,?)",
                                     (blob, facts.archived_words, facts.archived_kinds, facts.token_starts.tobytes(),
-                                     facts.token_lines.tobytes(), facts.archived_declarations, facts.archived_name_sites,
                                      modules.reason.value if isinstance(modules, UnreadableFact) else modules,
                                      code.reason.value if isinstance(code, UnreadableFact) else code.digest))
 
@@ -278,16 +243,16 @@ def json_integer(value: object) -> int:
     return value
 
 
-type ArchivedTokens = tuple[bytes, bytes, array[int], array[int]]
-type TokenFields = tuple[str, str, int, int]
+type ArchivedTokens = tuple[bytes, bytes, array[int]]
+type TokenFields = tuple[str, str, int]
 
 LARGE_FACT_LINE = 1_000_000
 _TOKEN_FIELDS = frozenset({"value", "kind", "start", "line"})
-_TOKEN_FACT = re.compile(rb'^\s*\{\s*"blob"\s*:\s*"[^"]+"\s*,\s*"fact"\s*:\s*"(?:tokens|declarations)"')
+_TOKEN_FACT = re.compile(rb'^\s*\{\s*"blob"\s*:\s*"[^"]+"\s*,\s*"fact"\s*:\s*"tokens"')
 
 
 def _token_fields(token: dict[str, object]) -> TokenFields:
-    return json_text(token["value"]), json_text(token["kind"]), json_integer(token["start"]), json_integer(token["line"])
+    return json_text(token["value"]), json_text(token["kind"]), json_integer(token["start"])
 
 
 def _archive_tokens(row: dict[str, object]) -> ArchivedTokens | UnreadableFact:
@@ -296,14 +261,12 @@ def _archive_tokens(row: dict[str, object]) -> ArchivedTokens | UnreadableFact:
     words: list[str] = []
     kinds: list[str] = []
     starts = array("I")
-    lines = array("I")
     for entry in json_list(row["value"]):
-        word, kind, start, line = cast(TokenFields, entry) if isinstance(entry, tuple) else _token_fields(json_object(entry))
+        word, kind, start = cast(TokenFields, entry) if isinstance(entry, tuple) else _token_fields(json_object(entry))
         words.append(word)
         kinds.append(kind)
         starts.append(start)
-        lines.append(line)
-    return _archive(words), _archive(kinds), starts, lines
+    return _archive(words), _archive(kinds), starts
 
 
 def _blob_facts(tokens: ArchivedTokens | UnreadableFact,
@@ -313,8 +276,6 @@ def _blob_facts(tokens: ArchivedTokens | UnreadableFact,
     module = rows["module_scan"]
     code = rows["rust_code"]
     return BlobFacts(*tokens,
-                     _archive(json_object(rows["declarations"]["value"])),
-                     _archive(json_list(rows["name_sites"]["value"])),
                      UnreadableFact(UnreadableReason(json_text(module["unreadable"]))) if "unreadable" in module else _archive(json_object(module["value"])),
                      UnreadableFact(UnreadableReason(json_text(code["unreadable"]))) if "unreadable" in code
                      else CodeIdentity(bytes.fromhex(json_text(code["value"]))))
@@ -331,8 +292,8 @@ def _compact_token_fact(line: bytes) -> dict[str, object]:
 
     def compact(fields: dict[str, object]) -> dict[str, object] | TokenFields:
         if fields.keys() == _TOKEN_FIELDS:
-            word, kind, start, number = _token_fields(fields)
-            return strings.setdefault(word, word), strings.setdefault(kind, kind), start, number
+            word, kind, start = _token_fields(fields)
+            return strings.setdefault(word, word), strings.setdefault(kind, kind), start
         return fields
 
     return json_object(cast(object, json.loads(line, object_hook=compact)))
@@ -471,7 +432,7 @@ class ReaderClient:
     def read_blob_facts(self, repository: Path, blobs: Sequence[str], *,
                         commits: Sequence[str] = ()) -> dict[str, BlobFacts | UnreadableFact]:
         """Read all Rust facts for the supplied blobs and revisions through one process."""
-        kinds = {"declarations", "name_sites", "module_scan", "rust_code"}
+        kinds = {"module_scan", "rust_code"}
         try:
             grouped: dict[str, dict[str, dict[str, object]]] = {}
             tokens: dict[str, ArchivedTokens | UnreadableFact] = {}

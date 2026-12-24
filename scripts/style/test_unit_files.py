@@ -21,7 +21,6 @@ from scripts.agents import remote
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, recorded_showrunner, recorded_unit
 
 
-
 class UnitFilesTests(unittest.TestCase):
     def test_callback_helpers_preserve_git_failure_causes(self) -> None:
         for code in (errno.EMFILE, errno.ENOENT):

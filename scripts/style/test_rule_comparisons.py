@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.style.test_rules import same_judgment, identity_at
 from scripts.style.ledger_test_support import LedgerTestCase
+from scripts.style.style_reader_test_support import identity_at, same_judgment
 from scripts.style import style_admin, style_ledger
 from scripts.style import _rule_request, rules, style_reader, style_rules
 from scripts.style.candidate_generators import CandidatesSpec

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.style.test_rules import same_judgment
-from scripts.style.style_reader_test_support import candidates
+from scripts.style.style_reader_test_support import candidates, same_judgment
 from scripts.production import list_records, list_settings, style_units
 from scripts.agents import remote
 
@@ -418,9 +417,8 @@ class StyleProposalsTests(unittest.TestCase):
             cells = tuple(style_ledger.Cell("types", item.path, item.path.split("/")[0], "C", "types", "stale")
                           for item in (filed, pending))
             work = style_proposals.ranked_work(ledger, cells, scopes)
-            self.assertEqual(dict(work.families), {filed.path: {"names", "types"}, pending.path: {"names"}},
+            self.assertEqual(work.waits("names"), {filed.path: style_proposals.RankWait("names", filed.path, "types")},
                              "the stale types cell counts only in the pilot crate of its unit")
-            self.assertEqual(work.waits("names"), {filed.path: style_proposals.RankWait("names", filed.path, "types")})
             with redirect_stdout(io.StringIO()) as output:
                 style_proposals.sites(ledger, issue)
                 print(style_proposals.proposed_ranking("rename", 4, "2"))
@@ -1987,15 +1985,18 @@ cat "$ANSWER"
             self.assertIsInstance(ledger.named_held((old.finding_id,))[0].state, style_ledger.Withdrawn)
             self.assertEqual(ledger.named_held((new.finding_id,))[0].state, style_ledger.Filed(new_issue))
 
+    def current_rule(self, finding: style_ledger.HeldFinding) -> rules.Rule:
+        return next(rule for rule in rules.load_rules(self.repo) if rule.rule_id == finding.rule)
+
     def test_metadata_only_rule_edit_keeps_ticket_filing_current_but_body_edit_waits(self) -> None:
         with self.ledger() as ledger:
             finding = self.hold(ledger)
             path = self.catalog / "names.md"
             _ = path.write_text(path.read_text().replace("input_scope: file", "input_scope: file\ntags:\n  - metadata-only"))
-            self.assertFalse(not same_judgment(finding.rule_blob, next(rule for rule in rules.load_rules(self.repo) if rule.rule_id == finding.rule)))
+            self.assertTrue(same_judgment(finding.rule_blob, self.current_rule(finding)))
             self.assertEqual(len(self.file(ledger)), 1)
             _ = path.write_text(path.read_text() + "Changed requirement\n")
-            self.assertTrue(not same_judgment(finding.rule_blob, next(rule for rule in rules.load_rules(self.repo) if rule.rule_id == finding.rule)))
+            self.assertFalse(same_judgment(finding.rule_blob, self.current_rule(finding)))
 
     def test_current_file_gate_uses_shared_site_proof_without_certifying_changed_rule(self) -> None:
         source = "fn work() {\n    consume(791);\n}\n"
@@ -2010,7 +2011,7 @@ cat "$ANSWER"
             _ = (self.catalog / "names.md").write_text((self.catalog / "names.md").read_text() + "A changed requirement\n")
             tip = self.commit_tip(ledger, {finding.path: "fn sibling() {}\n" + source})
             self.assertTrue(style_proposals.judged_at_current_file(ledger, finding, tip))
-            self.assertTrue(not same_judgment(finding.rule_blob, next(rule for rule in rules.load_rules(self.repo) if rule.rule_id == finding.rule)))
+            self.assertFalse(same_judgment(finding.rule_blob, self.current_rule(finding)))
             changed = self.commit_tip(ledger, {finding.path: source.replace("791", "792")})
             self.assertFalse(style_proposals.judged_at_current_file(ledger, finding, changed))
 
@@ -4911,7 +4912,7 @@ cat "$ANSWER"
                 nonlocal observed_reads
                 result = read(active, ids, approved)
                 observed_reads += 1
-                for cache in ("_site_sources", "_declared_blobs", "_tips"):
+                for cache in ("_site_sources", "_source_tokens_by_blob", "_tips"):
                     self.assertFalse(getattr(active, cache))
                 return result
 

@@ -34,7 +34,7 @@ For `**Kind:** style`, that procedure takes precedence over `commands/showrunner
 | `scripts/style/style_proposals.py` | Style decisions: `file`, `follow`, `withdraw`, `complete`, `decline`, `unwaive`, `reopen`, `migrate`, more |
 | `scripts/style/approved_renames.py` | `applied_check`, rename pairs, `FileRename`; the local binding proof `binding_scope`, `binding_rename_check`, `binding_comments` (phase 82) |
 | `scripts/style/bulk_rename.py` | Runs planner Cargo commands through shared admission. |
-| `scripts/style/declarations.py` | Rust item reading for the declaration step |
+| `scripts/style/declarations.py` | Declaration names, mapped sites and the source tokens of a Rust file |
 | `scripts/style/unit_plans.py` | Standing unit plans: `delegation_context`, pilot scope (`PilotScope`, `parse_pilot_scope`, `crate_in_scope`), `family_plan_texts`, `family_pilot_scopes`; read by refill and filing |
 | `scripts/style/unit_files.py` | Live file lookup (`unit_worktrees`, `unit_file_holders`, `changed_files`); breaks the `style_plan`/`style_proposals` import cycle |
 | `scripts/style/coverage_report.py` | The style report CLI |
@@ -100,8 +100,8 @@ Configuration carries no unit branch. Branch consumers use `session_staff.RowRes
 
 **Location.** `~/.local/state/style/<repo>/ledger.sqlite`, where `<repo>` is the main checkout's basename through `--git-common-dir`, so every worktree shares one ledger. `STYLE_LEDGER_STATE_DIR` replaces the root. Only `style_ledger.py` writes it. `open_ledger(repo) -> Ledger` (context manager); `preview_ledger(repo)` migrates a temp copy and leaves the real file unchanged.
 
-**Schema.** `schema_version` drives numbered `MIGRATIONS`.
-A version that the script does not support raises `CheckCouldNotRun`. Current tables:
+**Schema.** The ticket extension of `cargo-style` applies the numbered versions in its `ledger.sql` when a ledger opens.
+`schema_version` holds the last applied version. A version that the extension does not support raises `CheckCouldNotRun`. Current tables:
 
 | Table | Holds |
 | --- | --- |
@@ -424,7 +424,7 @@ The ledger keeps the search result of each blob, so later `EditedFiles` readers 
 The ledger also keeps the local root candidates of each commit set, so later readers do not read those trees again.
 A file outside the crate root is scanned only when it names the library, the old file, or an unreadable path string.
 
-`files_naming` uses one `git grep` per name and commit.
+`files_naming` reads the words of a commit through the Rust reader once, or uses one `git grep` per name and commit.
 The ledger keeps that result for its lifetime.
 `EditedFiles.naming` uses one `git ls-tree` per commit.
 One `git cat-file --batch` through `style_ledger.blob_contents` reads named blobs not yet read.
@@ -631,6 +631,8 @@ At the end, inside the time limit, `split` calls `style_ledger.record_split_at(d
 The Units report's style table has columns Unit, Ticket, Step, ETA, Findings built, Last 24 h and Findings left. The three finding columns align right; text columns align left. Counts use thousands commas. Unit names the session; Ticket describes its work, or shows `idle (<HH:MM>)` with a refill time and `idle` without a refill. Step describes the current activity: writing the ticket's count of files, sites or findings, fixing review findings, reviewing or testing. A more specific activity, including its host, takes precedence. An assigned ticket with no open step says `starting <ticket work>`, such as `starting 17 files`. A checkpointed ticket with no open step says `waiting for the showrunner to merge`; an idle unit shows `idle — <refill outcome>` or `idle` without a refill. The full outcome appears only in Step, including any sync wait reason. ETA shows the recorded clock time in the user's zone, or `—`. Findings built shows the total built count; Last 24 h shows the count built in the last 24 hours.
 
 Findings left counts filed findings whose decision is approved. When all filed findings have approval it shows the count alone; otherwise it shows `<approved> approved of <filed> filed`. The report reads the stored split without running a scan and appends `: ready <a> · changed <b> · structure <c> · other <d> (<age>)`, where age is minutes, hours or days since the scan started. Without a recorded split it shows just the finding counts. A split alone does not change an idle unit's refill status. The totals line names findings built and approved findings left, adds `of <filed> filed` when the counts differ, and reports builds in the last 24 hours and the ETA at that rate.
+
+When the report cannot read a ledger, the ticket and the three finding columns show `unavailable`. Step shows the open step from the run records, or `unavailable`. The totals line is `All families: unavailable`, and an anomaly line gives the cause.
 
 Schema 25 also adds `held_findings.built_at`. For old built findings it uses the merged build ticket's `updated_at`, or the finding's `updated_at` when there is no merged build ticket. The Rust migration writes these times. The Units report opens the ledger read-only and does not migrate it. It gets `built_at` from the Rust operation `unit_report`. Its last-24-hours count also supplies the totals line's ETA. Each build transition sets an empty `built_at` once: proposal ticket merge, declaration follow, `held built` and `mark_built_at_merge`. Later writes keep that time. Returning a built finding to filed, waiving it or withdrawing it as a duplicate clears the time.
 
@@ -894,41 +896,24 @@ The commands `move-approved` and `area-style` leave stored files unchanged.
 The names enclosing-local-binding policy uses one fail-closed presence check in `approved_renames`. It reads the target's complete containing item, signature and const/static initializer included, plus enclosing impl/trait generic headers, using `SourceSites` token boundaries. Every identifier occurrence of the normalized wanted name counts, including raw identifiers, paths, fields, labels and shorthand; comments and literals do not. The existing pattern reader supplies a confirmed `OuterBindingBlocked` diagnostic with the blocking binding and site when its scope is proved to enclose the target. Other occurrences return terminal `OuterBindingUnproved` with reason and site. An unread target, unread token stream or uncertain item boundary also returns that terminal outcome. Unknown attributes on the item or its enclosing items and unresolved bang macros anywhere in the region refuse; the inert attribute and standard macro lists live in `scripts/style/rename_policy.toml`, read at use. Absence proves only this local policy: analyzer definition, reference-preservation and collision checks remain required.
 
 The gate, `ticket merge`, `held built` and `held built --commit --by` all refuse both outcome kinds; a person's reading cannot override them. A skipped rename remains filed and its claim is released for refill. Schema 33 stores structured blockers in `rename_outer_binding_blocks`; schema 34 copies those records into the idempotently created `rename_dispositions` table with the outcome kind and full reason for unproved dispositions. Syntax location and generic token-edit proofs stay separate from local-rename admission; names build entry points compose the two, so other proof paths retain their existing results. Both outcomes survive reopening, finding JSON and later ticket instructions, so a person can choose another name or decline. Recording the same disposition again leaves the ledger unchanged. One brace-ancestry walk checks inner attributes of the file and every enclosing scope, including modules, impls, traits, extern blocks, function bodies and nested blocks; sibling scopes do not contribute attributes. Admission at a built boundary always reads the current item. Admission locates the declaration at its recorded coordinate in the original item, requires a unique enclosing item path in the current source, and maps that declaration through the shared token-edit alignment; another item's identical line cannot supply the target. When the rename is already applied, the shared binding reader undoes only its precisely aligned binding, read and format-capture edits for admission; later bindings and attributes remain visible. Unread or ambiguous own edits return terminal `OuterBindingUnproved`; a historical anchor never substitutes old enclosing bytes. Independent items do not contribute identifier presence, while any occurrence in the same item does, including another branch or a completed sibling block. An unblocked applied rename still builds normally.
-Local build admission takes identity exclusively from `Ledger.finding_anchor`, including its proved follow and legacy rules. A saved build base supplies edit-comparison bytes, never target identity. Missing or ambiguous source authority is terminal `OuterBindingUnproved`; unknown target kinds follow the local policy. A nonlocal field exemption requires a direct field position in a struct, union or enum variant; bindings inside field types and initializers remain local, including nested const blocks and closures. An item exemption requires an item declaration proved by the shared item reader at an item or block statement position; a preceding keyword alone never exempts a generic or other parameter. The item reader reports header proof separately from body readability: a proved item name keeps its exemption when its body is unread, while an unread header grants none and an unread body cannot prove a local site inside it. The admission classifier accepts raw identifier pairs independently of the narrower applied-check parser. `AdmittedLocalRename` carries the finding/version, pair, authoritative source, unique item path, declaration position, current path/source hash and complete proved token mapping. The ledger keeps this capability with the applied result at each built boundary. Each snapshot is admitted again, so a capability cannot authorize changed source. Companion edits must have independent applied proofs. A changed signature may retain a precisely aligned body. Local admission refuses an unread body before checking blockers. Admission checks blockers in the complete current item after reversing only the rename's edits. A removed historical parameter cannot block the current rename. An added current parameter remains visible and blocks the rename. Body token ranges exist only on `ReadItemBody`: local mapping, fallback alignment, field lookup and admission cannot use an unread body, even when its header is proved. Unexplained body edits, missing or duplicate item identity, and unproved cross-file/item moves refuse. Ticket release records the rename disposition even when no saved build base exists.
+Local build admission takes identity exclusively from `Ledger.finding_anchor`, including its proved follow and legacy rules. A saved build base supplies edit-comparison bytes, never target identity. Missing or ambiguous source authority is terminal `OuterBindingUnproved`; unknown target kinds follow the local policy. A nonlocal field exemption requires a direct field position in a struct, union or enum variant; bindings inside field types and initializers remain local, including nested const blocks and closures. An item exemption requires an item declaration proved by the shared item reader at an item or block statement position; a preceding keyword alone never exempts a generic or other parameter. The item reader reports header proof separately from body readability: a proved item name keeps its exemption when its body is unread, while an unread header grants none and an unread body cannot prove a local site inside it. The admission classifier accepts raw identifier pairs independently of the narrower applied-check parser. The Rust operation `finding` returns `rename_admission` with the applied result at each built boundary. The ledger reads an admitted rename and a nonlocal reference companion as `BuildAdmissionAllowed`. It reads the other answers as `OuterBindingBlocked` or `OuterBindingUnproved`. Rust admits each snapshot again, so an earlier answer cannot authorize changed source. Companion edits must have independent applied proofs. A changed signature may retain a precisely aligned body. Local admission refuses an unread body before checking blockers. Admission checks blockers in the complete current item after reversing only the rename's edits. A removed historical parameter cannot block the current rename. An added current parameter remains visible and blocks the rename. Body token ranges exist only on `ReadItemBody`: local mapping, fallback alignment, field lookup and admission cannot use an unread body, even when its header is proved. Unexplained body edits, missing or duplicate item identity, and unproved cross-file/item moves refuse. Ticket release records the rename disposition even when no saved build base exists.
 The applied-edit query retains its saved-base precondition (`NoAppliedCheck` without a saved build-ticket base). Every built entry point additionally requires local-binding admission, including when a person supplies the applied reading without a saved base. Local-binding admission remains terminal even when the stored site text is stale: a coordinate probe identifies the target but cannot prove stale bytes applied. A blocked or unproved local rename remains filed through gate, checkpoint/merge and either person-marked build path. Item and field renames, and reference companions that name no local target in their source or recorded site, retain their separate proof path.
 
-The declaration step (`Ledger.declaration_reading(ids, approved)`, `follow_declarations(ids, at, approved)`) reads each unfiled or filed `.rs` finding at its proved `finding_anchor` (last follow commit/path/line, else the recorded source anchor) when that commit is in the synced tip. Schema 32 adds `held_findings.anchor_commit` and `followed_from_commit`; a new finding records its judging ticket's base, the source revision known at hold time, independently of later checkpoints. A new judging ticket refreshes that anchor and clears prior follow coordinates. Every follow saves the preceding endpoint commit beside its old path and line, so built-rename trait evidence never combines revisions after repeated follows. Legacy rows retain an empty anchor: identical candidate file blobs establish the same coordinate without a text match; otherwise checkpoint and base are candidates only when their line at the stored coordinate matches the finding text. One matching candidate proves the anchor. Two distinct matching commits prove it only when the shared `finding_sites.unchanged_lines` mapping leaves that base coordinate unchanged at the checkpoint; the base is then the anchor. Ambiguous or missing evidence requires judgment. Follows retain the original judgment's ancestry and removal barrier. Anchor results share the existing row-version invalidation, and legacy source candidates are read in the site batch. Identical-file carry retains its established eligibility. A finding without a recorded judging ticket returns `FilingEligibleWithoutHistory(path, line)`. Filing and refill can retain it. A source follow requires a proved anchor. Merge evidence uses the completion of the judging ticket. Coordinate reads do not. `declarations.read_declarations(text) -> DeclaredFile`; `Declaration(keyword, name, owner: ModuleItem | ImplOrTraitItem(name))`; inline module names are not part of identity.
+The declaration step (`Ledger.declaration_reading(ids, approved)`, `follow_declarations(ids, at, approved)`) reads each unfiled or filed `.rs` finding at its proved `finding_anchor` (last follow commit/path/line, else the recorded source anchor) when that commit is in the synced tip. Schema 32 adds `held_findings.anchor_commit` and `followed_from_commit`; a new finding records its judging ticket's base, the source revision known at hold time, independently of later checkpoints. A new judging ticket refreshes that anchor and clears prior follow coordinates. Every follow saves the preceding endpoint commit beside its old path and line, so built-rename trait evidence never combines revisions after repeated follows. Legacy rows retain an empty anchor: identical candidate file blobs establish the same coordinate without a text match; otherwise checkpoint and base are candidates only when their line at the stored coordinate matches the finding text. One matching candidate proves the anchor. Two distinct matching commits prove it only when the shared `finding_sites.unchanged_lines` mapping leaves that base coordinate unchanged at the checkpoint; the base is then the anchor. Ambiguous or missing evidence requires judgment. Follows retain the original judgment's ancestry and removal barrier. Anchor results share the existing row-version invalidation, and legacy source candidates are read in the site batch. Identical-file carry retains its established eligibility. A finding without a recorded judging ticket returns `FilingEligibleWithoutHistory(path, line)`. Filing and refill can retain it. A source follow requires a proved anchor. Merge evidence uses the completion of the judging ticket. Coordinate reads do not. `Declaration(keyword, name, owner: ModuleItem | ImplOrTraitItem(name))`; inline module names are not part of identity.
 
 `UnchangedSite(path, line, anchor)` gives the current coordinate and the proved `FindingAnchor`.
 
-Cold declaration calculations group findings by their judged commit and return outcomes in input order.
-A finding without an anchor has its own group.
-Within each commit group, consecutive findings from one file share a parsed source scope.
-Site proofs and declaration outcomes share one `DeclaredFile` per blob for the declaration step.
-`_parsed_files` and `_declared_blobs` hold explicit references until the step ends.
-Each file retains item metadata, integer line and body offsets, and compressed source bytes.
-A source scope expands source lines only while its findings use them.
-The scope releases expanded lines, body readings, binding readings, site indexes, and diffs.
+The Rust operation `follow` reads the declaration sources and returns one row for each finding.
+`_rust_follow_rows` sends the findings in one request and keeps their input order.
+`_compute_declaration_groups` and `_proposal_declarations` decode the rows into declaration outcomes.
+Python reads source text only to answer the questions of the `finding-anchor` operation (`_anchor_read`).
+`_commit_files` keeps the file bytes of a commit, and `_source_tokens_by_blob` keeps one `SourceTokens` for each blob.
 The parser reads tokens and offsets once, then releases the global token cache.
-`DeclaredFile` stores compressed token values and kinds beside integer offsets.
-Site proofs and statement reads expand the same token facts within each source scope.
-The scope releases expanded tokens with its source lines.
-`_trait_imports` keeps lexical import scopes, bindings, and blockers for the whole step.
-`_trait_positions` keeps each qualified header's scope.
-`_module_links` keeps each file's plain module declarations.
-`_extern_file_names` shares crate-root extern facts across caller files.
-`_type_header_conditions` keeps each declaration header's conditional status.
-The source batch also supplies `_commit_files`, so declaration reads reuse its bytes.
-Historical commit groups release their file bytes and comparison data when their findings finish.
-They also release that commit's tree inventory and its search domains. A later group that reads the commit builds them again.
-The step releases all remaining compact file facts after its final outcome.
-`_declared_files` retains compact item facts across commit groups.
-The current tip retains module facts, extern facts, and file bytes until the step ends.
-Cold judgment comparisons retain commit inventories for later judgments and the declaration step.
-Each commit inventory is built once before the declaration step completes.
-The step releases parsing, compressed sources, file bytes, and inventories after its final outcome.
-It retains anchors, follow evidence, outcomes, current item metadata, and compact comparison results.
-These lifetimes also apply when a declaration read fails.
+`SourceTokens` stores compressed token values and kinds beside integer offsets.
+`_release_declaration_sources` releases file bytes, source tokens, site sources, and commit inventories when `_declaration_reading` ends.
+It also releases them when the declaration read fails.
+The ledger retains anchors, follow evidence, and outcomes.
+In `follow_outcomes`, the ledger keeps the outcomes without proof data.
 
 Schema 42 maintains coverage in `refill_cells`.
 `refill_tables` stores source counters and applied counters.
@@ -959,33 +944,26 @@ Each catalog and execution checkout has a separate projection.
 The `synced` view retains current state, verdict, crate, family, and tier.
 The indexed `refill_cell_counts` view groups those contributions.
 
-`refill_inputs` stores immutable scope comparisons, ancestry results, and exact `RustCode` digests by reader version.
-Scope comparisons include declared scope, explicit reads, family, fingerprints, and both commits.
-The existing judgment code computes each missing result.
-It retains active generations, administrative rule equivalence, removal barriers, and newest-first judgment order.
-The shared comparison does not extend comment-only carry to another family.
-Each observation verifies required Git objects before it uses stored results.
+Rust compares judgment inputs for each coverage read (`coverage`).
+The comparison uses active generations, administrative rule equivalence, removal barriers, and newest-first judgment order.
+It does not extend comment-only carry to another family.
+Each maintained coverage read verifies the required Git objects before it uses stored cells.
 Dependencies include the manifests, configuration blobs, and recursive trees read to construct historical tips.
 Reader version 2 replaces results with incomplete object dependencies.
 An unchanged cell needs no historical source bytes.
 Publication compares source versions and retains dirty work after an intervening mutation.
 Derived fact writes do not change the connection-local source revision.
-Site readers therefore retain their observed rows across comparison-fact publication.
-Read-only coverage uses the original calculation.
-Only maintained coverage calculations read or write persistent judgment facts.
-Ticket proofs retain their Git reads and create no comparison facts before their source transaction.
+Site readers therefore retain their observed rows across derived writes.
+Only maintained coverage reads save cells.
+Ticket proofs save no derived facts before their source transaction.
 
-Schema 43 maintains finding results in `refill_findings`.
+Schema 43 has the table `refill_findings` for maintained finding results.
 Each catalog, finding, and view has its own result and source identity.
-The `synced` view stores the declaration outcome, site evidence, anchor, and current item metadata.
-A stored reading decodes the item metadata of each file once at a tip, though several findings name that file.
-The `built` view stores rename endpoints without an approval answer.
-Endpoint columns index the crate, old name, new name, and owner.
+The stored views are footprint views. No reader stores declaration outcomes or rename endpoints there.
+The view `footprint:recorded` holds a footprint that needs no source read.
 Footprint views name the reader's `FootprintRole`: `footprint:synced-and-unit`, `-main`, `-checkpoint` and `-ticket-base`.
 Readers at the unit base, main's pushed tip, a waiting checkpoint and its ticket base thus do not replace each other's stored footprint.
-Approval observations remain separate from immutable source facts.
-Each read stage checks the decision paths that supplied the stored result.
-An approval change repeats the existing calculation.
+A footprint holds no approval answer.
 Source versions retain dirty work when a source changes during a calculation.
 
 Thirty-six version triggers cover twelve additional source tables:
@@ -1002,26 +980,18 @@ Insertions, deletions, and key changes retain both membership subscriptions and 
 Judgment readers retain their existing newest-first order and active-generation predicate.
 `_refresh_site_rows` compares source counters before it discards observed data.
 It loads only the histories, pinned families, and judgment domains requested by finding readers.
-Built findings retain their endpoint facts after unrelated judgment writes.
-Each endpoint records its source rows.
-A trigger propagates a dirty endpoint to subscribers of built membership.
-A change to an endpoint's judging ticket invalidates the dependent finding.
-Finding result version 4 replaces results that stored each search inventory for each finding.
+Finding result version 4 identifies the format of a stored footprint.
 Proof identities include the search locale.
 Warm observations verify stored object dependencies together through Git's batch reader.
-Each finding records its own proof dependencies and approval observations.
-Each finding also records only the current metadata paths that its proof reads.
-Built endpoint sources remain separate from declaration result sources.
-The read verifies shared endpoint sources before it reads dependent results.
+Each finding records its own proof dependencies.
 `RefillWriteBatch` queues derived writes until the source proofs finish.
 A footprint that is calculated commits its queued writes when it ends, also inside a selection, so the selection does not hold them in memory.
 A coverage read commits its queued writes when it ends, also inside a selection, so the declaration stage does not hold its cells in memory.
 A coverage read finds the git objects of its catalog's synced cells from the `objects` list of each cell (`SYNCED_CELL_OBJECTS`). `refill_dependencies` stores no `git_object` edge: a Git object never changes, so no trigger reads one, and each cell and finding row keeps its own objects (schema 45 deleted the old edges).
-A declaration read commits its queued results after each anchor commit group and when it ends, so a large read does not hold them in memory.
 No source proof holds the database write lock.
 Publication checks source versions again inside the final transaction.
 Queued writes share one copy of unchanged source versions, so a large coverage read keeps one copy.
-A refused read discards the queued writes it has not committed; a finished footprint, coverage read or declaration group keeps its results.
+A refused read discards the queued writes it has not committed; a finished footprint or coverage read keeps its results.
 Each result keeps its own savepoint inside the shared transaction.
 Pending immutable facts remain available to later findings in the same read.
 The catalog identity is shared across the read.
@@ -1030,30 +1000,28 @@ A tip group holds the commit, trees and inputs that one tip read.
 A search group holds the blobs of one commit and one exact pathspec list.
 Each finding and footprint records one reference to each group and each search domain that it read.
 An absent group makes the stored result unavailable.
-Each observation checks the availability of each group once.
-Inside a selection (`finding_reads`), the checks are kept for the whole selection, so each footprint reader does not check every footprint object again.
-Each selection starts with no kept checks.
-A selection also runs the footprint object batch (`prepare_footprints`) once, for its first footprint reader.
-The word index and the stored groups of one ledger are shared across its write batches.
-Word searches query matching objects together instead of querying each file separately.
+`prepare_finding_footprints` starts an observation with no kept object checks.
+It checks the objects of all stored footprints in one batch (`prepare_footprints`).
+Later footprint reads reuse these checks.
+The stored groups of one ledger are shared across its write batches.
+One reader request reads the words of all unread files in a search domain.
 Footprints record their required blobs without scanning all earlier source texts.
 Untracked findings verify required objects without reading source bytes that their outcome does not use.
 Missing objects repeat the existing semantic reader and retain its error behavior.
 Ticket mutation proofs use their existing source reads and transactions.
 
-`refill_objects` indexes exact words from each changed Rust or Markdown blob.
-Git supplies the word classification under the current locale.
-The index command disables line numbers, columns, colors, headings, and breaks from Git configuration.
-Word index version 2 replaces words produced with those configuration values.
-Fallback searches record the search group, which holds every searched blob.
-Like Git, an indexed search fails on a missing blob only when no other blob matches.
-Both search readers use `_git_grep` to decide whether a Git search failed.
+`files_naming` finds the files that contain a whole word.
+The Rust operation `search-plan` selects the Rust reader or `git grep`.
+A search of Markdown files only, or for a name that is not one word, uses `git grep`.
+The Rust reader supplies the words of each blob, and the ledger keeps them in memory.
+`_git_words` reads a blob that the Rust reader cannot decode.
+Git supplies its word classification under the current locale.
+The command disables line numbers, columns, colors, headings, and breaks from Git configuration.
+Searches record the search group, which holds every searched blob.
+Like Git, a word search fails on a missing blob only when no other blob matches.
+`_git_grep` decides whether a Git search failed.
 Exit status 0 returns the result, including when Git writes warnings.
 Exit status 1 rejects only an explicit unreadable-blob error and otherwise returns no matches.
-`refill_inputs` stores compact declaration and module facts by immutable blob identity.
-Negative name searches retain their revision domain.
-A new declaration changes that domain and repeats the dependent proof.
-The existing readers retain uncertain module attributes, trait identities, forks, cycles, and statement outcomes.
 
 `EditedFiles` stores ordered source footprints and uncertain module paths in finding views.
 It verifies stored footprint objects together before it reads individual findings.
@@ -1074,7 +1042,7 @@ The Rust operation `follow` uses this order: trait-identity uncertainty and same
 
 **Statement rows.** A finding on a statement line of a function has the function as its declaration. When the function moves with the same declaration to one other file, or a built rename moves it, the finding follows only when its stored text, stripped and on one line, is on exactly one body line of the function there, and that line is a statement of the function itself, not a line of a nested item. More than one body line gives `StatementRefusal.TEXT_REPEATED` (a nested item's line counts); no line, or one line of a nested item, gives `TEXT_NOT_FOUND`. Either refusal gives `StatementNotFollowed(finding, declaration, path, reason)`, and the finding stays as it is: `left <id> <rule> <path>:<line>: fn <name> moved to <path>; <reason>`. A function in several files is `DeclaredInSeveralFiles`. Other sites still follow by their line in the moved declaration, and the outside-rename proof keeps its own statement check.
 
-**Trait identity.** `ImplementedTrait(path, arguments, position)`, `ImplPosition = FileLevelImpl | BlockScopedImpl(header_word) | UnprovedImplPosition`. Equal paths with equal arguments are the same trait; different final names or arguments differ; otherwise rooted module paths must resolve to declared traits (one declaration of the name in the crate). Plain unconditional file imports and `as` aliases prove paths; conditional imports, globs, re-exports and visible block imports block proofs. The Rust operation `follow` proves a module chain from `src/lib.rs` or `src/main.rs` through plain `mod name;` links (`#[path]`, custom targets, `src/bin`, two chains, outside `src/` give none). It resolves file-level `self::`/`super::`. Alias expansion stops at 32 bindings and detects cycles by visited (file, binding) pairs. Uncertain identity keeps the row unchanged.
+**Trait identity.** Rust reads the trait of an item as `ImplMembership`: `Path(ImplementedPath { path, arguments, position })`, or a state for no trait and for an unreadable trait. The position is `ImportPosition::FileLevel` or `ImportPosition::BlockScoped(index)`. The index is the token index of the impl header. Equal paths with equal arguments are the same trait; different final names or arguments differ; otherwise rooted module paths must resolve to declared traits (one declaration of the name in the crate). Plain unconditional file imports and `as` aliases prove paths; conditional imports, globs, re-exports and visible block imports block proofs. The Rust operation `follow` proves a module chain from `src/lib.rs` or `src/main.rs` through plain `mod name;` links (`#[path]`, custom targets, `src/bin`, two chains, outside `src/` give none). It resolves file-level `self::`/`super::`. Alias expansion stops at 32 bindings and detects cycles by visited (file, binding) pairs. Uncertain identity keeps the row unchanged.
 
 **Outside-rename proof** (`OutsideRenameProven` → `DeclarationMoved`, never built): (a) the old name is declared nowhere in the crate at the synced tip; (b) a zero-context diff maps the site to a same-keyword, same-owner, same-trait declaration under a new name (`MappedSiteProof`), or exactly one changed Rust file in the crate gained one such declaration (`GainedFileProof`; the original file counts; two items in one file are ambiguous); (c) body test `2 * unchanged >= old_nonblank_count` after the identifier swap, inside the item's own delimiters. A child (method, associated item, `let`, closure parameter) follows only through a proved owner. A failed search after (a) gives `OutsideRenameUnresolved` with evidence and keeps the row.
 
@@ -1086,7 +1054,7 @@ It then lists each failed check's candidate count in `OutsideFailure` order.
 It prints `candidates: none` when the search examines no candidate.
 It keeps the reasons and mapped-site text.
 The search preserves the remaining identity, gain, and body checks.
-The body check tokenizes each old body once (`declarations.name_sites`, kept in `Ledger._name_sites`).
+Rust reads the name offsets of each old body once for each source (`name_sites`).
 The proof puts each candidate's new name at those offsets.
 
 **Site proof (phase 85).** When the existing proofs leave an open finding in place or unread, `Ledger.finding_site(finding, at) -> SiteEvidence` reads the source evidence. `judged_at_current_file` uses this result. `UnchangedSite(path, line)` follows the finding: a names or values finding needs its stored text on the old line, a byte-identical line in the zero-context diff and the same unambiguous owner chain; a types or modules finding also needs its complete anchored declaration, owner identity and imports unchanged, its original input scope and reads unchanged, and its proposed `before` subject located when applicable. The site proof never withdraws: changed or unproved subjects stay `NeedsJudgment`. Earlier proved declaration transitions keep their outcomes. Follow provenance preserves the finding's id, pinned rule, proposal, state and approval; it creates no cell verdict. Context rules and crate/manifest-scoped original inputs still refuse when an original input changes. Enclosing owners are recorded through the shared item scanner; a closed qualifier grammar accepts attributes/doc comments, `pub` and its restricted forms, `default`, `const`, `async`, `unsafe`, and `extern` with an optional ABI in order. Any unrecorded item keyword, unsupported prefix or unknown expression start refuses the affected owner; groups, paths, generics and `move` cannot conceal an item. Explicit field, variant, pattern, match-arm, attribute and qualified-path forms preserve expression continuations after brace groups. Unproved bodies and opaque macro bodies refuse sites inside their owner spans, without poisoning independent sibling owners, and the original owner is checked before the equal-file fast path. Tokenization failures fail closed. The repaired phase 90 census on a fresh backup copy carried **4,169 of 18,872 changed-file findings**, withdrew 0 and left **14,703** for judgment (carried: names 2,925, values 1,227, types 17, modules 0); shared follow time was **7,012.306 seconds**. Across all **30,300** open findings, **12,497** carried and **17,803** needed judgment. This is a net loss of 160 versus the pre-repair 4,329, and 3,749 more carries than round 1's 420. The committed classifier accepted 88 of these final site carries on the same backup; historical phase 85 counts were 1,972 before landing repair and 89 afterward on an older snapshot.
@@ -1141,7 +1109,7 @@ All follow writes run in one `BEGIN IMMEDIATE` transaction. The write refuses wh
   Maintained cells reuse the result only while their source versions and immutable inputs match.
 - Every waive write picks a `WaiveActor` variant and passes it to the Rust operation that writes the waive. A new actor kind extends `WaiveActor` and `WaiveProvenance`, and `_held` maps it back from `waive_provenance` and `waived_by`. `decline_findings` takes only a `DeclineActor`. `replace_held` replaces only a unit's waive, and an unrecorded waive only with `--person`.
 - Readers count proposals by the approval record, not only the stage. Never write stages on read.
-- `style_footprint.tokens`, `closing` and `attribute_spans` keep their behavior; `declarations.py` and `style_ledger.py` use them.
+- `style_footprint.tokens`, `closing` and `attribute_spans` keep their behavior; `approved_renames.py`, `style_plan.py`, `style_ledger.py` and `finding_sites.py` use one or more of them.
 - A new `DeclarationLeft` outcome needs a refill case in `style_plan`.
 - Each proof rule in the declaration step refuses when unsure. Widen refusal; never resolve more.
 - A held finding's `finding_id` never changes, a follow included.

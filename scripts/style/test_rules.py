@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
-
 from scripts.style import _rule_request, rules
 from scripts.style import style_rules
+from scripts.style.style_reader_test_support import same_judgment
 
 
 @final
@@ -68,11 +68,12 @@ class RuleTests(unittest.TestCase):
         path = repo / "docs/member/style/rule.md"
         path.parent.mkdir(parents=True)
         _ = path.write_text("---\ntier: C\nfamily: names\n---\n# Rule\n")
-        failure = PermissionError("manifest unreadable")
-        with mock.patch.object(_rule_request, "read", side_effect=failure):
-            with self.assertRaises(PermissionError) as refused:
-                _ = rules.load_rules(repo)
-        self.assertIs(refused.exception, failure)
+        manifest = repo.resolve() / "Cargo.toml"
+        # Bytes that are not UTF-8 are unreadable for each user, also for root.
+        _ = manifest.write_bytes(b"\xff")
+        with self.assertRaises(OSError) as refused:
+            _ = rules.load_rules(repo)
+        self.assertEqual(str(refused.exception), f'cannot read catalog path "{manifest}"')
 
     def test_loads_each_tier_and_preserves_scheduling_metadata(self) -> None:
         _ = self.write_rule("tool", "tier: A\nmechanism: clippy\n")
@@ -590,16 +591,6 @@ def load_fixture(repo: Path, origin: str) -> rules.Rule:
     return rule
 
 
-def identity_at(pin: str, rule: rules.Rule) -> str:
-    return rules.historical_identities({pin}, rule)[pin]
-
-
-def same_judgment(pin: str, rule: rules.Rule, *, compared_blob: str = "") -> bool:
-    other = compared_blob or rule.blob
-    identities = rules.historical_identities({pin, other}, rule)
-    return bool(identities[pin]) and identities[pin] == identities[other]
-
-
 class JudgedRuleTextTests(unittest.TestCase):
     def assert_snapshot_comparison(self, before: bytes, after: bytes, *, unchanged: bool) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -885,11 +876,11 @@ class JudgedRuleTextTests(unittest.TestCase):
                                  check=True, capture_output=True, text=True).stdout.strip()
             _ = path.write_text("---\ntier: C\nfamily: names\napproval: always\n---\n# Body\n")
             current = load_fixture(repo, "local")
-            with mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as popen:
+            with mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as request:
                 self.assertTrue(same_judgment(old, current))
                 _ = subprocess.run(["git", "-C", str(repo), "read-tree", "--empty"], check=True)
                 self.assertTrue(same_judgment(old, current))
-            self.assertEqual(popen.call_count, 1)
+            self.assertEqual(request.call_count, 1)
 
     def test_replaced_rule_repository_cannot_reuse_the_previous_repositories_blob_cache(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -902,7 +893,6 @@ class JudgedRuleTextTests(unittest.TestCase):
             old = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", str(path)],
                                  check=True, capture_output=True, text=True).stdout.strip()
             valid = b"---\ntier: C\nfamily: names\napproval: always\n---\n# Body\n"
-            path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_bytes(valid)
             current = load_fixture(repo, "local")
             self.assertTrue(same_judgment(old, current))
@@ -926,12 +916,12 @@ class JudgedRuleTextTests(unittest.TestCase):
             blobs = [subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
                                     input=f"---\ntier: C\nfamily: names\ndate_modified: '[[2026-01-{index + 1:02}]]'\n---\n# Body\n".encode(),
                                     check=True, capture_output=True).stdout.decode().strip() for index in range(20)]
-            with mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as popen:
+            with mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as request:
                 self.assertTrue(all(rules.historical_identities(set(blobs), current).values()))
                 for blob in blobs * 3:
                     self.assertTrue(same_judgment(blob, current))
-            self.assertEqual(popen.call_count, 1)
-            self.assertEqual(popen.call_args.args[0], "rule_evaluation")
+            self.assertEqual(request.call_count, 1)
+            self.assertEqual(request.call_args.args[0], "rule_evaluation")
 
 
 if __name__ == "__main__":

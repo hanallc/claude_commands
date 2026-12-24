@@ -847,9 +847,23 @@ def _head_spans(before: str) -> tuple[style_footprint.TokenSpan, ...] | NoRename
     return old if len(old) == len(style_footprint.tokens(before)) else NoRenamedText()
 
 
-def _planned_text(repo: Path, path: str, before: str, moves: tuple[FileRename, ...],
-                  pairs: tuple[ApprovedRename, ...], declarations: tuple[ApprovedRename, ...]
-                  ) -> RenamedText | NoRenamedText | UncertainModulePath:
+def _move_context(repo: Path, path: str, moved: FileRename,
+                  folders: dict[PurePosixPath, bool] | UncachedCrateRoots) -> style_reader.ModuleMove | NoRenamedText:
+    root = crate_root(repo, moved.old, folders=folders)
+    if isinstance(root, NoCrateRoot):
+        return NoRenamedText()
+    module = style_footprint.crate_module(moved.old, root)
+    if isinstance(module, style_footprint.OutsideCrate):
+        return NoRenamedText()
+    library = crate_library(repo, root)
+    return style_reader.ModuleMove(moved.old, moved.new, style_footprint.crate_module(path, root), module[:-1],
+                                   library.name if isinstance(library, Library) else style_reader.NoCrateLibrary())
+
+
+def renamed_text(repo: Path, path: str, before: str, moves: tuple[FileRename, ...],
+                 pairs: tuple[ApprovedRename, ...], *,
+                 declarations: tuple[ApprovedRename, ...] = ()) -> RenamedText | NoRenamedText | UncertainModulePath:
+    """Apply approved edits to module sites, declarations, and qualified references in the HEAD text."""
     contexts: list[dict[str, object]] = []
     for move in moves:
         context = _move_context(repo, path, move, _UNCACHED_CRATE_ROOTS)
@@ -870,26 +884,6 @@ def _planned_text(repo: Path, path: str, before: str, moves: tuple[FileRename, .
     if len(gaps) != len(words) + 1:
         raise style_reader.ReaderError("incomplete module rename plan")
     return RenamedText(words, gaps, reply["module_sites"] is True)
-
-
-def _move_context(repo: Path, path: str, moved: FileRename,
-                  folders: dict[PurePosixPath, bool] | UncachedCrateRoots) -> style_reader.ModuleMove | NoRenamedText:
-    root = crate_root(repo, moved.old, folders=folders)
-    if isinstance(root, NoCrateRoot):
-        return NoRenamedText()
-    module = style_footprint.crate_module(moved.old, root)
-    if isinstance(module, style_footprint.OutsideCrate):
-        return NoRenamedText()
-    library = crate_library(repo, root)
-    return style_reader.ModuleMove(moved.old, moved.new, style_footprint.crate_module(path, root), module[:-1],
-                                   library.name if isinstance(library, Library) else style_reader.NoCrateLibrary())
-
-
-def renamed_text(repo: Path, path: str, before: str, moves: tuple[FileRename, ...],
-                 pairs: tuple[ApprovedRename, ...], *,
-                 declarations: tuple[ApprovedRename, ...] = ()) -> RenamedText | NoRenamedText | UncertainModulePath:
-    """Apply approved edits to module sites, declarations, and qualified references in the HEAD text."""
-    return _planned_text(repo, path, before, moves, pairs, declarations)
 
 
 def module_declaration_text(text: str) -> ModuleDeclarations | UnreadableDeclarationText:

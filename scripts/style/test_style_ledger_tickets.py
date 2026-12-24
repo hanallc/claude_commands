@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
-from scripts.style.test_ledger_revision import MIGRATIONS
+from scripts.style.ledger_migrations_test_support import MIGRATIONS
 from scripts.style import style_reader_test_support as observed
 from scripts.style.style_reader_test_support import listed_sites
 from scripts.style.ledger_test_support import TICKET_OPERATIONS
@@ -158,10 +158,10 @@ def _named_proofs() -> set[str]:
     named: set[str] = set()
     for path in Path(__file__).parent.glob("test_*.py"):
         text = path.read_text()
-        if "compare_ticket_writers" not in text:
+        if "check_recorded_tickets" not in text:
             continue
         for call in ast.walk(ast.parse(text)):
-            if isinstance(call, ast.Call) and _call_name(call) == "compare_ticket_writers":
+            if isinstance(call, ast.Call) and _call_name(call) == "check_recorded_tickets":
                 if not any(key.arg == "proves" for key in call.keywords):
                     raise AssertionError(f"{path}:{call.lineno} needs named actions")
                 for key in call.keywords:
@@ -199,11 +199,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     def test_ticket_comparison_rejects_false_proofs(self) -> None:
         self._use_reader_protocol()
         seed = self.ledger()
-        compare = self.compare_ticket_writers
         for fault, reason in (("no action", "Rust called no ticket action"),
                               ("missing write", "expected-write"),
                               ("unnamed action", "Name the actions"),
-                              ("empty read", "A read-only comparison needs a result"),
+                              ("empty read", "A read-only operation needs a result"),
                               ("missing call", "Missing ticket actions"),
                               ("wrong value", "wrong value"),
                               ("wrong row", "wrong row"),
@@ -227,7 +226,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 actions = ("expected-write",) if fault == "missing write" else ()
                 proofs = () if fault == "unnamed action" else (name,)
                 with self.assertRaisesRegex(AssertionError, reason):
-                    compare(seed, actions, exercise, proves=proofs, read_only=True)
+                    self.check_recorded_tickets(seed, actions, exercise, proves=proofs, read_only=True)
 
     def test_ticket_writer_missing_extension(self) -> None:
         binary = self.root / "cargo-style"
@@ -396,7 +395,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     _ = copy.next_ticket_id()
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("reserve-id", "reserve-id", "add", "add", "reserve-id"), exercise,
+        self.check_recorded_tickets(seed, ("reserve-id", "reserve-id", "add", "add", "reserve-id"), exercise,
                                     proves=("decide-add", "reserve-id", "add"))
 
     def test_ticket_writer_combined_creation(self) -> None:
@@ -433,7 +432,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(replies[-1][0], 0)
             return ticket, replies[-1]
 
-        self.compare_ticket_writers(seed, ("add", "add"), exercise,
+        self.check_recorded_tickets(seed, ("add", "add"), exercise,
                                     proves=("add", "decide-add-scope", "decide-shared/issues", "decide-shared/merged",
                                             "decide-shared/proposals", "decide-shared/origin"))
 
@@ -471,7 +470,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                             + tuple("+ " + row for row in sorted((current - previous).elements())))
                 previous = current
 
-            # Give both trigger sets the same sequence of revision values.
+            # Give the triggers a fixed sequence of revision values.
             connection = cast(sqlite3.Connection, getattr(copy, "_connection"))
             revisions = iter(range(1, 10000))
             connection.create_function("random", 0, lambda: next(revisions))
@@ -573,13 +572,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         actions = assign + ("base", "reservation") + ("hold", "generation", "record", "file-held") * 2
         if reopen:
             remaining = ("checkpoint", "merge", "add", "widen", "drop", "waive-held")
-            self.compare_ticket_writers(seed, actions, exercise, resume=(remaining, finish),
+            self.check_recorded_tickets(seed, actions, exercise, resume=(remaining, finish),
                                         proves=("add", "assign", "base", "hold", "record", "file-held",
                                                 "decide-shared/queued", "decide-shared/open", "decide-shared/assigned",
                                                 "decide-shared/files", "decide-shared/unit_open"))
             return
         actions += ("checkpoint", "merge") + assign + ("set-tip", "checkpoint", "merge", "handoff", "handoff", "duplicate")
-        self.compare_ticket_writers(seed, actions, exercise,
+        self.check_recorded_tickets(seed, actions, exercise,
                                     proves=("add", "assign", "checkpoint", "merge", "duplicate", "handoff/add",
                                             "handoff/send"))
 
@@ -632,11 +631,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return copy.ticket_get("1")
 
         queue = ("berth-drops-table", "berth-queue-drop")
-        self.compare_ticket_writers(seed, ("drop",) + queue * 3 + ("berth-drop-claim", "berth-finish-drop"), interrupt,
+        self.check_recorded_tickets(seed, ("drop",) + queue * 3 + ("berth-drop-claim", "berth-finish-drop"), interrupt,
                                     proves=("drop", "berth-queue-drop", "berth-finish-drop", "berth-drop-claim"))
-        self.compare_ticket_writers(seed, ("drop",) + queue * 3 + ("berth-drop-claim", "berth-finish-drop"), exercise,
+        self.check_recorded_tickets(seed, ("drop",) + queue * 3 + ("berth-drop-claim", "berth-finish-drop"), exercise,
                                     proves=("drop", "berth-queue-drop", "berth-finish-drop", "berth-drop-claim"))
-        self.compare_ticket_writers(seed, ("drop",) + queue * 4 + ("berth-drop-claim", "berth-finish-drop"),
+        self.check_recorded_tickets(seed, ("drop",) + queue * 4 + ("berth-drop-claim", "berth-finish-drop"),
                                     lambda copy: exercise(copy, changed_owner=True),
                                     proves=("drop", "berth-queue-drop", "berth-finish-drop", "berth-drop-claim"))
 
@@ -673,7 +672,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         tables = ("berth-claims-table", "berth-claims-index")
         insert = tables + ("berth-save-claim",)
-        self.compare_ticket_writers(ledger, ("base", "reservation") + insert + tables + insert * 2, exercise,
+        self.check_recorded_tickets(ledger, ("base", "reservation") + insert + tables + insert * 2, exercise,
                                     proves=("base", "reservation", "berth-save-claim", "decide-claim-save"))
 
     def test_ticket_writer_split_deadline(self) -> None:
@@ -711,7 +710,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 ).fetchone(), ("saved", split.measured_at, 3, 2, 1, 0))
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("tip-done",) + ("split",) * 3, exercise,
+        self.check_recorded_tickets(seed, ("tip-done",) + ("split",) * 3, exercise,
                                     proves=("split",))
 
     def test_ticket_writer_holder_retry(self) -> None:
@@ -769,15 +768,15 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(copy.release_merged_reservations(), ())
             return copy.ticket_get("1")
 
-        self.compare_ticket_writers(seed, ("merge", "berth-finish-release"), settled,
+        self.check_recorded_tickets(seed, ("merge", "berth-finish-release"), settled,
                                     proves=("merge", "berth-finish-release"))
-        self.compare_ticket_writers(seed, ("merge", "merge", "berth-finish-release"), exercise,
+        self.check_recorded_tickets(seed, ("merge", "merge", "berth-finish-release"), exercise,
                                     proves=("merge", "berth-finish-release"))
 
     def test_ticket_writer_empty_catalog(self) -> None:
         self._use_reader_protocol()
         self.set_tip(self.initial_tip)
-        with (closing(style_ledger.open_ledger(self.repo)) as ledger):
+        with closing(style_ledger.open_ledger(self.repo)) as ledger:
             with mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as read:
                 self.assertEqual(ledger.rule_counts(style_ledger.WholeRepository()), ())
                 read.assert_not_called()
@@ -806,7 +805,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 outputs.append((result.returncode, result.stdout, result.stderr))
             return outputs[-1], replies[-1]
 
-        self.compare_ticket_writers(ledger, ("handoff",) * 3, exercise,
+        self.check_recorded_tickets(ledger, ("handoff",) * 3, exercise,
                                     proves=("handoff/add", "decide-summary"))
 
     def test_ticket_writer_status(self) -> None:
@@ -884,7 +883,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                [("1", "merged"), ("3", "assigned"), ("2", "checkpointed")])
         legacy_bytes = legacy.read_bytes()
 
-        self.compare_ticket_writers(seed, ("tip-done",) * 2 + ("split",) * 3 + ("decide-shared",), exercise,
+        self.check_recorded_tickets(seed, ("tip-done",) * 2 + ("split",) * 3 + ("decide-shared",), exercise,
                                     proves=("tip-done", "split", "decide-shared/seen", "decide-shared/run_references",
                                             "decide-shared/require_split_table", "decide-shared/unit_report"))
 
@@ -931,7 +930,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                                  deadline=style_ledger.SplitDeadline(0.001, 1, lambda: 0.0))
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("set-tip",) * 3 + ("split",), exercise,
+        self.check_recorded_tickets(seed, ("set-tip",) * 3 + ("split",), exercise,
                                     proves=("set-tip", "decide-sync"))
 
     def test_ticket_writer_sync_branch(self) -> None:
@@ -952,14 +951,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self._check_writer_rollback(copy, "UPDATE ON sync", lambda: copy.set_tip("HEAD"))
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("set-tip",) * 3, exercise,
+        self.check_recorded_tickets(seed, ("set-tip",) * 3, exercise,
                                     proves=("set-tip", "decide-sync"))
 
     def test_ticket_writer_waits(self) -> None:
         first, _second = self.fixed_style_units()
         seed = self.ledger()
         seed.wait_for_sync(str(first.id))
-        self.compare_ticket_writers(seed, (), lambda copy: copy.sync_waits(), read_only=True,
+        self.check_recorded_tickets(seed, (), lambda copy: copy.sync_waits(), read_only=True,
                                     proves=("decide-shared/waits",))
 
     def test_ticket_writer_sync(self) -> None:
@@ -991,7 +990,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.sync_waits(), ())
             return wait
 
-        self.compare_ticket_writers(ledger, ("set-tip", "set-tip", "wait-sync", "wait-sync",
+        self.check_recorded_tickets(ledger, ("set-tip", "set-tip", "wait-sync", "wait-sync",
                                              "ack-sync", "ack-sync", "wait-sync", "clear-sync"), exercise,
                                     proves=("set-tip", "wait-sync", "ack-sync", "clear-sync", "decide-shared/waits"))
 
@@ -1020,7 +1019,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(copy.sync_waits(), ())
             return wait
 
-        self.compare_ticket_writers(ledger, ("wait-sync", "ack-sync"), wake,
+        self.check_recorded_tickets(ledger, ("wait-sync", "ack-sync"), wake,
                                     proves=("wait-sync", "ack-sync"))
 
     def test_ticket_writer_candidate_cli(self) -> None:
@@ -1051,7 +1050,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(len(observed.candidates(copy)), 1)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("candidate",) * 3, exercise,
+        self.check_recorded_tickets(seed, ("candidate",) * 3, exercise,
                                     proves=("candidate", "decide-record-candidate"))
 
     def test_ticket_writer_candidate_owner(self) -> None:
@@ -1073,7 +1072,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.drop_candidates("idea"), 1)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("candidate",) * 3 + ("drop-candidates",), exercise,
+        self.check_recorded_tickets(seed, ("candidate",) * 3 + ("drop-candidates",), exercise,
                                     proves=("candidate", "drop-candidates"))
 
     def test_ticket_writer_candidates(self) -> None:
@@ -1092,7 +1091,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             copy.record_candidate("1", self.sources[0], 2, "Another idea.")
             return observed.candidates(copy)
 
-        self.compare_ticket_writers(ledger, ("candidate",) * 4 + ("drop-candidates",) * 3 + ("candidate",), exercise,
+        self.check_recorded_tickets(ledger, ("candidate",) * 4 + ("drop-candidates",) * 3 + ("candidate",), exercise,
                                     proves=("candidate", "drop-candidates"))
 
     def test_ticket_writer_refill_facts(self) -> None:
@@ -1108,7 +1107,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(listed_sites(reopened, rule), sites)
             return sites
 
-        self.compare_ticket_writers(seed, ("listed-sites", "set-tip", "set-tip"), exercise,
+        self.check_recorded_tickets(seed, ("listed-sites", "set-tip", "set-tip"), exercise,
                                     proves=("listed-sites", "set-tip"))
 
     def test_ticket_writer_footprints(self) -> None:
@@ -1150,7 +1149,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(results[-1], results[-2])
             return results[-2:]
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
+        self.check_recorded_tickets(seed, ("tip-done",), exercise,
                                     proves=("lookup-footprint", "save-footprint"))
 
     def test_ticket_writer_refill_cells(self) -> None:
@@ -1192,7 +1191,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.record(rule, self.sources[0], tip)
                 seed = self.ledger()
                 results.clear()
-                self.compare_ticket_writers(seed, ("tip-done",) + ("save-result",) * 3, exercise,
+                self.check_recorded_tickets(seed, ("tip-done",) + ("save-result",) * 3, exercise,
                                                 proves=("save-result",))
                 if tip == added:
                     self.assertIn(extra, {cell.path for cell in results[-1]})
@@ -1211,7 +1210,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             sites.append(first)
             return sites[-1]
 
-        self.compare_ticket_writers(seed, ("listed-sites", "listed-sites", "set-tip"), exercise,
+        self.check_recorded_tickets(seed, ("listed-sites", "listed-sites", "set-tip"), exercise,
                                     proves=("listed-sites", "set-tip"))
 
     def test_ticket_writer_listing(self) -> None:
@@ -1230,7 +1229,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertIn(self.sources[0], {site.path for site in listed_sites(copy, rule)})
             return listed_sites(copy, rule)
 
-        self.compare_ticket_writers(ledger, ("listed-sites",) * 2 + ("set-tip",) * 2, exercise,
+        self.check_recorded_tickets(ledger, ("listed-sites",) * 2 + ("set-tip",) * 2, exercise,
                                     proves=("listed-sites", "set-tip"))
 
     def test_ticket_writer_workspace_runs(self) -> None:
@@ -1256,7 +1255,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     replies[-1].append((result.returncode, result.stdout, result.stderr))
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("lint",) * 3, exercise,
+        self.check_recorded_tickets(seed, ("lint",) * 3, exercise,
                                     proves=("lint", "decide-coverage/workspace"))
 
     def test_ticket_writer_locked_lint(self) -> None:
@@ -1281,7 +1280,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     replies[-1].append((result.returncode, result.stdout, result.stderr))
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("lint",) * 3, exercise,
+        self.check_recorded_tickets(seed, ("lint",) * 3, exercise,
                                     proves=("lint", "decide-coverage/lint", "lookup-lint", "save-lint"))
 
     def test_ticket_writer_lint_coverage(self) -> None:
@@ -1328,7 +1327,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     self.ticket_sql = None
             return expected_rows
 
-        self.compare_ticket_writers(seed, ("lint",) * 3, exercise,
+        self.check_recorded_tickets(seed, ("lint",) * 3, exercise,
                                     proves=("lint",))
 
     def test_ticket_writer_lint(self) -> None:
@@ -1345,7 +1344,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(diagnostics, [(1, "{}")])
             return diagnostics
 
-        self.compare_ticket_writers(ledger, ("lint",) * 4, exercise,
+        self.check_recorded_tickets(ledger, ("lint",) * 4, exercise,
                                     proves=("lint",))
 
     def test_ticket_writer_coverage_beside_another_writer(self) -> None:
@@ -1433,7 +1432,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     self.assertEqual(copy.summary_of(tuple(rows.values())).rules_done, 1)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
+        self.check_recorded_tickets(seed, ("tip-done",), exercise,
                                     proves=("decide-coverage/history", "decide-coverage/members"))
 
     def test_ticket_writer_locked_history(self) -> None:
@@ -1475,7 +1474,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                         replies[-1].append((result.returncode, result.stdout, result.stderr))
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
+        self.check_recorded_tickets(seed, ("tip-done",), exercise,
                                     proves=("decide-coverage/counts", "decide-coverage/history"),
                                     other_writer=True)
 
@@ -1547,7 +1546,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual([cell.path for cell in observed.repeated(copy, committed, self.initial_tip)], [path])
             return observed.repeated(copy, committed, self.initial_tip)
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
+        self.check_recorded_tickets(seed, ("tip-done",), exercise,
                                     proves=("decide-coverage/history",))
 
     def test_ticket_writer_pins(self) -> None:
@@ -1589,7 +1588,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     _ = copy.pinned_rule_texts("1")
             return replies[-11:]
 
-        self.compare_ticket_writers(seed, ("generation", "record") * 2, exercise,
+        self.check_recorded_tickets(seed, ("generation", "record") * 2, exercise,
                                     proves=("record", "generation"))
 
     def test_ticket_writer_foreign_edit_splits_carry(self) -> None:
@@ -1621,7 +1620,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                              {kept: base, own: checkpoint})
             return copy.latest_ticket_judgments("1")
 
-        self.compare_ticket_writers(seed, ("checkpoint",), exercise,
+        self.check_recorded_tickets(seed, ("checkpoint",), exercise,
                                     proves=("checkpoint",))
 
     def test_ticket_writer_history_boundaries(self) -> None:
@@ -1660,7 +1659,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 _ = copy.ticket_changed_paths(ticket, "f" * 40)
             return copy.ticket_changed_paths(ticket, end)
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
+        self.check_recorded_tickets(seed, ("tip-done",), exercise,
                                     proves=("decide-history/changed",))
 
     def test_ticket_writer_removed_git_refusals(self) -> None:
@@ -1690,7 +1689,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(self.ledger_contents(copy), before)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
+        self.check_recorded_tickets(seed, ("tip-done",), exercise,
                                     proves=("decide-history/deleted",))
 
     def test_ticket_writer_named_rule(self) -> None:
@@ -1719,7 +1718,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(self.cell_rows(copy, path), [(base, "clean")])
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("generation", "record") * 3, exercise,
+        self.check_recorded_tickets(seed, ("generation", "record") * 3, exercise,
                                     proves=("record", "generation"))
 
     def test_ticket_writer_catalog(self) -> None:
@@ -1765,7 +1764,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(self.cell_rows(copy, path), [(base, "clean")])
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("generation", "record") * 3, exercise,
+        self.check_recorded_tickets(seed, ("generation", "record") * 3, exercise,
                                     proves=("record", "generation"))
 
     def test_ticket_writer_record_reads(self) -> None:
@@ -1790,7 +1789,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(self.cell_rows(copy, path), [(base, "clean")])
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("generation", "record") * 3, exercise,
+        self.check_recorded_tickets(seed, ("generation", "record") * 3, exercise,
                                     proves=("record", "generation"))
 
     def test_ticket_writer_record(self) -> None:
@@ -1825,7 +1824,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertIn(copy.ticket_get("1"), copy.open_tickets())
             return copy.open_tickets()
 
-        self.compare_ticket_writers(ledger, ("generation", "record") * 5, exercise,
+        self.check_recorded_tickets(ledger, ("generation", "record") * 5, exercise,
                                     proves=("record", "generation", "decide-record-removed"))
 
     def test_ticket_writer_correction(self) -> None:
@@ -1859,7 +1858,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(self.ledger_contents(copy), before)
             return preview
 
-        self.compare_ticket_writers(ledger, ("correct", "correct"), exercise,
+        self.check_recorded_tickets(ledger, ("correct", "correct"), exercise,
                                     proves=("correct", "decide-record-correction"))
 
     def test_ticket_writer_staff(self) -> None:
@@ -1908,7 +1907,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(self.ledger_contents(copy), before)
             return reference, identity, unchanged, reference.read_text()
 
-        self.compare_ticket_writers(ledger, ("migrate-staff",) * 2, exercise,
+        self.check_recorded_tickets(ledger, ("migrate-staff",) * 2, exercise,
                                     proves=("migrate-staff", "decide-staff-plan"))
 
     def test_ticket_writer_handoff_refusals(self) -> None:
@@ -1938,7 +1937,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 copy.handoff_reroute(tip, "two")
             return copy.pending_handoffs()
 
-        self.compare_ticket_writers(ledger, ("handoff",) * 5, exercise,
+        self.check_recorded_tickets(ledger, ("handoff",) * 5, exercise,
                                     proves=("handoff/add", "handoff/send", "decide-handoff/send", "decide-handoff/reroute"))
 
     def test_ticket_writer_staff_references(self) -> None:
@@ -1964,7 +1963,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                              [str(first.id), str(second.id), str(first.id)])
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("migrate-staff",) * 2, exercise,
+        self.check_recorded_tickets(seed, ("migrate-staff",) * 2, exercise,
                                     proves=("migrate-staff",))
 
     def test_ticket_writer_staff_cli(self) -> None:
@@ -2022,7 +2021,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             target.unlink()
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("migrate-staff",), exercise,
+        self.check_recorded_tickets(seed, ("migrate-staff",), exercise,
                                     proves=("migrate-staff",))
 
     def test_ticket_writer_first_merge(self) -> None:
@@ -2050,7 +2049,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(db.execute("SELECT merge_commit FROM handoffs").fetchall(), [(first,)])
             return replies[-2:]
 
-        self.compare_ticket_writers(seed, ("handoff",) * 2, exercise,
+        self.check_recorded_tickets(seed, ("handoff",) * 2, exercise,
                                     proves=("handoff/merge",))
 
     def test_ticket_writer_handoff(self) -> None:
@@ -2089,7 +2088,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 copy.handoff_send(tip, "third")
             return pending
 
-        self.compare_ticket_writers(ledger, ("handoff",) * 6, exercise,
+        self.check_recorded_tickets(ledger, ("handoff",) * 6, exercise,
                                     proves=("handoff/add", "handoff/send", "handoff/reroute", "handoff/merge",
                                             "decide-shared/pending"))
 
@@ -2107,7 +2106,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return copy.pending_handoffs()
 
 
-        self.compare_ticket_writers(ledger, ("handoff",) * 4, exercise,
+        self.check_recorded_tickets(ledger, ("handoff",) * 4, exercise,
                                     proves=("handoff/add",))
 
         def replay(copy: style_ledger.Ledger) -> object:
@@ -2128,7 +2127,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.reconcile("main", "main"), (f"hand-off {self.initial_tip}: sent -> merged",))
             return copy.pending_handoffs()
 
-        self.compare_ticket_writers(ledger, ("handoff",) * 7, replay,
+        self.check_recorded_tickets(ledger, ("handoff",) * 7, replay,
                                     proves=("handoff/add",))
 
         seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
@@ -2186,7 +2185,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(requests.call_count, 4)
             return reconciled
 
-        self.compare_ticket_writers(seed, ("handoff", "handoff"), blocked,
+        self.check_recorded_tickets(seed, ("handoff", "handoff"), blocked,
                                     proves=("decide-handoff/plan/actions",))
 
     def test_ticket_writer_schema_errors(self) -> None:
@@ -2279,7 +2278,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     def test_ticket_writer_list(self) -> None:
         _, _, ids = self.decision_findings()
         ledger = self.ledger()
-        outputs: list[list[str]] = []
 
         def exercise(copy: style_ledger.Ledger) -> object:
             actor = style_ledger.WaiveByPerson("ana")
@@ -2299,10 +2297,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertNotIn(ids[1], pages[2])
             self.assertIn(ids[1], pages[3])
             self.assertNotIn(ids[0], pages[3])
-            outputs.append(pages)
-            return outputs[-1]
+            return pages
 
-        self.compare_ticket_writers(ledger, ("waive-held", "waive-held"), exercise,
+        self.check_recorded_tickets(ledger, ("waive-held", "waive-held"), exercise,
                                     proves=("waive-held", "decide-finding-list/all"))
 
     def test_ticket_writer_follow_summary(self) -> None:
@@ -2322,7 +2319,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 replies.append(self.follow_approved(copy, [identity]))
             return replies[-2:]
 
-        self.compare_ticket_writers(seed, ("follow", "follow"), exercise,
+        self.check_recorded_tickets(seed, ("follow", "follow"), exercise,
                                     proves=("follow",))
 
     def test_ticket_writer_follow(self) -> None:
@@ -2333,15 +2330,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         removed = self.commit_tip(ledger, {MOVED_FILE: None})
         outside = self.commit_tip(ledger, {MOVED_FILE: PARENT.replace("Parent", "External")})
         renamed = self.commit_tip(ledger, {PARENT_FILE: PARENT.replace("Parent", "Renamed"), MOVED_FILE: None})
-        comparisons: list[list[style_ledger.DeclarationReading]] = []
 
         def exercise(copy: style_ledger.Ledger) -> object:
-            comparisons.append([])
+            readings: list[style_ledger.DeclarationReading] = []
             for approved, expected in ((False, style_ledger.RenameAwaitingApproval),
                                        (True, style_ledger.DeclarationRenamed)):
                 reading = copy.declaration_reading([identity], lambda _: approved)
                 self.assertIsInstance(reading.outcomes[0], expected)
-                comparisons[-1].append(reading)
+                readings.append(reading)
                 self.assertEqual(copy.declaration_reading([identity], lambda _: approved), reading)
             stale = style_next_adapter.StaleSelection
             context = style_next_adapter.EffectContext(copy, self.repo)
@@ -2372,7 +2368,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 style_next_adapter.apply_effect(context, {"kind": "follow_declarations", "tip": initial,
                                                           "finding_ids": [identity]})
             with self.assertRaisesRegex(style_ledger.LedgerError, "does not match"):
-                _ = copy.follow_declarations([], renamed, lambda _: True, reading=comparisons[-1][-1])
+                _ = copy.follow_declarations([], renamed, lambda _: True, reading=readings[-1])
             with copy.selection_write(), copy.selection_effect():
                 db = cast(sqlite3.Connection, getattr(copy, "_connection"))
                 _ = db.execute("SAVEPOINT follow_inputs")
@@ -2386,7 +2382,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     _ = db.execute("UPDATE held_findings SET before=?,after=? WHERE finding_id=?", (before, after, identity))
                     result = copy.declaration_reading([identity], lambda _: True)
                     self.assertIsInstance(result.outcomes[0], expected_type)
-                    comparisons[-1].append(result)
+                    readings.append(result)
                 _ = db.execute("ROLLBACK TO follow_inputs")
                 _ = db.execute("RELEASE follow_inputs")
                 self.assertEqual(copy.named_held((identity,))[0].after, "Renamed")
@@ -2400,10 +2396,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertTrue(first)
             _ = self.follow_approved(copy, [identity])
             self.assertEqual(self.built_time(copy, identity), first)
-            return comparisons[-1]
+            return readings
 
-        comparisons.clear()
-        self.compare_ticket_writers(ledger, ("follow",), exercise,
+        self.check_recorded_tickets(ledger, ("follow",), exercise,
                                     proves=("follow",))
 
         missing = "crates/alpha/src/z.rs"
@@ -2411,19 +2406,16 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         tip = self.commit_tip(ledger, {missing: "fn unrelated_to_the_rename() {}\n", mention: "// Parent\n"})
         oid = self.git("rev-parse", f"{tip}:{missing}")
         blob = self.repo / self.git("rev-parse", "--git-path", f"objects/{oid[:2]}/{oid[2:]}")
-        readings: list[style_ledger.DeclarationReading] = []
 
         def without_blob(copy: style_ledger.Ledger) -> object:
             copy.tip_done(tip)
             result = copy.declaration_reading([identity], lambda _: True)
             self.assertIsInstance(result.outcomes[0], style_ledger.DeclarationRenamed)
-            readings.append(result)
-            return readings[-1]
+            return result
 
         held_blob = blob.rename(self.root / "unrelated-blob")
         try:
-            readings.clear()
-            self.compare_ticket_writers(ledger, ("tip-done",), without_blob,
+            self.check_recorded_tickets(ledger, ("tip-done",), without_blob,
                                         proves=("tip-done",))
         finally:
             _ = held_blob.rename(blob)
@@ -2451,7 +2443,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertTrue(self.built_time(copy, identity))
             return replies[-2:]
 
-        self.compare_ticket_writers(seed, ("follow", "follow"), exercise,
+        self.check_recorded_tickets(seed, ("follow", "follow"), exercise,
                                     proves=("follow",))
         self.assertEqual(replies[0], replies[1])
 
@@ -2480,7 +2472,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 copy.file_held(original.finding_id, self.root / "other.md")
             return original
 
-        self.compare_ticket_writers(self.ledger(), ("hold", "fold", "hold", "fold", "file-held"), exercise,
+        self.check_recorded_tickets(self.ledger(), ("hold", "fold", "hold", "fold", "file-held"), exercise,
                                     proves=("hold", "fold", "file-held", "decide-finding-hold", "decide-finding-fold"))
 
     def test_ticket_writer_fold(self) -> None:
@@ -2520,7 +2512,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.named_held((original.finding_id,)), (original,))
             return original
 
-        self.compare_ticket_writers(ledger, ("fold", "unfold", "unfold"), exercise,
+        self.check_recorded_tickets(ledger, ("fold", "unfold", "unfold"), exercise,
                                     proves=("fold", "unfold", "decide-finding-unfold"))
 
     def test_ticket_writer_duplicate(self) -> None:
@@ -2571,7 +2563,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                         style_ledger.NoDecision() if identity == "judged" else decision, reason))
             return listed
 
-        self.compare_ticket_writers(ledger, ("move-issue", "duplicate"), exercise,
+        self.check_recorded_tickets(ledger, ("move-issue", "duplicate"), exercise,
                                     proves=("move-issue", "duplicate", "decide-finding-duplicate", "decide-finding-move"))
 
     def test_ticket_writer_live_build_refusals(self) -> None:
@@ -2592,7 +2584,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(self.ledger_contents(copy), before)
             return copy.open_build_finding_ids()
 
-        self.compare_ticket_writers(ledger, ("add",), exercise,
+        self.check_recorded_tickets(ledger, ("add",), exercise,
                                     proves=("add", "decide-finding-builds"))
 
     def test_ticket_writer_proposal_inputs(self) -> None:
@@ -2626,7 +2618,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             copy.move_issue_findings(source, {ids[0]: target})
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("move-issue", "generation", "generation", "move-issue"), exercise,
+        self.check_recorded_tickets(seed, ("move-issue", "generation", "generation", "move-issue"), exercise,
                                     proves=("move-issue", "decide-finding-paths"))
 
     def test_ticket_writer_proposal_filters_and_move_refusals(self) -> None:
@@ -2651,7 +2643,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.proposal_findings(target)[0].finding_id, ids[0])
             return copy.proposal_findings(target)
 
-        self.compare_ticket_writers(ledger, ("move-issue",) * 2, exercise,
+        self.check_recorded_tickets(ledger, ("move-issue",) * 2, exercise,
                                     proves=("move-issue", "decide-finding-proposal"))
 
     def test_ticket_writer_empty_recheck(self) -> None:
@@ -2684,7 +2676,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(replies[-1][1:], [(0, "", "")] * 2)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("build-change",) * 3, exercise,
+        self.check_recorded_tickets(seed, ("build-change",) * 3, exercise,
                                     proves=("build-change/recheck", "decide-finding-recheck"))
 
     def test_ticket_writer_recheck(self) -> None:
@@ -2753,7 +2745,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                             _ = self.git("config", "--unset", "diff.orderFile")
             return copy.named_held(ids)
 
-        self.compare_ticket_writers(ledger, ("build-change",) * 7, exercise,
+        self.check_recorded_tickets(ledger, ("build-change",) * 7, exercise,
                                     proves=("build-change/block", "build-change/gate", "build-change/recheck", "decide-finding-recheck"),
                                     other_writer=True)
 
@@ -2771,7 +2763,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 _ = copy.mark_unbuilt(ids, actor)
             return unbuilt
 
-        self.compare_ticket_writers(ledger, ("build-change",), exercise,
+        self.check_recorded_tickets(ledger, ("build-change",), exercise,
                                     proves=("build-change/unbuilt", "decide-finding-marks/mark_unbuilt"))
 
     def test_ticket_writer_move(self) -> None:
@@ -2785,7 +2777,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.named_held((identity,))[0].path, MOVED_FILE)
             return copy.named_held((identity,))
 
-        self.compare_ticket_writers(ledger, ("follow",), exercise,
+        self.check_recorded_tickets(ledger, ("follow",), exercise,
                                     proves=("follow",))
 
     def test_ticket_writer_remove(self) -> None:
@@ -2799,7 +2791,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertIsInstance(copy.named_held((identity,))[0].state, style_ledger.Withdrawn)
             return copy.named_held((identity,))
 
-        self.compare_ticket_writers(ledger, ("follow",), exercise,
+        self.check_recorded_tickets(ledger, ("follow",), exercise,
                                     proves=("follow",))
 
     def test_ticket_writer_site(self) -> None:
@@ -2831,7 +2823,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.named_held((finding.finding_id,))[0].line, 2)
             return outcome
 
-        self.compare_ticket_writers(ledger, ("follow",), exercise,
+        self.check_recorded_tickets(ledger, ("follow",), exercise,
                                     proves=("follow",))
 
     def test_ticket_writer_names(self) -> None:
@@ -2858,7 +2850,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             copy.tip_done(commit)
             return results[-1]
 
-        self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise,
+        self.check_recorded_tickets(seed, ("tip-done", "tip-done"), exercise,
                                     proves=("decide-search-matches", "decide-search-plan"))
 
     def test_ticket_writer_name_domain(self) -> None:
@@ -2877,7 +2869,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             copy.tip_done(tip)
             return pages[-2:], results[-8:]
 
-        self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise,
+        self.check_recorded_tickets(seed, ("tip-done", "tip-done"), exercise,
                                     proves=("decide-search-domain",))
         self.assertTrue(results[0])
         self.assertEqual(results[2], ())
@@ -2900,7 +2892,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             copy.tip_done(commit)
             return pages[-2:], replies[-2:]
 
-        self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise,
+        self.check_recorded_tickets(seed, ("tip-done", "tip-done"), exercise,
                                     proves=("decide-build-inputs/named",),
                                     other_writer=True)
 
@@ -2946,7 +2938,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             copy.tip_done(commit)
             return changed[-1], replies[-2:]
 
-        self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise,
+        self.check_recorded_tickets(seed, ("tip-done", "tip-done"), exercise,
                                     proves=("decide-build-inputs/named",))
 
     def test_ticket_writer_build_cli(self) -> None:
@@ -2986,7 +2978,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 command(2, "built", ids[1])
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("build-change",) * 3, exercise,
+        self.check_recorded_tickets(seed, ("build-change",) * 3, exercise,
                                     proves=("build-change/built", "build-change/unbuilt"))
 
     def test_ticket_writer_build_marks(self) -> None:
@@ -3004,7 +2996,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 _ = copy.mark_unbuilt((ids[0],), style_ledger.ReadByPerson("ana"))
             return replies[-1]
 
-        self.compare_ticket_writers(ledger, ("build-change",) * 3, exercise,
+        self.check_recorded_tickets(ledger, ("build-change",) * 3, exercise,
                                     proves=("build-change/confirm", "decide-finding-marks/mark_unbuilt",
                                             "decide-finding-marks/record_person_applied"))
         self.assertEqual(replies[0][0], 0)
@@ -3051,9 +3043,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertTrue(all(isinstance(item.state, style_ledger.Built) for item in copy.named_held(ids)))
             return results
 
-        self.compare_ticket_writers(ledger, ("build-change",), batch,
+        self.check_recorded_tickets(ledger, ("build-change",), batch,
                                     proves=("build-change/built", "decide-proof-rows/build/mark_built_at_merge"))
-        self.compare_ticket_writers(ledger, ("build-change",) * 4, exercise,
+        self.check_recorded_tickets(ledger, ("build-change",) * 4, exercise,
                                     proves=("build-change/built", "build-change/confirm", "build-change/refile",
                                             "decide-proof-rows/build/mark_built",
                                             "decide-proof-rows/recheck_merged", "decide-finding-marks/return_to_filed"))
@@ -3082,7 +3074,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             copy.finding_need(identity, "./" + path)
             return replies[-4:]
 
-        self.compare_ticket_writers(seed, ("finding-need", "finding-need"), exercise,
+        self.check_recorded_tickets(seed, ("finding-need", "finding-need"), exercise,
                                     proves=("finding-need", "decide-reservation-need"))
 
     def test_ticket_writer_blocked_need(self) -> None:
@@ -3122,7 +3114,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(copy.finding_needs(identity, acquired_only=True), ())
             return copy.finding_needs(identity)
 
-        self.compare_ticket_writers(ledger, ("finding-need", "finding-need"), exercise,
+        self.check_recorded_tickets(ledger, ("finding-need", "finding-need"), exercise,
                                     proves=("finding-need", "decide-reservation-blocked"))
 
     def test_ticket_writer_legacy_waive(self) -> None:
@@ -3143,7 +3135,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 _ = copy.replace_held(identity, "again", person)
             return restored
 
-        self.compare_ticket_writers(ledger, ("replace-held",), exercise,
+        self.check_recorded_tickets(ledger, ("replace-held",), exercise,
                                     proves=("replace-held",))
 
     def test_ticket_writer_open_inputs(self) -> None:
@@ -3174,7 +3166,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertIsInstance(decline()[identity], style_ledger.InputChangedSinceJudged)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("generation",) * 2 + ("generation", "record") * 2 + ("waive-held",) * 2, exercise,
+        self.check_recorded_tickets(seed, ("generation",) * 2 + ("generation", "record") * 2 + ("waive-held",) * 2, exercise,
                                     proves=("waive-held",))
 
     def test_ticket_writer_decline_manifest(self) -> None:
@@ -3207,7 +3199,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 replies[-1].append(repr(outcome))
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("waive-held",) * 4, exercise,
+        self.check_recorded_tickets(seed, ("waive-held",) * 4, exercise,
                                     proves=("waive-held", "decide-finding-decline-cells"))
 
         manifest = "crates/alpha/Cargo.toml"
@@ -3230,7 +3222,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 _ = definition.write_text(original)
             return observed.latest_held(copy)
 
-        self.compare_ticket_writers(seed, ("waive-held", "set-tip", "waive-held", "set-tip", "waive-held"), refresh,
+        self.check_recorded_tickets(seed, ("waive-held", "set-tip", "waive-held", "set-tip", "waive-held"), refresh,
                                     proves=("waive-held",))
 
     def test_ticket_writer_checkpoint_inputs(self) -> None:
@@ -3266,7 +3258,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                         self.assertEqual({row.commit for row in copy.latest_ticket_judgments("1")}, {end})
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("checkpoint",) * 2, exercise,
+        self.check_recorded_tickets(seed, ("checkpoint",) * 2, exercise,
                                     proves=("checkpoint",))
 
     def test_ticket_writer_decline_cells(self) -> None:
@@ -3286,7 +3278,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertTrue(all(isinstance(item.state, style_ledger.Waived) for item in copy.named_held(ids)))
             return observed.latest_held(copy)
 
-        self.compare_ticket_writers(ledger, ("waive-held", "waive-held"), exercise,
+        self.check_recorded_tickets(ledger, ("waive-held", "waive-held"), exercise,
                                     proves=("waive-held", "decide-finding-decline"))
 
     def test_ticket_writer_waive(self) -> None:
@@ -3317,7 +3309,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(observed.latest_held(copy), {(rule, self.sources[0]): self.initial_tip})
             return result
 
-        self.compare_ticket_writers(ledger, ("waive-held", "waive-held", "unwaive-held"), exercise,
+        self.check_recorded_tickets(ledger, ("waive-held", "waive-held", "unwaive-held"), exercise,
                                     proves=("waive-held", "unwaive-held", "decide-finding-restore-cells"),
                                     other_writer=True)
 
@@ -3341,7 +3333,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 _ = copy.replace_held(identity, "new")
             return observed.latest_held(copy)
 
-        self.compare_ticket_writers(ledger, ("waive-held",) * 3, exercise,
+        self.check_recorded_tickets(ledger, ("waive-held",) * 3, exercise,
                                     proves=("waive-held",))
 
     def test_ticket_writer_replace(self) -> None:
@@ -3366,7 +3358,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual((finding.state, finding.after), (style_ledger.Filed(proposal), "correct"))
             return finding
 
-        self.compare_ticket_writers(ledger, ("replace-held", "file-held"), exercise,
+        self.check_recorded_tickets(ledger, ("replace-held", "file-held"), exercise,
                                     proves=("replace-held", "decide-finding-replace"))
 
     def test_ticket_writer_hold_origin(self) -> None:
@@ -3422,7 +3414,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(replies[-1][0], 0)
             return replies[-1]
 
-        self.compare_ticket_writers(ledger, ("hold",) * 3, exercise,
+        self.check_recorded_tickets(ledger, ("hold",) * 3, exercise,
                                     proves=("hold", "decide-finding-list/structure"))
 
     def test_ticket_writer_hold(self) -> None:
@@ -3468,7 +3460,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 hints.append((result.returncode, result.stdout, result.stderr, checked.call_count))
             return first, built, hints
 
-        self.compare_ticket_writers(ledger, ("hold", "hold", "finding-need", "hold"), exercise,
+        self.check_recorded_tickets(ledger, ("hold", "hold", "finding-need", "hold"), exercise,
                                     proves=("hold", "finding-need", "decide-finding-reopen-check",
                                             "decide-finding-reopen-hint"))
 
@@ -3494,7 +3486,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     _ = hold(after)
             return first, second
 
-        self.compare_ticket_writers(ledger, ("hold",) * 4, exercise,
+        self.check_recorded_tickets(ledger, ("hold",) * 4, exercise,
                                     proves=("hold", "decide-finding-site"))
 
     def test_ticket_writer_finding_cli(self) -> None:
@@ -3543,7 +3535,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 _ = document.write_text(original)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("hold", "hold", "generation", "record", "file-held",
+        self.check_recorded_tickets(seed, ("hold", "hold", "generation", "record", "file-held",
                                            "generation", "record", "waive-held"), exercise,
                                     proves=("hold", "file-held"))
 
@@ -3574,7 +3566,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(peer.ticket_get("1"), copy.ticket_get("1"))
             return copy.ticket_get("1")
 
-        self.compare_ticket_writers(ledger, ("base", "reservation", "checkpoint"), exercise,
+        self.check_recorded_tickets(ledger, ("base", "reservation", "checkpoint"), exercise,
                                     proves=("base", "reservation", "checkpoint"))
 
     def test_ticket_writer_interrupted_restore(self) -> None:
@@ -3607,7 +3599,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             self.assertEqual(copy.ticket_get("1")["state"], "checkpointed")
             return copy.ticket_get("1")
 
-        self.compare_ticket_writers(ledger, ("restore-checkpoint",), exercise,
+        self.check_recorded_tickets(ledger, ("restore-checkpoint",), exercise,
                                     proves=("restore-checkpoint", "decide-restore"))
 
     def test_ticket_writer_merge_branch_moves(self) -> None:
@@ -3626,7 +3618,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             self.assertEqual(copy.ticket_merge("1"), ())
             return copy.ticket_get("1")
 
-        self.compare_ticket_writers(ledger, ("merge",), exercise,
+        self.check_recorded_tickets(ledger, ("merge",), exercise,
                                     proves=("merge",))
 
     def test_ticket_writer_merge_repeat(self) -> None:
@@ -3694,7 +3686,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                                      else ["release 1", "wake 1"])
             return replies[-2:], outputs, events
 
-        self.compare_ticket_writers(ledger, ("merge", "merge"), exercise,
+        self.check_recorded_tickets(ledger, ("merge", "merge"), exercise,
                                     proves=("merge", "decide-pipeline-merge-output"))
 
     def test_ticket_writer_merge(self) -> None:
@@ -3706,7 +3698,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             self.assertTrue(all(isinstance(item.state, style_ledger.Built) for item in copy.named_held(ids)))
             return copy.named_held(ids)
 
-        self.compare_ticket_writers(ledger, ("merge",), exercise,
+        self.check_recorded_tickets(ledger, ("merge",), exercise,
                                     proves=("merge", "decide-finding-build"))
 
     def test_ticket_writer_blocked_merge(self) -> None:
@@ -3752,7 +3744,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             self.assertIsInstance(finding.build_ticket, style_ledger.NoBuildTicket)
             return failures, finding
 
-        self.compare_ticket_writers(ledger, ("merge",), exercise,
+        self.check_recorded_tickets(ledger, ("merge",), exercise,
                                     proves=("merge", "decide-checkpoint/bindings"))
 
     def test_ticket_writer_withdrawal(self) -> None:
@@ -3812,7 +3804,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
 
         actions = ("berth-drops-table", "berth-queue-drop", "withdraw-superseded")
         cleanup = ("berth-drops-table", "berth-queue-drop", "berth-finish-drop")
-        self.compare_ticket_writers(ledger, actions * 2 + cleanup, exercise,
+        self.check_recorded_tickets(ledger, actions * 2 + cleanup, exercise,
                                     proves=("withdraw-superseded", "decide-withdrawal/select"), other_writer=True)
 
     def test_ticket_writer_share(self) -> None:
@@ -3838,7 +3830,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             copy.bulk_share_checkpoint(("1", "2"))
             return copy.ticket_get("1"), copy.ticket_get("2")
 
-        self.compare_ticket_writers(ledger, ("share-checkpoint", "share-checkpoint"), exercise,
+        self.check_recorded_tickets(ledger, ("share-checkpoint", "share-checkpoint"), exercise,
                                     proves=("share-checkpoint", "decide-proof-share"))
 
     def test_ticket_writer_selection_publication(self) -> None:
@@ -3862,7 +3854,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                 self.assertEqual(reserved, "2")
             return reserved
 
-        self.compare_ticket_writers(ledger, ("reserve-id",) * 3, exercise,
+        self.check_recorded_tickets(ledger, ("reserve-id",) * 3, exercise,
                                     proves=("reserve-id",))
 
     def test_ticket_writer_publication_snapshot(self) -> None:
@@ -3892,7 +3884,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             copy.finish_publication(publication)
             return replies[-2:]
 
-        self.compare_ticket_writers(seed, ("prepare-publication",) * 2 + ("finish-publication",) * 2, exercise,
+        self.check_recorded_tickets(seed, ("prepare-publication",) * 2 + ("finish-publication",) * 2, exercise,
                                     proves=("prepare-publication", "finish-publication", "decide-publication"))
 
     def test_ticket_writer_publication_restart(self) -> None:
@@ -3934,7 +3926,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                 self.assertIsInstance(resumed.pending_publication(branch), style_ledger.NoPendingPublication)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("prepare-publication",) * 2 + ("checkpoint",) + ("finish-publication",) * 4, exercise,
+        self.check_recorded_tickets(seed, ("prepare-publication",) * 2 + ("checkpoint",) + ("finish-publication",) * 4, exercise,
                                     proves=("prepare-publication", "finish-publication", "checkpoint"))
 
     def test_ticket_writer_checkpoint_cli(self) -> None:
@@ -3959,7 +3951,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                 self.assertEqual(replies[-1][1], replies[-1][2])
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("generation", "record") * 2 + ("checkpoint",) * 2, exercise,
+        self.check_recorded_tickets(seed, ("generation", "record") * 2 + ("checkpoint",) * 2, exercise,
                                     proves=("checkpoint", "record"))
 
     def test_ticket_writer_checkpoint(self) -> None:
@@ -3996,22 +3988,8 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             return copy.latest_ticket_judgments("1")
 
         actions = ("prepare-publication", "checkpoint", "finish-publication", "finish-publication")
-        self.compare_ticket_writers(ledger, actions, exercise,
+        self.check_recorded_tickets(ledger, actions, exercise,
                                     proves=("prepare-publication", "finish-publication", "checkpoint"))
-
-    def test_ticket_writer_restore_refusals(self) -> None:
-        cli = self.cli
-
-        def compare(*arguments: str, success: bool = True) -> subprocess.CompletedProcess[str]:
-            first = cli(*arguments, success=success)
-            with (mock.patch.object(style_config, "reader_protocol", return_value=1)):
-                second = cli(*arguments, success=success)
-            self.assertEqual((first.returncode, first.stdout, first.stderr),
-                             (second.returncode, second.stdout, second.stderr))
-            return first
-
-        with mock.patch.object(self, "cli", side_effect=compare):
-            self.test_restore_checkpoint_refuses_unproved_ticket_or_finding_without_writes()
 
     def test_ticket_writer_changed_approval(self) -> None:
         seed = self.ledger()
@@ -4027,7 +4005,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             _ = self.follow_approved(copy, [identity])
             return outcome
 
-        self.compare_ticket_writers(seed, ("follow",), exercise,
+        self.check_recorded_tickets(seed, ("follow",), exercise,
                                     proves=("follow",))
 
     def test_ticket_writer_restore_summary(self) -> None:
@@ -4056,7 +4034,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             self.assertEqual(locked.getvalue(), output.getvalue())
             return outputs[-1], replies[-2:]
 
-        self.compare_ticket_writers(ledger, ("restore-checkpoint",) * 2 + ("handoff",) * 2, exercise,
+        self.check_recorded_tickets(ledger, ("restore-checkpoint",) * 2 + ("handoff",) * 2, exercise,
                                     proves=("restore-checkpoint", "handoff/add"))
 
     def test_ticket_writer_restore(self) -> None:
@@ -4070,7 +4048,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                 self.assertEqual(finding.build_ticket, style_ledger.BuildTicket("1"))
             return restored
 
-        self.compare_ticket_writers(ledger, ("restore-checkpoint",), exercise,
+        self.check_recorded_tickets(ledger, ("restore-checkpoint",), exercise,
                                     proves=("restore-checkpoint",))
 
     def test_ticket_writer_assignment_cli(self) -> None:
@@ -4092,7 +4070,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             self.assertIn("assigned to branch refs/heads/main", replies[-1][2][2])
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("berth-worktrees-table", "berth-save-worktree", "assign") * 2, exercise,
+        self.check_recorded_tickets(seed, ("berth-worktrees-table", "berth-save-worktree", "assign") * 2, exercise,
                                     proves=("assign", "decide-pipeline-assign"))
 
     def test_ticket_writer_assignment_and_drop(self) -> None:
@@ -4122,7 +4100,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
 
         actions = ("berth-worktrees-table", "berth-save-worktree", "assign", "base", "reservation", "drop")
         actions += ("berth-drops-table", "berth-queue-drop") * 2 + ("berth-finish-drop", "recover")
-        self.compare_ticket_writers(ledger, actions, exercise,
+        self.check_recorded_tickets(ledger, actions, exercise,
                                     proves=("assign", "base", "drop"))
 
     def test_ticket_writer_missing_outside_evidence(self) -> None:
@@ -4189,7 +4167,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
         # Git includes both dates in the temporary commit ID that appears in the error.
         stamp = "2026-01-01T00:00:00+00:00"
         with mock.patch.dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp):
-            self.compare_ticket_writers(seed, ("tip-done",), exercise,
+            self.check_recorded_tickets(seed, ("tip-done",), exercise,
                                         proves=("decide-pipeline-snapshots",))
 
     def test_ticket_writer_pipeline_gate(self) -> None:
@@ -4214,7 +4192,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             copy.tip_done(self.initial_tip)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
+        self.check_recorded_tickets(seed, ("tip-done",), exercise,
                                     proves=("decide-pipeline-snapshots",))
 
     def test_ticket_writer_pipeline(self) -> None:
@@ -4240,7 +4218,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             copy.tip_done(self.initial_tip)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
+        self.check_recorded_tickets(seed, ("tip-done",), exercise,
                                     proves=("decide-pipeline-snapshots",))
 
     def test_ticket_writer_split_paths(self) -> None:
@@ -4267,7 +4245,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                     replies[-1].append((result.returncode, result.stdout, result.stderr))
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("tip-done", "tip-done", "checkpoint"), exercise,
+        self.check_recorded_tickets(seed, ("tip-done", "tip-done", "checkpoint"), exercise,
                                     proves=("checkpoint", "decide-history/changed"))
 
     def test_ticket_writer_paths(self) -> None:
@@ -4300,7 +4278,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             copy.tip_done(end)
             return copy.ticket_changed_paths(ticket, end)
 
-        self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise,
+        self.check_recorded_tickets(seed, ("tip-done", "tip-done"), exercise,
                                     proves=("decide-history/changed",))
 
     def test_ticket_writer_reservations(self) -> None:
@@ -4338,7 +4316,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             return replies[-2:]
 
         actions = ("berth-worktrees-table", "berth-save-worktree") * 2 + ("tip-done",)
-        self.compare_ticket_writers(seed, actions, exercise,
+        self.check_recorded_tickets(seed, actions, exercise,
                                     proves=("decide-reservation-plan/assign",), other_writer=True)
 
     def test_ticket_writer_reservation_plans(self) -> None:
@@ -4408,7 +4386,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             return replies[-8:]
 
         actions = ("berth-worktrees-table", "berth-save-worktree", "assign")
-        self.compare_ticket_writers(seed, actions[:2] * 6 + actions * 2, exercise,
+        self.check_recorded_tickets(seed, actions[:2] * 6 + actions * 2, exercise,
                                     proves=("assign", "decide-reservation-plan/plan", "decide-reservation-finish/plan",
                                             "decide-reservation-plan/assign", "decide-reservation-finish/assign"),
                                     other_writer=True)
@@ -4463,7 +4441,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                         self.assertEqual(self.ledger_contents(copy), before)
             return results[-1]
 
-        self.compare_ticket_writers(seed, ("yield-path", "yield-findings", "yield-path", "reservation"), exercise,
+        self.check_recorded_tickets(seed, ("yield-path", "yield-findings", "yield-path", "reservation"), exercise,
                                     proves=("yield-path", "reservation", "decide-proof-rows/yield_path",
                                             "decide-reservation-finish/update"), other_writer=True)
 
@@ -4542,7 +4520,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
         seed.ticket_add("14", ticket_owner_id("read"), "read", "names", "crates/alpha",
                         list(self.sources[:2]), [self.rule("read")])
         seed.ticket_assign("14", "main")
-        self.compare_ticket_writers(seed, ("yield-path", "reservation"), yield_read,
+        self.check_recorded_tickets(seed, ("yield-path", "reservation"), yield_read,
                                     proves=("yield-path", "reservation", "decide-proof-rows/yield_path"))
 
         for kept, files in (
@@ -4556,9 +4534,9 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                     companions=((self.sources[1], "type", "u8", "u16"),),
                 )
                 ledger = self.ledger()
-                self.compare_ticket_writers(ledger, ("yield-path", "reservation"), yield_path,
+                self.check_recorded_tickets(ledger, ("yield-path", "reservation"), yield_path,
                                             proves=("yield-path", "reservation", "decide-proof-rows/yield_path"))
-                self.compare_ticket_writers(ledger, ("yield-findings", "reservation"), yield_named,
+                self.check_recorded_tickets(ledger, ("yield-findings", "reservation"), yield_named,
                                             proves=("yield-findings", "reservation"))
 
     def test_ticket_writer_widen_cli(self) -> None:
@@ -4590,7 +4568,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             self.assertNotEqual(replies[-1][2][0], 0)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("widen", "widen"), exercise,
+        self.check_recorded_tickets(seed, ("widen", "widen"), exercise,
                                     proves=("widen", "decide-reservation-widen"))
 
     def test_ticket_writer_bulk(self) -> None:
@@ -4607,7 +4585,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                 with self.assertRaisesRegex(style_ledger.LedgerError, "requires an assigned"):
                     _ = copy.ticket_refuse("2", ids[:1], "Nate", "blocked")
                 with self.assertRaisesRegex(style_ledger.LedgerError, "requires an assigned"):
-                    _ = copy.bulk_release("2", {ids[0]: "blocked"})
+                    _ = observed.bulk_release(copy, "2", {ids[0]: "blocked"})
             with self._proof_change(copy, state, "assigned"):
                 self.assertEqual(copy.ticket_get("2")["state"], "assigned")
             for actor, reason, names, message in (
@@ -4617,7 +4595,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                 with self.assertRaisesRegex(style_ledger.LedgerError, message):
                     _ = copy.ticket_refuse("2", names, actor, reason)
             with self.assertRaisesRegex(style_ledger.LedgerError, "without a finding"):
-                _ = copy.bulk_release("2", {ids[1]: "blocked"}, keep_decisions=True)
+                _ = observed.bulk_release(copy, "2", {ids[1]: "blocked"}, keep_decisions=True)
             self._check_writer_rollback(copy, "UPDATE ON tickets",
                                         lambda: copy.ticket_refuse("2", ids[:1], "Nate", "blocked"))
             with self.assertRaisesRegex(style_ledger.LedgerError, "workspace proof requires"):
@@ -4625,7 +4603,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             with self.assertRaisesRegex(style_ledger.LedgerError, "unknown ticket"):
                 copy.bulk_share_checkpoint(("missing",))
             with self.assertRaisesRegex(style_ledger.LedgerError, "requires a reason"):
-                _ = copy.bulk_release("2", {ids[0]: " "})
+                _ = observed.bulk_release(copy, "2", {ids[0]: " "})
             location = style_ledger.LedgerLocation(self.repo, copy.database)
             with mock.patch.object(style_ledger, "ledger_location", return_value=location):
                 for named, code in ((("unknown",), 2), ((foreign.finding_id,), 2), ((ids[0], ids[2]), 2),
@@ -4640,7 +4618,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                         self.assertEqual(self.ledger_contents(copy), before)
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("refuse", "refuse"), exercise,
+        self.check_recorded_tickets(seed, ("refuse", "refuse"), exercise,
                                     proves=("refuse",), other_writer=True)
 
     def test_ticket_writer_widen_and_release(self) -> None:
@@ -4657,12 +4635,12 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                 _ = copy.ticket_widen("2", extra, "new reason", "holder", lambda: frozenset[str]())
             refused = copy.ticket_refuse("2", (ids[0],), "holder", "unrelated")
             block = style_ledger.OuterBindingUnproved("missing anchor", 22, "another binding")
-            released = copy.bulk_release("2", {ids[1]: block})
+            released = observed.bulk_release(copy, "2", {ids[1]: block})
             return widened, refused, released
 
         def release_in_reverse_order(copy: style_ledger.Ledger) -> object:
             block = style_ledger.OuterBindingUnproved("missing anchor", 22, "another binding")
-            released = copy.bulk_release("2", dict.fromkeys(sorted(ids, reverse=True), block))
+            released = observed.bulk_release(copy, "2", dict.fromkeys(sorted(ids, reverse=True), block))
             return released
 
         def retry(copy: style_ledger.Ledger) -> object:
@@ -4672,11 +4650,11 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             widened = copy.ticket_widen("2", extra, "move", "holder", lambda: frozenset[str]())
             return widened
 
-        self.compare_ticket_writers(ledger, ("widen", "widen"), retry,
+        self.check_recorded_tickets(ledger, ("widen", "widen"), retry,
                                     proves=("widen",))
-        self.compare_ticket_writers(ledger, ("widen", "refuse", "refuse"), exercise,
+        self.check_recorded_tickets(ledger, ("widen", "refuse", "refuse"), exercise,
                                     proves=("widen", "refuse"))
-        self.compare_ticket_writers(ledger, ("refuse",), release_in_reverse_order,
+        self.check_recorded_tickets(ledger, ("refuse",), release_in_reverse_order,
                                     proves=("refuse",))
 
     def test_peer_migration_preserves_old_rows_and_accepts_multiple_peers(self) -> None:
@@ -4856,7 +4834,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
         moved_bulk = bulk.with_stem(active["id"])
         self.assertEqual(json.loads(moved_bulk.read_text()), {"ticket": active["id"]})
         self.assertEqual(json.loads(reservation.read_text()), {phase_reservation.HELD_FOR_TICKET: active["id"]})
-        self.assertEqual(ledger.ticket_batch_owner(active["id"]), style_ledger.BatchOwner("migration-batch"))
+        self.assertEqual(observed.ticket_batch_owner(ledger, active["id"]), style_ledger.BatchOwner("migration-batch"))
         held, = ledger.named_held((finding.finding_id,))
         self.assertEqual((held.ticket, held.build_ticket),
                          (active["id"], style_ledger.BuildTicket(active["id"])))
@@ -5011,7 +4989,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
         before = staff.snapshot()
         self.assertEqual(ledger.migrate_staff_ids(), (str(ledger.database),))
         self.assertEqual(ledger.ticket_get("14")["unit"], str(holder.id))
-        self.assertEqual(ledger.ticket_batch_owner("14"), style_ledger.BatchOwner("legacy-batch"))
+        self.assertEqual(observed.ticket_batch_owner(ledger, "14"), style_ledger.BatchOwner("legacy-batch"))
         finished = ledger.database.read_bytes()
         self.assertEqual(ledger.migrate_staff_ids(), ())
         self.assertEqual(ledger.database.read_bytes(), finished)
@@ -5458,7 +5436,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             self.assertEqual(os.waitstatus_to_exitcode(status), 73)
             self.assertEqual(list(older_reader.iterdump()), before)
             with style_ledger.Ledger(self.repo, ledger.database) as upgraded:
-                self.assertEqual(upgraded.ticket_batch_owner("31001"), style_ledger.UNBATCHED_TICKET)
+                self.assertEqual(observed.ticket_batch_owner(upgraded, "31001"), style_ledger.UNBATCHED_TICKET)
             # The pre-upgrade reader's queries still work; no existing table changed shape or data.
             self.assertEqual(older_reader.execute("SELECT * FROM tickets").fetchall(), tickets)
             self.assertEqual(older_reader.execute("SELECT version FROM schema_version").fetchone(),
@@ -5488,7 +5466,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
         ledger.ticket_add("37001", ticket_owner_id("batch"), "proposal", "names", ".", [finding.path], [rule],
                           proposal=str(self.root / "decision.md"), finding_ids=(finding.finding_id,), batch_owner=owner)
         with style_ledger.Ledger(self.repo, ledger.database) as reader:
-            self.assertEqual(reader.ticket_batch_owner("37001"), owner)
+            self.assertEqual(observed.ticket_batch_owner(reader, "37001"), owner)
             self.assertEqual(reader.named_held((finding.finding_id,))[0].build_ticket, style_ledger.BuildTicket("37001"))
 
     def test_repeated_claim_cannot_replace_or_remove_its_batch_owner(self) -> None:
@@ -5509,7 +5487,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                     with self.assertRaisesRegex(style_ledger.LedgerError, "different batch owner"):
                         add()
                     self.assertEqual(self.ledger_contents(ledger), before)
-                self.assertEqual(ledger.ticket_batch_owner("37001"), owner)
+                self.assertEqual(observed.ticket_batch_owner(ledger, "37001"), owner)
 
     def test_batch_recovery_keeps_unbatched_and_foreign_claims(self) -> None:
         ledger, rule, finding = self.site_fixture()

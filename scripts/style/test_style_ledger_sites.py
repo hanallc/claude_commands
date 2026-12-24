@@ -272,10 +272,7 @@ class StyleLedgerSitesTests(LedgerTestCase):
         moved = (header + "        " + prefix + " fn first() {}\n        " + prefix
                  + " fn second() {\n" + work + "        }\n    };\n}\n")
         tip = self.commit_tip(ledger, {PARENT_FILE: moved})
-        with self.subTest(proof="strict"):
-            self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
-        with self.subTest(proof="public"):
-            self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
+        self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
 
     def test_site_refuses_dollar_visibility_owner_move(self) -> None:
         self.assert_hidden_enclosing_move_refused("$vis")
@@ -296,11 +293,9 @@ class StyleLedgerSitesTests(LedgerTestCase):
         source = "fn work() {\n    " + expression + "\n    let old = 791;\n}\n"
         ledger, _, finding = self.site_fixture("types", source=source, line=3, before="old", kind="type")
         tip = self.commit_tip(ledger, {PARENT_FILE: "fn sibling() {}\n" + source})
-        self.assertEqual(self.strict_site(ledger, finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 4))
         self.assertEqual(ledger.finding_site(finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 4))
         # A context finding still needs judgment when another line in its item changes.
         tip = self.commit_tip(ledger, {PARENT_FILE: source.replace(expression, expression + " changed();")})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
         self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
 
     def test_site_carries_none_match_arm_boundary(self) -> None:
@@ -329,7 +324,6 @@ class StyleLedgerSitesTests(LedgerTestCase):
         ledger, _, finding = self.site_fixture("types", rule_name="no-duplicate-implementations",
                                               scope="crate", source=source, before="791", kind="type")
         tip = self.commit_tip(ledger, {PARENT_FILE: source[:source.index("fn duplicate")]})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
         self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
         _ = ledger.follow_declarations([finding.finding_id], tip, lambda _: True)
         self.assertEqual(ledger.named_held([finding.finding_id])[0].follow, style_ledger.NotFollowed())
@@ -340,7 +334,6 @@ class StyleLedgerSitesTests(LedgerTestCase):
         ledger, _, finding = self.site_fixture(source=source, line=3)
         moved = "fn first() {\n}\nfn second() {\n    fn work() {\n        let old = 791;\n    }\n}\n"
         tip = self.commit_tip(ledger, {PARENT_FILE: moved})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
         self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
 
 
@@ -356,7 +349,6 @@ class StyleLedgerSitesTests(LedgerTestCase):
         source = "fn container() {\n    unrecognized fn first() {\n        fn work() {\n            let old = 791;\n        }\n    }\n}\n"
         ledger, _, finding = self.site_fixture(source=source, line=4)
         tip = self.commit_tip(ledger, {PARENT_FILE: "// header\n" + source})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
         self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
 
 
@@ -369,7 +361,6 @@ class StyleLedgerSitesTests(LedgerTestCase):
                 tip = self.commit_tip(ledger, {PARENT_FILE: "fn work() {}\n",
                                                MOVED_FILE: expansion + "\n",
                                                "crates/alpha/src/body.inc": "fn included() { consume(791); }\n"})
-                self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
                 self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
                 _ = ledger.follow_declarations([finding.finding_id], tip, lambda _: True)
                 self.assertEqual(ledger.named_held([finding.finding_id])[0], finding)
@@ -381,7 +372,6 @@ class StyleLedgerSitesTests(LedgerTestCase):
         source = "fn work(callback: fn()) {\n    let old = 791;\n    let value = const { 1 };\n}\n"
         ledger, rule, finding = self.site_fixture(source=source)
         tip = self.commit_tip(ledger, {PARENT_FILE: "// header comment\n" + source})
-        self.assertEqual(self.strict_site(ledger, finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 3))
         self.assertEqual(ledger.finding_site(finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 3))
         judgments = self.judgment_rows(ledger.database)
         _ = ledger.follow_declarations([finding.finding_id], tip, lambda _: True)
@@ -396,7 +386,6 @@ class StyleLedgerSitesTests(LedgerTestCase):
         source = "fn café() {\n    let old = 791;\n}\n"
         ledger, _, finding = self.site_fixture(source=source)
         tip = self.commit_tip(ledger, {PARENT_FILE: "// shift\n" + source})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
         self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
         with self.assertRaises(style_footprint.UnreadableTokenSpans):
             _ = style_footprint.token_spans(source)
@@ -430,58 +419,57 @@ class StyleLedgerSitesTests(LedgerTestCase):
         ledger, _, finding = self.site_fixture()
         # A renamed function with the same body keeps its line.
         tip = self.commit_tip(ledger, {PARENT_FILE: "fn renamed() {\n    let old = 791;\n}\n"})
-        self.assertEqual(self.strict_site(ledger, finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 2))
+        self.assertEqual(ledger.finding_site(finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 2))
         for source in ("fn work() {\n    let old = 791;\n    let old = 791;\n}\n",
                        "fn work() {\n    let old =\n        791;\n}\n",
                        "fn work() {}\nfn moved() {\n    let old = 791;\n}\n"):
             with self.subTest(source=source):
                 tip = self.commit_tip(ledger, {PARENT_FILE: source})
-                self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
+                self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
 
 
     def test_context_site_follows_whole_function_but_rejects_body_attributes_imports_and_owner_changes(self) -> None:
         original = "use crate::Other;\nstruct Parent;\nimpl Parent {\n    #[inline]\n    fn work() {\n        consume(791);\n    }\n}\n"
         ledger, _, finding = self.site_fixture("types", source=original, line=6, before="791", kind="type")
         tip = self.commit_tip(ledger, {PARENT_FILE: original + "fn sibling() {}\n"})
-        self.assertEqual(self.strict_site(ledger, finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 6))
+        self.assertEqual(ledger.finding_site(finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 6))
         for source in (original.replace("consume(791);", "consume(791);\n        other();"),
                        original.replace("#[inline]", "#[cold]"), original.replace("crate::Other", "crate::Changed"),
                        original.replace("impl Parent", "impl Other")):
             with self.subTest(source=source):
                 tip = self.commit_tip(ledger, {PARENT_FILE: source})
-                self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
+                self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
 
 
     def test_context_site_proves_complete_impl_including_its_attributes_and_body(self) -> None:
         source = "struct Parent;\n#[allow(dead_code)]\nimpl Parent {\n    fn work() { consume(791); }\n}\n"
         ledger, _, finding = self.site_fixture("types", source=source, line=3, kind="type", before="impl Parent")
         tip = self.commit_tip(ledger, {PARENT_FILE: source + "fn sibling() {}\n"})
-        self.assertEqual(self.strict_site(ledger, finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 3))
+        self.assertEqual(ledger.finding_site(finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 3))
         tip = self.commit_tip(ledger, {PARENT_FILE: source.replace("consume(791)", "consume(792)")})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
+        self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
         tip = self.commit_tip(ledger, {PARENT_FILE: source.replace("allow(dead_code)", "deny(dead_code)")})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
+        self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
 
 
     def test_site_owner_includes_inline_module_identity(self) -> None:
         source = "mod first {\n    fn work() {\n        let old = 791;\n    }\n}\n"
         ledger, _, finding = self.site_fixture(source=source, line=3)
         tip = self.commit_tip(ledger, {PARENT_FILE: source.replace("mod first", "mod renamed")})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
+        self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
 
 
     def test_site_follow_requires_byte_identical_line_endings(self) -> None:
         source = "fn work() {\r\n    let old = 791;\r\n}\r\n"
         ledger, _, finding = self.site_fixture(source=source)
         tip = self.commit_tip(ledger, {PARENT_FILE: source.replace("\r\n", "\n")})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
+        self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
 
 
     def test_context_site_keeps_original_crate_scope_when_rule_narrows_and_after_prior_follow(self) -> None:
         ledger, _, finding = self.site_fixture("types", scope="crate", kind="type")
         source = (self.repo / PARENT_FILE).read_text()
         tip = self.commit_tip(ledger, {PARENT_FILE: "fn sibling() {}\n" + source})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
         self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
         tip = self.commit_tip(ledger, {PARENT_FILE: "fn sibling() {}\n", MOVED_FILE: "// moved\n" + source})
         outcomes = ledger.follow_declarations([finding.finding_id], tip, lambda _: True)
@@ -492,7 +480,7 @@ class StyleLedgerSitesTests(LedgerTestCase):
         self.assertEqual(followed.follow, style_ledger.FollowedDeclaration(PARENT_FILE, 2, tip))
         _ = (self.rule_dir / "site-rule.md").write_text("---\ntier: C\nfamily: types\ninput_scope: file\n---\n# Narrowed\n")
         tip = self.commit_tip(ledger, {self.sources[1]: "fn changed_dependency() {}\n"})
-        self.assertIsInstance(self.strict_site(ledger, followed, tip), style_ledger.NeedsJudgment)
+        self.assertIsInstance(ledger.finding_site(followed, tip), style_ledger.NeedsJudgment)
 
 
     def test_context_site_rejects_changed_explicit_reads(self) -> None:
@@ -501,7 +489,7 @@ class StyleLedgerSitesTests(LedgerTestCase):
         ledger.ticket_drop("4001")
         tip = self.commit_tip(ledger, {PARENT_FILE: "fn sibling() {}\n" + (self.repo / PARENT_FILE).read_text(),
                                        self.sources[1]: "fn changed_dependency() {}\n"})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
+        self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
 
 
     def test_site_follow_rejects_late_pre_deletion_judgment_after_identical_restore(self) -> None:
@@ -518,7 +506,7 @@ class StyleLedgerSitesTests(LedgerTestCase):
         ledger.record(rule, PARENT_FILE, before, self.blob(rule), "held", ticket="4001", worker="late",
                       input_scope=style_ledger.DeclaredInputScope.RULE)
         ledger.ticket_drop("4001")
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
+        self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
         _ = ledger.follow_declarations([finding.finding_id], tip, lambda _: True)
         self.assertEqual(ledger.named_held([finding.finding_id])[0].follow, style_ledger.NotFollowed())
 
@@ -593,7 +581,7 @@ class StyleLedgerSitesTests(LedgerTestCase):
         self.assertEqual(actual, expected)
         self.assertIsInstance(actual.outcomes[1], style_ledger.DeclaredInSeveralFiles)
 
-    def test_follow_in_place_result_matches_a_full_read_when_its_explicit_input_changes(self) -> None:
+    def test_follow_finds_the_site_again_after_its_explicit_input_returns(self) -> None:
         ledger, rule, finding = self.site_fixture("modules", kind="restructure", tier="D", scope="crate",
                                                   keep_ticket_open=True)
         dependency = self.sources[1]
@@ -602,7 +590,7 @@ class StyleLedgerSitesTests(LedgerTestCase):
         ledger.ticket_drop("4001")
         source = (self.repo / PARENT_FILE).read_text()
         ids = (finding.finding_id,)
-        _ = self.commit_tip(ledger, {PARENT_FILE: "// Shift the site.\n" + source, dependency: None})
+        _ = self.commit_tip(ledger, {PARENT_FILE: "fn sibling() {}\n" + source, dependency: None})
         with ledger.follow_outcomes():
             first = ledger.declaration_reading(ids, lambda _: True)
         self.assertIsInstance(first.outcomes[0], style_ledger.DeclarationInPlace)
@@ -613,14 +601,15 @@ class StyleLedgerSitesTests(LedgerTestCase):
             same = reader.declaration_reading(ids, lambda _: True)
         self.assertEqual(same, style_ledger.DeclarationReading(tip, first.outcomes))
 
-        _ = self.commit_tip(ledger, {dependency: original})
-        full = self.ledger()
-        expected = full.declaration_reading(ids, lambda _: True)
+        tip = self.commit_tip(ledger, {dependency: original})
+        held, = ledger.named_held(ids)
+        expected = style_ledger.DeclarationReading(tip, (
+            style_ledger.FindingSite(held, self.expected_site(ledger, held, PARENT_FILE, 3)),))
+        self.assertEqual(self.ledger().declaration_reading(ids, lambda _: True), expected)
         with reader.follow_outcomes():
-            actual = reader.declaration_reading(ids, lambda _: True)
-        self.assertEqual(actual, expected)
+            self.assertEqual(reader.declaration_reading(ids, lambda _: True), expected)
 
-    def test_follow_unproved_owner_matches_a_full_read_when_its_source_changes(self) -> None:
+    def test_follow_keeps_a_finding_in_place_after_its_unproved_owner_becomes_readable(self) -> None:
         source = "fn bad() {\n    let old = 791;\n    unknown::<T> fn hidden() {}\n}\n"
         ledger, _, finding = self.site_fixture(source=source)
         ids = (finding.finding_id,)
@@ -635,12 +624,12 @@ class StyleLedgerSitesTests(LedgerTestCase):
             same = reader.declaration_reading(ids, lambda _: True)
         self.assertEqual(same, style_ledger.DeclarationReading(tip, first.outcomes))
 
-        _ = self.commit_tip(ledger, {PARENT_FILE: source.replace("    unknown::<T> fn hidden() {}\n", "")})
-        full = self.ledger()
-        expected = full.declaration_reading(ids, lambda _: True)
+        tip = self.commit_tip(ledger, {PARENT_FILE: source.replace("    unknown::<T> fn hidden() {}\n", "")})
+        held, = ledger.named_held(ids)
+        expected = style_ledger.DeclarationReading(tip, (style_ledger.DeclarationInPlace(held),))
+        self.assertEqual(self.ledger().declaration_reading(ids, lambda _: True), expected)
         with reader.follow_outcomes():
-            actual = reader.declaration_reading(ids, lambda _: True)
-        self.assertEqual(actual, expected)
+            self.assertEqual(reader.declaration_reading(ids, lambda _: True), expected)
 
     def test_follow_does_not_read_a_declaration_without_its_anchor_commit(self) -> None:
         ledger = self.ledger()

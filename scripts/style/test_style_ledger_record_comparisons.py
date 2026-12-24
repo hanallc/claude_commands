@@ -15,7 +15,7 @@ from scripts.style.style_reader_test_support import listed_sites, latest_held
 from scripts.production import style_units
 from scripts.style import (_rule_request, coverage_report, rules, style_ledger, style_plan, style_proposals,
                            style_reader, unit_plans)
-from scripts.style.ledger_test_support import LedgerTestCase, WriterComparisonCase, ticket_owner_id
+from scripts.style.ledger_test_support import LedgerTestCase, TicketResultCase, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 
 
@@ -37,7 +37,7 @@ class RecordComparisons(LedgerTestCase):
             result = copy.mark_built_at_merge(ids[1:], checkpoint, reading)
             return str(single.exception), str(batch.exception), result, copy.named_held(ids)
 
-        self.compare_ticket_writers(seed, ("build-change", "build-change"), build,
+        self.check_recorded_tickets(seed, ("build-change", "build-change"), build,
                                     proves=("decide-build-inputs/mark_built", "decide-build-inputs/mark_built_at_merge"),
                                     other_writer=True)
 
@@ -55,7 +55,7 @@ class RecordComparisons(LedgerTestCase):
             return decide(writer, action, *inputs)
 
         with mock.patch.object(style_ledger, "_decision", change), self.assertRaisesRegex(AssertionError, "accepted"):
-            self.compare_ticket_writers(seed, (), refused, read_only=True, proves=("decide-build-inputs/mark_built",))
+            self.check_recorded_tickets(seed, (), refused, read_only=True, proves=("decide-build-inputs/mark_built",))
 
     def test_build_rollback(self) -> None:
         seed, _, _, ids, checkpoint = self.checkpointed_decision_ticket()
@@ -74,7 +74,7 @@ class RecordComparisons(LedgerTestCase):
             self.assertEqual(self.ledger_contents(copy), before)
             return str(refused.exception), copy.named_held(ids)
 
-        self.compare_ticket_writers(seed, ("build-change",), rollback, read_only=True,
+        self.check_recorded_tickets(seed, ("build-change",), rollback, read_only=True,
                                     proves=("decide-build-inputs/mark_built_at_merge", "build-change/built"))
 
     def test_schema(self) -> None:
@@ -90,7 +90,7 @@ class RecordComparisons(LedgerTestCase):
                 _ = style_ledger.Ledger(self.repo, target)
             return schema, str(error.exception)
 
-        self.compare_ticket_writers(self.ledger(), (), open_schema, read_only=True, proves=("schema",))
+        self.check_recorded_tickets(self.ledger(), (), open_schema, read_only=True, proves=("schema",))
 
     def test_revision_and_recovery(self) -> None:
         seed = self.ledger()
@@ -112,7 +112,7 @@ class RecordComparisons(LedgerTestCase):
             return before, str(mismatch.exception), copy.ticket_get("1"), copy.revision() != before
 
         def compare() -> None:
-            self.compare_ticket_writers(seed, ("recover",), recover, proves=("decide-revision", "recover"))
+            self.check_recorded_tickets(seed, ("recover",), recover, proves=("decide-revision", "recover"))
 
         compare()
         _reject_decision_change(self, compare, "revision", -1)
@@ -125,7 +125,7 @@ class RecordComparisons(LedgerTestCase):
             return style_units.read_snapshot(copy.database, now, self.root, {})
 
         def compare() -> None:
-            self.compare_ticket_writers(seed, ("decide-shared",), report, read_only=True,
+            self.check_recorded_tickets(seed, ("decide-shared",), report, read_only=True,
                                         proves=("decide-shared/unit_report",))
 
         compare()
@@ -154,7 +154,7 @@ class RecordComparisons(LedgerTestCase):
             return (str(error.exception), empty, members, copy.pinned_rule_texts("1"), copy.proposal_cells("1"),
                     copy.unjudged_ticket_cells("1", self.initial_tip, lambda path: True))
 
-        self.compare_ticket_writers(seed, ("add",), proposal,
+        self.check_recorded_tickets(seed, ("add",), proposal,
                                     proves=("decide-record-proposal", "decide-record-proposal-cells",
                                             "decide-record-components", "decide-record-draft", "decide-record-rules",
                                             "decide-record-pins", "decide-texts", "decide-reservation-findings"))
@@ -170,7 +170,7 @@ class RecordComparisons(LedgerTestCase):
             repeat = copy.ticket_widen("1", (path,), "move", "worker", frozenset[str])
             return str(refused.exception), added, repeat, copy.open_ticket_reservation(copy.ticket_get("1"))
 
-        self.compare_ticket_writers(seed, ("widen",), widen,
+        self.check_recorded_tickets(seed, ("widen",), widen,
                                     proves=("decide-reservation-approved", "decide-reservation-authorize",
                                             "decide-reservation-widened-plan"))
 
@@ -182,7 +182,7 @@ class RecordComparisons(LedgerTestCase):
             return copy.finding_needs(ids[0]), copy.finding_needs("unknown")
 
         def compare() -> None:
-            self.compare_ticket_writers(seed, (), needs, read_only=True, proves=("decide-reservation-finding-paths",))
+            self.check_recorded_tickets(seed, (), needs, read_only=True, proves=("decide-reservation-finding-paths",))
 
         compare()
         _reject_decision_change(self, compare, "reservation-finding-paths", [])
@@ -196,7 +196,7 @@ class RecordComparisons(LedgerTestCase):
             copy.ticket_restore_checkpoint("1")
             return str(missing.exception), copy.ticket_get("1"), copy.named_held(ids)
 
-        self.compare_ticket_writers(seed, ("restore-checkpoint",), restore, proves=("decide-reservation-overlap",))
+        self.check_recorded_tickets(seed, ("restore-checkpoint",), restore, proves=("decide-reservation-overlap",))
 
     def test_publication(self) -> None:
         seed, rule, base = self.removed_ticket()
@@ -219,7 +219,7 @@ class RecordComparisons(LedgerTestCase):
                 _ = copy.ticket_merge("1")
             return copy.pending_publication(branch), str(duplicate.exception), str(pending.exception)
 
-        self.compare_ticket_writers(seed, ("prepare-publication", "checkpoint"), publish,
+        self.check_recorded_tickets(seed, ("prepare-publication", "checkpoint"), publish,
                                     proves=("decide-checkpoint/base", "decide-reservation-publication",
                                             "decide-reservation-plan/update"))
 
@@ -243,7 +243,7 @@ class RecordComparisons(LedgerTestCase):
             merged = copy.ticket_merge("1")
             return before, binding, empty, carry.carried, saved, merged, copy.latest_ticket_judgments("1")
 
-        self.compare_ticket_writers(seed, ("checkpoint", "merge"), checkpoint_ticket,
+        self.check_recorded_tickets(seed, ("checkpoint", "merge"), checkpoint_ticket,
                                     proves=("decide-checkpoint/arrived",
                                             "decide-checkpoint/binding_start", "decide-checkpoint/latest",
                                             "decide-checkpoint/missing", "decide-checkpoint/probe",
@@ -264,7 +264,7 @@ class RecordComparisons(LedgerTestCase):
             return missing, str(refused.exception), copy.latest_ticket_judgments("1")
 
         def compare() -> None:
-            self.compare_ticket_writers(seed, (), gaps, read_only=True,
+            self.check_recorded_tickets(seed, (), gaps, read_only=True,
                                         proves=("decide-checkpoint/missing", "decide-history/gaps"))
 
         compare()
@@ -287,7 +287,7 @@ class RecordComparisons(LedgerTestCase):
             return str(outside.exception), copy.latest_ticket_judgments("1"), self.cell_rows(copy, removed)
 
         def compare() -> None:
-            self.compare_ticket_writers(seed, ("generation", "record") * 2, record,
+            self.check_recorded_tickets(seed, ("generation", "record") * 2, record,
                                         proves=("decide-record-begin", "decide-record-cell", "decide-record-conflicts",
                                                 "decide-record-deletion-scope", "decide-record-generation",
                                                 "decide-record-inputs", "decide-record-listed", "decide-record-lock",
@@ -337,7 +337,7 @@ class RecordComparisons(LedgerTestCase):
                 _ = peer.execute("UPDATE sync SET synced_at=''")
             return result
 
-        self.compare_ticket_writers(seed, ("generation", "record") * 2, rows, proves=("decide-record-lock",))
+        self.check_recorded_tickets(seed, ("generation", "record") * 2, rows, proves=("decide-record-lock",))
 
     def test_lint_beside_another_writer(self) -> None:
         _ = self.rule("locked", "tier: A\nmechanism: clippy\n")
@@ -357,7 +357,7 @@ class RecordComparisons(LedgerTestCase):
             with closing(sqlite3.connect(copy.database)) as db:
                 return db.execute("SELECT tip,tree,tool,config_hash,passed,diagnostics_json,rule_blobs_json FROM lint_runs").fetchall()
 
-        self.compare_ticket_writers(self.ledger(), ("lint",), lint, proves=("lint",))
+        self.check_recorded_tickets(self.ledger(), ("lint",), lint, proves=("lint",))
 
     def test_sync_beside_another_writer(self) -> None:
         seed, _, _, _, checkpoint = self.checkpointed_decision_ticket()
@@ -380,7 +380,7 @@ class RecordComparisons(LedgerTestCase):
             self.assertIn("docs/later.md", saved)
             return copy.synced_commit(), copy.open_ticket_reservation(copy.ticket_get("1"))
 
-        self.compare_ticket_writers(seed, ("set-tip", "reservation"), sync, proves=("decide-sync",))
+        self.check_recorded_tickets(seed, ("set-tip", "reservation"), sync, proves=("decide-sync",))
 
     def test_listing_beside_another_writer(self) -> None:
         rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\ncandidates:\n"
@@ -393,7 +393,7 @@ class RecordComparisons(LedgerTestCase):
                 self.assertEqual(reads.call_count, 1)
             return listed_sites(copy, rule)
 
-        self.compare_ticket_writers(seed, ("listed-sites", "set-tip"), sites, proves=("decide-listing",))
+        self.check_recorded_tickets(seed, ("listed-sites", "set-tip"), sites, proves=("decide-listing",))
 
     def test_correction(self) -> None:
         rule = self.rule("correct")
@@ -417,7 +417,7 @@ class RecordComparisons(LedgerTestCase):
             changed = copy.correct_clean_to_held("1", rule, path)
             return before, str(missing.exception), changed, latest_held(copy)
 
-        self.compare_ticket_writers(seed, ("correct",), correct,
+        self.check_recorded_tickets(seed, ("correct",), correct,
                                     proves=("decide-record-correctable",))
 
     def test_listing(self) -> None:
@@ -431,7 +431,7 @@ class RecordComparisons(LedgerTestCase):
                 return listed_sites(copy, rule), listed_sites(copy, rule, "absent")
 
         def compare() -> None:
-            self.compare_ticket_writers(seed, ("listed-sites", "set-tip"), sites,
+            self.check_recorded_tickets(seed, ("listed-sites", "set-tip"), sites,
                                         proves=("decide-listing", "decide-record-listing"))
 
         compare()
@@ -483,7 +483,7 @@ class RecordComparisons(LedgerTestCase):
                                 if row.rule_id == partial))
             return outside
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
+        self.check_recorded_tickets(seed, ("tip-done",), exercise,
                                     proves=("decide-coverage/counts", "decide-coverage/history"))
         self.assertEqual(counts, [((3, 1, 3), (3, 1, 0))])
 
@@ -512,7 +512,7 @@ class RecordComparisons(LedgerTestCase):
                 _ = hidden.rename(stored)
             return None
 
-        self.compare_ticket_writers(self.ledger(), ("tip-done",), exercise, proves=("tip-done",))
+        self.check_recorded_tickets(self.ledger(), ("tip-done",), exercise, proves=("tip-done",))
 
     def test_read_commands(self) -> None:
         self.write("tools/check.rs", "pub fn check() {}\n")
@@ -581,7 +581,7 @@ class RecordComparisons(LedgerTestCase):
         def compare() -> None:
             style = coverage_report.StyleProduction("style", "main", ())
             with mock.patch.object(coverage_report, "production", return_value=style):
-                self.compare_ticket_writers(seed, ("tip-done",), exercise,
+                self.check_recorded_tickets(seed, ("tip-done",), exercise,
                                             proves=("decide-finding-list/state",))
 
         seed.handoff_add(checkpoint)
@@ -603,7 +603,7 @@ class RecordComparisons(LedgerTestCase):
                 return absent, tuple(copy.cells(rule))
 
         def compare() -> None:
-            self.compare_ticket_writers(seed, ("lint",), cells, proves=("decide-coverage/tools",))
+            self.check_recorded_tickets(seed, ("lint",), cells, proves=("decide-coverage/tools",))
 
         compare()
         _reject_decision_change(self, compare, "coverage", ["rustfmt"], "tools")
@@ -622,12 +622,12 @@ class RecordComparisons(LedgerTestCase):
             base = copy.ticket_base("1")
             return str(queued.exception), base, copy.open_ticket_reservation(copy.ticket_get("1"))
 
-        self.compare_ticket_writers(seed, ("berth-worktrees-table", "berth-save-worktree", "assign", "base", "reservation"),
+        self.check_recorded_tickets(seed, ("berth-worktrees-table", "berth-save-worktree", "assign", "base", "reservation"),
                                     assign, proves=("decide-reservation-base", "decide-reservation-commits"))
 
 
 @final
-class PlanComparisons(StylePlanFixture, WriterComparisonCase):
+class PlanComparisons(StylePlanFixture, TicketResultCase):
     def test_cold_population(self) -> None:
         self.compare_population(False)
 
@@ -650,7 +650,7 @@ class PlanComparisons(StylePlanFixture, WriterComparisonCase):
         def compare(calls: int = 2) -> None:
             if warm:
                 _ = tuple(seed.cells())
-            self.compare_ticket_writers(seed, ("decide-plan",) * calls, split, read_only=True,
+            self.check_recorded_tickets(seed, ("decide-plan",) * calls, split, read_only=True,
                                         proves=("decide-plan/population", "decide-plan/classify"))
 
         compare()
@@ -659,7 +659,7 @@ class PlanComparisons(StylePlanFixture, WriterComparisonCase):
         compare(9)
 
 
-def _reject_decision_change(case: WriterComparisonCase, compare: Callable[[], None], action: str, replacement: object,
+def _reject_decision_change(case: TicketResultCase, compare: Callable[[], None], action: str, replacement: object,
                             operation: str = "") -> None:
     decide = cast(Callable[..., object], getattr(style_ledger, "_decision"))
     changed = False
@@ -677,7 +677,7 @@ def _reject_decision_change(case: WriterComparisonCase, compare: Callable[[], No
     case.assertTrue(changed)
 
 
-def _reject_writer_change(case: WriterComparisonCase, compare: Callable[[], None], action: str, replacement: object) -> None:
+def _reject_writer_change(case: TicketResultCase, compare: Callable[[], None], action: str, replacement: object) -> None:
     execute = cast(Callable[..., dict[str, object]], getattr(style_reader.TicketWriter, "_execute"))
     changed = False
 

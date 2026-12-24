@@ -18,7 +18,7 @@ from typing import NamedTuple, cast
 
 from scripts.production import live_units
 from scripts.style import rules, style_config
-from scripts.style import style_ledger
+from scripts.style import style_ledger, style_reader
 from scripts.style.live_proposals import ProposalReader
 from scripts.production import display_cells
 from scripts.production import staff, session_staff, unit_lookup
@@ -89,6 +89,13 @@ class LedgerSnapshot:
     total_filed: int = 0
 
 
+class LedgerUnavailable(NamedTuple):
+    """The ledger has no known path or could not be read. Its tickets and counts are not known."""
+
+
+UNAVAILABLE = "unavailable"
+
+
 def parsed_time(value: str) -> datetime | TimeUnavailable:
     try:
         result = datetime.fromisoformat(value)
@@ -121,59 +128,65 @@ def read_snapshot(database: Path, now: datetime, decision_folder: Path,
     snapshot = LedgerSnapshot()
     try:
         connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as error:
+        if database.exists():
+            raise style_ledger.LedgerError(f"{database}: {error}") from error
         return snapshot
-    with closing(connection):
-        # Map read pages to avoid one system call for each ledger page.
-        _ = connection.execute("PRAGMA mmap_size=536870912")
-        writer = style_ledger._open_ticket_writer(connection)  # pyright: ignore[reportPrivateUsage]
-        report = cast(dict[str, object], writer.write("decide-shared", ("unit_report",))["result"])
-        tickets = cast(list[tuple[str, str, str, str, str, str, str, str, str, str]], report["tickets"])
-        snapshot.tickets = {item[1]: Ticket(*item) for item in tickets}
-        refills = cast(list[tuple[str, str, str]], report["refills"])
-        snapshot.refills = {unit: Refill(at, outcome) for unit, at, outcome in refills}
-        splits = cast(list[tuple[str, int, int, int, int, str]], report["splits"])
-        snapshot.splits = {unit: style_ledger.RecordedSplit(ready, changed, structure, other, at)
-                           for unit, ready, changed, structure, other, at in splits}
-        if "findings" not in report:
-            return snapshot
-        ticket_families = dict(cast(list[tuple[str, str]], report["families"]))
-        grouped = cast(list[tuple[str, str, str, str, int]], report["findings"])
-        pinned = cast(list[tuple[str, bytes]], connection.execute("SELECT blob,text FROM rule_texts").fetchall())
-        rule_families: dict[str, rules.Family] = {
-            blob: family for blob, text in pinned
-            if isinstance(family := rules.pinned_family(text.decode(errors="replace")), str)
-        }
+    try:
+        with closing(connection):
+            # Map read pages to avoid one system call for each ledger page.
+            _ = connection.execute("PRAGMA mmap_size=536870912")
+            writer = style_ledger.open_ticket_writer(connection)
+            report = cast(dict[str, object], writer.write("decide-shared", ("unit_report",))["result"])
+            pinned = cast(list[tuple[str, bytes]], connection.execute("SELECT blob,text FROM rule_texts").fetchall()
+                          if "findings" in report else [])
+    except (sqlite3.Error, style_reader.ReaderError) as error:
+        raise style_ledger.LedgerError(f"{database}: {error}") from error
+    tickets = cast(list[tuple[str, str, str, str, str, str, str, str, str, str]], report["tickets"])
+    snapshot.tickets = {item[1]: Ticket(*item) for item in tickets}
+    refills = cast(list[tuple[str, str, str]], report["refills"])
+    snapshot.refills = {unit: Refill(at, outcome) for unit, at, outcome in refills}
+    splits = cast(list[tuple[str, int, int, int, int, str]], report["splits"])
+    snapshot.splits = {unit: style_ledger.RecordedSplit(ready, changed, structure, other, at)
+                       for unit, ready, changed, structure, other, at in splits}
+    if "findings" not in report:
+        return snapshot
+    ticket_families = dict(cast(list[tuple[str, str]], report["families"]))
+    grouped = cast(list[tuple[str, str, str, str, int]], report["findings"])
+    rule_families: dict[str, rules.Family] = {
+        blob: family for blob, text in pinned
+        if isinstance(family := rules.pinned_family(text.decode(errors="replace")), str)
+    }
 
-        def decision_path(proposal: str) -> Path:
-            return (decision_folder / Path(proposal).expanduser()).resolve()
+    def decision_path(proposal: str) -> Path:
+        return (decision_folder / Path(proposal).expanduser()).resolve()
 
-        proposals = ProposalReader(path for row in grouped if (path := decision_path(FindingGroup(*row).proposal)) not in decisions)
-        for row in grouped:
-            finding = FindingGroup(*row)
-            if finding.state == "filed":
-                snapshot.total_filed += finding.findings
-            path = decision_path(finding.proposal)
-            if path not in decisions:
-                decisions[path] = decision_family(path, rule_families, proposals)
-            decision = decisions[path]
-            if isinstance(decision, DecisionFamily):
-                family = decision.family
-                approved = decision.approved
-            else:
-                family = ticket_families.get(finding.build_ticket, "") if finding.state == "built" else rules.NotStyleUnit()
-                approved = False
-            if not isinstance(family, str) or not family:
-                continue
-            counts = snapshot.counts.get(family, FamilyCounts())
-            at = parsed_time(finding.built_at)
-            recent = finding.state == "built" and isinstance(at, datetime) and now - timedelta(days=1) <= at <= now
-            snapshot.counts[family] = FamilyCounts(
-                counts.built + (finding.findings if finding.state == "built" else 0),
-                counts.left + (finding.findings if finding.state == "filed" and approved else 0),
-                counts.recent + (finding.findings if recent else 0),
-                counts.filed + (finding.findings if finding.state == "filed" else 0),
-            )
+    proposals = ProposalReader(path for row in grouped if (path := decision_path(FindingGroup(*row).proposal)) not in decisions)
+    for row in grouped:
+        finding = FindingGroup(*row)
+        if finding.state == "filed":
+            snapshot.total_filed += finding.findings
+        path = decision_path(finding.proposal)
+        if path not in decisions:
+            decisions[path] = decision_family(path, rule_families, proposals)
+        decision = decisions[path]
+        if isinstance(decision, DecisionFamily):
+            family = decision.family
+            approved = decision.approved
+        else:
+            family = ticket_families.get(finding.build_ticket, "") if finding.state == "built" else rules.NotStyleUnit()
+            approved = False
+        if not isinstance(family, str) or not family:
+            continue
+        counts = snapshot.counts.get(family, FamilyCounts())
+        at = parsed_time(finding.built_at)
+        recent = finding.state == "built" and isinstance(at, datetime) and now - timedelta(days=1) <= at <= now
+        snapshot.counts[family] = FamilyCounts(
+            counts.built + (finding.findings if finding.state == "built" else 0),
+            counts.left + (finding.findings if finding.state == "filed" and approved else 0),
+            counts.recent + (finding.findings if recent else 0),
+            counts.filed + (finding.findings if finding.state == "filed" else 0),
+        )
     return snapshot
 
 
@@ -273,7 +286,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *, doc: 
     holders = {row.name: row for row in unit_lookup.doc_units(doc, resolver.record)}
     config = style_config.read_config(doc)
     decisions: dict[Path, DecisionFamily | DecisionFileMissing] = {}
-    snapshots: dict[Path, LedgerSnapshot] = {}
+    snapshots: dict[Path, LedgerSnapshot | LedgerUnavailable] = {}
     with ThreadPoolExecutor(max_workers=1) as reads:
         steps = reads.submit(unit_steps, units, records)
         for path in paths.values():
@@ -283,28 +296,35 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *, doc: 
                     snapshots[path] = read_snapshot(path, now, decision_folder, decisions)
                 except style_ledger.LedgerError as error:
                     session_staff.report_anomaly(str(error))
-                    snapshots[path] = LedgerSnapshot()
+                    snapshots[path] = LedgerUnavailable()
         open_steps = steps.result()
     machines = display_cells.machine_column([unit.machine for unit in units])
     headers = ("Unit", "Status", *(("Machine",) if machines else ()), "Ticket", "Step", "ETA", "Findings built", "Last 24 h", "Findings left")
     table_rows: list[tuple[str, ...]] = []
     for index, unit in enumerate(units):
-        snapshot = snapshots[paths[unit.unit].resolve()] if unit.unit in paths else LedgerSnapshot()
-        owned = [snapshot.counts.get(family, FamilyCounts()) for family in config.assignment(unit.unit).families]
-        counts = FamilyCounts(sum(item.built for item in owned), sum(item.left for item in owned),
-                              sum(item.recent for item in owned), sum(item.filed for item in owned))
+        snapshot = snapshots[paths[unit.unit].resolve()] if unit.unit in paths else LedgerUnavailable()
         holder = holders.get(unit.unit)
         if holder is None:
             session_staff.report_anomaly(f"{unit.unit}: staff ticket ownership is unavailable under {doc}")
-        ticket = snapshot.tickets.get(str(holder.id), NoTicket()) if holder is not None else NoTicket()
-        refill = snapshot.refills.get(unit.unit)
-        idle = f"idle ({clock(refill.at, zone)})" if refill else "idle"
-        idle_step = f"idle — {refill.outcome}" if refill else "idle"
-        left = left_cell(counts.left, counts.filed, snapshot.splits.get(unit.unit, style_ledger.NoSplitRecorded()), now)
-        cells = (holder.name if holder is not None else unit.unit, unit.status, *((machines[index],) if machines else ()), ticket_cell(ticket) if isinstance(ticket, Ticket) else idle,
-                 format_step(open_steps[unit.unit], ticket, idle_step), eta_cell(records.get(unit.unit), zone),
-                 f"{counts.built:,}", f"{counts.recent:,}", left)
-        table_rows.append(cells)
+        if isinstance(snapshot, LedgerUnavailable):
+            ticket_text = UNAVAILABLE
+            step = format_step(open_steps[unit.unit], NoTicket(), UNAVAILABLE)
+            finding_cells = (UNAVAILABLE, UNAVAILABLE, UNAVAILABLE)
+        else:
+            owned = [snapshot.counts.get(family, FamilyCounts()) for family in config.assignment(unit.unit).families]
+            counts = FamilyCounts(sum(item.built for item in owned), sum(item.left for item in owned),
+                                  sum(item.recent for item in owned), sum(item.filed for item in owned))
+            ticket = snapshot.tickets.get(str(holder.id), NoTicket()) if holder is not None else NoTicket()
+            refill = snapshot.refills.get(unit.unit)
+            idle = f"idle ({clock(refill.at, zone)})" if refill else "idle"
+            idle_step = f"idle — {refill.outcome}" if refill else "idle"
+            ticket_text = ticket_cell(ticket) if isinstance(ticket, Ticket) else idle
+            step = format_step(open_steps[unit.unit], ticket, idle_step)
+            left = left_cell(counts.left, counts.filed, snapshot.splits.get(unit.unit, style_ledger.NoSplitRecorded()), now)
+            finding_cells = (f"{counts.built:,}", f"{counts.recent:,}", left)
+        table_rows.append((holder.name if holder is not None else unit.unit, unit.status,
+                           *((machines[index],) if machines else ()),
+                           ticket_text, step, eta_cell(records.get(unit.unit), zone), *finding_cells))
     ticket_column = 3 if machines else 2
     headers, table_rows = display_cells.fitted(
         headers, table_rows, cuttable=(ticket_column + 1, ticket_column),
@@ -313,10 +333,12 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *, doc: 
     lines = ["| " + " | ".join(display_cells.escaped(header) for header in headers) + " |",
              "| " + " | ".join("---:" if header in number_headers else "---" for header in headers) + " |"]
     lines.extend("| " + " | ".join(display_cells.escaped(cell) for cell in cells) + " |" for cells in table_rows)
-    all_counts = [counts for snapshot in snapshots.values() for counts in snapshot.counts.values()]
+    known = [snapshot for snapshot in snapshots.values() if isinstance(snapshot, LedgerSnapshot)]
+    if len(known) < len(snapshots) or any(unit.unit not in paths for unit in units):
+        return "\n".join([*lines, "", f"All families: {UNAVAILABLE}"])
+    all_counts = [counts for snapshot in known for counts in snapshot.counts.values()]
     totals = FamilyCounts(sum(counts.built for counts in all_counts), sum(counts.left for counts in all_counts),
-                          sum(counts.recent for counts in all_counts),
-                          sum(snapshot.total_filed for snapshot in snapshots.values()))
+                          sum(counts.recent for counts in all_counts), sum(snapshot.total_filed for snapshot in known))
     filed = f" of {totals.filed:,} filed" if totals.left != totals.filed else ""
     total = (f"All families: {totals.built:,} findings built · {totals.left:,} approved findings left{filed} · "
              + f"{totals.recent:,} built in the last 24 h · ")

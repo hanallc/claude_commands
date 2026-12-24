@@ -27,7 +27,7 @@ from unittest import mock
 
 from scripts.style import approved_renames
 from scripts.style import declarations
-from scripts.style import style_plan, style_config
+from scripts.style import style_plan
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file, production_membership, recorded_showrunner, recorded_unit
 from scripts.production import live_units
 from scripts.style import unit_plans
@@ -318,15 +318,6 @@ class StylePlanTests(StylePlanFixture):
                                               unit_plans.PilotCrates(frozenset({"crates/alpha"})),
                                               style_plan.BusyFiles(self.board(), frozenset({paths["busy"], paths["ticketed"]})),
                                               definitions, style_ledger.GitReadCache(self.repo), measured_at)
-            binary = os.environ.get("STYLE_READER_BINARY")
-            if binary and any(Path(binary).resolve().parent.glob("libcargo_style_ticket.*")):
-                with (mock.patch.object(style_config, "reader_protocol", return_value=1)):
-                    for _ in range(2):
-                        report = style_plan.classify_split(
-                            self.ledger(), "names", self.doc, self.base(), unit_plans.PilotCrates(frozenset({"crates/alpha"})),
-                            style_plan.BusyFiles(self.board(), frozenset({paths["busy"], paths["ticketed"]})),
-                            definitions, style_ledger.GitReadCache(self.repo), measured_at)
-                        self.assertEqual(report, split)
         self.assertEqual(split, style_ledger.RecordedSplit(3, 2, 1, 6, measured_at))
         left = split.ready + split.changed + split.structure + split.other
         output = style_units.table([live_units.LiveUnit("names", None)], {}, doc=self.doc, now=datetime(2026, 10, 28, 12, tzinfo=UTC),

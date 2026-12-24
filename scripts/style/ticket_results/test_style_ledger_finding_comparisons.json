@@ -11,7 +11,7 @@
     "+ \"refill_tables\" VALUES('held_findings',4,0)"
   ],
   "FindingComparisons.test_anchor.1": [
-    "reply ((JudgedCommit(commit='<git1>'), FindingAnchor(commit='<git1>', path='crates/alpha/src/a.rs', line=2), NewestHeldJudgment(judgment_id=1, judgment=HeldJudgment(rule='global:rust/site-rule.md', path='crates/alpha/src/a.rs', commit='<git1>', ticket='4001', worker='test', rule_blob='<git2>'), inputs=Judgment(rule_blob='<git2>', input_fingerprint='<git3>', commit='<git1>', verdict='held', input_scope=<CellInputScope.FILE: 'file'>, declared_scope=<DeclaredInputScope.RULE: 'rule'>, reads=NoReadFiles(), ticket=''), cell_newest_id=1)), (NoJudgedCommit(), NeedsJudgment(reason='no judging ticket for source anchor'), NoHeldJudgment()))",
+    "reply ((JudgedCommit(commit='<git1>'), FindingAnchor(commit='<git1>', path='crates/alpha/src/a.rs', line=2), NewestHeldJudgment(judgment_id=1, judgment=HeldJudgment(rule='global:rust/site-rule.md', path='crates/alpha/src/a.rs', commit='<git1>', ticket='4001', worker='test', rule_blob='<git2>'), inputs=Judgment(rule_blob='<git2>', input_fingerprint='<git3>', commit='<git1>', verdict='held', input_scope=<CellInputScope.FILE: 'file'>, declared_scope=<DeclaredInputScope.RULE: 'rule'>, reads=NoReadFiles(), ticket=''))), (NoJudgedCommit(), NeedsJudgment(reason='no judging ticket for source anchor'), NoHeldJudgment()))",
     "writes",
     "revision same"
   ],

@@ -28,7 +28,7 @@ from scripts.style import _rule_request, rules
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.style import style_config, style_ledger, style_reader
 from scripts.style import style_rules
-from scripts.style.test_ledger_revision import MIGRATIONS
+from scripts.style.ledger_migrations_test_support import MIGRATIONS
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -306,11 +306,10 @@ def seeded_ledger_init(seed: Path) -> Callable[..., None]:
     The seed holds the bytes that the migrations write to a new database, so the ledger opens the same schema.
     """
     create = cast(Callable[..., None], style_ledger.Ledger.__init__)
-    migrations = dict(MIGRATIONS)
 
     def init(ledger: style_ledger.Ledger, repo: Path, database: Path, **options: object) -> None:
         writable = options.get("access", style_ledger.LedgerAccess.READ_WRITE) == style_ledger.LedgerAccess.READ_WRITE
-        if writable and MIGRATIONS == migrations and not database.exists():
+        if writable and not database.exists():
             database.parent.mkdir(parents=True, exist_ok=True)
             staged = database.with_name(f".{database.name}.seed")
             _ = shutil.copyfile(seed, staged)
@@ -404,7 +403,7 @@ def _ticket_trace(statements: list[str], observe: Callable[[str], None]) -> Gene
         return get
 
     with (mock.patch.object(style_reader.TicketWriter, "__init__", load),
-          mock.patch.object(style_ledger, "_inventory_writer", cached(style_ledger, "_inventory_writer"))):
+          mock.patch.object(style_ledger, "inventory_writer", cached(style_ledger, "inventory_writer"))):
         try:
             yield
         finally:
@@ -539,11 +538,12 @@ def _ticket_changes(root: Path, seed: Counter[str], results: list[_TicketResult]
     return lines
 
 
-class WriterComparisonCase(unittest.TestCase):
+class TicketResultCase(unittest.TestCase):
     root: Path = Path()
     repo: Path = Path()
     ticket_sql: list[str] | None = None
     other_writer: bool = False
+    _result_number: int = 0
 
     refusal_errors: ClassVar[tuple[type[Exception], ...]] = (style_ledger.LedgerError,)
 
@@ -562,18 +562,14 @@ class WriterComparisonCase(unittest.TestCase):
             return tuple(line for line in connection.iterdump()
                          if not (self.other_writer and line.startswith('INSERT INTO "ledger_revision"')))
 
-    _comparison: int = 0
-
     def _check_ticket_result(self, key: str, lines: list[str]) -> None:
         path = _ticket_results / (type(self).__module__.split(".")[-1] + ".json")
-        cases: dict[str, list[str]] = {}
-        if path.exists():
-            cases = cast(dict[str, list[str]], json.loads(path.read_text()))
+        cases = cast(dict[str, list[str]], json.loads(path.read_text()))
         if key not in cases:
             raise KeyError(f"Missing ticket result {key} in {path}")
         self.assertEqual(cases[key], lines, key)
 
-    def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
+    def check_recorded_tickets(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
                                exercise: Callable[[style_ledger.Ledger], object], *,
                                proves: tuple[str, ...] = (), read_only: bool = False, other_writer: bool = False,
                                resume: tuple[tuple[str, ...], Callable[[style_ledger.Ledger], object]] | None = None) -> None:
@@ -584,8 +580,8 @@ class WriterComparisonCase(unittest.TestCase):
         write = style_reader.TicketWriter.write
         recorded_at = datetime.now(timezone.utc).isoformat()
 
-        self._comparison += 1
-        key = f"{type(self).__name__}.{self._testMethodName}.{self._comparison}"
+        self._result_number += 1
+        key = f"{type(self).__name__}.{self._testMethodName}.{self._result_number}"
 
         def rows(ledger: style_ledger.Ledger) -> Counter[str]:
             return Counter(line for line in self.ledger_contents(ledger)
@@ -608,11 +604,11 @@ class WriterComparisonCase(unittest.TestCase):
                     result = _Refusal(str(error))
                 called = {action for sql in statements for action in _ticket_actions(sql)}
                 self.assertTrue(called, "Rust called no ticket action")
-                self.assertTrue(names or expected, "Name the actions under comparison")
+                self.assertTrue(names or expected, "Name the actions of the operation")
                 self.assertFalse(set(names) - called, f"Missing ticket actions {sorted(set(names) - called)}")
                 after = ledger.revision()
                 if read_only:
-                    self.assertIsNotNone(result, "A read-only comparison needs a result")
+                    self.assertIsNotNone(result, "A read-only operation needs a result")
                     if not self.other_writer:
                         self.assertEqual(after, before)
                 else:
@@ -631,7 +627,7 @@ class WriterComparisonCase(unittest.TestCase):
             return steps
 
         original_rows = rows(seed)
-        alone = outcome(f"comparison-{self._comparison}")
+        alone = outcome(f"result-{self._result_number}")
         self._check_ticket_result(key, _ticket_changes(self.root, original_rows, alone))
         if other_writer:
             with mock.patch.object(self, "other_writer", True):
@@ -639,7 +635,7 @@ class WriterComparisonCase(unittest.TestCase):
             self.assertEqual([(step.reply, step.rows) for step in alone], [(step.reply, step.rows) for step in beside])
 
 
-class LedgerTestCase(WriterComparisonCase):
+class LedgerTestCase(TicketResultCase):
     rule_dir: Path = Path()
 
     initial_tip: str = ""
@@ -837,10 +833,6 @@ class LedgerTestCase(WriterComparisonCase):
         ledger.file_held(finding.finding_id, self.root / "decision.md")
         return ledger, rule, ledger.named_held([finding.finding_id])[0]
 
-    def strict_site(self, ledger: style_ledger.Ledger, finding: style_ledger.HeldFinding,
-                    at: str) -> style_ledger.SiteEvidence:
-        return ledger.finding_site(finding, at)
-
     def expected_site(self, ledger: style_ledger.Ledger, finding: style_ledger.HeldFinding,
                       path: str, line: int) -> style_ledger.UnchangedSite:
         anchor = ledger.finding_anchor(finding)
@@ -864,11 +856,10 @@ class LedgerTestCase(WriterComparisonCase):
         ledger, _, finding = self.site_fixture(source=source, line=4)
         # Establish that the qualified items are readable, rather than merely refusing the whole file.
         tip = self.commit_tip(ledger, {PARENT_FILE: "// header\n" + source})
-        self.assertEqual(self.strict_site(ledger, finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 5))
+        self.assertEqual(ledger.finding_site(finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 5))
         moved = ("fn container() {\n    extern fn first() {}\n    extern fn second() {\n        " + work
                  + " work() {\n            let old = 791;\n        }\n    }\n}\n")
         tip = self.commit_tip(ledger, {PARENT_FILE: moved})
-        self.assertIsInstance(self.strict_site(ledger, finding, tip), style_ledger.NeedsJudgment)
         self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.NeedsJudgment)
         _ = ledger.follow_declarations([finding.finding_id], tip, lambda _: True)
         self.assertEqual(ledger.named_held([finding.finding_id])[0].follow, style_ledger.NotFollowed())

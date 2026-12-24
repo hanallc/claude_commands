@@ -607,31 +607,7 @@ def current_rename_admission(source: str, rename: BindingRename, original: str, 
     return declaration
 
 
-@dataclass(frozen=True)
-class AnchoredRenameSource:
-    """Bytes at the authoritative judgment/follow coordinate, never a build comparison base."""
-
-    commit: str
-    path: str
-    line: int
-    source: str
-
-
-@dataclass(frozen=True)
-class AdmittedLocalRename:
-    """The recorded admission of a local rename at a specific source revision."""
-
-    finding_version: str
-    rename: BindingRename
-    anchor: AnchoredRenameSource
-    item_identity: tuple[str, ...]
-    declaration_position: int
-    current_path: str
-    source_fingerprint: str
-    edit_mapping: tuple[tuple[int, int], ...]
-
-
-RenameAdmission = AdmittedLocalRename | NonLocalReferenceCompanion | OuterBindingBlocked | OuterBindingUnproved
+RenameAdmission = NonLocalReferenceCompanion | OuterBindingBlocked | OuterBindingUnproved
 
 
 def _contains(ranges: tuple[tuple[int, int], ...], index: int) -> bool:

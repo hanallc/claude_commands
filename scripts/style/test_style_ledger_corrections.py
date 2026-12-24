@@ -164,7 +164,7 @@ class HeldCellCorrectionTests(LedgerTestCase):
         ledger.set_tip(tip)
         requests: list[dict[str, object]] = []
         reader = WithdrawalReader(fixed_reader(self.root, "withdrawal"), requests)
-        with (style_reader.use_client(reader)):
+        with style_reader.use_client(reader):
             with self.ledger() as eager:
                 verdict = eager.judged_again_without(finding, definitions[finding.rule])
             assert isinstance(verdict, style_ledger.SupersedingJudgment)

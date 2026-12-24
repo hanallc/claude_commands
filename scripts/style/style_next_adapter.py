@@ -221,7 +221,7 @@ def live_observation(repo: Path, ledger: style_ledger.Ledger, branch_point: str,
 
 
 def _selection_check(action: str, *inputs: object) -> dict[str, object]:
-    writer = style_ledger._inventory_writer()  # pyright: ignore[reportPrivateUsage]
+    writer = style_ledger.inventory_writer()
     row = cast(tuple[str], writer.connection.execute(
         "SELECT style_ticket_write(?,?)", ("decide-follow-" + action, json.dumps(inputs))).fetchone())
     result = json_object(cast(object, json.loads(row[0])))

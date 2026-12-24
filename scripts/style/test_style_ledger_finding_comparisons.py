@@ -11,7 +11,7 @@ from unittest import mock
 from scripts.style import refill_cells, refill_facts, refill_findings, rules, style_next_adapter, style_plan, style_reader
 
 from scripts.style import style_ledger as ledger
-from scripts.style.test_ledger_revision import MIGRATIONS
+from scripts.style.ledger_migrations_test_support import MIGRATIONS
 from scripts.style import style_reader_test_support as observed
 from scripts.style.style_reader_test_support import listed_sites
 from scripts.style.ledger_test_support import (LedgerTestCase, MOVED_FILE, PARENT, PARENT_FILE,
@@ -35,7 +35,7 @@ class FindingComparisons(LedgerTestCase):
                     copy.open_build_finding_ids(), copy.filed_build_findings("1"), copy.filed_build_findings("2"),
                     copy.structure_phase_findings(copy.ticket_get("1")))
 
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
+        self.check_recorded_tickets(seed, (), read, read_only=True, proves=(
             "decide-finding-paths", "decide-finding-proposal", "decide-finding-builds", "decide-finding-build",
             "decide-finding-list/structure"), other_writer=True)
 
@@ -64,7 +64,7 @@ class FindingComparisons(LedgerTestCase):
             copy.file_held(identity, self.root / "issue.md")
             return before, replaced, after, opened, denied, lists(), copy.named_held((identity,))
 
-        self.compare_ticket_writers(seed, ("replace-held", "file-held"), exercise, proves=(
+        self.check_recorded_tickets(seed, ("replace-held", "file-held"), exercise, proves=(
             "replace-held", "decide-finding-replace", "decide-finding-restore-cells", "decide-finding-row",
             "decide-finding-list/all", "decide-finding-list/state", "decide-finding-list/open",
             "file-held", "decide-finding-file"))
@@ -77,7 +77,7 @@ class FindingComparisons(LedgerTestCase):
             return tuple((observed.judged(copy, item), copy.finding_anchor(item), observed.held_row(copy, rule, item.path))
                          for item in (finding, outside))
 
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
+        self.check_recorded_tickets(seed, (), read, read_only=True, proves=(
             "decide-finding-anchor/judgment", "decide-finding-anchor/proof"))
 
     def test_move(self) -> None:
@@ -91,7 +91,7 @@ class FindingComparisons(LedgerTestCase):
                 copy.withdraw_duplicates((duplicate,))
             return copy.moved_findings(source), copy.named_held(ids)
 
-        self.compare_ticket_writers(self.ledger(), ("move-issue", "duplicate"), exercise, proves=(
+        self.check_recorded_tickets(self.ledger(), ("move-issue", "duplicate"), exercise, proves=(
             "decide-finding-move", "decide-finding-duplicate"))
 
     def test_restore(self) -> None:
@@ -107,7 +107,7 @@ class FindingComparisons(LedgerTestCase):
             restored = copy.unwaive_held((identity,), person)
             return restored, observed.latest_held(copy), self.refusal(lambda: copy.unwaive_held((identity,), person))
 
-        self.compare_ticket_writers(self.ledger(), ("waive-held", "unwaive-held"), exercise, proves=(
+        self.check_recorded_tickets(self.ledger(), ("waive-held", "unwaive-held"), exercise, proves=(
             "waive-held", "unwaive-held", "decide-finding-waive", "decide-finding-restore-check"))
 
     def test_decline(self) -> None:
@@ -122,7 +122,7 @@ class FindingComparisons(LedgerTestCase):
         def exercise(copy: ledger.Ledger) -> object:
             return tuple(copy.decline_findings(ids, "Keep both", ledger.WaiveByPerson("ana")) for _ in range(2))
 
-        self.compare_ticket_writers(seed, ("waive-held", "waive-held"), exercise, proves=(
+        self.check_recorded_tickets(seed, ("waive-held", "waive-held"), exercise, proves=(
             "decide-finding-actor", "decide-finding-decline", "decide-finding-list/reservation", "decide-finding-decline-cells"), other_writer=True)
 
     def test_fold(self) -> None:
@@ -144,7 +144,7 @@ class FindingComparisons(LedgerTestCase):
             denied = self.refusal(lambda: copy.file_held(first.finding_id, self.root / "other.md"))
             return first, repeated, denied, copy.fold_test_files()
 
-        self.compare_ticket_writers(self.ledger(), ("hold", "fold", "hold", "file-held"), exercise, proves=(
+        self.check_recorded_tickets(self.ledger(), ("hold", "fold", "hold", "file-held"), exercise, proves=(
             "hold", "fold", "decide-finding-site", "decide-finding-hold", "decide-finding-fold",
             "decide-finding-destination", "decide-finding-moves", "decide-finding-retained"))
 
@@ -165,7 +165,7 @@ class FindingComparisons(LedgerTestCase):
         def exercise(copy: ledger.Ledger) -> object:
             return copy.unfold_test_files(), copy.unfold_test_files(), copy.named_held((original.finding_id,))
 
-        self.compare_ticket_writers(seed, ("unfold",), exercise, proves=("unfold", "decide-finding-unfold"))
+        self.check_recorded_tickets(seed, ("unfold",), exercise, proves=("unfold", "decide-finding-unfold"))
 
     def test_inventory(self) -> None:
         _ = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
@@ -179,7 +179,7 @@ class FindingComparisons(LedgerTestCase):
             return (tree.rust_files, tree.crate_dirs, tree.crate(self.sources[0]), tree.crate("outside"),
                     copy.rust_files("crates/alpha"), copy.rust_files("absent"), copy.unclassified_rules())
 
-        self.compare_ticket_writers(self.ledger(), ("listed-sites", "set-tip"), exercise, proves=(
+        self.check_recorded_tickets(self.ledger(), ("listed-sites", "set-tip"), exercise, proves=(
             "decide-rule-tree-inputs", "decide-rule-tree-members", "decide-rule-tree-files", "decide-rule-tree-owner",
             "decide-rule-tree-owners", "decide-rule-tree-ignore", "decide-rule-tree-crate", "decide-rule-unclassified", "decide-rule-checkout"))
 
@@ -193,7 +193,7 @@ class FindingComparisons(LedgerTestCase):
                 reopened.set_tip(self.initial_tip, "main")
                 return first, listed_sites(reopened, rule), listed_sites(reopened, rule, "absent")
 
-        self.compare_ticket_writers(self.ledger(), ("listed-sites", "set-tip", "set-tip"), exercise, proves=(
+        self.check_recorded_tickets(self.ledger(), ("listed-sites", "set-tip", "set-tip"), exercise, proves=(
             "listed-sites", "set-tip"))
 
     def test_cells(self) -> None:
@@ -209,7 +209,7 @@ class FindingComparisons(LedgerTestCase):
                     ledger.record_refill(self.repo, "names", outcome)
             return tuple(tuple(copy.cells()) for _ in range(2))
 
-        self.compare_ticket_writers(self.ledger(), ("tip-done", "save-result", "save-result"), exercise, proves=(
+        self.check_recorded_tickets(self.ledger(), ("tip-done", "save-result", "save-result"), exercise, proves=(
             "save-result",))
 
     def test_names(self) -> None:
@@ -222,7 +222,7 @@ class FindingComparisons(LedgerTestCase):
             plan = copy.reservation_plan(copy.ticket_get("1"), self.initial_tip, frozenset((self.initial_tip, tip)))
             return matches, plan, copy.footprint_roots((tip,)), copy.footprint_roots(())
 
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-search-plan", "decide-search-roots",
+        self.check_recorded_tickets(seed, (), read, read_only=True, proves=("decide-search-plan", "decide-search-roots",
             "decide-search-domain", "decide-search-matches", "decide-search-paths"))
 
     def test_footprint(self) -> None:
@@ -241,7 +241,7 @@ class FindingComparisons(LedgerTestCase):
 
             return paths(), paths()
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise, proves=("lookup-footprint", "save-footprint",
+        self.check_recorded_tickets(seed, ("tip-done",), exercise, proves=("lookup-footprint", "save-footprint",
             "lookup-footprint-valid", "lookup-footprint-dependencies", "lookup-footprint-edges",
             "lookup-footprint-paths", "decide-search-identity", "decide-search-maintain", "save-input"))
 
@@ -257,7 +257,7 @@ class FindingComparisons(LedgerTestCase):
             after = copy.named_held((identity,))
             return before, moved, after, self.follow_approved(copy, [identity])
 
-        self.compare_ticket_writers(seed, ("follow",), exercise, proves=("follow",))
+        self.check_recorded_tickets(seed, ("follow",), exercise, proves=("follow",))
 
     def test_active_follow(self) -> None:
         seed = self.ledger()
@@ -274,7 +274,7 @@ class FindingComparisons(LedgerTestCase):
             moved = self.follow_approved(copy, [identity])
             return before, moved, copy.open_ticket_reservation(copy.ticket_get("1"))
 
-        self.compare_ticket_writers(seed, ("follow", "reservation"), exercise, proves=("decide-follow-reservations",))
+        self.check_recorded_tickets(seed, ("follow", "reservation"), exercise, proves=("decide-follow-reservations",))
 
     def test_marks(self) -> None:
         seed, _, _, ids, _ = self.checkpointed_decision_ticket()
@@ -288,7 +288,7 @@ class FindingComparisons(LedgerTestCase):
             copy.return_to_filed(readers)
             return marked, copy.named_held(ids), self.refusal(lambda: copy.return_to_filed(readers))
 
-        self.compare_ticket_writers(seed, ("build-change",) * 2, exercise, proves=(
+        self.check_recorded_tickets(seed, ("build-change",) * 2, exercise, proves=(
             "decide-finding-marks/record_person_applied", "decide-finding-marks/return_to_filed"))
 
     def test_unbuilt(self) -> None:
@@ -301,7 +301,7 @@ class FindingComparisons(LedgerTestCase):
             actor = ledger.ReadByPerson("ana")
             return copy.mark_unbuilt(ids, actor), self.refusal(lambda: copy.mark_unbuilt(ids, actor))
 
-        self.compare_ticket_writers(seed, ("build-change",), exercise, proves=("decide-finding-marks/mark_unbuilt",))
+        self.check_recorded_tickets(seed, ("build-change",), exercise, proves=("decide-finding-marks/mark_unbuilt",))
 
     def test_withdrawal(self) -> None:
         seed, rule, finding = self.site_fixture()
@@ -323,7 +323,7 @@ class FindingComparisons(LedgerTestCase):
                 self.assertEqual(alone, superseded)
                 return before, after, superseded, observed.withdrawal(copy, {})
 
-        self.compare_ticket_writers(seed, (), exercise, proves=(
+        self.check_recorded_tickets(seed, (), exercise, proves=(
             "decide-proof-rows/build/superseding", "decide-withdrawal-pins", "decide-rule-scope", "decide-rule-inputs", "decide-finding-later", "decide-finding-current", "decide-withdrawal/select", "decide-withdrawal/checked"), other_writer=True)
 
     def test_saved_cells(self) -> None:
@@ -348,7 +348,7 @@ class FindingComparisons(LedgerTestCase):
                     last = scan(self.sources[:1], cached=True)
                 return first, second, last, facts.source_versions()
 
-        self.compare_ticket_writers(self.ledger(), (), exercise, read_only=True, proves=(
+        self.check_recorded_tickets(self.ledger(), (), exercise, read_only=True, proves=(
             "save-domain", "lookup-versions"))
 
     def test_history_refusal(self) -> None:
@@ -373,7 +373,7 @@ class FindingComparisons(LedgerTestCase):
                 self.assertEqual(self.ledger_contents(copy), before)
                 return str(error.exception)
 
-        self.compare_ticket_writers(self.ledger(), (), exercise, read_only=True, proves=("save-history",))
+        self.check_recorded_tickets(self.ledger(), (), exercise, read_only=True, proves=("save-history",))
 
     def test_saved_inputs(self) -> None:
         def exercise(copy: ledger.Ledger) -> object:
@@ -399,7 +399,7 @@ class FindingComparisons(LedgerTestCase):
                 self.assertEqual(first, read())
                 return before, first
 
-        self.compare_ticket_writers(self.ledger(), (), exercise, read_only=True, proves=(
+        self.check_recorded_tickets(self.ledger(), (), exercise, read_only=True, proves=(
             "save-input", "save-versions", "lookup-input"))
 
     def test_locked(self) -> None:
@@ -418,7 +418,7 @@ class FindingComparisons(LedgerTestCase):
                 self.assertTrue(saved)
                 return answers, saved
 
-        self.compare_ticket_writers(self.ledger(), ("lint",), exercise, proves=(
+        self.check_recorded_tickets(self.ledger(), ("lint",), exercise, proves=(
             "lookup-lint", "save-lint", "save-history", "save-versions"))
 
     def test_site(self) -> None:
@@ -428,7 +428,7 @@ class FindingComparisons(LedgerTestCase):
             with copy.selection_write(), copy.selection_effect():
                 return copy.finding_site(finding, tip), copy.finding_site(replace(finding, text="stale"), tip)
 
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
+        self.check_recorded_tickets(seed, (), read, read_only=True, proves=(
             "decide-search-follow",))
 
     def test_site_after_an_owner_change(self) -> None:
@@ -462,7 +462,7 @@ class FindingComparisons(LedgerTestCase):
             preview = copy.correct_clean_to_held("1", rule, path, mode=ledger.HeldCellCorrectionMode.PREVIEW)
             return preview, copy.correct_clean_to_held("1", rule, path), copy.correct_clean_to_held("1", rule, path)
 
-        self.compare_ticket_writers(seed, ("correct",), exercise, proves=("decide-finding-cell",))
+        self.check_recorded_tickets(seed, ("correct",), exercise, proves=("decide-finding-cell",))
 
     def test_record(self) -> None:
         seed, rule, base = self.removed_ticket()
@@ -479,7 +479,7 @@ class FindingComparisons(LedgerTestCase):
             record("held", blob)
             return bad, self.refusal(lambda: record("clean", blob)), observed.latest_held(copy)
 
-        self.compare_ticket_writers(seed, ("generation", "record", "generation"), exercise, proves=(
+        self.check_recorded_tickets(seed, ("generation", "record", "generation"), exercise, proves=(
             "decide-pin", "decide-rule-select", "decide-finding-live", "decide-finding-inputs"))
 
     def test_rename(self) -> None:
@@ -490,7 +490,7 @@ class FindingComparisons(LedgerTestCase):
                 finding = copy.named_held(ids)[0]
                 return copy.applied_check(finding, self.initial_tip), copy.applied_check(finding, tip)
 
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-proof-rows/rename_proofs",), other_writer=True)
+        self.check_recorded_tickets(seed, (), read, read_only=True, proves=("decide-proof-rows/rename_proofs",), other_writer=True)
 
     def test_share(self) -> None:
         rule = self.rule("share")
@@ -507,7 +507,7 @@ class FindingComparisons(LedgerTestCase):
             copy.bulk_share_checkpoint(("2", "1"))
             return denied
 
-        self.compare_ticket_writers(seed, ("share-checkpoint",), exercise, proves=("decide-proof-share",), other_writer=True)
+        self.check_recorded_tickets(seed, ("share-checkpoint",), exercise, proves=("decide-proof-share",), other_writer=True)
 
     def test_yield(self) -> None:
         _ = self.yield_proposal((self.sources[0], "type", "u8", "u16"), (self.sources[2], "type", "u8", "u16"))
@@ -515,7 +515,7 @@ class FindingComparisons(LedgerTestCase):
         def exercise(copy: ledger.Ledger) -> object:
             return copy.ticket_yield("7001", self.sources[2]), copy.ticket_yield("7001", self.sources[2])
 
-        self.compare_ticket_writers(self.ledger(), ("yield-path", "reservation"), exercise, proves=(
+        self.check_recorded_tickets(self.ledger(), ("yield-path", "reservation"), exercise, proves=(
             "decide-proof-rows/yield_path",), other_writer=True)
 
     def test_private_build(self) -> None:
@@ -536,9 +536,9 @@ class FindingComparisons(LedgerTestCase):
                 denied = self.refusal(lambda: copy.mark_built_at_merge(ids, tip, ledger.NotReadByPerson()))
                 return result, denied
 
-        self.compare_ticket_writers(seed, ("build-change",) * 2, exercise, proves=(
+        self.check_recorded_tickets(seed, ("build-change",) * 2, exercise, proves=(
             "decide-proof-rows/build/mark_built", "decide-proof-rows/recheck_merged", "decide-finding-recheck"))
-        self.compare_ticket_writers(seed, ("build-change",), batch, proves=("decide-proof-rows/build/mark_built_at_merge",))
+        self.check_recorded_tickets(seed, ("build-change",), batch, proves=("decide-proof-rows/build/mark_built_at_merge",))
 
     def test_effect(self) -> None:
         seed, _, finding = self.site_fixture()
@@ -564,7 +564,7 @@ class FindingComparisons(LedgerTestCase):
             apply(3)
             return str(error.exception), copy.named_held((finding.finding_id,))
 
-        self.compare_ticket_writers(seed, ("follow",), exercise, proves=("decide-follow-candidates", "decide-follow-proof"))
+        self.check_recorded_tickets(seed, ("follow",), exercise, proves=("decide-follow-candidates", "decide-follow-proof"))
 
     def test_schema(self) -> None:
         def read(copy: ledger.Ledger) -> object:
@@ -582,7 +582,7 @@ class FindingComparisons(LedgerTestCase):
                     with db:
                         _ = db.execute("UPDATE schema_version SET version=?", (max(MIGRATIONS),))
 
-        self.compare_ticket_writers(self.ledger(), (), read, read_only=True, proves=("decide-rule-schema",))
+        self.check_recorded_tickets(self.ledger(), (), read, read_only=True, proves=("decide-rule-schema",))
 
     def test_modules(self) -> None:
         seed, rule, finding = self.site_fixture(family="modules")
@@ -603,7 +603,7 @@ class FindingComparisons(LedgerTestCase):
 
             return outcome(held, comment), outcome(held, code), outcome(missing, code)
 
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-rule-changes", "decide-rule-code", "decide-rule-missing"))
+        self.check_recorded_tickets(seed, (), read, read_only=True, proves=("decide-rule-changes", "decide-rule-code", "decide-rule-missing"))
 
     def test_traits(self) -> None:
         traits = self.rule("traits", "tier: B\nfamily: names\ninput_scope: file\ncandidates:\n"
@@ -619,7 +619,7 @@ class FindingComparisons(LedgerTestCase):
             copy.set_tip(tip)
             return before, listed_sites(copy, traits), listed_sites(copy, regex)
 
-        self.compare_ticket_writers(self.ledger(), ("listed-sites", "set-tip") * 2, exercise, proves=(
+        self.check_recorded_tickets(self.ledger(), ("listed-sites", "set-tip") * 2, exercise, proves=(
             "listed-sites", "set-tip"))
 
     def test_footprint_objects(self) -> None:
@@ -653,7 +653,7 @@ class FindingComparisons(LedgerTestCase):
             self.assertEqual(saved, loaded)
             return observed, missing, saved, loaded
 
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
+        self.check_recorded_tickets(seed, (), read, read_only=True, proves=(
             "save-footprint", "lookup-footprint", "lookup-footprint-objects", "lookup-footprint-valid"))
 
     def test_reuse(self) -> None:
@@ -668,7 +668,7 @@ class FindingComparisons(LedgerTestCase):
                 second = copy.declaration_reading([identity], lambda _: True)
                 return first, second, copy.follow_declarations([identity], tip, lambda _: True, reading=second)
 
-        self.compare_ticket_writers(seed, ("follow",), exercise, proves=("decide-follow-effects",))
+        self.check_recorded_tickets(seed, ("follow",), exercise, proves=("decide-follow-effects",))
 
     def test_binding(self) -> None:
         source = "fn work() {\n    let old = 1;\n    consume(old);\n}\n"
@@ -682,7 +682,7 @@ class FindingComparisons(LedgerTestCase):
                 ticket = copy.ticket_get("1")
                 return copy.binding_carry_forward(ticket, base), copy.binding_carry_forward(ticket, tip)
 
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-proof-rows/binding_renames",))
+        self.check_recorded_tickets(seed, (), read, read_only=True, proves=("decide-proof-rows/binding_renames",))
 
     def test_checkpoint(self) -> None:
         seed, _, _, ids, _ = self.checkpointed_decision_ticket()
@@ -692,7 +692,7 @@ class FindingComparisons(LedgerTestCase):
                 merged = copy.ticket_merge("1")
                 return merged, copy.named_held(ids)
 
-        self.compare_ticket_writers(seed, ("merge",), exercise, proves=("decide-proof-rows/build/checkpoint",), other_writer=True)
+        self.check_recorded_tickets(seed, ("merge",), exercise, proves=("decide-proof-rows/build/checkpoint",), other_writer=True)
 
     def test_release(self) -> None:
         seed, issue = self.widen_ticket()
@@ -707,8 +707,8 @@ class FindingComparisons(LedgerTestCase):
         def exercise(copy: ledger.Ledger) -> object:
             with copy.selection_write():
                 refused = copy.ticket_refuse("2", ids[:1], "holder", "unrelated")
-                released = copy.bulk_release("2", {ids[1]: "blocked"})
+                released = observed.bulk_release(copy, "2", {ids[1]: "blocked"})
                 return refused, released
 
-        self.compare_ticket_writers(seed, ("refuse", "refuse"), exercise, proves=(
+        self.check_recorded_tickets(seed, ("refuse", "refuse"), exercise, proves=(
             "decide-proof-rows/ticket_refuse", "decide-proof-rows/bulk_release"), other_writer=True)

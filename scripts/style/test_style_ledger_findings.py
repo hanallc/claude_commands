@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from scripts.style import style_reader
-from scripts.style.style_reader_test_support import candidates, held_row, latest_held
-from scripts.style.test_ledger_revision import MIGRATIONS
+from scripts.style.style_reader_test_support import bulk_release, candidates, held_row, latest_held, withdrawal
+from scripts.style.ledger_migrations_test_support import MIGRATIONS
 from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
 
 import hashlib
@@ -79,7 +79,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
 
     def test_migration_and_per_finding_release_are_atomic_idempotent_and_leave_decisions_filed(self) -> None:
         ledger, kept, refused = self.release_ticket()
-        _ = ledger.bulk_release("1", {refused: "not located"})
+        _ = bulk_release(ledger, "1", {refused: "not located"})
         self.assertEqual(ledger.ticket_get("1")["finding_ids"], [kept])
         finding, = ledger.named_held((refused,))
         self.assertIsInstance(finding.state, style_ledger.Filed)
@@ -88,16 +88,16 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         self.assertEqual((rows[0].finding_id, rows[0].ticket, rows[0].reason), (refused, "1", "not located"))
         self.assertTrue(rows[0].at)
         ticket_before = ledger.ticket_get("1")
-        self.assertEqual(ledger.bulk_release("1", {refused: "different"}), rows)
+        self.assertEqual(bulk_release(ledger, "1", {refused: "different"}), rows)
         self.assertEqual(ledger.ticket_get("1"), ticket_before)
         with self.assertRaises(style_ledger.LedgerError):
-            _ = ledger.bulk_release("1", {kept: "would release", "unknown": "not owned"})
+            _ = bulk_release(ledger, "1", {kept: "would release", "unknown": "not owned"})
         self.assertEqual(ledger.ticket_get("1"), ticket_before)
         remaining, = ledger.named_held((kept,))
         self.assertIsInstance(remaining.state, style_ledger.Filed)
         self.assertEqual(remaining.build_ticket, style_ledger.BuildTicket("1"))
         self.assertEqual(ledger.bulk_refusals("1"), rows)
-        _ = ledger.bulk_release("1", {kept: "all refused"})
+        _ = bulk_release(ledger, "1", {kept: "all refused"})
         self.assertEqual(ledger.ticket_get("1")["finding_ids"], [])
         released, = ledger.named_held((kept,))
         self.assertIsInstance(released.state, style_ledger.Filed)
@@ -109,10 +109,10 @@ class StyleLedgerFindingsTests(LedgerTestCase):
     def test_release_requires_assigned_proposal_and_nonempty_reason(self) -> None:
         ledger, kept, _ = self.release_ticket()
         with self.assertRaises(style_ledger.LedgerError):
-            _ = ledger.bulk_release("1", {kept: " "})
+            _ = bulk_release(ledger, "1", {kept: " "})
         ledger.ticket_drop("1")
         with self.assertRaises(style_ledger.LedgerError):
-            _ = ledger.bulk_release("1", {kept: "stale"})
+            _ = bulk_release(ledger, "1", {kept: "stale"})
         self.assertEqual(ledger.bulk_refusals("1"), ())
 
     def test_existing_database_gets_the_refusal_migration(self) -> None:
@@ -213,7 +213,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     finding, = ledger.proposal_findings(issue)
                     case.write(case.sources[0], "#[inject] " + current)
                     _ = case.commit("Change the parameter and add an attribute before release")
-                    released, = ledger.bulk_release("1", {finding.finding_id: "execution failed"})
+                    released, = bulk_release(ledger, "1", {finding.finding_id: "execution failed"})
                     self.assertEqual((released.finding_id, released.reason), (finding.finding_id, "execution failed"))
                     reopened, = ledger.proposal_findings(issue)
                     self.assertEqual((reopened.state, reopened.build_ticket),
@@ -237,7 +237,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     case.write(case.sources[0], current)
                     _ = case.commit("Change the current outer parameter before release")
                     reasons = {finding.finding_id: "release for a separate execution failure"}
-                    released = ledger.bulk_release("1", reasons)
+                    released = bulk_release(ledger, "1", reasons)
                     self.assertEqual(len(released), 1)
                     reopened, = case.ledger().proposal_findings(issue)
                     self.assertEqual(reopened.state, style_ledger.Filed(issue))
@@ -249,7 +249,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     else:
                         self.assertIsInstance(reopened.rename_disposition, NoOuterBindingBlock)
                     before = ledger.database.read_bytes()
-                    self.assertEqual(ledger.bulk_release("1", reasons), released)
+                    self.assertEqual(bulk_release(ledger, "1", reasons), released)
                     self.assertEqual(ledger.database.read_bytes(), before)
                 finally:
                     case.tearDown()
@@ -381,13 +381,13 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             _ = connection.execute("UPDATE tickets SET base='' WHERE id='1'")
         ledger = self.ledger()
         reasons = {finding.finding_id: "outer binding admission refused"}
-        _ = ledger.bulk_release("1", reasons)
+        _ = bulk_release(ledger, "1", reasons)
         current, = self.ledger().proposal_findings(issue)
         self.assertEqual(current.state, style_ledger.Filed(issue))
         self.assertIsInstance(current.rename_disposition, style_ledger.OuterBindingBlocked)
         self.assertIsInstance(current.build_ticket, style_ledger.NoBuildTicket)
         before = ledger.database.read_bytes()
-        _ = ledger.bulk_release("1", reasons)
+        _ = bulk_release(ledger, "1", reasons)
         self.assertEqual(ledger.database.read_bytes(), before)
 
     def test_authoritative_anchor_matrix_at_every_built_boundary(self) -> None:
@@ -769,13 +769,13 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         ledger, issue, _ = self.binding_ticket(source, ((2, "g", "checkout_info"),))
         finding, = ledger.proposal_findings(issue)
         reason = "rename blocked by outer binding 'checkout_info' at line 1"
-        released = ledger.bulk_release("1", {finding.finding_id: reason})
+        released = bulk_release(ledger, "1", {finding.finding_id: reason})
         current, = ledger.proposal_findings(issue)
         self.assertIsInstance(current.rename_disposition, style_ledger.OuterBindingBlocked)
         self.assertEqual(current.state, style_ledger.Filed(issue))
         self.assertIsInstance(current.build_ticket, style_ledger.NoBuildTicket)
         rows = self.held_rows(ledger.database)
-        self.assertEqual(ledger.bulk_release("1", {finding.finding_id: reason}), released)
+        self.assertEqual(bulk_release(ledger, "1", {finding.finding_id: reason}), released)
         self.assertEqual(self.held_rows(ledger.database), rows)
 
     def test_restored_body_cannot_fall_back_to_an_older_clean_judgment(self) -> None:
@@ -907,8 +907,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             _ = rule_file.write_text(rule_file.read_text() + "A new requirement.\n")
             definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
             expected = {row.finding_id for row in open_rows}
-            proof = ledger._withdrawal_proof(definitions)  # pyright: ignore[reportPrivateUsage]
-            preview = ledger._withdrawal_rows(definitions, proof)  # pyright: ignore[reportPrivateUsage]
+            preview = withdrawal(ledger, definitions)
             self.assertEqual({row.finding.finding_id for row in preview.withdrawn}, expected)
             self.assertIsInstance(ledger.named_held((open_rows[0].finding_id,))[0].state, style_ledger.Filed)
             result = ledger.withdraw_superseded(definitions)
@@ -3306,9 +3305,6 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             self.assertEqual(row.text, "fresh request")
 
     def test_live_outside_rename_examples_follow_only_the_two_retained_children(self) -> None:
-        self._assert_live_outside_rename_examples()
-
-    def _assert_live_outside_rename_examples(self) -> None:
         ledger = self.ledger()
         old_body = ["    let rows = collect();", "    serve(move |answers| publish(answers));"]
         old_body.extend(f"    step_{index}();" for index in range(50))

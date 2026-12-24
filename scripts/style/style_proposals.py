@@ -631,8 +631,7 @@ def ranked_below_unit(family: rules.Family, crate: str, scopes: Mapping[rules.Fa
 
 @dataclass(frozen=True)
 class RankedWork:
-    """The families with open work at each file."""
-    families: Mapping[str, frozenset[rules.Family]]
+    """The higher-ranked open work that blocks each file of a family."""
 
     _planned: Mapping[rules.Family, dict[str, RankWait]]
 
@@ -758,14 +757,10 @@ def ranked_work(ledger: style_ledger.Ledger, cells: Iterable[style_ledger.Cell],
                                    else {"kind": "all_crates"}) for family, scope in scopes.items()}}
     reply = _proposal_request(request, "ticket-work")
     try:
-        families: dict[str, frozenset[rules.Family]] = {
-            path: frozenset(_rank_family(value) for value in json_list(values))
-            for path, values in json_object(reply["families"]).items()
-        }
         waits = json_object(reply["waits"])
-        return RankedWork(families, {family: {path: RankWait(family, path, _rank_family(higher))
-                                            for path, higher in json_object(waits[family]).items()}
-                                     for family in rules.FAMILY_RANKS})
+        return RankedWork({family: {path: RankWait(family, path, _rank_family(higher))
+                                    for path, higher in json_object(waits[family]).items()}
+                           for family in rules.FAMILY_RANKS})
     except (KeyError, style_reader.ReaderError) as error:
         raise style_ledger.LedgerError(f"invalid proposal ranking: {error}") from error
 

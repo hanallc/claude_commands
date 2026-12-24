@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
 from scripts.style import style_reader
-from scripts.style.style_reader_test_support import listed_sites, candidates, latest_held
-from scripts.style.test_ledger_revision import MIGRATIONS
+from scripts.style.style_reader_test_support import candidates, latest_held, listed_sites, repeated
+from scripts.style.ledger_migrations_test_support import MIGRATIONS
 from scripts.berth import work_name
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
 from scripts.style.ledger_test_support import ticket_owner_id
@@ -647,7 +646,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             self.assertEqual(cache.file(tip, PARENT_FILE), ("// header\n" + source).encode())
             # The direct site read and the declaration step's batched preparation share those bytes.
             with style_ledger.Ledger(self.repo, ledger.database, git_cache=cache) as cached_ledger:
-                self.assertIsInstance(self.strict_site(cached_ledger, finding, tip), style_ledger.UnchangedSite)
+                self.assertIsInstance(cached_ledger.finding_site(finding, tip), style_ledger.UnchangedSite)
             with style_ledger.Ledger(self.repo, ledger.database, git_cache=cache) as cached_ledger:
                 self.assertIsInstance(cached_ledger.finding_site(finding, tip), style_ledger.UnchangedSite)
         requested = [blob for call in reads.call_args_list for blob in cast(dict[str, str], call.args[1]).values()]
@@ -1090,17 +1089,8 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         cell = next(cell for cell in self.cells(rule) if cell.path == self.sources[0])
         self.assertEqual(cell.state, "stale")
         ledger = self.ledger()
-        def repeated(reader: style_ledger.Ledger, commit: str) -> tuple[style_ledger.Cell, ...]:
-            result = reader._ticket_coverage(repeated={"cells": [asdict(cell)], "base": commit})  # pyright: ignore[reportPrivateUsage]
-            return tuple((cell,)[index] for index in cast(list[int], result["repeated"]))
-
-        self.assertEqual(repeated(ledger, base), (cell,))
-        self.assertEqual(repeated(ledger, changed), ())
-        # A later refill reads the stored comparisons and compares no inputs again.
-        with mock.patch.object(style_ledger.Ledger, "_compare_judgment_inputs") as compared:
-            self.assertEqual(repeated(self.ledger(), base), (cell,))
-            self.assertEqual(repeated(self.ledger(), changed), ())
-        compared.assert_not_called()
+        self.assertEqual(repeated(ledger, (cell,), base), (cell,))
+        self.assertEqual(repeated(ledger, (cell,), changed), ())
 
     def test_rule_reads_checkpoint_keeps_named_files_for_later_comparisons(self) -> None:
         rule = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")

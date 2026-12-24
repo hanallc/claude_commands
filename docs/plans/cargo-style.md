@@ -52,7 +52,19 @@ The adapter refuses a missing or incompatible extension before it changes the le
 Ticket tests use the installed extension. They check replies, refusal text, write order, revisions and row changes against the files in `scripts/style/ticket_results/`.
 A missing answer fails the test.
 
-Python reader tests use checked-in replies for blob facts, withdrawal and declaration follow. The refill tests run only where `cargo-style` is installed.
+To add or change one recorded answer:
+
+1. Call `check_recorded_tickets` in the test. The key of the answer is `<class>.<test method>.<n>`. `n` is the number of the call in that test, and it starts at 1.
+2. In `_check_ticket_result` (`scripts/style/ledger_test_support.py`), add `print(json.dumps({key: lines}, indent=2, ensure_ascii=False))` as the first line. Do not commit this line.
+3. Run only that test. It prints one answer for each call, and then it fails at the first different answer.
+4. Read the printed reply, writes and row changes. Make sure that each line is the correct result of the operation.
+5. Copy the key and its lines into `scripts/style/ticket_results/<test module>.json`. Keep the keys sorted, with two spaces for each indent.
+6. If the test has more new answers, do steps 3 to 5 again for each one.
+7. Remove the added line. Run the test again.
+
+A new call before another call in the same test changes the number of each later call. Change the later keys too.
+
+Python reader tests use checked-in replies for blob facts, withdrawal and declaration follow. The refill tests fail when `cargo-style` is absent.
 Use Rust commit `9ef289049b2b164fe3532cdfd9eb27fa85b9b900` or later for the AWS pack.
 The older reader fails five tests.
 
@@ -93,7 +105,7 @@ Both paths release the queued ticket. After a refusal, refill selects again.
    3. A later `cargo-style` release drops the old protocol.
 5. Remove the build on use: `VERIFY_SCRIPT` (`:31`), `_build` (`:425`), the build in `reader_binary` (`:451`), and the Git-tree stamp.
 6. `STYLE_READER_BINARY` selects the reader executable. The installation test uses it to select a fixed reply.
-7. Refill uses the installed executable. The executable and the extension must support ticket protocol 3.
+7. Refill uses the installed executable. The executable and the extension must support ticket protocol 5.
 
 **Proof:** the refill runs on natedev and the Mac with the installed binary and the same result digest as before. The full style module set passes with tripwire cargo on PATH.
 

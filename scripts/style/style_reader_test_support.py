@@ -1,5 +1,6 @@
-"""Serve fixed reader replies."""
+"""Serve fixed reader replies, read ledger rows, write refill cells and compare rule judgments."""
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
 import subprocess
@@ -7,6 +8,7 @@ import sys
 from typing import cast
 
 from scripts.style import refill_cells, rules, style_ledger, style_reader
+from scripts.style.approved_renames import OuterBindingBlocked, OuterBindingUnproved
 
 
 def fixed_reader(root: Path, fixture: str, *, version: str = "", calls: Path | None = None) -> Path:
@@ -112,6 +114,28 @@ def held_row(ledger: style_ledger.Ledger, rule: str, path: str) -> style_ledger.
     return ledger._held_row(row)  # pyright: ignore[reportPrivateUsage]
 
 
+def ticket_batch_owner(ledger: style_ledger.Ledger, id: str) -> style_ledger.BatchOwner | style_ledger.UnbatchedTicket:
+    connection = ledger._connection  # pyright: ignore[reportPrivateUsage]
+    row = cast(tuple[str] | None, connection.execute(
+        "SELECT batch FROM ticket_batch_owners WHERE ticket=?", (id,)).fetchone())
+    return style_ledger.BatchOwner(row[0]) if row else style_ledger.UNBATCHED_TICKET
+
+
+def bulk_release(ledger: style_ledger.Ledger, id: str,
+                 reasons: Mapping[str, str | OuterBindingBlocked | OuterBindingUnproved], *,
+                 keep_decisions: bool = False) -> tuple[style_ledger.BulkRefusal, ...]:
+    """Send the Rust action bulk_release, which no command sends. Each finding keeps its filed or waived state."""
+    entries: list[dict[str, object]] = []
+    for identity, cause in reasons.items():
+        if isinstance(cause, str):
+            entries.append({"identity": identity, "reason": cause, "disposition": None})
+        else:
+            disposition = ledger._rust_disposition(cause)  # pyright: ignore[reportPrivateUsage]
+            entries.append({"identity": identity, "reason": cause.reason, "disposition": disposition})
+    return ledger._rust_release(  # pyright: ignore[reportPrivateUsage]
+        id, "bulk_release", keep_decisions=keep_decisions, entries=entries)
+
+
 def withdrawal(ledger: style_ledger.Ledger, definitions: dict[str, rules.Rule]) -> style_ledger.Withdrawal:
     proof = ledger._withdrawal_proof(definitions)  # pyright: ignore[reportPrivateUsage]
     return ledger._withdrawal_rows(definitions, proof)  # pyright: ignore[reportPrivateUsage]
@@ -123,6 +147,16 @@ def repeated(ledger: style_ledger.Ledger, cells: tuple[style_ledger.Cell, ...], 
     result = ledger._ticket_coverage(history={"history": history, "query": {"repeated": base}})  # pyright: ignore[reportPrivateUsage]
     stale = tuple(cell for cell in cells if cell.state == "stale")
     return tuple(stale[i] for i in cast(list[int], result["repeated"]))
+
+
+def identity_at(pin: str, rule: rules.Rule) -> str:
+    return rules.historical_identities({pin}, rule)[pin]
+
+
+def same_judgment(pin: str, rule: rules.Rule, *, compared_blob: str = "") -> bool:
+    other = compared_blob or rule.blob
+    identities = rules.historical_identities({pin, other}, rule)
+    return bool(identities[pin]) and identities[pin] == identities[other]
 
 
 def _cell_key(cells: refill_cells.JudgmentCells, path: str) -> str:

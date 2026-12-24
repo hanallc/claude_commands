@@ -112,10 +112,10 @@ class NestedSyntax(Enum):
 
 
 class SourceSites:
-    """Share the source and parsed items of one immutable UTF-8 blob."""
+    """Share the source, the tokens and the enclosing items of one immutable UTF-8 blob."""
 
-    def __init__(self, source: str, reader: Callable[[str], declarations.DeclaredFile] = declarations.read_declarations) -> None:
-        self._read_declarations: Callable[[str], declarations.DeclaredFile] = reader
+    def __init__(self, source: str, reader: Callable[[str], declarations.SourceTokens] = declarations.read_source_tokens) -> None:
+        self._read_source_tokens: Callable[[str], declarations.SourceTokens] = reader
         self._compressed_source: bytes = zlib.compress(source.encode(), level=1)
 
     @property
@@ -127,13 +127,13 @@ class SourceSites:
         return tuple(self.source.splitlines(keepends=True))
 
     @cached_property
-    def declared(self) -> declarations.DeclaredFile:
-        return self._read_declarations(self.source)
+    def source_tokens(self) -> declarations.SourceTokens:
+        return self._read_source_tokens(self.source)
 
     @cached_property
     def span_reading(self) -> tuple[style_footprint.TokenSpan, ...] | style_footprint.UnreadableTokenSpans:
         try:
-            return self.declared.source_token_spans
+            return self.source_tokens.spans
         except style_footprint.UnreadableTokenSpans as error:
             return style_footprint.UnreadableTokenSpans(str(error))
 

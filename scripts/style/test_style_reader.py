@@ -14,7 +14,7 @@ import unittest
 from typing import cast, override
 from unittest.mock import patch
 
-from scripts.style import declarations, style_plan, style_reader
+from scripts.style import declarations, style_footprint, style_plan, style_reader
 from scripts.style.style_reader_test_support import fixed_reader
 
 
@@ -59,24 +59,21 @@ class ReaderClientTests(unittest.TestCase):
                     self.assertIsInstance(reading, style_reader.BlobFacts)
                     if not isinstance(reading, style_reader.BlobFacts):
                         continue
-                    file = reading.declared_file(text)
-                    expected = declarations.read_declarations(text)
-                    self.assertEqual(file.declared_items, expected.declared_items)
-                    self.assertEqual(file._spans, expected._spans)  # pyright: ignore[reportPrivateUsage]
-                    self.assertEqual(file.word_values, expected.word_values)
-                    if name in ("crlf.rs", "separators.rs"):
-                        self.assertEqual(file.normalized_token_spans, expected.normalized_token_spans)
-                    name_sites = reading.name_sites(file)
-                    self.assertEqual(len(name_sites), len(expected.declared_items))
+                    decoded = reading.source_tokens()
+                    expected = declarations.read_source_tokens(text)
+                    self.assertEqual(decoded.word_values, expected.word_values)
+                    if name == "broken.rs":
+                        for tokens in (decoded, expected):
+                            with self.assertRaises(style_footprint.UnreadableTokenSpans):
+                                _ = tokens.spans
+                    else:
+                        self.assertEqual(decoded.spans, expected.spans)
                     self.assertEqual(isinstance(reading.code, style_reader.UnreadableFact), name == "broken.rs")
                     self.assertEqual(style_plan.reader_module_declaration_text(reading), style_plan.module_declaration_text(text))
             self.assertEqual(facts[missing], style_reader.UnreadableFact(style_reader.UnreadableReason.MISSING_BLOB))
             replaced = facts[blobs["bytes.rs"]]
             self.assertIsInstance(replaced, style_reader.BlobFacts)
             if isinstance(replaced, style_reader.BlobFacts):
-                file = replaced.declared_file("�")
-                self.assertEqual(file.declared_items, ())
-                self.assertEqual(file._spans, ())  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(replaced.code, style_reader.UnreadableFact(style_reader.UnreadableReason.NOT_UTF8))
             one = facts[blobs["one.rs"]]
             self.assertIsInstance(one, style_reader.BlobFacts)

@@ -18,7 +18,7 @@ from unittest import mock
 
 
 from scripts.direct import phase_reservation
-from scripts.style import style_plan, style_config
+from scripts.style import style_plan
 from scripts.style import style_proposals
 
 from scripts.lib import berth_board
@@ -159,10 +159,6 @@ class StylePlanTests(StylePlanFixture):
         _ = self.plan.write_text(text)
         with mock.patch.object(berth_board, "read_board", side_effect=AssertionError("board read")):
             self.assertEqual(self.run_next(), (0, "repair first\n", ""))
-            binary = os.environ.get("STYLE_READER_BINARY")
-            if binary and any(Path(binary).resolve().parent.glob("libcargo_style_ticket.*")):
-                with (mock.patch.object(style_config, "reader_protocol", return_value=1)):
-                    self.assertEqual(self.run_next(), (0, "repair first\n", ""))
         self.assertEqual(self.plan.read_text(), text)
         self.assertFalse((self.root / "state").exists())
 
@@ -452,10 +448,6 @@ class StylePlanTests(StylePlanFixture):
         _ = self.commit()
         with mock.patch.object(berth_board, "read_board", side_effect=AssertionError("board read on resume")):
             self.assertEqual(self.run_next(), (0, "resume 1\n", ""))
-            binary = os.environ.get("STYLE_READER_BINARY")
-            if binary and any(Path(binary).resolve().parent.glob("libcargo_style_ticket.*")):
-                with (mock.patch.object(style_config, "reader_protocol", return_value=1)):
-                    self.assertEqual(self.run_next(), (0, "resume 1\n", ""))
         self.assertEqual(self.plan.read_bytes(), before)
         self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names"))[0], ticket)
         self.assertEqual(self.count_tickets(), 1)
