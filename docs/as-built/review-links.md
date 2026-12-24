@@ -2,6 +2,30 @@
 
 Review links let a session on natedev or on the Mac show files to the user in a browser. The session copies the named files into a snapshot folder and prints one short URL per file. The user clicks the URL in a terminal, often an ssh session from the Mac into natedev, and the file opens in a browser on the Mac. The URL holds the Tailscale IPv4 address of the machine that has the files, so no file goes from one machine to the other. Markdown files open as rendered pages.
 
+## Record pages on the Mac
+
+The Mac redirects a document request to the same path and query on natedev.
+This applies to the default console, Studio, List, Review, For you, Delivered, Mockups, Questions, Changes, Investigations and Settings.
+These pages include proposals and efficiency records.
+A Changes snapshot also opens natedev, because its form can save an answer.
+Accounts, Disks, Builds, AWS, Alerts, Branches, local files and file links stay on the Mac.
+The Mac also serves the local badges.
+
+The Mac checks the address and origin of a request from an open form or frame.
+It sends record requests, refreshes, attachments and Undo requests to natedev.
+It replaces a valid Mac form token with the matching token for natedev.
+Only natedev stores new record presses.
+The Mac sends a stored press with its original request ID.
+It removes the two fields that the store adds to a List form, because natedev accepts only the form of the page.
+It sends the press again at the usual interval when natedev gives no answer or a server error.
+A picture goes to the machine that has its words.
+When natedev refuses the press, the Mac keeps the words beside the file and does not send the press again.
+The Mac leaves all other pending records on its disk.
+If the Mac cannot connect to natedev, it returns HTTP 503.
+If the answer of natedev is lost, the Mac closes the connection with no reply.
+The form keeps the words.
+A lost answer does not confirm a save.
+
 ## Questions on work items
 
 Ask question on a linked Change, Picture, Investigation, Bug, Proposal or Efficiency card.
@@ -650,8 +674,8 @@ A reload or a shared link opens each page at its recorded place.
 The console takes a recorded place only when its path is the configured path of that page; otherwise it opens the configured URL.
 A place equal to the configured URL removes its `at.<id>` key.
 The console reads a frame's place when the frame loads and at each `hashchange` in the frame.
-A frame load that fails, such as a refused connection, shows the browser's error page.
-The console then loads the frame's last place again after `frame_retry_seconds` in `config/review_links.conf`, which starts at 2 seconds.
+If a frame fails to load, the console retries its last place after `frame_retry_seconds` (2 seconds).
+The console checks its health before it shows the outage page.
 A page that changes its place with `history.replaceState` posts `console-place` to its parent, so the console reads the place again.
 
 A page in a hidden frame can pause its refresh: `window.frameElement?.hidden === true` while the frame is hidden.
@@ -1918,7 +1942,8 @@ The window shows each choice only if that account has capacity for the selected 
 The page shows **Move** if any Codex model has at least one choice.
 **Remove** stays available for a worker with its own profile.
 With **Now**, **Save** closes the window at once, and the row shows **Moving** with no buttons.
-The server answers `202` and does the move on its own thread (`profile_move_runs.py`).
+The server answers `200` and does the move on its own thread (`profile_move_runs.py`).
+The browser keeps the press and repeats it until the server answers. A repeat of the same press gives the first move, also after its end.
 `?view=move-data` gives the last move of each row in `moves`, so a reload shows the same state.
 A second press for a row starts no second move.
 During a move the page refreshes every `accounts_move_refresh_seconds`.
@@ -1928,12 +1953,20 @@ For **Remove**, the words are **Removing** and **Not removed:**. Click the reaso
 The text goes away when a different move changes the row.
 A move of all test workers shows these words beside the **Next** button of the workers.
 The row shows **Pending** while the controller has no final result.
-If the page got no answer, the next read of the moves shows if the server has the request.
+During this time the row shows **Moving**. A server that stops answers 503, and the next server gets the request.
 The server sends a fault to the `save-faults` duty only for an error that is not a refusal. A good move closes the fault.
 The page service does not restart for new code while a move runs. A stop of the service ends the move.
 The row then shows **Pending** if the controller has the request, or the old values.
 A scheduled save closes the window at once, and the row shows **Saving**.
-If the save fails, the row shows **Not saved:** and the reason. Click it to open the window with the saved choices.
+The browser keeps the save and repeats it until the server answers. The row shows **Saving** during this time.
+The browser also keeps and repeats **Cancel move**, **Clear** in **Earlier moves**, and **Save** of a group's next move.
+It also keeps and repeats a **Now** move of a group, **Stop move**, **Move back** and **Move <unit> again**.
+If one of these actions or **Clear** of a group's next move fails, the 409 reply has `"fault": true`. The page then sends one report to the `save-faults` duty.
+A refusal has no `fault` and sends no report.
+For these actions, **Clear** and a group save, the server knows a repeat by its request ID. It keeps that mark for `save.result_keep_days` (30 days).
+A new Accounts page shows a save that still waits.
+If a different page gets the refusal, the next Accounts page shows it one time.
+If the server refuses the save, the row shows **Not moved:** and the reason. Click it to open the window with the saved choices.
 Select **Remove** to restore the role default.
 A later group move replaces the account pin.
 A role default change keeps each member’s own profile.
@@ -2026,8 +2059,10 @@ For other failures it saves a plain `moved` result with the recorded duration.
 The progress record keeps the diagnostic for the move.
 The server logs one diagnostic line to stderr when it refuses a retry or fails to start it.
 The browser accepts a retry only when the HTTP response succeeds and its state is `saved`.
-A malformed retry or any other response shows `The retry did not start. Try again.`
-A second retry starts another hand move.
+A malformed retry or any other refusal shows `The retry did not start. Try again.`
+If the server stopped during the retry, the page shows the reason of the 409 reply.
+The browser repeats a retry with the same request ID after a lost reply. The server starts one hand move for it.
+A second press starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
 The server keeps the last good page, its completion time, its render times, and its data revision under one lock.
 The first request waits for a child process to render the page.
@@ -2267,6 +2302,7 @@ The Moves card shows the console origin and reports a refusal if another move is
 When a short task such as the quota check holds the claim, the card shows **Waits for the quota check to end.** until the move starts.
 The **now** choice leaves the next-move log unchanged.
 A failure shows a short message in the dialog and keeps the edits.
+A lost reply is not a failure. The browser repeats the request until the server answers.
 Success closes the dialog and refreshes the board.
 The percent choice sends `group`, `to`, `percent`, and `measure`.
 The reset choice sends `group`, `to`, and `reset`, an ISO 8601 time. Clear sends `group` and `clear`.
@@ -6065,7 +6101,13 @@ Confirmation ends on success or a 404 with a hold outcome.
 The outer window receives the first failure time and any `console_down` code in the `console-save-failed` event.
 
 Settings, Alerts and Accounts settings use zero delay. The time zone and Undo time keep their own Undo controls.
-Account moves, move retries and login reads keep their own commands.
+On the Accounts page, **Save** of a group's next move and **Clear** of ended moves also use zero delay.
+A **Now** move of a group, **Stop move**, **Move back** and a move retry also use zero delay. The server does each of them one time.
+A repeat of an action that still runs gets a 202 reply with `X-Send-Hold: held`. The page then reads the result of the first run.
+A failure of these four actions is final. The server answers 409 with the reason and does not try again.
+These four actions have no place in the order of the group's saves, so a long **Stop move** delays no other save.
+Each attempt of **Stop move** has the time limit in `data-stop-timeout-seconds`.
+**Now** moves in the profile window and login reads keep their own commands.
 Pause and Resume use zero delay after the operator check. The page reads progress from the pending hold.
 Recovery checks the affected staff tree before it starts the command again.
 A List stop does not delay these settings or commands.
@@ -6548,13 +6590,18 @@ If that holder is the failed recipient or is absent, the time limit starts again
 Each open save uses the same time limit, which starts when the server stores the save.
 Saves that must keep their order give one alert, for the oldest open save.
 A save that waited behind another starts its time limit when it becomes the oldest.
+The limit is `save.failed_alert_minutes` (5 minutes) when the server fails to apply the save.
+It starts at the first failed try. A reply that only waits for a delivery ends it.
+That alert names the item with its title, the button and the count of the later saves that wait behind the save.
+Each save gives one alert, so the later limit gives no second alert.
 The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
 Kill and settings are such saves.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.
-An open save gets no added write before its alert. The end of a List stop starts a new hour for it.
+An open save gets no added write before its alert, except the time of its first failed try.
+A restart keeps that time. The end of a List stop starts each limit again.
 The hold keeps the alert key across a restart. The server continues to retry the save.
 
 `scripts/review_links/save_receipts.check(path, headers, body, request_id)` reads the stored request and the published records.
@@ -6651,6 +6698,13 @@ The check sends no message.
 | Accounts, credit use | The account configuration lists the accounts that can use credits. | None |
 | Accounts, max context | The model registry stores the window for the role. | Return any publication warning for that window. |
 | Accounts, clear quota | The quota file stores the account, level and reset time. | None |
+| Accounts, set a group's next move | None. A second run writes the same first entry. | Run the action again. |
+| Accounts, clear a group's next move | None. A second run removes a later entry. | Answer 409 with the reason. Do not run the action again. |
+| Accounts, move a group now | None. A second run starts another move. | Answer 409 with the reason. Do not run the action again. |
+| Accounts, stop a group's move | None. A second run can stop a later move. | Answer 409 with the reason. Do not run the action again. |
+| Accounts, move back | None. A second run starts another move. | Answer 409 with the reason. Do not run the action again. |
+| Accounts, retry a failed move | None. A second run starts another move. | Answer 409 with the reason. Do not run the action again. |
+| Accounts, clear ended moves | None. A second run clears the moves that are still in the history. | Run the action again. |
 | Org chart, Pause | The staff records show the pause state of each member. | Check the workers and finish any missing stops. |
 | Org chart, Resume | The staff records show which members can run. | Finish an incomplete resume. |
 | Tune, `Settings` | The live setting stores the value. | None |
@@ -6661,3 +6715,56 @@ A later change can remove that evidence.
 The first Start write has the same limit until the feedback write.
 The check cannot reconstruct an expired receipt or the original page detail.
 A recovered List reply can set `detail_unavailable` so the page can read the item again.
+
+## Console outage page and alert
+
+### Health check
+
+The browser and the watch use `GET /console/health` without a token.
+The server replaces `.review-link-holds/health` and syncs the file and its folder.
+It returns HTTP 200 with `{"ok": true}` on success.
+If the write or sync fails, it returns HTTP 503 with `{"code": "console_down"}`.
+The check runs independently of page builds, saves and List stops.
+
+### Outage page
+
+A tab that already has the console can show the outage page without the server.
+A new tab shows the browser error page if it cannot reach the server.
+A slow page request starts a health check.
+A pending save or a List stop alone does not show the outage page.
+
+The browser counts consecutive health failures from the first refused connection, broken connection or `console_down` reply.
+For a connected request without an answer, the browser waits `console_down.no_answer_seconds` (60 seconds) before it starts the count.
+It keeps that request open and starts another check.
+After `console_down.after_seconds` (10 seconds) of failures, the outage page covers the console.
+Any HTTP 200 health reply clears the count, even if it arrives late.
+A slow server or a short restart can thus finish without an outage page.
+
+The page shows the outage time and tells the user that builds repairs the console.
+It adds `console_down.ask_minutes` (15 minutes) to the outage time to show when to ask builds in Herdr.
+If the browser has a stored press, the page shows its button, item, time and whether it includes words.
+The browser checks health every `frame_retry_seconds` (2 seconds) during the outage.
+After HTTP 200, it sends the stored entries and restores the page with its boxes and scroll position.
+
+### Outage alert
+
+Every 15 seconds, the notifier starts `console_watch.py` on the console machine if the previous watch has stopped.
+The watch allows two seconds to connect.
+It requests `/console/health` and waits up to `console_down.no_answer_seconds` (60 seconds) for an answer.
+If the read times out, the watch sends the alert immediately. The outage starts when the read starts.
+HTTP 200 clears the outage without a message, even after a slow answer.
+HTTP 404 also clears it because an older server has no health check.
+HTTP 503 with `code=console_down` means that the disk refuses writes.
+The watch treats other failures as no answer.
+
+The watch saves the first failure time and delivery state in `$XDG_RUNTIME_DIR/alerts/console-down`.
+The user runtime folder uses memory so a full disk does not block the watch.
+The default runtime folder is `/run/user/<uid>`.
+For refused or broken connections and disk errors, the watch waits `console_down.alert_after_seconds` (30 seconds) from the first failure.
+Alert 81 sends one urgent message to the holder of the duty in `console_down.alert_recipient` (`build-queue-alerts`, held by builds).
+The message gives the first failure time in the user zone, the cause and the state of the console service.
+The watch retries on each tick until the sender delivers or keeps the message.
+Each outage has one message key, so the sender accepts its alert one time.
+The Alerts page switch controls this alert.
+If the watch cannot save the first failure time, it prints the error and sends the alert immediately, one time each UTC day.
+If it cannot save the receipt, it prints the error. The message key prevents a second copy.

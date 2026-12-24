@@ -52,6 +52,7 @@ from scripts.production.issues import Issue
 from scripts.production import new_item_answer, update_registration
 from scripts.production import unrouted_alert, change_routing, delivery_state, duty_alert, next_item, showrunners, staff
 from scripts.production.development_roles import base_kind, is_test_kind
+from scripts.production.unrouted_alert import retry_saved_words as retry_saved_words
 from scripts.production.delivery_state import (
     NoSavedListKeeper, NoQuestionSendOwner, NoQuestionSendReceipt, QuestionAttempt, QuestionAttemptMissing,
     QuestionSendOwner, QuestionSendReceipt, QuestionSendState, QuestionSource,
@@ -2899,7 +2900,7 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
         members = staff.authority_snapshot()
     owner = page_frame.console_owner(members, identity)
     evidence = unrouted_alert.timer_round.get()
-    if (evidence and purpose == "console words" and not _retry_words.get()
+    if (evidence and purpose == "console words" and not unrouted_alert.retry_requested()
             and isinstance(owner, staff.LegacyOwner)):
         wait = evidence.waiting(key, owner.row, message)
         if wait and unrouted_alert.status_unchanged(identity, wait.reason):
@@ -2941,26 +2942,10 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
     return DeliveryUnconfirmed(needs_staff_receipt=True, held=True)
 
 
-_retry_words = ContextVar("retry_words", default=False)
-
-
-def retry_requested() -> bool:
-    return _retry_words.get()
-
-
-@contextmanager
-def retry_saved_words() -> Generator[None]:
-    token = _retry_words.set(True)
-    try:
-        yield
-    finally:
-        _retry_words.reset(token)
-
-
 def review_send_options(key: str, recipient_key: str, *, urgent: bool = False) -> tuple[str, ...]:
     """Use the saved attempt and staff ID for every copy of this send."""
     return ("--review-delivery", "--key", key, "--recipient-key", recipient_key,
-            "--repeat-minutes", "52560000", *(("--retry-words",) if _retry_words.get() else ()),
+            "--repeat-minutes", "52560000", *(("--retry-words",) if unrouted_alert.retry_requested() else ()),
             *(("--urgent",) if urgent else ()))
 
 
@@ -5490,20 +5475,37 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
 
 
 def _forward_reply(machine: str, key: str, words: str, token: str) -> int:
+    """Send the reply to its machine. SSH to the Mac ends with 0 also after a refusal, so the machine prints the exit code."""
+    from scripts.mac_test import mac_transport
     from scripts.notify.review import review_timeout_seconds
     arguments = shlex.join(["answer-question", "--item=" + key, "--question=" + token, "--text=" + words])
     command = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/change_page.py" ' + arguments
-    result = subprocess.run(["ssh", "-o", "BatchMode=yes", machine, command], stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, timeout=30 + review_timeout_seconds(), check=False)
-    if result.stdout:
-        print(result.stdout, end="")
-    if result.stderr:
-        print(result.stderr, end="", file=sys.stderr)
-    return result.returncode
+    result = mac_transport.run_mac_command(
+        ["ssh", "-o", "BatchMode=yes", machine], command,
+        lambda argv: subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    timeout=30 + review_timeout_seconds(), check=False), final_marker=True)
+    print(result.stderr, end="", file=sys.stderr)
+    if isinstance(result, mac_transport.MacCommandUnconfirmed):
+        print(f"change page: {machine} gave no exit code. The result is not known. "
+              + "Read the item before you send the answer again.", file=sys.stderr)
+        return result.ssh_status or 1
+    print(result.output.removesuffix("\n"), end="")
+    return result.status
+
+
+def main(arguments: list[str]) -> int:
+    """Run on natedev. A New item that the Mac sent keeps its reply there, and the console link needs no record."""
+    if arguments[:1] == ["answer-question"]:
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        _ = parser.add_argument("--item", default="")
+        options, _ = parser.parse_known_args(arguments[1:])
+        if cast(str, options.item).startswith(new_item_dialog.KEY_PREFIX):
+            return _local_main(arguments)
+    return staff.record_command(__file__, arguments, _local_main) if arguments else _local_main(arguments)
 
 
 @admitted
-def main(arguments: list[str]) -> int:
+def _local_main(arguments: list[str]) -> int:
     if arguments and arguments[0] == "answer-question":
         parser = argparse.ArgumentParser(description="Answer an Ask question action on a Review item.")
         _ = parser.add_argument("--item", default="")

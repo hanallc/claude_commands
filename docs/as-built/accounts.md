@@ -21,7 +21,7 @@ This document describes the implementation and its constraints.
 | `scripts/accounts/login_sittings.py` | Scheduled and safety reminders from stored Claude login end dates. |
 | `scripts/accounts/refusals.py` | Provider refusals and the freshness of usage readings. |
 | `scripts/accounts/moves.py` | Move outcomes, waits, assignment routing, and replay evidence. |
-| `scripts/accounts/unit_watchdog.py` | Recovery on the units group account from fresh session liveness. |
+| `scripts/accounts/unit_watchdog.py` | Recovery on the configured account of the unit's program, Claude or Codex, from fresh session liveness. |
 | `scripts/accounts/outage_alerts.py` | Durable alert claims for retained record-driven restart paths. |
 | `scripts/whoami/agent_accounts.py` | Account identity, Codex homes, worker selection, and credit policy. |
 | `scripts/whoami/note_file.py` | Numbered account notes and the shared notes-folder resolver. |
@@ -355,6 +355,16 @@ A new worker, unit, or child showrunner uses its parent's kind to select the liv
 `accounts.py test-accounts submit` saves the test route. It refuses a Claude account that a live group uses, and an account of a live member pin.
 The Codex test account can be the account of the live workers.
 A saved unit launch checks the unit's kind, or its parent's kind before admission.
+A repeat of an interrupted start of a live unit or showrunner never refuses because a role or an account setting changed.
+If the start has a conversation or a process, the repeat continues it with the saved program, model and account.
+This repeat needs no `--resume`. It also accepts `--resume` with the conversation of that start.
+A Claude pane receives the saved model and account in a temporary file. The file ends with that start.
+If the start has no conversation and no process, the repeat drops it, prints one line, and uses the current role and account.
+The search for a conversation reads the folder of each Claude account.
+The repeat closes the pane of a dropped Codex start only if the pane has the saved terminal. Otherwise, it prints the pane and leaves it open.
+A new start also takes the staff row of a stopped Claude start that made no conversation.
+An unknown process read refuses, because a second copy of a conversation can start.
+A test member keeps the strict check of its saved profile and account.
 Explicit account or directory arguments must agree with that selection.
 A checked unit recovery can use its source account when the selected destination cannot launch.
 The recovery records that fallback reason.
@@ -1294,8 +1304,8 @@ The busy, idle, and total columns show counts for each role.
 A warning icon after the total names the paused and exited sessions of the role.
 The code mode column follows total.
 It counts live local sessions in Code Mode for each role and for all roles in the total row.
-`scripts/agents/code_mode.py` uses `resume_mode()` to read the staff setting, launch environment, or transcript.
-The page gives the reader the live process environment when available.
+The count shows the real mode of each conversation: `code_mode.live_mode()` reads the environment of its live process, or its launch record when that read fails.
+The staff mark and the role setting give the mode of the next start, so they add no session to the count.
 Focus or hover on a nonzero count to see the names in the same tooltip style as the warning icon.
 `StatusRow.named_sessions_by_role` gives the name, activity, and code mode status of each local session of a role.
 It is filled only for local sessions, and only when the read uses `include_models=True`.
@@ -1900,7 +1910,18 @@ The preview binds the member IDs, registry revision, and destination.
 Accounts stores the original request and result in `profile-move-requests` beside the move journal.
 A second listener can read the publication record to recover the request.
 The `profile_publication.peer_timeout_seconds` setting limits that read to five seconds by default.
-If the server does not answer a scheduled save, the row shows **Not saved:** and **Save** sends the choices again.
+If the server does not answer a scheduled save, the row keeps **Saving** and the browser repeats the same request.
+A repeat of a saved request changes nothing. If the server refuses the save, the row shows **Not moved:** and the reason.
+A new Accounts page shows a save that still waits.
+If a different page gets the refusal, the next Accounts page shows it one time.
+The browser also keeps and repeats **Cancel move**, **Clear** in **Earlier moves**, and **Save** of a group's next move.
+It also keeps and repeats a **Now** move of a group, **Stop move**, **Move back** and **Move <unit> again**.
+It also keeps and repeats a **Now** move from the profile window of a role or member.
+The server does each action of a group or a move one time. If the server stops during the action, it does not run the action again.
+It answers 409, and the page shows **The console did not finish this action. Read the page, then try again if it is necessary.**
+If one of these actions or **Clear** of a group's next move fails, the 409 reply has `"fault": true`. The page then sends one report to the `save-faults` duty.
+A refusal, such as no capacity or a move in progress, has no `fault` and sends no report.
+The server knows a repeat of these actions, **Clear** or a group save by its request ID. It keeps that mark for `save.result_keep_days` (30 days). A repeat of **Cancel move** changes nothing.
 Move results stay pending until the controller can verify the destination or record a final result.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.

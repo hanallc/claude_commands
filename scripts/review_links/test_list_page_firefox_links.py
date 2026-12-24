@@ -1964,8 +1964,6 @@ const settle=async (done,message)=>{
                 browser = self.firefox_view(f'http://127.0.0.1:{server.server_port}/proof', None, 1440, 900, complete)
                 self.assertEqual(browser.returncode, 0, browser.stderr)
                 self.assertEqual(results, [[]])
-                # A send thread is not a request thread, so the close does not wait for it.
-                self.assertTrue(server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
             finally:
                 complete.set()
                 server.shutdown()

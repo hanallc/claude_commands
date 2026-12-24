@@ -6982,22 +6982,6 @@ def confirm_scheduled(keeper: staff.StaffId, identity: str, caller: staff.StaffR
                                         model=list_settings.read_model(store.folder())))
 
 
-def _confirm_on_natedev(identity: str, run_key: str) -> int:
-    from scripts.lib import main_publish
-
-    caller = shlex.quote(staff.caller_identity())
-    args = shlex.join(["confirm", "--id", identity, "--run", run_key])
-    command = (f'CODEX_THREAD_ID= CLAUDE_CODE_SESSION_ID={caller} "$HOME/.claude/scripts/lib/py" '
-               f'"$HOME/.claude/scripts/production/the_list.py" {args}')
-    limit = main_publish.CommandTimeLimit(conf.read("live_settings").whole("natedev_forward_seconds"))
-    result = main_publish.ssh(command, ssh_program=os.environ.get("ZONE_SSH") or "ssh", host="natedev", time_limit=limit)
-    if isinstance(result, str):
-        raise ListError(f"natedev: {result}")
-    print(result.stdout, end="")
-    print(result.stderr, end="", file=sys.stderr)
-    return result.returncode
-
-
 def _scheduled_notice_key(identity: str, delivery: RunDelivery, notice: RunNotice) -> str:
     return f"list-run:{identity}:{delivery.key}:{notice.name.lower()}"
 
@@ -8322,8 +8306,8 @@ def deliver_start_notice(keeper: staff.StaffId, identity: str, notice: PageFeedb
             if owner:
                 result = _send_assignment_notice(owner, saved.words, once_key=saved.request)
             else:
-                from scripts.review_links import notice_alerts
-                result = (AssignmentDelivery.ACCEPTED if notice_alerts.former_owner_received(saved.request, recipient)
+                from scripts.review_links import former_owner
+                result = (AssignmentDelivery.ACCEPTED if former_owner.former_owner_received(saved.request, recipient)
                           else AssignmentFailure("the owner has no staff row"))
         except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
             result = AssignmentFailure(" ".join(str(error).splitlines()))
@@ -15095,6 +15079,12 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
+    if argv[:1] == ["fire-scheduled"]:
+        return _local_main(argv)
+    return staff.record_command(__file__, argv, _local_main)
+
+
+def _local_main(argv: list[str]) -> int:
     parser = _parser(os.path.basename(sys.argv[0]), argv)
     args = parser.parse_args(argv)
     if cast(str, args.command) == "fire-scheduled":
@@ -15128,8 +15118,6 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
         add_evidence = cast(str | None, getattr(args, "add_evidence", None))
         if name != "update":
             _check_cli_source_and_evidence(source, add_evidence)
-        if name == "confirm" and sys.platform == "darwin":
-            return _confirm_on_natedev(cast(str, args.id), cast(str, args.run))
         if name == "fire-scheduled":
             fire_scheduled(timedelta(seconds=cast(float, args.interval_seconds)))
             return 0

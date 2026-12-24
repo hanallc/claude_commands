@@ -12,7 +12,8 @@ from time import monotonic
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from functools import cached_property
@@ -23,7 +24,7 @@ from typing import Literal, NamedTuple, TypedDict, cast, override
 
 from scripts.lib.atomic_file import write_bytes_atomic
 
-from scripts.lib import conf as tunables
+from scripts.lib import conf as tunables, models_registry
 from scripts.lib.showrunner_state import Showrunner as Showrunner, state_root
 from scripts.message import session_send
 
@@ -276,6 +277,19 @@ class DiscoverSessions(NamedTuple):
 DISCOVER_SESSIONS = DiscoverSessions()
 
 
+def _codex_runner(owner: staff.StaffRow, timer: TimerRegistration, doc: str) -> Showrunner:
+    """Resolve a showrunner whose conversation is a Codex thread, which has no message socket."""
+    from scripts.herdr import herdr
+
+    observed = herdr.read_conversation(owner.current_session, "codex")
+    if isinstance(observed, herdr.UnknownConversation):
+        raise OSError(observed.reason)
+    if isinstance(observed, herdr.StoppedConversation):
+        return Showrunner(session="", socket="", name=timer.name, zone=timer.zone, doc=doc)
+    return Showrunner(session=owner.name, socket="", address=f"codex:{owner.current_session}",
+                      name=timer.name, zone=timer.zone, doc=doc)
+
+
 def _registered(timer: TimerRegistration, *,
                 known_sessions: Mapping[str, SessionRecord] | DiscoverSessions = DISCOVER_SESSIONS,
                 deadline: float = math.inf,
@@ -295,6 +309,8 @@ def _registered(timer: TimerRegistration, *,
             reach.family == "codex" or staff.worktree_host(reach.host) != staff.worktree_host(remote.local_machine())):
         return Showrunner(session="", socket="", address=address, name=timer.name, zone=timer.zone, doc=doc)
     current = owner.current_session
+    if models_registry.member_family(owner) == "codex":
+        return _codex_runner(owner, timer, doc)
     target = "session:" + current
     if isinstance(known_sessions, DiscoverSessions):
         socket = (socket_for(target, deadline=deadline) if math.isfinite(deadline)
@@ -309,6 +325,18 @@ def _registered(timer: TimerRegistration, *,
     if address or socket:
         result["address"] = address or target
     return result
+
+
+@contextmanager
+def _shared_codex_reads(owners: Iterable[staff.StaffRow]) -> Generator[None]:
+    """Read each process once for all showrunners on Codex."""
+    if not any(models_registry.member_family(owner) == "codex" for owner in owners):
+        yield
+        return
+    from scripts.herdr import herdr
+
+    with herdr.observation_snapshot():
+        yield
 
 
 def registered_showrunners(
@@ -332,16 +360,18 @@ def registered_showrunners(
         except (KeyError, ValueError, UnicodeError) as error:
             _report_source_failure(ShowrunnerLookupFailure(owner.name, str(error)))
     timers.sort(key=lambda timer: timer.name)
-    for index, timer in enumerate(timers):
-        try:
-            began = monotonic()
-            lookup_deadline = began + max(0.0, deadline - began) / (len(timers) - index + 1)
-            found.append(_registered(timer, known_sessions=known_sessions, deadline=lookup_deadline, membership=membership))
-        except (OSError, KeyError, ValueError, UnicodeError) as error:
-            failure = ShowrunnerLookupFailure(timer.name, str(error))
-            if isinstance(error, OSError):
-                failures.append(failure)
-            print(failure.diagnostic, file=sys.stderr)
+    with _shared_codex_reads(membership.find(kind=kind)):
+        for index, timer in enumerate(timers):
+            try:
+                began = monotonic()
+                lookup_deadline = began + max(0.0, deadline - began) / (len(timers) - index + 1)
+                found.append(_registered(timer, known_sessions=known_sessions, deadline=lookup_deadline,
+                                         membership=membership))
+            except (OSError, KeyError, ValueError, UnicodeError) as error:
+                failure = ShowrunnerLookupFailure(timer.name, str(error))
+                if isinstance(error, OSError):
+                    failures.append(failure)
+                print(failure.diagnostic, file=sys.stderr)
     return ShowrunnerDiscovery(found, tuple(failures))
 
 
@@ -442,6 +472,11 @@ def require_complete(runners: list[Showrunner]) -> list[Showrunner]:
     return runners
 
 
+def _complete_for(production_name: str, runners: list[Showrunner]) -> list[Showrunner]:
+    """Require a complete inventory only when the named showrunner is absent from it."""
+    return runners if any(runner["name"] == production_name for runner in runners) else require_complete(runners)
+
+
 def _current_runners(production_name: str, *, deadline: float = math.inf) -> ShowrunnerDiscovery:
     """Use the test timer only when no live showrunner owns the name."""
     record = staff.initial_snapshot()
@@ -460,13 +495,14 @@ def _current_runners(production_name: str, *, deadline: float = math.inf) -> Sho
 
 def current_name(production_name: str, *, discovery: ShowrunnerDiscovery | None = None) -> str:
     """Return the current session name or an empty string when the showrunner does not run."""
-    runners = discovery if discovery is not None else require_complete(_current_runners(production_name))
+    runners = discovery if discovery is not None else _complete_for(production_name, _current_runners(production_name))
     return next((runner["session"] for runner in runners if runner["name"] == production_name), "")
 
 
 def current_address(production_name: str, *, deadline: float = math.inf, discovery: ShowrunnerDiscovery | None = None) -> str:
     """Return the current message address or an empty string when the showrunner does not run."""
-    runners = discovery if discovery is not None else require_complete(_current_runners(production_name, deadline=deadline))
+    runners = (discovery if discovery is not None
+               else _complete_for(production_name, _current_runners(production_name, deadline=deadline)))
     return _address_in(production_name, runners)
 
 
@@ -479,7 +515,7 @@ def _address_in(production_name: str, runners: list[Showrunner]) -> str:
 
 def named(showrunner: str) -> Showrunner:
     """Find the registered showrunner by its staff name."""
-    runners = require_complete(registered_showrunners())
+    runners = _complete_for(showrunner, registered_showrunners())
     found = next((runner for runner in runners if runner["name"] == showrunner), None)
     if showrunner and found:
         return found
@@ -576,7 +612,8 @@ class NoticeBatch:
             return None
         try:
             if production_name not in self._addresses:
-                self._addresses[production_name] = _address_in(production_name, require_complete(self._runners))
+                self._addresses[production_name] = _address_in(
+                    production_name, _complete_for(production_name, self._runners))
             address = self._addresses[production_name]
             delivery = _deliver_to_address(address, production_name, key, text, sender=sender)
         except (OSError, subprocess.SubprocessError):

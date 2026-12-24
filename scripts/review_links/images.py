@@ -452,6 +452,18 @@ def _owner_reference(token: str, record: image_store.ImageRecord) -> str:
     return _owner_reference_signature(token, record["id"], reference) + "." + reference
 
 
+def sign_form_again(fields: Mapping[str, str], local: str, owner: Callable[[], str]) -> dict[str, str]:
+    """Sign a picture form of this machine for the owner machine. Give nothing for a wrong token."""
+    identity = fields["image"]
+    if not secrets.compare_digest(fields["token"].encode(), request_token(local, identity).encode()):
+        return {}
+    signed = {"token": request_token(owner(), identity)}
+    signature, _, reference = fields.get("owner_reference", "").partition(".")
+    if secrets.compare_digest(signature.encode(), _owner_reference_signature(local, identity, reference).encode()):
+        signed["owner_reference"] = _owner_reference_signature(owner(), identity, reference) + "." + reference
+    return signed
+
+
 def _read_owner_reference(token: str, identity: str, signed: str) -> image_store.ImageAnswers:
     signature, _, reference = signed.partition(".")
     if not secrets.compare_digest(signature.encode(), _owner_reference_signature(token, identity, reference).encode()):
@@ -2877,4 +2889,4 @@ def main(arguments: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], main))

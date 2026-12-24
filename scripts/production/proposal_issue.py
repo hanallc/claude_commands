@@ -1582,7 +1582,7 @@ def area_style(folder: Path, today: date, *, dry_run: bool) -> Iterator[Path]:
         yield path
 
 
-def _generated_span(text: str, path: Path) -> tuple[int, int]:
+def generated_span(text: str, path: Path) -> tuple[int, int]:
     start, end = text.find(GENERATED_START), text.find(GENERATED_END)
     if start < 0 or end < start:
         raise Refusal(f"{path}: missing generated decision body")
@@ -1591,7 +1591,7 @@ def _generated_span(text: str, path: Path) -> tuple[int, int]:
 
 def require_generated_body(path: Path) -> None:
     """Refuse a decision that a refresh cannot write."""
-    _ = _generated_span(read_proposal(path).value("body") if new_records.list_path(path) else read_issue(path), path)
+    _ = generated_span(read_proposal(path).value("body") if new_records.list_path(path) else read_issue(path), path)
 
 
 @admitted
@@ -1604,7 +1604,7 @@ def refresh_decision(path: Path, count: int, body: str, ranking: str, today: dat
         raise Refusal("refresh requires a nonnegative count")
     with issue_lock(path):
         text = read_issue(path)
-        start, end = _generated_span(text, path)
+        start, end = generated_span(text, path)
         head = text[:start]
         if isinstance(decision_answer(read_proposal(path)), UnansweredDecision):
             head = PROPOSED_RANKING.sub(lambda _: f"Proposed ranking: {ranking}", head, count=1)
@@ -1882,7 +1882,9 @@ def main(argv: list[str]) -> int:
     _ = creation.add_argument("--proposed-ranking", default="")
     _ = creation.add_argument("--rules", default="")
     _ = creation.add_argument("--initial-fields", default="{}")
-    _ = creation.add_argument("--body-file", type=Path, required=True)
+    text = creation.add_mutually_exclusive_group(required=True)
+    _ = text.add_argument("--body-file", type=Path)
+    _ = text.add_argument("--body", help=f"the text itself, because {staff.OWNER_MACHINE} cannot read a file of the Mac")
     _ = creation.add_argument("--filed-path-file", type=Path, help="write the actual proposal path to this file")
     _ = creation.add_argument("--report-after-style-update", action="store_true", help=argparse.SUPPRESS)
     _ = creation.add_argument("--template", type=Path, default=Path.home() / "rust/hanadocs/.claude/templates/issue.yaml")
@@ -1897,6 +1899,19 @@ def main(argv: list[str]) -> int:
     _ = answer.add_argument("--words", required=True)
     linking = verbs.add_parser("rules", help="set the rule links")
     _ = linking.add_argument("--rules", required=True)
+    refreshing = verbs.add_parser("refresh", help="set the generated text and the count of a decision")
+    _ = refreshing.add_argument("--count", type=int, required=True)
+    _ = refreshing.add_argument("--body", required=True)
+    _ = refreshing.add_argument("--proposed-ranking", required=True)
+    ruled = verbs.add_parser("approve-unanswered", help="approve a decision that has no answer yet")
+    _ = ruled.add_argument("--unit", required=True)
+    _ = ruled.add_argument("--by", required=True, choices=APPROVERS)
+    _ = ruled.add_argument("--approved-in", required=True)
+    filling = verbs.add_parser("fill-ranking", help="fill an empty proposed ranking")
+    _ = filling.add_argument("--proposed-ranking", required=True)
+    reporting = verbs.add_parser("list-report", help="confirm the List item of a decision")
+    _ = reporting.add_argument("--folder", type=Path, required=True)
+    _ = reporting.add_argument("--production", type=staff.StaffId)
     ranking = verbs.add_parser("urgency", help="set where it goes among the proposals waiting for the user")
     _ = ranking.add_argument("--level", required=True, choices=urgency.LEVELS)
     _ = ranking.add_argument("--due", default="", help="ISO date or time; only with soon")
@@ -1908,7 +1923,8 @@ def main(argv: list[str]) -> int:
     _ = stars.add_argument("--goal", required=True, help="e.g. '1 - Ship Hana'")
     for name in ("alignment", "impact", "urgency", "effort"):
         _ = stars.add_argument(f"--{name}", required=True, help="1 to 5")
-    for verb in (approving, unapproving, verbs.choices["start"], close, stars, linking, reopening, answer, ranking, important):
+    for verb in (approving, unapproving, verbs.choices["start"], close, stars, linking, reopening, answer, ranking, important,
+                 refreshing, ruled, filling, reporting):
         _ = verb.add_argument("issue", type=Path)
     args = parser.parse_args(argv)
     verb = cast(str, args.verb)
@@ -1942,12 +1958,13 @@ def main(argv: list[str]) -> int:
     try:
         if verb == "create":
             locations: list[Path] = []
+            body_file = cast(Path | None, args.body_file)
             report_timing = (DecisionReportTiming.AFTER_STYLE_UPDATE if cast(bool, args.report_after_style_update)
                              else DecisionReportTiming.ON_CREATION)
             created = create(path, cast(str, args.project), cast(str, args.short), cast(str, args.proposed_by),
                              cast(list[str], args.extra_tags), cast(str, args.rule), cast(str, args.crate),
                              cast(str, args.rule_blob), cast(int, args.count),
-                             cast(Path, args.body_file).read_text(), cast(Path, args.template), today,
+                             cast(str, args.body) if body_file is None else body_file.read_text(), cast(Path, args.template), today,
                              cast(str, args.proposed_ranking),
                              tuple(url for url in cast(str, args.rules).split(",") if url),
                              initial_fields=_initial_fields(cast(str, args.initial_fields)), filed_at=locations.append,
@@ -1958,6 +1975,17 @@ def main(argv: list[str]) -> int:
             return 0
         if verb == "reopen":
             changed = reopen(path, today)
+        elif verb == "refresh":
+            changed = refresh_decision(path, cast(int, args.count), cast(str, args.body), cast(str, args.proposed_ranking), today)
+        elif verb == "approve-unanswered":
+            changed = approve_unanswered(path, {"unit": cast(str, args.unit)}, cast(str, args.by),
+                                         cast(str, args.approved_in), today)
+        elif verb == "fill-ranking":
+            changed = ["the ranking"] if fill_ranking(path, cast(str, args.proposed_ranking)) else []
+        elif verb == "list-report":
+            ensure_decision_list_report(path, cast(Path, args.folder).expanduser(),
+                                        owner=cast(staff.StaffId | None, args.production))
+            changed = []
         elif verb == "approve":
             changed = approve(path, {"unit": cast(str, args.unit)},
                               cast(str, args.by), calling_showrunner(), today)
@@ -1985,4 +2013,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], main))

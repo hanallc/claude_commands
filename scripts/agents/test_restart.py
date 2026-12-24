@@ -55,7 +55,7 @@ from scripts.lib import conf, file_lock, limit_stops, models_registry, session_f
 from scripts.lib.socket_test_support import shared_socket_directory, short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
-from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
+from scripts.lib.test_models_registry import claude_catalog_environment, use_default_code_mode, write_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.production.staff_test_support import (
     LIVE_DIRECTOR_KINDS, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, isolated_unread_requests, write_staff_launch_accounts,
@@ -6036,6 +6036,25 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     family == "claude" and transcript_case is TranscriptAfterRestart.ASSISTANT)))
                 self.assertEqual(shutdown_record.read(), [])
 
+    def test_the_restart_check_finds_a_slash_command_in_its_saved_form(self) -> None:
+        launched_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        identity = fixture_runtime_id("slash-command-opening")
+        home = self.root / ".claude2"
+        opening = "/showrunner:produce production.md resume"
+        for saved, expected in (("production.md resume", restart.ResumeCheckState.RESUMED),
+                                ("other.md resume", restart.ResumeCheckState.NO_MESSAGE)):
+            with self.subTest(saved=saved):
+                rows = (("user", "<command-message>showrunner:produce</command-message>\n"
+                                 + "<command-name>/showrunner:produce</command-name>\n"
+                                 + f"<command-args>{saved}</command-args>"),
+                        ("assistant", "Resumed work"))
+                write_text_atomic(home / "projects/fixture" / f"{identity}.jsonl", "".join(
+                    json.dumps({"timestamp": (launched_at + timedelta(seconds=index)).isoformat(), "type": role,
+                                "message": {"role": role, "content": content}}) + "\n"
+                    for index, (role, content) in enumerate(rows, 1)))
+                reader = herdr.TranscriptCursor(herdr.SessionTranscript(home, identity), launched_at)
+                self.assertIs(restart.DirectorResumeCheck("alpha", opening, reader).progress(), expected)
+
     def test_restart_failure_keeps_only_the_failed_fixed_reference(self) -> None:
         identities = [str(row.id) for row in self.rows]
         shutdown_record.save(identities)
@@ -7063,7 +7082,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertEqual(shutdown_record.read(), [str(self.rows[0].id)])
 
     def test_restart_resumes_a_code_mode_unit_in_code_mode(self) -> None:
-        self.rows = (replace(self.rows[0], code_mode=staff.CodeMode()), *self.rows[1:])
+        use_default_code_mode()
+        self.rows = (self.rows[0], *(row for row in self.rows if row.kind == "producer"))
         record = staff.StaffSnapshot(self.rows)
         marked = self.rows[0]
         home = self.root / ".claude2"
@@ -7771,6 +7791,13 @@ class LiveProfileSwitchTests(RestartTestCase):
                 self.assertEqual(back.environment.get(code_mode.CODE_MODE_ENV), "1" if enabled else None)
                 self.assertEqual(back.arguments[back.arguments.index("--remote-control") + 1], row.name)
 
+    def test_a_new_claude_conversation_of_a_director_uses_the_setting_of_its_role(self) -> None:
+        members = (self.member("unit"), self.member("showrunner", "other"))
+        source = staff.NoCodeMode()
+        self.assertEqual([restart.destination_code_mode(row, source) for row in members], [source, source])
+        use_default_code_mode()
+        self.assertEqual([restart.destination_code_mode(row, source) for row in members], [staff.CodeMode()] * 2)
+
     def test_a_stopped_session_uses_its_saved_launch_for_code_mode(self) -> None:
         row = self.member("unit")
         for saved in ("1", ""):
@@ -7880,7 +7907,10 @@ class CodeModeTakeoverTests(RestartTestCase):
         transcript = self.transcript(row.current_session)
         transcript.parent.mkdir(parents=True)
         write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
-        return staff.set_code_mode(row.id)
+        use_default_code_mode()
+        saved = staff.by_id(row.id)
+        assert saved is not None
+        return saved
 
     def transcript(self, identity: str) -> Path:
         return self.account / "projects" / worktree_links.project_folder(self.folder) / f"{identity}.jsonl"

@@ -575,10 +575,11 @@ A forwarded variable can name a folder or a file outside the work folder. The Ma
 
 Linux cleanup reads the real UID from `/proc/<pid>/status` before it reads process ownership evidence.
 It excludes processes from other users.
-Cleanup excludes processes that started before the recorded run and ancestors of the checking process.
+Cleanup excludes ancestors of the checking process.
 It also excludes direct children of another user, except children of PID 1.
-Slot processes keep their user, but an orphan can acquire PID 1 as its parent.
-Other same-user processes with unreadable evidence keep the slot busy.
+Checkout processes keep their user, but an orphan can acquire PID 1 as its parent.
+The scan skips and counts a process that it has no permission to read.
+Other processes with an incomplete file inventory keep the checkout busy.
 
 A missing completion marker reports the runner exit status when available.
 It does not prove a link failure.
@@ -702,9 +703,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   Other missing completions report the runner's exit status and exit 75 after cleanup.
   `check_leftovers` uses the two selectors from `mirror_selector_script(scope)`.
   The claim watcher uses `ALL_MIRRORS` for the host activity check and the saved mirror for the read-only release check.
-  On Linux, `linux_runner.mirror_selector_script` runs `scripts.mac_test.slot_processes.print_slot_processes` from the remote `~/.claude` checkout.
-  If the checkout lacks that module, the check fails and the claim stays in place.
-  On the Mac, the command selector uses `pgrep` for mirror command paths.
+  The command selector uses `pgrep` for mirror command paths.
   The working-directory selector uses `lsof` and `awk`.
 
   Mac control scripts quote each mirror path component separately.
@@ -715,8 +714,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
   The stopped-work check includes processes with the exact start fence file open on descriptor 8 in the leftover count.
   The fence check supplies PIDs only to the count.
-  On the Mac, the mirror command and working-directory selectors supply PIDs only to the count.
-  On a Linux target, they also supply PIDs to TERM and KILL.
+  The mirror command and working-directory selectors supply PIDs only to the count.
   Release and the watcher keep the claim while the fence is held.
   They report each holder's PID and command.
   If the holder check gives no answer, they report that result.
@@ -1002,7 +1000,7 @@ The coordinator keeps the preclaim lease that excludes historical claim cleanup.
 `scripts/mac_test/offload_folder_record.py` holds the checkout and record paths, checks clearance, clears the record, and retires the dispatch fence.
 The holder imports `offload.py` only to recover a busy checkout.
 The Mac selector in `offload_folder_record.py` checks commands and open files.
-The Linux selector uses `scripts/mac_test/slot_processes.py` for the same check.
+The Linux selector uses `scripts/mac_test/checkout_processes.py` to check working folders and open files.
 
 No run copies source to the historical mirrors below `mirror_root`.
 Three of them still have a registration on natedev: `cargo-liner`, `hana`, and `.claude`.
