@@ -6048,7 +6048,8 @@ addEventListener('DOMContentLoaded', async () => {
 
         stalls: list[str] = []
 
-        def capture_in_active_browser(command: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def capture_in_active_browser(command: Sequence[str], *, timeout: float,
+                                      pass_fds: Sequence[int]) -> subprocess.CompletedProcess[str]:
             # Chrome keeps the page active in screenshot mode. Firefox does not.
             profile = command[command.index("--profile") + 1]
             size = command[command.index("--window-size") + 1]
@@ -6061,7 +6062,7 @@ addEventListener('DOMContentLoaded', async () => {
                         ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
                          "--no-first-run", f"--user-data-dir={profile}", f"--window-size={size}",
                          f"--screenshot={output}", command[-1]],
-                        timeout=timeout, env=environment,
+                        timeout=timeout, env=environment, pass_fds=pass_fds,
                     )
             except subprocess.TimeoutExpired:
                 stalls.append(browser_stall_text("Chrome --screenshot did not finish", "--screenshot",
