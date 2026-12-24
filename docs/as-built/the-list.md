@@ -144,7 +144,8 @@ After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
 Each new item of a caller has its own `add` draft, and the title identifies it.
 An `add` with another title can be an edit or a different item. It gets no model review when it shares one text of a refused draft, or its owner, unit, type, requester and related items.
-That `add` takes only the shared texts and settings from the draft. The refusal of the first item stays, so its corrected `add` passes.
+That `add` takes the shared texts and all settings from the draft. The refusal of the first item stays with the texts that remain.
+The corrected `add` of the first item passes when it keeps its title or another remaining text. If it keeps none of them, the model can refuse it again.
 A successful `add` clears all refusals of the draft with its title.
 The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.

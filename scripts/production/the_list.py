@@ -14141,12 +14141,23 @@ def _cli_review_texts(changes: ItemChanges, add_evidence: str) -> list[tuple[str
     return fields
 
 
+_SETTINGS_MARK = "settings:"
+
+
+def _draft_marks(record: Path) -> set[str]:
+    """Read the marks of a draft. A parallel call can remove the file, so a missing file has no marks."""
+    with suppress(FileNotFoundError):
+        return set(record.read_text(encoding="utf-8").split())
+    return set()
+
+
 @dataclass(frozen=True)
 class NewItemDraft:
     """The refusal draft of one new item, and the file that lets the next call of its caller find it.
 
     The title tells one item from another. A call with another title can be an edit of a refused item or a
-    different item. It uses the earlier refusal, but it takes only the marks that it shares (List 2237).
+    different item. It uses the earlier refusal and takes the shared texts and the settings from that draft.
+    After this, only the texts that stay can find the earlier draft (List 2237).
     """
     key: review.QuestionKey
     record: Path
@@ -14158,29 +14169,40 @@ class NewItemDraft:
     def keep(self) -> None:
         """Keep the draft after a refusal, so that the edited call uses its one refusal."""
         try:
-            if self.refused_record != self.record:
-                console_text.keep_refusal(console_text.draft_field_key(self.key, "title"))
-                self._take_shared_marks()
-            kept = set(self.record.read_text(encoding="utf-8").split()) if self.record.is_file() else set[str]()
-            self.record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
+            with self._locked():
+                kept = _draft_marks(self.record)
+                write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
+                if self.refused_record != self.record:
+                    console_text.keep_refusal(console_text.draft_field_key(self.key, "title"))
+                    self._take_marks()
         except OSError as error:
             print(f"Could not keep the List add draft. {error}", file=sys.stderr)
 
     def forget(self, review_keys: list[review.QuestionKey]) -> None:
         """Clear the refusal of this item after its save. The refusal of an item with another title stays."""
-        if self.refused_record != self.record:
-            with suppress(OSError):
-                self._take_shared_marks()
-            return
-        for key in review_keys:
-            console_text.clear_refusal(key)
-        with suppress(OSError):
+        with suppress(OSError), self._locked():
+            if self.refused_record != self.record:
+                self._take_marks()
+                return
+            for key in review_keys:
+                console_text.clear_refusal(key)
             self.record.unlink(missing_ok=True)
 
-    def _take_shared_marks(self) -> None:
-        left = set(self.refused_record.read_text(encoding="utf-8").split()) - self.marks
-        write_text_atomic(self.refused_record, "\n".join(sorted(left)) + "\n", new_file_mode=0o600)
+    def _locked(self) -> AbstractContextManager[LockResult]:
+        """Lock all drafts of the caller while one call reads and writes them."""
+        folder = self.record.parent
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return exclusive(folder.with_suffix(".lock"))
+
+    def _take_marks(self) -> None:
+        """Take the shared texts and all settings from the earlier draft. Remove that draft when no text stays."""
+        left = {mark for mark in _draft_marks(self.refused_record) - self.marks if not mark.startswith(_SETTINGS_MARK)}
+        if left:
+            write_text_atomic(self.refused_record, "\n".join(sorted(left)) + "\n", new_file_mode=0o600)
+            return
+        for key in console_text.draft_field_refusals(self.refused_key):
+            console_text.clear_refusal(key)
+        self.refused_record.unlink(missing_ok=True)
 
 
 def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange.Nate, changes: ItemChanges,
@@ -14192,7 +14214,7 @@ def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange
     from scripts.notify import review
 
     settings = tuple(str(changes.get(name, "")) for name in ("owner", "unit", "item_type", "requested_by", "related_to"))
-    settings_mark = review.question_part_digest(("settings", *settings))
+    settings_mark = _SETTINGS_MARK + review.question_part_digest(("settings", *settings))
     texts = {field[0]: review.question_part_digest(field) for field in _cli_review_texts(changes, add_evidence) if field[1].strip()}
     marks = frozenset({settings_mark, *texts.values()})
     folder = review.state_path() / "console-refusals" / "new-items" / review.question_part_digest(("list-field", keeper, caller))
@@ -14201,7 +14223,7 @@ def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange
         return console_text.draft_key("list-field", keeper, "new", caller, record.name)
 
     saved: list[tuple[Path, set[str]]] = []
-    for path in sorted(folder.glob("*")):
+    for path in sorted(folder.glob("[!.]*")):
         with suppress(OSError):
             saved.append((path, set(path.read_text(encoding="utf-8").split())))
     title, status = ({digest for name, digest in texts.items() if name == field} for field in ("title", "latest_status"))
