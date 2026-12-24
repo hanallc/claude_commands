@@ -3790,12 +3790,14 @@ class AccountsTests(unittest.TestCase):
     def test_a_helper_session_keeps_the_folder_of_its_caller(self) -> None:
         self.login_directory("claude2", "main@example.invalid")
         program = str(self.home / ".local/bin/claude")
-        with (session_folder.helper_launch(os.environ) as helper, patch.dict(os.environ, helper, clear=True),
+        with (session_folder.helper_launch(os.environ) as helper,
+              patch.dict(os.environ, {**helper, "CLAUDE_CODE_TMPDIR": helper["TMPDIR"]}, clear=True),
               patch.object(session_folder, "prepare_launch") as claim, patch.object(os, "execvpe") as launch):
             self.assertEqual(self.run_cli("exec", "--probe", "claude2", "-p", "hello"), (0, "", ""))
         claim.assert_not_called()
         self.assertEqual(launch.call_args.args[:2], (program, [program, "-p", "hello"]))
-        self.assertEqual(cast(dict[str, str], launch.call_args.args[2])["TMPDIR"], helper["TMPDIR"])
+        environment = cast(dict[str, str], launch.call_args.args[2])
+        self.assertEqual((environment["TMPDIR"], environment["CLAUDE_CODE_TMPDIR"]), (helper["TMPDIR"], helper["TMPDIR"]))
 
     def test_program_resolver_rejects_missing_and_non_executable_installs(self) -> None:
         program = self.home / ".local/bin/claude"
@@ -9075,6 +9077,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             timeout=120, capture_output=True)
         environment = cast(dict[str, str], probe.call_args.kwargs["env"])
         self.assertEqual(environment[session_folder.HELPER_ENV], "1")
+        self.assertEqual(environment["CLAUDE_CODE_TMPDIR"], environment["TMPDIR"])
         self.assertFalse(Path(environment["TMPDIR"]).exists())
         self.live_reads.assert_called_once_with(accounts.account_dir("claude2"))
         self.assertEqual(usage_store.latest_read_outcome(usage_store.load()["idle@example.invalid"]),
