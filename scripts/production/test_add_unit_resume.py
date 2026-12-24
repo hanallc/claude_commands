@@ -93,21 +93,29 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
         self.assertEqual(self.git("ls-files", ".unit.toml", cwd=worktree), "")
 
-    def test_a_demoted_conversation_starts_with_the_code_mode_setting_of_a_unit(self) -> None:
+    def check_kept_conversation_mode(self, mode: staff.CodeMode | staff.NoCodeMode) -> None:
         _ = write_registry(self.agent_config, replace_sections=("code_mode",), update=True)
         worktree = self.unit_tree("alpha")
         _ = self.git("worktree", "add", str(worktree), "-b", "alpha-worktree")
         row = unit_membership("build-followups", "alpha")
         row = staff.set_worktree(row.id, staff.PresentWorktree("natedev", worktree), expected=row.worktree)
         source = Path(self.env["HOME"]) / ".claude5/projects/prior" / f"{row.current_session}.jsonl"
-        write_text_atomic(source, json.dumps({"type": "assistant", "message": {"model": "opus"}}) + "\n")
+        write_text_atomic(source, json.dumps({"type": "assistant", "message": {"model": "opus"}}) + "\n"
+                          + json.dumps({"type": "repl-mode", "replMode": isinstance(mode, staff.CodeMode)}) + "\n")
         _ = self.successful("alpha", "--resume", row.current_session, "--cwd", str(worktree))
         arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
-        self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        self.assertEqual(self.pane_environment().get("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"),
+                         "1" if isinstance(mode, staff.CodeMode) else None)
         saved = staff.by_id(row.id)
         assert saved is not None
-        self.assertEqual(saved.code_mode, staff.CodeMode())
+        self.assertEqual(saved.code_mode, mode)
+
+    def test_a_kept_ordinary_conversation_starts_without_code_mode(self) -> None:
+        self.check_kept_conversation_mode(staff.NoCodeMode())
+
+    def test_a_kept_code_mode_conversation_starts_in_code_mode(self) -> None:
+        self.check_kept_conversation_mode(staff.CodeMode())
 
     def test_unreadable_staff_refuses_resume_before_closing_its_stopped_pane(self) -> None:
         prior = self.root / "prior-session"
@@ -302,20 +310,29 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(self.staff.staff_state(), before)
         self.assertEqual(trace, ["stop", "launch"])
 
-    def test_cast_starts_the_conversation_with_the_code_mode_setting_of_its_new_role(self) -> None:
+    def check_cast_mode(self, mode: staff.CodeMode | staff.NoCodeMode) -> None:
         _ = self.prepare_cast()
         _ = write_registry(self.agent_config, replace_sections=("code_mode",), update=True)
         folder = self.plan.parent
         identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
+        write_text_atomic(Path(self.env["HOME"]) / ".claude/projects/prior" / f"{identity}.jsonl",
+                          json.dumps({"type": "repl-mode", "replMode": isinstance(mode, staff.CodeMode)}) + "\n")
         self.prepare_herdr_launch("alpha", "--attach", identity, "--cwd", str(folder))
         result = self.cast_unit(folder=folder)
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("--resume") + 1], identity)
-        self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        self.assertEqual(self.pane_environment().get("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"),
+                         "1" if isinstance(mode, staff.CodeMode) else None)
         row = staff.initial_snapshot().by_current_session(identity)
         assert row is not None
-        self.assertEqual(row.code_mode, staff.CodeMode())
+        self.assertEqual(row.code_mode, mode)
+
+    def test_cast_keeps_an_ordinary_conversation_without_code_mode(self) -> None:
+        self.check_cast_mode(staff.NoCodeMode())
+
+    def test_cast_keeps_a_code_mode_conversation_in_code_mode(self) -> None:
+        self.check_cast_mode(staff.CodeMode())
 
     def test_cast_closes_the_source_pane_after_the_unit_opens_in_another_pane(self) -> None:
         _ = self.prepare_cast()

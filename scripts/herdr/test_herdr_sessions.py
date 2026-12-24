@@ -1130,6 +1130,17 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertEqual(start, ["--model", "opus", "--effort", "xhigh", "--resume",
                                  unit.current_session, "-n", "resume-window"])
 
+    def test_resume_without_a_readable_transcript_claims_no_code_mode(self) -> None:
+        unit = unit_membership("sdlc", "resume-window")
+        use_default_code_mode()
+        self.destination()
+        code, errors = self.call("resume", "resume-window", "--session-id", unit.current_session, "--cwd", str(self.root))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(errors, f"anomaly: {unit.current_session}: Code Mode transcript: no transcript\n")
+        start, = self.agent_starts()
+        self.assertEqual(start[-4:], ["--resume", unit.current_session, "-n", "resume-window"])
+        self.assertFalse(any("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1" in command for command in self.commands()))
+
     def test_resume_keeps_a_claude_conversation_when_the_role_uses_codex(self) -> None:
         unit = unit_membership("sdlc", "resume-family")
         registry = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {"roles": {"unit": "codex:gpt-test:high"}})

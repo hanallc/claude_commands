@@ -30,6 +30,7 @@ The resolver checks the named row, then the role default.
 `[code_mode]` has one row for `unit` and one row for `showrunner`, with the value `true` or `false`.
 Code Mode is the default: a missing row gives Code Mode, and only `false` turns it off.
 `code_mode.role_setting()` reads it at each new start, restart, resume and account move of a unit or showrunner on Claude.
+A cast, a promote and a demote keep the mode of their conversation.
 For a worker, it checks the staff ID, the kind, then the worker default.
 The worker kinds are implement, test, fix, and review.
 With no tier row, Codex uses its native setting.

@@ -168,6 +168,14 @@ class CodeModeTests(unittest.TestCase):
         self.assertIsInstance(code_mode.resume_mode(row, self.session, {code_mode.CODE_MODE_ENV: "0"}),
                               staff.CodeMode)
 
+    def test_the_setting_of_the_role_never_changes_the_mode_of_a_kept_conversation(self) -> None:
+        self.write_transcript({"type": "repl-mode", "replMode": False})
+        row = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "fixture", staff.STAFF_ROOT,
+                             current_session=staff.StaffId(self.session), home=staff.SessionHome(self.home))
+        with patch.object(models_registry, "optional_launch_snapshot", return_value=self.configuration("")):
+            self.assertIsInstance(code_mode.role_mode(row), staff.CodeMode)
+            self.assertIsInstance(code_mode.resume_mode(row, self.session, {}), staff.NoCodeMode)
+
     def test_saved_code_mode_key_wins_over_the_transcript(self) -> None:
         for saved, enabled in (("1", False), ("0", True)):
             with self.subTest(saved=saved):

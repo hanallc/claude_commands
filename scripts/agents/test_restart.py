@@ -6036,6 +6036,25 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     family == "claude" and transcript_case is TranscriptAfterRestart.ASSISTANT)))
                 self.assertEqual(shutdown_record.read(), [])
 
+    def test_the_restart_check_finds_a_slash_command_in_its_saved_form(self) -> None:
+        launched_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        identity = fixture_runtime_id("slash-command-opening")
+        home = self.root / ".claude2"
+        opening = "/showrunner:produce production.md resume"
+        for saved, expected in (("production.md resume", restart.ResumeCheckState.RESUMED),
+                                ("other.md resume", restart.ResumeCheckState.NO_MESSAGE)):
+            with self.subTest(saved=saved):
+                rows = (("user", "<command-message>showrunner:produce</command-message>\n"
+                                 + "<command-name>/showrunner:produce</command-name>\n"
+                                 + f"<command-args>{saved}</command-args>"),
+                        ("assistant", "Resumed work"))
+                write_text_atomic(home / "projects/fixture" / f"{identity}.jsonl", "".join(
+                    json.dumps({"timestamp": (launched_at + timedelta(seconds=index)).isoformat(), "type": role,
+                                "message": {"role": role, "content": content}}) + "\n"
+                    for index, (role, content) in enumerate(rows, 1)))
+                reader = herdr.TranscriptCursor(herdr.SessionTranscript(home, identity), launched_at)
+                self.assertIs(restart.DirectorResumeCheck("alpha", opening, reader).progress(), expected)
+
     def test_restart_failure_keeps_only_the_failed_fixed_reference(self) -> None:
         identities = [str(row.id) for row in self.rows]
         shutdown_record.save(identities)

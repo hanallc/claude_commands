@@ -226,8 +226,12 @@ def _launch(verb: str, arguments: list[str]) -> int:
                     return 0
                 home = owner.home if isinstance(owner.home, staff.SessionHome) else staff.SessionHome(config_dir)
                 switch = code_mode.switch_for(owner, home)
+                if isinstance(switch, code_mode.ResumeConversation):
+                    mode = code_mode.resume_mode(owner, owner.current_session, {}, home.path)
                 environment = code_mode.launch_environment(mode, prepared.env)
-                prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {code_mode.CODE_MODE_ENV})
+                unset = prepared.unset_environment
+                prepared = replace(prepared, env=environment, unset_environment=unset - {code_mode.CODE_MODE_ENV}
+                                   if isinstance(mode, staff.CodeMode) else unset)
                 code_mode.ensure_launch(environment)
                 claude_arguments = code_mode.fresh_arguments(claude_arguments)
                 name = owner.name

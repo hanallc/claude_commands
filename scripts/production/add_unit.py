@@ -3322,9 +3322,10 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                 if isinstance(configuration, models_registry.FreshLaunchConfiguration):
                     configuration = models_registry.optional_launch_snapshot()
                     ready = ready._replace(director=ready.director._replace(configuration=configuration))
-                # A kept conversation gets the setting of the role, and a wrong row never stops its start.
+                # A kept conversation keeps its mode. It changes at its next restart or account move.
                 request = replace(request, code_mode=code_mode.start_mode("unit", configuration)
-                                  if isinstance(request.session, NewSession) else code_mode.role_setting("unit", configuration))
+                                  if isinstance(request.session, NewSession)
+                                  else code_mode.resume_mode(None, request.session.session_id, {}))
                 ready = ready._replace(launch=request)
             pending = _pending_launch(request)
             if isinstance(pending, DeadPendingOpening):

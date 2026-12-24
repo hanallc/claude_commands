@@ -600,8 +600,8 @@ class TranscriptCursor:
             if accept_queue and queued_prompt(row, self.transcript.session_id, text):
                 return PromptSubmitted(at)
             if row.get("type") == "user" and not row.get("isMeta", False):
-                recorded = _turn_text(row)
-                matches = text == recorded if exact else _prompt_matches(text, recorded)
+                recorded = turn_text(row)
+                matches = text == recorded if exact else prompt_matches(text, recorded)
                 if matches:
                     return PromptSubmitted(at)
         return PromptNotSubmitted("no matching non-meta user turn after launch")
@@ -617,7 +617,7 @@ class TranscriptCursor:
             return 0
         rejected = re.compile(rf"Unknown command: {re.escape(command)}(?![\w:-])")
         return sum(1 for _, row in self.read_turns()
-                   if row.get("type") == "system" and rejected.match(_turn_text(row)))
+                   if row.get("type") == "system" and rejected.match(turn_text(row)))
 
 
 def _add_transcript_cursors(readers: dict[str, TranscriptCursor], reference: TranscriptCursor, ids: Iterable[str]) -> None:
@@ -630,7 +630,7 @@ def _slash_command(text: str) -> str:
     return text.split(maxsplit=1)[0] if text.startswith("/") and len(text) > 1 else ""
 
 
-def _turn_text(row: dict[str, object]) -> str:
+def turn_text(row: dict[str, object]) -> str:
     message = row.get("message", row)
     if not isinstance(message, dict):
         return ""
@@ -649,7 +649,7 @@ def _turn_text(row: dict[str, object]) -> str:
     return ""
 
 
-def _prompt_matches(text: str, recorded_text: str) -> bool:
+def prompt_matches(text: str, recorded_text: str) -> bool:
     if text in recorded_text:
         return True
     if text.startswith("/"):

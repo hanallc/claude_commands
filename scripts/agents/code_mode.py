@@ -203,10 +203,10 @@ def observed_environment(environment: Mapping[str, str]) -> dict[str, str]:
 
 def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str], *homes: Path
                 ) -> staff.CodeMode | staff.NoCodeMode:
-    """Use the setting of the role, the saved environment, or the transcript."""
-    if row is not None and isinstance(mode := role_mode(row), staff.CodeMode):
-        return mode
-    if CODE_MODE_ENV in saved:
+    """Give the mode of this conversation: the staff mark, the saved environment, or the transcript.
+
+    A resume never changes the mode of a conversation. switch_for() finds a conversation that must change."""
+    if (row is not None and isinstance(row.code_mode, staff.CodeMode)) or CODE_MODE_ENV in saved:
         return live_mode(row, saved)
     staff_home = (row.home.path,) if row is not None and isinstance(row.home, staff.SessionHome) else ()
     try:

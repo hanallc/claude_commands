@@ -822,7 +822,7 @@ class DirectorResumeCheck:
             if state is ResumeCheckState.NO_WORK and row.get("type") == "assistant":
                 return ResumeCheckState.RESUMED
             if (row.get("type") == "user" and not row.get("isMeta", False)
-                    and self.text in worker_admission.transcript_entry(row, set())):
+                    and herdr.prompt_matches(self.text, herdr.turn_text(row))):
                 state = ResumeCheckState.NO_WORK
         return state
 
@@ -2084,11 +2084,6 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             original = pane_record.launch(idle_restart.source.pane, row.current_session, foreground.cwd,
                 foreground.process.environment, foreground.arguments, kind=idle_restart.source.kind)
         projected = names.resume(original) if original is not None else None
-        switch = source_switch
-        if (isinstance(pending, code_mode.DirectorOpeningDelivery) and isinstance(switch, code_mode.ResumeConversation)
-                and not isinstance(idle_restart, IdleAgentRestart)):
-            home = pane_launch.config_home(projected, record=record) if projected is not None else row.home
-            switch = code_mode.switch_for(row, home)
         test_role = is_test_kind(row.kind)
         if base_kind(row.kind) == "producer":
             if test_role and configuration is None:
@@ -2112,9 +2107,13 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 if role != "session":
                     arguments = [*arguments, *models_registry.compact_window_arguments(
                         role, member=row, record=record, session_id=row.current_session, configuration=configuration)]
+        switch = source_switch
         if (kind == "claude" and isinstance(switch, code_mode.ResumeConversation)
                 and isinstance(pending, code_mode.DirectorOpeningDelivery) and not isinstance(idle_restart, IdleAgentRestart)):
-            _place_conversation(row, Path(folder))
+            home = pane_launch.config_home(projected, record=record) if projected is not None else row.home
+            switch = code_mode.switch_for(row, home)
+            if isinstance(switch, code_mode.ResumeConversation):
+                _place_conversation(row, Path(folder))
         mode = (staff.CodeMode() if isinstance(switch, code_mode.CodeModeSwitch) or isinstance(pending, code_mode.PendingDirectorOpening)
                 or environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode())
         if row.kind == "session":

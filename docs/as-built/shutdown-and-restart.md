@@ -1541,6 +1541,7 @@ The launch boundary follows the last complete newline.
 A malformed Codex record with a newline makes the transcript unreadable.
 A Claude transcript missing from the current read also makes the transcript unreadable.
 A matching user turn followed by an assistant turn or tool call confirms resumed work.
+A slash command matches in the form that Claude saves: its command name and its arguments.
 All checked directors share one deadline.
 The check ends as soon as every director resumes.
 After the deadline, the report names each director whose check failed.
@@ -1592,10 +1593,10 @@ The record holds only rows that a restart starts:
   An unavailable transcript keeps the conversation and prints one anomaly line. The start continues.
   The `accounts.py exec` command and terminal relaunch use plain resume.
   A director on Codex needs no takeover and keeps its conversation.
-  A cast, a promote and a demote keep their conversation. The session starts with the setting of its new role, and an ordinary conversation changes at its next restart or account move.
+  A cast, a promote and a demote keep their conversation. The session and its staff row keep the mode of the conversation. An ordinary conversation changes to Code Mode at its next restart or account move.
   A clone of a Claude session keeps the mode of its source.
   The `set-code-mode` and `clear-code-mode` verbs of `staff.py` set and remove the mark.
-- The SessionStart hook saves the mode of each Claude session in its launch record: `1` with Code Mode, `0` without it. Other sessions than units and showrunners read the transcript for the mode only when the record has no value. The value `0` never reaches the Claude process. In a pane that restores its conversation, the mode that the start selects replaces the saved mode.
+- The SessionStart hook saves the mode of each Claude session in its launch record: `1` with Code Mode, `0` without it. A resume or a move reads the transcript for the mode only when the staff row has no mark and the record has no value. The value `0` never reaches the Claude process. In a pane that restores its conversation, the mode that the start selects replaces the saved mode.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.
