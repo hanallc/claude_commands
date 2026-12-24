@@ -71,7 +71,7 @@ from scripts.review_links import capture_profile, stop_view
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
-from scripts.review_links import console_tune, full_cleanup, go_ledger, linked_review_reads, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, profile_move_runs, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
+from scripts.review_links import console_tune, full_cleanup, go_ledger, linked_review_reads, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, profile_move_runs, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, waiting_presses, workflow_page
 from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, record_table, refusal_answer_index, save_log, settings_zone
@@ -2695,6 +2695,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 else:
                     self.json_response(200, {"error": error})
                 return None
+            waiting = waiting_presses.attribute(waiting_presses.read(server.send_holds, LIST_ACTION_PATHS))
             try:
                 with server.staff_read_scope():
                     snapshot = for_you.read_for_console(include_card_details=True, delivery_status=server.delivery_status)
@@ -2705,7 +2706,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         failure = for_you.UnavailableSource("List", for_you.READ_FAILURE, partial=True)
                         snapshot = replace(snapshot, unavailable=(*snapshot.unavailable, failure))
                     content = for_you_page.render(clear_token=server.new_item_token, snapshot=snapshot,
-                                                  go_rows=go_rows, go_complete=go_complete)
+                                                  go_rows=go_rows, go_complete=go_complete, waiting=waiting)
             except (OSError, ValueError) as error:
                 print(f"review-links For you: {error}", file=sys.stderr)
                 self.html_response(503, for_you_page.unavailable())
@@ -2728,7 +2729,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     return None
             try:
                 with server.staff_read_scope():
-                    payload = console.for_you_payload(delivery_status=server.delivery_status)
+                    payload = console.for_you_payload(
+                        delivery_status=server.delivery_status,
+                        waiting=waiting_presses.read(server.send_holds, LIST_ACTION_PATHS))
             except (OSError, ValueError) as error:
                 print(f"review-links actions: {error}", file=sys.stderr)
                 self.json_response(503, {"available": False, **extra})
@@ -3755,12 +3758,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return ""
 
     @staticmethod
-    def with_delivered_seen(content: bytes, seen: str) -> bytes:
-        """Add the saved Delivered keys to a Studio document outside the cached render."""
-        if not seen:
-            return content
-        state = html.escape(seen, quote=True)
-        return content.replace(b'<div data-list ', f'<div data-list {list_page.DELIVERED_SEEN_ATTRIBUTE}="{state}" '.encode(), 1)
+    def with_page_state(content: bytes, seen: str, waiting: tuple[waiting_presses.WaitingPress, ...]) -> bytes:
+        """Add the saved Delivered keys and the waiting presses to a Studio document outside the cached render."""
+        state = waiting_presses.attribute(waiting) + " "
+        if seen:
+            state += f'{list_page.DELIVERED_SEEN_ATTRIBUTE}="{html.escape(seen, quote=True)}" '
+        return content.replace(b'<div data-list ', f'<div data-list {state}'.encode(), 1)
 
     def delivered_seen_post(self) -> None:
         """Save the Delivered keys that the browser displayed."""
@@ -4834,6 +4837,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.list_tag_fields(fields)
             return
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
+        # Read the presses before the page. A press that ends between the two reads stays hidden until the next read.
+        waiting = waiting_presses.read(server.send_holds, LIST_ACTION_PATHS)
         if fields.get("detail") == ["1"]:
             self.studio_item_detail(fields.get("item", [""])[0], delivery)
             return
@@ -4868,11 +4873,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         seen = self.studio_delivered_seen()
         if isinstance(page, studio_cache.PendingRefresh):
-            self.pending_refresh(page, self.studio_refresh_headers(delivery, seen))
+            self.pending_refresh(page, self.studio_refresh_headers(delivery, seen, waiting))
         elif isinstance(page, studio_cache.StudioPage | studio_cache.OldStudioPage):
-            self.studio_response(page, delivery, request_started, conditional="delivery" not in fields, seen=seen)
+            self.studio_response(page, delivery, request_started, conditional="delivery" not in fields, seen=seen,
+                                 waiting=waiting)
         else:
-            self.html_response(200, self.with_delivered_seen(self.studio_picture_deletes(page), seen),
+            self.html_response(200, self.with_page_state(self.studio_picture_deletes(page), seen, waiting),
                                delivery_pending=delivery)
 
     def pending_refresh(self, page: studio_cache.PendingRefresh, headers: Mapping[str, str] | None = None) -> None:
@@ -4932,17 +4938,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 f'data-render-count="{count}"').encode()
 
     @staticmethod
-    def studio_refresh_headers(delivery: bool, seen: str) -> dict[str, str]:
-        headers = {"X-Item-Delivery-Pending": str(delivery).lower()}
+    def studio_refresh_headers(delivery: bool, seen: str, waiting: tuple[waiting_presses.WaitingPress, ...]
+                               ) -> dict[str, str]:
+        headers = {"X-Item-Delivery-Pending": str(delivery).lower(), waiting_presses.HEADER: waiting_presses.text(waiting)}
         if seen:
             headers[list_page.DELIVERED_SEEN_HEADER] = seen
         return headers
 
     def studio_response(self, shown: studio_cache.StudioPage | studio_cache.OldStudioPage, delivery: bool,
-                        request_started: float, *, conditional: bool, seen: str) -> None:
+                        request_started: float, *, conditional: bool, seen: str,
+                        waiting: tuple[waiting_presses.WaitingPress, ...]) -> None:
         """Send the Studio page, its changes, or an empty confirmation."""
         page = shown.page if isinstance(shown, studio_cache.OldStudioPage) else shown
-        headers = self.studio_refresh_headers(delivery, seen)
+        headers = self.studio_refresh_headers(delivery, seen, waiting)
         headers["ETag"] = page.etag
         if (requested := self.headers.get("X-Studio-Rows")) is not None:
             if not requested.strip() or requested.count(",") >= record_table.MAX_WINDOW_ROWS:
@@ -4987,7 +4995,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if isinstance(shown, studio_cache.OldStudioPage):
                 # The page reads the new version at once.
                 content = content.replace(b"data-page-facts ", b"data-page-facts data-studio-old ", 1)
-            content = self.with_delivered_seen(content, seen)
+            content = self.with_page_state(content, seen, waiting)
             content = re.sub(rb'data-render-seconds="[^"]*"', self.studio_timing(headers, request_started), content, count=1)
         else:
             _ = self.studio_timing(headers, request_started)

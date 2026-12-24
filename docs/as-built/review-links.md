@@ -780,6 +780,23 @@ An old `?page=for-you` link and the old Studio place `#go-requests` open the sam
 The Needs me chip count adds the rows that stop work now.
 While a stop row shows, Needs me hides the empty result and **Show all items**.
 When neither group shows a row, the empty result returns without a reload.
+
+#### Saved answers that wait
+
+A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
+Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
+The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
+An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
+`waiting_presses.py` joins two sources:
+
+- The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
+- The browser lists the answers in its own save outbox.
+
+The page that has the press shows its usual result. After a reload, and in each other window, the item is a saved answer.
+A press that is only in one browser does not show on a different device before the server has it.
+If the server refuses the answer, the item goes back to its place with its buttons.
+The Needs me chip, the total line and the Studio menu count leave out the saved answers.
+`/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.

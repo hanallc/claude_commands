@@ -1551,7 +1551,7 @@ window.fetch=async(url,options)=>{
  if(String(url).includes('for-you.json')){reads++;if(mode==='failed') throw Error('Read failed.');
   const unavailable=mode==='unavailable' || mode==='http-unavailable';
   const payload=unavailable ? {available:false}
-   : {available:true,count:mode==='zero'?0:6};
+   : {available:true,count:mode==='zero'?0:6,...(mode==='saved' ? {saved:2} : {})};
   payload.accounts_quota=accountsQuota;
   const status=mode==='http-unavailable' ? 503 : 200;
   const answer={status,ok:status===200,json:async()=>payload};
@@ -1583,6 +1583,10 @@ try{
  check(badge.getBoundingClientRect().width>0,'The count is visible in the navigation.');
  mode='failed';dispatchEvent(new Event('focus'));await flush();
  check(entry.hasAttribute('data-stale') && badge.textContent==='6','A failed read keeps the last count.');
+ mode='saved';dispatchEvent(new Event('focus'));await flush();
+ check(badge.textContent==='4' && header?.querySelector('b').textContent==='4','A saved answer leaves the count.');
+ mode='failed';dispatchEvent(new Event('focus'));await flush();
+ check(entry.hasAttribute('data-stale') && badge.textContent==='4','A failed read keeps the count without the saved answers.');
  visibility='hidden';document.dispatchEvent(new Event('visibilitychange'));const before=reads;
  for(const timer of timers.values()) timer.run();await flush();
  check(reads===before && timers.size===0,'Hidden pages stop timed reads.');

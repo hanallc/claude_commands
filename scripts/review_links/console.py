@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,7 +28,7 @@ from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
     change_page, console_down, console_theme, for_you, new_item_dialog, page_frame, quota_badge, record_table, review_link,
-    review_legacy, review_submissions, save_outbox,
+    review_legacy, review_submissions, save_outbox, waiting_presses,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
 from scripts.for_you.action import FOR_YOU_QUERY
@@ -850,6 +850,7 @@ class StudioCount(TypedDict):
 
     available: Literal[True]
     count: int
+    saved: NotRequired[int]
     stale: NotRequired[bool]
     partial: NotRequired[bool]
     kept_parts: NotRequired[tuple[for_you.ForYouCountPart, ...]]
@@ -864,8 +865,9 @@ class UnavailableStudioCount(TypedDict):
 type ForYouPayload = StudioCount | UnavailableStudioCount
 
 
-def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPayload:
-    """Read the count for the console."""
+def for_you_payload(*, delivery_status: change_page.DeliveryStatus,
+                    waiting: Iterable[waiting_presses.WaitingPress] = ()) -> ForYouPayload:
+    """Read the count for the console. `saved` is the part of the count that a saved answer already answers."""
     # The badge skips one bad action file and names it; the Review page files its Bug.
     snapshot = for_you.read_for_console(delivery_status=delivery_status)
     count = snapshot.open_count
@@ -876,8 +878,17 @@ def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPay
         return {"available": False}
     actions = snapshot.open_rows
     questions = {(staff.StaffId(target.keeper), target.number) for row in actions if (target := row.question_target) is not None}
-    studio = the_list.studio_count(count.value, questions, snapshot.members)
+    answers: dict[tuple[staff.StaffId, int], frozenset[str]] = {}
+    for press in waiting:
+        keeper, _, number = press.item.partition("/")
+        if number.removeprefix("L").isdecimal():
+            place = staff.StaffId(keeper), int(number.removeprefix("L"))
+            answers[place] = answers.get(place, frozenset()) | {press.answer}
+    studio = the_list.studio_count(count.value, questions, snapshot.members, answers=answers)
     total = studio.total
+    saved = studio.saved + sum(
+        not answers.get((staff.StaffId(target.keeper), target.number), frozenset[str]()).isdisjoint(("", row.key))
+        for row in actions if (target := row.question_target) is not None)
     missing: list[for_you.ForYouCountPart] = []
     if "staff" in unavailable:
         missing.append(for_you.ForYouCountPart.STAFF)
@@ -895,6 +906,8 @@ def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPay
         payload = {"available": True, "count": total, "stale": True, "kept_parts": count.kept_parts}
     else:
         payload = {"available": True, "count": total}
+    if saved:
+        payload["saved"] = saved
     if unavailable:
         payload["unavailable"] = unavailable
     return payload
@@ -1045,13 +1058,14 @@ NAV_BADGES_SCRIPT = r'''
 function createNavBadges(showNavLabel){
  const entries=document.querySelectorAll('[data-page=studio],[data-mobile-page=studio]');
  const countKey='console.needs-me.count';
- let count=0,held=0,nextHeld=0,confirmed=null,stale=false,reading=false,again=false;
+ let count=0,saved=0,held=0,nextHeld=0,confirmed=null,stale=false,reading=false,again=false;
  try{
-  const saved=JSON.parse(localStorage.getItem(countKey));
-  if(Number.isSafeInteger(saved) && saved>=0){count=confirmed=saved;stale=true;}
+  const last=JSON.parse(localStorage.getItem(countKey));
+  if(Number.isSafeInteger(last) && last>=0){count=confirmed=last;stale=true;}
  }catch(_){}
  function draw(){
-  const shown=Math.max(0,count-held);
+  // The Studio and the server can hold the same answer. It leaves the count one time.
+  const shown=Math.max(0,count-Math.max(held,saved));
   for(const entry of entries){
    const badge=entry.querySelector('[data-studio-count]');
    if(!badge) continue;
@@ -1091,16 +1105,17 @@ function createNavBadges(showNavLabel){
    if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0)
     throw Error('Invalid count.');
    count=value.count;
+   saved=Number.isSafeInteger(value.saved) ? value.saved : 0;
    const comparisonOnly=Array.isArray(value.kept_parts) &&
     value.kept_parts.length===1 && value.kept_parts[0]==='rebuild comparison';
    stale=(value.stale===true || value.partial===true) && !comparisonOnly;
    if(!stale){
-    confirmed=count;
-    try{localStorage.setItem(countKey,String(count));}catch(_){}
+    confirmed=Math.max(0,count-saved);
+    try{localStorage.setItem(countKey,String(confirmed));}catch(_){}
    }
   }catch(error){
    // A failed read shows the last complete count.
-   if(confirmed!==null) count=confirmed;
+   if(confirmed!==null){count=confirmed;saved=0;}
    stale=true;
   }finally{
    reading=false;

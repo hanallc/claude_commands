@@ -135,17 +135,19 @@ SCRIPT = r'''window.saveOutbox || (() => {
   setTimeout(()=>{for(const row of entry.pictures) void sendPicture(entry,row);},0);
  }
  function changed(){window.dispatchEvent(new Event('console-save-changed'));}
+ // Read each press of this browser that has no final reply.
+ function waiting(){
+  let keys;
+  try{keys=Object.keys(localStorage);}catch{return [];}
+  return keys.filter(key=>key.startsWith(prefix)).map(read)
+   .filter(entry=>entry?.stored && !entry.final && entry.pressedAt);
+ }
  function lastPress(){
   let last;
-  try{
-   for(const key of Object.keys(localStorage)){
-    if(!key.startsWith(prefix)) continue;
-    const entry=read(key);
-    if(!entry?.stored || entry.final || !entry.pressedAt) continue;
-    if(!last || entry.pressedAt>last.pressedAt ||
-       entry.pressedAt===last.pressedAt && entry.order>last.order) last=entry;
-   }
-  }catch{}
+  for(const entry of waiting()){
+   if(!last || entry.pressedAt>last.pressedAt ||
+      entry.pressedAt===last.pressedAt && entry.order>last.order) last=entry;
+  }
   return last;
  }
  function returnPictures(entry){
@@ -480,7 +482,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();

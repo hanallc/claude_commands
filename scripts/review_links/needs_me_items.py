@@ -86,22 +86,27 @@ def below_title(words: str, title: str) -> str:
 
 def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_names.StaffNames, today: datetime, *,
            approval: Callable[[list_records.Ask], str], owner_name: Callable[[list_records.ItemOwner], str],
-           text: Callable[[str], str]) -> tuple[str, str]:
+           text: Callable[[str], str]) -> tuple[str, str, tuple[str, ...]]:
+    """Return the oldest start, the rows, and the ask that answers each row. An empty ask means an answer to the item."""
     href = page_frame.list_item_fragment(keeper, item.number, only_item=True)
     number = item_links.studio_dialog_link(href, f"#{item.number}", style=' class="list-number-reference"')
     question = item_links.studio_dialog_link(href, "Ask a question")
     rows: list[str] = []
     times: list[float] = []
+    asks: list[str] = []
     for wait in decisions(keeper, item, names):
         then = "reads your answer"
+        ask_key = ""
         match wait:
             case Approval(ask) | Choice(ask):
+                ask_key = ask.ask_id
                 opened = ask.opened
                 requester = ask.target
                 reason = " ".join(filter(None, (text(below_title(ask.what, item.title)), text(ask.why))))
                 controls = approval(ask)
                 then = "continues the work"
             case AgentQuestion(exchange):
+                ask_key = exchange.source_key
                 opened = exchange.asked_at
                 requester = staff.StaffId(exchange.asker)
                 reason = text(below_title(exchange.question, item.title))
@@ -131,8 +136,9 @@ def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_name
             controls=actions, number=number, requester=names.html(str(requester), name),
             waits=for_you_page.wait_value(moment, today), stops="", outcome_label="Then",
             outcome=outcome)
-        rows.append(f'<article class="stop-row wait-item" data-wait-start="{start}">{body}</article>')
-    return (str(min(times)) if times else "Infinity"), ''.join(rows)
+        asks.append(ask_key)
+        rows.append(f'<article class="stop-row wait-item" data-wait-start="{start}" data-wait-ask="{html.escape(ask_key)}">{body}</article>')
+    return (str(min(times)) if times else "Infinity"), ''.join(rows), tuple(asks)
 
 
 STYLE = """
