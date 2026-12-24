@@ -11231,6 +11231,9 @@ done
         if isinstance(pinned, wire.Refused) and fact is not None:
             # The step's fact keeps it off the permitted machine, so the step goes where its fact sends it.
             return placing
+        if isinstance(pinned, wire.PlacementRequest) and self._machine_takes_no_run(pinned):
+            # The machine takes no such run now, so the run goes where it goes with no permission (List 2754).
+            return placing
         if not isinstance(pinned, wire.Refused) and held is not None:
             self.pinned_episodes[pinned.episode] = held[0]
             if isinstance(self._permission_run(permission, _permission_holder(placing)), wire.NoRun):
@@ -11238,6 +11241,22 @@ done
                 self.machine_permissions[held[0]] = replace(permission, pinned=_permission_holder(placing))
             self.persist()
         return pinned
+
+    def _machine_takes_no_run(self, pinned: wire.PlacementRequest) -> bool:
+        """True for a gate or a hand command whose pinned machine is off or has no open lane for it.
+
+        A verify step keeps its pin: verify.sh reads the same permission, and both must name one machine.
+        A configuration read error proves nothing, so the pin stays.
+        """
+        if pinned.identity.gate_targets is None and pinned.constraints.command_kind != placement.HAND_MADE_KIND:
+            return False
+        try:
+            lanes = [self._lane_eligibility(pinned, candidate.destination) for candidate in pinned.constraints.candidates]
+        except conf.Unusable:
+            return False
+        return all(isinstance(lane, placement.FixedExclusion)
+                   or isinstance(lane, placement.TemporaryExclusion) and lane.reason in placement.CLOSED_MACHINE_REASONS
+                   for lane in lanes)
 
     def permitted_candidates(self, request: wire.PlacementRequest, permission: wire.MachinePermission
                              ) -> wire.PlacementRequest:

@@ -36,7 +36,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import (
     UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture,
 )
-from scripts.mac_test import claim_state, eligibility, mac_queue_run, mac_test, offload, run_token
+from scripts.mac_test import claim_state, eligibility, mac_queue_run, mac_test, mac_transport, offload, run_token
 from scripts.production.gate_routes import SuiteMode
 from scripts.worktree import worktrees
 
@@ -2188,19 +2188,20 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                                + "# range: 5e-324..\nleftover_timeout_s=2\n")
         commands: list[tuple[str, ...]] = []
 
-        def fake_ssh(command: tuple[str, ...]) -> int:
+        def fake_ssh(command: list[str]) -> mac_transport.CommandOutput:
             claim, = claim_state.read_claims(self.paths)
             self.assertEqual(claim.record["what"], "migrate --repo claude_commands")
             self.assertEqual(claim.record["worktree"], str(self.checkout))
             self.assertIs(mac_test.claim_kind(claim.record), mac_test.MacClaimKind.MIRROR)
-            commands.append(command)
-            return 255
+            commands.append(tuple(command))
+            return mac_transport.CommandOutput(255, "", "")
 
         with (mock.patch.object(worktrees, "main_checkout_for_word", return_value=self.checkout),
               mock.patch.object(worktrees, "_run_ssh", fake_ssh)):
             self.assertEqual(worktrees.migrate_on_mac("claude_commands", dry_run=False), 255)
         remote = ("~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py"
                   + " migrate --repo claude_commands")
+        remote = f"(\n{remote}\n)\nprintf '\\nrc=%s\\n' \"$?\""
         self.assertEqual(commands, [("ssh", *mac_linux.SSH_OPTIONS, "-o", f"ConnectTimeout={mac_linux.SSH_CONNECT_TIMEOUT_SECONDS}",
                                      *eligibility.server_alive_options(UNREACHABLE_WAIT_FIXTURE_SECONDS), "fixture-mac", remote)])
         self.assertIn("ServerAliveInterval=15", commands[0])
