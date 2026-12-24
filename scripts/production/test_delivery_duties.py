@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import redirect_stderr
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import io
 import os
@@ -71,12 +72,58 @@ class DeliveryDutyTests(StaffTestCase):
         _ = staff.move_duty(CLAUDE, old.id)
         held = self.holder()
         with self.assertRaises(staff.StaffRefused) as refusal:
-            _ = staff.hand_over_retirement_duties(staff.snapshot(), held, None)
+            _ = staff.hand_over_retirement_duties(staff.snapshot(), held)
         self.assertIn(new.id, str(refusal.exception))
         self.assertNotIn(codex.id, str(refusal.exception))
-        self.assertTrue(staff.hand_over_retirement_duties(staff.snapshot(), held, new.id))
+        self.assertTrue(staff.hand_over_retirement_duties(staff.snapshot(), held, (new.id,)))
         self.assertEqual((self.holder().id, self.holder().delivery_generation), (new.id, 2))
         self.assertEqual(staff.snapshot().by_id(old.id), staff.without_duties(held))
+
+    def test_retirement_gives_each_duty_to_a_member_that_can_hold_it(self) -> None:
+        old, new = self.unit("old", ".claude3"), self.unit("new", ".claude4")
+        codex = self.unit("codex-unit", ".codex2")
+        runner = staff.snapshot().by_id(old.id)
+        assert runner is not None and isinstance(runner.parent, staff.ReportsTo)
+        alert, cleaner = staff.Duty.SAMPLE_ALERT_MESSAGE_AGENT, staff.Duty.SCRATCH_FOLDER_CLEANER
+        for duty in (CLAUDE, cleaner):
+            _ = staff.move_duty(duty, old.id)
+        held = replace(self.holder(), duties=(CLAUDE, alert))
+        with self.assertRaises(staff.StaffRefused) as refusal:
+            _ = staff.hand_over_retirement_duties(staff.snapshot(), held)
+        self.assertEqual(str(refusal.exception), (
+            f"old holds {CLAUDE}, {alert}. Eligible staff for {CLAUDE} are unit runner/new ({new.id}). "
+            f"Eligible staff for {alert} are showrunner runner ({runner.parent.id}). "
+            f"Run agents retire {old.id} --duty-to {CLAUDE}={new.id} --duty-to {alert}={runner.parent.id}."))
+        held = self.holder()
+        before = self.staff_state()
+        refused = (
+            ((f"{CODEX}={codex.id}",), f"{CODEX}={codex.id}: choose one of these duties: {CLAUDE}, {cleaner}"),
+            ((new.id, codex.id), f"{codex.id}: give one staff member for each duty"),
+            ((f"{cleaner}={new.id}", f"{CLAUDE}={codex.id}"), f"codex-unit runs on Codex. {CLAUDE} needs a unit on Claude."),
+            ((f"{cleaner}={new.id}", f"{CLAUDE}={old.id}"), f"{old.id}: choose another staff member to take the duty"),
+            ((f"{cleaner}={codex.id}",), f"old holds {CLAUDE}, {cleaner}. Eligible staff are unit runner/new ({new.id}). "
+             + f"Run agents retire {old.id} --duty-to {cleaner}={codex.id} --duty-to {new.id}."),
+        )
+        for choices, text in refused:
+            with self.subTest(choices=choices), self.assertRaises(staff.StaffRefused) as refusal:
+                _ = staff.hand_over_retirement_duties(staff.snapshot(), held, choices)
+            self.assertEqual(str(refusal.exception), text)
+            self.assertEqual(self.staff_state(), before)
+        self.assertTrue(staff.hand_over_retirement_duties(staff.snapshot(), held, (new.id, f"{cleaner}={codex.id}")))
+        self.assertEqual((self.holder().id, self.holder(cleaner).id), (new.id, codex.id))
+        self.assertEqual(staff.snapshot().by_id(old.id), staff.without_duties(held))
+
+    def test_a_rename_and_a_new_parent_keep_the_mailbox_of_the_holder(self) -> None:
+        unit = self.unit("courier", ".claude3")
+        _ = staff.move_duty(CLAUDE, unit.id)
+        path = staff.record_path()
+        _ = path.write_text(path.read_text().replace('"delivery_generation": 1', '"delivery_generation": 1, "mailbox": "cargo-courier"'))
+        other = fixture_member("showrunner", name="other")
+        for change in (lambda: staff.rename(unit.id, "renamed"), lambda: staff.move(unit.id, staff.ReportsTo(other.id))):
+            changed = change()
+            self.assertEqual((changed.id, changed.duties, changed.delivery_generation, changed.to_json()["mailbox"]),
+                             (unit.id, (CLAUDE,), 1, "cargo-courier"))
+            self.assertEqual(self.holder(), changed)
 
     def test_only_a_change_of_the_owner_facts_makes_the_generation_grow(self) -> None:
         unit = self.unit("courier", ".claude3")

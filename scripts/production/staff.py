@@ -7362,6 +7362,20 @@ def can_take_duty(row: StaffRow, duties: Iterable[Duty] = ()) -> bool:
     return True
 
 
+def _duty_recipient(record: StaffSnapshot, duty: Duty, to: str, *, holder: StaffId | None = None) -> StaffRow:
+    """Return the member that can take the duty from the holder, or refuse it."""
+    new = record.resolve_member_reference(to)
+    kinds = _duty_kinds(duty)
+    if (not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new)
+            or new.kind not in kinds):
+        allowed = kinds[0] if len(kinds) == 1 else "unit, showrunner, or producer"
+        raise StaffRefused(f"{to}: choose an active {allowed} by staff ID or unique name")
+    _require_delivery_holder(new, duty)
+    if new.id == holder:
+        raise StaffRefused(f"{to}: choose another staff member to take the duty")
+    return new
+
+
 def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) -> DutyMove:
     """Move the duty in one write to the staff authority."""
     if not is_owner():
@@ -7380,18 +7394,9 @@ def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) ->
     def edit(rows: list[StaffRow], _pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> DutyMove:
         record = StaffSnapshot(tuple(rows))
         old = duty_holder(record, duty)
-        new = record.resolve_member_reference(to)
-        kinds = _duty_kinds(duty)
-        if (not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new)
-                or new.kind not in kinds):
-            allowed = kinds[0] if len(kinds) == 1 else "unit, showrunner, or producer"
-            raise StaffRefused(f"{to}: choose an active {allowed} by staff ID or unique name")
-        _require_delivery_holder(new, duty)
-        if expected_holder is not None:
-            if not isinstance(old, StaffRow) or old.id != expected_holder:
-                raise StaffRefused(f"{duty}: the holder changed. Run the retirement again.")
-            if new.id == old.id:
-                raise StaffRefused(f"{to}: choose another staff member to take the duty")
+        new = _duty_recipient(record, duty, to, holder=expected_holder)
+        if expected_holder is not None and (not isinstance(old, StaffRow) or old.id != expected_holder):
+            raise StaffRefused(f"{duty}: the holder changed. Run the retirement again.")
         if old != new:
             if isinstance(old, StaffRow):
                 rows[rows.index(old)] = replace(old, duties=tuple(value for value in old.duties if value != duty))
@@ -7412,25 +7417,61 @@ def _require_known_retirement_duties(row: StaffRow) -> None:
         raise StaffRefused(f"{row.name} holds duties unknown to this copy: {names}. Run retirement from a current copy.")
 
 
-def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: str | None, *,
+def _named_duty_recipients(duties: Sequence[Duty], to: Sequence[str]) -> dict[Duty, str]:
+    """Read STAFF for all duties and DUTY=STAFF for one duty. A named duty wins over STAFF."""
+    shared: dict[Duty, str] = {}
+    named: dict[Duty, str] = {}
+    for value in to:
+        name, separator, target = value.partition("=")
+        chosen = named if separator else shared
+        covered = [duty for duty in duties if not separator or duty == name]
+        if not covered:
+            raise StaffRefused(f"{value}: choose one of these duties: {', '.join(duties)}")
+        if any(duty in chosen for duty in covered):
+            raise StaffRefused(f"{value}: give one staff member for each duty")
+        chosen.update(dict.fromkeys(covered, target if separator else value))
+    return shared | named
+
+
+def _missing_duty_recipients(record: StaffSnapshot, row: StaffRow, duties: Sequence[Duty], to: Sequence[str],
+                             list_to: str | None) -> StaffRefused:
+    """Name the eligible staff, and give the complete command."""
+    def eligible(wanted: Sequence[Duty]) -> list[StaffRow]:
+        return sorted((member for member in record.rows if member.id != row.id and can_take_duty(member, wanted)),
+                      key=lambda member: (member.kind, record.qualified_name(member), member.id))
+
+    command = ["agents", "retire", row.id]
+    if list_to is not None:
+        command.extend(("--to", list_to))
+    for value in to:
+        command.extend(("--duty-to", value))
+    recipients: list[str] = []
+    split = len(duties) > 1 and not eligible(duties)
+    for wanted in [(duty,) for duty in duties] if split else [tuple(duties)]:
+        candidates = eligible(wanted)
+        names = ", ".join(f"{member.kind} {record.qualified_name(member)} ({member.id})" for member in candidates)
+        subject = f" for {wanted[0]}" if split else ""
+        recipients.append(f"Eligible staff{subject} are {names}." if names else
+                          f"No active staff can receive {wanted[0] if split else 'duties'}.")
+        choice = candidates[0].id if candidates else "<staff>"
+        command.extend(("--duty-to", f"{wanted[0]}={choice}" if split else choice))
+    return StaffRefused(f"{row.name} holds {', '.join(row.duties)}. {' '.join(recipients)} Run {shlex.join(command)}.")
+
+
+def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: Sequence[str] = (), *,
                                list_to: str | None = None) -> bool:
-    """Require a recipient for the duties before retirement continues."""
+    """Move each duty before retirement continues. Check each recipient before the first move."""
     _require_known_retirement_duties(row)
     if not row.duties or not _current_staff_row(row):
         return False
     duties = tuple(dict.fromkeys(row.duties))
-    if to is None:
-        candidates = sorted((member for member in record.rows if member.id != row.id and can_take_duty(member, duties)),
-                            key=lambda member: (member.kind, record.qualified_name(member), member.id))
-        names = ", ".join(f"{member.kind} {record.qualified_name(member)} ({member.id})" for member in candidates)
-        command = ["agents", "retire", row.id]
-        if list_to is not None:
-            command.extend(("--to", list_to))
-        command.extend(("--duty-to", candidates[0].id if candidates else "<staff>"))
-        recipients = f"Eligible staff are {names}." if names else "No active staff can receive duties."
-        raise StaffRefused(f"{row.name} holds {', '.join(duties)}. {recipients} Run {shlex.join(command)}.")
-    for duty in duties:
-        _ = move_duty(duty, to, expected_holder=row.id)
+    recipients = _named_duty_recipients(duties, to)
+    if missing := [duty for duty in duties if duty not in recipients]:
+        raise _missing_duty_recipients(record, row, missing, to, list_to)
+    for duty, target in recipients.items():
+        _ = _duty_recipient(record, duty, target, holder=row.id)
+    for duty, target in recipients.items():
+        _ = move_duty(duty, target, expected_holder=row.id)
     return True
 
 
