@@ -14,14 +14,15 @@ import importlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 from threading import Lock
 from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from scripts.accounts import accounts, moves, refusals
-from scripts.agents import worker_switch
+from scripts.accounts import accounts, moves, pane_moves, refusals
+from scripts.herdr import herdr_types
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_footer
 from scripts.production import list_records, list_settings, record_store, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
@@ -334,11 +335,16 @@ def _save_next_job(request: AccountsMoveSubmission, report: moves.ModelPreview, 
         return report
 
 
-def _changes_at_next_task(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
-    """A worker whose runs cannot be read gives no promise about its next task."""
+def _changes_at_next_task(request: AccountsMoveRequest, report: moves.ModelPreview) -> bool:
+    """A worker whose runs or pane cannot be read gives no promise about its next task."""
+    record = staff.initial_snapshot()
+    row = record.by_id(staff.StaffId(request.scope.member))
+    members = report.get("members", [])
+    if row is None or len(members) != 1:
+        return False
     try:
-        return worker_switch.saves_setting_only(row, record)
-    except (OSError, ValueError, staff.StaffRefused):
+        return pane_moves.changes_at_next_task(row, record, members[0], request.target.account)
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError):
         return False
 
 
@@ -362,7 +368,6 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
                 row = record.by_id(staff.StaffId(request.scope.member))
                 if row is None or not moves.is_profile_member(row, request.scope.role):
                     raise ValueError("Select a current member by its ID.")
-                next_task = not isinstance(request, AccountsMoveSubmission) and _changes_at_next_task(row, record)
         if isinstance(request, AccountsMoveSubmission) and not request.profile_key:
             result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target,
                                          digest=True, family=request.family, pilot=True)
@@ -377,6 +382,8 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
                 if not report["eligible"]:
                     raise ValueError(report["reason"])
                 report = _save_next_job(request, report, retry=saved is not None)
+            elif request.scope.member and not request.profile_key:
+                next_task = _changes_at_next_task(request, report)
     saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
     return accounts_move_reply(report, profile_key=request.profile_key, admitted=isinstance(request, AccountsMoveSubmission),
                                request_id=request.request_id, target=request.target,

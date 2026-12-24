@@ -19,7 +19,7 @@ from scripts.lib.resume_message import AccountMove, BusyPass, NO_ACCOUNT_MOVE, N
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
 from scripts.message import session_records
 from scripts.production import development_roles, session_staff, staff, worker_admission
-from scripts.agents import detached_runs, restart, stop_resume, stop_results
+from scripts.agents import detached_runs, restart, stop_resume, stop_results, worker_switch
 
 WorkerStartFailure = (worker_panes.IncompleteStart | worker_panes.AdmissionRefused | worker_panes.UnpublishedWorker
                       | worker_panes.ProcessUnknownWorker | worker_panes.UncertainWorker | worker_panes.StartRefused)
@@ -558,6 +558,19 @@ def _worker_move(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
         return accounts.SessionMoveRefused(row.id, "worker parent is unavailable")
     return WorkerMove(row, parent.id, session_staff.worker_family(record, row.id), target, why, run,
                       herdr.Herdr(herdr.shared_session()), restart=restart)
+
+
+def changes_at_next_task(row: staff.StaffRow, record: staff.StaffSnapshot, member: moves.ProfileMemberResult, account: str) -> bool:
+    """A worker with no open task takes a model or effort change at once in its open pane. Its other changes wait."""
+    if not worker_switch.saves_setting_only(row, record):
+        return False
+    if member["actual_profile"]["family"] != member["profile"]["family"]:
+        return True
+    run = run_for_worker(row, record)
+    if account and account != member.get("actual_account"):
+        return isinstance(preview_worker(row, record, account, "account move by hand", run), accounts.IdleWorkerPaneClose)
+    move = _worker_move(row, record, account, "model change by hand", run)
+    return isinstance(move, WorkerMove) and isinstance(_observe(move), (worker_panes.ClosedWorker, worker_panes.StoppedWorker))
 
 
 def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
