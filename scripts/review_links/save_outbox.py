@@ -17,7 +17,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
  const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
  function sender(entry){return senders.get(entry) || window;}
  const frameSignals=new WeakMap();
- const canceled=new WeakSet();
  const unavailable=Symbol('storage unavailable');
  let order=0;
  const staged=new Map(),files=new Map(),returns=new WeakMap(),writes=new WeakMap();
@@ -139,14 +138,18 @@ SCRIPT = r'''window.saveOutbox || (() => {
   setTimeout(()=>{for(const row of entry.pictures) void sendPicture(entry,row);},0);
  }
  function changed(){window.dispatchEvent(new Event('console-save-changed'));}
+ // Read each press of this browser that has no final reply.
+ function waiting(){
+  let keys;
+  try{keys=Object.keys(localStorage);}catch{return [];}
+  return keys.filter(key=>key.startsWith(prefix)).map(read)
+   .filter(entry=>entry?.stored && !entry.final && entry.pressedAt);
+ }
  function lastPress(){
   // Only the open page keeps a press that the browser cannot store.
-  const presses=[...active.values()].filter(entry=>!entry.stored && !canceled.has(entry));
-  try{
-   presses.push(...Object.keys(localStorage).filter(key=>key.startsWith(prefix)).map(read).filter(entry=>entry?.stored));
-  }catch{}
   // The words of a confirmed press arrived. Only its pictures can still wait.
-  return presses.filter(entry=>entry.pressedAt && !entry.final && !entry.confirmed)
+  return [...active.values()].filter(entry=>!entry.stored && !entry.final && entry.pressedAt)
+   .concat(waiting()).filter(entry=>!entry.confirmed)
    .sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
  }
  // Only the open page that made the press can take its pictures back.
@@ -199,10 +202,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(closedFrame) closedFrame.catch(()=>{});
   for(let attempt=0;;attempt++){
    if(stage==='picture' && triesEnded(entry)) return;
-   if(stage==='post' && canceled.has(entry)){
-    remove(entry);
-    throw new DOMException('Canceled','AbortError');
-   }
    let code,signal,closed=false;
    const frame=frameSignals.get(entry);
    const keepalive=!attempt && Boolean(options.keepalive);
@@ -269,10 +268,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(stage!=='picture' && !closed) failed(entry,code);
    await retryAfter(delays[Math.min(attempt,delays.length-1)]);
   }
- }
- function cancelRetry(id){
-  const entry=active.get(prefix+id);
-  if(entry && !entry.hold && !entry.final) canceled.add(entry);
  }
  function find(id){
   const key=prefix+id;
@@ -516,7 +511,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();

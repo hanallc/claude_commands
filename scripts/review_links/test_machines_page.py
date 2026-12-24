@@ -887,7 +887,6 @@ global.requestSettingSave = fields => {
                         outcome = machines_page.switch_save(key[7:], value, shown)
                         self.assertIsInstance(outcome.result, console_tune.Saved)
                         self.assertEqual(limit.call_args.args[:3], (expected[1], value, shown))
-                        self.assertEqual(limit.call_args.kwargs['page'], console_tune.LanePage.MACHINES)
                         continue
                     result = machines_page.save(key, value, folder)
                     self.assertIsInstance(result, console_tune.Saved)
@@ -957,6 +956,37 @@ global.requestSettingSave = fields => {
             with self.subTest(open_task=opened), mock.patch.object(machines_page, '_open_task', return_value=opened):
                 self.assertEqual(receipt('add.machines', 'c7a.2xlarge', ''), expected)
 
+    def test_a_choice_after_a_restart_applies_after_the_old_choice(self) -> None:
+        folder = self.fixture()
+        review_file = folder / 'review_links.conf'
+        _ = review_file.write_text(review_file.read_text().replace('save.retry_seconds=5', 'save.retry_seconds=1'))
+        reply = send_hold.HeldResponse(200, 'application/json', b'{}')
+        for old, new in (('add.machines', 'remove.machines'), ('off.machines', 'on.machines')):
+            with self.subTest(old=old, new=new):
+                sent: list[bytes] = []
+
+                def replay(_path: str, _headers: Mapping[str, str], body: bytes, sent: list[bytes] = sent) -> send_hold.HeldResponse:
+                    sent.append(body)
+                    return reply
+
+                bodies = [urlencode({'page': machines_page.PAGE, 'key': key, 'value': 'c7a.4xlarge'}).encode() for key in (old, new)]
+                first, second = send_hold.new_hold_id(), send_hold.new_hold_id()
+                store = folder / old / send_hold.HOLD_FOLDER
+                before = serve.StudioSendHolds(store, replay)
+                with before.direct(console_tune.PAGE_PATH, {}, bodies[0], first) as running:
+                    # The handler gives no result, as when the server stops during the save.
+                    self.assertIsInstance(running, send_hold.DirectSave)
+                self.assertTrue(before.stop_if_idle())
+                with mock.patch.object(save_receipts, 'check', side_effect=[OSError('The settings are busy.'), send_hold.NotDone()]):
+                    after = serve.StudioSendHolds(store, replay)
+                    self.addCleanup(after.stop_if_idle)
+                    after.recover()
+                    after.wait_for_recovery()
+                    with after.direct(console_tune.PAGE_PATH, {}, bodies[1], second) as later:
+                        self.assertIsInstance(later, dict)
+                    self.assertEqual(after.result(second, wait=5), reply)
+                self.assertEqual(sent, bodies)
+
     def test_local_columns_and_switches_follow_renamed_targets(self) -> None:
         folder = self.fixture()
         names = {'natedev': 'linux-worker', 'mac': 'native-worker', 'mac-linux': 'guest-worker'}
@@ -970,8 +1000,7 @@ global.requestSettingSave = fields => {
                 + '# whole: 0..\nlanes.linux-worker.with-override=2\n'
                 + '# whole: 0..\nlanes.linux-worker.with-override.native-worker=3\n')
         registry = conf.read('build_targets')
-        self.assertEqual(console_tune.editable_lanes(registry, console_tune.LanePage.BUILDS)
-                         ['lanes.linux-worker.hana.gpu_tests'], '0')
+        self.assertEqual(console_tune.editable_lanes(registry)['lanes.linux-worker.hana.gpu_tests'], '0')
         body = machines_page.render(folder).decode()
         self.assertIn('data-lane="lanes.linux-worker.hana" data-shown="6"', body)
         self.assertIn('data-lane="lanes.linux-worker.new-work" data-shown="6"', body)

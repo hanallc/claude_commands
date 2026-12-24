@@ -4206,7 +4206,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assert_no_saved_submission_page(investigation.review_record_path(owner.id, item.id))
 
     def test_f023_remote_owner_replies_to_question_in_sender_store(self) -> None:
-        self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
+        """An old message has the command with a reply code. The command still saves the answer."""
+        with patch.object(review_submissions, "list_question_reply", return_value=None):
+            self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
 
     def test_f026_remote_owner_replies_to_bug_in_sender_store(self) -> None:
         self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.BUG)
@@ -4217,6 +4219,8 @@ addEventListener('DOMContentLoaded', async () => {
     def test_f024_question_retry_after_lost_response_reuses_one_sender_record(self) -> None:
         case = self.review_fixture()
         _ = self.enterContext(patch.object(change_page, "send_to_staff"))
+        # A question that is not on the List keeps the reply code, as each other item type does.
+        _ = self.enterContext(patch.object(review_submissions, "list_question_reply", return_value=None))
         owner = fixture_member("producer", name="item-producer")
         remote_owner = replace(owner, doc=staff.LiveDoc("natedev", case.fixture.temporary / "remote.md"))
         members = replace(staff.local_snapshot(), rows=(remote_owner,))
@@ -4416,6 +4420,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(response.status, 200, response.body)
             saved = cast(dict[str, str], json.loads(response.body))
             self.assertEqual(cache.get().records[saved["key"]].owner, parent.id)
+            # Each send reads the staff one time. With no active List producer the question keeps its reply code,
+            # so its delivery does not read the staff.
             self.assertEqual(staff_call.call_args_list, [call(["show", "--snapshot", "--gzip"])] * 2)
             self.assertEqual(update_registration.question_records_for_owner(child.id, strict=True), [])
             record, = update_registration.question_records_for_owner(parent.id, strict=True)
@@ -6576,7 +6582,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
     def test_browser_saves_a_scheduled_new_item(self) -> None:
-        question = self.review_fixture(changes=1).question()
+        _ = self.review_fixture(changes=1)
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
@@ -6609,7 +6615,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(the_list, "now", return_value=datetime(2026, 12, 22, 8, tzinfo=timezone.utc)),
               patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
-            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=review")
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=images")
             evaluate(r"""
 (async () => {
  const until = async (test, message) => {
@@ -6621,14 +6627,10 @@ addEventListener('DOMContentLoaded', async () => {
   throw new Error(message);
  };
  const frame = name => document.querySelector('iframe[data-console-page="' + name + '"]');
- const reviewToggle = await until(() => frame('review')?.contentDocument?.querySelector(
-  '[data-key="' + CSS.escape(__QUESTION__) + '"] .list-toggle'), 'The console did not load the Review card.');
- reviewToggle.click();
- const draft = await until(() => reviewToggle.ownerDocument.querySelector('[name="feedback"]'),
-                           'The Review card did not show its draft field.');
- draft.value = 'Keep this unsent Review draft.';
- draft.dispatchEvent(new InputEvent('input', {bubbles:true}));
- const reviewDocument = draft.ownerDocument;
+ const images = await until(() => {
+  const doc = frame('images')?.contentDocument;
+  return doc?.readyState === 'complete' && doc.location.href !== 'about:blank' && doc;
+ }, 'The console did not load the Images page.');
  const nav = document.querySelector('[data-page="studio"]');
  nav.click();
  const dialog = await until(() => {
@@ -6684,10 +6686,9 @@ addEventListener('DOMContentLoaded', async () => {
   await closed;
  };
  const savedRule=()=>JSON.parse(sessionStorage.getItem('console.new-item.edit.page:studio')).schedule.repeat;
- window.scheduleProof={find,check,choose,day,date,time,repeat,send,done,dialog,until,submit,frame,reviewDocument,draft,savedRule};
+ window.scheduleProof={find,check,choose,day,date,time,repeat,send,done,dialog,until,submit,frame,images,savedRule};
 })();
-""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__QUESTION__", json.dumps(question)).replace(
-                "__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)))
+""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)))
             picture("scheduled")
             width(390)
             evaluate("""{
@@ -6761,7 +6762,7 @@ addEventListener('DOMContentLoaded', async () => {
             picture("months")
             evaluate(r"""
 (async()=>{
- const {dialog,find,done,choose,check,repeat,send,until,submit,frame,reviewDocument,draft}=scheduleProof;
+ const {dialog,find,done,choose,check,repeat,send,until,submit,frame,images}=scheduleProof;
  find('[data-custom-repeat] [value=count]').click();
  await done();
  check(scheduleProof.savedRule()==='FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=24;COUNT=13','Keep the day and the count.');
@@ -6796,9 +6797,7 @@ addEventListener('DOMContentLoaded', async () => {
  if (toast.querySelector('a')) throw new Error('The Scheduled receipt must use plain text.');
  await until(() => frame('studio').contentDocument?.querySelector(
   '[data-list-item][data-key="' + CSS.escape(__ITEM__) + '"]'), 'Studio did not show the saved item.');
- if (frame('review').contentDocument !== reviewDocument || !draft.isConnected ||
-     draft.value !== 'Keep this unsent Review draft.')
-  throw new Error('The receipt lost the Review draft.');
+ if (frame('images').contentDocument !== images) throw new Error('The receipt loaded the other page again.');
 })();
 """.replace("__ITEM__", json.dumps(f"{keeper.id}/L1")))
             evaluate("""

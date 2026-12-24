@@ -54,7 +54,7 @@ from scripts.review_links import (
     change_browser, for_you, for_you_page, go_ledger, new_item_dialog, review_submissions, console_tune, page_frame, pasted_image, picture_saves, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
     list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
+from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.whoami import agent_accounts, run_out, usage_store
@@ -3579,7 +3579,7 @@ const choose=async(group,target,when)=>{
         self.assertIn('"code": "AuthFailure"', page.read_text())
         self.assertIn('"quota_amounts": {"standard": {"us-east-2": 256}', page.read_text())
 
-    def test_builds_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
+    def test_machines_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
         document = "build_targets"
         config = conf.path(document)
         key = "lanes.natedev.hana.gpu_tests"
@@ -3595,9 +3595,8 @@ const choose=async(group,target,when)=>{
             _ = config.write_text(initial.replace(f"{key}=4", f"{key}=3"), encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, stdout="")
 
-        form = {"page": "builds", "key": key, "value": "3", "shown_value": "4"}
+        form = {"page": "machines", "key": key, "value": "3", "shown_value": "4"}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(user_zone, "user_zone", return_value=timezone.utc),
               patch.object(subprocess, "run", side_effect=save) as publish):
             reply = self.request(console_tune.PAGE_PATH)
             self.assertEqual(reply.status, 200)
@@ -3616,7 +3615,7 @@ const choose=async(group,target,when)=>{
             self.assertEqual((result["state"], result["live_value"]), ("saved", "3"))
             self.assertIsInstance(result["live_read_at"], float)
             publish.assert_called_once()
-            self.assertEqual(publish.call_args.args[0][:7],
+            self.assertEqual(publish.call_args.args[0],
                              (*console_tune.CONSOLE_TUNE, "--build-limit", "--", key, "3", "4"))
             stale = {**form, "token": token, "value": "5"}
             status, body = self.post(console_tune.PAGE_PATH, urlencode(stale), origin=origin)
@@ -3628,42 +3627,25 @@ const choose=async(group,target,when)=>{
             self.assertIn(f"{key}=3", config.read_text())
             self.assertIn(f"{cloud_key}=8", config.read_text())
 
-    def test_builds_tune_holds_writes_for_undo_and_replays_only_a_confirmed_hold(self) -> None:
+    def test_a_setting_save_has_no_undo_and_refuses_a_wrong_replay_proof(self) -> None:
         path = console_tune.PAGE_PATH
         origin = f"http://127.0.0.1:{self.port}"
-        result = console_tune.TuneOutcome(console_tune.Saved(), conf.UsableLiveValue("off"), 123.0)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(settings_page, "undo_seconds", return_value=30),
-              patch.object(console_tune, "save", return_value=result) as save):
-            form = {"page": "builds", "key": "enabled.mac-linux", "shown_value": "on", "value": "off",
-                    "token": self.server.new_item_token}
-            headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
-            status, _ = self.post(path, urlencode({**form, "token": "wrong"}), origin=origin, headers=headers)
-            self.assertEqual(status, 403)
-            status, _ = self.post(path, urlencode(form), origin=origin,
+              patch.object(console_tune, "save") as save):
+            token = self.server.new_item_token
+            lane = {"page": "machines", "key": "lanes.natedev.hana", "shown_value": "4", "value": "3", "token": token}
+            setting = {"page": "settings", "key": "github_unlock_days", "value": "7", "token": token}
+            status, _ = self.post(path, urlencode(lane), origin=origin,
                                   headers={send_hold.REPLAY_HEADER: "1", send_hold.REPLAY_PROOF_HEADER: "wrong"})
             self.assertEqual(status, 409)
-            other_page = {"page": "settings", "key": "github_unlock_days", "value": "7", "token": self.server.new_item_token}
-            status, body = self.post(path, urlencode(other_page), origin=origin, headers=headers)
-            self.assertEqual(status, 400, body)
-            self.assertIn(b"Use Undo on the Builds page.", body)
-            for undo in (True, False):
-                hold = send_hold.new_hold_id()
-                status, body = self.post(path, urlencode(form), origin=origin,
-                                         headers={**headers, send_hold.REQUEST_HEADER: hold})
-                self.assertEqual(status, 202, body)
-                save.assert_not_called()
-                endpoint = f"{send_hold.HOLD_PATH}/{hold}"
-                if undo:
-                    self.assertEqual(self.post(endpoint + "/undo", "", origin=origin)[0], 200)
-                    self.assertFalse(self.server.send_holds.send_now(hold))
-                else:
-                    self.assertTrue(self.server.send_holds.send_now(hold))
-                    response = self.request(endpoint)
-                    self.assertEqual(response.status, 200, response.body)
-                    self.assertEqual(json.loads(response.body),
-                                     {"state": "saved", "live_value": "off", "live_read_at": 123.0})
-                    save.assert_called_once_with("builds", "enabled.mac-linux", "off", shown_value="on")
+            for form in (lane, setting):
+                with self.subTest(page=form["page"]):
+                    status, body = self.post(path, urlencode(form), origin=origin, headers={
+                        send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: send_hold.new_hold_id()})
+                    self.assertEqual(status, 400, body)
+                    self.assertIn(b"This setting has no Undo.", body)
+            save.assert_not_called()
 
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"
