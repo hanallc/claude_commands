@@ -21,6 +21,7 @@ from unittest import mock
 
 from scripts.lib import build_folder_lock, build_folders, test_hang_guard
 from scripts.lib.build_copies_test_support import record_legacy_worktree
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -398,19 +399,19 @@ print('warning', file=sys.stderr)
         notes = self.root / "notes"
         self.write_program(self.tools / "logger", f"import sys\nopen({str(notes)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n")
 
-        def start(worktree: str, name: str = "demo", kind: str = "lib", manifest: Path = crate) -> subprocess.Popen[str]:
+        def start(worktree: str, name: str = "demo", kind: str = "lib", manifest: Path = crate) -> ManagedProcess[str]:
             target = self.root / worktree / "deps"
             target.mkdir(parents=True, exist_ok=True)
-            return subprocess.Popen(
+            return launch(
                 [str(SCRIPTS / "shared_keys/sccache"), "rustc", "--crate-name", "demo", str(source), "--crate-type", kind,
                  "-C", "extra-filename=-1a", "--out-dir", str(target)],
                 env=self.env | {
                     "PATH": f"{self.tools}{os.pathsep}{os.environ['PATH']}", "OUT_DIR": str(self.root / worktree / "build/demo/out"),
                     "OUT_DIR_LOG": str(log), "CARGO_MANIFEST_DIR": str(manifest), "CARGO_PKG_NAME": name,
-                }, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                }, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
 
-        def finish(worktree: str, compiler: subprocess.Popen[str]) -> None:
+        def finish(worktree: str, compiler: ManagedProcess[str]) -> None:
             with compiler:
                 _, error = compiler.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
             self.assertEqual((compiler.returncode, error), (0, "warning\n"))
@@ -448,7 +449,7 @@ print('warning', file=sys.stderr)
                 while not (log.exists() and log.read_text().endswith("\n")):
                     self.assertIsNone(compiler.poll())
                     time.sleep(0.01)
-                os.killpg(compiler.pid, signal.SIGINT)
+                compiler.send_group_signal(signal.SIGINT)
                 _ = compiler.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
             self.assertEqual((compiler.returncode, log.read_text().splitlines()), (-signal.SIGINT, [shared]))
             self.assertEqual(list(copies.iterdir()), [])
