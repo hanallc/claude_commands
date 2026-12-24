@@ -50,7 +50,8 @@ from scripts.lib.test_models_registry import use_default_code_mode
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
 from scripts.review_links import (
-    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, save_receipts, send_hold, serve, studio_cache,
+    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, review_page, save_receipts, send_hold, serve,
+    studio_cache,
 )
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
@@ -6564,6 +6565,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             bound_address: str = "127.0.0.1"
             mode: serve.ServerMode = serve.ServerMode.LIVE
             accounts_cache: serve.AccountsPageCache = serve.AccountsPageCache()
+            review_cache: review_page.ReviewSnapshotCache = review_page.ReviewSnapshotCache(home, start_worker=False)
 
             def reset_accounts_cache(self) -> None:
                 self.accounts_cache = serve.AccountsPageCache(render_page=self.accounts_cache.render_page)
