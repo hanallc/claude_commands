@@ -4961,12 +4961,14 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  words.value='What changed?';words.dispatchEvent(new Event('input'));
  check(!ask?.disabled,'words enable Ask question');
  const question=submit('question');losePost();await flush();
+ await openItem();
  const feedback=submit('tell');losePost();await flush();
  check(question.id!==feedback.id,'Ask and Tell use different request IDs');
  const retry=submit('question');
  check(retry.id===question.id && retry.token===question.token,'an exact Ask retry keeps its signature');
  finishPost({item_state:'Working',parked:'false'});await flush();
- check(words.value==='' && ask.disabled,'a saved question clears the box');
+ await openItem();
+ check(form.elements.words.value==='' && form.querySelector('[value="question"]').disabled,'a saved question clears the box');
 ''', add_item=False)
 
         root = self.root / "reviews"
@@ -4984,9 +4986,9 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  refreshMarkup=AFTER_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
- const current=recordDetails(document.querySelector('[data-number="1"]')).querySelector('[data-feedback-form]');
+ const sent=form,current=await openItem();
  const ask=current.querySelector('[value="question"]');
- check(current!==form && current.querySelector('[value="tell"]').textContent==='Tell morty',
+ check(current!==sent && current.querySelector('[value="tell"]').textContent==='Tell morty',
        'The refreshed form names the new producer for Tell.');
  check(ask.getAttribute('aria-label')==='Ask question, '+name,
        'The exact Ask retry keeps the original receiver on its button.');
@@ -6304,7 +6306,7 @@ document.body.append(result);
   row.querySelector('.list-state').textContent==='Working' &&
   row.querySelector('.list-state').nextElementSibling?.textContent==='Needs me',
   'The note appears below the state and mark.');
- check(changes.join()==='POST','The chip changes without a refresh.');
+ check(changes.join()==='POST,GET','The List reads its rows one time after the save.');
  check(count.textContent==='2 of 2 items shown · 1 need you','All counts the saved row.');
  const needsMe=document.getElementById('filter-show-needs-me');
  const staffChip=(name,id)=>document.querySelector('[data-filter-row="'+name+'"] [data-filter-value="staff:'+id+'"]');

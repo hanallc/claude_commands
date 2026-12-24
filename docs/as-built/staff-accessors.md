@@ -658,6 +658,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/save_receipts.py` | read | `snapshot`, `by_id` and `delivery_recorded` find the record and the owner message of a stored save. `StaffId` and `TopItem` (types) name the keeper and the top item. |
 | `scripts/review_links/sequence_unlinks.py` | read | StaffId (type) names the keeper of the Sequence in a held unlink. |
 | `scripts/review_links/unapplied_saves.py` | read | `snapshot` finds the destination and the reply target of words that did not apply. `StaffId` (type) names the keeper and the producer. |
+| `scripts/review_links/item_details.py` | read | StaffId names the List folder of an item. |
 | `scripts/review_links/serve.py` | read | snapshot supplies the recipients for the New item dialog. |
 | `scripts/review_links/staff_names.py` | read | snapshot gives the staff rows; StaffRow kind and name pick each staff name's role color for the console pages |
 | `scripts/review_links/list_draft.py` | read | StaffId identifies the List producer and the notice recipients. |

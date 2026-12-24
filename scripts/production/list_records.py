@@ -1164,6 +1164,8 @@ class ListItem:
     proofs: tuple[ListProof, ...] = ()
     agent_questions: tuple[AgentQuestion, ...] = ()
     display_only: bool = data_field(default=False, compare=False, repr=False)
+    # A published row has no log, so it carries the result of the_list.nate_waits_for_team.
+    published_team_turn: bool | None = data_field(default=None, compare=False, repr=False)
     unknown_fields: tuple[tuple[str, str], ...] = ()
     unknown_sections: tuple[tuple[str, str], ...] = ()
 

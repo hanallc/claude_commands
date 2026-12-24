@@ -424,6 +424,15 @@ class _FolderHistory:
     folders: tuple[Path, ...]
     tips: frozenset[str] | None
 
+    def current(self, sources: list[Path] | None) -> bool:
+        """Tell if no source changed. Add the sources, so the caller can see a later change."""
+        if not _stamps_match(self.stamps):
+            return False
+        if sources is None:
+            return True
+        sources.extend(self.stamps)
+        return _stamps_match(self.stamps)
+
     def still_true(self, stamps: dict[Path, FileStamp], tips: frozenset[str] | None,
                    repository: Path, relative: str) -> bool:
         """Tell if only refs moved and no added or dropped commit changes the document."""
@@ -705,6 +714,44 @@ def _history_again(doc: Path, review_scan: bool, history_scope: _HistoryRefs) ->
     return tuple(historical_issue_folders(doc, review_scan=review_scan, history_scope=history_scope))
 
 
+def _history_limit() -> int | None:
+    try:
+        return conf.read("production").whole("record_store.history_cache_entries")
+    except conf.Unusable:
+        return None
+
+
+def _git_environment() -> tuple[tuple[str, str], ...]:
+    """Return the variables that can change the result of a Git history command."""
+    return tuple(sorted((key, value) for key, value in os.environ.items()
+                        if key.startswith("GIT_") or key in ("HOME", "PATH", "XDG_CONFIG_HOME")))
+
+
+def _kept_history(key: tuple[Path, _HistoryRefs], query: Path, environment: tuple[tuple[str, str], ...],
+                  limit: int | None) -> _FolderHistory | None:
+    """Return the kept history of the same question. The caller checks that its sources did not change."""
+    if limit is None:
+        return None
+    with _history_lock:
+        kept = _history_cache.get(key)
+        if kept is not None:
+            _history_cache.move_to_end(key)
+        while len(_history_cache) > limit:
+            _ = _history_cache.popitem(last=False)
+    return kept if kept is not None and kept.query == query and kept.environment == environment else None
+
+
+def _keep_history(key: tuple[Path, _HistoryRefs], history: _FolderHistory, limit: int | None) -> None:
+    """Keep a history whose sources stayed the same during the read. Remove the oldest one above the limit."""
+    if limit is None or not _stamps_match(history.stamps):
+        return
+    with _history_lock:
+        _history_cache[key] = history
+        _history_cache.move_to_end(key)
+        if len(_history_cache) > limit:
+            _ = _history_cache.popitem(last=False)
+
+
 def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
                              review_scan: bool = False, history_scope: _HistoryRefs = HistoryScope.ALL) -> Iterator[Path]:
     """Reuse successful Git history until a repository input changes."""
@@ -716,34 +763,18 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
             raise OSError(f"Cannot track a Git directory override for {doc}.")
         yield from _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope) or ()
         return
-    try:
-        history_limit = conf.read("production").whole("record_store.history_cache_entries")
-    except conf.Unusable:
-        history_limit = None
+    history_limit = _history_limit()
     with review_scan_input(doc, enabled=review_scan):
         resolved = doc.parent.resolve() / doc.name
     query = doc.absolute()
     key = (resolved, history_scope)
-    environment = tuple(sorted((key, value) for key, value in os.environ.items()
-                               if key.startswith("GIT_") or key in ("HOME", "PATH", "XDG_CONFIG_HOME")))
-    cached = None
-    if history_limit is not None:
-        with _history_lock:
-            cached = _history_cache.get(key)
-            if cached is not None:
-                _history_cache.move_to_end(key)
-            while len(_history_cache) > history_limit:
-                _ = _history_cache.popitem(last=False)
-        if cached is not None and (cached.query != query or cached.environment != environment):
-            cached = None
-        if cached is not None and _stamps_match(cached.stamps):
-            if sources is not None:
-                sources.extend(cached.stamps)
-            if sources is None or _stamps_match(cached.stamps):
-                _derive_history(sources, cached.stamps, cached.folders, cached.tips,
-                                doc.parent, doc.name, lambda: _history_again(doc, review_scan, history_scope), history_scope)
-                yield from cached.folders
-                return
+    environment = _git_environment()
+    cached = _kept_history(key, query, environment, history_limit)
+    if cached is not None and cached.current(sources):
+        _derive_history(sources, cached.stamps, cached.folders, cached.tips,
+                        doc.parent, doc.name, lambda: _history_again(doc, review_scan, history_scope), history_scope)
+        yield from cached.folders
+        return
 
     with review_scan_input(resolved.parent, enabled=review_scan):
         root = None
@@ -782,12 +813,7 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
     if stamps:
         _derive_history(sources, stamps, folders, tips, doc.parent, doc.name,
                         lambda: _history_again(doc, review_scan, history_scope), history_scope)
-    if history_limit is not None and stamps and _stamps_match(stamps):
-        with _history_lock:
-            _history_cache[key] = _FolderHistory(query, environment, stamps, folders, tips)
-            _history_cache.move_to_end(key)
-            if len(_history_cache) > history_limit:
-                _ = _history_cache.popitem(last=False)
+        _keep_history(key, _FolderHistory(query, environment, stamps, folders, tips), history_limit)
     yield from folders
 
 
@@ -814,20 +840,35 @@ def _backup_issue_folders(owner: staff.StaffId, doc: Path, sources: list[Path] |
     with review_scan_input(backup, enabled=review_scan):
         if not backup.is_dir():
             return ()
+        def read_again() -> tuple[Path, ...] | None:
+            return _read_folder_log(backup, relative, doc, review_scan=review_scan, history_scope=history_scope)
+
+        key, query, environment = (backup / relative, history_scope), doc.absolute(), _git_environment()
+        limit = None if os.environ.get("GIT_DIR") else _history_limit()
         try:
+            cached = _kept_history(key, query, environment, limit)
+            if cached is not None and cached.current(sources):
+                _derive_history(sources, (backup / ".git", *cached.stamps), cached.folders, cached.tips,
+                                backup, relative, read_again, history_scope)
+                return cached.folders
             stamps: dict[Path, FileStamp] = {}
             if sources is not None:
                 stamps = _history_inputs(backup, backup / relative, sources, history_scope)
-            tips = _history_tips(sources, backup, history_scope)
-            folders = _read_folder_log(backup, relative, doc, review_scan=review_scan, history_scope=history_scope)
+            tips = _history_tips(sources, backup, history_scope, cache=bool(limit and stamps))
+            # Most backup commits do not change this document, so the log is not necessary for them.
+            if cached is not None and stamps and cached.still_true(stamps, tips, backup, relative):
+                folders: tuple[Path, ...] | None = cached.folders
+            else:
+                folders = read_again()
             _derive_history(sources, (backup / ".git", *stamps), folders, tips, backup, relative,
-                            lambda: _read_folder_log(backup, relative, doc, review_scan=review_scan,
-                                                     history_scope=history_scope), history_scope)
+                            read_again, history_scope)
             if folders is None:
                 skipped = _skipped_production_backups.get(None)
                 if skipped is not None:
                     skipped.add(backup)
                 return ()
+            if stamps:
+                _keep_history(key, _FolderHistory(query, environment, stamps, folders, tips), limit)
             return folders
         except (git_files.GitFilesError, ValueError) as error:
             raise OSError(f"{doc}: cannot find backup history: {error}") from error
