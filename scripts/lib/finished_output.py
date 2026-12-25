@@ -1578,11 +1578,11 @@ def _listed_output_use(path: Path, protected: ProtectedOutputs | str) -> str:
 
 
 def _read_fact[Fact](read: Callable[[], Fact]) -> Fact | str:
-    """Read one fact, or give the reason that the read failed."""
+    """Read one fact, or give the reason that the read failed. The reason is never empty, because an empty one means no use."""
     try:
         return read()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        return removal_guard.single_line(error)
+        return removal_guard.single_line(error) or type(error).__name__
 
 
 def _authority_output_use(paths: tuple[Path, ...], root: Path,

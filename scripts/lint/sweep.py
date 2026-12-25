@@ -6885,7 +6885,13 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
             if unit_folder.name not in units:
                 # A sweep after a merge judges only the worktrees of the merged branches.
                 if paths is None or any(path.is_relative_to(unit_folder) for path in paths):
-                    print(f"kept {str(unit_folder)!r}: the staff record has no unit with this name")
+                    try:
+                        reason = ("no staff unit has this name, so only a worktree that a different unit claims gets a check"
+                                  if any(unit_folder.iterdir()) else "")
+                    except OSError as error:
+                        reason = removal_guard.single_line(error)
+                    if reason:
+                        print(f"kept {str(unit_folder)!r}: {reason}")
                 continue
             try:
                 assessed = finished_worktrees.assess_unit_worktrees(
@@ -7423,7 +7429,7 @@ class RetiredBuildSweep:
             except OSError as error:
                 print(f"kept {str(repo)!r}: {removal_guard.single_line(error)}")
         if units:
-            folders = [entry for entries in units.values() for entry in entries if removal_guard.is_real_directory(entry)]
+            folders = [entry for entries in units.values() for entry in entries]
             facts = finished_output.RetiredOutputFacts.read(self.root, folders, process_uses)
             for unit, entries in units.items():
                 self.assess_unit(unit, entries, guard, facts)
@@ -7791,11 +7797,12 @@ def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
     assessment = finished_output.UnusedOutputAssessment.read(
         build_folders.build_root(), guard, cutoff, finished.runner_uses)
     status = 0
-    # The first output loses its turn also when a stop ends its walk. Else a slow one could use the time of each sweep.
-    last = waiting[0]
+    last: Path | None = None
     try:
         while waiting and not stop_requested():
             path = waiting[0]
+            # The first output loses its turn also when a stop ends its walk. Else a slow one could use the time of each sweep.
+            last = last or path
             assessment.assess(path, plan, notices.record_failure)
             listed = isinstance(plan, removal_guard.RemovalList) and path in plan.rows
             if stop_requested() and not listed:
@@ -7807,7 +7814,7 @@ def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
                     listing, hashlib.sha256(listing.read_bytes()).hexdigest(), frozenset((path,)), guard,
                     removal_guard.print_row, stop_requested=stop_requested)
     finally:
-        if keep_turn:
+        if keep_turn and last is not None:
             save_last_unused_output(last)
     if waiting:
         print(f"unused outputs: the sweep stopped, {len(waiting)} of "

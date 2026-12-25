@@ -583,7 +583,7 @@ A numbered copy gets the check with its Git checks, at the list and before the r
 The sweep assesses the unused outputs of open worktrees and of Verify last, in the time that the approved kinds leave (`sweep.sweep_idle_outputs`). It takes them in the order of their paths and removes each one before it assesses the next one.
 Each sweep starts after the last output that a full sweep assessed, and continues at the first path after the last one. So the outputs that waited longest come first.
 The file `last-unused-output` in the lint sweep state folder names that output (`judged_outputs.in_turn`). A missing or bad file means a start at the first path.
-Only a full sweep writes the file, also when it stops at its limit. A dry run and a sweep of one repository do not write it. If the write fails, the sweep prints one line.
+Only a full sweep writes the file, also when it stops at its limit. A dry run, a sweep of one repository and a sweep that stops before the first output do not write it. If the write fails, the sweep prints one line.
 If a stop ends the walk of an output, the next sweep starts with that output. If it was the first output of the sweep, the next sweep starts after it, so one slow output cannot use the time of each sweep.
 The rows go on the one list of the sweep, which the sweep publishes again. At a stop request, the sweep prints the number of outputs that it did not assess. The rows on the list stay valid.
 
@@ -786,7 +786,8 @@ A worktree is finished when all of these are true:
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
 A worktree that gets no check has the line `kept '<path>': <reason>`:
 
-- A repository folder with no usable main checkout has one line. A unit folder whose name is no unit in the staff record has one line also. The line of a folder is for all worktrees in it.
+- A repository folder with no usable main checkout has one line for all worktrees in it.
+- A folder with content whose name is no unit in the staff record has one line. The sweep does not judge it as a unit folder. A worktree in it that a different unit claims still gets its check.
 - A worktree that Git cannot read, or whose Git data belongs to a different repository, has a line.
 - A worktree in a unit folder has a line if its record cannot be read, or if its record names a unit that the sweep does not judge for this repository.
 

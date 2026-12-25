@@ -717,9 +717,10 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertEqual(list(plan.rows), judged[:1])
         self.assertIn("the sweep stopped, 4 of 5 not assessed", printed.getvalue())
 
-    def judged_in_turn(self, paths: Sequence[Path], stop_at: int = 0) -> list[Path]:
-        """Run the unused outputs of a full sweep, with a stop in the walk of one output. Give the outputs that it started."""
+    def judged_in_turn(self, paths: Sequence[Path], stop_at: int = 0, *, stopped: bool = False) -> list[Path]:
+        """Run the unused outputs of a full sweep, with a stop before them or in the walk of one. Give the outputs that it started."""
         stop = sweep.SweepStop()
+        stop.requested = stopped
         judged: list[Path] = []
 
         def assess(path: Path, _rows: removal_guard.RemovalList, _on_failure: object) -> None:
@@ -749,6 +750,16 @@ class FinishedFolderTests(unittest.TestCase):
         # A stop in the walk of the first output still gives the turn to the output after it.
         self.assertEqual(self.judged_in_turn(paths, stop_at=1), [c])
         self.assertEqual(self.judged_in_turn(paths), [d, a, b, c])
+
+    def test_a_stop_before_the_first_unused_output_leaves_the_turn_record(self) -> None:
+        paths = tuple(self.build / "proof/unit" / name for name in "abc")
+        record = judged_outputs.turn_path()
+        self.assertEqual(self.judged_in_turn(paths, stopped=True), [])
+        self.assertFalse(record.exists())
+        self.assertEqual(self.judged_in_turn(paths, stop_at=1), [paths[0]])
+        saved = record.read_bytes()
+        self.assertEqual(self.judged_in_turn(paths, stopped=True), [])
+        self.assertEqual(record.read_bytes(), saved)
 
     def test_a_missing_or_bad_turn_record_starts_at_the_first_unused_output(self) -> None:
         paths = tuple(self.build / "proof/unit" / name for name in "abc")
@@ -812,8 +823,26 @@ class FinishedFolderTests(unittest.TestCase):
                 retired.assess(finished_output.ALL_SWEEP_FOLDERS, removal_guard.ListMode.PRINT_ONLY, removing=False)
                 reader.side_effect = None
                 self.assertEqual(retired.rows, {})
+            # A fault with no text is not "no use".
+            processes.side_effect = OSError()
+            retired.assess(finished_output.ALL_SWEEP_FOLDERS, removal_guard.ListMode.PRINT_ONLY, removing=False)
+            self.assertEqual(retired.rows, {})
         for folder in folders:
             self.assertEqual(printed.getvalue().count(f"kept {str(folder)!r}: fixture fault\n"), 3, printed.getvalue())
+            self.assertEqual(printed.getvalue().count(f"kept {str(folder)!r}: OSError\n"), 1, printed.getvalue())
+
+    @unittest.skipUnless(sys.platform == "linux", "the Mac skips the retired unit rule")
+    def test_a_retired_unit_folder_that_permits_no_search_keeps_only_its_own_outputs(self) -> None:
+        retired, folders = self.retired_listing()
+        closed = folders[1]
+        self.addCleanup(closed.parent.chmod, 0o755)
+        closed.parent.chmod(0o444)
+        with (mock.patch.object(sweep, "process_uses", partial(finished_output.process_uses, proc=str(self.proc))),
+              redirect_stdout(io.StringIO()) as printed):
+            retired.assess(finished_output.ALL_SWEEP_FOLDERS, removal_guard.ListMode.PRINT_ONLY, removing=False)
+        self.assertEqual([path for path, step in retired.rows.items() if step is sweep.RetiredBuildStep.OUTPUT],
+                         [folders[0], folders[2]], printed.getvalue())
+        self.assertEqual(printed.getvalue().count(f"kept {str(closed)!r}: [Errno 13]"), 1, printed.getvalue())
 
     @unittest.skipUnless(sys.platform == "linux", "the Mac skips the retired unit rule")
     def test_a_use_that_starts_after_the_listing_keeps_a_retired_output(self) -> None:
@@ -1561,6 +1590,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         output_folder = build_folders.build_root() / "proof/unit"
         for folder in ("other/unit/work", "proof/departed/work", ".hidden/unit"):
             (self.workspace / folder).mkdir(parents=True)
+        (self.workspace / "proof/empty").mkdir()
         _ = (units / "fresh/.git").write_text("damaged")
         (units / "ahead/.git").unlink()
         self.git(units / "ahead", "init", "-q")
@@ -1573,7 +1603,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         printed = self.sweep("report")
         for path, reason in (
                 (self.workspace / "other", f"{self.base / 'rust/other'}: no main checkout for 'other'"),
-                (self.workspace / "proof/departed", "the staff record has no unit with this name"),
+                (self.workspace / "proof/departed", "no staff unit has this name, so only a worktree that a different unit claims gets a check\n"),
                 (units / "fresh", "cannot read the Git data of the worktree: "),
                 (units / "ahead", f"the folder belongs to a different repository: {units / 'ahead/.git'}"),
                 (units / "synced", f"the worktree record names 'departed', and no unit with this name has a folder in {units.parent}"),
@@ -1582,6 +1612,7 @@ class FinishedWorktreeTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(printed.count(f"kept {str(path)!r}: {reason}"), 1, printed)
         self.assertNotIn(".hidden", printed)
+        self.assertNotIn(str(self.workspace / "proof/empty"), printed)
         self.assertNotIn(str(self.workspace / "other/unit"), printed)
         self.assertNotIn("kept for a manual removal list", printed)
         Path(os.environ["STAFF_FILE"]).unlink()
