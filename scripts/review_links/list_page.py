@@ -1551,7 +1551,7 @@ def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
         words = schedule.words
     return (f'<div class="list-schedule-fields schedule-fields" data-schedule-fields{attributes}>'
             + f'<label for="schedule-words-{key}">At that time, do this</label>'
-            + f'<textarea id="schedule-words-{key}" rows="3" data-schedule-words {pasted_image.ATTRIBUTE}>'
+            + f'<textarea id="schedule-words-{key}" rows="3" data-schedule-words {pasted_image.ATTRIBUTE}="schedule-words-{key}">'
             + html.escape(words) + '</textarea>'
             + f'<small>Goes to {owner}, the owner. A copy goes to {producer}, the producer.</small>'
             + schedule_controls.repeat_fields(f"repeat-{key}") + '</div>')
@@ -1808,7 +1808,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     # List 1088: the text box and every button of the item are one box; the buttons sit in its bottom bar.
     return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden
             + mockup_setting(entry) + '<div class="list-composer">'
-            + f'<textarea name="words" id="words-{key}" rows="4" {pasted_image.ATTRIBUTE} '
+            + f'<textarea name="words" id="words-{key}" rows="4" {pasted_image.ATTRIBUTE}="words-{key}" '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
             + '<div class="list-composer-bar"><div class="list-actions">' + (approval_buttons or work_buttons(entry))
             + close + read + top + unpause_button(entry.item)
@@ -8567,7 +8567,8 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 [data-agent-reply] textarea{width:100%;box-sizing:border-box;padding:12px 14px}
 [data-feedback-form] .list-composer textarea{display:block;width:100%;min-height:92px;margin:0;padding:12px 14px;border:0;
  border-radius:10px 10px 0 0;background:transparent;font-size:15px;line-height:23px;outline:0}
-.list-composer .paste-image-previews{margin:0 14px 8px}
+.list-composer :is(.paste-image-previews,.paste-image-status){margin:0 14px 8px}
+.list-composer .paste-image-errors>div{margin:0 14px 8px}
 .list-composer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border-top:1px solid var(--line);
  border-radius:0 0 10px 10px;background:light-dark(#f4f3f0,#1f1f1d)}
 .list-composer-bar .list-actions{margin:0;gap:8px}
@@ -10066,7 +10067,7 @@ function itemHasWords(itemKey,options){
 function releaseDraftRows(){
  for(const key of retainedRows){
   const row=rowIn(content,key);
-  if(rowHasWords(row) || row && hasUnsavedPicture(row)) continue;
+  if(rowHasWords(row)) continue;
   retainedRows.delete(key);
   if(tableView.openItem===row) tableView.closeCard(key);
   row?.remove();
@@ -10161,35 +10162,8 @@ function restoreStudioDrafts(){
  loadDraftRows();
 }
 const syncOpenForm=()=>recordDetails(tableView.openItem)?.querySelector('[data-feedback-form]')?.syncRepair?.();
-const hasUnsavedPicture=row=>[...recordDetails(row).querySelectorAll('textarea[data-paste-image]')]
- .some(box=>document.hasUnresolvedImagePaste?.(box));
-// A row that stays for its words shows the state from before the item closed.
-const keepsOldCard=row=>retainedRows.has(row.dataset.key) && row.dataset.state!=='Closed';
-// Read it again when its card is not open and has no picture to save.
-const needsClosedRow=row=>keepsOldCard(row) && row!==tableView.openItem && !hasUnsavedPicture(row);
-// A script sends an input event when a picture is saved or deleted. The next refresh can then replace the open card of a closed item.
-// Typed words need no new read. Each refresh reads a collapsed card with loadDraftRows.
-document.addEventListener('input',event=>{
- const row=!event.isTrusted && recordFromDetail(event.target);
- if(row && row===tableView.openItem && keepsOldCard(row) && !hasUnsavedPicture(row)) refreshNeeded=true;
-});
-// An upload stops when its card leaves the page. The new row takes the old detail, and the current detail replaces it after the upload.
-function moveUnsavedPicture(old,row){
- if(old===tableView.openItem || !hasUnsavedPicture(old)) return;
- const detail=recordDetails(row);
- detail.replaceChildren(...recordDetails(old).childNodes);
- detail.firstElementChild.dataset.oldDetail='';
- row.dataset.detailRevision=old.dataset.detailRevision;
-}
-function replaceRow(old,row){
- // The old card of a closed item stays until its pictures are saved. loadDraftRows then reads the closed row.
- if(row.dataset.state==='Closed' && old.dataset.state!=='Closed' && old!==tableView.openItem && hasUnsavedPicture(old)){
-  retainedRows.add(old.dataset.key);
-  return;
- }
- moveUnsavedPicture(old,row);
- old.replaceWith(row);
-}
+// A row that stays for its words shows the state from before the item closed. Read it again when its card is not open.
+const needsClosedRow=row=>retainedRows.has(row.dataset.key) && row.dataset.state!=='Closed' && row!==tableView.openItem;
 function loadDraftRows(){
  for(const key of new Set(draftKeys())){
   const row=rowIn(content,key);
@@ -10550,7 +10524,8 @@ const approvalStates=new WeakMap();
 const answerNotices=new Map();
 function restoreMissingAnswers(item){
  const detail=recordDetails(item);
- if(!detail?.querySelector('[data-feedback-form] textarea[name=words]')) return;
+ const box=detail?.querySelector('[data-feedback-form] textarea[name=words]');
+ if(!box) return;
  const key=item.dataset.key;
  for(const [id,draft] of agentDrafts){
   if(!id.startsWith(key+'/') || draft.sending || draft.requestId ||
@@ -10561,6 +10536,7 @@ function restoreMissingAnswers(item){
  for(const [id,{edit,message}] of reviewDrafts){
   if(edit?.itemKey!==key || edit.requestId || !edit.draft.feedback ||
      detail.querySelector('[data-studio-question-card="'+CSS.escape(id)+'"],[data-studio-change="'+CSS.escape(id)+'"]')) continue;
+  document.movePastedPictures?.('words-'+id,box);
   returnStudioWords([key,{words:edit.draft.feedback},'words'],message);
   reviewDrafts.delete(id);
  }
@@ -11177,7 +11153,7 @@ function releaseClosedQuestionUpdate(){
  if(!item.isConnected || tableView.openItem===item || item.dataset.detailRevision!==revision) return;
  const focused=item.contains(document.activeElement);
  latest.hidden=item.hidden;
- replaceRow(item,latest);
+ item.replaceWith(latest);
  if(focused) latest.querySelector('.list-toggle').focus({preventScroll:true});
  queueMicrotask(()=>{if(latest.isConnected) tableView.apply();});
 }
@@ -11399,7 +11375,7 @@ async function replaceOldDetail(key,view,old){
   return row?.dataset.key===key && view.openSession===session && old.hasAttribute('data-old-detail') &&
    recordDetails(row).contains(old) ? row : null;
  };
- const inUse=row=>saving || hasUnsavedPicture(row) || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || sequenceFieldInUse(row);
+ const inUse=row=>saving || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || sequenceFieldInUse(row);
  try{
   while(shown()){
    const version=shown().dataset.listCardVersion,saveVersion=listSaveVersion;
@@ -11975,10 +11951,6 @@ function trackParkMenu(menu,onClose=()=>{}){
  });
  observer.observe(menu,{attributes:true,attributeFilter:['hidden']});
 }
-// Empty words end an upload. The picture prefix shows an empty box and keeps the upload.
-function showWords(box,text){
- box.value=text || (document.hasUnresolvedImagePaste?.(box) ? ''' + json.dumps(pasted_image.LINE_PREFIX.rstrip()) + r''' : '');
-}
 function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  const panel=form.querySelector('[data-schedule-template]').content.firstElementChild.cloneNode(true);
  const words=panel.querySelector('[data-schedule-words]');
@@ -12003,6 +11975,7 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
   const summary=menu.querySelector('[data-later-summary]');
   summary.textContent=summary.textContent.replace(/^(Starts|Parks until) /,words.value.trim() ? 'Starts ' : 'Parks until ');
  });
+ words.addEventListener('read-draft',()=>form.readDraft());
  until.addEventListener('input',event=>{
   if(event.detail?.edited!==false && until.value!==pickerUntil) editedUntil=until.value;
   pickerUntil=until.value;
@@ -12030,6 +12003,8 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
    recurrence.restore(draft?.repeat);
   },
   clearWords:()=>{words.value=savedWords;recurrence.update();},
+  // The closed picker is not in the form, but its box still has the draft key.
+  selectPictures:()=>window.selectPastedPictures?.(words),
   retainDate:()=>{pickerUntil=editedUntil=until.value;},
   data:(action)=>{
    const repeat=action==='schedule' ? recurrence.change() : undefined;
@@ -12458,10 +12433,9 @@ function bindFeedbackForm(form,view=tableView){
     refreshAfterListSave(true);
    }
   }
-  let retiredDraft=false;
   const retainDraft=()=>{
    const latest=drafts.get(key);
-   if(retiredDraft || latest?.stamp>draftStamp) return;
+   if(latest?.stamp>draftStamp) return;
    const schedule=waitingForm ? latest?.schedule : scheduleEditor?.draft();
    if(schedule && schedule.words===latest?.schedule?.words) schedule.requestId=latest?.schedule?.requestId;
    drafts.set(key,{error:latest?.stamp===draftStamp ? latest.error : undefined,words:waitingForm ? latest?.words ?? '' : words.value,stamp:draftStamp,unconfirmed,schedule,
@@ -12470,6 +12444,8 @@ function bindFeedbackForm(form,view=tableView){
   };
   const retain=()=>{retainDraft();syncTell();};
   form.retainDraft=retainDraft;
+  // A refusal can return words to the draft while the form is not on the page.
+  form.readDraft=()=>{const latest=drafts.get(key);if(latest) form.restoreWords(latest);};
   form.restoreWords=latest=>{
    draftStamp=latest.stamp;
    showWords(words,latest.words);
@@ -12492,8 +12468,9 @@ function bindFeedbackForm(form,view=tableView){
   };
   form.clearSentWords=(stamp,sent)=>{
    // The server removes outer spaces from the words that it sends.
-   if(words.value.trim()!==sent?.trim() || (stamp!==undefined && draftStamp!==stamp)) return;
-   showWords(words,'');syncTell();
+   // A send from the other box can take the picture out of this box first. The buttons follow this box also then.
+   if(words.value.trim()===sent?.trim() && (stamp===undefined || draftStamp===stamp)) showWords(words,'');
+   syncTell();
   };
   const clearSentDraftFields=(stamp,sent)=>{
    form.clearSentWords(stamp,sent);
@@ -12532,6 +12509,7 @@ function bindFeedbackForm(form,view=tableView){
     clear:()=>{returned();clearSavedDraft(stamp,sent);}};
   };
   words.addEventListener('input',edit);until.addEventListener('input',edit);
+  words.addEventListener('read-draft',form.readDraft);
   const parkToggle=form.querySelector('[data-later-toggle]');
   const formatParkingTime=listPickerSummary(zone);
   if(scheduleEditor) bindDateTimePicker(form,{zone,settings:parkSettings,summaryPrefix:'',
@@ -12674,6 +12652,8 @@ function bindFeedbackForm(form,view=tableView){
     fresh=newRequest();
    }
    if(action==='park' || (action==='schedule' && schedule.startChanged)) scheduleEditor?.retainDate();
+   // These actions end the instruction without its pictures. Take the pictures at the press, so no upload changes the draft during the save.
+   const endedPictures=action!=='schedule' && (scheduleWrite || schedule?.scope) ? scheduleEditor?.selectPictures()?.() : undefined;
    retainDraft();
    const bugWorks=bugVerdicts && action==='works';
    const carriesActionWords=(bugWorks || ['read','park','unpark','unpause','unschedule','top'].includes(action)) &&
@@ -12692,8 +12672,9 @@ function bindFeedbackForm(form,view=tableView){
     if(clearWords) words.value='';
     drafts.set(key,{...latest,words:clearWords ? '' : latest.words,
      schedule:clearSchedule ? undefined : latest.schedule});
+    // The form can stay on the page or get the path of a picture, so it shows the draft without the sent fields.
+    form.restoreWords(drafts.get(key));
     showDraftInCopies();
-    retiredDraft=true;
     if(clearWords) persistDraft();
    };
    startListSave();
@@ -12739,7 +12720,7 @@ function bindFeedbackForm(form,view=tableView){
    let focusChoice;
    const trackFocus=event=>{if(event.target!==document.body) focusChoice=event.target;};
    if(hadFocus) document.addEventListener('focusin',trackFocus);
-   let saved=false,notApplied=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
+   let saved=false,applied=false,notApplied=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
    let keptByFilter=false;
    let removeConfirmedClosed=false;
    let refreshQuestionUpdate=false,linkedAnswerChanged=false;
@@ -12878,7 +12859,7 @@ function bindFeedbackForm(form,view=tableView){
      if(releasesLink) restoreLink=view.releaseLink(key);
     };
    }});
-   if(action==='schedule' || usesWords || carriesActionWords) bindPictures(hold,pictures);
+   if(action==='schedule' || action==='remove' || usesWords || carriesActionWords) bindPictures(hold,pictures);
    if(asksQuestion){
     stops.ask(key);
     if(staysInPlace) showAnswering();
@@ -13008,6 +12989,7 @@ function bindFeedbackForm(form,view=tableView){
      itemName:listItemName(key),buttonName:submitter?.getAttribute('aria-label') || submitter?.textContent.trim() || action,
      hasWords:Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim()),
      allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
+    applied=response.ok;
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
       (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
@@ -13025,7 +13007,7 @@ function bindFeedbackForm(form,view=tableView){
      !listHoldMissing(response,result) && !result?.failure_attempt);
     if(response.ok && result?.applied===false){
      // The item keeps these words with the reason that the action was not applied.
-     saved=true;
+     saved=true;applied=false;
      if(questionRead && latestRequest()) linkedReviewDrafts.delete(key);
      if(priorityWithWords){
       forgetPriorityWords(key,data.get('request'));
@@ -13092,7 +13074,7 @@ function bindFeedbackForm(form,view=tableView){
      if((!parkingReceipt && !clearsPriority) || refused || error instanceof SendUndone) throw error;
      if(parkingReceipt) await new Promise(resolve=>setTimeout(resolve,Number(content.dataset.parkRetrySeconds)*1000));
      if(clearsPriority && !latestRequest()) return;
-     retried=true;
+     retried=true;applied=false;
      result=await post();
     }
     if(!latestRequest()) return;
@@ -13104,8 +13086,6 @@ function bindFeedbackForm(form,view=tableView){
      if(!latestRequest()) return;
      stale=!currentRequest();
      clearConfirmedDraft();
-     // Without a new card, this form stays and keeps the next words.
-     if(!current || stale) retiredDraft=false;
      hold.restore();
      view.preserveRecordRowTop(()=>{
       if(questionIcon) item.querySelector('[data-label="Item"] [data-item-type]').outerHTML=questionIcon;
@@ -13307,7 +13287,7 @@ function bindFeedbackForm(form,view=tableView){
        confirmedByReadback=receipt===true || !scopedRemove && confirmed.state==='Closed';
        restore=!confirmedByReadback && confirmed.state!=='Closed';
        if(confirmedByReadback){
-        saved=true;
+        saved=applied=true;
         const reopened=stale && view.openItem?.dataset.key===key;
         if(action!=='remove' || (receipt===true && !reopened)) clearConfirmedDraft();
        }
@@ -13351,6 +13331,7 @@ function bindFeedbackForm(form,view=tableView){
      else if(!saved || !typedTell) delete submitted.requestId;
     }
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
+    if(!applied) endedPictures?.restore();
     view.preserveRecordRowTop(()=>{
      closingListForms.delete(form);
      if(latestRequest() && removeConfirmedClosed) clearItemPriorityDisplay(item,data.get('keeper'));
@@ -13371,10 +13352,7 @@ function bindFeedbackForm(form,view=tableView){
 '''), r'''      syncPriorityButton(active,controls.querySelector('[data-feedback-form]') ?? form);
       (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
      }
-     if(!stale){
-      if(retiredDraft) identity(fresh);
-      else retainDraft();
-     }
+     if(!stale) retainDraft();
      if(nextForm && !stale){
       bindFeedbackForm(nextForm,view);
       if(currentRequest())
@@ -14453,7 +14431,7 @@ function installStudioRows(list){
 function patchStudioList(fresh){
  const table=studioTable(content),incoming=studioTable(fresh);
  const wrapper=table.parentNode,placeholder=incoming.parentNode;
- for(const [old,row] of fresh.studioUpdates) replaceRow(old,row);
+ for(const [old,row] of fresh.studioUpdates) old.replaceWith(row);
  table.tHead.replaceWith(incoming.tHead);
  wrapper.querySelector('[data-empty]').replaceWith(placeholder.querySelector('[data-empty]'));
  const top=content.querySelector('.page-top');
@@ -14662,7 +14640,7 @@ function replaceListRows(fresh){
  if(fresh.sameShell && fresh.studioUpdates && !clearsAwaitingSnapshot.size &&
     !fresh.querySelector('[data-closed-row]') && fresh.studioUpdates.every(([old,row])=>
      old && old!==tableView.openItem && !old.contains(document.activeElement) && old.dataset.ownerName===row.dataset.ownerName)){
-  for(const [old,row] of fresh.studioUpdates) replaceRow(old,row);
+  for(const [old,row] of fresh.studioUpdates) old.replaceWith(row);
   content.dataset.rowSearchVersion=fresh.dataset.rowSearchVersion;
   tableView.apply(false);
   loadDraftRows();
@@ -14713,16 +14691,15 @@ function replaceListRows(fresh){
   keepClosedRows(fresh);
   for(const row of content.querySelectorAll('[data-list-item]')){
    const key=row.dataset.key;
-   if(!rowHasWords(row) && !hasUnsavedPicture(row)) continue;
+   if(!rowHasWords(row)) continue;
    const next=rowIn(fresh,key);
    if(next && next.dataset.state!=='Closed'){
-    moveUnsavedPicture(row,next);
     retainedRows.delete(key);
     continue;
    }
-   // A closed card with draft controls takes the words. The old card stays until its pictures are saved.
+   // A closed card with draft controls takes the words.
    if(!next) studioTable(fresh).append(row);
-   else if(!recordDetails(next).querySelector('[data-draft-controls]') || hasUnsavedPicture(row)) next.replaceWith(row);
+   else if(!recordDetails(next).querySelector('[data-draft-controls]')) next.replaceWith(row);
    retainedRows.add(key);
   }
  }
