@@ -183,7 +183,10 @@ class FirstRunTests(unittest.TestCase):
         line = row("/build/a/target/debug/x", "a new class of row", 1)
         self.assertIsNone(sweep.row_kind(removal_guard.ListedEntry.parse(line)))
         for reason, kind in ((finished_output.FINISHED_REASON, RemovalKind.BUILD_OUTPUT),
-                             (finished_output.IDLE_WORKTREE_OUTPUT_REASON, RemovalKind.IDLE_WORKTREE_OUTPUT)):
+                             (finished_output.IDLE_WORKTREE_OUTPUT_REASON, RemovalKind.IDLE_WORKTREE_OUTPUT),
+                             (finished_output.FINISHED_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
+                             (finished_output.IDLE_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
+                             (sweep.BERTH_STAGE_REASON, RemovalKind.CARGO_BERTH_OUTPUT)):
             with self.subTest(reason=reason), mock.patch.object(sys, "platform", "linux"):
                 self.assertIs(sweep.row_kind(removal_guard.ListedEntry.parse(row("/build/a/target", reason, 1))), kind)
         # nate approved build-output for its reasons only.
@@ -250,7 +253,7 @@ class ApproveTests(unittest.TestCase):
         self.assertFalse(self.place.folder.exists())
 
     def test_build_output_without_a_proof_record_cannot_be_approved(self) -> None:
-        for kind in ("build-output", "idle-worktree-output"):
+        for kind in ("build-output", "idle-worktree-output", "cargo-berth-output"):
             with self.subTest(kind=kind):
                 status, out = self.approve(kind)
                 self.assertEqual(status, 1)

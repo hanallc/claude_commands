@@ -10,8 +10,8 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
-Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, idle-worktree-output, old-unit,
-retired-unit-run, scratch or session.
+Use prove <rule> <list> <list> <list> for cargo-berth-output, ended-work-folder, finished-worktree,
+idle-worktree-output, old-unit, retired-unit-run, scratch or session.
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
@@ -2383,7 +2383,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Kept(f"the reason {row.reason!r} is in no approved kind")
     if kind is removal_approval.RemovalKind.RETIRED_UNIT_BUILD:
         return removal_guard.Kept("only the retired unit sweep can remove this folder")
-    if fault := removal_approval.approval_fault(kind):
+    if fault := (berth_output_fault() if kind is removal_approval.RemovalKind.CARGO_BERTH_OUTPUT
+                 else removal_approval.approval_fault(kind)):
         return removal_guard.Kept(fault)
     if kind is removal_approval.RemovalKind.BUILD_OUTPUT and not BUILD_OUTPUT_RULE.proved():
         return removal_guard.Kept("old build output waits for the build-output proof record")
@@ -2401,9 +2402,11 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
                 raise
         # The guard checks the path template before the removal opens any folder.
         _, form = guard.checked_location(row.path)
-        idle_forms = (removal_guard.Form.VERIFY, removal_guard.Form.SHORT)
-        if (form not in idle_forms if row.reason == finished_output.IDLE_WORKTREE_OUTPUT_REASON
-                else form is removal_guard.Form.VERIFY):
+        idle_forms = {
+            finished_output.IDLE_WORKTREE_OUTPUT_REASON: (removal_guard.Form.VERIFY, removal_guard.Form.SHORT),
+            finished_output.IDLE_BERTH_REASON: (removal_guard.Form.SHORT,),
+        }.get(row.reason)
+        if form is removal_guard.Form.VERIFY if idle_forms is None else form not in idle_forms:
             return removal_guard.Kept("the folder form does not fit the reason of the row")
         with build_folders.authorized_removal_parent(row.path, root=guard.root) as parent:
             result = finished_output.remove_listed_output(
@@ -5987,6 +5990,7 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
     kinds = removal_approval.RemovalKind
     return {kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
             kinds.IDLE_WORKTREE_OUTPUT: IDLE_WORKTREE_OUTPUT_RULE,
+            kinds.CARGO_BERTH_OUTPUT: CARGO_BERTH_OUTPUT_RULE,
             kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
             kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
@@ -6019,6 +6023,11 @@ IDLE_WORKTREE_OUTPUT_RULE = removal_proof.RemovalProof(
     removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT.value,
     f"{removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT.value}-removal-proof.json",
     frozenset({finished_output.IDLE_WORKTREE_OUTPUT_REASON}))
+BERTH_STAGE_REASON = "a removal of an output with test repositories of cargo-berth started and did not end"
+CARGO_BERTH_OUTPUT_RULE = removal_proof.RemovalProof(
+    removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value,
+    f"{removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value}-removal-proof.json",
+    frozenset({*finished_output.BERTH_REASONS.values(), BERTH_STAGE_REASON}))
 
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
@@ -6032,6 +6041,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         return kinds.RETIRED_UNIT_BUILD
     if row.tool is removal_guard.Tool.BUILD and row.reason == finished_output.IDLE_WORKTREE_OUTPUT_REASON:
         return kinds.IDLE_WORKTREE_OUTPUT
+    if row.tool is removal_guard.Tool.BUILD and row.reason in CARGO_BERTH_OUTPUT_RULE.reasons:
+        return kinds.CARGO_BERTH_OUTPUT
     if row.tool is removal_guard.Tool.DATACLASS:
         return kinds.DATACLASS_CODE
     if row.tool is removal_guard.Tool.TEMPORARY:
@@ -7346,6 +7357,13 @@ UNFINISHED_REASON = "a removal of this folder started and did not end"
 GIT_STAGE_REASON = "a stopped removal of this folder holds Git data"
 
 
+def berth_output_fault() -> str:
+    """Give the reason that the kind cargo-berth-output may not remove, or an empty string."""
+    return (removal_approval.approval_fault(removal_approval.RemovalKind.CARGO_BERTH_OUTPUT)
+            or ("" if CARGO_BERTH_OUTPUT_RULE.proved() else
+                "output with test repositories of cargo-berth waits for the cargo-berth-output proof record"))
+
+
 @dataclass
 class UnfinishedRemovals:
     ready: list[build_folders.ReadyStage] = field(default_factory=list)
@@ -7359,14 +7377,15 @@ class UnfinishedRemovals:
                 if isinstance(result, build_folders.StageNeedsPerson) and isinstance(plan, removal_guard.RemovalList):
                     _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, GIT_STAGE_REASON)
                 continue
+            reason = BERTH_STAGE_REASON if result.test_repositories else UNFINISHED_REASON
             if isinstance(plan, removal_guard.RemovalList):
                 if path in plan.rows:
                     print(f"kept {str(path)!r}: another sweep row names this stage")
                     self.kept += 1
                     continue
-                _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, UNFINISHED_REASON)
+                _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, reason)
             else:
-                print(f"would remove {str(path)!r}: {UNFINISHED_REASON}")
+                print(f"would remove {str(path)!r}: {reason}")
             self.ready.append(result)
 
     def finish(self) -> int:
@@ -7375,6 +7394,9 @@ class UnfinishedRemovals:
             path = stage.path
             if stop_requested():
                 print(f"kept {str(path)!r}: the sweep stopped")
+                continue
+            if stage.test_repositories and (fault := berth_output_fault()):
+                print(f"kept {str(path)!r}: {fault}")
                 continue
             try:
                 size = build_folders.stage_bytes(path)
@@ -7386,7 +7408,7 @@ class UnfinishedRemovals:
                 print(f"kept {str(path)!r}: {result.reason}")
                 continue
             removed += 1
-            print(f"removed {str(path)!r}: {UNFINISHED_REASON}")
+            print(f"removed {str(path)!r}: {BERTH_STAGE_REASON if stage.test_repositories else UNFINISHED_REASON}")
             if isinstance(result, build_folders.StageMetadataKept):
                 print(f"metadata stays for {str(path)!r}: {result.reason}", file=sys.stderr)
                 status = 1
@@ -7525,8 +7547,8 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                     status |= removal_guard.remove_list(
                         listing, digest,
                         select=lambda row: row.reason not in (
-                            finished_output.RETIRED_BUILD_REASON, UNFINISHED_REASON, GIT_STAGE_REASON,
-                            FINISHED_WORKTREE_REASON),
+                            finished_output.RETIRED_BUILD_REASON, UNFINISHED_REASON, FINISHED_WORKTREE_REASON,
+                            BERTH_STAGE_REASON, GIT_STAGE_REASON),
                         stop_requested=stop_requested)
             if retirement.approved:
                 with steps.step("retired units"):
