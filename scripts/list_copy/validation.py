@@ -1031,7 +1031,8 @@ class Validation:
                               lambda: self.unsent_notices() <= notices)
         answers = unsent_answers()
         return with_sends(work(), "The page server did not send its message.",
-                          lambda: (any(line["program"] == "send" for line in read_outbox(cursor, outbox_end()))
+                          lambda: (any(line["program"] == "send" and not self.names.copied_fault(line)
+                                       for line in read_outbox(cursor, outbox_end()))
                                    and unsent_answers() <= answers and self.unsent_notices() <= notices))
 
     def act(self, operation: Operation, at: datetime, cursor: int) -> tuple[str, dict[str, object]]:
@@ -1210,6 +1211,10 @@ class Validation:
         """Do the last operation of the part. No later operation can find its late changes, so look for them now."""
         return self.with_late_changes(self.run(operation, at))
 
+    def runs_of(self, operations: Sequence[Operation]) -> list[Callable[[Operation, datetime], OperationResult]]:
+        """Give the method that does each operation of the part."""
+        return [self.run_last if operation is operations[-1] else self.run for operation in operations]
+
     def with_late_changes(self, result: OperationResult) -> OperationResult:
         """Add each write and message after the last operation to its failures."""
         if not self.baseline.root.exists():
@@ -1268,10 +1273,9 @@ def main(revision: str, part: Part, first: int) -> int:
             _ = signal.signal(signal.SIGALRM, operation_timeout)
             expected = len(operations)
             at = START - timedelta(hours=1)
-            for operation in operations:
+            for operation, run in zip(operations, validation.runs_of(operations), strict=True):
                 cancellation.check()
                 at += timedelta(hours=1) + operation.later
-                run = validation.run_last if operation is operations[-1] else validation.run
                 start = time.monotonic()
                 _ = signal.alarm(limit)
                 try:
