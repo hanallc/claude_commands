@@ -986,7 +986,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    card.querySelector('.stop-main').append(failure);
    report(failure,'Not sent: '+reason);
   },(message,failed)=>{
-   report(notice,failed ? message+' The server sends it again until it arrives.' : message);
+   report(notice,failed ? message+' Your answer is saved and waits. You do not need to do anything.' : message);
    // An answer that did not apply has no delivery.
    undelivered=failed===undefined ? null : {text:notice.textContent,path:form.action,body:goStatusBody(data)};
    drawCards();

@@ -17,6 +17,8 @@ ITEM_ANSWERS = frozenset(("tell", "works", "not works", "remove"))
 # The page brings its item back when the save of one of these List actions fails.
 ITEM_PRESSES = ITEM_ANSWERS | {"answer-question", "question", "read", "park", "schedule", "unpark", "unschedule",
                                "start-now"}
+# These presses give no answer, so their text names an action.
+ACTIONS = frozenset(("read", "remove", "park", "schedule", "unpark", "unschedule", "start-now"))
 
 
 class ActiveBodies(Protocol):
@@ -96,7 +98,7 @@ def script(list_paths: Iterable[str]) -> str:
     """Join the presses that the server holds with the presses that this browser holds."""
     paths = {"go": (go_ledger.GO_PATH, go_ledger.GO_NO_PATH), "card": new_item_dialog.STUDIO_CARD_PATH,
              "clear": for_you_page.CLEAR_PATH, "list": sorted(list_paths), "itemAnswers": sorted(ITEM_ANSWERS),
-             "itemPresses": sorted(ITEM_PRESSES)}
+             "itemPresses": sorted(ITEM_PRESSES), "actions": sorted(ACTIONS)}
     return "const waitingPressPaths=" + json.dumps(paths) + ";\n" + save_fault.SCRIPT + _SCRIPT
 
 
@@ -104,13 +106,13 @@ _SCRIPT = r'''
 /**
  * Read one stored save as a press. The server reads the item and the answer in the same way.
  * `waits` is true for a press that the server also lists. The composer shows the words of its own presses.
- * `message` is true for a Tell and an Ask.
+ * `message` is true for a Tell and an Ask. `kind` names what the text says about a press without words.
  */
 function waitingPress(entry){
  if(!entry.path || typeof entry.body!=='string') return null;
  const path=new URL(entry.path,location.origin).pathname,fields=new URLSearchParams(entry.body);
  const press={id:entry.id,item:fields.get('keeper')+'/'+fields.get('id'),answer:'',action:entry.button,
-  words:fields.get('words') || fields.get('schedule_words') || '',stored:entry.stored,waits:true,composer:false,message:false,failed:false};
+  words:fields.get('words') || fields.get('schedule_words') || '',kind:'answer',stored:entry.stored,waits:true,composer:false,message:false,failed:false};
  if(waitingPressPaths.go.includes(path)){
   if(fields.has('delivery-mode')) return null;
   return {...press,answer:fields.get('ask'),composer:true};
@@ -122,11 +124,11 @@ function waitingPress(entry){
    words:fields.get('feedback') ?? '',waits:outcome==='answer',message:outcome==='question'};
  }
  // A row of the section at the top can have no item, so its own ID names it.
- if(path===waitingPressPaths.clear) return {...press,item:'',answer:fields.get('card'),waits:false};
+ if(path===waitingPressPaths.clear) return {...press,item:'',answer:fields.get('card'),kind:'action',waits:false};
  const action=fields.get('action');
  if(!waitingPressPaths.list.includes(path) || !waitingPressPaths.itemPresses.includes(action)) return null;
  const answer=['answer-question','question'].includes(action) && fields.get('question_id') || '';
- return {...press,answer,composer:!answer,message:action==='tell' || action==='question',
+ return {...press,answer,kind:waitingPressPaths.actions.includes(action) ? 'action' : 'answer',composer:!answer,message:action==='tell' || action==='question',
   waits:action==='answer-question' || waitingPressPaths.itemAnswers.includes(action),
   // The button that sends this press again.
   value:{schedule:'park',unschedule:'unpark'}[action] ?? action};
@@ -155,7 +157,7 @@ function createWaitingPresses({resolve,changed}){
   for(const [key,entry] of entries){
    if(!saves.has(key)){
     const press=waitingPress(entry);
-    if(press) press.hasWords=Boolean(press.words.trim());
+    if(press?.words.trim()) press.kind='words';
     if(press) press.own=window.saveOutbox.active.has(key) && entry.pressedAt>=performance.timeOrigin;
     saves.set(key,{press});
     if(press?.waits && !press.own) other=true;
@@ -216,7 +218,7 @@ function createWaitingPresses({resolve,changed}){
    if(!failed.length) return;
    const composed=failed.filter(({composer})=>composer);
    return {ids:failed.map(({id})=>id),actions:new Set(composed.filter(({message})=>!message).map(({value})=>value)),
-    words:composed.map(({words})=>words).filter(Boolean).join('\n\n'),hasWords:failed.some(({words})=>words.trim()),
+    words:composed.map(({words})=>words).filter(Boolean).join('\n\n'),kind:['words','answer','action'].find(kind=>failed.some(press=>press.kind===kind)),
     unsavedReason:failed[0].unsavedReason,fault:failed[0].fault,stored:failed.every(({stored})=>stored)};
   },
   unsavedItems:()=>new Set(presses.filter(press=>press.failed && press.item).map(press=>resolve(press.item))),
@@ -237,12 +239,12 @@ function nameSavedAsk(box,saved){
  const [from,to]=saved ? ['Needs your ','Your '] : ['Your ','Needs your '];
  if(title.textContent.startsWith(from)) title.textContent=to+title.textContent.slice(from.length);
 }
-function savedAnswerText({action,hasWords,unsavedReason,fault,stored}){
+function savedAnswerText({action,kind,unsavedReason,fault,stored}){
  if(!unsavedReason) return 'You pressed '+action+'. Your answer is saved and waits. You do not need to do anything.';
  // The save of a press with the reason 'not_confirmed' did not fail. It is on its way.
  // The outbox of an older page gives no cause.
  const cause=unsavedReason==='not_confirmed' ? undefined : fault ?? (unsavedReason==='no_answer' ? 'no_answer' : 'other');
- return notSavedText(hasWords ? 'words' : 'answer',cause,stored);
+ return notSavedText(kind,cause,stored);
 }
 /** Show in one box that its answer waits, or that the server has not saved it. */
 function showSavedAnswer(box,press,put=line=>box.append(line)){

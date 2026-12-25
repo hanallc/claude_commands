@@ -292,6 +292,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
       if(response.status===200 && ['stored','unreadable'].includes(reply?.result)) return response;
      }else if(response.status<500){
       if(stage==='result' && state==='pending' && response.status===202){
+       // The server has the press. Only its delivery waits, so no later fault makes the press unsaved.
+       if(reply.save_applied && !entry.reached){entry.reached=true;update(entry);}
        mark(entry,reply.save_failed ? 'save_failed' : undefined,faultOf(response));
        return response;
       }
@@ -481,6 +483,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
     if(entry.body===undefined){remove(entry);return response;}
     // The server lost this press, so no window can say that it is saved.
     delete entry.hold;
+    delete entry.reached;
     update(entry);
     changed();
     if(missing) await retryAfter(delays[Math.min(missing-1,delays.length-1)]);
@@ -493,7 +496,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    const told=onPending && await onPending(response);
    if(told) onPending=null;
    if(told===true){
-    // The server has the press. Only its delivery waits, so no later fault makes the press unsaved.
+    // The page read in the reply that the server has the press.
     entry.reached=true;
     update(entry);
    }

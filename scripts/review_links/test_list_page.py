@@ -5152,7 +5152,8 @@ addEventListener('load',async()=>{
     def test_the_next_card_shows_that_a_picture_is_not_saved(self) -> None:
         _ = self.item_with_a_linked_card()
         for status, line in ((503, "The picture is not saved yet, because of a fault in the Studio. Keep this page open until it is saved."),
-                             (400, "The picture is not saved. Send tries again.")):
+                             (400, "The picture is not saved yet, because the Studio refused it. "
+                                   + "It stays here and goes with your words when you press Send.")):
             with self.subTest(status=status), self.studio_review_server() as origin:
                 self.open_linked_card(origin)
                 self.studio_review_check(NEXT_TRY_WAITS + UPLOAD_STARTS + r"""
