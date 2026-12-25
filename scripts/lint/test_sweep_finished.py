@@ -33,7 +33,7 @@ from scripts.alerts import switch
 from scripts.build_hold import cargo_folder
 from scripts.lib import checkout_safety, folder_publication, output_sweep_request
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
-from scripts.lib import judged_outputs, removal_approval, session_folder, target_leftovers
+from scripts.lib import judged_outputs, removal_approval, scratch, session_folder, target_leftovers
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, proved_build_output
@@ -1512,6 +1512,25 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual((path / "source.txt").read_bytes(), before[0])
         self.assertEqual(build_folders.lease_path(path).read_bytes(), before[1])
         self.assertNotIn('"copy release"', self.records())
+
+    def test_only_a_removal_searches_for_the_borrowers_of_a_copy(self) -> None:
+        path = self.idle_copy(1)
+        (path / "objects").mkdir()
+        borrower = session_folder.configured_root() / "outside"
+        borrower.mkdir(parents=True)
+        _ = worktrees.git(borrower, "init", "-q")
+        _ = (borrower / ".git/objects/info/alternates").write_text(f"{path / 'objects'}\n")
+        _ = write_config_fixture(self.settings, "removal.mode=remove\n")
+        failures: list[finished_output.SweepFailure] = []
+        with mock.patch.object(scratch, "temporary_repositories", wraps=scratch.temporary_repositories) as search:
+            finished_output.assess_finished_numbered_copy(
+                finished_output.FinishedNumberedCopy(path), lambda _path, failure: failures.append(failure))
+            search.assert_not_called()
+            with self.assertRaisesRegex(build_copies.BuildFolderInUse, f"borrowed: {borrower} still uses its git objects"):
+                _ = build_copies.remove_numbered_copy(path)
+            search.assert_called()
+        self.assertEqual(failures, [])
+        self.assertTrue(path.is_dir())
 
     def test_a_repeated_guard_refusal_of_a_retired_copy_sends_one_notice(self) -> None:
         path = self.idle_copy(1)
