@@ -2418,7 +2418,7 @@ window.fixtureRefreshList=async()=>{
   'Both retries use the original signed request.');
 """)
 
-    def studio_team_question(self) -> list_records.ListItem:
+    def studio_team_question(self, *, refusal: update_registration.RefusalCard | None = None) -> list_records.ListItem:
         members = staff.snapshot()
         parts = update_registration.QuestionParts(
             ask="Which layout should the Review page use?",
@@ -2428,6 +2428,9 @@ window.fixtureRefreshList=async()=>{
         )
         question = update_registration.OutstandingItem(since=NOW.strftime("%Y-%m-%dT%H:%M"), text=parts["ask"],
             question=update_registration.question_text(parts), asked_by=DWIGHT.id, parts=parts)
+        if refusal is not None:
+            question["permission_refusals"] = ["refusal-1"]
+            question["refusal_card"] = refusal.fields()
         folder = record_store.default_question_folder(MORTY.id)
         folder.mkdir(parents=True, exist_ok=True)
         record = update_registration.QuestionRecord(folder / f"question-{DWIGHT.id}-layout.md",
