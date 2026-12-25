@@ -61,10 +61,15 @@ class Type:
 
 @dataclass(frozen=True)
 class Press:
-    """Do the page steps in the item, then press the last control. `refusal` holds the exact page words of a refusal."""
+    """Do the page steps, then press the last control. `refusal` holds the exact page words of a refusal.
+
+    `page` is the fragment of the page that holds the control. The selectors then count from the document.
+    Without it, the page is that of the first item, and the selectors count from the item.
+    """
     selector: str
     before: tuple[Click | Type, ...] = ()
     refusal: str = ""
+    page: str = ""
 
 
 @dataclass(frozen=True)
@@ -81,16 +86,19 @@ class FailedSend:
 
 @dataclass(frozen=True)
 class BrokenWrite:
-    """Run the action while the record at `path` cannot be written. Then remove the obstacle."""
+    """Run the action while the file at `path` cannot be written. A file that exists stays readable.
+
+    The obstacle goes away after the action. A press then waits for the result of the page action.
+    """
     action: Tool | Press
     path: str
 
 
 @dataclass(frozen=True)
 class WriteFile:
-    """Write a plan document, or a saved record that no tool makes."""
+    """Write a plan document, a picture, or a saved record that no tool makes. Bytes hold no placeholder."""
     path: str
-    text: str
+    content: str | bytes
 
 
 @dataclass(frozen=True)
@@ -110,13 +118,18 @@ type Action = (Tool | FileQuestion | MoveUp | Press | Together | FailedSend | Br
 
 @dataclass(frozen=True)
 class Operation:
-    """One step of the validation. An `add` makes its first item. `makes` names each other new item by number order."""
+    """One step of the validation. It can have no item. An `add` makes its first item.
+
+    `makes` names each other new item by number order.
+    """
     name: str
     items: tuple[str, ...]
     action: Action
     makes: tuple[str, ...] = ()
     # Each operation is one hour after the last one. This is the extra time.
     later: timedelta = timedelta(0)
+    # The driver writes these files before the action.
+    files: tuple[WriteFile, ...] = ()
 
 
 @dataclass(frozen=True)
