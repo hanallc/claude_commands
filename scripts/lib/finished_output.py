@@ -1718,7 +1718,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                 assess_whole_folder(
                     guard, path, plan, FINISHED_REASON, runner_uses, check_use=check_use, on_failure=on_failure,
                 )
-            if removal_guard.Form.VERIFY not in guard.forms:
+            if verify and removal_guard.Form.VERIFY not in guard.forms:
                 # This machine has no Verify form in removal.path_templates.
                 for path in verify:
                     list_expired(path)
