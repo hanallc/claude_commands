@@ -19,7 +19,7 @@ from scripts.review_links import change_page, send_hold, serve
 from scripts.review_links.list_page_test_support import MORTY, NOW, OWNER, ListPageFixture
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 
-type Fault = Literal["503", "no answer", "refused", "damaged", "outage", "silent", "none"]
+type Fault = Literal["503", "no answer", "refused", "damaged", "outage", "silent", "unanswered", "none"]
 FIRST_TAB = "first tab"
 PRESS = """(async()=>{
  for(;;await new Promise(done=>setTimeout(done,20))){
@@ -54,7 +54,7 @@ class SaveOrderTests(ListPageFixture):
         _ = self.studio_evaluate(PRESS.replace("BUTTON", button))
 
     def configure(self, undo: int, fault: Fault = "none") -> None:
-        timeout = 3 if fault in ("no answer", "silent") else 15
+        timeout = 3 if fault in ("no answer", "silent", "unanswered") else 15
         _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo}\npage_request_timeout_seconds={timeout}\n")
 
     def save_twice(self, first: str, second: str, fault: Fault, *, undo: int = 0) -> tuple[list[str], list_records.ListItem]:
@@ -78,10 +78,11 @@ class SaveOrderTests(ListPageFixture):
                     _ = (folder / f"{self.headers[send_hold.REQUEST_HEADER]}.json").write_text('{"state": "pending"}')
                     lost.release()
                     return False
-                if fault == "silent" and not outage_ended.is_set():
+                if fault in ("silent", "unanswered") and not outage_ended.is_set():
                     if action == second:
-                        # The outage ends while the browser waits only for the newer save.
-                        outage_ended.set()
+                        if fault == "silent":
+                            # The outage ends while the browser waits only for the newer save.
+                            outage_ended.set()
                         return False
                     lost.release()
                     _ = outage_ended.wait(TEST_HANG_GUARD_SECS)
@@ -91,7 +92,7 @@ class SaveOrderTests(ListPageFixture):
                     if second_pressed.is_set():
                         outage_ended.set()
                         received.clear()
-                elif fault in ("none", "outage", "silent") or action != first:
+                elif fault in ("none", "outage", "silent", "unanswered") or action != first:
                     return False
                 elif self.headers["User-Agent"] != FIRST_TAB or second_saved.is_set():
                     if fault == "refused":
@@ -105,6 +106,14 @@ class SaveOrderTests(ListPageFixture):
                 else:
                     self.send_error(503)
                 return True
+
+            @override
+            def do_GET(self) -> None:
+                if self.path == "/console/health" and fault == "silent" and not outage_ended.is_set():
+                    # A total outage also gives no health answer.
+                    self.close_connection = True
+                    return
+                super().do_GET()
 
             @override
             def do_POST(self) -> None:
@@ -147,13 +156,20 @@ class SaveOrderTests(ListPageFixture):
             _ = self.studio_evaluate("""window.failed=[];addEventListener('console-save-failed',({detail})=>{
  failed.push(new URLSearchParams(JSON.parse(localStorage.getItem('console-save:'+detail.id)).body).get('action'));
 });""")
-            if fault == "silent":
+            if fault in ("silent", "unanswered"):
                 # A save on its way does not hold a newer save. Wait for its first timeout.
                 self.wait_for("saveOutbox.waiting()[0].failedAt")
                 # Do the next try at once.
                 _ = self.studio_evaluate("addEventListener('console-save-failed',()=>setTimeout(()=>dispatchEvent(new Event('online'))));")
             second_pressed.set()
             self.press(second)
+            if fault == "unanswered":
+                # The newer save leaves after three more tries of the older one, or it never leaves.
+                count = f"failed.filter(action=>action==='{second}').length"
+                self.wait_for(f"{count}>3 || {count}===3 && saveOutbox.waiting().length===1")
+                before_the_answer = list(received), list_records.load(MORTY.id, item.id)
+                outage_ended.set()
+                return before_the_answer
             if fault == "silent":
                 self.wait_for(f"failed.filter(action=>action==='{second}').length>3 || !document.sendActive()")
                 outage_ended.set()
@@ -209,6 +225,12 @@ class SaveOrderTests(ListPageFixture):
 
     def test_unpark_then_park_after_a_long_silent_outage(self) -> None:
         self.assertEqual(self.check_parked("silent"), ["unpark", "park"])
+
+    def test_unanswered_save_does_not_block_a_newer_save(self) -> None:
+        received, item = self.save_twice("park", "work-on-now", "unanswered")
+        self.assertEqual(received, ["work-on-now"])
+        self.assertIs(item.state, list_records.ItemState.WORKING)
+        self.assertIs(item.parked_until, list_records.NoTimestamp.UNSET)
 
     def test_damaged_save_does_not_block_a_newer_save(self) -> None:
         received, item = self.save_twice("park", "work-on-now", "damaged", undo=1)

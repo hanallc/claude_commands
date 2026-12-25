@@ -6307,7 +6307,12 @@ If that older save fails after the newer save left, the server can apply it afte
 If the hold file of a save is incomplete or a read of it fails, the server answers 503. This is a failure.
 If the server answers an older save with a failure, the newer save tries it again after 1, 2 and 5 seconds.
 If the older save then fails again, the newer save leaves.
-If the server gives no answer to an older save, the newer save waits. It tries the older save again with the usual delays.
+If the server gives no answer to an older save, the outbox reads `/console/health`.
+If that answer is OK, only the older save is silent. The try then counts as a failure, and the newer save leaves after the fourth failure.
+If there is no OK answer, the server is down. The try does not count. The newer save waits and tries the older save again with the usual delays.
+Each older save and each health read has the limit `page_request_timeout_seconds`, now 15 seconds.
+While the server runs, one silent older save thus delays a newer save by about 68 seconds: four tries of 15 seconds and 8 seconds of delays.
+With slow health answers, the longest delay is 128 seconds. Each more silent older save can add 60 seconds.
 The page shows the result of a newer press at once. Only the request waits.
 The page uses `onStored` to check storage before it clears the words.
 The entry contains the request ID, path, query, headers, body, item, button and first press time.

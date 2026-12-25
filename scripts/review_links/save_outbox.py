@@ -205,9 +205,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(stage==='picture' && triesEnded(entry)) return;
    const older=stage==='post' ? olderSaves(entry) : [];
    if(older.length){
-    const accepted=await sendOlder(older).catch(()=>null);
+    // A server that runs can still give no answer to one save. That is a failure of this save.
+    // In an outage the newer save cannot arrive either, so do not count the try.
+    const accepted=await sendOlder(older).catch(async()=>await serverRuns(entry.timeout) ? false : null);
     if(accepted===false) olderFailures++;
-    // With no answer, the older save can still arrive after a newer one. Wait for an answer.
     if(accepted===null || !accepted && olderFailures<=olderTries){
      failed(entry);
      await retryAfter(delays[Math.min(attempt,delays.length-1)]);
@@ -479,6 +480,9 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return entry.group ? waiting().filter(older=>older.group===entry.group && older.pressedAt<entry.pressedAt &&
    !older.confirmed && (!active.has(older.key) || older.failedAt!==undefined || older.hold && !hasUndoHere(older)))
    .sort((a,b)=>a.pressedAt-b.pressedAt || a.order-b.order) : [];
+ }
+ function serverRuns(timeout){
+  return window.fetch('/console/health',{cache:'no-store',signal:AbortSignal.timeout(timeout)}).then(answer=>answer.ok,()=>false);
  }
  // Return true when the server accepted each older save. Throw when the server gives no answer.
  async function sendOlder(saves){
