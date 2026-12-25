@@ -112,6 +112,9 @@ The worker updates each entry under a separate lock and reuses data with a match
 Writers take the question owner lock first, then the destination lock, then the List lock.
 A writer that already holds the destination lock tries the owner lock without waiting.
 A List message save takes its question locks before the owner lock.
+A close of a staff question or a Studio refusal takes the locks of the Changes before the owner lock, also when the item has no Change.
+Turn into takes them in the same way for a Studio refusal.
+These are the Review delivery lock, the Review folder lock and the image lock, in this order, as a page action takes them.
 A writer that holds an owner lock tries a question lock without waiting.
 A writer with only the List lock takes the owner lock second, also without waiting.
 If the owner lock is busy, the error names the item and owner and asks the caller to retry.
