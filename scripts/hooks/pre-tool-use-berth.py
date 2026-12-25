@@ -96,6 +96,39 @@ def _check(raw: str, *, claude: bool) -> Answer:
             else _allow(default_order_notice(answer.default_orders)))
 
 
+def _with_alerts(answer: Answer) -> Answer:
+    """Add the alerts of cargo-berth to the answer. An alert changes no result."""
+    try:
+        from scripts.berth import alerts
+
+        told = " ".join(alerts.take())
+    except Exception:
+        return answer  # Without this module, no check kept an alert.
+    if not told:
+        return answer
+    if answer.code:
+        return answer._replace(errors=f"{answer.errors}{told}\n")
+    if not answer.output.strip():
+        return _allow(told)._replace(errors=answer.errors)
+    try:
+        value = cast(object, json.loads(answer.output))
+    except ValueError:
+        return answer._replace(errors=f"{answer.errors}{told}\n")
+    fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
+    detail_value = fields.get("hookSpecificOutput")
+    detail = cast(dict[str, object], detail_value) if isinstance(detail_value, dict) else {"hookEventName": "PreToolUse"}
+
+    def added(old: object) -> str:
+        return f"{old} {told}" if isinstance(old, str) and old else told
+
+    if detail.get("permissionDecision") == "deny":
+        detail["permissionDecisionReason"] = added(detail.get("permissionDecisionReason"))
+    else:
+        detail["additionalContext"] = added(detail.get("additionalContext"))
+        fields["systemMessage"] = added(fields.get("systemMessage"))
+    return answer._replace(output=json.dumps({**fields, "hookSpecificOutput": detail}) + "\n")
+
+
 def _check_in_time(raw: str, *, claude: bool, whole_process: bool) -> Answer:
     now = time.monotonic()
     try:
@@ -114,7 +147,7 @@ def _check_in_time(raw: str, *, claude: bool, whole_process: bool) -> Answer:
 
 def decide(raw: str, *, claude: bool = False, whole_process: bool = False) -> int:
     """Print the answer for this edit. With `whole_process`, the time limit also counts the start of the process."""
-    answer = _check_in_time(raw, claude=claude, whole_process=whole_process)
+    answer = _with_alerts(_check_in_time(raw, claude=claude, whole_process=whole_process))
     _ = sys.stdout.write(answer.output)
     _ = sys.stderr.write(answer.errors)
     return answer.code

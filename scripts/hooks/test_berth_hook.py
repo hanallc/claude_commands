@@ -107,6 +107,17 @@ def acquired(reservation: str = RESERVATION) -> dict[str, str]:
     return {"kind": "appended", "reservation_id": reservation, "coordination_run_id": RUN, "phase_start_head": HEAD}
 
 
+UNREAD_ALERT: dict[str, object] = {"kind": "holder_unread", "data": {
+    "worktree": "/worktrees/hana/unit-b", "reservations": [RESERVATION], "failure": "Permission denied"}}
+UNREAD_TEXT = ("cargo-berth cannot read the worktree /worktrees/hana/unit-b: Permission denied. The files that this worktree "
+               + "changed but did not reserve have no protection. Send this alert to your showrunner.")
+
+
+def with_alerts(answer: dict[str, object], *alerts: object) -> dict[str, object]:
+    cast(dict[str, object], answer["payload"])["alerts"] = alerts
+    return answer
+
+
 def incursion(path: str) -> str:
     """The complete line of cargo-berth for a write into the paths of product-1."""
     return (f"INCURSION: reservation own-1 entered {path}, held by product-1; incident 7. STOP. Resolve with "
@@ -1330,6 +1341,53 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), {
             "systemMessage": notice, "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": notice}})
 
+    def test_the_edit_hook_shows_each_alert_and_allows_the_edit(self) -> None:
+        # List 6465: cargo-berth gives this alert one time in 24 hours.
+        known: dict[str, object] = {"kind": "merge_extent_unavailable", "data": {"reservation_id": "r9", "failure": "busy"}}
+        later: dict[str, object] = {"kind": "later_kind", "data": {"path": "a\nb"}}
+        unknown = 'cargo-berth gave an alert that this tool does not know: {"kind": "later_kind", "data": {"path": "a\\nb"}}'
+        order = ("Other work also holds these files. src/lib.rs: held by reservation product-1. "
+                 + f"{self.DEFAULT_ORDER} Continue your work. Tell your unit director.")
+        for answered, alerts, notice in (
+                ((), (known,), ""), ((), (UNREAD_ALERT, known, UNREAD_ALERT), UNREAD_TEXT), ((), (later,), unknown),
+                (("product-1",), (UNREAD_ALERT,), f"{order} {UNREAD_TEXT}")):
+            with self.subTest(notice=notice):
+                self.answer(with_alerts(envelope("clear", "", acquired(), *answered), *alerts))
+                result = self.hook(patch_text("*** Update File: src/lib.rs"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout or "{}"), {"systemMessage": notice, "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "additionalContext": notice}} if notice else {})
+
+    def test_a_refusal_after_an_alert_keeps_the_alert(self) -> None:
+        self.answer(with_alerts(envelope("clear", "", acquired()), UNREAD_ALERT))
+        for stopped, reason in ((ValueError("the record is not readable"), "the record is not readable"),
+                                (hook_limit.OutOfTime(), "did not finish in"), (RuntimeError("a fault"), "a fault")):
+            with (self.subTest(reason=reason),
+                  mock.patch.object(phase_reservation, "_record_own_acquisition_locked", side_effect=stopped)):
+                refusal = self.edit_hook_here(berth_bound.BERTH_HOOK_SECONDS)
+                self.assertIn(reason, refusal)
+                self.assertTrue(refusal.endswith(UNREAD_TEXT), refusal)
+
+    def test_an_unread_worktree_refuses_the_edit_and_names_its_reservations(self) -> None:
+        message = "cargo-berth cannot read the worktree /worktrees/hana/unit-b, which reserved src/lib.rs: Permission denied."
+        self.answer({**envelope("holder_unread", message), "exit_code": 6, "blocked_by": [RESERVATION, EARLIER]})
+        self.assertIn(f"holder_unread: {message} Open reservations of that worktree: {RESERVATION}, {EARLIER}.",
+                      self.edit_hook_here(berth_bound.BERTH_HOOK_SECONDS))
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_the_shell_hook_shows_an_alert_beside_each_answer(self) -> None:
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        self.hook_reply({"continue": True})
+        self.answer(with_alerts(envelope("clear", "", acquired()), UNREAD_ALERT))
+        self.assertEqual(self.shell_hook_here(), {"systemMessage": UNREAD_TEXT, "hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": UNREAD_TEXT}})
+        self.forget_checked_files()
+        self.answer(with_alerts(envelope("holder_unread", "The worktree moved."), UNREAD_ALERT))
+        stopped = self.shell_hook_here()
+        self.assertEqual(stopped["continue"], False)
+        self.assertIn("holder_unread: The worktree moved.", str(stopped["stopReason"]))
+        self.assertTrue(str(stopped["stopReason"]).endswith(UNREAD_TEXT))
+
     def test_the_first_edit_of_a_phase_names_the_order_that_its_claim_recorded_one_time(self) -> None:
         directory = phase_reservation.phase_directory(self.session_dir, "15")
         _ = (directory / phase_reservation.BASELINE_FILE).write_text(phase_reservation.commit_id(self.repo, "HEAD") + "\n")
@@ -1473,6 +1531,16 @@ class BerthHookTests(unittest.TestCase):
                      + holders.show_holders([self.repo])):
             self.assertIn(text, notice)
         self.assertNotIn(f"{blocked} (", notice)
+
+    def test_a_short_shell_notice_keeps_all_of_the_refusal_of_an_unread_worktree(self) -> None:
+        _ = self.blocked_and_free_file()
+        own = cast(object, json.loads(json.dumps(board_snapshot("own-1")).replace("/tmp/worker", str(self.repo))))
+        self.board_of(own, board_snapshot("product-1"))
+        message = "cargo-berth cannot read a worktree. " * 30 + "Repair the worktree and try again."
+        self.answer({**envelope("holder_unread", message), "exit_code": 6, "blocked_by": [RESERVATION]})
+        notice = str(cast(dict[str, object], json.loads(self.shell_hook().stdout))["systemMessage"])
+        self.assertIn(holders.show_holders([self.repo]), notice)
+        self.assertIn(f"holder_unread: {message} Open reservations of that worktree: {RESERVATION}.", notice)
 
     def board_targets(self, board: dict[str, object]) -> list[object]:
         payload = cast(dict[str, object], board["payload"])
