@@ -771,23 +771,6 @@ An old `?page=for-you` link and the old Studio place `#go-requests` open the sam
 The Needs me chip count adds the rows that stop work now.
 While a stop row shows, Needs me hides the empty result and **Show all items**.
 When neither group shows a row, the empty result returns without a reload.
-
-#### Saved answers that wait
-
-A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
-Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
-The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
-An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
-`waiting_presses.py` joins two sources:
-
-- The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
-- The browser lists the answers in its own save outbox.
-
-The page that has the press shows its usual result. After a reload, and in each other window, the item is a saved answer.
-A press that is only in one browser does not show on a different device before the server has it.
-If the server refuses the answer, the item goes back to its place with its buttons.
-The Needs me chip, the total line and the Studio menu count leave out the saved answers.
-`/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
@@ -868,6 +851,28 @@ The entry marks a retained count as stale.
 A partial count stays visible only until the next read result.
 The browser saves only confirmed counts for this console origin.
 A zero count hides the entry even if the count is stale.
+
+#### Saved answers that wait
+
+A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
+Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
+The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
+An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
+`waiting_presses.py` joins two sources:
+
+- The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
+- The browser lists the answers in its own save outbox.
+
+The page that has the press shows its usual result. After a reload, and in each other window, the item is a saved answer.
+A damaged press file is an exception after a restart of the server. The server cannot read the press, so its list does not have the answer.
+Other browsers then show the item with its buttons. The browser that holds the press still shows the saved answer.
+The producer gets one alert for the damaged file. See “Receipts for held saves”.
+A press that is only in one browser does not show on a different device before the server has it.
+If the server refuses the answer, the item goes back to its place with its buttons.
+The Needs me chip, the total line and the Studio menu count leave out the saved answers.
+`/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
+
+#### Other console parts
 
 `rebuilds.url` in `config/console.conf` still names `change_page.rebuilds_url`.
 That function returns `/console/rebuilds.html`.
@@ -3298,6 +3303,9 @@ If the server saves the words of the answer but refuses the answer, the reason s
 That box does not keep the item in Questions to me when nate answers its last open question.
 A question that is still open then returns with the next refresh.
 **Ask question back** in the box of an agent question does not answer it, so the item keeps its place.
+A Tell and a mockup answer also show this reason and keep their words.
+If another page already read the result, the card behaves as after a normal save when the server proves the save. Without this proof, the card keeps the words and shows the same reason.
+The check clears only words that are equal to the saved words. Newer words stay in the box.
 A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
 The rows that stop work stay away until a complete read has the saved question. A new request of the item shows at once.
 A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.
@@ -3579,6 +3587,7 @@ The server reads a date as midnight in the user zone.
 The writer checks a new parking time against the current time under the List lock.
 The writer checks a Park retry against the parking condition in the receipt or the event with the same request ID.
 After an unconfirmed Park save, the List retries once with the same request ID, token, and deadline.
+If the reply is “The server did not confirm the save.”, the List does not retry. It reads the item for the receipt.
 The List uses `frame_retry_seconds` for the retry delay and `page_request_timeout_seconds` for each request.
 A new preset click uses a fresh request ID and calculates the deadline at the time of the click.
 **Retry words** sends the saved words without changing the parking time.
@@ -4073,6 +4082,7 @@ A Go, No or choice press removes the request and updates the count before the se
 In Needs me, the row leaves with its last request. Under a different filter, the row stays and only the count changes.
 The rows use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
 A failed save restores the row and shows “Not sent: <reason>” on it.
+If the page cannot confirm the save, the row and the item show only “The server did not confirm the save.”
 A failed delivery shows a notice. The saved request stays closed.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
 The same write saves a pending notice with the request ID `<ask id>-no`.
@@ -4499,6 +4509,7 @@ Studio keeps the reopened panel's draft.
 A Closed readback without the scoped Close receipt keeps the draft and reports that the save is unconfirmed.
 When the user presses Clear, Studio shows the empty band, removes the flag, and changes the button to **Make top priority**.
 Studio retries Clear once with the original signature if the first reply fails to confirm the save.
+It does not retry after “The server did not confirm the save.”
 The next accepted snapshot shows later changes.
 Studio requests a snapshot after Close, a priority change, or a recovery read for either action.
 A save makes earlier snapshot replies stale.
@@ -6354,7 +6365,7 @@ A repeat with the same body uses the same ID.
    Undo can replace the request with an `undone` mark.
 2. In `applying`, the file keeps these fields. The handler checks the text and the item at this step.
 3. In `released`, the file holds the response. For a form of a moved record, the result waits until the server clears the save fault, for at most 5 seconds after the reply. A failed result write leaves the request on disk. The page can read the result from memory.
-4. In `confirmed`, the file keeps the request digest, confirmation time, any picture receipts and the state of their alert. A repeat starts no new action.
+4. In `confirmed`, the file keeps the request digest, confirmation time, any picture receipts and the state of their alert. If the reply proved the save, the file also keeps its short facts. A repeat starts no new action.
 
 On restart, the server checks each `applying` request against its receipt before it applies later requests in the same group.
 List requests and other requests have separate groups. A List stop delays only List actions.
@@ -6377,12 +6388,27 @@ The server writes the browser delay once before it records confirmation.
 A repeated confirmation returns 200. Each successful confirmation gives the time limit for the picture tries in `keep_seconds`.
 A final read has `X-Send-Hold-Outcome: result`.
 After confirmation of an applied result, a read returns 404 and a repeated POST returns 200. Both give the outcome `confirmed`.
-Another tab uses the stored reply or reports success without details. It does not send the action again.
+If the file has the facts of the reply, both also have `reply`. It has the state, `words_saved` and the delivery state with its key, but no words.
+For a Review save, the server adds the fields from the record of the save.
+The delivery state can be old. For a pending delivery, the page uses the key to read the present result. It shows no success before the delivery.
+The facts of a press that did not apply include its reason. The reason can name an earlier answer choice. The page shows it, and the save log does not have it.
+A reply with status 202, the state `pending`, `send_failure`, `words_receipt: false` or lost words gives no facts. An old confirmation mark also has none.
+Another tab uses its stored reply, or `reply`. Without them, the page says “The server did not confirm the save.” and keeps the words. It does not send the action again.
 After `save.result_keep_days` (30 days), the sweep replaces an unread applied result with a confirmation mark. It removes a refusal after two such periods.
 The sweep removes a confirmation mark or an Undo mark after 30 days from its creation.
 The sweep keeps each file that the server cannot read, and a refusal beside such a file.
 The file can be the only copy of a press, so only a POST with the same request ID replaces it. That POST has the complete press.
 The action possibly ran before the damage, so the server checks its receipt first and gives no Undo time for that POST.
+Only for such a POST, the server reads the save log for the request ID. The log then decides what the server does:
+
+- Stored: the receipt check uses the first stored time. If it finds no receipt, the action runs.
+- Applied or kept, or confirmed with no result line: the action does not run again.
+  If the check finds no receipt or only a refusal, the server writes a confirmation mark. It copies the facts of the reply from the log line.
+  An old line, a `kept by rule 3` line and a missing result line have no facts, so they do not prove that the words are saved.
+- Undone: the server writes an Undo mark, and the action does not run.
+- Refused, no line, or a line for a different item or action: the receipt check uses the time of the new POST. If it finds no receipt, the action runs.
+
+If the server cannot read the log, the POST gets HTTP 503 and the damaged file stays. The browser tries again.
 If a page closes before its POST arrives, its early release writes a `closing` mark only when no file is there.
 The producer gets one alert for a damaged file. See “Receipts for held saves”.
 
@@ -6469,6 +6495,7 @@ The browser uses Unix milliseconds for the first press. It measures the delay th
 Only the first confirmation of a released hold records `pressed_ms` and the browser delay in `delay_seconds`.
 The server accepts a confirmation for a missing hold without a log entry.
 A 4xx response records `refused`. The log excludes the words and the page token.
+An `applied` line has the short facts of the reply in `reply` if they prove the save.
 If the server cannot write the Undo mark, Undo answers 503 and the send still leaves.
 The live server keeps the request token of its pages in `.review-link-page-token` in its private store, with mode `0600`.
 The token stays the same after a restart, so an open page can save and a held New item can leave.

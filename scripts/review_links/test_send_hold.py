@@ -368,7 +368,8 @@ class HoldsTests(unittest.TestCase):
         for direct in (False, True):
             for receipt, status, sent in receipts:
                 with self.subTest(direct=direct, receipt=receipt), contextlib.redirect_stderr(io.StringIO()):
-                    folder = self.folder / f"{direct}-{status}"
+                    # The save log is beside the folder, so each case has its own root.
+                    folder = self.folder / f"{direct}-{status}" / send_hold.HOLD_FOLDER
                     folder.mkdir(parents=True)
                     _ = (folder / f"{key}.json").write_text("not json")
                     replays = Replays()
@@ -387,6 +388,135 @@ class HoldsTests(unittest.TestCase):
                     result = holds.result(key, wait=TEST_HANG_GUARD_SECS)
                     assert isinstance(result, HeldResponse)
                     self.assertEqual((result.status, len(replays.sent)), (status, sent))
+
+    def test_the_save_log_tells_if_a_damaged_press_can_run(self) -> None:
+        def pictures(count: str, saved: send_hold.PendingFile, _response: HeldResponse) -> send_hold.PictureBatch:
+            target = send_hold.UnknownDestination(kind="unknown", path=saved["path"])
+            return send_hold.PictureBatch(count=int(count), target=target, results={})
+
+        cases: tuple[tuple[tuple[save_log.State, ...], HeldResponse | HoldState, int], ...] = (
+            (("stored", "applied"), HoldState.CONFIRMED, 0),
+            (("stored", "applied", "confirmed"), HoldState.CONFIRMED, 0),
+            (("stored", "confirmed"), HoldState.CONFIRMED, 0),
+            (("stored", "kept by rule 3"), HoldState.CONFIRMED, 0),
+            (("stored", "undone"), HoldState.UNDONE, 0),
+            (("stored",), OK, 1),
+            (("stored", "refused", "confirmed"), OK, 1),
+            (("stored", "refused", "stored", "applied"), HoldState.CONFIRMED, 0))
+        for number, (states, expected, sent) in enumerate(cases):
+            with self.subTest(states=states), contextlib.redirect_stderr(io.StringIO()):
+                root, key = self.folder / str(number), send_hold.new_hold_id()
+                folder = root / send_hold.HOLD_FOLDER
+                folder.mkdir(parents=True)
+                _ = (folder / f"{key}.json").write_text("not json")
+                for state in states:
+                    save_log.record(root, key, save_log.Target("one", "review"), state, time.time())
+                replays = Replays()
+                holds = Holds(folder, replays, check=lambda path, headers, body, key: send_hold.NotDone(),
+                              picture_receipt=pictures)
+                for _ in range(2):
+                    self.assertEqual(holds.hold("/review", {send_hold.PICTURES_HEADER: "1"}, b"id=one", 60, request_id=key),
+                                     {"hold": key, "seconds": 0})
+                    self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), expected)
+                self.assertEqual(len(replays.sent), sent)
+                self.assertEqual(holds.damaged_files(), {})
+                if expected is HoldState.CONFIRMED:
+                    # These lines have no facts, as in an old log. The page must not say that the words are saved.
+                    self.assertIsNone(holds.confirmed_facts(key))
+                    # The page can still send the picture of the press.
+                    self.assertEqual(holds.pictures(key)["count"], 1)
+
+    def test_only_the_facts_of_a_reply_prove_a_confirmed_press(self) -> None:
+        saved = b'{"answer": "Private words.", "state": "saved", "words_saved": true}'
+        facts: dict[str, object] = {"state": "saved", "words_saved": True}
+        note = b'{"state": "saved", "kept": true, "applied": false, "action": "Go", "reason": "Private item.", "words_saved": true}'
+        kept: dict[str, object] = {"state": "saved", "words_saved": True, "applied": False, "kept": True, "action": "Go",
+                                   "reason": "Private item."}
+        pending: dict[str, object] = {"state": "sent", "words_receipt": True, "words_delivery": "pending", "delivery": "key",
+                                      "delivery_pending": True}
+        # Each case has the facts after a confirmation, and the facts after damage to the file.
+        cases: tuple[tuple[str, HeldResponse, dict[str, object] | None, dict[str, object] | None], ...] = (
+            ("saved", HeldResponse(200, "application/json", saved), facts, facts),
+            ("no words", HeldResponse(200, "application/json", b"{}"), {}, {}),
+            ("pending delivery", HeldResponse(200, "application/json", json.dumps(pending).encode()), pending, pending),
+            ("pending save", HeldResponse(200, "application/json", b'{"state": "pending"}'), None, None),
+            ("kept", HeldResponse(200, "application/json", note, kept=True), kept, None),
+            ("failed send", HeldResponse(200, "application/json", b'{"state": "saved", "send_failure": "Offline."}'), None, None),
+            ("lost words", HeldResponse(200, "application/json", b'{"words_receipt": true, "words_delivery": "lost"}'), None, None),
+            ("no receipt", HeldResponse(200, "application/json", b'{"state": "sent", "words_receipt": false}'), None, None),
+            ("not saved", HeldResponse(200, "application/json", b'{"outcome": "missing"}'), None, None),
+            ("not applied", HeldResponse(200, "application/json", b'{"applied": false}'), None, None),
+            ("not JSON", HeldResponse(200, "text/html", b"<p>Saved.</p>"), None, None))
+        for number, (name, response, confirmed, damaged) in enumerate(cases):
+            with self.subTest(name=name), contextlib.redirect_stderr(io.StringIO()):
+                folder, key = self.folder / str(number) / send_hold.HOLD_FOLDER, send_hold.new_hold_id()
+                replays: list[bytes] = []
+
+                def replay(_path: str, _headers: Mapping[str, str], body: bytes, response: HeldResponse = response,
+                           replays: list[bytes] = replays) -> HeldResponse:
+                    replays.append(body)
+                    return response
+
+                holds = Holds(folder, replay, check=lambda path, headers, body, key: send_hold.NotDone())
+                _ = holds.hold("/review", {}, b"id=one", 0, request_id=key)
+                self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), HeldResponse(200, response.content_type, response.body))
+                holds.confirm(key)
+                self.assertIs(holds.result(key, wait=0), HoldState.CONFIRMED)
+                self.assertEqual(holds.confirmed_facts(key), confirmed)
+                # A second damage reads the line that the first one wrote.
+                for _ in range(2):
+                    _ = (folder / f"{key}.json").write_text("not json")
+                    _ = holds.hold("/review", {}, b"id=one", 0, request_id=key)
+                    self.assertIs(holds.result(key, wait=TEST_HANG_GUARD_SECS), HoldState.CONFIRMED)
+                    self.assertEqual(holds.confirmed_facts(key), damaged)
+                self.assertEqual(replays, [b"id=one"])
+                self.assertNotIn("Private", (folder.parent / save_log.FILE).read_text())
+
+    def test_an_accepted_reply_proves_no_save(self) -> None:
+        self.assertIsNone(send_hold.reply_facts(HeldResponse(202, "application/json", b'{"state": "saved"}')))
+
+    def test_an_applied_press_does_not_ask_for_a_new_press(self) -> None:
+        results: tuple[save_log.State, ...] = ("applied", "kept by rule 3")
+        for number, result in enumerate(results):
+            with self.subTest(result=result), contextlib.redirect_stderr(io.StringIO()):
+                root, key = self.folder / str(number), send_hold.new_hold_id()
+                folder = root / send_hold.HOLD_FOLDER
+                folder.mkdir(parents=True)
+                _ = (folder / f"{key}.json").write_text("not json")
+                save_log.record(root, key, save_log.Target("one", "review"), result, time.time())
+                replays = Replays()
+                holds = Holds(folder, replays,
+                              check=lambda path, headers, body, key: send_hold.Done({"reason": "Try again."}, status=409))
+                _ = holds.hold("/review", {}, b"id=one", 0, request_id=key)
+                self.assertIs(holds.result(key, wait=TEST_HANG_GUARD_SECS), HoldState.CONFIRMED)
+                self.assertEqual(replays.sent, [])
+                self.assertEqual(save_log.last_records(root, (key,))[key].state, result)
+
+    def test_a_different_press_over_a_damaged_file_ignores_the_save_log(self) -> None:
+        results: tuple[save_log.State, ...] = ("applied", "undone")
+        for number, result in enumerate(results):
+            with self.subTest(result=result), contextlib.redirect_stderr(io.StringIO()):
+                root, key = self.folder / str(number), send_hold.new_hold_id()
+                folder = root / send_hold.HOLD_FOLDER
+                folder.mkdir(parents=True)
+                _ = (folder / f"{key}.json").write_text("not json")
+                save_log.record(root, key, save_log.Target("two", "review"), result, time.time())
+                replays = Replays()
+                holds = Holds(folder, replays, check=lambda path, headers, body, key: send_hold.NotDone())
+                _ = holds.hold("/review", {}, b"id=one", 0, request_id=key)
+                self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
+                self.assertEqual(len(replays.sent), 1)
+
+    def test_a_damaged_press_waits_for_a_readable_save_log(self) -> None:
+        key, replays = "1" * 24, Replays()
+        self.folder.mkdir(parents=True)
+        path = self.folder / f"{key}.json"
+        _ = path.write_text("not json")
+        holds = Holds(self.folder, replays, check=lambda path, headers, body, key: send_hold.NotDone())
+        with (contextlib.redirect_stderr(io.StringIO()), self.assertRaises(send_hold.StoreError),
+              patch.object(save_log, "last_records", side_effect=PermissionError("The log is closed."))):
+            _ = holds.hold("/review", {}, b"words", 0, request_id=key)
+        self.assertEqual((path.read_text(), replays.sent), ("not json", []))
 
     def test_a_post_over_a_damaged_file_waits_for_the_running_save_of_its_item(self) -> None:
         started, finish, bodies = threading.Event(), threading.Event(), list[bytes]()

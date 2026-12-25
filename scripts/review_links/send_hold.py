@@ -98,6 +98,11 @@ class PendingFile(TypedDict):
     body: str
     due: float
     received: NotRequired[float]
+    # The save log supplies these three fields when a POST replaces a damaged file.
+    # Only the receipt check reads the first store. The order and the alerts use this POST.
+    first_stored: NotRequired[float]
+    log_result: NotRequired[Literal["applied", "kept by rule 3"]]
+    log_reply: NotRequired[dict[str, object]]
     # The end of the last List stop, or of a failed alert. The time limit starts again there.
     approval_since: NotRequired[float]
     approval_alert: NotRequired[str]
@@ -188,6 +193,8 @@ class ConfirmedFile(TypedDict):
     state: Literal["confirmed"]
     digest: str
     confirmed_at: float
+    # The facts of the reply. The field is absent if the reply did not prove the save.
+    reply: NotRequired[dict[str, object]]
 
 
 class UndoneFile(TypedDict):
@@ -250,6 +257,34 @@ class HeldResponse:
             return fields.get("outcome") in ("pending", "unknown") or fields.get("pending") is True
         except ValueError:
             return False
+
+
+# The reply for a press that ended, if no fact proves that its words are saved.
+CONFIRMED_BODY = b'{"hold_state": "confirmed"}'
+# A Review reply starts with its mark, because the server then reads the rest from the record of the save.
+REPLY_FACTS = ("review_save_record", "state", "saved", "outcome", "words_saved", "words_receipt", "keep_picture", "detail_closed",
+               "unpark_outcome", "priority_outcome", "priority_request", "not_fixed_receipt", "words_delivery", "delivery",
+               "delivery_pending")
+KEPT_FACTS = ("applied", "kept", "action", "reason")
+
+
+def reply_facts(response: HeldResponse) -> dict[str, object] | None:
+    """Return the short facts of a reply that proves the save, without the words. Return None if the reply does not prove it."""
+    if not 200 <= response.status < 300 or response.status == 202:
+        return None
+    try:
+        reply = cast(object, json.loads(response.body))
+    except ValueError:
+        return None
+    if not isinstance(reply, dict):
+        return None
+    fields = cast(dict[str, object], reply)
+    kept = fields.get("kept") is True
+    if ("hold_state" in fields or "send_failure" in fields or fields.get("pending") is True or fields.get("state") == "pending"
+            or fields.get("saved") is False or fields.get("outcome", "saved") != "saved" or fields.get("words_receipt") is False
+            or fields.get("words_delivery") in ("lost", "absent") or (fields.get("applied") is False and not kept)):
+        return None
+    return {name: fields[name] for name in REPLY_FACTS + (KEPT_FACTS if kept else ()) if name in fields}
 
 
 @dataclass(frozen=True)
@@ -748,10 +783,25 @@ class Holds:
                 existing = self._active.get(hold_id) or self._existing(hold_id)
                 if isinstance(existing, NoHold):
                     if existing is NoHold.DAMAGED:
+                        try:
+                            last = save_log.last_records(self.root, (hold_id,))[hold_id]
+                            same_press = last.target == save_log.target(path, body)
+                            if same_press and last.result == "undone":
+                                self._write(hold_id, {"state": "undone", "digest": digest, "undone_at": time.time()})
+                                return {"hold": hold_id, "seconds": 0}
+                        except OSError as error:
+                            # Without the log, the server cannot know if the action ran. The browser tries again.
+                            raise StoreError(str(error)) from error
                         # The action possibly ran. Check its receipt at once, and give no Undo time.
                         saved["state"] = "applying"
                         saved["due"] = time.time()
                         seconds = 0
+                        if same_press and last.stored:
+                            saved["first_stored"] = last.stored
+                        if same_press and (last.result == "applied" or last.result == "kept by rule 3"):
+                            saved["log_result"] = last.result
+                            if last.reply is not None:
+                                saved["log_reply"] = last.reply
                     break
                 if existing["state"] == "joined":
                     return self._held_fields(existing["hold"])
@@ -1209,10 +1259,21 @@ class Holds:
                     # The handler can answer a form that the receipt reader cannot interpret.
                     print(f"review-links receipt {hold_id}: {error}", file=sys.stderr)
                     receipt = NotDone()
+                if "log_result" in saved and isinstance(receipt, Done) and receipt.status >= 400:
+                    # This reply asks for a new press, but the log proves that the run ended.
+                    receipt = NotDone()
                 if isinstance(receipt, Done):
                     response = HeldResponse(receipt.status, "application/json; charset=utf-8",
                                             json.dumps(receipt.response).encode(), kept=receipt.kept)
                     self._record_replay(hold_id, response)
+                    return True
+                if isinstance(receipt, NotDone) and "log_result" in saved:
+                    # The run ended before the damage. Without the facts of its reply, nothing proves that the words are saved.
+                    body = json.dumps(saved["log_reply"]).encode() if "log_reply" in saved else CONFIRMED_BODY
+                    response = HeldResponse(200, "application/json; charset=utf-8", body,
+                                            kept=saved["log_result"] == "kept by rule 3")
+                    self._record_replay(hold_id, response)
+                    self.confirm(hold_id)
                     return True
                 # NotDone starts the action. Partly completes only its missing steps with the same ID.
             else:
@@ -1288,7 +1349,9 @@ class Holds:
                 self._retrying.add(hold_id)
         state: save_log.State = ("kept by rule 3" if outcome.kept else
                                  "refused" if response.status >= 400 else "applied")
-        save_log.record(self._folder.parent, hold_id, self._targets[hold_id], state, saved["due"])
+        # The reason of a kept press can name the item, so its facts stay out of the log.
+        save_log.record(self._folder.parent, hold_id, self._targets[hold_id], state, saved["due"],
+                        reply=None if outcome.kept else reply_facts(response))
 
     def pictures(self, hold_id: str) -> PictureBatch:
         with self._lock:
@@ -1363,6 +1426,9 @@ class Holds:
             confirmed: ReleasedFile | ConfirmedFile = saved
             if not _refused(saved):
                 confirmed = {"state": "confirmed", "digest": saved.get("digest", ""), "confirmed_at": time.time()}
+                facts = reply_facts(HeldResponse(saved["status"], saved["content_type"], base64.b64decode(saved["body"])))
+                if facts is not None:
+                    confirmed["reply"] = facts
                 if "pictures" in saved:
                     # The alert time starts when the server applies the save, not at the confirmation.
                     _ = saved["pictures"].setdefault("alert", {"since": saved["released_at"]})
@@ -1383,6 +1449,12 @@ class Holds:
                 elif hold_id in self._releasing:
                     self._confirmed_during_release.add(hold_id)
                 self._lock.notify_all()
+
+    def confirmed_facts(self, hold_id: str) -> dict[str, object] | None:
+        """Return the facts of a confirmed reply, or None if the reply did not prove the save."""
+        with self._lock:
+            saved = self._existing(hold_id)
+        return saved.get("reply") if not isinstance(saved, NoHold) and saved["state"] == "confirmed" else None
 
     def result(self, hold_id: str, *, wait: float = RESULT_WAIT_SECONDS) -> HeldResponse | HoldState:
         """Return the response of a released send, waiting a short time for a pending one.

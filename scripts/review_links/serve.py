@@ -7751,7 +7751,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.held_response(held["hold"], result)
         elif result is send_hold.HoldState.CONFIRMED:
-            self.confirmed_reply()
+            self.confirmed_reply(held["hold"])
         elif not stopped:
             self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
         elif self.accepts_html_without_metadata():
@@ -7914,7 +7914,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             if review_attempt:
                                 review_attempt = send_hold.action_id(key)
                         if request_id and server.send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
-                            self.confirmed_reply()
+                            self.confirmed_reply(key)
                             return
                         with server.review_attempts.processing(review_attempt, admitting_hold=True) as admission:
                             if admission is not ReviewSaveAdmission.ACCEPTED:
@@ -7942,8 +7942,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError:
                 self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
-    def confirmed_reply(self) -> None:
-        self.json_response(404 if self.command == "GET" else 200, {"hold_state": "confirmed"}, hold_outcome="confirmed")
+    def confirmed_reply(self, hold_id: str) -> None:
+        """Say that a page read the result. Add `reply` only if the facts of that result prove the save."""
+        server = cast(ReviewLinksServer, self.server)
+        fields: dict[str, object] = {"hold_state": "confirmed"}
+        facts = server.send_holds.confirmed_facts(hold_id)
+        if facts is not None and facts.get("review_save_record") is True:
+            try:
+                receipt = server.review_attempts.outcome(hold_id, server.delivery_status)
+            except (OSError, ValueError) as error:
+                print(f"review-links Review hold result {hold_id}: {error}", file=sys.stderr)
+                receipt = ReviewSaveAttemptState.UNKNOWN
+            facts = ({**{name: value for name, value in facts.items() if name != "review_save_record"}, **receipt.reply_fields()}
+                     if isinstance(receipt, SavedReviewAttempt) else None)
+        if facts is not None:
+            # A page that needs more than these facts reads the item again.
+            details: dict[str, object] = {} if "words_saved" in facts else {"detail_unavailable": True}
+            fields["reply"] = {"answer": "", "delivery_pending": False, **details, **facts}
+        self.json_response(404 if self.command == "GET" else 200, fields, hold_outcome="confirmed")
 
     def hold_result(self, hold_id: str) -> None:
         """Answer with the response of a released send, or say that it is still held."""
@@ -7971,7 +7987,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 saved = dict(progress)
             self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)
         elif result is send_hold.HoldState.CONFIRMED:
-            self.confirmed_reply()
+            self.confirmed_reply(hold_id)
         elif result is send_hold.HoldState.UNDONE:
             self.json_response(404, {"reason": "This send was undone.", "hold_state": result.value},
                                hold_outcome="undone")
@@ -7987,6 +8003,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def held_response(self, hold_id: str, result: send_hold.HeldResponse) -> None:
         """Give the page the response of a released send."""
         server = cast(ReviewLinksServer, self.server)
+        if result.body == send_hold.CONFIRMED_BODY:
+            self.json_response(result.status, {"hold_state": "confirmed"}, hold_outcome="confirmed")
+            return
         if result.body.startswith(b'{"review_save_record": true'):
             fields = cast(dict[str, object], json.loads(result.body))
             if fields.pop('review_save_record', False) is True:
@@ -8021,7 +8040,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                       hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None) -> None:
         if hold is send_hold.HoldHeader.HELD and isinstance(key := fields.get("hold"), str):
             if cast(ReviewLinksServer, self.server).send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
-                self.confirmed_reply()
+                self.confirmed_reply(key)
                 return
         content = json.dumps(fields).encode("utf-8")
         if self.direct_save is not None and hold is not send_hold.HoldHeader.HELD:
@@ -8394,8 +8413,10 @@ class MacSendHolds(StudioSendHolds):
         except ValueError:
             answer = None
         if fields.get("x-send-hold-outcome") == "confirmed":
-            # A page of natedev already read this result. The press is saved.
+            # A page of natedev already read this result, so this is no refusal. Only its facts prove the save.
             status = 200
+            answer = cast(dict[str, object], answer).get("reply") if isinstance(answer, dict) else None
+            body = json.dumps(answer).encode() if isinstance(answer, dict) else send_hold.CONFIRMED_BODY
         # The hold address answers without the X-Save-Kept header.
         kept = isinstance(answer, dict) and cast(dict[str, object], answer).get("kept") is True
         result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""), kept)

@@ -9906,10 +9906,10 @@ function refreshAfterListSave(needed){
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
 }
-// A check found the save. End only the reason that the page could not confirm it.
+// A check found the save. End only a reason that the page had no proof of it.
 function endUnconfirmedSave(notices){
  for(const notice of document.querySelectorAll(notices))
-  if(notice.textContent===reviewUnconfirmedSave) showActionFailure(notice);
+  if(reviewUnprovedReason(notice.textContent)) showActionFailure(notice);
  refreshAfterListSave(true);
 }
 let parkExpiryTimer,parkExpiryOwed=false;
@@ -10440,7 +10440,7 @@ function restoreMissingAnswers(item){
   if(edit?.itemKey!==key || edit.requestId || !edit.draft.feedback ||
      detail.querySelector('[data-studio-question-card="'+CSS.escape(id)+'"],[data-studio-change="'+CSS.escape(id)+'"]')) continue;
   document.movePastedPictures?.('words-'+id,box);
-  returnStudioWords([key,{words:edit.draft.feedback},'words'],message);
+  returnStudioWords([key,{words:edit.draft.feedback},'words'],message || tableView.actionNotice(item,id));
   reviewDrafts.delete(id);
  }
 }
@@ -11154,7 +11154,7 @@ function bindStudioQuestion(item,card,form,view){
    displayFailed:()=>showNotice('Saved; the item could not refresh.'),
    foundSaved:result=>{
     if(asks && !result.words_saved) return;
-    tableView.clearQuestionNotice(resultItem,questionKey,reviewUnconfirmedSave);
+    tableView.clearActionNotice(resultItem,questionKey,reviewUnprovedReason);
     if(asks){stops.ask(key);void stops.askEnded(key,true);}
     endUnconfirmedSave('[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]');
    },
@@ -12927,7 +12927,8 @@ function bindFeedbackForm(form,view=tableView){
     });
     const holdRefused=response.headers?.get('X-Send-Hold')==='refused';
     if(holdRefused) refused=true;
-    if(listHoldMissing(response,result)) refused=false;
+    // Without proof, the server possibly saved the press.
+    if(listHoldMissing(response,result) || result?.reason===reviewUnconfirmedSave) refused=false;
     if(questionRead && response.status===404 && result?.hold_state===reviewHeldUndone) throw new SendUndone();
     if(questionRead) refused=holdRefused || (!response.ok && response.status<500 &&
      !listHoldMissing(response,result) && !result?.failure_attempt);
@@ -13001,7 +13002,8 @@ function bindFeedbackForm(form,view=tableView){
     let result;
     try{result=await post();}
     catch(error){
-     if((!parkingReceipt && !clearsPriority) || refused || error instanceof SendUndone) throw error;
+     // The server ended an unproved press, so a second post has a new press ID.
+     if((!parkingReceipt && !clearsPriority) || refused || error instanceof SendUndone || error.message===reviewUnconfirmedSave) throw error;
      if(parkingReceipt) await new Promise(resolve=>setTimeout(resolve,Number(content.dataset.parkRetrySeconds)*1000));
      applied=false;
      // After a later action, this action is not sent again. Its reason shows.
@@ -13188,7 +13190,7 @@ function bindFeedbackForm(form,view=tableView){
      if(current?.item_state==='Working'){
       priority.started=true;
       applySavedState(current,{metadataOnly:true});
-      error.message='The item is ''' + working_label + r'''. The top priority save failed.';
+      if(error.message!==reviewUnconfirmedSave) error.message='The item is ''' + working_label + r'''. The top priority save failed.';
      }
     }
 '''), r'''    const wasHidden=item.hidden;
@@ -13720,7 +13722,7 @@ async function sendLostGoWords(item,pressed=false){
    refreshAfterListSave(true);
   }catch(error){
    record.sending=false;
-   if(pressed || !refused) answerNotice(item,'Not sent: '+error.message,true,record.data.get('ask'),!pressed);
+   if(pressed || !refused) answerNotice(item,goNotSent(error.message),true,record.data.get('ask'),!pressed);
   }
   bindOpenActionWordsRetries(key);
  }
@@ -14112,7 +14114,7 @@ document.addEventListener('submit',async event=>{
    if(refused) draft?.returned();
    refreshListToken=refused && (reason===listTokenRefusal || reason==='This question changed. Your answer was not sent.');
    const message=data.has('answer') && refused && !data.get('words').trim() ? reason :
-    'Not sent: '+unsentListWords(reason,data.get('words'));
+    goNotSent(reason,unsentListWords(reason,data.get('words')));
    tableView.applyAction();
    answerNotice(item,message,true,ask);
    if(hadFocus) void view.settled().then(()=>{

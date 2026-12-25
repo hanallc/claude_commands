@@ -1178,7 +1178,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
             "SAVED_STATE", json.dumps(result).replace("</", "<\\/")).replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/")))
 
     def check_stale_clear_form(self, case: Literal["saved", "saved-failure", "stale", "reassign", "empty", "failure",
-                                                 "retained", "lost-reply", "lost-twice"]) -> None:
+                                                 "retained", "lost-reply", "lost-twice", "unproved"]) -> None:
         item = self.add("Clear this priority", number=264)
         root = self.root / "reviews"
         named = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
@@ -1215,6 +1215,8 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
    posts.push(new URLSearchParams(options.body));
    if(lost && (posts.length===1 || testCase==='lost-twice'))
     return Promise.resolve(saveResultMissing());
+   if(testCase==='unproved')
+    return Promise.resolve(Response.json({hold_state:'confirmed'},{headers:{'X-Send-Hold-Outcome':'confirmed'}}));
    if(posts.length>(lost ? 2 : 1)) return new Promise(()=>{});
    return Promise.resolve(saved ? Response.json({state:'saved',...SAVED_STATE}) :
     Response.json({reason:'The top priority changed.'},{status:400}));
@@ -3351,7 +3353,7 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   finishPost=result=>{
    const status=result.status ?? (result.reason ? 400 : 200);
    if(status<500 && status!==202) replies++;
-   resolve(Response.json({unread:'true',...result},{status}));
+   resolve(Response.json({unread:'true',...result},{status,headers:result.headers}));
   };
  });
 });

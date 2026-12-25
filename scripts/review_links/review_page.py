@@ -4545,6 +4545,8 @@ const reviewReplyDeliveryFailure=result=>typeof result?.send_failure==='string' 
 const reviewReceiptSavedWords=result=>result.outcome==='saved' && result.words_saved===true && !reviewReplyDeliveryFailure(result);
 const reviewUnreadableSave=''' + json.dumps(page_frame.UNREADABLE_SAVE) + r''';
 const reviewUnconfirmedSave=''' + json.dumps(page_frame.UNCONFIRMED_SAVE) + r''';
+// A page can add words after the reason.
+const reviewUnprovedReason=text=>text.startsWith(reviewUnconfirmedSave);
 const newSaveAttempt=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
 function createReviewSaveReports(drafts,requestSignal,changed){
@@ -4606,6 +4608,9 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    }
    const key=report.body.get('row'),draft=drafts.get(key);
    if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return;
+   // The report can hold other words than the box, for example after Retry. Only equal words leave the box.
+   const boxWords=draft.edit.draft.feedback;
+   if(result.words_saved===true && boxWords && boxWords!==report.body.get('feedback')) result.words_saved=false;
    if(!reviewReceiptSavedWords(result)){
     if(report.outcomeUnknown && typeof result.reason==='string') draft.message=result.reason;
     if(result.outcome==='undone') draft.message='This send was undone.';
