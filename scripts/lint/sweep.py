@@ -7361,9 +7361,8 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     settings = conf.read_or_repository("build_folders")
     cutoff = unused_cutoff(now)
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
-    remove_copies = (not dry_run and settings.text("removal.mode") == "remove"
-                     and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY))
-    removing = isinstance(plan, removal_guard.RemovalList) and settings.text("removal.mode") == "remove"
+    removing = not dry_run and settings.text("removal.mode") == "remove"
+    remove_copies = removing and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY)
     # The finished worktrees go before the judgment of the build folders, so a merge to main ends them at once.
     # Their build folders go with them, so the judgment below does not list these folders.
     status = end_finished_worktrees(plan, scope, steps, removing=removing)
@@ -7373,6 +7372,13 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         print(steps.line())
         return status
     has_root = removal_guard.is_real_directory(root)
+    full_linux = has_root and sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders)
+    if removing and full_linux:
+        from scripts.lint import first_marks
+
+        # The marks come first: a later change in a folder would make its removal row stale.
+        with steps.step("first marks"):
+            first_marks.give_first_marks(root, stop_requested)
     retired = retired_units.free_names() if sys.platform != "darwin" else retired_units.CleanupNames(frozenset(), ())
     for problem in retired.problems:
         print(f"retired unit sweep: {problem}")
@@ -7402,7 +7408,6 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     if has_root and retired.names:
         retirement.assess(scope, plan, removing)
     stages = UnfinishedRemovals()
-    full_linux = has_root and sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders)
     if full_linux:
         stages.review(root, plan)
         if not removing:
