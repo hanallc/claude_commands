@@ -319,6 +319,14 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Git pkt-line sets the payload limit after the four-byte header.",
     ),
     InternalLiteral(
+        "scripts/lint/scratch_references.py", "BLOCK_BYTES",
+        "Read notes in fixed blocks, so a large file does not fill the memory.",
+    ),
+    InternalLiteral(
+        "scripts/lint/scratch_references.py", "REACH_BYTES",
+        "The path pattern reads this many bytes before and after an id, and the overlap of two blocks follows it.",
+    ),
+    InternalLiteral(
         "scripts/production/hand_made_route.py", "CHUNK_BYTES",
         "Copy command output in fixed chunks.",
     ),
