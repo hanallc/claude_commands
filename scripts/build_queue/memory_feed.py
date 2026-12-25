@@ -1381,7 +1381,9 @@ class WaitingMachines:
         kept: list[str] = []
         reasons: list[str] = []
         off: list[str] = []
-        for name in dict.fromkeys(names):
+        # A permission with no effect names the Mac, which is not in the names of the step (List 6427).
+        without_place = (name for name, reason in excluded.items() if reason == placement.MAC_PERMISSION_WITHOUT_PLACE)
+        for name in dict.fromkeys((*names, *without_place)):
             reason = excluded.get(name) or self.restriction(name)
             if reason:
                 reasons.append(f"{name}: {placement.candidate_reason_words(reason)}")
@@ -3681,6 +3683,9 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     for candidate in step.placement_candidates:
         state = candidate.eligibility
         destination = candidate.destination
+        if state == placement.FixedExclusion(placement.MAC_PERMISSION_WITHOUT_PLACE):
+            reasons[destination.target] = placement.MAC_PERMISSION_WITHOUT_PLACE
+            continue
         if isinstance(state, placement.FixedExclusion) or (aws and destination.provider == "scaler"):
             continue
         if repeats_memory_wait(candidate, memory_phrase):
