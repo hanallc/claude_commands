@@ -1894,6 +1894,7 @@ class ListPageTests(ListPageFixture):
         self.assertTrue(signed["change_read"])
         delivery_lock = status.root.resolve() / ".review-link-delivery.lock"
         owner_locked, action_waits = threading.Event(), threading.Event()
+        action = threading.current_thread()
         record_verdicts, read_lock = change_review.record_close_verdicts, change_review.linked_answer_read_lock
         closes: list[Future[list_records.ListItem]] = []
 
@@ -1904,6 +1905,10 @@ class ListPageTests(ListPageFixture):
 
         @contextmanager
         def lock_for_the_action(root: Path) -> Generator[None]:
+            if threading.current_thread() is not action:
+                with read_lock(root):
+                    yield
+                return
             # The action saved its tag. Now the close takes the owner lock.
             closes.append(worker.submit(close))
             self.assertTrue(owner_locked.wait(TEST_HANG_GUARD_SECS))
