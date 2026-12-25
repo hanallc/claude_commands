@@ -257,7 +257,7 @@ sleepy built this phase in its own plan (workqueue, Dec 23). `owner_transfer.py`
 
 #### As-built
 
-One command stops the List, saves a backup, applies the plan of Phase 2, checks the records, switches the model and restarts both servers. The stop stays until `release` or `restore`.
+One command stops the List, saves a backup, applies the plan of Phase 2, checks the records, switches the model and restarts the page server on natedev. The stop stays until `release` or `restore`.
 
 ```python
 # cutover.py
@@ -269,9 +269,9 @@ class Programs(Protocol):  # restart(), facts(), check_pages()
 
 - `plan.json` holds each change with its reasons and its old and new values. The tool writes it before it changes a record.
 - `report.md` gives the count of each `ChangeReason`, which includes `QUESTION_WORKING`. It also gives the faults, the program facts and the time of each part.
-- A fault before the switch restores the backup. A fault after the switch also restarts both servers. A different revision on a machine is such a fault.
-- `restore` always restarts both servers. After a release it changes no data.
-- `Programs` is the connection to the real machines. The proof gives a local server in its place.
+- A fault before the switch restores the backup. A fault after the switch also restarts the server. A different revision on natedev is such a fault, unless the two revisions differ only in `config/`: a page setting is live before its commit. The cutover does not contact a Mac.
+- `restore` always restarts the server. After a release it changes no data.
+- `Programs` is the connection to the real server. The proof gives a local server in its place.
 - A List command that waited for the stop reads the model after the wait.
 - `cutover_proof.py` runs the cutover on a sealed copy. It proves the changes, the restore with extra keys and with no model file, and the sends after a release.
 - The proof expects each Working Question to stay the same. A New Question to nate becomes Working.
@@ -282,7 +282,7 @@ class Programs(Protocol):  # restart(), facts(), check_pages()
 - `scripts/production/the_list.py`, `scripts/production/test_the_list.py` — the model of a command that waited
 - `docs/plans/workqueue-cutover-runbook.md` — the commands, the persons and the measured times
 
-**Binds later work:** `cutover.py run` needs the exact revision of main. A commit on main during the cutover causes a restore.
+**Binds later work:** `cutover.py run` needs the exact revision of main. A commit on main before the revision compare causes a restore if it changes a file outside `config/`.
 
 ### Phase 9 — The cutover (step 31)  · status: todo
 

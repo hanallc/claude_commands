@@ -298,8 +298,6 @@ SECTIONS: tuple[Section, ...] = (
         Alert(11, "Floor lock held", "A sweep holds the floor lock too long",
               (_minutes("lint", "floor_lock_alert_minutes"),), CodeDuty(Duty.DISK_FLOOR_ALERTS), _fixed("Once per holder"), "Lock released",
               SWEEP),
-        Alert(13, "Loose folders", "An idle folder with no unsaved work", _fixed("Daily"), "Maker", _fixed("Daily"),
-              "Folder removed", "scripts/lint/folder_audit.py"),
         Alert(14, "Producer folder size", "A producer folder passes its limit",
               (Setting("staff", "producer_folder_limit_mb", Unit.MEGABYTES),), "Session", _fixed("Per crossing"),
               "Below limit", "scripts/maintenance/folder_size.py"),
