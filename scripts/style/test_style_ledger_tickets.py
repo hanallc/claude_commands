@@ -154,14 +154,23 @@ def _writer_actions() -> set[str]:
     return actions
 
 
+def _refused_nodes(tree: ast.Module) -> set[ast.AST]:
+    """Find the code that must raise AssertionError. A refused proof proves no action."""
+    return {node for block in ast.walk(tree) if isinstance(block, ast.With)
+            and any(ast.unparse(item.context_expr).startswith("self.assertRaisesRegex(AssertionError,") for item in block.items)
+            for statement in block.body for node in ast.walk(statement)}
+
+
 def _named_proofs() -> set[str]:
     named: set[str] = set()
     for path in Path(__file__).parent.glob("test_*.py"):
         text = path.read_text()
         if "check_recorded_tickets" not in text:
             continue
-        for call in ast.walk(ast.parse(text)):
-            if isinstance(call, ast.Call) and _call_name(call) == "check_recorded_tickets":
+        tree = ast.parse(text)
+        refused = _refused_nodes(tree)
+        for call in ast.walk(tree):
+            if isinstance(call, ast.Call) and _call_name(call) == "check_recorded_tickets" and call not in refused:
                 if not any(key.arg == "proves" for key in call.keywords):
                     raise AssertionError(f"{path}:{call.lineno} needs named actions")
                 for key in call.keywords:

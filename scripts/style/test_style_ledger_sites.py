@@ -1010,13 +1010,15 @@ class StyleLedgerSitesTests(LedgerTestCase):
 
 
     def test_the_declaration_step_recheck_sees_another_writer(self) -> None:
+        # Earlier tests in this process can leave token sources in the cache.
+        token_cache = style_footprint.tokenized_text.cache_info()
         ledger = self.ledger()
         _ = self.commit_tip(ledger, {PARENT_FILE: PARENT})
         _, (field, header) = self.judge_parent(ledger, ((2, "old: u32,"), (1, "pub struct Parent {")))
         tip = self.commit_tip(ledger, {PARENT_FILE: "pub fn other() {}\n", MOVED_FILE: PARENT})
         reading = ledger.declaration_reading((field, header), lambda _: True)
         self.assertEqual([type(outcome) for outcome in reading.outcomes], [style_ledger.DeclarationMoved] * 2)
-        self.assertEqual(style_footprint.tokenized_text.cache_info().currsize, 0)
+        self.assertEqual(style_footprint.tokenized_text.cache_info(), token_cache, "the step used the token cache")
         # Change the field after the caller reads its plan and before the follow takes its lock.
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("UPDATE held_findings SET line=3,text='}' WHERE finding_id=?", (field,))

@@ -635,6 +635,21 @@ class TicketResultCase(unittest.TestCase):
             self.assertEqual([(step.reply, step.rows) for step in alone], [(step.reply, step.rows) for step in beside])
 
 
+@contextmanager
+def private_ticket_reader() -> Generator[None]:
+    """Give one test its own shared ticket reader.
+
+    The reader keeps the environment and the working folder of its start. Enter this after the environment patches and
+    after the cleanup that removes the folders. The reader then closes before the test removes its folders.
+    """
+    with (ExitStack() as lifetime,
+          mock.patch.object(_rule_request, "_history_lifetime", lifetime),
+          mock.patch.object(_rule_request, "_history_reader", None),
+          mock.patch.object(_rule_request, "_history_binary", None),
+          mock.patch.object(_rule_request, "_history_requirements", "")):
+        yield
+
+
 class LedgerTestCase(TicketResultCase):
     rule_dir: Path = Path()
 
@@ -712,12 +727,7 @@ class LedgerTestCase(TicketResultCase):
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.rule_dir.parent),
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
-        # The reader inherits the rule folder at startup. Close it before this test removes the folder.
-        lifetime = self.enterContext(ExitStack())
-        _ = self.enterContext(mock.patch.object(_rule_request, "_history_lifetime", lifetime))
-        _ = self.enterContext(mock.patch.object(_rule_request, "_history_reader", None))
-        _ = self.enterContext(mock.patch.object(_rule_request, "_history_binary", None))
-        _ = self.enterContext(mock.patch.object(_rule_request, "_history_requirements", ""))
+        _ = self.enterContext(private_ticket_reader())
         _ = self.enterContext(mock.patch.object(style_ledger.Ledger, "__init__", seeded_ledger_init(self.ledger_seed)))
 
     def git(self, *arguments: str) -> str:

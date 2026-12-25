@@ -184,14 +184,15 @@ class StyleUnitsTests(unittest.TestCase):
                 self.assertEqual(output.splitlines()[-1], "All families: unavailable")
                 self.assertIn(f"{broken}: {error}", errors.getvalue())
 
-    def test_a_unit_without_a_ledger_path_shows_unavailable_and_keeps_the_other_rows(self) -> None:
+    def test_a_unit_without_a_ledger_path_shows_idle_and_keeps_the_total(self) -> None:
         output = style_units.table([live_unit("names"), live_unit("types")], {}, doc=self.doc, now=NOW, zone=ZONE,
                                    ledger_paths={"names": self.database})
         self.assertEqual(output.splitlines()[2:4], [
             "| names | exited | idle | idle | 0 | 0 | 0 |",
-            "| types | exited | unavailable | unavailable | unavailable | unavailable | unavailable |",
+            "| types | exited | idle | idle | 0 | 0 | 0 |",
         ])
-        self.assertEqual(output.splitlines()[-1], "All families: unavailable")
+        self.assertEqual(output.splitlines()[-1], "All families: 0 findings built · 0 approved findings left · "
+                         + "0 built in the last 24 h · no ETA: nothing built in 24 h")
 
     def test_same_named_unit_in_another_production_keeps_its_own_ticket(self) -> None:
         _ = self.ticket(number="14")

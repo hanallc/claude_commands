@@ -30,7 +30,7 @@ from scripts.style import mechanical_classes
 from scripts.style import style_plan
 from scripts.style import style_ledger
 from scripts.style import style_footprint
-from scripts.style.ledger_test_support import write_style_units
+from scripts.style.ledger_test_support import private_ticket_reader, write_style_units
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.style.style_plan_test_support import (configure_selector_fixture, private_class_catalog,
                                                   run_style_command, unit_staff_id)
@@ -113,6 +113,7 @@ class StandingCheckpointTests(unittest.TestCase):
             fake_fmt.STATE: str(self.root / "fmt"),
         }
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.env)))
+        _ = self.enterContext(private_ticket_reader())
         self.assertTrue(copies.gates_root().is_relative_to(self.root))
         self.doc = self.style / "docs/sample-style-production.md"
         self.plan = self.unit / "docs/style-production/units/names-unit.md"

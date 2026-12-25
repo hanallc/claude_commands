@@ -46,7 +46,8 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.production.production_doc import Refusal
 from scripts.style.style_plan_test_support import run_style_command
 from scripts.production.staff_test_support import fixture_unit_location, recorded_showrunner
-from scripts.style.ledger_test_support import style_staff_fixture, style_unit_id, ticket_owner_id, write_style_units
+from scripts.style.ledger_test_support import (private_ticket_reader, style_staff_fixture, style_unit_id, ticket_owner_id,
+                                               write_style_units)
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.message import send_budget, session_send
 from scripts.message.test_send_budget import write_configs
@@ -248,6 +249,7 @@ class StyleSyncTests(unittest.TestCase):
         assert isinstance(owner.doc, staff.LiveDoc)
         _ = owner.doc.path.write_text("# Ticket owners\n")
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", rule_root))
+        _ = self.enterContext(private_ticket_reader())
         sender = self.root / "send.py"
         _ = sender.write_text(
             "import json,sys\nfrom pathlib import Path\n"

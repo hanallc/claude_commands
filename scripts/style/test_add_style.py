@@ -22,7 +22,7 @@ from typing import Protocol, TypedDict, cast, final, override
 from unittest import mock
 
 from scripts.style import add_style, style_config, style_reader
-from scripts.style.ledger_test_support import write_style_units
+from scripts.style.ledger_test_support import private_ticket_reader, write_style_units
 from scripts.production import add_unit
 from scripts.style import rules
 from scripts.style import style_ledger
@@ -246,6 +246,7 @@ class AddStyleTests(unittest.TestCase):
         _ = self.enterContext(isolated_staff_file(self.root / "staff/staff.json", self.env))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.env, clear=True)))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", rule_root))
+        _ = self.enterContext(private_ticket_reader())
         self.parent = self.parent_doc("parent")
         self.checkout.parent.mkdir(parents=True)
         _ = self.git("worktree", "add", "-qb", self.style_branch, str(self.checkout), "main")

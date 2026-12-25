@@ -14,6 +14,7 @@ from unittest import mock
 
 from scripts.style import _rule_request, rules
 from scripts.style import style_rules
+from scripts.style.ledger_test_support import private_ticket_reader
 from scripts.style.style_reader_test_support import same_judgment
 
 
@@ -592,6 +593,10 @@ def load_fixture(repo: Path, origin: str) -> rules.Rule:
 
 
 class JudgedRuleTextTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(private_ticket_reader())
+
     def assert_snapshot_comparison(self, before: bytes, after: bytes, *, unchanged: bool) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)

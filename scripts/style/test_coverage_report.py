@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.style import coverage_report, style_config
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
-from scripts.style.ledger_test_support import write_style_units
+from scripts.style.ledger_test_support import private_ticket_reader, write_style_units
 from scripts.style import rules
 from scripts.style import style_ledger
 from scripts.style import style_rules
@@ -107,6 +107,7 @@ class CoverageReportTests(unittest.TestCase):
             "USER_ZONE": "America/New_York",
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        _ = self.enterContext(private_ticket_reader())
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = fixture_member("showrunner", name="report")
 

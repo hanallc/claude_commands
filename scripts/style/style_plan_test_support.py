@@ -21,7 +21,8 @@ from unittest import mock
 
 from scripts.style.fixture_storage_test_support import fast_fixture_storage
 from scripts.copies.copies_test_support import copies_environment
-from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id, write_style_units
+from scripts.style.ledger_test_support import (DEFAULT_STYLE_ASSIGNMENTS, private_ticket_reader, ticket_owner_id,
+                                               write_style_units)
 from scripts.style.style_config import StyleUnitAssignment
 
 from scripts.style import approved_renames, style_next_adapter, style_reader
@@ -271,6 +272,7 @@ class StylePlanFixture(unittest.TestCase):
         })))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        _ = self.enterContext(private_ticket_reader())
         _ = self.enterContext(mock.patch.object(berth_board, "read_board", return_value=self.board()))
         _ = self.enterContext(mock.patch.object(style_proposals, "renumber"))
 

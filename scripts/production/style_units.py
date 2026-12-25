@@ -90,7 +90,7 @@ class LedgerSnapshot:
 
 
 class LedgerUnavailable(NamedTuple):
-    """The ledger has no known path or could not be read. Its tickets and counts are not known."""
+    """The ledger could not be read. Its tickets and counts are not known."""
 
 
 UNAVAILABLE = "unavailable"
@@ -302,7 +302,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *, doc: 
     headers = ("Unit", "Status", *(("Machine",) if machines else ()), "Ticket", "Step", "ETA", "Findings built", "Last 24 h", "Findings left")
     table_rows: list[tuple[str, ...]] = []
     for index, unit in enumerate(units):
-        snapshot = snapshots[paths[unit.unit].resolve()] if unit.unit in paths else LedgerUnavailable()
+        snapshot = snapshots[paths[unit.unit].resolve()] if unit.unit in paths else LedgerSnapshot()
         holder = holders.get(unit.unit)
         if holder is None:
             session_staff.report_anomaly(f"{unit.unit}: staff ticket ownership is unavailable under {doc}")
@@ -334,7 +334,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *, doc: 
              "| " + " | ".join("---:" if header in number_headers else "---" for header in headers) + " |"]
     lines.extend("| " + " | ".join(display_cells.escaped(cell) for cell in cells) + " |" for cells in table_rows)
     known = [snapshot for snapshot in snapshots.values() if isinstance(snapshot, LedgerSnapshot)]
-    if len(known) < len(snapshots) or any(unit.unit not in paths for unit in units):
+    if len(known) < len(snapshots):
         return "\n".join([*lines, "", f"All families: {UNAVAILABLE}"])
     all_counts = [counts for snapshot in known for counts in snapshot.counts.values()]
     totals = FamilyCounts(sum(counts.built for counts in all_counts), sum(counts.left for counts in all_counts),

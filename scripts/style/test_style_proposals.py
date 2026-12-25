@@ -39,7 +39,7 @@ from scripts.style import style_finding, style_ledger, style_next_adapter
 from scripts.style import live_proposals, style_proposals
 from scripts.style import unit_plans
 from scripts.style import add_style, style_config
-from scripts.style.ledger_test_support import write_style_units
+from scripts.style.ledger_test_support import private_ticket_reader, write_style_units
 from scripts.style import approved_renames
 from scripts.style import style_rules
 from scripts.production import footer_counts
@@ -595,6 +595,7 @@ class StyleProposalsTests(unittest.TestCase):
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.catalog.parent),
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.catalog.parent))
+        _ = self.enterContext(private_ticket_reader())
         self.tip = self.template_tip
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = self.enterContext(mock.patch("scripts.review_links.decision_items.file_proposal"))

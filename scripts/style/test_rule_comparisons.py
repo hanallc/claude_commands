@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.style.ledger_test_support import LedgerTestCase
+from scripts.style.ledger_test_support import LedgerTestCase, private_ticket_reader
 from scripts.style.style_reader_test_support import identity_at, same_judgment
 from scripts.style import style_admin, style_ledger
 from scripts.style import _rule_request, rules, style_reader, style_rules
@@ -29,8 +29,7 @@ class RuleComparisons(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        _ = self.enterContext(mock.patch.object(_rule_request, "_history_reader", None))
-        _ = self.enterContext(mock.patch.object(_rule_request, "_history_lifetime", self.enterContext(contextlib.ExitStack())))
+        _ = self.enterContext(private_ticket_reader())
 
     def test_real_global_catalog(self) -> None:
         if not style_rules.NATE_STYLE_DIR.is_dir():
