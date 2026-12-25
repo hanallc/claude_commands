@@ -2310,11 +2310,15 @@ def unused_output_worktrees(form: ParsedFolder) -> tuple[Path, ...] | NoUnusedOu
 
     Only this function accepts a form for the unused output rule (List 6356). The selection, the assessment, the
     removal and the completion of a stopped removal use it. A form that needs no worktree gives an empty tuple.
+    A Verify output records no checkout, so it needs no worktree.
     The completion knows only the folder of the output, so it asks with an empty short name.
     """
-    if isinstance(form, WorktreeOutput) and not form.unit.startswith("."):
-        return (Path(form.repo, form.unit, form.short_name),)
-    return NoUnusedOutputForm.REFUSED
+    if not isinstance(form, WorktreeOutput):
+        return NoUnusedOutputForm.REFUSED
+    names = (form.repo, form.unit, form.short_name)
+    if form.unit == build_folder_lock.VERIFY_UNIT and (not form.short_name or build_folder_lock.names_verify_output(names)):
+        return ()
+    return NoUnusedOutputForm.REFUSED if form.unit.startswith(".") else (Path(*names),)
 
 
 class TestRunPlacement(Enum):
@@ -7639,7 +7643,9 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
 
     def find_git(folder: Path, folders: set[str], files: set[str]) -> None:
         nonlocal test_repositories
-        if folder.is_relative_to(path / removal_guard.TEST_REPOSITORIES):
+        # A Verify output never allows test repositories, so Git data there needs a person.
+        if (path.parent.name != build_folder_lock.VERIFY_UNIT
+                and folder.is_relative_to(path / removal_guard.TEST_REPOSITORIES)):
             test_repositories = True
             return
         names = folders | files
@@ -7870,7 +7876,8 @@ def _sweep_stage(stage: Path, root: Path, action: _StageAction | ReadyStage,
     """Review or complete one stage of the sweep.
 
     A stage in a unit folder is worktree output. Its removal refused Git data before the rename, so Git data in the
-    stage is new work. Only the test repositories of cargo-berth can be there before the rename.
+    stage is new work. Only the test repositories of cargo-berth can be there before the rename, and not in a Verify
+    output.
     A task clone has its Git data before the rename. Its own removal completes such a stage.
     A stage in the main output of these tools is a source folder. Its Git data was there before the rename.
     """

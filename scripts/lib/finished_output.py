@@ -943,6 +943,21 @@ class AssessedFolder:
     reason: str
 
 
+def verify_owner_use(checked: removal_guard.CheckedEntry, lease: build_folders.FreeFolderRemovalLease) -> str:
+    """Give the reason that a Verify output stays: the owner in its lease is not proved ended.
+
+    The caller holds the folder lock. The owner has no lock while it waits to start Cargo.
+    An output with no lease file has no owner to check.
+    """
+    if checked.form is not removal_guard.Form.VERIFY or not os.path.lexists(build_folders.lease_path(checked.path)):
+        return ""
+    held = lease.reservation if isinstance(lease, build_folders.AuthorizedFolderRemovalLease) else lease
+    if not isinstance(held, build_folders.HeldFolderRemovalLease):
+        return "the folder has a lease but no lock"
+    owner = held.owner_state()
+    return "" if owner is build_folders.LeaseOwnerState.ENDED else f"the owner in the folder lease is {owner.value}"
+
+
 def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
                        *,
@@ -951,14 +966,16 @@ def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
     """List one folder, or return the reason it stays. By default, any Git data keeps the folder.
 
     With allows_test_repositories, a folder that holds test repositories gets its reason of BERTH_REASONS.
+    A Verify output never allows them.
     """
     with guard.check(path) as checked:
-        checked = replace(checked, allows_test_repositories=allows_test_repositories)
+        checked = replace(checked, allows_test_repositories=(
+            allows_test_repositories and checked.form is not removal_guard.Form.VERIFY))
         # The folder locks and the survey each walk the whole folder, so look for Git work first (List 2901).
         removal_guard.refuse_near_git(checked)
         with form_folder_locks(path) as lease:
             checked.recheck()
-            kept = lease if isinstance(lease, str) else check_use(path, guard)
+            kept = lease if isinstance(lease, str) else verify_owner_use(checked, lease) or check_use(path, guard)
             if kept:
                 return removal_guard.Kept(kept)
             found = removal_guard.survey(path, checked, refuse_bare=reason == IDLE_WORKTREE_OUTPUT_REASON)
@@ -1055,6 +1072,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             return removal_guard.Kept(lease)
         if not isinstance(lease, build_folders.AuthorizedFolderRemovalLease):
             return removal_guard.Kept("the folder lease does not permit removal")
+        if reason := verify_owner_use(checked, lease):
+            return removal_guard.Kept(reason)
         if idle:
             reason = unused_output_keep(
                 row.path, guard.root, unused_cutoff(time.time()), building_programs(),
@@ -1206,7 +1225,10 @@ class FinishedBuildFolders:
     worktree_outputs: tuple[Path, ...] = ()
     numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
     idle_worktree_outputs: tuple[Path, ...] = ()
-    """Old outputs of open worktrees. They are in kept_outputs too, because their kind can wait for its approval."""
+    """Old outputs of open worktrees, and old Verify outputs.
+
+    The outputs of worktrees are in kept_outputs too, because their kind can wait for its approval.
+    """
     kept_outputs: tuple[Path, ...] = ()
     """Outputs that stay whole. The sweep lists their target folder parts that no later build reads."""
     runner_uses: Mapping[str, TargetUse] = field(default_factory=dict[str, TargetUse])
@@ -1867,15 +1889,27 @@ class UnusedOutputAssessment:
                     path, guard, uses, platform=sys.platform, process_paths_checked=True,
                     check_hold=whole_folder_build_held, read_queued=lambda: self.queued))
 
+        parts = path.relative_to(self.root).parts
+        if build_folder_lock.names_verify_output(parts):
+            try:
+                _ = self.guard.matching_form(parts)
+            except removal_guard.Refused as error:
+                # The config does not name the form, or the repository is not approved. A person decides.
+                print(f"kept {str(path)!r}: {removal_guard.single_line(error)}")
+                self.list_for_person(path, plan)
+                return
         if keep := unused_output_first_keep(path, self.root, self.cutoff, self.programs):
             print(f"kept {str(path)!r}: {keep}")
         else:
             assess_whole_folder(self.guard, path, plan, IDLE_WORKTREE_OUTPUT_REASON, self.runner_uses,
                                 check_use=check, on_failure=on_failure)
         if _person_must_judge(path):
-            print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
-            if isinstance(plan, removal_guard.RemovalList):
-                _ = plan.add_manual(removal_guard.Tool.BUILD, path, self.root, 0, "expired build folder")
+            self.list_for_person(path, plan)
+
+    def list_for_person(self, path: Path, plan: removal_guard.RemovalList | removal_guard.ListMode) -> None:
+        print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
+        if isinstance(plan, removal_guard.RemovalList):
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, self.root, 0, "expired build folder")
 
 
 def _numbered_copy_directories() -> checkout_safety.ProcessDirectoriesRead | checkout_safety.ProcessDirectoriesUnreadable:
@@ -1921,7 +1955,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                            remove_copies: bool = False) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output.
 
-    The result names the unused outputs of open worktrees. UnusedOutputAssessment assesses them later.
+    The result names the unused outputs of open worktrees and of Verify. UnusedOutputAssessment assesses them later.
 
     A numbered copy that fails a check gets a "kept" line. With remove_copies, a copy that passes is listed for
     removal only; it gets no manual row.
@@ -2037,7 +2071,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                     guard, path, plan, FINISHED_REASON, runner_uses, check_use=check_use, on_failure=on_failure,
                 )
     whole = {*finished, *copy_paths, *saved, *saved_locations}
-    kept = tuple(path for path, _ in forms if path not in whole)
+    # A Verify output goes whole, with the approval of idle-worktree-output. No parts rule applies to it.
+    kept = tuple(path for path, _ in forms
+                 if path not in whole and path.parent.name != build_folder_lock.VERIFY_UNIT)
     return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)),
                                 tuple(idle), kept, runner_uses)
 
