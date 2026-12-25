@@ -1,9 +1,10 @@
-"""Measure each step of the server start."""
+"""Measure each step of the server start and of the first Review build."""
 from __future__ import annotations
 
 import os
 import sys
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 # A restart passes the time of its exec to the new process in this variable.
@@ -37,10 +38,24 @@ class StartSteps:
         """End the current step and give it this name."""
         self._ends.append((name, time.time_ns()))
 
-    def line(self) -> str:
+    def parts(self) -> str:
+        """Give the name and the seconds of each step."""
         parts: list[str] = []
         before = self.start_ns
         for name, end in self._ends:
             parts.append(f"{name} {(end - before) / 1e9:.2f}")
             before = end
-        return f"start: {(before - self.start_ns) / 1e9:.2f} s: {', '.join(parts)}"
+        return ', '.join(parts)
+
+    def line(self) -> str:
+        return f"start: {(self._ends[-1][1] - self.start_ns) / 1e9:.2f} s: {self.parts()}"
+
+
+# The steps of the first Review build. Other builds have no steps.
+review_build_steps: ContextVar[StartSteps | None] = ContextVar("review_build_steps", default=None)
+
+
+def end_build_step(name: str) -> None:
+    """End a step of a measured Review build. Do nothing in other builds."""
+    if (steps := review_build_steps.get()) is not None:
+        steps.end(name)

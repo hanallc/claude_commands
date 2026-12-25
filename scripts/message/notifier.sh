@@ -229,7 +229,7 @@ cmd_state() {
 instance_tick() {
   local name=$1 forced=$2 show_next=$3 dir lock_fd fired result rc socket prompt sender
   local target marker line scheduled_route='' notice_id='' previous_notice='' owner
-  local check_pid watchdog_pid timeout_marker
+  local check_pid watchdog_pid timeout_marker run_log stale
   local -a check_words run_words send_args
   typeset -A conf state
   dir=$(instance_dir "$name")
@@ -250,7 +250,13 @@ instance_tick() {
   if [[ -n ${conf[RUN]:-} ]]; then
     run_words=(${(Q)${(z)conf[RUN]}})
     timeout_marker="$dir/.run-timeout.$$.$RANDOM"
-    "${run_words[@]}" > "$dir/run.log" 2>&1 &
+    # Two runs can overlap, so each run writes its own file. A stopped notifier leaves its file:
+    # the next run removes each file whose process is gone.
+    for stale in "$dir"/.run-log.*(N); do
+      kill -0 "${${stale:t:r}:e}" 2>/dev/null || rm -f -- "$stale"
+    done
+    run_log="$dir/.run-log.$$.$RANDOM"
+    "${run_words[@]}" > "$run_log" 2>&1 &
     check_pid=$!
     (
       zselect -t "$(( conf[TIMEOUT] * 100 ))" >/dev/null 2>&1
@@ -269,10 +275,11 @@ instance_tick() {
       rm -f -- "$timeout_marker"
       result=timeout
     fi
-    # run.log holds the latest run only. A line that the job marks stays in fire.log.
-    for line in ${(M)${(f)"$(<"$dir/run.log")"}:#fire-log: *}; do
+    # A line that the job marks stays in fire.log. run.log holds the output of the last run that ended.
+    for line in ${(M)${(f)"$(<"$run_log")"}:#fire-log: *}; do
       print -r -- "$fired | ${line#fire-log: }" >> "$dir/fire.log"
     done
+    mv -f -- "$run_log" "$dir/run.log" || rm -f -- "$run_log"
     print -r -- "$fired | run result $result" >> "$dir/fire.log"
     return 0
   fi

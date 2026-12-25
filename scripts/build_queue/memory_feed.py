@@ -96,7 +96,9 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
 from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, list_records
-from scripts.lib import agent_program, background_read, code_version, conf, process_start, showrunner_state, waits
+from scripts.lib import (
+    agent_program, background_read, code_version, conf, journal_files, process_start, showrunner_state, waits,
+)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.free_memory import release_free_memory
 from scripts.lib.proc_text import read_proc_text
@@ -3825,12 +3827,16 @@ def request_token_dump() -> str:
 def steve_journal(since_seconds: int) -> str:
     """Read steve's journal lines of the last since_seconds, each with its time."""
     limit = waits.read(waits.WaitSize.FAST)
-    result = subprocess.run(("journalctl", "--unit", STEVE_UNIT, "--output", "short-unix", "--no-pager", "--quiet",
-                             "--since", f"-{since_seconds}s"), capture_output=True, text=True,
-                            timeout=limit.seconds, check=False)
-    if result.returncode != 0:
-        raise OSError(f"journalctl exited {result.returncode}: {result.stderr.strip()}")
-    return result.stdout
+
+    def read(files: list[str]) -> str:
+        result = subprocess.run(("journalctl", "--unit", STEVE_UNIT, "--output", "short-unix", "--no-pager", "--quiet",
+                                 "--since", f"-{since_seconds}s", *files), capture_output=True, text=True,
+                                timeout=limit.seconds, check=False)
+        if result.returncode != 0:
+            raise OSError(f"journalctl exited {result.returncode}: {result.stderr.strip()}")
+        return result.stdout
+
+    return journal_files.read_since(time.time() - since_seconds, read)
 
 
 def token_holders(journal: str) -> TokenHolders | TokenHoldersUnknown:
