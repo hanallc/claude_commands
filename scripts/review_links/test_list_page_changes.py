@@ -1143,7 +1143,80 @@ class ListPageTests(ListPageFixture):
                                                        page.production))
         withdrawn = list_page.render_item_detail(status.root, entry, status=status,
                                                  review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
-        self.assertIn('Changes · 1 of 5 closed', withdrawn)
+        self.assertIn('Changes · 1 of 4 closed', withdrawn)
+
+    def test_a_withdrawn_change_has_no_row_and_stays_in_the_item_log(self) -> None:
+        item, page, status = self.linked_change_records()
+        self.move_linked_changes(item, page)
+        members = staff.snapshot()
+        reason = 'The change is obsolete.'
+
+        def changes() -> list_page.ItemChangesSection:
+            records = review_page.read_linked_changes(status.root, {f'sdlc/C{number}' for number in range(1, 6)},
+                                                      members, zone=user_zone())
+            return list_page.item_changes(list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id)), records)
+
+        def detail() -> str:
+            entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
+            return list_page.render_item_detail(status.root, entry, status=status,
+                                                review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+
+        def revision(markup: str) -> str:
+            return markup.split('data-changes-revision="', 1)[1].split('"', 1)[0]
+
+        def withdraw(row: str) -> None:
+            self.assertTrue(change_review.withdraw_row(page.review_list, row, reason, NOW, page.production))
+
+        keys = {f'sdlc/C{number}' for number in range(1, 6)}
+        with (patch.object(change_review, '_commit'), patch.object(change_review, 'end_row_scratch', return_value=[]),
+              patch.object(change_review, '_caller_name', return_value='sdlc')):
+            before = detail()
+            self.assertIn('Changes · 0 of 5 closed', before)
+            withdraw('C2')
+            section = changes()
+            self.assertEqual({change.key for change, _ in section.items}, keys - {'sdlc/C2'})
+            self.assertEqual(section.keys, keys)
+            after = detail()
+            self.assertIn('Changes · 0 of 4 closed', after)
+            self.assertNotIn('data-studio-change="sdlc/C2"', after)
+            self.assertNotEqual(revision(after), revision(before))
+            saved = list_records.load(MORTY.id, item.id)
+            log = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset()).markup
+            # The page has no plain review link to the change.
+            self.assertEqual(after.count('sdlc/C2'), log.count('sdlc/C2'))
+            self.assertIn('sdlc/C2', log)
+            self.assertIn(change_review.WITHDRAWAL_PREFIX + reason, html.unescape(log))
+            self.assertEqual(dict(saved.log[-1].extra_keys).get('change'), 'sdlc/C2')
+
+            change_review.reopen_row(page.review_list, 'C2', 'The change is necessary.', NOW, page.production)
+            again = detail()
+            self.assertIn('Changes · 0 of 5 closed', again)
+            self.assertIn('data-studio-change="sdlc/C2"', again)
+
+            for number in range(1, 6):
+                withdraw(f'C{number}')
+            empty = detail()
+            self.assertIn('<h3>Changes</h3>', empty)
+            self.assertIn('No change: each change was withdrawn', empty)
+            self.assertNotIn('data-studio-change="', empty)
+
+    def test_an_unread_answer_on_a_withdrawn_change_leaves_with_mark_read(self) -> None:
+        item, page, status = self.linked_change_records()
+        with patch.object(change_review, '_commit'), patch.object(change_review, '_caller_name', return_value='sdlc'):
+            _ = the_list.mark_read(MORTY.id, item.id, source='nate')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.assertTrue(change_review.withdraw_row(page.review_list, 'C1', 'The change is obsolete.', NOW, page.production))
+            fields = self.rendered_list_read(item, status)
+            before = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+            shown = before.get('detail_html', '')
+            self.assertNotIn('data-studio-change="sdlc/C1"', shown)
+            self.assertIn('The window stays open.', shown.split('data-filed-answer=', 1)[1])
+            self.assertEqual(before.get('unread_answer'), 'true')
+            _, _ = list_page.save_action(status.root, urlencode(fields), status)
+            after = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+            self.assertNotEqual(after.get('unread_answer'), 'true')
+            self.assertNotIn('data-filed-answer=', after.get('detail_html', ''))
 
     def test_a_closed_change_names_only_the_one_who_closed_it(self) -> None:
         item, page, status = self.linked_change_records()
@@ -2267,7 +2340,8 @@ class ListPageTests(ListPageFixture):
  press(2,'validate','Check the recipient hint.');
  // The icon shows the check at the press. The new card makes the icon unavailable.
  await ready(()=>icon(2,'Showrunner checks').getAttribute('aria-disabled')==='true','the showrunner check',null);
- check(heading()==='Changes · 1 of 5 closed','The count includes only the Works verdict.');
+ check(heading()==='Changes · 1 of 4 closed','The count includes only the Works verdict of a change that is not withdrawn.');
+ check(!change(3),'A withdrawn change has no row.');
  const details=change(2).querySelector('details');
  if(details.open) details.querySelector('summary').click();
  const fetchPage=window.fetch.bind(window),posts=[];
@@ -2276,7 +2350,7 @@ class ListPageTests(ListPageFixture):
   return fetchPage(url,options);
  };
  try{
-  for(const [number,label] of [[2,'Showrunner checks'],[3,'Works'],[3,'Does not work']]){
+  for(const [number,label] of [[2,'Showrunner checks']]){
    const control=icon(number,label);
    check(control.getAttribute('aria-disabled')==='true',label+' announces that it is unavailable.');
    control.focus();

@@ -179,10 +179,19 @@ class CheckChangesViewTests(ListPageFixture):
             ("new-answer mark", patch.object(review_page, "unread_linked_change_answers", differs(
                 review_page.unread_linked_change_answers, OPEN, (FEEDBACK,))),
              {"open to open | no verdict | different: answer, row": self.place(OPEN)}),
-            ("withdrawn change that another item linked", edited_item(
-                lambda item: replace(item, reviews=(*item.reviews, WITHDRAWN)), moved=False),
-             {"shown now, not before: done, not closed | withdrawn": self.place(WITHDRAWN),
+            ("withdrawn change that the page still shows", patch.object(review_page, "withdrawn_change", differs(
+                review_page.withdrawn_change, WITHDRAWN, False)),
+             {"withdrawn, but shown in the new view": self.place(WITHDRAWN),
+              "shown now, not before: done, not closed | withdrawn": self.place(WITHDRAWN),
               COUNT_LINE: f"count line on {self.items[WITHDRAWN]}"}),
+            ("change that the move withdrew", cell(OPEN, "Verdict", change_review.WITHDRAWN),
+             {"not shown now: was open | withdrawn": self.place(OPEN), COUNT_LINE: f"count line on {self.items[OPEN]}"}),
+            ("lost withdrawal", cell(WITHDRAWN, "Verdict", ""),
+             {"shown now, not before: done, not closed | no verdict": self.place(WITHDRAWN),
+              COUNT_LINE: f"count line on {self.items[WITHDRAWN]}"}),
+            ("lost link of a withdrawn change", edited_item(
+                lambda item: replace(item, reviews=(*item.reviews, WITHDRAWN)), moved=False),
+             {"withdrawn, and the item does not name it now": f"{WITHDRAWN} on {self.items[OPEN]}"}),
             ("other state of a change with no number", patch.object(review_page, "linked_change_state", differs(
                 review_page.linked_change_state, BLANK, review_items.ReviewState.WAITING)),
              {"shown now, not before: waiting | no verdict | different: active, state, card": self.place(BLANK),
@@ -274,6 +283,12 @@ class CheckChangesViewTests(ListPageFixture):
             self.assertIn(f"CHANGED AFTER THE MOVE 1 | {ACTIVE}\n", output)
             self.assertEqual(self.result(), self.expected(permitted=2, after_move=1, classes=always))
             self.assertIn(f"{ACTIVE}\tafter the move\t{self.place(OPEN)}\t", rows.read_text())
+            with self.subTest(case="change withdrawn after the move"), cell(OPEN, "Verdict", change_review.WITHDRAWN):
+                code, output = self.check()
+                self.assertEqual(code, 0, output)
+                self.assertIn("CHANGED AFTER THE MOVE 1 | not shown now: was open | withdrawn\n", output)
+                self.assertIn(f"PERMITTED 2 | {check_changes_view.WITHDRAWN} | ", output)
+                self.assertIn(self.place(OPEN), output)
             with self.subTest(case="lost change on an item changed after the move"), edited(OPEN, lambda _: None):
                 code, output = self.check()
                 self.assertEqual(code, 1, output)

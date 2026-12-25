@@ -10,6 +10,7 @@ NO_CHANGE_KINDS = {"Question": "the item was a question", "Proposal": "the item 
                    "Investigation": "the item was an investigation"}
 CLOSED_WITH_NO_WORK = "the item closed with no work"
 NONE_RECORDED = "no change was recorded"
+ALL_WITHDRAWN = "each change was withdrawn"
 NOT_STARTED = "the work did not start"
 NOT_FINISHED = "the work is not finished"
 # Closing words of an item that closed with no work of its own.
@@ -41,8 +42,12 @@ def no_work(item: list_records.ListItem) -> str:
     return ""
 
 
-def empty_line(item: list_records.ListItem) -> str:
-    """The one line of an item with no change row: 'No change: …' when it is finished, else 'No changes yet: …'."""
+def empty_line(item: list_records.ListItem, *, withdrawn: bool = False) -> str:
+    """The one line of an item with no change row: 'No change: …' when it is finished, else 'No changes yet: …'.
+
+    `withdrawn` tells that the item has changes and that each one is withdrawn.
+    """
     if item.state in _FINISHED:
-        return f"No change: {no_work(item) or NONE_RECORDED}"
-    return f"No changes yet: {NOT_FINISHED if item.state in _STARTED else NOT_STARTED}"
+        return f"No change: {ALL_WITHDRAWN if withdrawn else no_work(item) or NONE_RECORDED}"
+    reason = NOT_FINISHED if item.state in _STARTED else NOT_STARTED
+    return f"No changes yet: {ALL_WITHDRAWN if withdrawn else reason}"

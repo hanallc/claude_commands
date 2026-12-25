@@ -37,6 +37,14 @@ class EmptyLineTest(unittest.TestCase):
         self.assertEqual(change_reasons.empty_line(_item(list_records.ItemState.DELIVERED)),
                          "No change: no change was recorded")
 
+    def test_an_item_with_only_withdrawn_changes_says_so(self) -> None:
+        for state, line in ((list_records.ItemState.NEW, "No changes yet: each change was withdrawn"),
+                            (list_records.ItemState.WORKING, "No changes yet: each change was withdrawn"),
+                            (list_records.ItemState.DELIVERED, "No change: each change was withdrawn"),
+                            (list_records.ItemState.CLOSED, "No change: each change was withdrawn")):
+            with self.subTest(state=state):
+                self.assertEqual(change_reasons.empty_line(_item(state), withdrawn=True), line)
+
 
 class EmptySectionTest(unittest.TestCase):
     def test_an_item_with_no_change_shows_the_section_with_its_one_line(self) -> None:

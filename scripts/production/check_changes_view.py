@@ -12,12 +12,13 @@ feedback of nate. "row" is the full text of the row and "card" is the full text 
 links and images. An item that a person or a program changed after the move is not a fault of the move: the program lists its
 different facts, newly shown rows, count line and open or closed state apart. A change that the old view does not have at all is also listed
 apart, with its count line, if its filed date is not before the day of --moved-at. An old change that the new view does not read or does not show is always a difference. --moved-at must not be earlier than the last log event that the move wrote. A later time is safe.
-Three classes of changes that the old view did not show are always permitted. Each change must be equal in all other facts.
+A withdrawn change has no row and no part in the count line. In each view, a row of a withdrawn change is always a difference.
+Three classes are always permitted. For the two "newly shown" classes, the old view did not show the change, and each change must be equal in all other facts.
+- "withdrawn, not shown": a live item names the withdrawn change and does not show it. The program prints the count and all the keys.
 - "newly shown, blank number in the old table": the item named the change, but the change table had no item number.
-- "newly shown, withdrawn": the change is withdrawn, and the change table and the old view named no other item.
 - "newly shown, answer read on the item": a blank number, and the new-answer mark is gone because the item keeps the answer as read. Read
   the answers of these changes one time by hand: the program cannot prove that the read mark is correct.
-A count line that differs only because of these changes belongs to their class. The class counts only the changes.
+A count line that differs only because of newly shown changes belongs to their class. The class counts only the changes.
 Exit 0: no difference, or only permitted classes. Exit 1: a difference. Exit 2: the input is not usable.
 A record that the page cannot read or show stops the program with its error and exit 2.
 """
@@ -44,7 +45,7 @@ from scripts.review_links import change_page, list_page, review_events, review_i
 SAVED_TABLES = 5
 EXAMPLES = 5
 BLANK_NUMBER = "newly shown, blank number in the old table"
-WITHDRAWN = "newly shown, withdrawn"
+WITHDRAWN = "withdrawn, not shown"
 ANSWER_READ = "newly shown, answer read on the item"
 ALWAYS_PERMITTED = (BLANK_NUMBER, WITHDRAWN, ANSWER_READ)
 MOVE_SOURCE = "change move"
@@ -85,6 +86,8 @@ class View(NamedTuple):
     dropped_read: dict[tuple[str, str], Shown]
     # The answers of each shown change that the new item keeps as read, with their times.
     read_answers: dict[str, frozenset[tuple[str, datetime]]]
+    # The withdrawn changes that the items name and do not show.
+    withdrawn: set[tuple[str, str]]
     states: dict[str, list_records.ItemState]
     touched: set[str]
     move_times: list[datetime]
@@ -156,14 +159,6 @@ def with_link(change: review_items.ReviewItem, item: list_records.ListItem) -> r
     return replace(change, source=replace(change.source, row=change.source.row | {change_review.ITEM: item.id}))
 
 
-def lost_link(change: review_items.ReviewItem, item: list_records.ListItem, name: str, linked: set[str]) -> bool:
-    """Tell if the page drops this change of the item for a cause that a permitted class names. `linked` has the items that link it."""
-    number = table_row(change).get(change_review.ITEM, "")
-    if table_row(change).get("Verdict") == change_review.WITHDRAWN:
-        return number in ("", item.id) and linked <= {name}
-    return not number and name in linked
-
-
 @item_changes.session
 def read(moved_at: datetime, new: View | None = None) -> View:
     """Read one view. Give the new view to the read of the old view, so that it can show the rows that it dropped."""
@@ -184,14 +179,10 @@ def read(moved_at: datetime, new: View | None = None) -> View:
     browser = list_page.change_card_browser(root)
     if browser is None:
         raise FileNotFoundError(f"{root}: without the browser manifest, the page shows no active buttons")
-    linked: dict[str, set[str]] = {}
-    for row in records:
-        for key in row.item.reviews:
-            linked.setdefault(key, set()).add(f"{row.keeper}/{row.item.id}")
     names = staff_names.StaffNames(members)
     new_answer = list_page.new_answer_html(definition)
     all_unread = review_page.unread_linked_change_answers
-    view = View({}, {}, {}, {}, {}, {}, set(), [], {change.key: table_row(change).get("Verdict", "") for change in every}, len(every))
+    view = View({}, {}, {}, {}, {}, set(), {}, set(), [], {change.key: table_row(change).get("Verdict", "") for change in every}, len(every))
 
     def card(change: review_items.ReviewItem, target: change_page.LinkedChange) -> str:
         """Give the text of the opened change. Omit its form, whose buttons the row has, and its age, which changes with time."""
@@ -224,8 +215,10 @@ def read(moved_at: datetime, new: View | None = None) -> View:
             if any(entry.time > moved_at for entry in item.log):
                 view.touched.add(name)
             view.move_times.extend(entry.time for entry in item.log if entry.source == MOVE_SOURCE)
+            named = {(name, key) for key in item.reviews if key in changes and review_page.withdrawn_change(changes[key])}
             # The page shows the history of a closed import and no change rows.
             if the_list.closed_import(item):
+                view.withdrawn.update(named)
                 continue
             entry = list_page.ListRecord(row.keeper, item)
             if (section := list_page.item_changes(entry, changes)).items:
@@ -235,10 +228,12 @@ def read(moved_at: datetime, new: View | None = None) -> View:
                     for change, _ in section.items:
                         assert isinstance(change.source, review_items.ChangeSource)
                         view.read_answers[change.key] = review_page.read_change_answers(change.source)
+            view.withdrawn.update(named - view.rows.keys())
+            # The page drops a change that the item names if the change table has no item number.
             dropped = {key: with_link(changes[key], item) for key in shown_later.get(name, ())
-                       if (name, key) not in view.rows and key in changes and lost_link(changes[key], item, name, linked.get(key, set()))}
-            relinked = replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *dropped))))
-            if (section := list_page.item_changes(list_page.ListRecord(row.keeper, relinked), dropped)).items:
+                       if (name, key) not in view.rows and key in changes and key in item.reviews
+                       and not table_row(changes[key]).get(change_review.ITEM)}
+            if (section := list_page.item_changes(entry, dropped)).items:
                 view.dropped.update(((name, key), look) for key, look in render(item, section)[1].items())
                 with patch.object(review_page, "unread_linked_change_answers", still_unread):
                     view.dropped_read.update(((name, key), look) for key, look in render(item, section)[1].items())
@@ -293,8 +288,8 @@ def compare(old: View, new: View, moved_on: date) -> list[Difference]:
                     label = f"filed before the move, not in the old view: {look(after)} | {group}"
             elif (hidden := old.dropped.get((name, change))) is not None:
                 if hidden == after:
-                    label = WITHDRAWN if group == "withdrawn" else BLANK_NUMBER
-                elif group != "withdrawn" and hidden.answer and not after.answer and old.dropped_read[name, change] == after:
+                    label = BLANK_NUMBER
+                elif hidden.answer and not after.answer and old.dropped_read[name, change] == after:
                     label = ANSWER_READ
                 else:
                     label += f" | different: {fields(hidden, after)}"
@@ -304,10 +299,21 @@ def compare(old: View, new: View, moved_on: date) -> list[Difference]:
         elif after is None and before is not None:
             # The last loop gives one line for a lost change, also when its item changed after the move.
             if change not in lost:
-                add(name, change, f"not shown now: was {look(before)} | {group}", str(before), after_move=False)
+                # A person can withdraw a change after the move. No other change can go from the view.
+                add(name, change, f"not shown now: was {look(before)} | {group}", str(before),
+                    after_move=touched and (name, change) in new.withdrawn)
         elif before is not None and after is not None and before != after:
             add(name, change, f"{look(before)} to {look(after)} | {group} | different: {fields(before, after)}", f"{before} -> {after}",
                 after_move=touched)
+    for label, view in (("old", old), ("new", new)):
+        for (name, change), row in sorted(view.rows.items()):
+            if row.verdict == change_review.WITHDRAWN:
+                add(name, change, f"withdrawn, but shown in the {label} view", str(row), after_move=False)
+    for name, change in sorted(new.withdrawn):
+        add(name, change, WITHDRAWN, "", after_move=False)
+    for name, change in sorted(old.withdrawn - new.withdrawn - new.rows.keys()):
+        if change not in lost:
+            add(name, change, "withdrawn, and the item does not name it now", "", after_move=False)
     for name in sorted(old.counts.keys() | new.counts.keys()):
         before, after = old.counts.get(name, "Changes"), new.counts.get(name, "Changes")
         if before == after:

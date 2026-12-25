@@ -3102,11 +3102,12 @@ NO_ETA = '<span class="link-eta">—</span>'
 
 @dataclass(frozen=True)
 class ItemChangesSection:
-    items: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = ()
+    """The changes that the section shows, and the keys of all linked changes.
 
-    @property
-    def keys(self) -> frozenset[str]:
-        return frozenset(change.key for change, _ in self.items)
+    The keys include the withdrawn changes, so that no other part of the item shows one as a plain review link.
+    """
+    items: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = ()
+    keys: frozenset[str] = NO_CHANGE_KEYS
 
 
 @dataclass(frozen=True)
@@ -3330,7 +3331,7 @@ def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection
                         unread: frozenset[str], members: staff.StaffSnapshot, *, definition: workflow.Definition) -> str:
     if not changes.items:
         # List 2963: every item shows the section; one line says why it has no change yet, or none at all.
-        line = f'<p class="change-empty">{html.escape(change_reasons.empty_line(item))}</p>'
+        line = f'<p class="change-empty">{html.escape(change_reasons.empty_line(item, withdrawn=bool(changes.keys)))}</p>'
         revision = hashlib.sha256(line.encode()).hexdigest()[:16]
         return (f'<section class="list-changes" data-changes-revision="{revision}"><h3>Changes</h3>' + line
                 + '</section>')
@@ -3379,9 +3380,11 @@ def item_changes(entry: ListRecord, changes: ReviewRecords) -> ItemChangesSectio
 
 def _linked_changes(keeper: staff.StaffId, item: list_records.ListItem | list_records.ListSummary,
                     changes: ReviewRecords) -> ItemChangesSection:
-    return ItemChangesSection(tuple(
+    linked = tuple(
         (change, target) for key in item.reviews if (change := changes.get(key)) is not None
-        if (target := review_actions.linked_change_target(keeper, item, change)) is not None))
+        if (target := review_actions.linked_change_target(keeper, item, change)) is not None)
+    return ItemChangesSection(tuple((change, target) for change, target in linked if not review_page.withdrawn_change(change)),
+                              frozenset(change.key for change, _ in linked))
 
 
 def change_card_browser(root: Path) -> change_page.ReviewBrowser | None:
