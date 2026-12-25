@@ -230,11 +230,15 @@ class StandingTests(StandingCopyFixture):
         entries = reflog.read_text()
         commit = self.git(self.source, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "No message in the reflog")
         entry = f"{self.head} {commit} Name <name@example.invalid> 1 +0000"
+        unreadable = "2" * 40
+        damaged = Path(self.git(tree, "rev-parse", "--path-format=absolute", "--git-path", f"objects/22/{'2' * 38}"))
+        damaged.parent.mkdir(exist_ok=True)
+        _ = damaged.write_bytes(b"")
         for case, text, reason in (("absent", None, "Git could not check the reflog of the copy"),
                                    ("empty", "", "Git could not check the reflog of the copy"),
                                    ("cut", entries + entry, "Git could not check the reflog of the copy"),
                                    ("damaged", entries + "damaged\n", "Git could not check the reflog of the copy"),
-                                   ("lost commit", f"{entries}{self.head} {'1' * 40} Name <n@example.invalid> 1 +0000\tcommit: x\n",
+                                   ("unreadable commit", f"{entries}{self.head} {unreadable} Name <n@example.invalid> 1 +0000\tcommit: x\n",
                                     "Git could not check the reflog of the copy"),
                                    ("no message", f"{entries}{entry}\n", f"no branch or other ref holds: {commit[:12]}; ")):
             with self.subTest(case=case):
@@ -245,6 +249,26 @@ class StandingTests(StandingCopyFixture):
                 self.assertEqual(result.returncode, 2, result.stdout)
                 self.assertIn(reason, result.stderr)
                 self.assertTrue((tree / "tracked.txt").is_file())
+
+    def test_a_reflog_commit_whose_object_is_gone_does_not_keep_the_copy(self) -> None:
+        self.publish_head()
+        for case in ("only lost commits", "beside a commit that exists"):
+            with self.subTest(case=case):
+                tree, commits = self.copy_with_own_commits()
+                reflog = Path(self.git(tree, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"))
+                text = reflog.read_text()
+                lost = f"{self.head} {'1' * 40} Name <n@example.invalid> 1 +0000\tcommit: x\n"
+                if case == "only lost commits":
+                    _ = reflog.write_text(text.replace(commits[0], "1" * 40))
+                    result = self.cli("remove", "--copy", str(tree))
+                    self.assertEqual((result.returncode, result.stdout), (0, f"removed {tree}: numbered copy\n"), result.stderr)
+                    self.assertFalse(tree.exists())
+                else:
+                    _ = reflog.write_text(text + lost)
+                    result = self.cli("remove", "--copy", str(tree))
+                    self.assertEqual(result.returncode, 2, result.stdout)
+                    self.assertIn(f"no branch or other ref holds: {commits[0][:12]}; ", result.stderr)
+                    self.assertTrue((tree / "tracked.txt").is_file())
 
     def test_both_remove_commands_remove_a_clean_copy(self) -> None:
         self.publish_head()

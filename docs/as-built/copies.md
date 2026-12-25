@@ -205,7 +205,7 @@ Only `--not-needed` takes away one reason, for exact commits. The copy stays for
 - The checkout has an ignored file that no build or tool makes again.
 - The checkout holds a lint copy that must stay.
 - Only the HEAD reflog of the copy names a commit that was made in the copy.
-- The HEAD reflog of the copy is absent, empty or damaged, or Git cannot find one of its commits.
+- The HEAD reflog of the copy is absent, empty or damaged, or Git cannot read one of its commits.
 - The Git status or the process scan gives no answer, or a process works in the checkout.
 
 A copy of an unmerged commit thus stays until `origin/main` holds that commit.
@@ -216,7 +216,7 @@ The reflog of a copy goes with the copy, so a commit that only this reflog names
 The check reads the entries of `logs/HEAD` that are no checkout: commit, amend, merge, cherry-pick, rebase and reset, for example.
 A checkout only puts in a commit that was made in another place.
 Git writes the first entry with no message when it creates the copy. A later entry with no message counts as made in the copy.
-The copy stays if no ref of the repository reaches the commit of such an entry. The refs `refs/bisect`, `refs/worktree` and `refs/rewritten` of the copy do not count, because they go with it.
+The copy stays if no ref of the repository reaches the commit of such an entry. An entry whose object is gone from the repository does not keep the copy, because the copy cannot save that commit. The refs `refs/bisect`, `refs/worktree` and `refs/rewritten` of the copy do not count, because they go with it.
 Each command prints `only in <path>: <hash> <date> <subject>` for each such commit. The reason names the short hashes and the unit that owns the copy.
 The owner puts each commit on a branch, or names it as not needed: `copies.py remove --copy <path> --not-needed <full hash> ...`.
 `--not-needed` accepts full hashes only and needs `--copy`. The command refuses a hash that is not in its own list for the copy. It changes no other reason.

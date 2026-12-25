@@ -366,6 +366,17 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                     failure = WorktreeKeepReason.REFLOG_UNAVAILABLE
                     made = set(_reflog_commits_made_here(checkout.registration))
                     if made:
+                        # A copy cannot save a commit whose object is gone. Git answers "missing" for an object that it
+                        # cannot read too, but then it also writes an error.
+                        found = subprocess.run([*command, "cat-file", "--batch-check=%(objectname)"],
+                                               input="".join(f"{commit}\n" for commit in sorted(made)).encode("ascii"),
+                                               cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
+                                               capture_output=True, timeout=timeout, check=True)
+                        if found.stderr:
+                            raise ValueError("Git cannot read a commit of the reflog")
+                        made -= {line.removesuffix(" missing") for line in found.stdout.decode("ascii").splitlines()
+                                 if line.endswith(" missing")}
+                    if made:
                         listed = subprocess.run(
                             [*command, "rev-list", "--single-worktree", "--no-commit-header", "--encoding=UTF-8", "--format=%H%x09%cI%x09%s",
                              *sorted(made), "--not", *(f"--exclude={name}" for name in _WORKTREE_REFS), "--all"],
