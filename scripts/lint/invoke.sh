@@ -15,13 +15,39 @@
 [[ -n "${LINT_INVOKE_SOURCED:-}" ]] && return 0
 
 BUILD_FOLDERS_SCRIPT="$(cd -- "${BASH_SOURCE[0]%/*}/../lib" && pwd)/build_folders.py"
-if [[ -n "${TMPDIR:-}" && ! -d "$TMPDIR" ]]; then
+# The Mac runs have no TMPDIR, so their run folder is in the Cargo target folder.
+LINT_TEMP_PARENT="${TMPDIR:-${CARGO_TARGET_DIR:-$PWD/target}}"
+[[ "$LINT_TEMP_PARENT" == /* ]] || LINT_TEMP_PARENT="$PWD/$LINT_TEMP_PARENT"
+if [[ ! -d "$LINT_TEMP_PARENT" && ( -n "${TMPDIR:-}" || "${1:-}" == --prepare-temp ) ]]; then
     # Later session commands use this inherited TMPDIR after this command exits.
-    "${BUILD_FOLDERS_SCRIPT%/*}/py" "$BUILD_FOLDERS_SCRIPT" stable --path "$TMPDIR" >/dev/null || return
+    "${BUILD_FOLDERS_SCRIPT%/*}/py" "$BUILD_FOLDERS_SCRIPT" stable --path "$LINT_TEMP_PARENT" >/dev/null || return
 fi
 # verify.sh needs the temporary parent before it loads the environment.
 [[ "${1:-}" == --prepare-temp ]] && return 0
 LINT_INVOKE_SOURCED=1
+
+# The folder of this run holds each log and sidecar. verify.sh sets it to its own folder.
+LINT_RUN_DIR=""
+
+# Claim the folder before the first step. The claim removes the folder of a stopped run.
+lint_run_folder() {
+    [[ -z "$LINT_RUN_DIR" ]] || return 0
+    # The command substitution below has its own BASHPID.
+    local owner=$BASHPID
+    LINT_RUN_DIR="$("${BUILD_FOLDERS_SCRIPT%/*}/py" "$BUILD_FOLDERS_SCRIPT" tool --tool lint-run \
+        --parent "$LINT_TEMP_PARENT" --owner-pid "$owner")" || {
+        LINT_RUN_DIR=""
+        printf 'lint: cannot make the folder of the run in %s; step refused\n' "$LINT_TEMP_PARENT" >&2
+        return 2
+    }
+}
+
+# The caller that owns the folder runs this from its EXIT trap.
+lint_remove_run_folder() {
+    [[ -n "$LINT_RUN_DIR" ]] || return 0
+    "${BUILD_FOLDERS_SCRIPT%/*}/py" "$BUILD_FOLDERS_SCRIPT" remove "$LINT_RUN_DIR" || true
+    LINT_RUN_DIR=""
+}
 
 source "${BASH_SOURCE[0]%/*}/../build_hold/override_guard.sh" || return 2
 BUILD_HELPER_ROOT="$(build_helper_root "${BASH_SOURCE[0]}")" || return 2
@@ -84,18 +110,18 @@ fi
 # reuses a step by that key. Then buildlog_begin reads the clock
 # (EPOCHREALTIME without a fork; perl on the Mac's bash 3.2); buildlog_end
 # renames the log out of the way, since run() reuses its name for the next
-# step, and starts record.py detached, with no descriptor of ours, to read it.
+# step, and runs record.py to read it. The step waits for the recorder, so no
+# process reads the folder of the run after the run ends.
 # The key goes to it in BUILDLOG_TREE_START, not as an argument: a shell that
 # sourced an older copy of this file still calls record.py step with today's
 # arguments.
-# The recorder ignores SIGHUP from birth: a terminal that closes as the last
-# step ends (a pty wrapper, a closed pane) killed it before its own setsid.
+# The recorder ignores SIGHUP from birth: a terminal can close as the last
+# step ends (a pty wrapper, a closed pane), and the row must not be lost.
 # On natedev buildlog_exec also runs the step in its own systemd scope, whose
 # cgroup memory.peak and memory.pressure measure the step's peak memory and
 # memory stalls. Peak memory includes page cache. The scope moves
 # the step from the caller's scope (a terminal's, with its own OOM policy) to
-# builds.slice. Per step, starting the recorder costs about 2 ms and the scope 8
-# ms more (natedev, 2026-10-02); BUILDLOG_SCOPE=0 turns the scope off,
+# builds.slice. Per step, the scope costs about 8 ms (natedev, 2026-10-02); BUILDLOG_SCOPE=0 turns the scope off,
 # BUILDLOG_OFF=1 the whole hook. Callers run with set -euo pipefail, so none
 # of this may fail, print, or change a status: the begin and end calls sit
 # behind `|| true`, and the step's status is the step's own.
@@ -225,7 +251,7 @@ buildlog_begin() {
     BUILDLOG_START="${BUILDLOG_NOW:-}"
     if [[ "${OSTYPE:-}" == linux* && "${BUILDLOG_SCOPE:-1}" != 0 && -S "${XDG_RUNTIME_DIR:-/nonexistent}/systemd/private" \
           && -r /proc/self/cgroup ]] && command -v systemd-run >/dev/null 2>&1; then
-        BUILDLOG_PEAK="${TMPDIR:-/tmp}/buildlog.$$.$RANDOM.peak"
+        BUILDLOG_PEAK="$LINT_RUN_DIR/buildlog.$$.$RANDOM.peak"
     fi
 }
 
@@ -295,18 +321,13 @@ buildlog_end() {
     BUILDLOG_NOW=""
     buildlog_now
     if [[ -n "$log" && -f "$log" ]]; then
-        held="${TMPDIR:-/tmp}/buildlog.$$.$RANDOM$RANDOM.log"
+        held="$LINT_RUN_DIR/buildlog.$$.$RANDOM$RANDOM.log"
         mv -f "$log" "$held" 2>/dev/null || held=""
     fi
-    if [[ "${BUILDLOG_SYNC:-0}" == 1 ]]; then
+    (
+        trap '' HUP
         buildlog_write_step "$status" "$BUILDLOG_START" "${BUILDLOG_NOW:-}" "$tty" "$held" "${BUILDLOG_PEAK:-}" ${1+"$@"}
-    else
-        (
-            trap '' HUP
-            [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-            buildlog_write_step "$status" "$BUILDLOG_START" "${BUILDLOG_NOW:-}" "$tty" "$held" "${BUILDLOG_PEAK:-}" ${1+"$@"} &
-        )
-    fi
+    )
     BUILDLOG_START="" BUILDLOG_TREE="" BUILDLOG_TEST_PHASE_FILE=""
     return 0
 }
@@ -592,7 +613,7 @@ buildlog_execute_step_attempt() {
     local holder=() LINT_NEXTEST_WIDTH_FILE=""
     if [[ -n "${LINT_NEXTEST_POOL:-}" && "${1:-}" == cargo && "${2:-}" == nextest && "${3:-}" == run
           && "${4:-}" == --test-threads ]]; then
-        LINT_NEXTEST_WIDTH_FILE="${TMPDIR:-/tmp}/nextest_tokens.$$.$RANDOM.width"
+        LINT_NEXTEST_WIDTH_FILE="$LINT_RUN_DIR/nextest_tokens.$$.$RANDOM.width"
         holder=("$BUILDLOG_MEM_PY" "$LINT_TEST_TOKENS_SCRIPT" --pool "$LINT_NEXTEST_POOL"
                 --width-file "$LINT_NEXTEST_WIDTH_FILE" --reservation "${BUILDLOG_MEM_RESERVATION:-}" --)
     elif [[ "${1:-}" == cargo && "${2:-}" == nextest && "${3:-}" == run ]]; then
@@ -626,7 +647,7 @@ buildlog_execute_step_attempt() {
         attempt_status=$?
     else
         # $RANDOM too: a background sweep's run() shares this shell's $$.
-        attempt_log="${TMPDIR:-/tmp}/lint_invoke.$$.$RANDOM.log"
+        attempt_log="$LINT_RUN_DIR/lint_invoke.$$.$RANDOM.log"
         if [[ -n "${BUILDLOG_PEAK:-}" ]]; then
             ln -sf -- "$attempt_log" "$BUILDLOG_PEAK.progress.log"
         fi
@@ -655,6 +676,7 @@ buildlog_save_step_attempt() {
 }
 
 run_step_attempt() {
+    lint_run_folder || return $?
     # Keep the dev shell's PATH local to the attempt.
     local PATH=$PATH attempt_resume="" attempt_wait_status=0 attempt_memory_wait=0
     local attempt_status=0 attempt_log="" attempt_tty=0
@@ -757,7 +779,7 @@ sweep_after_step() {
     for arg in "$@"; do
         [[ "$arg" == */sweep.py ]] && return 0
     done
-    parent="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+    parent="${XDG_RUNTIME_DIR:-$LINT_TEMP_PARENT}"
     dir="$parent/$name"
     stamp="$dir/${PWD//\//%}"
     now="${EPOCHSECONDS:-$(date +%s)}"
@@ -839,6 +861,10 @@ sweep_after_step() {
             (
                 set +m
                 if [[ -n "$pin" ]]; then trap - HUP; fi
+                # The sweep can outlive the run, so it has its own folder.
+                LINT_RUN_DIR="" LINT_TEMP_PARENT="$dir"
+                lint_run_folder || exit
+                trap lint_remove_run_folder EXIT
                 if command -v systemd-cat >/dev/null 2>&1; then
                     invoke_sweep 2>&1 | { systemd-cat -t lint-sweep || cat; }
                 else
@@ -985,6 +1011,7 @@ lint_dev_shell_path() {
 run_nextest() {
     if [[ "${LINT_QUEUE_PLACEMENT:-0}" != 1 ]]; then
         require_nextest
+        lint_run_folder || return $?
         build_hold_wait_local || return $?
     fi
 

@@ -8248,7 +8248,12 @@ def _lease_owner_state(path: Path, directory: int, *, allow_released: bool = Fal
     if allow_released and fields.get("released") is True:
         return LeaseOwnerState.ENDED
     pid = fields.get("pid")
-    if type(pid) is not int or pid <= 0:
+    return _process_owner_state(pid) if type(pid) is int else LeaseOwnerState.UNKNOWN
+
+
+def _process_owner_state(pid: int) -> LeaseOwnerState:
+    """Check whether the owner process still runs."""
+    if pid <= 0:
         return LeaseOwnerState.UNKNOWN
     try:
         os.kill(pid, 0)
@@ -8453,8 +8458,19 @@ def _link_verify_bytecode(repository: Path, directory: int) -> None:
                             os.symlink(entry.path, entry.name, dir_fd=cache)
 
 
+def _remove_ended_verify_pins(parent_path: Path) -> None:
+    """Remove the script copies of stopped runs. The sweep lock keeps a copy in use."""
+    for path in sorted(parent_path.glob("verify-scripts.*")):
+        with suppress(OSError, ValueError):
+            info = path.lstat()
+            owner = int((path / ".verify-owner").read_text())
+            if _process_owner_state(owner) is LeaseOwnerState.ENDED:
+                remove_verify_pin(path, owner, (info.st_dev, info.st_ino))
+
+
 def create_verify_pin(parent_path: Path, owner: int, repository: Path, commit: str) -> tuple[str, str] | None:
     """Create and fill the script copy under a checked hold."""
+    _remove_ended_verify_pins(parent_path)
     path = parent_path / f"verify-scripts.{_new_suffix(8, folder_publication.folder_settings())}"
     with authorized_removal_parent(path, root=parent_path) as parent, hold_removal_names(path, parent):
         os.mkdir(path.name, mode=0o700, dir_fd=parent.directory)

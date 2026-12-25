@@ -890,7 +890,8 @@ pin_verify_scripts() {
     run="${UNIT_RUN_DIR:-${UNIT_SESSION_DIR:-}}"
     if [[ "${1:-}" == --session-dir ]]; then run="${2:-}"; fi
     parent="${TMPDIR:-${XDG_RUNTIME_DIR:-/tmp}}"
-    if [[ -n "$run" ]]; then parent="$run/tmp"; fi
+    # A detached run removes its own temporary folder, and the copy with it.
+    if [[ -n "$run" && ( "${UNIT_DETACHED_RUN:-}" != 1 || -z "${TMPDIR:-}" ) ]]; then parent="$run/tmp"; fi
     if [[ ! -d "$parent" ]]; then
         TMPDIR="$parent" source "$VERIFY_START_DIR/../lint/invoke.sh" --prepare-temp || return 2
     fi
@@ -1466,7 +1467,7 @@ run_verify_verbs() {
     offset=0
     VERIFY_VERB_PREVIOUS_JOB=${!:-}
     trap 'finish_verify_verb_list "$?" "$BASH_COMMAND"' EXIT
-    VERIFY_PLAN_PROGRESS=$(mktemp) || return $?
+    VERIFY_PLAN_PROGRESS=$(mktemp ${LINT_TEMP_PARENT:+"$LINT_TEMP_PARENT/verify-plan.XXXXXX"}) || return $?
     if (( has_lint )); then start_lint_commit; fi
     plan_total=$plan_remaining
     # Keep the parent helper for plan cleanup. Each child opens its own helper.
@@ -1508,7 +1509,8 @@ verify_helper() {
         local verify_helper_script="$VERIFY_START_DIR/verify_helper.py" verify_helper_input verify_helper_output
         [[ -f "$verify_helper_script" ]] || return 0
         # A restarted helper keeps the lock file of the stopped helper.
-        [[ -n "${VERIFY_HELPER_LOCK:-}" ]] || VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
+        [[ -n "${VERIFY_HELPER_LOCK:-}" ]] ||
+            VERIFY_HELPER_LOCK="$(mktemp ${LINT_TEMP_PARENT:+"$LINT_TEMP_PARENT/verify-helper.XXXXXX"} 2>/dev/null)" || return 0
         coproc VERIFY_CALLS {
             # The copy owner exits when Verify closes its pipe.
             if [[ -n "${DOC_COPY_LEASE_FD:-}" ]]; then eval "exec $DOC_COPY_LEASE_FD>&-"; fi
@@ -1684,11 +1686,6 @@ LINT_QUEUE_PLACEMENT=1
 BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$BUILD_HELPER_ROOT/build_targets/build_targets.py}"
 LOCAL_RELEASE_WAIT_SCRIPT="${VERIFY_LOCAL_RELEASE_WAIT_SCRIPT:-$BUILD_HELPER_ROOT/direct/local_release_wait.py}"
 STEP_RECORD_SCRIPT="$BUILD_HELPER_ROOT/direct/step_record.py"
-# Finish records that read a copy before its lease ends.
-if [[ -n "${VERIFY_SCRIPT_PIN:-}" ||
-        "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" || "${COPIES_STEP_SOURCE:-}" == "$VERIFY_REPO_ROOT" ]]; then
-    BUILDLOG_SYNC=1
-fi
 FINAL_PASS_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/final_pass.py"
 # The commit that lint judges, the files that an earlier step of the call changed
 # in it, and the files that lint changed. LINT_ALSO_FAILED means a second reason to fail.
@@ -2765,7 +2762,7 @@ workspace_taplo() {
         # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
         cd "$(git rev-parse --show-toplevel)" || return
         local listing file pattern character index status=0
-        listing="$(mktemp)" || return
+        listing="$(mktemp "$HOLD_WAIT_DIR/toml-files.XXXXXX")" || return
         if ! git ls-files -z -- '*.toml' > "$listing"; then
             rm -f "$listing"
             return 1
@@ -3998,7 +3995,7 @@ try_mac_test() {
         fi
         for name in ${MAC_ENV_NAMES[@]+"${MAC_ENV_NAMES[@]}"}; do runner_args+=(--env "$name"); done
         if [[ "$MAC_FETCH_GIVEN" == 1 ]]; then runner_args+=(--fetch "$MAC_FETCH"); fi
-        MAC_RESULT_FILE="$(mktemp)"
+        MAC_RESULT_FILE="$(mktemp "$HOLD_WAIT_DIR/mac-result.XXXXXX")"
         runner_args+=(--result "$MAC_RESULT_FILE")
         if [[ "$FILTER_RUN" -eq 1 ]]; then
             runner_args+=(--filter-run)
@@ -5869,7 +5866,7 @@ finish_copy_win() {
         exit "$COPY_RUNNER_STATUS"
     fi
     if [[ -z "$log" ]]; then
-        log="$(mktemp)"
+        log="$(mktemp "$HOLD_WAIT_DIR/mac-pass.XXXXXX")"
     fi
     finish_mac_pass "$log" "$COPY_SECONDS"
 }
@@ -6124,6 +6121,8 @@ if [[ -d "${XDG_STATE_HOME:-$HOME/.local/state}/verify/waits" ]]; then
     verify_helper "$VERIFY_START_DIR/verify_wait_state.py" sweep || true
 fi
 HOLD_WAIT_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify --owner-pid "$$")"
+# invoke.sh keeps its logs in this folder and claims no second one.
+LINT_RUN_DIR="$HOLD_WAIT_DIR"
 # A compiling step in a numbered copy names the copy's Cargo target folder here.
 STEP_COPY_TARGET_FILE="$HOLD_WAIT_DIR/step-copy-target"
 if [[ "$CMD" == lint ]]; then
@@ -6977,8 +6976,8 @@ if [[ "$MAC_ONLY" == 0 ]] && cache_lookup --after-wait; then
     exit "${LOOKUP_STATUS}"
 fi
 RUN_STARTED=${SECONDS}
-MEM_KILL_FILE="$(mktemp)"
-TOKEN_WAIT_FILE="$(mktemp)"
+MEM_KILL_FILE="$(mktemp "$HOLD_WAIT_DIR/memory-kills.XXXXXX")"
+TOKEN_WAIT_FILE="$(mktemp "$HOLD_WAIT_DIR/token-waits.XXXXXX")"
 if [[ "$CMD" == test ]]; then
     # The common path calculates once; a later hold refreshes after its wait.
     refresh_test_build_inputs
@@ -7103,18 +7102,16 @@ verify_cleanup() {
     note_event "${outcome}" "${RUN_STARTED}" $(( SECONDS - RUN_STARTED )) "" 0 "${EXIT_STATUS}" || true
     finish_hana_gpu_cost
     apply_placement_outcome
-    finish_hold_wait "$release_status"
-    [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "$MEM_KILL_FILE"
-    [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "${MEM_KILL_FILE}.stopped"
-    if [[ "${ACTIVITY_ACTIVE}" -eq 1 ]]; then
-        finish_activity "${status}"
-    fi
+    # The hold folder keeps the token's release mark, so release the token first.
     local token_released=1
     if ! release_token; then
         token_released=0
         if (( EXIT_STATUS == 0 )); then EXIT_STATUS=1; fi
     fi
-    [[ -z "${TOKEN_WAIT_FILE:-}" ]] || rm -f "$TOKEN_WAIT_FILE" "${TOKEN_WAIT_FILE}.given_back"
+    finish_hold_wait "$release_status"
+    if [[ "${ACTIVITY_ACTIVE}" -eq 1 ]]; then
+        finish_activity "${status}"
+    fi
     if [[ -n "${PLACEMENT_EPISODE:-}" && "$PLACEMENT_OUTCOME" != unresolved ]]; then
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" --pid "${PLACEMENT_OWNER_PID:-$$}" \
             --reason "verify ended" >/dev/null 2>&1 || true
@@ -7493,7 +7490,7 @@ run_lint_judgment() {
     fi
     [[ -n "$PKG" ]] || echo 'style-lint: clippy start'
     start_tree_watch
-    CLIPPY_LOG="$(mktemp "${TREE_WATCH_DIR:-${TMPDIR:-/tmp}}/clippy.XXXXXX")"
+    CLIPPY_LOG="$(mktemp "${TREE_WATCH_DIR:-$HOLD_WAIT_DIR}/clippy.XXXXXX")"
     local CLIPPY_DIAGNOSTICS_INCOMPLETE=0 status=0 judgment_followup=0
     local VERIFY_STEP_RESTORE=${VERIFY_STEP_RESTORE:-}
     VERIFY_STEP_RESTORE+=$'\n'$(declare -p VERIFY_PLAN_FOLLOWUP 2>/dev/null || printf 'unset VERIFY_PLAN_FOLLOWUP')
@@ -7879,7 +7876,7 @@ run_lint_sequence() {
     fi
     if lint_config_enabled mend; then
         [[ -n "$PKG" ]] || echo 'style-lint: mend start'
-        MEND_LOG="$(mktemp)"
+        MEND_LOG="$(mktemp "$HOLD_WAIT_DIR/mend.XXXXXX")"
         local LINT_MEND_WAIT=1 LINT_MEMORY_JUDGMENT=0 LINT_MEMORY_WAIT_FILE="" LINT_REPAIR_PENDING_GRANT=0
         lint_copy_begin
         run_lint_mend

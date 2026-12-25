@@ -39,6 +39,7 @@ buildlog_exec() { "$@"; }
 buildlog_finish_memory() { :; }
 buildlog_end() { :; }
 sweep_after_step() { :; }
+lint_run_folder() { LINT_RUN_DIR=$TMPDIR; }
 '''
 
     def attempt_functions(self) -> str:

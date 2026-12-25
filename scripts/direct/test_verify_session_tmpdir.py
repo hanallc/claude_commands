@@ -5,6 +5,7 @@ import fcntl
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -189,6 +190,31 @@ wait() {
         self.assertTrue(observed.with_suffix(".finished").exists())
         self.assert_temp_released(temporary, (self.fixture.root / "target").resolve(strict=True) / "test-runs")
         self.fixture.assert_nothing_outlives()
+
+    def test_a_killed_verify_leaves_its_files_in_the_folder_of_the_run(self) -> None:
+        run, observed = self.prepare_session_test()
+        self.instrument_cargo("""
+    import signal
+    observation = observed.with_suffix(".tmp")
+    observation.write_text(str(os.getpgrp()))
+    os.replace(observation, observed)
+    while True:
+        signal.pause()
+""")
+        temporary = self.fixture.root / "tmp"
+        before = set(temporary.iterdir())
+        process = self.fixture.start_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally")
+        self.addCleanup(self.fixture.stop_verify, process)
+        self.fixture.wait_for_path(observed, (process,))
+        process.kill()
+        # The step has its own group, so the test ends it after Verify.
+        os.killpg(int(observed.read_text()), signal.SIGKILL)
+        folder = temporary / "verify"
+        self.assertTrue([path for path in folder.iterdir() if path.name.startswith("token-waits.")])
+        self.assertTrue([path for path in folder.iterdir() if path.name.startswith("lint_invoke.")])
+        # The claim keeps its lock and its owner record beside the folder.
+        claim = {folder, folder.with_suffix(".lock"), build_folders.lease_path(folder)}
+        self.assertEqual(sorted(set(temporary.iterdir()) - before - claim), [])
 
     def test_removed_build_folder_is_made_again_from_the_record(self) -> None:
         run, observed = self.prepare_session_test()

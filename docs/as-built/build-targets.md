@@ -839,6 +839,8 @@ Before deleting a linked worktree, the folder audit saves its source repositorie
 
 On natedev, Verify copies the clean `scripts/` tree at one commit before it enters the queue.
 Local steps use that copy through cleanup and detached result delivery.
+A detached run keeps the copy in its own `TMPDIR`, so the end of the run removes the copy with that folder. Other runs keep it in `tmp/` of the unit run folder, else in `TMPDIR`.
+Orphan reaping removes the copy of a detached run whose waiter stopped. Each new copy removes the copies in the same folder whose owner process ended; the sweep lock keeps a copy that a sweep still uses.
 This prevents an install from changing local helper arguments during a wait.
 Configuration stays live.
 Remote routes use their current scripts. The pin does not cover them yet.
