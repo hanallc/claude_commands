@@ -526,8 +526,17 @@ Then read the Studio page one time, before anybody tells nate that the List is o
 curl -sS -f -m 300 --retry 5 -o /dev/null -w '%{http_code} %{time_total} s\n' -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' -H 'Accept: text/html' http://100.103.14.30:8765/console/studio.html
 ```
 
-Expect exit 0 and one line such as `200 23.3 s`. The command only reads, and it can take 300 s. Row 7 is complete only after this line.
+Expect exit 0 and one line such as `200 23.3 s`. The command only reads, and it can take 300 s.
 With another exit code or status, stop and tell workqueue.
+Then read the detail of one closed item with one change, List 326:
+
+```sh
+curl -sS -f -m 300 --retry 5 -o /dev/null -w '%{http_code} %{time_total} s\n' 'http://100.103.14.30:8765/console/studio.html?item=01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a/L326&detail=1'
+```
+
+Expect exit 0 and one line such as `200 1.9 s`. The command changes no List record and marks no answer as read.
+With another exit code or status, run it one more time. If it fails again, stop, do not tell nate that the List is open, and tell workqueue. Do not restore after a release.
+Row 7 is complete only after both reads.
 Each held action applies once. Repair any later fault on the new model.
 
 ## 8. Start the daily scan
@@ -609,8 +618,9 @@ After each `owner_transfer.py run`, the List is stopped. Read the report of the 
 If the report shows a fault, do not release. Run `scripts/lib/py scripts/production/owner_transfer.py restore <owner ID>` and tell workqueue.
 If the tool dies, run `scripts/lib/py scripts/list_stop/list_stop.py recover` and tell workqueue.
 After a release, do not restore. Repair a later fault on the moved owner.
-Immediately after each `release`, run the Studio page read of row 7. The session that ran the release does this.
-Expect exit 0 and status 200. With another result, stop and tell workqueue. Step 33 does the same after the release of each owner.
+Immediately after each `release` (commands 4 and 8), run both reads of row 7: first the Studio page, then the detail of List 326. The session that ran the release does this.
+Expect exit 0 and status 200 for each. Run a failed detail read one more time. If a read fails, do not run the next command, and tell workqueue.
+Step 33 does the same after the release of each owner.
 
 ### sleepy runs commands 1 to 4
 
@@ -646,7 +656,7 @@ scripts/lib/py scripts/production/owner_transfer.py release 450ac99b-caed-49ba-8
 
 ### The producer of item 3012 runs command 9
 
-Run it immediately after command 8 and its page read. `<number>` is the item number that the move of cables prints for the line “A cable never shows a sharp or pinched corner”.
+Run it immediately after command 8 and its two reads. `<number>` is the item number that the move of cables prints for the line “A cable never shows a sharp or pinched corner”.
 The number was 6414 in the proof. The live number can be different.
 
 ```sh
