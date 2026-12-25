@@ -1100,14 +1100,43 @@ def images_root(root: Path) -> Path:
     return root / IMAGES_FOLDER
 
 
+@lru_cache(maxsize=None)
+def _kept_reference(folder: Path) -> ImageReference:
+    """Keep the item link of a picture. The link does not change after registration."""
+    return image_reference(delivery_state.read_fields(folder / RECORD), folder.name)
+
+
+def _picture_folders(directory: Path) -> list[Path]:
+    with os.scandir(directory) as listing:
+        return [Path(entry.path) for entry in sorted(listing, key=lambda entry: entry.name)
+                if IDENTITY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)]
+
+
+def linked_pictures(directory: Path) -> dict[str, list[ImageReference]]:
+    """Group the pictures by the List item in their record, oldest first. Skip unreadable records."""
+    try:
+        folders = _picture_folders(directory)
+    except OSError:
+        return {}
+    references: list[ImageReference] = []
+    for folder in folders:
+        try:
+            references.append(_kept_reference(folder))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            continue
+    linked: dict[str, list[ImageReference]] = {}
+    for reference in sorted(references, key=lambda reference: reference["registered_at"]):
+        if "list_item" in reference:
+            linked.setdefault(reference["list_item"], []).append(reference)
+    return linked
+
+
 def records(root: Path, *, include_removed: bool = False,
             unavailable: set[str] | None = None, unreadable: set[str] | None = None) -> list[ImageRecord]:
     """Read registered images in order. Report unreadable records and skip them."""
-    folder = images_root(root)
     found: list[ImageRecord] = []
     try:
-        with os.scandir(folder) as listing:
-            entries = sorted(listing, key=lambda entry: entry.name)
+        folders = _picture_folders(images_root(root))
     except FileNotFoundError:
         return found
     except OSError:
@@ -1115,17 +1144,15 @@ def records(root: Path, *, include_removed: bool = False,
             raise
         unavailable.add('image records')
         return found
-    for entry in entries:
+    for picture in folders:
         try:
-            if IDENTITY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-                picture = Path(entry.path)
-                if include_removed or not is_removed(picture):
-                    found.append(read_record(picture))
+            if include_removed or not is_removed(picture):
+                found.append(read_record(picture))
         except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
             print(f"review-links images: {error}", file=sys.stderr)
             if unreadable is not None and not isinstance(error, FileNotFoundError):
-                unreadable.add(entry.name)
+                unreadable.add(picture.name)
             if unavailable is not None:
-                unavailable.add(f'image {entry.name}')
+                unavailable.add(f'image {picture.name}')
     # A new image goes to the end, so the cards above it keep their places.
     return sorted(found, key=lambda record: record["registered_at"])

@@ -11,6 +11,7 @@ import shutil
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -43,6 +44,25 @@ from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, 
 
 
 class ListPageTests(ListPageFixture):
+    def test_a_late_picture_keeps_the_revision_of_the_change_card(self) -> None:
+        item, _, status = self.linked_change_records()
+        self.save_linked_change_request(item, status, "C1", "question", "Image:")
+        key = "sdlc/C1"
+
+        def card() -> tuple[str, change_page.LinkedChange]:
+            change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+            target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
+            return review_page.linked_change_revision(change, target), target
+
+        before, _ = card()
+        label = the_list.question_picture_label(item.id, self.open_work_question(item, "C1").question_id)
+        line = f"Picture 1 (gate.png) /old/pasted/{'0' * 20}.png"
+        _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
+            "picture", f"{label}\n{line}", action="action-words", recipient=OTHER.id))
+        after, target = card()
+        self.assertEqual(after, before, "The late picture changed the signed revision.")
+        self.assertEqual([question.words for question in target.shown_questions], ["Image:\n" + line])
+
     def test_moved_studio_actions(self) -> None:
         item, page, status = self.linked_change_records()
         original = page.review_list.read_bytes()
@@ -434,6 +454,25 @@ class ListPageTests(ListPageFixture):
         directory = images.images_root(self.root / "reviews")
         return tuple(f"{images.PAGE_PATH}#image={image_store.register_file(shot, directory, title)['id']}"
                      for title in titles)
+
+    def register_linked_picture(self, item: list_records.ListItem, title: str, *, pair: bool = False,
+                                keeper: staff.StaffId = MORTY.id) -> image_store.ImageRecord:
+        """Register a picture that names the item only in its record."""
+        from scripts.review_links.test_review_submissions import PNG
+
+        shot = self.root / "picture.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        return image_store.register_file(shot, images.images_root(self.root / "reviews"), title,
+                                         before=shot if pair else None, list_item=item.id, list_keeper=keeper)
+
+    def picture_rows(self, item: list_records.ListItem) -> dict[str, str]:
+        """Give the Links box row of each picture in the item detail."""
+        root = self.root / "reviews"
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item), status=change_page.DeliveryStatus(root),
+                                              review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        rows = cast(list[tuple[str, str]], re.findall(r'<li data-list-picture="([^"]+)">(.*?)</li>', detail, re.DOTALL))
+        self.assertEqual(len(rows), len(dict(rows)), "The box must show each picture one time.")
+        return dict(rows)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_item_dialog_binds_a_copied_change_form(self) -> None:
@@ -3429,13 +3468,36 @@ class ListPageTests(ListPageFixture):
     def test_answered_question_keeps_a_status_with_new_facts(self) -> None:
         self.file_answered_studio_question()
         for status, shown in (("The answer specifies 800 pixels.", False),
-                              ("The 800 pixel layout is on main.", True)):
+                              ("nate chose 800 pixels.", False),
+                              ("The 800 pixel layout is on main.", True),
+                              ("zelda answered the question. The 800 pixel layout is on main.", True),
+                              ("zelda has not answered the question.", True),
+                              ("zelda says the width is 900 pixels.", True),
+                              ("The answer never specified the width.", True),
+                              ("Nobody chose the width.", True),
+                              ("Answered by L908.", True)):
             with self.subTest(status=status):
-                _ = the_list.update(MORTY.id, "L1", {"latest_status": status}, source="morty")
-                detail = list_page.saved_action_state(MORTY.id, "L1", include_detail=True).get("detail_html", "")
-                self.assertIn("Use 800 pixels.", detail)
-                # The status text stays in the item log; only the lead Latest status section is checked.
-                self.assertEqual('class="list-field-latest_status' in detail, shown)
+                self.assertEqual(self.answered_question_shows(status), shown)
+
+    def test_answered_question_hides_a_report_of_any_answerer(self) -> None:
+        self.file_answered_studio_question()
+        for status in ("zelda answered the question.",
+                       "The unit director answered the question.",
+                       "linus/style replied on Dec 9 at 16:40 EST.",
+                       "bob gave the answer on Nov 29 at about 16:40 EST.",
+                       "Answered by zelda.",
+                       "The answer from zelda specifies 800 pixels.",
+                       "zelda put the answer on the item: use 800 pixels."):
+            with self.subTest(status=status):
+                self.assertFalse(self.answered_question_shows(status), f"The status only reports the answer: {status}")
+
+    def answered_question_shows(self, status: str) -> bool:
+        """Save the status on the answered question and say if its panel shows the Latest status section."""
+        _ = the_list.update(MORTY.id, "L1", {"latest_status": status}, source="morty")
+        detail = list_page.saved_action_state(MORTY.id, "L1", include_detail=True).get("detail_html", "")
+        self.assertIn("Use 800 pixels.", detail)
+        # The status text stays in the item log, so the section class is checked.
+        return 'class="list-field-latest_status' in detail
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_followup_with_an_open_approval_shows_only_under_answering(self) -> None:
@@ -4535,6 +4597,98 @@ class ListPageTests(ListPageFixture):
             self.assertIs(matcher.authority, picture_links.ConsoleAuthorityUnavailable.UNAVAILABLE)
             self.assertIs(matcher.picture_id(url, urlsplit(url)), picture_links.NoPictureLink.ABSENT)
             self.assertEqual(matcher.picture_id(relative, urlsplit(relative)), "22950000a001")
+
+    def test_links_box_shows_a_picture_linked_only_in_its_record(self) -> None:
+        item, other = self.add("Check the pictures", evidence=""), self.add("Another item", evidence="")
+        single = self.register_linked_picture(item, "Overview")
+        single["registered_at"] = "2026-11-01T00:00:00+00:00"
+        image_store.write_record(images.images_root(self.root / "reviews") / single["id"], single)
+        pair = self.register_linked_picture(item, "Details", pair=True)
+        foreign = self.register_linked_picture(item, "Another List", keeper=OTHER.id)
+        rows = self.picture_rows(item)
+        self.assertNotIn(foreign["id"], rows, "The item shows a picture of an item in another List folder.")
+        self.assertEqual(list(rows), [single["id"], pair["id"]], "The linked picture has no thumbnail in the Links box.")
+        for record, files in ((single, ("image.png",)), (pair, ("before.png", "after.png"))):
+            row = rows[record["id"]]
+            self.assertEqual(re.findall(r'<img src="([^"]+)"', row), [images.image_path(record, file) for file in files])
+            self.assertEqual(row.count("data-delete-picture"), 1)
+            self.assertIn(f'href="{html.escape(picture_links.console_link("", record["id"]))}"', row)
+        self.assertEqual(self.picture_rows(other), {})
+
+    def test_a_linked_picture_with_an_address_shows_one_time(self) -> None:
+        item = self.add("Check the pictures", evidence="")
+        linked = self.register_linked_picture(item, "In the record")
+        linked["registered_at"] = "2026-11-01T00:00:00+00:00"
+        image_store.write_record(images.images_root(self.root / "reviews") / linked["id"], linked)
+        named = self.register_linked_picture(item, "In the text")
+        item = the_list.update(MORTY.id, item.id, {"evidence": f"{images.PAGE_PATH}#image={named['id']}"}, source="morty")
+        rows = self.picture_rows(item)
+        self.assertEqual(list(rows), [named["id"], linked["id"]], "The box must show the picture in the text and the linked picture.")
+        self.assertIn('<span class="item-link-field">Evidence</span>', rows[named["id"]])
+
+    def test_a_replaced_picture_shows_one_time(self) -> None:
+        root = self.root / "reviews"
+        entry = list_page.ListRecord(MORTY.id, self.add("Check the pictures", evidence=""))
+        _, newer = (self.register_linked_picture(entry.item, "Overview") for _ in range(2))
+        store = list_page.PictureLinkStore(root)
+        # The render reads the folder before the older copy goes.
+        self.assertEqual(len(list(store.linked_to(MORTY.id, entry.item.id))), 2)
+        self.assertEqual(len(images.replace_older_copies(root, newer)), 1)
+        log = list_page.item_log(entry, NOW, staff_names.read(), frozenset())
+        rows = [row.picture for row in list_page.item_link_rows(entry, log, "", store)]
+        self.assertEqual(rows, [newer], "The box must show the new copy one time.")
+
+    def test_delete_accepts_a_picture_linked_only_in_its_record(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check the pictures", evidence="")
+        deleted, kept = (self.register_linked_picture(item, title)["id"] for title in ("Delete this", "Keep this"))
+        try:
+            list_page.delete_list_picture(root, list_page.ListRecord(MORTY.id, item), deleted)
+        except question_record.AnswerRefused as error:
+            self.fail(f"The item refused to delete its linked picture: {error}")
+        self.assertTrue(image_store.is_removed(images.images_root(root) / deleted))
+        self.assertEqual(list(self.picture_rows(item)), [kept])
+
+    def test_a_linked_picture_changes_the_card_version(self) -> None:
+        root = self.root / "reviews"
+        working = self.add("An open item", evidence="")
+        closed = the_list.close(MORTY.id, self.add("A closed item", evidence="").id, "Checked.", source="nate")
+
+        def version(item: list_records.ListItem) -> str:
+            closed_item = item.state is list_records.ItemState.CLOSED
+            page = (list_page.render_closed_rows(root) if closed_item else list_page.render(root, include_counts=False)).decode()
+            return page.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('data-list-card-version="', 1)[1].split('"', 1)[0]
+
+        def closed_rows() -> str:
+            return list_page.render(root, include_counts=False).decode().split('data-closed-version="', 1)[1].split('"', 1)[0]
+
+        for item in (working, closed):
+            with self.subTest(state=item.state.value):
+                first, first_rows = version(item), closed_rows()
+                self.assertEqual(version(item), first)
+                picture = self.register_linked_picture(item, "New picture")
+                self.assertNotEqual(version(item), first, "The new picture did not change the card version.")
+                if item is closed:
+                    self.assertNotEqual(closed_rows(), first_rows, "The new picture did not change the version of the Closed rows.")
+                images.delete(root, picture["id"])
+                self.assertEqual(version(item), first, "The deleted picture stays in the card version.")
+
+    def test_studio_reads_the_images_folder_one_time(self) -> None:
+        root = self.root / "reviews"
+        items = [self.add(title, evidence="") for title in ("First", "Second", "Third")]
+        for item in items[:2]:
+            _ = self.register_linked_picture(item, "A picture")
+        closed = the_list.close(MORTY.id, items[0].id, "Checked.", source="nate")
+
+        def folder_reads(render: Callable[[], object]) -> int:
+            with patch.object(os, "scandir", wraps=os.scandir) as scan:
+                _ = render()
+            return sum(call.args == (images.images_root(root),) for call in scan.call_args_list)
+
+        self.assertEqual(folder_reads(lambda: list_page.render(root, include_counts=False)), 1,
+                         "Studio must read the images folder one time.")
+        self.assertEqual(folder_reads(lambda: self.picture_rows(closed)), 1,
+                         "The detail of a Closed item must read the images folder one time.")
 
     def test_links_box_keeps_the_first_url_for_one_picture(self) -> None:
         root = self.root / "reviews"

@@ -42,7 +42,7 @@ from scripts.production.change_review_test_support import registered_fixture_ima
 from scripts.review_links import (
     console, form_nonce, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
     change_browser, change_page, new_item_dialog, page_version, review_events, review_items, review_link,
-    review_page,
+    review_page, review_submissions,
 )
 from scripts.review_links.browser_test_support import Chrome, firefox_probe_results, outage_view_script
 from scripts.review_links.server_test_support import started_review_server
@@ -97,6 +97,101 @@ WORDS_IN_ADD_BOX = r"""
 WORDS_MOVED = ("used() && used()!==field && used().value==='#2' && used().checkVisibility()"
                + """ && used().closest('.sequence-step').querySelector('[data-sequence-number="2"]')"""
                + """ && used().closest('.sequence-step').querySelector('[data-sequence-add="related"][aria-expanded="true"]')""")
+
+MESSAGE_BOX = "window.box??=()=>card()?.querySelector('[data-feedback-form] textarea[name=words]');"
+# Type words in window.box and paste a picture.
+PASTE_PICTURE = r"""
+ const field=box();
+ field.focus();
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const clipboardData=new DataTransfer();
+ clipboardData.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
+ field.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+ field.setSelectionRange(4,4);
+"""
+# window.box gives the box with the picture, and window.caretBox gives the box with the caret. Each is the message box if the test sets no other.
+# The upload starts here and ends when the test calls savePicture().
+UPLOAD_STARTS = r"""
+ window.limit=message=>new Promise(done=>setTimeout(done,4500)).then(message);
+""" + MESSAGE_BOX + r"""
+ window.caretBox??=box;
+ window.caret=()=>document.activeElement===caretBox() ? caretBox().selectionStart : 'not in the box';
+ const send=window.fetch;
+ // The attribute lets until see the start.
+ window.fetch=(path,options)=>path!=='/console/pasted-image' ? send(path,options) : new Promise(done=>{
+  window.uploadSignal=options.signal;
+  window.uploadCount=(window.uploadCount ?? 0)+1;
+  window.failPicture=status=>done({ok:false,status});
+  // The result ends when the page has read the answer.
+  window.savePicture=()=>new Promise(read=>done({ok:true,json:async()=>{
+   setTimeout(read);
+   return {path:'/pictures/0123456789abcdef0123.png'};
+  }}));
+  document.body.dataset.uploadStarted='';
+ });
+""" + PASTE_PICTURE + r"""
+ await until(()=>window.savePicture,limit(()=>'The upload does not start.'));
+ check(card().querySelector('[data-upload=pending]') && !uploadSignal.aborted,'The card does not show the upload.');
+"""
+# The test starts the next try of the upload with nextTry(). The result of pictureIsMarked() ends when the page marks the picture.
+NEXT_TRY_WAITS = r"""
+ const wait=window.setTimeout.bind(window);
+ window.setTimeout=(run,delay,...rest)=>delay===5000 ? (window.nextTry=run,0) : wait(run,delay,...rest);
+ window.pictureIsMarked=tile=>new Promise(done=>new MutationObserver(done).observe(tile,{attributes:true,attributeFilter:['data-reason']}));
+"""
+# The card is in the dialog. Its row in the List is closed, so no box of the item stays on the page.
+CARD_LEAVES = r"""
+ const left=box(),returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
+ close();
+ await Promise.race([returned,limit(()=>{throw new Error('The page does not return from the dialog.');})]);
+ check(!left.isConnected,'The card stays on the page.');
+ check(!box(),'The page still has a message box for the item.');
+"""
+NEXT_CARD_OPENS = r"""
+ row(1).querySelector('.list-toggle').click();
+ await until(()=>box() && !old(),limit(()=>'The next card does not open.'));
+"""
+# window.box gives the instruction box. It is on the page only while the Later picker is open.
+INSTRUCTION_BOX = r"""
+ window.limit=message=>new Promise(done=>setTimeout(done,4500)).then(message);
+ window.box=()=>card()?.querySelector('[data-schedule-words]');
+"""
+PICKER_OPENS = r"""
+ const form=card().querySelector('[data-feedback-form]');
+ form.querySelector('[data-later-toggle]').click();
+ if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
+ await until(box,limit(()=>'The Later picker does not open.'));
+"""
+# Item 1 has a question. The picture goes in its card.
+QUESTION_BOX = r"""
+ window.card=()=>recordDetails(row(1));
+ window.box=()=>card()?.querySelector('[data-studio-question-card] [data-review-form] textarea[name=feedback]');
+ await openRow(row(1));
+ await until(box,new Promise(done=>setTimeout(done,4500)).then(()=>'The question card does not load.'));
+"""
+QUESTION_LEAVES = r"""
+ const message=()=>card()?.querySelector('[data-feedback-form] textarea[name=words]');
+ window.postMessage('console-shown',location.origin);
+ await until(()=>message() && !box(),limit(()=>'The question leaves, but the item has no message with its draft.'));
+"""
+# NEW_CONTENT is the text that only the new detail has.
+UPLOAD_STAYS = r"""
+ const newDetail=()=>Boolean(card()?.textContent.includes(NEW_CONTENT));
+ const saw=()=>' The card shows '+JSON.stringify({newDetail:newDetail(),uploadStopped:uploadSignal.aborted,
+  pendingPictures:card()?.querySelectorAll('[data-upload=pending]').length,words:box()?.value,caret:caret()})+'.';
+ await until(()=>newDetail() && box(),limit(()=>'The card does not show the new detail during the upload.'+saw()));
+ check(!uploadSignal.aborted && card().querySelectorAll('[data-upload=pending]').length===1,'The new detail stopped the upload.'+saw());
+ check(box()?.value==='Keep the delivery note.','The new detail lost the words.'+saw());
+ check(caret()===4,'The new detail moved the caret.'+saw());
+ savePicture();
+ await until(()=>card().querySelector('[data-paste-image-name="0123456789abcdef0123.png"]'),
+  limit(()=>'The card lost the picture.'+saw()));
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n','The box lost the picture or the words.'+saw());
+ check(!card().querySelector('[data-upload]'),'The saved picture still shows as an upload.'+saw());
+ check(newDetail(),'The save removed the new detail.'+saw());
+ check(caret()===4,'The save moved the caret.'+saw());
+"""
 
 # window.ask sends a question from a form of a row. window.line gives the reasons above the rows.
 # window.reply gives the reply to the next question with the words "Which totals?".
@@ -2925,41 +3020,27 @@ addEventListener('load',async()=>{
             for closed in (item, opened):
                 _ = the_list.close(MORTY.id, closed.id, "The work is complete.", source="morty")
             self.studio_review_check("""
- // The four limits together stay below the 20 s limit of a browser command.
+ // The three limits together stay below the 20 s limit of a browser command.
  const limit=message=>new Promise(done=>setTimeout(done,4500)).then(message);
  const old=recordDetails(row(3)).querySelector('[data-feedback-form]'),picture=old.querySelector('[data-upload=pending]');
- window.postMessage('console-shown',location.origin);
- await until(()=>old.querySelector('[data-send-status]').textContent==='This item is closed.',
-  limit(()=>'The old card does not say that the item is closed.'));
- check(old.isConnected && picture?.isConnected,'Keep the picture that is not saved.');
- picture?.querySelector('button').click();
  window.postMessage('console-shown',location.origin);
  const notes=()=>recordDetails(row(3)).querySelectorAll('[data-closed-note]');
  await until(()=>notes().length,limit(()=>'The open card does not say that the item is closed.'));
  check(notes().length===1 && notes()[0].textContent.startsWith('This item is closed. '),'Say once that the item is closed.');
  check(recordIsOpen(row(3)) && !row(3).hidden,'Keep the card open.');
+ check(recordDetails(row(3)).contains(picture),'The closed card shows the picture that is not saved.');
+ picture?.querySelector('button').click();
  const kept=recordDetails(row(3)).querySelector('[data-feedback-form]');
  check(kept.elements.words.value==='Keep the open note.','Keep the words in the open card.');
  check(kept!==old && document.activeElement===kept.elements.words && kept.elements.words.selectionStart===4,'Keep the caret in the words.');
  check(kept.querySelector('[data-send-status]').hidden,'The note is the only text about the close.');
  check(kept.querySelector('[value=question]').disabled,'A closed item takes no new Ask.');
  check(!kept.querySelector('[value=tell]').disabled,'The words in the open card can go.');
- const collapsed=recordDetails(row(2)).querySelector('[data-upload=pending]');
- if(!collapsed) throw new Error('The collapsed card lost its picture.');
- // The page stops each click in a collapsed card, so the upload ends here.
+ await until(()=>row(2)?.dataset.state==='Closed',limit(()=>'The collapsed row does not become Closed during the upload.'));
  const words='Keep the delivery note.\\nImage: /pictures/0123456789abcdef0123.png\\n';
  savePicture({ok:true,json:async()=>({path:'/pictures/0123456789abcdef0123.png'})});
  await new Promise(done=>setTimeout(done));
- check(!collapsed.isConnected,'The picture is saved.');
- row(2).querySelector('.list-toggle').focus();
- window.postMessage('console-shown',location.origin);
- await until(()=>row(2)?.dataset.state==='Closed',limit(()=>'The collapsed row does not become Closed. '+JSON.stringify([
-  row(2)?.dataset.state,collapsed.isConnected,recordDetails(row(2))?.querySelector('[data-send-status]')?.textContent,
-  recordDetails(row(2))?.querySelectorAll('[data-upload]').length,
-  document.querySelectorAll('[data-upload]').length,document.querySelectorAll('[data-list-item][data-number="2"]').length,
-  performance.getEntriesByType('resource').map(read=>new URL(read.name).search).filter(Boolean)])));
  check(document.querySelectorAll('[data-list-item][data-number="2"]').length===1,'Show the item once.');
- check(document.activeElement===row(2).querySelector('.list-toggle'),'Keep the focus on the toggle of the collapsed card.');
  row(2).querySelector('.list-toggle').click();
  const closedForm=()=>recordDetails(row(2))?.querySelector('[data-feedback-form]');
  await until(closedForm,limit(()=>'The closed card does not open with its words.'));
@@ -2994,6 +3075,10 @@ addEventListener('load',async()=>{
  row(2).querySelector('.list-toggle').click();
  await within(until(()=>!recordIsOpen(row(2)) && picture.isConnected),
   ()=>'The collapsed card does not keep the upload. Open: '+recordIsOpen(row(2))+'. Picture: '+picture?.isConnected);
+ window.pictureIsInTheOpenCard=()=>{
+  row(2).querySelector('.list-toggle').click();
+  return within(until(()=>recordIsOpen(row(2)) && recordDetails(row(2)).contains(picture)),()=>'The new card does not show the upload.');
+ };
  // Open the card again as a user does, and compare the draft with the words and the saved picture.
  // A refresh can replace the row, so each step reads the row again.
  window.savedPictureFailure=async(expected='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n')=>{
@@ -3033,41 +3118,66 @@ addEventListener('load',async()=>{
  await within(until(()=>title()===TITLE),()=>'The row does not change. Its title is '+title()+'.');
  const kept=!shownList.isConnected ? 'nothing' : shownHeader.isConnected ? 'list and header' : 'list';
  check(kept===KEPT,'The refresh used another path. It kept '+kept+'.');
- if(kept==='nothing'){
-  // The page reads the current detail before the save.
-  const send=window.fetch;
-  const read=new Promise(done=>{window.fetch=async(path,options)=>{
-   const response=await send(path,options),query=new URL(path,location.href).searchParams;
-   if(query.get('item')===row(2).dataset.key && query.get('detail')==='1' && response.status===200)
-    void response.clone().text().then(()=>setTimeout(done));
-   return response;
-  };});
-  row(2).querySelector('.list-toggle').click();
-  await within(read,()=>'The open card does not read the current detail.');
-  await paint();
-  check(picture.isConnected && recordDetails(row(2)).querySelector('[data-old-detail]'),'The open card did not keep the old detail for the upload.');
- }
+ if(kept==='nothing') await pictureIsInTheOpenCard();
  savePicture();
  await new Promise(done=>setTimeout(done));
- if(kept==='nothing') await within(until(()=>!recordDetails(row(2)).querySelector('[data-old-detail]')),
-  ()=>'The old detail stays after the save.');
  const failure=await savedPictureFailure();
  check(!failure,failure);
 """.replace("TITLE", json.dumps(title)).replace("KEPT", json.dumps(kept)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_open_card_keeps_an_upload_when_its_item_closes_with_an_unread_reply(self) -> None:
+        item = self.add("Keep the picture", number=2)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("window.card=()=>recordDetails(row(2));await openRow(row(2));" + UPLOAD_STARTS)
+            _ = self.close_with_unread_reply(item)
+            self.studio_review_check("window.postMessage('console-shown',location.origin);"
+                                     + UPLOAD_STAYS.replace('NEW_CONTENT', json.dumps('Reply 1.')))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_question_card_keeps_an_upload_when_a_refresh_brings_a_new_detail(self) -> None:
+        item = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("""
+ window.card=()=>recordDetails(row(1));
+ window.box=()=>card()?.querySelector('[data-studio-question-card] [data-review-form] textarea[name=feedback]');
+ await openRow(row(1));
+ await until(box,new Promise(done=>setTimeout(done,4500)).then(()=>'The question card does not load.'));
+""" + UPLOAD_STARTS + """
+ // A refresh waits while the focus is in the question card, so nate moves to the search box. The item has no message box.
+ window.caretBox=()=>document.querySelector('#list-search');
+ const search=caretBox();
+ search.focus();
+ search.value='Which layout';
+ search.dispatchEvent(new Event('input',{bubbles:true}));
+ search.setSelectionRange(4,4);
+""")
+            status = "Another session changed the status."
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": status}, source="morty")
+            self.studio_review_check("window.postMessage('console-shown',location.origin);"
+                                     + UPLOAD_STAYS.replace('NEW_CONTENT', json.dumps(status)))
+
+    def file_unread_reply(self, item: list_records.ListItem, number: int, answered: datetime) -> None:
+        """File an unread reply. It keeps the Closed row in the normal rows of the List."""
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/closed-picture",
+            f"followup:{number}", list_exchange.Direction.ANSWER_TO_NATE, "Which height?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer(f"Reply {number}.", answered, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(exchange.source_key) as source:
+            _ = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                        linked=list_destination.ListDestination(MORTY.id, item.number),
+                                        owner=OWNER.id, members=staff.snapshot())
+
+    def close_with_unread_reply(self, item: list_records.ListItem) -> datetime:
+        closed = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+        assert isinstance(closed.updated, datetime)
+        self.file_unread_reply(item, 1, closed.updated + timedelta(minutes=1))
+        return closed.updated
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
     def test_studio_keeps_an_upload_when_a_closed_row_arrives(self) -> None:
         item = self.add("Keep the picture", number=2)
-
-        def reply(number: int, answered: datetime) -> None:
-            # An unread reply keeps the Closed row in the normal rows of the List.
-            exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/closed-picture",
-                f"followup:{number}", list_exchange.Direction.ANSWER_TO_NATE, "Which height?", NOW, list_exchange.Nate.USER, OWNER.id,
-                list_exchange.ExchangeAnswer(f"Reply {number}.", answered, list_exchange.AnswerRead.UNREAD))
-            with the_list.lock_exchange_source(exchange.source_key) as source:
-                _ = the_list.file_exchanges(source, (exchange,), exchange.question,
-                                            linked=list_destination.ListDestination(MORTY.id, item.number),
-                                            owner=OWNER.id, members=staff.snapshot())
 
         remember = """
  document.activeElement.blur();
@@ -3083,15 +3193,12 @@ addEventListener('load',async()=>{
             self.open_studio_review_fixture(origin)
             self.upload_picture_in_collapsed_card()
             self.studio_review_check(remember)
-            closed = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
-            assert isinstance(closed.updated, datetime)
-            reply(1, closed.updated + timedelta(minutes=1))
+            closed = self.close_with_unread_reply(item)
             self.studio_review_check(arrive + """
- check(row(2)===shownRow && row(2).dataset.state!=='Closed' && picture.isConnected,'The Closed row did not wait for the upload.');
+ check(row(2)!==shownRow && row(2).dataset.state==='Closed','The Closed row does not show during the upload.');
+ await pictureIsInTheOpenCard();
  savePicture();
  await new Promise(done=>setTimeout(done));
- window.postMessage('console-shown',location.origin);
- await within(until(()=>row(2)?.dataset.state==='Closed'),()=>'The row does not become Closed after the save.');
  const failure=await savedPictureFailure();
  check(!failure,failure);
  // The words keep the message box in the Closed card, so it can take one more picture.
@@ -3100,11 +3207,46 @@ addEventListener('load',async()=>{
  row(2).querySelector('.list-toggle').click();
  await within(until(()=>!recordIsOpen(row(2)) && picture?.isConnected),()=>'The Closed card does not keep the upload.');
 """ + remember)
-            reply(2, closed.updated + timedelta(minutes=2))
+            self.file_unread_reply(item, 2, closed + timedelta(minutes=2))
             self.studio_review_check(arrive + r"""
- check(row(2)!==shownRow && row(2).dataset.state==='Closed' && picture.isConnected,'The new Closed row did not take the upload.');
+ check(row(2)!==shownRow && row(2).dataset.state==='Closed','The new Closed row does not show.');
+ await pictureIsInTheOpenCard();
  savePicture();
  await new Promise(done=>setTimeout(done));
+ const failure=await savedPictureFailure('Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\nImage: /pictures/1123456789abcdef0123.png\n');
+ check(!failure,failure);
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_a_paste_in_the_dialog_keeps_the_picture_of_the_card(self) -> None:
+        source = self.add("Open the linked item", number=1)
+        _ = self.add("Keep the picture", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.upload_picture_in_collapsed_card()
+            self.studio_review_check(r"""
+ const detail=await within(openRow(row(1)),()=>'The card of item 1 does not open.');
+ detail.querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const shown=recordDetails(dialog.querySelector('[data-list-item]')),card=recordDetails(row(2));
+ const words=shown.querySelector('textarea[name=words]');
+ const uploads=place=>place.querySelectorAll('[data-upload=pending]').length;
+ const names=place=>[...place.querySelectorAll('[data-paste-image-name]')].map(tile=>tile.dataset.pasteImageName[0]).join();
+ const saw=()=>JSON.stringify({dialog:[uploads(shown),names(shown),words.value],card:[uploads(card),names(card)]});
+ const saveSecond=await pastePicture(words,'/pictures/1123456789abcdef0123.png');
+ check(uploads(shown)===2 && !uploads(card) && shown.contains(picture),'The two uploads are not in the dialog only. '+saw());
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+ check(uploads(shown)===1 && !uploads(card) && names(shown)==='0' && names(card)==='0' &&
+  words.value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n','The first picture is not saved one time. '+saw());
+ const returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
+ close();
+ await within(returned,()=>'The page does not return from the dialog.');
+ await paint();
+ check(uploads(card)===1 && names(card)==='0','The card does not take the second upload. '+saw());
+ saveSecond();
+ await new Promise(done=>setTimeout(done));
+ check(!uploads(card) && names(card)==='0,1','The card does not show each picture one time. '+saw());
  const failure=await savedPictureFailure('Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\nImage: /pictures/1123456789abcdef0123.png\n');
  check(!failure,failure);
 """)
@@ -3114,8 +3256,9 @@ addEventListener('load',async()=>{
         source = self.add("Open the linked item", number=1)
         _ = self.add("Keep the picture", number=2)
         _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
-        for action in ("close", "later", "tell", "remove"):
-            with (self.subTest(action=action), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+        note = "Keep the delivery note."
+        for action, words in (("close", note), ("later", note), ("tell", note), ("tell", ""), ("remove", note)):
+            with (self.subTest(action=action, words=words), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
                   self.studio_review_server() as origin):
                 self.open_studio_review_fixture(origin)
                 self.upload_picture_in_collapsed_card()
@@ -3140,8 +3283,8 @@ addEventListener('load',async()=>{
  const type=text=>{words.value=text;words.dispatchEvent(new Event('input',{bubbles:true}));};
  type('');
  check(!field.textLength && picture.isConnected,'The card did not delete only the words. It shows '+JSON.stringify(field.value)+'.');
- type('Keep the delivery note.');
- check(field.value==='Keep the delivery note.' && picture.isConnected,'The card lost its upload while the dialog was open.');
+ type(WORDS);
+ check(field.value===(WORDS || 'Image:') && picture.isConnected,'The card lost its upload while the dialog was open.');
  const action=ACTION,image='Image: /pictures/0123456789abcdef0123.png\\n';
  if(action==='later'){
   const form=words.form;
@@ -3162,24 +3305,33 @@ addEventListener('load',async()=>{
   return failures;
  }
  if(action==='tell' || action==='remove'){
+  let sentPictures;
+  const send=window.fetch;
+  window.fetch=(url,options)=>{sentPictures ??= new Headers(options?.headers).get('X-Save-Pictures');return send(url,options);};
   words.form.querySelector('[value='+action+']').click();
-  const unsent=()=>field.textLength || Object.keys(localStorage).some(key=>key.startsWith('console-save:'));
+  const cardTell=field.form.querySelector('[value=tell]');
+  // A picture alone leaves no words that show the start of the Tell.
+  const ended=()=>!field.textLength && sentPictures && (action==='remove' || cardTell.disabled);
   const deadline=performance.now()+10000;
-  while(unsent() && performance.now()<deadline) await paint();
+  while(!ended() && performance.now()<deadline) await paint();
   if(action==='remove'){
-   check(!unsent(),'Close item did not clear the words in the card. The card shows '+JSON.stringify(field.value)+'.');
+   check(!field.textLength,'Close item did not clear the words in the card. The card shows '+JSON.stringify(field.value)+'.');
+   check(sentPictures==='1','Close item in the dialog did not send the picture of the card.');
+   check(!document.hasUnresolvedImagePaste(),'Close item in the dialog did not end the picture of the card.');
    return failures;
   }
-  check(!unsent() && picture.isConnected,'The Tell did not clear only the words. The card shows '+JSON.stringify(field.value)+'.');
+  check(sentPictures==='1','The Tell in the dialog did not take the picture that uploads in the card.');
+  check(!picture.isConnected && !field.value,'The Tell did not clear the draft. The card shows '+JSON.stringify(field.value)+'.');
+  check(cardTell.disabled,'The Tell of the card stays on after the dialog sent its draft.');
  }
  savePicture();
  await new Promise(done=>setTimeout(done));
  const returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
  close();
  await within(returned,()=>'The page does not return from the dialog. The dialog is open: '+dialog.open+'.');
- const failure=await savedPictureFailure(action==='tell' ? image : undefined);
+ const failure=await savedPictureFailure(action==='tell' ? '' : undefined);
  check(!failure,failure);
-""".replace("ACTION", json.dumps(action)))
+""".replace("ACTION", json.dumps(action)).replace("WORDS", json.dumps(words)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
     def test_studio_sends_the_draft_after_a_closed_item_reload(self) -> None:
@@ -4356,6 +4508,451 @@ addEventListener('load',async()=>{
  check(field.value==={json.dumps(before + after)},'The words and the cursor stay: '+field.value);
 """ + finish)
                     self.studio_wait(f"card().textContent.includes({json.dumps(step)}) && card().querySelector({json.dumps(delay)})")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_linked_card_keeps_an_upload_when_an_agent_changes_the_item(self) -> None:
+        item = self.item_with_a_linked_card()
+        with self.studio_review_server() as origin:
+            self.open_linked_card(origin)
+            self.studio_review_check(UPLOAD_STARTS)
+            step = self.refresh_after_agent_change(item, 0)
+            self.studio_review_check(UPLOAD_STAYS.replace('NEW_CONTENT', json.dumps(step)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_picture_saved_without_a_card_is_in_the_next_card(self) -> None:
+        _ = self.item_with_a_linked_card()
+        with self.studio_review_server() as origin:
+            self.open_linked_card(origin)
+            self.studio_review_check(UPLOAD_STARTS + CARD_LEAVES + r"""
+ check(!uploadSignal.aborted,'The upload stopped when the card left the page.');
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+""" + NEXT_CARD_OPENS + r"""
+ check(box()?.value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n',
+  'The next card does not have the words and the picture. It has '+JSON.stringify(box()?.value)+'.');
+ check(card().querySelector('[data-paste-image-name="0123456789abcdef0123.png"]') && !card().querySelector('[data-upload]'),
+  'The next card does not show the saved picture.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_words_that_return_without_a_card_stay_when_the_upload_ends(self) -> None:
+        _ = self.item_with_a_linked_card()
+        browser = self.chrome()
+        # The test ends each send with refuse().
+        hook = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
+ const read=window.fetch;
+ window.fetch=(url,options)=>options?.method==='POST' && String(url).includes('/studio') ?
+  new Promise(done=>{window.refuse=()=>done(Response.json({reason:'The request changed.'},{status:400}));}) : read(url,options);
+"""}, browser.session)
+        self.addCleanup(browser.command, "Page.removeScriptToEvaluateOnNewDocument", hook, browser.session)
+        for words, expected in (("Keep the delivery note.", "Keep the delivery note.\n\nSend this first."), ("", "Send this first.")):
+            with self.subTest(words=words), self.studio_review_server() as origin:
+                self.open_linked_card(origin)
+                self.studio_review_check(MESSAGE_BOX + r"""
+ box().value='Send this first.';
+ box().dispatchEvent(new Event('input',{bubbles:true}));
+ box().form.querySelector('[value=tell]').click();
+""")
+                browser.navigate("about:blank")
+                # The page follows the first send after the reload, and nate starts a new message.
+                self.open_linked_card(origin)
+                self.studio_review_check(UPLOAD_STARTS.replace("'Keep the delivery note.'", json.dumps(words)) + CARD_LEAVES + r"""
+ const unsettled=()=>Object.keys(localStorage).some(key=>key.startsWith('console-save:'));
+ check(unsettled(),'The first send is not open after the reload.');
+ refuse();
+ for(const end=performance.now()+4500;unsettled() && performance.now()<end;) await paint();
+ check(!unsettled(),'The page does not read the refusal.');
+ await paint();
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+""" + NEXT_CARD_OPENS + r"""
+ check(box().value===WORDS+'\nImage: /pictures/0123456789abcdef0123.png\n',
+  'The next card does not have only the words and the picture. It has '+JSON.stringify(box().value)+'.');
+""".replace('WORDS', json.dumps(expected)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_picture_goes_with_the_words_of_a_question_that_leaves(self) -> None:
+        item = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(QUESTION_BOX + NEXT_TRY_WAITS + UPLOAD_STARTS + "document.querySelector('#list-search').focus();")
+            self.withdraw_question(item)
+            self.studio_review_check(QUESTION_LEAVES + r"""
+ const tile=()=>message().form.querySelector('[data-upload]'),line=()=>message().form.querySelector('.paste-image-status');
+ check(tile(),'The item message does not have the picture of the question. It has '+JSON.stringify(message().value)+'.');
+ if(!tile()) return failures;
+ await until(()=>uploadCount===2,limit(()=>'The item message does not upload the picture.'));
+ const marked=pictureIsMarked(tile());
+ failPicture(503);
+ await marked;
+ check(line().checkVisibility() && line().textContent==='The picture is not saved yet. The page tries again.',
+  'The item message does not say that the picture is not saved. It says '+line().textContent);
+ nextTry();
+ await new Promise(done=>setTimeout(done));
+ await savePicture();
+ check(message().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n' && !tile(),
+  'The item message does not have the words and the picture one time. It has '+JSON.stringify(message().value)+'.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_question_draft_keeps_its_words_and_its_item_without_a_card(self) -> None:
+        item = self.studio_team_question()
+        browser = self.chrome()
+        # The test ends each send with refuse(). It ends each read of the question card with loadQuestion() after holdQuestion=true.
+        hook = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
+ const read=window.fetch;
+ window.fetch=async(url,options)=>{
+  if(!String(url).includes(STUDIO)) return read(url,options);
+  if(options?.method==='POST')
+   return new Promise(done=>{window.refuse=()=>done(Response.json({reason:'The request changed.'},{status:400}));});
+  if(window.holdQuestion) await new Promise(done=>{window.loadQuestion=done;});
+  return read(url,options);
+ };
+""".replace("STUDIO", json.dumps(list_page.STUDIO_CARD_PATH))}, browser.session)
+        self.addCleanup(browser.command, "Page.removeScriptToEvaluateOnNewDocument", hook, browser.session)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(QUESTION_BOX + r"""
+ box().value='Send this first.';
+ box().dispatchEvent(new Event('input',{bubbles:true}));
+ box().form.querySelector('[value=answer]').click();
+""")
+            browser.navigate("about:blank")
+            # The page follows the first send after the reload, and nate starts a new answer.
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(QUESTION_BOX + UPLOAD_STARTS + """
+ window.holdQuestion=true;
+ document.querySelector('#list-search').focus();
+""")
+            _ = the_list.update(MORTY.id, item.id, {"next_step": "Read the new step."}, source="morty")
+            self.studio_review_check(r"""
+ window.postMessage('console-shown',location.origin);
+ await until(()=>window.loadQuestion && !box(),limit(()=>'The new card does not wait for the question.'));
+ const unsettled=()=>Object.keys(localStorage).some(key=>key.startsWith('console-save:'));
+ check(unsettled(),'The first send is not open after the reload.');
+ refuse();
+ for(const end=performance.now()+4500;unsettled() && performance.now()<end;) await paint();
+ check(!unsettled(),'The page does not read the refusal.');
+ await paint();
+ await savePicture();
+ window.holdQuestion=false;
+ loadQuestion();
+ await until(box,limit(()=>'The new question card does not load.'));
+ window.answer='Keep the delivery note.\n\nSend this first.\nImage: /pictures/0123456789abcdef0123.png\n';
+ check(box().value===answer,'The new question card lost words or the picture. It has '+JSON.stringify(box().value)+'.');
+ document.querySelector('#list-search').focus();
+""")
+            self.withdraw_question(item)
+            self.studio_review_check(QUESTION_LEAVES + r"""
+ check(message().value===answer,'The item message does not have the draft of the question. It has '+JSON.stringify(message().value)+'.');
+""")
+
+    def withdraw_question(self, item: list_records.ListItem) -> None:
+        _ = the_list.close(MORTY.id, item.id, "Withdraw the question.", source=DWIGHT.name,
+                           assigned_to=the_list.ListCloseCaller(DWIGHT, True))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_next_try_starts_when_the_later_picker_opens_again(self) -> None:
+        _ = self.item_with_a_linked_card()
+        with self.studio_review_server() as origin:
+            self.open_table_row(origin)
+            self.studio_review_check(NEXT_TRY_WAITS + r"""
+ const form=card().querySelector('[data-feedback-form]'),toggle=form.querySelector('[data-later-toggle]');
+ window.box=()=>form.querySelector('[data-schedule-words]');
+ const openPicker=()=>{
+  toggle.click();
+  if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
+ };
+ openPicker();
+""" + UPLOAD_STARTS + r"""
+ const marked=pictureIsMarked(form.querySelector('[data-upload]'));
+ toggle.click();
+ await until(()=>!box(),limit(()=>'The picker does not close.'));
+ failPicture(503);
+ await marked;
+ nextTry();
+ await new Promise(done=>setTimeout(done));
+ check(uploadCount===1,'The page sent the picture again without a box.');
+ openPicker();
+ await until(box,limit(()=>'The picker does not open again.'));
+ await new Promise(done=>setTimeout(done));
+ check(uploadCount===2,'The next try does not start when the picker opens again. The page sent the picture '+uploadCount+' times.');
+ if(uploadCount!==2) return failures;
+ await savePicture();
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n',
+  'The instruction does not have the picture. It has '+JSON.stringify(box().value)+'.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_card_that_closes_during_schedule_keeps_the_picture(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        item = self.item_with_a_linked_card()
+        with self.studio_review_server() as origin:
+            self.open_table_row(origin)
+            self.studio_review_check(UPLOAD_STARTS + r"""
+ const form=box().form,request=window.fetch;
+ const held=new Promise(resolve=>{window.answerSchedule=resolve;});
+ window.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(options?.method==='POST' && url===location.pathname){window.scheduleIsSaved=true;await held;}
+  return response;
+ };
+ const edit=(field,value)=>{field.value=value;field.dispatchEvent(new Event('input',{bubbles:true}));};
+ form.querySelector('[data-later-toggle]').click();
+ if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
+ edit(form.elements.until,'2030-11-30T09:00');
+ edit(form.querySelector('[data-schedule-words]'),'Check tomorrow.');
+ form.querySelector('[value=park]').click();
+""")
+            self.studio_wait("window.scheduleIsSaved")
+            self.studio_review_check(r"""
+ if(recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
+ await until(()=>!recordIsOpen(row(1)),limit(()=>'The card does not close.'));
+ answerSchedule();
+""")
+            self.studio_wait("!document.sendActive()")
+            self.studio_review_check("await savePicture();")
+            _ = the_list.update(MORTY.id, item.id, {"title": "Check the new window"}, source="morty")
+            self.studio_review_check(r"""
+ const left=row(1),title=()=>row(1)?.querySelector('[data-label="Item"] strong').textContent;
+ window.postMessage('console-shown',location.origin);
+ await until(()=>title()==='Check the new window' && row(1)!==left,limit(()=>'The row does not change. Its title is '+title()+'.'));
+""" + NEXT_CARD_OPENS + r"""
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n',
+  'The card lost the picture after Schedule. It has '+JSON.stringify(box().value)+'.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_start_now_and_unpark_end_the_picture_of_the_instruction(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the window")
+        run = list_records.ScheduledRun(NOW + timedelta(days=7), "Check the build.")
+        # The item keeps its instruction until the work starts. Unpark removes the schedule.
+        for action, schedule in (("start-now", replace(run, start=NOW)), ("unpark", list_records.NoSchedule.UNSET)):
+            _ = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.SCHEDULED, "schedule": run}, source="nate")
+            with (self.subTest(action=action), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  self.studio_review_server() as origin):
+                self.open_table_row(origin)
+                self.studio_review_check(INSTRUCTION_BOX + PICKER_OPENS + UPLOAD_STARTS + r"""
+ card().querySelector('[value=ACTION]').click();
+ await until(()=>document.sendActive(),limit(()=>'The save does not start.'));
+""".replace("ACTION", action))
+                self.studio_wait("!document.sendActive()")
+                self.assertEqual(list_records.load(MORTY.id, item.id).schedule, schedule)
+                self.studio_review_check(r"""
+ await savePicture();
+ if(!recordIsOpen(row(1))) await openRow(row(1));
+""" + PICKER_OPENS + r"""
+ check(box().value===WORDS,'The old instruction came back as a draft. The box has '+JSON.stringify(box().value)+'.');
+""".replace("WORDS", json.dumps(schedule.words if isinstance(schedule, list_records.ScheduledRun) else "")))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_upload_that_ends_during_the_undo_time_leaves_no_draft(self) -> None:
+        # The test ends the Undo time.
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nundo_seconds.remove=60\npage_refresh_seconds=300\n")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the window")
+        run = list_records.ScheduledRun(NOW + timedelta(days=7), "Check the build.")
+        for action, saved in (("start-now", run.words), ("unpark", ""), ("remove", "")):
+            _ = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.SCHEDULED, "schedule": run}, source="nate")
+            instruction = action != "remove"
+            with (self.subTest(action=action), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  self.studio_review_server() as origin):
+                self.open_table_row(origin)
+                self.studio_review_check((INSTRUCTION_BOX + PICKER_OPENS if instruction else "") + UPLOAD_STARTS + r"""
+ window.pressed=box();
+ const undoTime=()=>document.querySelector('[data-send-undo]')?.getAnimations()[0],request=window.fetch;
+ let hold;
+ window.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(response.status===202) ({hold}=await response.clone().json());
+  return response;
+ };
+ card().querySelector('[data-feedback-form] [value=ACTION]').click();
+ await until(undoTime,limit(()=>'The page does not show Undo.'));
+ await savePicture();
+ undoTime().finish();
+ check((await request('/send-hold/'+hold+'/send',{method:'POST'})).ok,'The server did not end the Undo time.');
+""".replace("ACTION", action))
+                self.studio_wait("!document.sendActive()")
+                self.studio_review_check((r"""
+ if(!recordIsOpen(row(1))) await openRow(row(1));
+""" + PICKER_OPENS if instruction else " const box=()=>pressed;") + r"""
+ check(box().value===SAVED,'The upload in the Undo time left a draft. The box has '+JSON.stringify(box().value)+'.');
+""".replace("SAVED", json.dumps(saved)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_undo_returns_the_words_and_the_picture(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nundo_seconds.remove=60\npage_refresh_seconds=300\n")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the window")
+        run = list_records.ScheduledRun(NOW + timedelta(days=7), "Check the build.")
+        _ = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.SCHEDULED, "schedule": run}, source="nate")
+        for action in ("start-now", "unpark", "remove"):
+            instruction = action != "remove"
+            with self.subTest(action=action), self.studio_review_server() as origin:
+                self.open_table_row(origin)
+                self.studio_review_check((INSTRUCTION_BOX + PICKER_OPENS if instruction else "") + UPLOAD_STARTS + r"""
+ const undoButton=()=>document.querySelector('[data-send-undo] button');
+ card().querySelector('[data-feedback-form] [value=ACTION]').click();
+ await until(undoButton,limit(()=>'The page does not show Undo.'));
+ check(uploadSignal.aborted,'The press did not take the picture. The upload continues during the Undo time.');
+ undoButton().click();
+""".replace("ACTION", action))
+                self.studio_wait("!document.sendActive()")
+                self.studio_review_check(r"""
+ if(!recordIsOpen(row(1))) await openRow(row(1));
+""" + (PICKER_OPENS if instruction else "") + r"""
+ await until(()=>uploadCount===2,limit(()=>'Undo did not return the picture. The page sent it '+uploadCount+' times.'));
+ await savePicture();
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n',
+  'Undo did not return the words and the picture. The box has '+JSON.stringify(box().value)+'.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_close_item_sends_the_picture_that_uploads(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nundo_seconds.remove=0\npage_refresh_seconds=300\n")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the window")
+        _ = the_list.update(MORTY.id, self.add("Check the linked card").id, {"related_to": (item.number,)}, source="morty")
+        run = list_records.ScheduledRun(NOW + timedelta(days=7), "Check the build.")
+        series = list_records.ScheduledSeries(run, repeat_rule.parse("FREQ=DAILY;COUNT=3"), 730)
+        cases: tuple[tuple[str, Callable[[str], None], the_list.ItemChanges], ...] = (
+            ("dialog", self.open_linked_card, {}), ("card", self.open_table_row, {}),
+            ("repeat", self.open_table_row, {"state": list_records.ItemState.SCHEDULED, "schedule": series}))
+        for case, open_card, changes in cases:
+            _ = the_list.reopen(MORTY.id, item.id, source="nate")
+            if changes:
+                _ = the_list.update(MORTY.id, item.id, changes, source="nate")
+            before = the_list.feedback_requests(list_records.load(MORTY.id, item.id))
+            with (self.subTest(case=case), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  self.studio_review_server() as origin):
+                open_card(origin)
+                self.studio_review_check(UPLOAD_STARTS.replace("['picture']", f"[Uint8Array.from(atob('{PNG}'),c=>c.charCodeAt(0))]") + r"""
+ window.pressed=box();
+ const request=window.fetch;
+ window.pictureSaves=0;
+ window.fetch=async(url,options)=>{
+  if(new URLSearchParams(options?.body).get('action')==='remove') window.sentPictures=new Headers(options.headers).get('X-Save-Pictures') ?? 'no';
+  const response=await request(url,options);
+  if(String(url).startsWith('/console/save-picture?')) window.pictureSaves++;
+  return response;
+ };
+ card().querySelector('[data-feedback-form] [value=remove]').click();
+ if(REPEATS) document.querySelector('.schedule-dialog[open] [data-done]').click();
+""".replace("REPEATS", json.dumps(case == "repeat")))
+                self.studio_wait("window.sentPictures")
+                self.studio_review_check(" check(sentPictures==='1','Close item sent '+sentPictures+' picture with the words.');")
+                self.studio_wait("pictureSaves && !document.sendActive()")
+                self.studio_review_check(r"""
+ await savePicture();
+ check(!pressed.value && pictureSaves===1,'Close item left a draft or repeated the picture. '+JSON.stringify([pressed.value,pictureSaves]));
+""")
+                saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))
+                words = [entry.words for request, entry in saved.items() if request not in before]
+                self.assertEqual(sum("Keep the delivery note." in entry for entry in words), 1, words)
+                picture, = (entry for entry in words if "Picture 1 (screen.png) " in entry)
+                self.assertEqual(Path(picture.split("(screen.png) ")[1]).read_bytes(), base64.b64decode(PNG))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_next_card_shows_that_a_picture_is_not_saved(self) -> None:
+        _ = self.item_with_a_linked_card()
+        for status, line in ((503, "The picture is not saved yet. The page tries again."),
+                             (400, "The picture is not saved. Send tries again.")):
+            with self.subTest(status=status), self.studio_review_server() as origin:
+                self.open_linked_card(origin)
+                self.studio_review_check(NEXT_TRY_WAITS + UPLOAD_STARTS + r"""
+ const marked=pictureIsMarked(card().querySelector('[data-upload]'));
+""" + CARD_LEAVES + r"""
+ failPicture(STATUS);
+ await marked;
+ if(STATUS===503) nextTry();
+ await new Promise(done=>setTimeout(done));
+ check(uploadCount===1,'The page sent the picture again without a card.');
+""".replace("STATUS", str(status)) + NEXT_CARD_OPENS + r"""
+ const tile=()=>card().querySelector('[data-upload]'),line=()=>card().querySelector('.paste-image-status');
+ check(tile()?.dataset.reason===LINE,'The next card does not mark the picture. It shows '+tile()?.dataset.reason+'.');
+ check(line()?.checkVisibility() && line().textContent===LINE,'The next card does not say that the picture is not saved. It says '+line()?.textContent);
+ check(box().value==='Keep the delivery note.','The next card changed the words. It has '+JSON.stringify(box().value)+'.');
+ if(STATUS===400){
+  tile().querySelector('button').click();
+ }else{
+  check(uploadCount===2,'The next card does not start the next try. The page sent the picture '+uploadCount+' times.');
+  savePicture();
+  await until(()=>card().querySelector('[data-paste-image-name]'),limit(()=>'The next try did not save the picture.'));
+ }
+ check(!tile() && !line().textContent,'The line about the picture stays. It says '+line().textContent);
+""".replace("STATUS", str(status)).replace("LINE", json.dumps(line)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_late_answer_does_not_put_a_stopped_picture_back(self) -> None:
+        _ = self.item_with_a_linked_card()
+        for stop, act, words in (
+                ("delete", "card().querySelector('[data-upload=pending] button').click();", "Keep the delivery note."),
+                ("clear", "box().value='';box().dispatchEvent(new Event('input',{bubbles:true}));", ""),
+                ("send", "card().querySelector('[data-feedback-form] [value=tell]').click();", "")):
+            with (self.subTest(stop=stop), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  self.studio_review_server() as origin):
+                self.open_linked_card(origin)
+                # The picture is in its second card when it stops.
+                self.studio_review_check(UPLOAD_STARTS + CARD_LEAVES + NEXT_CARD_OPENS + r"""
+ check(card().querySelector('[data-upload=pending]') && !uploadSignal.aborted,'The next card does not have the upload.');
+""" + act + r"""
+ await until(()=>uploadSignal.aborted && box()?.value===WORDS,limit(()=>'The upload does not stop. The card has '+JSON.stringify(box()?.value)+'.'));
+ await savePicture();
+ check(box()?.value===WORDS && !card().querySelector('[data-upload],[data-paste-image-name]'),
+  'The late answer put the picture back. The card has '+JSON.stringify(box()?.value)+'.');
+""".replace("WORDS", json.dumps(words)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_late_answer_does_not_put_a_picture_back_after_a_reload(self) -> None:
+        _ = self.item_with_a_linked_card()
+        started, answer, ended = threading.Event(), threading.Event(), threading.Event()
+
+        def save(_media_type: str, _data: str) -> Path:
+            started.set()
+            _ = answer.wait(TEST_HANG_GUARD_SECS)
+            ended.set()
+            return Path("/pictures/0123456789abcdef0123.png")
+
+        with patch.object(review_submissions, "save_pasted_image", side_effect=save), self.studio_review_server() as origin:
+            self.addCleanup(answer.set)
+            self.open_table_row(origin)
+            self.studio_review_check(UPLOAD_STARTS.replace("window.fetch=(path", "window.heldFetch=(path")
+                                     .replace(" await until(()=>window.savePicture", " return failures;\n await until(()=>window.savePicture"))
+            self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+            self.reload_studio()
+            self.studio_review_check(FIELD_IN_USE + "release();" + MESSAGE_BOX
+                                     + "if(!recordIsOpen(row(1))) await openRow(row(1));await until(box);")
+            answer.set()
+            self.assertTrue(ended.wait(TEST_HANG_GUARD_SECS))
+            # This answer comes after the held answer.
+            self.studio_review_check(r"""
+ await (await fetch(location.pathname,{cache:'no-store'})).text();
+ check(box().value==='Keep the delivery note.' && !card().querySelector('[data-upload],[data-paste-image-name]'),
+  'The card shows a picture after the reload. It has '+JSON.stringify(box().value)+'.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_open_card_keeps_an_upload_when_nate_answers_a_question(self) -> None:
+        item = self.item_with_a_linked_card()
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, 'Which width?', waits=False, request='width')
+        with self.studio_review_server() as origin:
+            self.open_table_row(origin)
+            self.studio_review_check(UPLOAD_STARTS)
+            step = 'The step after the question.'
+            _ = the_list.update(MORTY.id, item.id, {'next_step': step}, source='morty')
+            self.studio_review_check(r"""
+ const reply=card().querySelector('[data-agent-reply] textarea');
+ reply.value='The wide one.';
+ reply.dispatchEvent(new Event('input',{bubbles:true}));
+ card().querySelector('[data-agent-reply] [value="answer-question"]').click();
+ box().focus();
+ box().setSelectionRange(4,4);
+""" + UPLOAD_STAYS.replace('NEW_CONTENT', json.dumps(step)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_new_sequence_section_takes_the_words_of_the_add_box(self) -> None:
