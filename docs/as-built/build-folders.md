@@ -518,7 +518,7 @@ These checks run when the sweep lists the output and again before the removal, u
 1. The use mark `.lint-sweep-used` is a regular file and is older than the cutoff. No other time counts. In remove mode, the sweep first gives a mark to each output that has none (`first_marks`), with the time of its last build record. The sweep can miss a build without a record. The loss is that one build output.
 2. No `<name>.keep` file is beside the output.
 3. Each top name is a name that a build tool here makes: the names of `cargo_output.CARGO_TARGET_DIRS`, `CARGO_TARGET_FILES` and `CARGO_PROFILES`, `test-runs`, a folder with a `.cargo-lock` file, or a target triple. A folder is a target triple only when it has a Cargo profile folder and all its own top names are known. In a target triple, a folder with a Cargo lock or `.fingerprint` is also a profile folder. An output with another name stays, and the sweep puts it on the manual list.
-4. No program that builds (`cargo`, `rustc`, `rustdoc`, `clippy-driver`, `verify.sh`, `cargo-nextest`, `mend`) works in the worktree. If the process table is unreadable, all outputs stay. The check does not see a program of another user, or a sandbox that has another path for the worktree. A shell or an agent session in the worktree does not keep the output.
+4. No program that builds (`cargo`, `rustc`, `rustdoc`, `clippy-driver`, `verify.sh`, `cargo-nextest`, `mend`) works in the worktree. If the process table is unreadable, all outputs of worktrees stay. The check does not see a program of another user, or a sandbox that has another path for the worktree. A shell or an agent session in the worktree does not keep the output.
 5. The checks of each whole build folder pass: no lease, Cargo lock, rustdoc lock, build hold, waiting or running step, or process uses the output. If the queue view is absent, unreadable or old, the output stays. The output has no mount, no Git metadata and no bare Git repository.
 
 The sweep assesses these outputs last, in the time that the approved kinds leave (`sweep.sweep_idle_outputs`). It takes them in a random order and removes each one before it assesses the next one.
@@ -572,7 +572,7 @@ The CI runner caches `<build root>/hana/ci/<N>` are such outputs: the runner use
 A held publication name or a `PermissionError` holds for each part of the output (`sweep.ends_output`).
 The first one ends the removal of the output, and the line ends with `stopped at row k of N: <cause>`.
 No line is printed for each row, and the output gets one failure notice.
-The parts step runs after whole outputs, finished worktrees, ended sessions and idle copies, because its backlog has no fixed end. Only the unused outputs of open worktrees come after it.
+The parts step runs after whole outputs, finished worktrees, ended sessions and idle copies, because its backlog has no fixed end. Only the unused outputs of open worktrees and of Verify come after it.
 SIGTERM (`sweep.stop_on_signal`) asks the sweep to stop. The part in work finishes and gets its build-log record.
 No further row, worktree or copy starts. The sweep prints `stopped by a signal after N outputs`, publishes the list and its notices, and returns.
 The sweep prints each line when it is made, so the journal time of each line is its real time.
@@ -595,7 +595,7 @@ An unused Verify output has the same rule, reason, kind, approval and proof reco
 
 - The form is `<build root>/<repo>/.verify/w-<hash>` (`removal_guard.Form.VERIFY`). The hash has exactly 64 lower case hex digits.
 - `<repo>` is an approved repository or `verify`, the name that Verify uses without a Git origin name. No other form accepts `verify`.
-- `removal.path_templates.natedev` in `config/build_folders.conf` must name the form. Without that entry, the folder stays on the manual list.
+- `removal.path_templates.natedev` in `config/build_folders.conf` must name the form. Without that entry, or when the repository is not approved, the folder stays and goes on the manual list.
 - The output records no checkout. Thus the rule does not look for an open worktree or for a program that builds in one. The owner check and the other checks apply.
 - The sweep gives the output no first mark, so an output without a mark stays.
 - A folder stays while the process that its lease names is alive, or when the sweep cannot read that owner (`finished_output.verify_owner_use`). The sweep checks this under the folder lock, before it lists the folder and before it removes the folder. A folder with no lease file has no owner check.
@@ -605,7 +605,7 @@ An unused Verify output has the same rule, reason, kind, approval and proof reco
 - The empty `.verify` folder stays.
 - On the Mac, a Verify output is one of the repository build outputs of the Mac sweep, of the kind `mac`.
 - `VerifyOutputProofTests` proves in bubblewrap the age, the use mark, the owner, the approval, the proof record, the removal of the side files, and that no part goes. `IdleOutputProofTests` proves the completion of a stopped removal.
-- `FinishedFolderTests` proves the config entry, the reason of the row, and the checks under the folder lock.
+- `FinishedFolderTests` proves the config entry, the approved repository, the reason of the row, and the checks under the folder lock.
 
 A kind 3 row removes only when its proof record `old-unit-removal-proof.json` exists (`target_leftovers.OLD_UNIT_RULE`, the session proof idiom below).
 Until then the line of the output ends with `kept n: kind 3 rows wait for the old-unit proof record`.

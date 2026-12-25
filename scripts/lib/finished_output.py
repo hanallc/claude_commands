@@ -1862,20 +1862,27 @@ class UnusedOutputAssessment:
                     path, guard, uses, platform=sys.platform, process_paths_checked=True,
                     check_hold=whole_folder_build_held, read_queued=lambda: self.queued))
 
-        # Without its entry in removal.path_templates, the guard refuses each Verify output.
-        unguarded = (build_folder_lock.names_verify_output(path.relative_to(self.root).parts)
-                     and removal_guard.Form.VERIFY not in self.guard.forms)
-        if unguarded:
-            print(f"kept {str(path)!r}: removal.path_templates does not name the Verify form")
-        elif keep := unused_output_first_keep(path, self.root, self.cutoff, self.programs):
+        parts = path.relative_to(self.root).parts
+        if build_folder_lock.names_verify_output(parts):
+            try:
+                _ = self.guard.matching_form(parts)
+            except removal_guard.Refused as error:
+                # The config does not name the form, or the repository is not approved. A person decides.
+                print(f"kept {str(path)!r}: {removal_guard.single_line(error)}")
+                self.list_for_person(path, plan)
+                return
+        if keep := unused_output_first_keep(path, self.root, self.cutoff, self.programs):
             print(f"kept {str(path)!r}: {keep}")
         else:
             assess_whole_folder(self.guard, path, plan, IDLE_WORKTREE_OUTPUT_REASON, self.runner_uses,
                                 check_use=check, on_failure=on_failure)
-        if unguarded or _person_must_judge(path):
-            print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
-            if isinstance(plan, removal_guard.RemovalList):
-                _ = plan.add_manual(removal_guard.Tool.BUILD, path, self.root, 0, "expired build folder")
+        if _person_must_judge(path):
+            self.list_for_person(path, plan)
+
+    def list_for_person(self, path: Path, plan: removal_guard.RemovalList | removal_guard.ListMode) -> None:
+        print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
+        if isinstance(plan, removal_guard.RemovalList):
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, self.root, 0, "expired build folder")
 
 
 def _numbered_copy_directories() -> checkout_safety.ProcessDirectoriesRead | checkout_safety.ProcessDirectoriesUnreadable:
@@ -1921,7 +1928,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                            remove_copies: bool = False) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output.
 
-    The result names the unused outputs of open worktrees. UnusedOutputAssessment assesses them later.
+    The result names the unused outputs of open worktrees and of Verify. UnusedOutputAssessment assesses them later.
 
     A numbered copy that fails a check gets a "kept" line. With remove_copies, a copy that passes is listed for
     removal only; it gets no manual row.

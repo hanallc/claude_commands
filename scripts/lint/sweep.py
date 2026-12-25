@@ -7232,7 +7232,7 @@ def save_judged_outputs(judged: JudgedOutputs, outputs: Collection[Path] | None)
 def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
                        plan: removal_guard.RemovalList | removal_guard.ListMode, cutoff: float, notices: SweepNotices, *,
                        removing: bool) -> int:
-    """Judge and list the unused outputs of open worktrees; with removing, remove each one before the next one.
+    """Judge and list the unused outputs of open worktrees and of Verify; with removing, remove each one before the next one.
 
     The order is random, so a slow output cannot stop each sweep before the same outputs.
     """
@@ -7243,7 +7243,7 @@ def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
         guard = removal_guard.read()
     except removal_guard.Refused as error:
         detail = removal_guard.single_line(error)
-        print(f"kept {len(waiting)} unused outputs of open worktrees: {detail}")
+        print(f"kept {len(waiting)} unused outputs: {detail}")
         for path in waiting:
             notices.record_failure(path, finished_output.SweepFailure(
                 finished_output.SweepFailureKind.GUARD_REFUSAL, detail))
@@ -7264,7 +7264,7 @@ def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
                 listing, hashlib.sha256(listing.read_bytes()).hexdigest(), frozenset((path,)), guard,
                 removal_guard.print_row, stop_requested=stop_requested)
     if waiting:
-        print(f"unused outputs of open worktrees: the sweep stopped, {len(waiting)} of "
+        print(f"unused outputs: the sweep stopped, {len(waiting)} of "
               + f"{len(finished.idle_worktree_outputs)} not assessed")
     return status
 
@@ -7329,7 +7329,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     # The published list is the record of each removal, and it exists before the first removal.
     # Whole outputs go first, then finished worktrees, sessions and copies. The parts go after them, because their
     # backlog has no fixed end: each kept output is judged, listed and cleared before the next one (List 2901).
-    # The unused outputs of open worktrees use only the time that is left after the other kinds (List 6356).
+    # The unused outputs of open worktrees and of Verify use only the time left after the other kinds (List 6356).
     scans = PROFILE_USES.set({})
     walks = target_leftovers.WALKS.set({})
     try:

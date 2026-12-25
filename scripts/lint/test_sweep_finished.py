@@ -1053,8 +1053,10 @@ class FinishedFolderTests(unittest.TestCase):
               mock.patch.object(finished_output, "form_folder_use", return_value=""),
               redirect_stdout(io.StringIO())):
             cutoff = time.time() - 86400
+            notices = sweep.SweepNotices()
             found = finished_output.finished_build_folders(self.build, plan, cutoff)
-            self.assertEqual(sweep.sweep_idle_outputs(found, plan, cutoff, sweep.SweepNotices(), removing=False), 0)
+            self.assertEqual(sweep.sweep_idle_outputs(found, plan, cutoff, notices, removing=False), 0)
+        self.assertEqual(notices.failures, {}, "a kept Verify output sends no failure notice")
         return guard, plan, found
 
     def test_a_verify_output_stays_at_assessment_while_its_owner_is_not_ended(self) -> None:
@@ -1114,15 +1116,21 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertEqual(plan.rows, {})
         self.assertTrue(path.is_dir())
 
-    def test_a_verify_output_gets_only_a_manual_row_without_its_config_entry(self) -> None:
+    def test_a_verify_output_gets_only_a_manual_row_without_its_config_entry_or_an_approved_repository(self) -> None:
         path = self.verify_output()
-        _, plan, found = self.assess_verify_output(removal_guard.Form.SHORT)
-        self.assertEqual(found.kept_outputs, (), "no parts rule applies to a Verify output")
-        self.assertEqual(list(plan.rows), [path])
-        row = plan.rows[path]
-        # A row with no fingerprint is for review only.
-        self.assertEqual((row.reason, row.fingerprint), ("expired build folder", ""))
-        self.assertTrue(path.is_dir())
+        unapproved = self.build / "unapproved" / path.relative_to(self.build / path.parts[-3])
+        for name, folder, form in (("config entry", path, removal_guard.Form.SHORT),
+                                   ("repository", unapproved, removal_guard.Form.VERIFY)):
+            with self.subTest(name=name):
+                if folder != path:
+                    _ = path.parents[1].rename(folder.parents[1])
+                _, plan, found = self.assess_verify_output(form)
+                self.assertEqual(found.kept_outputs, (), "no parts rule applies to a Verify output")
+                self.assertEqual(list(plan.rows), [folder])
+                row = plan.rows[folder]
+                # A row with no fingerprint is for review only.
+                self.assertEqual((row.reason, row.fingerprint), ("expired build folder", ""))
+                self.assertTrue(folder.is_dir())
 
     def test_the_unused_output_rule_needs_no_worktree_for_an_exact_verify_output(self) -> None:
         refused = build_folders.NoUnusedOutputForm.REFUSED
