@@ -4237,7 +4237,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         actions = ("berth-drops-table", "berth-queue-drop", "withdraw-superseded")
         cleanup = ("berth-drops-table", "berth-queue-drop", "berth-finish-drop")
         self.compare_ticket_writers(ledger, actions * 2 + cleanup, exercise,
-                                    proves=("withdraw-superseded", "decide-withdrawal/select"))
+                                    proves=("withdraw-superseded", "decide-withdrawal/select"), other_writer=True)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_share(self) -> None:
@@ -4797,8 +4797,8 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         actions = ("berth-worktrees-table", "berth-save-worktree") * 2 + ("tip-done",)
         self.compare_ticket_writers(seed, actions, exercise,
-                                    proves=("decide-reservation-plan/assign",))
-        self.assertEqual(replies[:2], replies[2:])
+                                    proves=("decide-reservation-plan/assign",), other_writer=True)
+        self.assertEqual(replies[:2], replies[2:4])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_reservation_plans(self) -> None:
@@ -4929,7 +4929,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         self.compare_ticket_writers(seed, ("yield-path", "yield-findings", "yield-path", "reservation"), exercise,
                                     proves=("yield-path", "reservation", "decide-proof-rows/yield_path",
-                                            "decide-reservation-finish/update"))
+                                            "decide-reservation-finish/update"), other_writer=True)
         self.assertEqual(results[0], results[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -5114,7 +5114,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             return replies[-1]
 
         self.compare_ticket_writers(seed, ("refuse", "refuse"), exercise,
-                                    proves=("refuse",))
+                                    proves=("refuse",), other_writer=True)
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")

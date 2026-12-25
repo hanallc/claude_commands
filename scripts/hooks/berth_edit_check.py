@@ -6,10 +6,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from scripts.agents import remote
 from scripts.berth import work_name
+from scripts.berth.holders import DefaultOrder, default_order_notice, default_orders
 from scripts.direct import phase_reservation
-from scripts.lib import berth_board, copy_record, session_folder, unit_runs
+from scripts.lib import berth_board, session_folder, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.production import staff
 from scripts.production.development_roles import base_kind
@@ -30,26 +30,6 @@ class Overlap:
     paths: tuple[str, ...]
     holders: str
     unclaimed: Unclaimed = Unclaimed()
-
-
-def holder_name(entry: berth_board.Reservation) -> str:
-    """Name the unit that holds the reservation, with its branch and its reservation id."""
-    root = entry.holder_worktree_root
-    unit = ""
-    try:
-        row = staff.local_snapshot().by_worktree(remote.local_machine(), root)
-        unit = row.name if row is not None else ""
-    except (OSError, ValueError):
-        pass
-    if not unit:
-        # A worktree of the model is at <worktree root>/<repo>/<unit>/<short name>.
-        try:
-            parts = root.relative_to(copy_record.worktree_root()).parts
-        except (OSError, ValueError):
-            parts = ()
-        unit = parts[1] if len(parts) == 3 else ""
-    facts = f"branch {entry.holder_branch.removeprefix('refs/heads/')}, reservation {entry.reservation_id}"
-    return f"unit {unit} ({facts})" if unit else f"{root} ({facts})"
 
 
 def _overlap(root: Path, scopes: list[str], holders: str) -> Overlap:
@@ -75,6 +55,14 @@ class EditCheck:
     ledger_unread: bool = False
     native_claude: bool = False
     overlaps: tuple[Overlap, ...] = ()
+    # A refusal has these in its reason.
+    default_orders: tuple[DefaultOrder, ...] = ()
+
+
+def _refused(reason: str, orders: list[DefaultOrder]) -> EditCheck:
+    """Refuse the edit. cargo-berth names a recorded order one time, so the reason keeps it."""
+    recorded = default_order_notice(orders, "")
+    return EditCheck(f"{reason.rstrip('.')}. {recorded}" if recorded else reason)
 
 
 def _seat_session_dir(session_id: str) -> Path | None:
@@ -165,7 +153,9 @@ def _verify_without_claim(root: Path, session_dir: Path, session_id: str, phase:
 
 def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id: str,
                     phases: list[phase_reservation.OpenPhase], owner: staff.StaffRow | None, *,
-                    claude: bool, bound: bool, asked: set[str] | None, may_order: bool) -> EditCheck:
+                    claude: bool, bound: bool, asked: set[str] | None, may_order: bool,
+                    orders: list[DefaultOrder]) -> EditCheck:
+    """Check the paths of one checkout. Add each order that nobody asked for to `orders`."""
     enrolled = phase_reservation.enrolled_phases(phases, root, session_id)
     missing = phase_reservation.missing_record_phases(enrolled, scopes, root)
     if missing:
@@ -179,7 +169,7 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
     overlaps: list[Overlap] = []
     unit_owner = owner is not None and base_kind(owner.kind) == "unit"
 
-    def check_group(phase: phase_reservation.OpenPhase | None, paths: list[str]) -> phase_reservation.CheckAnswer:
+    def ask(phase: phase_reservation.OpenPhase | None, paths: list[str]) -> phase_reservation.CheckAnswer:
         if phase is not None:
             exact = claude or phase.phase.startswith(phase_reservation.EDIT_WORK_PREFIX)
             return phase_reservation.check_phase_edit(root, paths, session_id, phase, enrolled,
@@ -190,6 +180,11 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
             return phase_reservation.check_adhoc_edit(session_dir, root, paths, session_id, owner=owner,
                                                       may_order=may_order)
         return phase_reservation.check(root, paths, phase_reservation.phase_berth_session(session_dir, session_id))
+
+    def check_group(phase: phase_reservation.OpenPhase | None, paths: list[str]) -> phase_reservation.CheckAnswer:
+        answer = ask(phase, paths)
+        orders.extend(default_orders(root, paths, answered=answer.answered, after=answer.after))
+        return answer
 
     for phase, phase_scopes in groups:
         if asked is not None:
@@ -227,6 +222,7 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
     get the refusals that need no claim. Without `may_order`, an overlap with another holder is no refusal:
     the claim records nothing, and `overlaps` names its paths, relative to their checkout. The free paths of the same
     group get one more check, which claims them. When it is not clear, the overlap names them too.
+    When a check or a claim records an order that nobody asked for, `default_orders` or the refusal names it.
     """
     bound = os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1"
     director = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
@@ -266,6 +262,7 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
         return EditCheck(native_claude=claude)
 
     exact_claude = claude and not bound
+    orders: list[DefaultOrder] = []
     try:
         edits = _edits(Path(cwd), paths, claude=exact_claude)
         if not edits:
@@ -282,11 +279,11 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
             answer = _check_checkout(root, scopes, session_dir, session_id, phases, owner,
                                      claude=exact_claude, bound=bound,
                                      asked=None if asked_edits is None else set(asked_edits.get(root, [])),
-                                     may_order=may_order)
+                                     may_order=may_order, orders=orders)
             if answer.reason:
-                return answer
+                return _refused(answer.reason, orders)
             ledger_unread |= answer.ledger_unread
             overlaps += answer.overlaps
-        return EditCheck(ledger_unread=ledger_unread, overlaps=overlaps)
+        return EditCheck(ledger_unread=ledger_unread, overlaps=overlaps, default_orders=tuple(orders))
     except (OSError, ValueError) as error:
-        return EditCheck(str(error))
+        return _refused(str(error), orders)

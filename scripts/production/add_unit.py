@@ -3535,7 +3535,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                     unit_account = account_for_launch(request, target_account, target_dir,
                                                       source_fallback=source_fallback, test_role=test_role)
                 problems = accounts.check(unit_account.label)
-                if problems and not (preview and unit_account in accounts.checked_named_accounts(allow_shared_repair=True)):
+                if problems and not (preview and unit_account in accounts.checked_named_accounts()):
                     raise Refusal(f"unit account {unit_account.label}: {problems[0]}; see Hana console, Accounts")
                 if preparation is not None:
                     login = accounts.claude_login(unit_account.dir)

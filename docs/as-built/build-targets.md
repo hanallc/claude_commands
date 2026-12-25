@@ -101,6 +101,7 @@ The assignment of the next request of that holder that the rule lets through tak
 Later steps of the same run keep the permission until the run ends.
 A step outside a run (for example `mac_queue_run.py --kind install`) binds the permission to its one runner process (pid and start time). A busy-Mac retry of that process keeps the pin. A new process of the same session finds no permission, and the permission ends when the runner ends.
 A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
+A step with the `macos` fact stays on the Mac when the permission is for a machine that is not a macOS target. The permission stays for the next run that fits.
 The queue does not pin a gate or a hand command to a machine that is off or has 0 lanes for it. The run goes where it goes with no permission, and the permission stays for the next run that fits (List 2754).
 When the machine closes while such a run waits with a pin, the queue removes the pin at the run's next request. The run keeps its place in the line, and it gets no pin again. When no other machine can take the run, it keeps the pin. A run that already has an assignment on the machine keeps it.
 A verify step keeps its pin, because `verify.sh` reads the same permission.
@@ -232,7 +233,7 @@ Without a matching row, `target_platform` returns no answer and status 1.
 - `--probe` adds a read-only `ssh true` check for each SSH target.
   It uses `offload.probe_reachability`.
 
-- `BUILD_TARGETS_POLL_S` and `BUILD_TARGETS_ESCALATE_S` replace the 15 s re-check interval and the 2 h escalation; `BUILD_TARGETS_NOW` replaces the clock. All three are test overrides.
+- `BUILD_TARGETS_POLL_S` and `BUILD_TARGETS_ESCALATE_S` replace the 15 s short wait time and the 2 h escalation; `BUILD_TARGETS_NOW` replaces the clock. All three are test overrides.
 
 ### Holds: `scripts/build_hold/build_hold.py`
 
@@ -382,7 +383,7 @@ It saves no pass because a saved pass describes this machine.
 - `route_test` runs after the per-call wait files and cleanup trap exist, and before the per-call `wait-local` and the cargo token. It reads the `eligible` table and records an excluded Mac at once (`BUILDLOG_MAC=declined`, and its reason in `BUILDLOG_MAC_REASON` and `BUILDLOG_LOCAL_REASON` unless a natedev pin was given), also when `offload.py` is never called. It then visits the eligible targets in config order:
   - natedev: `check_routing_hold` (`register-local`). Exit 0 sends the test to natedev. Exit 10 or 12 goes on to the next target, so a filtered test can still pass on the Mac when natedev's hold state cannot be read.
   - an `ssh` target: `try_mac_test <settings>` runs `offload.py run --settings <path>`. A pass or failure ends the call with the target's status. A pass on the Mac prints `verify.sh: PASS on the Mac (macOS), so nothing ran on natedev.` and records `passed_full` or `passed_filter` with `host=mac`. A temporary decline or a lost run keeps the target on the retry list. Permanent exclusions (`no_tests`, `off`, `repo`, `linux_only`, `local_flag`) stop retries for that target.
-- With a retry list and a held natedev, the call waits for either machine. Each pass checks the hold with `check_routing_hold` (`register-local`), waits through `local_release_wait.py` for up to `BUILD_TARGETS_POLL_S` (15 s), then checks each Mac retry. A hold release wakes the wait early. A free Mac is tried before the next hold check. Only `busy` and `blocked` are passed as `--last-decline`.
+- With a retry list and a held natedev, the call waits for either machine. Each pass checks the hold with `check_routing_hold` (`register-local`), waits in `wait_for_placement`, then checks each Mac retry. A hold release wakes the wait early. A free Mac is tried before the next hold check. Only `busy` and `blocked` are passed as `--last-decline`.
 - `remember_mac_retry` and `mac_retry_hook` apply one rule to routing and local waits. After `busy` or `blocked`, the next normal poll may try a free Mac. After any other temporary result, including `lost` or `runner`, the call waits 180 s from that attempt's end before another try. The deadline uses a monotonic clock and resets after each such result. One stderr line explains this delay per call. The deadline never delays a local step that can start.
 - Leaving for the Mac (`run_local_test`): `MAC_LEAVE_SETTINGS` keeps an eligible Mac after every temporary result. `LINT_QUEUE_LEAVE_HOOK` checks the retry deadline, then `mac_test.py free-now --settings <path>`. `build_hold_wait_local` passes the same command to `wait-local`. A hold that starts during the memory wait can still send the call to a free Mac. Status 75 means that the local step left its wait before starting, with no memory reservation. The call tries the Mac again. A pass or failure ends the call; another temporary result keeps the hook; a permanent exclusion removes it. `try_mac_test` restores the caller's signal traps.
 - The hold and routing messages repeat only when their text or decline reason changes. `verify.sh: running on natedev` marks local execution.
@@ -744,7 +745,16 @@ Explicit task copy removal rechecks the task under the removal lock. A hold on a
 
 ## Calibration / gotchas
 
-- Local wait poll: 15 s (`BUILD_TARGETS_POLL_S`), with release events waking it sooner. Escalation: 2 h (`BUILD_TARGETS_ESCALATE_S`). Session lookup: three tries (`LOOKUP_TRIES`), one second apart (`LOOKUP_RETRY_S`).
+- Placement wait of `verify.sh` (`wait_for_placement`): a shell loop looks one time each second and starts no Python program. These events wake it, and the run asks the queue again:
+  - The line of its own episode file differs from the line before the last ask. `build-memory-admission.md` lists the lines.
+  - The tree changed.
+  - The helper recorded a group signal that this run did not send again yet. A signal that the run ignores wakes it one time.
+  - A hold changed. The wait watches the holder directory and its files, not the release record: only the removal of a holder file ends a hold. `local_release_wait.py` runs one time at the start and one time for each change there, and decides if the change ends the wait.
+  - The wait time passed.
+- The wait time follows one rule. `waiting <kind>` means that the service changes the line when the kind of the wait changes, or when the run must ask. The run then waits half of `estimate_refresh_seconds` (300 s). That ask sends a new estimate time, so the estimate does not expire in the wait. With each other line, and with no line, the run asks again after `BUILD_TARGETS_POLL_S` (15 s).
+- These waits also keep the 15 s: a reply with a short passing reason (start spacing, ready), a token that the queue does not know yet, a leave hook, a Mac-only retry, an unsafe episode name, and macOS.
+- A new target in the configuration does not change the line. It enters for a waiting run at the next ask of that run, at most half of `estimate_refresh_seconds` later.
+- Local wait poll of the other waits: 15 s (`BUILD_TARGETS_POLL_S`), with release events waking it sooner. Escalation: 2 h (`BUILD_TARGETS_ESCALATE_S`). Session lookup: three tries (`LOOKUP_TRIES`), one second apart (`LOOKUP_RETRY_S`).
 - While a holder file exists, a local compiling step checks the hold before and after its memory gate. With an empty holder directory, the shell check answers without starting Python.
 - On a machine that never held, the holder directory is missing, so steps keep starting Python until the first hold creates it.
 - The launch hook always starts `check-local`; it has no shell shortcut.

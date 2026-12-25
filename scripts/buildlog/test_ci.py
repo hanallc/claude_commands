@@ -18,7 +18,7 @@ from unittest import mock
 
 from scripts.buildlog import ci, store
 from scripts.buildlog.test_index import point_root_at
-from scripts.lib import machines
+from scripts.lib import installed_tools, machines
 from scripts.message import send_budget
 from scripts.production import duty_alert, staff
 
@@ -26,6 +26,49 @@ from scripts.production import duty_alert, staff
 RUNNER_LOST = ("The self-hosted runner lost communication with the server. Verify the machine is running and has "
                + "a healthy network connection. Anything in your workflow that terminates the runner process, "
                + "starves it for CPU/Memory, or blocks its network access can cause this error.")
+
+
+class InstalledToolTests(unittest.TestCase):
+    """Run private programs that only a profile folder has, as in a system service."""
+
+    root: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # With GH_TOKEN set, gh_get writes no sign-in state.
+        self.enterContext(mock.patch.dict(os.environ, {"PATH": str(self.root / "path"), "GH_TOKEN": "fixture"}))
+        _ = self.enterContext(mock.patch.object(installed_tools, "profile_tool_paths", new=self.profile_places))
+
+    def profile_places(self, name: str) -> tuple[Path, ...]:
+        return (self.root / "profile" / name,)
+
+    def install(self, name: str, text: str) -> None:
+        [program] = self.profile_places(name)
+        program.parent.mkdir(exist_ok=True)
+        _ = program.write_text(f"#!/bin/sh\n{text}\n")
+        program.chmod(0o755)
+
+    def test_both_programs_are_found_when_path_leaves_them_out(self) -> None:
+        requests = self.root / "requests"
+        self.install("github-warm-status", "exit 0")
+        self.install("gh", f"echo \"$*\" >> '{requests}'\necho '{{}}'")
+        self.assertTrue(ci.warm())
+        self.assertEqual(ci.gh_get("rate_limit", {}), {})
+        ci.cancel_run("fixture/repo", 7)
+        self.assertEqual(requests.read_text().splitlines(),
+                         ["api -X GET rate_limit", "run cancel 7 --repo fixture/repo"])
+
+    def test_a_missing_program_and_a_cold_sign_in_have_different_causes(self) -> None:
+        with self.assertRaisesRegex(ci.GhError, "github-warm-status is not installed"):
+            ci.check_sign_in()
+        self.assertFalse(ci.warm())
+        self.install("github-warm-status", "exit 1")
+        with self.assertRaisesRegex(ci.GhError, "the GitHub sign-in is cold"):
+            ci.check_sign_in()
+        self.assertFalse(ci.warm())
+        with self.assertRaisesRegex(ci.GhError, "No such file or directory: 'gh'"):
+            _ = ci.gh_get("rate_limit", {})
 
 
 class CiPollTests(unittest.TestCase):
@@ -127,6 +170,31 @@ class CiPollTests(unittest.TestCase):
                         _ = ci.attempt_run(repo, run_id, 2)
                     with self.assertRaises(ci.GhError):
                         _ = ci.running_jobs(repo, run_id, 2)
+
+    def test_one_cause_has_different_texts(self) -> None:
+        def refusal(path: str, number: int) -> subprocess.CompletedProcess[str]:
+            text = f"gh: rate limit exceeded, request ID {number} (HTTP 403)"
+            return subprocess.CompletedProcess([path], 1, "", text)
+
+        def lost_connection(path: str, number: int) -> subprocess.CompletedProcess[str]:
+            text = (f'Get "https://api.github.com/{path}?per_page=100": '
+                    + f"read tcp 192.0.2.1:{50000 + number}->192.0.2.2:443: read: connection reset by peer")
+            return subprocess.CompletedProcess([path], 1, "", text)
+
+        def timeout(path: str, _number: int) -> subprocess.TimeoutExpired:
+            return subprocess.TimeoutExpired(["gh", "api", path], 1)
+
+        for failure in (refusal, lost_connection, timeout):
+            errors: list[ci.GhError] = []
+            for number in (1, 2):
+                path = f"runs/{number}/jobs"
+                with (mock.patch.object(subprocess, "run", side_effect=[failure(path, number)]),
+                      self.assertRaises(ci.GhError) as raised):
+                    _ = ci.gh_get(path, {})
+                errors.append(raised.exception)
+            with self.subTest(failure=failure.__name__):
+                self.assertEqual(errors[0].cause, errors[1].cause)
+                self.assertNotEqual(str(errors[0]), str(errors[1]))
 
     def runner_loss_run(self, repo: str, run_id: int) -> dict[str, object]:
         path = f"repos/{repo}/actions/runs/{run_id}"

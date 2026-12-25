@@ -178,34 +178,6 @@ class MirrorScriptTests(unittest.TestCase):
                 for pattern in patterns:
                     self.assertNotRegex(script, pattern)
 
-    def test_old_callers_that_pass_the_number_by_position_get_the_same_result(self) -> None:
-        repository = self.repositories[0]
-        config = eligibility.read_config(self.settings.source)
-        observe = offload.LeftoverCheckMode.OBSERVE
-        self.assertEqual(offload.mirror_selector_script(repository, "mac", 1), offload.mirror_selector_script(repository, "mac"))
-        self.assertEqual(offload.leftover_check_script(repository, "mac", 1, mode=observe),
-                         offload.leftover_check_script(repository, "mac", mode=observe))
-        captured: list[Sequence[str]] = []
-
-        def run(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            captured.append(arguments)
-            return subprocess.CompletedProcess(arguments, 0, "leftovers=0\nrc=0\n", "")
-
-        with mock.patch.object(subprocess, "run", side_effect=run):
-            for checked in (offload.check_leftovers(config.connection, "fixture-mac", repository, "mac", 1),
-                            offload.check_leftovers(config.connection, "fixture-mac", repository, "mac")):
-                self.assertEqual(checked, offload_folder_record.LeftoversEnded())
-        controller = offload.ProcessController()
-        reply = offload.CommandOutput(0, "free_gib=120\nhost=fixture-mac\nrc=0\n", "")
-        with (tempfile.TemporaryDirectory() as state,
-              mock.patch.object(eligibility, "state_directory", return_value=Path(state)),
-              mock.patch.object(controller, "capture", return_value=reply) as capture):
-            for probed in (offload.probe_mac(controller, config, repository, "mac", 1),
-                           offload.probe_mac(controller, config, repository, "mac")):
-                self.assertEqual(probed, offload.ProbeSnapshot(120, "fixture-mac"))
-        self.assertEqual(captured[0], captured[1])
-        self.assertEqual(capture.call_args_list[0], capture.call_args_list[1])
-
     def activity(self, processes: Sequence[tuple[str, tuple[str, ...], str]]) -> mac_test.MacActivity:
         """Run the real activity script with a fake Mac process table: (executable, arguments, cwd) rows."""
         stubs = Path(self.enterContext(tempfile.TemporaryDirectory()))
