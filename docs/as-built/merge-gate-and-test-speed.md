@@ -767,6 +767,9 @@ Productions served by the same merge unit reuse the gate when their checkouts sh
 The gate records the Git common directory and merge unit name as its owner.
 A production without a serving merge unit keeps its own gate under the production name.
 Each production keeps its own green records in a shared gate.
+When the gate opens its checkout and finds no [worktree record](worktrees.md), it writes one with the build folder of the gate. The branch field is empty.
+A readable record with other values stays, and the gate prints one line. The gate writes an unreadable record again. A problem with the record does not stop the open step.
+Each cleanup keeps the checkout, because its Git directory has the owner file.
 The gate starts from the showrunner's committed merge branch tip and fast-forwards if origin is ahead.
 The command fetches the merge branch, then resolves checkpoint revisions in the invocation checkout.
 The command saves a creation intent before the shared checkout service registers the detached gate with a Git worktree lock.

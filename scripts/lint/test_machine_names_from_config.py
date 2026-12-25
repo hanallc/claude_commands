@@ -391,15 +391,10 @@ class MachineNamesFromConfigTests(unittest.TestCase):
         ])
 
     def test_no_new_file_holds_a_literal_machine_name(self) -> None:
-        # Main uses this exact text for current and saved AWS-first reasons.
-        aws_first_text = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
-        aws_first_reasons = {("scripts/build_targets/gate_targets.py", f'{name} = "{aws_first_text}"')
-                             for name in ("AWS_FIRST_REASON", "KEPT_AWS_FIRST_REASON")}
         no_handoff_reason = ("scripts/build_targets/gate_targets.py",
             'NO_HANDOFF_REASON = "a gate without a prepared handoff runs only on natedev or mac-linux"')
-        reason_text = aws_first_reasons | {no_handoff_reason}
         new = [place for place in repository_places()
-               if place.path not in OPEN_FILES and (place.path, place.text) not in reason_text]
+               if place.path not in OPEN_FILES and (place.path, place.text) != no_handoff_reason]
         self.assertEqual([], [f"{place.path}:{place.line}: {place.text}" for place in new],
                          "read the machine name with scripts.lib.machines")
 

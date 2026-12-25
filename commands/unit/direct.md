@@ -286,6 +286,7 @@ The closed list:
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
   Put reads for different questions in separate commands.
+  Use no form of `git stash`, also not `git stash list`: the permission rules refuse it and the complete command with it.
   Record each auto-mode refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   It opens the root cause case and sends no push: the user gets nothing while work continues.
   If you have no showrunner and a refusal stops work, file the For you question.

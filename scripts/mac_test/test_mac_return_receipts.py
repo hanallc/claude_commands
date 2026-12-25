@@ -3,11 +3,15 @@
 from __future__ import annotations
 from contextlib import ExitStack
 from pathlib import Path
+import shlex
+import shutil
+import subprocess
 import unittest
 from unittest import mock
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.buildlog.mac_outcome import OffloadDeclined, offload_record
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test.mac_return_test_support import VerifyMacReturnFixture
 
@@ -31,6 +35,33 @@ class VerifyMacReturnTests(VerifyMacReturnFixture):
 
     def test_mac_only_waits_through_a_retry_deadline_after_real_offload_recovery(self) -> None:
         self.check_real_offload_retry(cut_receipt=False)
+
+    def test_fetch_returns_the_files_and_keeps_the_target_link(self) -> None:
+        git = shutil.which("git")
+        assert git is not None
+        _ = subprocess.run([git, "init", "-q", str(self.root)], env=self.environment, check=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        _ = (self.root / ".git/info/exclude").write_text("/target\n")
+        stub = self.bin_directory / "git"
+        _ = stub.write_text(stub.read_text().replace(
+            """    case "${!#}" in target/*) exit 0 ;; *) exit 1 ;; esac""", f'    exec {shlex.quote(git)} "$@"'))
+        output = self.root / "build-output"
+        link = self.root / "target"
+        _ = link.rename(output)
+        built = sorted(output.rglob("*"))
+        link.symlink_to(output, target_is_directory=True)
+        transport = self.install_real_offload(cut_receipt=False)
+        transport.fixture.update(run_lines=[], run_status_reported=True, run_ssh_status=0)
+        transport.sync_fixture()
+
+        result = self.verify("test", "sample", "--mac", "needs macOS", "--fetch", "target/shots")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.local_runs(), [])
+        fetched, = Path(self.environment["MAC_TEST_STATE_DIR"]).glob("fetched/*/target/shots/shot.png")
+        self.assertEqual(fetched.read_text(), "image bytes")
+        self.assertEqual(link.readlink(), output)
+        self.assertEqual(sorted(output.rglob("*")), built)
 
     def check_real_offload_retry(self, *, cut_receipt: bool, holder_status: int = 255, receipt: str = "",
                                  diagnostic: str = "", expected: str = "unreachable",
