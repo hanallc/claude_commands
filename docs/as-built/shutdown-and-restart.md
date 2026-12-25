@@ -889,6 +889,7 @@ The restore holds the worker lock, which proves that no other process runs this 
 If the model row names the old program again before the switch finishes, the old session returns on its old account.
 If the switch also did not change the worker, the restore clears the switch and continues as for a worker with no open change.
 If the switch already finished and the worker has no open pane, the restore closes the switch. It then checks the holds and starts the session of the worker, as for a worker with no open change.
+The restore does the same when the worker started a new conversation after the switch gave it the new session.
 After a finished way back, this is the old session.
 A finished switch does not return to the old program. If the model row names the other program, the start refuses, exits 2 and starts nothing. Correct the row with `agents set-model`, then resume the worker.
 The checks use the program and the account that the change starts, because the model row can still name the old program.
