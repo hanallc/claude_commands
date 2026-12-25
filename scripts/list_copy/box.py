@@ -21,7 +21,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from scripts.lib import cancellation
+from scripts.lib import cancellation, conf
 from scripts.list_copy import base
 from scripts.list_copy.manifest import CopySettings, Store, with_productions
 
@@ -41,6 +41,7 @@ OUTBOX = SEALED / "work/outbox.jsonl"
 SEND_OUTCOME = SEALED / "work/send-outcome"
 LIBRARY = SEALED / "work/library"
 REPORT = SEALED / "work/report"
+CONFIG = SEALED / "work/config"
 REAL_CODE = SEALED / "code"
 BOX_ADDRESS = "127.0.0.1"
 STAND_INS = Path(__file__).resolve().parent / "stand_ins"
@@ -111,9 +112,13 @@ class SealedCopy:
                 "--remount-ro", "/", *variables, "--chdir", str(HOME), "--", *arguments]
 
     def validation_command(self, arguments: Sequence[str], start: datetime) -> list[str]:
-        """Start the validation clock for this command and its children."""
+        """Start the validation clock for this command and its children. They read a configuration that they can change."""
         set_clock(self.work / CLOCK_OFFSET.name, start)
-        return self.command(arguments, environment={"PYTHONPATH": str(SEALED / "stand_ins/clock")})
+        _ = shutil.copytree(self.code / "config", self.work / CONFIG.name, dirs_exist_ok=True)
+        return self.command(arguments, environment={
+            "PYTHONPATH": str(SEALED / "stand_ins/clock"), "CONF_DIR": str(CONFIG),
+            # A key that is not in a changed file has the value of the repository, as in the live folder.
+            conf.RECOVERY_REPOSITORY_FALLBACK_ENV: "1"})
 
     def run(self, arguments: Sequence[str], *, timeout: float, environment: Mapping[str, str] | None = None
             ) -> subprocess.CompletedProcess[str]:
@@ -199,8 +204,6 @@ def same_start(copy: SealedCopy) -> Generator[SealedCopy]:
 
     It reads only the copy, so a later change of the real List makes no difference.
     """
-    if (copy.work / CLOCK_OFFSET.name).exists():
-        raise ValueError(f"A run already used the copy {copy.folder}.")
     run = ExitStack()
     try:
         name = run.enter_context(tempfile.TemporaryDirectory(prefix="list-copy-", dir=copy.folder.parent))

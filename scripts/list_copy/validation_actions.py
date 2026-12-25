@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from scripts.list_copy.validation_result import NotBuilt
-from scripts.production.list_records import ItemType
+from scripts.production.list_records import ItemType, WorkStep
 
 PRODUCER = "validation-producer"
 # The owner of the scheduled jobs of the box.
@@ -112,8 +112,17 @@ class RestartPages:
     """Stop the page server and start it again."""
 
 
+@dataclass(frozen=True)
+class OldStep:
+    """Give the List a step event that names this Working count of the item. `started` can hold a placeholder."""
+    item: str
+    step: WorkStep
+    started: str
+    working_count: int
+
+
 type Action = (Tool | FileQuestion | MoveUp | Press | Together | FailedSend | BrokenWrite | WriteFile | RestoreFile
-               | RestartPages | NotBuilt)
+               | RestartPages | OldStep | NotBuilt)
 
 
 @dataclass(frozen=True)

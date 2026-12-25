@@ -1,8 +1,10 @@
 """Run the validation table in a sealed copy and collect one result per operation."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -11,10 +13,11 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from functools import partial
 from http.client import HTTPResponse
 from pathlib import Path
@@ -24,46 +27,119 @@ from uuid import uuid4
 
 from scripts.lib import cancellation, conf
 from scripts.lib.atomic_file import write_bytes_atomic
+from scripts.lib.user_zone import user_zone
 from scripts.list_copy import manifest
-from scripts.list_copy.box import CLOCK_OFFSET, INSTALLED, OUTBOX, REAL_CODE, REPORT, SEALED, SealedCopy, set_clock
-from scripts.list_copy.inside import OutboxLine, PageServer, ScriptedRole, box_browser
-from scripts.list_copy.proof import TYPE, Item, Page
-from scripts.list_copy.validation_list import (
-    FIRST, OPERATIONS, PRODUCER, SECOND, AnswerQuestion, FileQuestion, MoveUp, Operation, Press, Refusal, Tool,
+from scripts.list_copy.box import (
+    CLOCK_OFFSET, INSTALLED, OUTBOX, REAL_CODE, REPORT, SEALED, SealedCopy, same_start, set_clock,
 )
-from scripts.list_copy.validation_result import Names, NotBuilt, OperationResult, write_report
+from scripts.list_copy.inside import OutboxLine, PageServer, ScriptedRole, box_browser, sends_with, start_together
+from scripts.list_copy.proof import TYPE, Item, Page
+from scripts.list_copy.validation_actions import (
+    KEEPER, PRODUCER, AnswerQuestion, BrokenWrite, Click, FailedSend, FileQuestion, MoveUp, OldStep, Operation, Part,
+    Press, Refusal, RestartPages, RestoreFile, Together, Tool, Type, WriteFile,
+)
+from scripts.list_copy.validation_list import PARTS
+from scripts.list_copy.validation_result import (
+    Names, NotBuilt, OperationResult, PartResult, read_report, write_joined_report, write_report,
+)
 from scripts.list_copy.wait import Failed, wait_for
-from scripts.production import list_records, queue_order, record_store, staff, the_list
-from scripts.review_links import page_frame
+from scripts.production import (
+    list_records, list_settings, owner_work, plan_press, queue_order, readiness, record_store, staff,
+    the_list,
+)
+from scripts.production.work_read import WorkRow, prepare
+from scripts.review_links import page_frame, workflow_page
 
 START = datetime(2030, 1, 1, 12, tzinfo=UTC)
+ALL_PARTS = "all"
+PART_NAMES = (ALL_PARTS, *(part.name for part in PARTS))
+ALL_OPERATIONS = 0
 
 
 def clear_report(folder: Path) -> None:
     (folder / "report.json").unlink(missing_ok=True)
 
 
-def validate(copy: SealedCopy, folder: Path) -> int:
+@dataclass(frozen=True)
+class PartRun:
+    """One part that runs in its own copy."""
+    part: Part
+    expected: int
+    copy: SealedCopy
+    process: subprocess.Popen[bytes]
+    start: float
+
+    def result(self) -> PartResult:
+        """Wait for the end of the part. Its report holds the operations that are complete."""
+        exit_code = self.process.wait()
+        return PartResult(self.part.name, exit_code, self.expected, time.monotonic() - self.start,
+                          read_report(self.copy.work / REPORT.name))
+
+
+@contextmanager
+def part_run(copy: SealedCopy, part: Part, revision: str, first: int) -> Generator[PartRun]:
+    """Start one part from the starting records of `copy`. Stop it and remove its own copy at the end of the block."""
+    with same_start(copy) as own:
+        command = own.validation_command([
+            str(REAL_CODE / "scripts/lib/py"), str(REAL_CODE / "scripts/list_copy/validation.py"),
+            revision, "--part", part.name, "--first", str(first)], START)
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL) as process:
+            try:
+                yield PartRun(part, len(first_operations(part, first)), own, process, time.monotonic())
+            finally:
+                process.kill()
+
+
+def validate(copy: SealedCopy, folder: Path, part: str = ALL_PARTS, first: int = ALL_OPERATIONS) -> int:
+    """Run the parts at the same time, each on its own copy of an unused copy, and save one report.
+
+    The result is 0 when each part is complete and no operation failed.
+    """
     clear_report(folder)
     revision = subprocess.check_output(["git", "-C", str(copy.code), "rev-parse", "HEAD"], text=True).strip()
-    command = copy.validation_command([str(REAL_CODE / "scripts/lib/py"), str(REAL_CODE / "scripts/list_copy/validation.py"),
-                                       revision], START)
+    parts = selected_parts(part)
     limit = conf.read(manifest.CONFIG).number("validation.limit_seconds")
-    try:
-        return subprocess.run(command, stdin=subprocess.DEVNULL, timeout=limit, check=False).returncode
-    finally:
-        report = copy.work / REPORT.name / "report.json"
-        if report.exists():
-            folder.mkdir(parents=True, exist_ok=True)
-            write_bytes_atomic(folder / report.name, report.read_bytes())
+    ended: dict[str, PartResult] = {}
+    with ExitStack() as cleanup:
+        waiting: list[tuple[PartRun, ExitStack]] = []
+        try:
+            for entry in parts:
+                resources = cleanup.enter_context(ExitStack())
+                waiting.append((resources.enter_context(part_run(copy, entry, revision, first)), resources))
+            deadline = time.monotonic() + limit
+            while waiting and time.monotonic() < deadline:
+                for run, resources in [entry for entry in waiting if entry[0].process.poll() is not None]:
+                    ended[run.part.name] = run.result()
+                    resources.close()
+                    waiting.remove((run, resources))
+                time.sleep(0.2)
+            if waiting:
+                print(f"The time limit of {limit:g} seconds ended the run.", file=sys.stderr)
+        finally:
+            # A stop keeps the complete operations of each part.
+            for run, _ in waiting:
+                if run.part.name not in ended:
+                    run.process.kill()
+                    ended[run.part.name] = run.result()
+            results = [ended[entry.name] for entry in parts if entry.name in ended]
+            write_joined_report(folder, revision, results)
+    for result in results:
+        words = f"{result.name}: {result.count} of {result.expected_count} operations in {result.seconds:.0f}s"
+        if result.exit_code or result.incomplete:
+            print(f"RED {words}, exit code {result.exit_code}", file=sys.stderr)
+        else:
+            print(words)
+    return next((result.exit_code for result in results if result.exit_code),
+                int(any(result.incomplete for result in results)))
 
 
-def make_roles() -> dict[str, ScriptedRole]:
+def make_roles(units: Sequence[str]) -> dict[str, ScriptedRole]:
+    """Add the producer and the test units to the staff file of the copy. The keeper of the List exists already."""
     members = staff.local_snapshot()
     parent = staff.ReportsTo(next(row.id for row in members.rows if row.kind == "showrunner"))
     producer = staff.native_id(str(uuid4()))
     rows = [staff.StaffRow(producer, "producer", PRODUCER, staff.STAFF_ROOT, current_session=producer)]
-    for name in (FIRST, SECOND):
+    for name in units:
         identity = staff.native_id(str(uuid4()))
         rows.append(staff.StaffRow(identity, "unit", name, parent, current_session=identity,
                                    unit_type=staff.UnitDetails("direct")))
@@ -71,7 +147,76 @@ def make_roles() -> dict[str, ScriptedRole]:
     record = cast(staff.StaffRecord, json.loads(path.read_text(encoding="utf-8")))
     record["rows"].extend(row.to_json() for row in rows)
     _ = path.write_text(json.dumps(record), encoding="utf-8")
-    return {row.name: ScriptedRole(row) for row in rows}
+    keeper = record_store.list_keeper_row(conf.read("console"), members)
+    return {**{row.name: ScriptedRole(row) for row in rows}, KEEPER: ScriptedRole(keeper)}
+
+
+PLACEHOLDER = re.compile(r"\{\{|\}\}|\{(?P<form>\w+)(?::(?P<value>[^{}]*))?\}|[{}]")
+PERIOD = re.compile(r"(?P<sign>[+-])(?P<count>\d+)(?P<unit>[mhd])")
+UNITS = {"m": timedelta(minutes=1), "h": timedelta(hours=1), "d": timedelta(days=1)}
+FILES = "work/files"
+
+
+@dataclass(frozen=True)
+class Placeholders:
+    """Put the values of one operation in its arguments, paths, texts and selectors."""
+    items: Mapping[str, Item]
+    roles: Mapping[str, ScriptedRole]
+    at: datetime
+    run: str
+    # The run ID of each earlier operation. A pair of starts has the ID of the start that won.
+    runs: Mapping[str, str]
+
+    def value(self, match: re.Match[str]) -> str:
+        if match[0] in ("{{", "}}"):
+            return match[0][0]
+        name = match["value"] or ""
+        match match["form"], name:
+            case "item", _ if name in self.items:
+                return self.items[name].identity
+            case "number", _ if name in self.items:
+                return self.items[name].identity.removeprefix("L")
+            case "record", _ if name in self.items:
+                return str(self.items[name].path)
+            case "role", _ if name in self.roles:
+                return str(self.roles[name].row.id)
+            case "file", _ if name:
+                return str(SEALED / FILES / name)
+            case "at", _ if period := PERIOD.fullmatch(name):
+                delay = int(period["count"]) * UNITS[period["unit"]]
+                return (self.at + delay if period["sign"] == "+" else self.at - delay).isoformat()
+            case "run", "":
+                return self.run
+            case "run", _ if name in self.runs:
+                return self.runs[name]
+            case _:
+                raise Failed(f"The placeholder {match[0]!r} has no value.")
+
+    def text(self, text: str) -> str:
+        return PLACEHOLDER.sub(self.value, text)
+
+    def path(self, path: str) -> Path:
+        return Path(self.text(path)).expanduser()
+
+    def word(self, word: str) -> str:
+        if word in self.items:
+            return self.items[word].identity
+        if word in self.roles:
+            return str(self.roles[word].row.id)
+        name, separator, condition = word.partition(":")
+        if separator and condition == list_records.AFTER_CONDITION and name in self.items:
+            return f"{self.items[name].identity}:{condition}"
+        return self.text(word)
+
+    def arguments(self, tool: Tool) -> tuple[str, ...]:
+        """Keep a plain command name. It can be equal to an item name."""
+        command, *words = tool.arguments
+        return (self.text(command), *map(self.word, words))
+
+    def press(self, action: Press) -> Press:
+        steps = tuple(Click(self.text(step.selector)) if isinstance(step, Click)
+                      else Type(self.text(step.selector), self.text(step.words)) for step in action.before)
+        return Press(self.text(action.selector), steps, self.text(action.refusal), self.text(action.page))
 
 
 type Records = dict[str, dict[str, object]]
@@ -104,7 +249,11 @@ def record_fields(path: Path, content: bytes) -> dict[str, object]:
     if path.name == ".next-number":
         return {"next": int(content)}
     if path.suffix == ".json":
-        data = cast(object, json.loads(content))
+        try:
+            data = cast(object, json.loads(content))
+        except json.JSONDecodeError:
+            # An operation can write a damaged record.
+            return {"text": content.decode()}
         return cast(dict[str, object], data) if isinstance(data, dict) else {"value": data}
     return {"text": content.decode()}
 
@@ -200,23 +349,63 @@ def changes(before: Records, after: Records, names: Names) -> Records:
     return changed
 
 
-def work_read(items: dict[str, Item], roles: dict[str, ScriptedRole]) -> dict[str, object]:
-    members = staff.local_snapshot()
-    saved = [item.record for item in items.values()]
-    work: dict[str, object] = {}
-    for name, role in roles.items():
-        rows = the_list.owner_queue(role.row.id, saved, members)
-        places = {row.item.id: row.place for row in rows}
-        ordered = [row.item for row in rows]
-        ordered.extend(item for item in saved if item.owner == role.row.id and item.id not in places)
-        work[name] = [{"item": item.id, "state": item.state.name.lower(), "in_queue": item.id in places,
-                       "place": places.get(item.id),
-                       "row": NotBuilt("23"), "reason": NotBuilt("23")} for item in ordered]
-    return work
+NO_PLACE = "no place"
+
+
+def reason_words(reasons: Sequence[readiness.Reason]) -> list[str]:
+    """Keep the full time of a "not before" reason, so that the report can name it."""
+    return [f"Not before {reason.local_time.astimezone(UTC).isoformat()}" if isinstance(reason, readiness.NotBefore)
+            else reason.text for reason in reasons]
+
+
+def visible_row(row: WorkRow[list_records.ListSummary], *, ordered: bool) -> dict[str, object]:
+    return {"item": row.item.id, "state": row.state.name.lower(), "case": row.case.name.lower(), "visible": True,
+            "place": row.place if ordered and isinstance(row.place, int) else NO_PLACE,
+            "reasons": reason_words(row.reasons), "may": owner_work.action_text(row)}
+
+
+def hidden_rows(records: Sequence[list_records.ListItem], shown: Collection[str]
+                ) -> Generator[tuple[list_records.ItemOwner, dict[str, object]]]:
+    """Give the items that the work read of each owner leaves out."""
+    work = prepare(records)
+    for record in records:
+        if record.id in shown:
+            continue
+        result = (readiness.readiness(record, work.states, work.after, record.not_before, the_list.now(), user_zone())
+                  if record.state is list_records.ItemState.QUEUED
+                  and list_records.item_type(record) is not list_records.ItemType.PLAN else readiness.Ready())
+        reasons = reason_words(result.reasons) if isinstance(result, readiness.NotReady) else []
+        yield record.owner, {"item": record.id, "state": work.states[record.number].name.lower(), "case": "no case",
+                             "visible": False, "place": NO_PLACE, "reasons": reasons, "may": "nothing"}
+
+
+def work_read(items: Mapping[str, Item], roles: Mapping[str, ScriptedRole], owners: Collection[str]
+              ) -> dict[str, object]:
+    """Read the work of all test roles one time. Give the rows of these owners, with the items that the read hides."""
+    names = {role.row.id: name for name, role in roles.items()}
+    found = owner_work.read_many(tuple(role.row.id for name, role in roles.items() if name != KEEPER)).by_owner
+    records = [item.record for item in items.values() if item.path.exists()]
+    keys = {item.key for item in items.values()}
+    work: dict[str, list[dict[str, object]]] = {name: [] for name in owners}
+    shown: set[str] = set()
+    for owner in owners:
+        result = found[roles[owner].row.id]
+        ordered = not isinstance(result, owner_work.UnreadableOrder)
+        rows = result.rows if isinstance(result, owner_work.UnreadableOrder) else result
+        for row in rows:
+            if row.item.key in keys:
+                shown.add(row.item.id)
+                work[owner].append(visible_row(row, ordered=ordered))
+    for owner, row in hidden_rows(records, shown):
+        name = "no owner" if isinstance(owner, list_records.UnassignedOwner) else names.get(owner, str(owner))
+        work.setdefault(name, []).append(row)
+    return dict(work)
 
 
 class PageWords(TypedDict):
     badges: list[str]
+    steps: list[str]
+    plan_count: list[str]
     buttons: list[str]
 
 
@@ -227,6 +416,8 @@ const visible = selector => [...item.querySelectorAll(selector)]
   .map(node => node.innerText.trim()).filter(Boolean);
 return {
   badges: visible('.list-row [data-label="State"] > :is(.list-state, [data-new-answer])'),
+  steps: visible('.list-row [data-label="State"] > [data-item-step]'),
+  plan_count: visible('.list-row [data-plan-count]'),
   buttons: visible('button:is([name="action"], [data-work-item-toggle], [data-task-choice], [data-later-toggle])')
 };
 """
@@ -273,6 +464,23 @@ for (const node of messages) {
 return waiting ? 'waits' : 'applied';
 """
 
+# A fault reached the page when a notice names a problem or a waiting delivery.
+FAULT_SHOWN = """
+const item = document.querySelector(arguments[0]);
+const notices = '[data-feedback-form] [data-send-status], [role="alert"], .action-failure';
+return [...(item?.querySelectorAll(notices) ?? []), ...document.querySelectorAll('[data-send-undo] > span')]
+  .filter(node => node.checkVisibility()).map(node => node.innerText.trim())
+  .some(words => words && !['Saved.', 'Sent.', 'Sending.'].includes(words) && !/^Sent to .+[.]$/.test(words));
+"""
+
+# The server names a Plan press that it cannot save in its log. The page still shows that the action waits.
+PLAN_FAULT = b"review-links Plan "
+
+WORKFLOW_PAGE = """
+const words = selector => [...document.querySelectorAll(selector)].map(node => node.textContent.trim());
+return {lane: words('#lane [data-at], #lane .nm'), chart: words('#chart .node')};
+"""
+
 CURRENT_ITEM = """
 const [selector, index, time, previous] = arguments;
 if (document.querySelector('[data-studio-old]')) return false;
@@ -302,11 +510,8 @@ class Pages:
         self.current: str = ""
         self.versions: dict[str, tuple[str, str]] = {}
         self.tab_page: Page | BrowserStopped = BrowserStopped()
-        config = conf.read("workflow")
         self.words: dict[str, dict[str, str]] = {}
-        for key in config.keys():
-            if key.endswith(".shown") and len(parts := key.split(".")) == 3:
-                self.words.setdefault(parts[0], {})[config.text(key)] = parts[1]
+        self.read_words()
 
     @property
     def page(self) -> Page:
@@ -316,9 +521,23 @@ class Pages:
             self.tab_page = Page(browser, self.server)
         return self.tab_page
 
+    def read_words(self) -> None:
+        """Read the shown words. A key that the file does not have keeps its value from the repository."""
+        settings = conf.read(conf.repository_root() / "config/workflow.conf").values()
+        settings.update((key, word) for key, word in conf.read("workflow").values().items() if word)
+        self.words = {}
+        for key, word in settings.items():
+            if key.endswith(".shown") and len(parts := key.split(".")) == 3:
+                self.words.setdefault(parts[0], {})[word] = parts[1]
+
     def finish(self) -> None:
         self.current = ""
         self.tab.close()
+
+    def restart(self) -> None:
+        self.finish()
+        self.server.stop()
+        self.server.start()
 
     def close(self) -> None:
         try:
@@ -429,7 +648,24 @@ class Pages:
             else:
                 marks.append(self.words["marks"].get(word, f"shown: {word}"))
         buttons = [self.words["buttons"].get(word, f"shown: {word}") for word in words["buttons"]]
-        return {"state": state, "marks": marks, "step": NotBuilt("21"), "buttons": buttons}
+        steps = [self.words["steps"].get(word, f"shown: {word}") for word in words["steps"]]
+        shown: dict[str, object] = {"state": state, "marks": marks, "step": ", ".join(steps) or "no step",
+                                    "buttons": buttons}
+        if words["plan_count"]:
+            shown["plan_count"] = words["plan_count"]
+        return shown
+
+    def workflow(self) -> object:
+        """Read the words of the workflow page after a change of its configuration."""
+        word = conf.read("workflow").text("states.working.shown")
+        with self.active():
+            self.finish()
+            with self.page.tab(self.server.address + workflow_page.PAGE_PATH + "#code/normal/1", 1500):
+                self.page.wait(f"The workflow page does not show {word}.", """
+                    const state = document.querySelector('#lane .nm');
+                    return !!state?.checkVisibility() && state.textContent.trim() === arguments[0];
+                """, word)
+                return self.page.script(WORKFLOW_PAGE)
 
     def action_result(self, script: str, selector: str) -> dict[str, object]:
         immediate = self.page.script(script, selector)
@@ -444,19 +680,89 @@ class Pages:
             result["failure"] = str(later)
         return result
 
+    def open_controls(self, item: Item, action: Press) -> str:
+        """Open the page that holds the control. Give the element that the selectors count from."""
+        if not action.page:
+            return self.open_item(item)
+        self.finish()
+        self.open_tab(action.page)
+        return "html"
+
+    def press_controls(self, selector: str, action: Press) -> None:
+        for step in action.before:
+            if isinstance(step, Click):
+                self.page.press(f"{selector} {step.selector}")
+            else:
+                self.page.wait(f"The item has no field: {step.selector}", TYPE, f"{selector} {step.selector}", step.words)
+        self.page.press(f"{selector} {action.selector}")
+
     def press(self, item: Item, action: Press) -> dict[str, object]:
         with self.active():
-            selector = self.open_item(item)
+            selector = self.open_controls(item, action)
             before = item.record
-            self.page.press(f"{selector} {action.selector}")
-            result = self.action_result(ACTION_RESULT, selector)
-            if result["later"] == "applied":
-                try:
-                    wait_for("The page did not save the action.", lambda: item.record != before)
-                except Failed as error:
-                    result["failure"] = str(error)
+            self.press_controls(selector, action)
+            if action.refusal:
+                result = self.refused_press(selector, action.refusal)
+            else:
+                result = self.action_result(ACTION_RESULT, selector)
+                if result["later"] == "applied":
+                    try:
+                        wait_for("The page did not save the action.", lambda: item.record != before)
+                        wait_for("The plan approval did not end.", lambda: plan_press_ended(item))
+                    except Failed as error:
+                        result["failure"] = str(error)
             self.finish()
             return result
+
+    def refused_press(self, selector: str, refusal: str) -> dict[str, object]:
+        """Wait for the error of the page. The page can show no notice before the answer of the server."""
+        try:
+            self.page.wait("The page accepted the action.",
+                           "return String((() => {" + ACTION_RESULT + "})()).startsWith('error: ');", selector)
+        except Failed as error:
+            return {"later": "applied", "failure": f"{error} Expected refusal {refusal!r}."}
+        later = str(self.page.script(ACTION_RESULT, selector))
+        result: dict[str, object] = {"later": later}
+        if later != f"error: {refusal}":
+            result["failure"] = f"{later}. Expected refusal {refusal!r}."
+        return result
+
+    def press_in_fault(self, item: Item, action: Press, fault: AbstractContextManager[None],
+                       reached: Callable[[str], bool]) -> dict[str, object]:
+        """Press while the fault holds. Remove the fault after it had its effect, and read the last page result."""
+        with self.active():
+            selector = self.open_controls(item, action)
+            result: dict[str, object] = {}
+            with fault:
+                self.press_controls(selector, action)
+                try:
+                    wait_for("The fault had no effect on the action.", lambda: reached(selector))
+                except Failed as error:
+                    result["failure"] = str(error)
+            result["later"] = self.action_result(ACTION_RESULT, selector)["later"]
+            try:
+                wait_for("The plan approval did not end.", lambda: plan_press_ended(item))
+            except Failed as error:
+                result["failure"] = str(error)
+            self.finish()
+            return result
+
+    def fault_shown(self, selector: str, log_start: int) -> bool:
+        """Find the effect of a fault on the page, or in the lines of the server log after this position."""
+        return (self.page.script(FAULT_SHOWN, selector) is True
+                or PLAN_FAULT in self.server.log.read_bytes()[log_start:])
+
+
+def plan_press_ended(item: Item) -> bool:
+    return not isinstance(plan_press.read(item.keeper, item.identity), plan_press.OpenPress)
+
+
+def notice_waits(item: Item) -> bool:
+    """Find a notice that the page server sends again on its timer. It repeats an assignment only at its start."""
+    return any(notice.can_deliver() and not notice.assignment_notice
+               and (notice.state == "pending" or notice.action_words_unconfirmed
+                    or notice.state == "alerted" and notice.retry_after_alert)
+               for notice in the_list.feedback_requests(item.record).values())
 
 
 @contextmanager
@@ -483,46 +789,271 @@ def question_route(lines: list[OutboxLine]) -> tuple[str, ...]:
     raise Failed("Studio sent no reply command for the Question.")
 
 
+def failed_send(line: OutboxLine) -> bool:
+    return line["program"] == "send" and line["answer"].startswith("FAILED")
+
+
+def one_failure_each(lines: Sequence[OutboxLine]) -> list[OutboxLine]:
+    """Keep one line for the repeated failures of one message. The number of attempts depends on the time."""
+    kept: list[OutboxLine] = []
+    failed: list[tuple[list[str], str]] = []
+    for line in lines:
+        if failed_send(line):
+            message = (line["arguments"], line["text"])
+            if message in failed:
+                continue
+            failed.append(message)
+        kept.append(line)
+    return kept
+
+
+def did_nothing(output: str) -> bool:
+    """These tools succeed and tell in the first words that they changed nothing."""
+    return output.startswith(("not taken", "unchanged"))
+
+
+@contextmanager
+def broken_write(path: Path) -> Generator[None]:
+    """Make each write of the file fail. A file that exists stays readable, because only its folder refuses a write."""
+    if path.exists():
+        folder = path.parent
+        mode = stat.S_IMODE(folder.stat().st_mode)
+        folder.chmod(mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        try:
+            yield
+        finally:
+            folder.chmod(mode)
+    else:
+        path.mkdir(parents=True)
+        try:
+            yield
+        finally:
+            shutil.rmtree(path)
+
+
+def outbox_path() -> Path:
+    return REPORT.parent / OUTBOX.name
+
+
+def read_outbox(cursor: int) -> list[OutboxLine]:
+    """Read the lines after this position."""
+    with outbox_path().open("rb") as stream:
+        _ = stream.seek(cursor)
+        return [cast(OutboxLine, json.loads(line)) for line in stream]
+
+
+class Original(Enum):
+    ABSENT = "The file did not exist."
+
+
 class Validation:
     def __init__(self, roles: dict[str, ScriptedRole], pages: Pages) -> None:
         self.roles: dict[str, ScriptedRole] = roles
         self.pages: Pages = pages
         self.items: dict[str, Item] = {}
+        # The work result records these owners.
+        self.owners: tuple[str, ...] = tuple(name for name in roles if name != KEEPER)
         self.names: Names = Names({}, {role.row.id: name for name, role in roles.items()}, START)
-        self.names.roles[staff.list_keeper_id()] = "keeper"
+        self.names.roles[staff.list_keeper_id()] = KEEPER
+        self.runs: dict[str, str] = {}
+        self.originals: dict[Path, bytes | Original] = {}
+        # The files that the current operation wrote or put back.
+        self.written: set[Path] = set()
         self.reply_arguments: tuple[str, ...] = ()
         self.baseline: StoreSnapshot = StoreSnapshot(SEALED / "work/before", {})
 
-    def tool(self, action: Tool) -> None:
+    def placeholders(self, operation: Operation, at: datetime) -> Placeholders:
+        return Placeholders(self.items, self.roles, at, f"run-{operation.name}", self.runs)
+
+    def tool(self, action: Tool, values: Placeholders) -> str:
+        """Run the tool. Give its words when it did nothing."""
+        arguments = values.arguments(action)
+        program = INSTALLED / action.program
         if isinstance(action, AnswerQuestion):
             if not self.reply_arguments:
                 raise Failed("The producer received no Question reply command.")
-            command, *fields = action.arguments
-            _ = self.roles[action.role].tool(command, *self.reply_arguments, *fields,
-                                            program=INSTALLED / "scripts/review_links/change_page.py")
-            return
-        arguments = {name: str(role.row.id) for name, role in self.roles.items()}
-        arguments.update({name: item.identity for name, item in self.items.items()})
-        arguments.update({f"{name}:Delivered": f"{item.identity}:Delivered" for name, item in self.items.items()})
-        _ = self.roles[action.role].tool(*(arguments.get(word, word) for word in action.arguments))
+            arguments = (arguments[0], *self.reply_arguments, *arguments[1:])
+            program = INSTALLED / "scripts/review_links/change_page.py"
+        output = self.roles[action.role].tool(*arguments, program=program).stdout.strip()
+        return output if did_nothing(output) else ""
 
-    def name_addition(self, operation: Operation, after: StoreSnapshot) -> None:
-        if not isinstance(operation.action, FileQuestion) and (
-                not isinstance(operation.action, Tool) or operation.action.arguments[0] != "add"):
-            return
+    def refused_tool(self, action: Refusal, values: Placeholders) -> str:
+        reason = values.text(action.reason)
+        expected = f"{Path(action.program).name} {action.arguments[0]} ended with 1: stderr: {reason}"
+        try:
+            _ = self.tool(action, values)
+        except RuntimeError as error:
+            if self.names.normalize(str(error)) != self.names.normalize(expected):
+                raise
+            return str(error)
+        raise Failed(f"The tool accepted the action. Expected refusal {reason!r}.")
+
+    def together(self, action: Together, operation: Operation, at: datetime) -> str:
+        """Start the tool two times. Name the runs by their result, because either start can win."""
+        values = self.placeholders(operation, at)
+        runs = (f"{values.run}-first", f"{values.run}-second")
+        commands = [replace(values, run=run).arguments(action.tool) for run in runs]
+        starts = start_together(self.roles[action.tool.role], commands, program=INSTALLED / action.tool.program)
+        lost = {run: start.refusal or start.output for run, start in zip(runs, starts, strict=True)
+                if start.refusal or did_nothing(start.output)}
+        winners = [run for run in runs if run not in lost]
+        if len(winners) != 1:
+            raise Failed(f"{len(winners)} starts did the work. Expected 1. " + " ".join(lost.values()))
+        winner, = winners
+        self.runs[operation.name] = winner
+        self.names.runs.update({winner: values.run, **{run: f"{values.run}-lost" for run in lost}})
+        return next(iter(lost.values()))
+
+    def fault_tool(self, action: Tool, fault: AbstractContextManager[None], values: Placeholders) -> str:
+        """The error words are a result. The tool can stop, or save its work and report the fault."""
+        with fault:
+            try:
+                return self.tool(action, values)
+            except RuntimeError as error:
+                return str(error)
+
+    def write_file(self, file: WriteFile, values: Placeholders) -> None:
+        path = values.path(file.path)
+        content = file.content if isinstance(file.content, bytes) else values.text(file.content).encode()
+        if path not in self.originals:
+            self.originals[path] = path.read_bytes() if path.exists() else Original.ABSENT
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_bytes_atomic(path, content)
+        self.written.add(path)
+
+    def restore_file(self, path: Path) -> None:
+        if path not in self.originals:
+            raise Failed(f"No operation replaced {path}.")
+        original = self.originals.pop(path)
+        if isinstance(original, Original):
+            path.unlink()
+        else:
+            write_bytes_atomic(path, original)
+        self.written.add(path)
+
+    def unsent_press(self, item: Item, press: Press, cursor: int) -> dict[str, object]:
+        """Let the first send fail. Then wait until the page server sends the same message again."""
+        outcome = self.pages.press_in_fault(item, press, sends_with("failed 3"),
+                                            lambda _: any(map(failed_send, read_outbox(cursor))))
+
+        def sent() -> bool:
+            lines = read_outbox(cursor)
+            waiting = [(line["arguments"], line["text"]) for line in lines if failed_send(line)]
+            done = [(line["arguments"], line["text"]) for line in lines if not failed_send(line)]
+            return bool(waiting) and waiting[0] in done
+
+        try:
+            wait_for("The page server did not send the message again.", sent)
+            outcome["retry"] = "sent"
+        except Failed as error:
+            # The report shows a message that still waits. It is a result, not a failure.
+            outcome["retry"] = str(error)
+        return outcome
+
+    def repeated_notices(self) -> dict[str, object]:
+        """Wait until the page server sent each saved notice again, so no later operation gets the message."""
+        def waits() -> bool:
+            return any(notice_waits(item) for item in self.items.values() if item.path.exists())
+
+        if not waits():
+            return {}
+        try:
+            wait_for("The page server did not send the saved notice again.", lambda: not waits())
+        except Failed as error:
+            return {"notices": str(error)}
+        return {"notices": "sent"}
+
+    def act(self, operation: Operation, at: datetime, cursor: int) -> tuple[str, dict[str, object]]:
+        """Do the action. Give the words of a tool or page that refused it, and the page result."""
+        values = self.placeholders(operation, at)
+        for file in operation.files:
+            self.write_file(file, values)
+        match operation.action:
+            case Refusal() as action:
+                return self.refused_tool(action, values), {}
+            case Tool() as action:
+                self.runs[operation.name] = values.run
+                return self.tool(action, values), {}
+            case Together() as action:
+                return self.together(action, operation, at), {}
+            case FileQuestion() as action:
+                return "", self.pages.file_question(self.roles[action.recipient].row.id, values.text(action.words))
+            case MoveUp() as action:
+                return "", self.pages.move_up(self.items[operation.items[0]], self.roles[action.owner].row.id)
+            case Press() as action:
+                press = values.press(action)
+                outcome = self.pages.press(self.items[operation.items[0]], press)
+                return (press.refusal if press.refusal and "failure" not in outcome else ""), outcome
+            case FailedSend() as action:
+                if isinstance(action.action, Press):
+                    outcome = self.unsent_press(self.items[operation.items[0]], values.press(action.action), cursor)
+                    return "", {**outcome, **self.repeated_notices()}
+                self.runs[operation.name] = values.run
+                words = self.fault_tool(action.action, sends_with("failed 3"), values)
+                return words, self.repeated_notices()
+            case BrokenWrite() as action:
+                fault = broken_write(values.path(action.path))
+                if isinstance(action.action, Press):
+                    reached = partial(self.pages.fault_shown, log_start=self.pages.server.log.stat().st_size)
+                    return "", self.pages.press_in_fault(self.items[operation.items[0]], values.press(action.action),
+                                                         fault, reached)
+                self.runs[operation.name] = values.run
+                return self.fault_tool(action.action, fault, values), {}
+            case WriteFile() as action:
+                self.write_file(action, values)
+            case RestoreFile() as action:
+                self.restore_file(values.path(action.path))
+            case RestartPages():
+                self.pages.restart()
+            case OldStep() as action:
+                item = self.items[action.item]
+                event = list_records.StepStarted(values.run, action.working_count, "checkpoint", "director", action.step,
+                                                 datetime.fromisoformat(values.text(action.started)))
+                _ = the_list.record_step(item.keeper, item.identity, event, source="checkpoint")
+            case NotBuilt():
+                raise Failed("The action is not built.")
+        return "", {}
+
+    def new_numbers(self, after: StoreSnapshot) -> list[int]:
+        """Give each number that the operation made or reserved. Leave out the items of the copied List."""
         folder = Path(staff.list_keeper_id()) / "list"
-        added = [path for path in after.stamps.keys() - self.baseline.stamps.keys()
-                 if path.parent == folder and item_file(path)]
-        if added:
-            path, = added
-            name = operation.items[0]
-            self.items[name] = Item(staff.StaffId(folder.parent.name), path.stem)
-            self.names.items[int(path.stem[1:])] = name
-            if isinstance(operation.action, FileQuestion):
-                fields = record_fields(path, (after.root / path).read_bytes())
-                registration = cast(list[object], json.loads(str(fields["question_registration"])))
+
+        def next_number(snapshot: StoreSnapshot) -> int:
+            path = folder / ".next-number"
+            return int((snapshot.root / path).read_bytes()) if path in snapshot.stamps else 0
+
+        files = {int(path.stem[1:]): path for path in after.stamps.keys() - self.baseline.stamps.keys()
+                 if path.parent == folder and item_file(path)}
+        first = next_number(self.baseline)
+        numbers = files.keys() | set(range(first, next_number(after)) if first else ())
+        members = {str(role.row.id) for name, role in self.roles.items() if name != KEEPER}
+
+        def copied(number: int) -> bool:
+            if number not in files:
+                return False
+            fields = record_fields(files[number], (after.root / files[number]).read_bytes())
+            return not members.intersection((str(fields.get("owner")), str(fields.get("producer"))))
+
+        return sorted(number for number in numbers if number not in self.names.items and not copied(number))
+
+    def name_additions(self, operation: Operation, after: StoreSnapshot) -> None:
+        action = operation.action.action if isinstance(operation.action, (FailedSend, BrokenWrite)) else operation.action
+        adds = isinstance(action, FileQuestion) or (
+            isinstance(action, Tool) and not isinstance(action, Refusal) and action.arguments[0] == "add")
+        expected = (*(operation.items[:1] if adds else ()), *operation.makes)
+        numbers = self.new_numbers(after)
+        keeper = staff.list_keeper_id()
+        for name, number in zip(expected, numbers):
+            item = Item(keeper, f"L{number}")
+            self.items[name] = item
+            self.names.items[number] = name
+            if isinstance(action, FileQuestion):
+                registration = cast(list[object], json.loads(str(
+                    record_fields(item.path, item.path.read_bytes())["question_registration"])))
                 details = cast(dict[str, str], registration[2])
                 self.names.questions[details["review_id"]] = name
+        if len(numbers) != len(expected):
+            raise Failed(f"The operation made {len(numbers)} items. Its row names {len(expected)}.")
 
     def run(self, operation: Operation, at: datetime) -> OperationResult:
         action = operation.action
@@ -531,13 +1062,13 @@ class Validation:
         refusal = ""
         failures: list[str] = []
         self.names.operation(operation.name, at)
+        self.written.clear()
         pages: dict[str, object] = {}
         changed: Records = {}
         records: object = {}
         sent: object = []
         work: object = {}
         ready = False
-        outbox = REPORT.parent / OUTBOX.name
         cursor = -1
         if not isinstance(action, Press):
             with collect("pages", failures):
@@ -546,51 +1077,47 @@ class Validation:
             self.baseline.preserve(StoreSnapshot.capture(record_store.state_root()))
             ready = True
         with collect("outbox", failures):
-            cursor = outbox.stat().st_size
+            cursor = outbox_path().stat().st_size
         with collect("action", failures):
             set_clock(CLOCK_OFFSET, at)
-            if isinstance(action, (Press, MoveUp, FileQuestion)):
-                if isinstance(action, FileQuestion):
-                    outcome = self.pages.file_question(self.roles[action.recipient].row.id, action.words)
-                elif isinstance(action, MoveUp):
-                    outcome = self.pages.move_up(self.items[operation.items[0]], self.roles[action.owner].row.id)
-                else:
-                    outcome = self.pages.press(self.items[operation.items[0]], action)
-                if "failure" in outcome:
-                    failures.append(f"action: {outcome.pop('failure')}")
-                pages["action"] = self.names.normalize(outcome)
-            elif isinstance(action, Refusal):
-                try:
-                    self.tool(action)
-                except RuntimeError as error:
-                    if str(error) != f"the_list.py {action.arguments[0]} ended with 1: stderr: {action.reason}":
-                        raise
-                    refusal = str(self.names.normalize(str(error)))
-                else:
-                    raise Failed(f"The tool accepted the action. Expected refusal {action.reason!r}.")
-            else:
-                self.tool(action)
+            refusal, outcome = self.act(operation, at, cursor)
+            if "failure" in outcome:
+                failures.append(f"action: {outcome.pop('failure')}")
+            if outcome:
+                pages["action"] = outcome
         if ready:
             with collect("records", failures):
                 after = StoreSnapshot.capture(record_store.state_root())
-                self.name_addition(operation, after)
+                with collect("items", failures):
+                    self.name_additions(operation, after)
                 changed = self.baseline.diff(after, self.names)
-                if refusal and changed:
+                if isinstance(action, Refusal) and refusal and changed:
                     failures.append("The refused action changed a record.")
                 records = self.names.normalize(changed)
+        # The operation can name its new items now.
+        refusal = str(self.names.normalize(refusal))
+        if "action" in pages:
+            pages["action"] = self.names.normalize(pages["action"])
         if cursor >= 0:
-            with collect("outbox", failures), outbox.open("rb") as stream:
-                _ = stream.seek(cursor)
-                lines = [cast(OutboxLine, json.loads(line)) for line in stream]
+            with collect("outbox", failures):
+                lines = read_outbox(cursor)
                 if isinstance(action, FileQuestion):
                     self.reply_arguments = question_route(lines)
-                sent = self.names.normalize(lines)
+                sent = self.names.normalize(one_failure_each(lines) if isinstance(action, FailedSend) else lines)
         with collect("work", failures):
-            work = self.names.normalize(work_read(self.items, self.roles))
+            work = self.names.normalize(work_read(self.items, self.roles, self.owners))
+        renamed = conf.path("workflow") in self.written
+        if renamed:
+            with collect("words", failures):
+                self.pages.read_words()
         for name, item in self.items.items():
-            if name in changed:
+            # A plan save can reserve the number before the item has a file.
+            if (name in operation.items or name in changed) and item.path.exists():
                 with collect(f"pages.{name}", failures):
                     pages[name] = self.names.normalize(self.pages.read(item))
+        if renamed:
+            with collect("pages.workflow", failures):
+                pages["workflow"] = self.names.normalize(self.pages.workflow())
         return OperationResult(operation.name, records, sent, work, pages,
                                tuple(str(self.names.normalize(error)) for error in failures), refusal)
 
@@ -604,10 +1131,22 @@ def operation_timeout(number: int, frame: FrameType | None) -> None:
     cancellation.stop(OperationTimeout())
 
 
-def main(revision: str) -> int:
+def selected_parts(name: str) -> tuple[Part, ...]:
+    return PARTS if name == ALL_PARTS else tuple(part for part in PARTS if part.name == name)
+
+
+def first_operations(part: Part, first: int) -> tuple[Operation, ...]:
+    return part.operations if first == ALL_OPERATIONS else part.operations[:first]
+
+
+def main(revision: str, part: Part, first: int) -> int:
+    """Run the first operations of one part in the box."""
+    operations = first_operations(part, first)
     results: list[OperationResult] = []
     set_clock(CLOCK_OFFSET, START)
-    roles = make_roles()
+    roles = make_roles(part.roles)
+    # Only the copy uses the new model. The setting of the real List does not change.
+    list_settings.write_model(list_records.folder(staff.list_keeper_id()), list_settings.Model.NEW)
     _ = the_list.refresh_list_projections()
     with PageServer() as server, ExitStack() as resources:
         pages = Pages(server)
@@ -622,17 +1161,19 @@ def main(revision: str) -> int:
             for row in staff.local_snapshot().rows:
                 cancellation.check()
                 if row.id == keeper:
-                    validation.names.roles[row.current_session] = "keeper"
+                    validation.names.roles[row.current_session] = KEEPER
             limit = conf.read(manifest.CONFIG).whole("validation.operation_seconds")
             _ = signal.signal(signal.SIGALRM, operation_timeout)
-            for index, operation in enumerate(OPERATIONS):
+            expected = len(operations)
+            at = START - timedelta(hours=1)
+            for operation in operations:
                 cancellation.check()
+                at += timedelta(hours=1) + operation.later
                 start = time.monotonic()
                 _ = signal.alarm(limit)
                 try:
                     try:
-                        result = cancellation.interruptible(
-                            partial(validation.run, operation, START + timedelta(hours=index)))
+                        result = cancellation.interruptible(partial(validation.run, operation, at))
                     finally:
                         _ = signal.alarm(0)
                     cancellation.check()
@@ -641,13 +1182,24 @@ def main(revision: str) -> int:
                     result = OperationResult(operation.name, {}, [], {}, {}, (f"Operation exceeded {limit} seconds.",))
                 results.append(result)
                 for failure in result.failures:
-                    print(f"{operation.name}: {failure}", file=sys.stderr)
+                    print(f"{part.name}: {operation.name}: {failure}", file=sys.stderr)
                 if not isinstance(operation.action, NotBuilt):
-                    write_report(REPORT, revision, results)
-                    print(f"{operation.name} {time.monotonic() - start:.1f}s", flush=True)
-        write_report(REPORT, revision, results)
+                    write_report(REPORT, revision, results, expected=expected)
+                    print(f"{part.name}: {operation.name} {time.monotonic() - start:.1f}s", flush=True)
+        write_report(REPORT, revision, results, expected=expected)
     return int(any(result.failures for result in results))
 
 
+def arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    _ = parser.add_argument("revision")
+    _ = parser.add_argument("--part", choices=tuple(part.name for part in PARTS), required=True, help="The part to run.")
+    _ = parser.add_argument("--first", type=int, default=ALL_OPERATIONS,
+                            help="Run only this number of operations from the start of the part. 0 runs all of them.")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1]))
+    options = arguments()
+    chosen, = selected_parts(cast(str, options.part))
+    raise SystemExit(main(cast(str, options.revision), chosen, cast(int, options.first)))

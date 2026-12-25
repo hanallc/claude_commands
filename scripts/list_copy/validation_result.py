@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -33,13 +33,34 @@ class OperationResult:
 
 
 _PLANNED = {"eta", "next_check", "scheduled_check", "not_before", "parked_until", "due", "deadline",
-            "schedule", "start", "repeat", "exceptions"}
-_ITEM_FIELDS = {"number", "item", "part_of", "related_to", "blocked_by", "items"}
+            "schedule", "start", "repeat", "exceptions", "reasons"}
+_ITEM_FIELDS = {"number", "item", "part_of", "related_to", "blocked_by", "items", "earlier"}
+_TIME = r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)"
 _REFERENCE = re.compile(
-    r"(?P<time>\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))"
+    rf"(?P<time>{_TIME})"
     + r"|(?P<shown>[A-Z][a-z]{2} [0-3][0-9], [0-9]{4}, [0-2][0-9]:[0-5][0-9]) (?P<zone>[+-][0-9]{2}(?:[0-9]{2})?|[A-Z]{2,5})"
-    + r"|\b(?:L|[Ii]tem )(?P<number>\d+)\b"
+    + r"|\b(?:L|[Ii]tem |[Pp]lan )(?P<number>\d+)\b"
 )
+_ITEM_LIST = re.compile(r"\b[Ii]tems \d+(?:, \d+)*(?: and \d+)?\b")
+_WAKE_KEY = re.compile(rf"\bnot-before:(?P<number>\d+):(?P<time>{_TIME})")
+# The event IDs, page requests, notices and document revisions of the List.
+_HASH = re.compile(r"(?<![0-9a-f])(?:[0-9a-f]{64}|[0-9a-f]{48}|[0-9a-f]{32}|[0-9a-f]{24})(?![0-9a-f])")
+# The writer adds its process number and a random word to a temporary file name.
+_TEMPORARY = re.compile(r"\.\d+\.[^.\s'\"]+\.tmp\b")
+_RANDOM_LABEL = re.compile(_HASH.pattern + r"|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b")
+
+
+def _stable_order(fields: Mapping[str, object]) -> list[tuple[str, object]]:
+    """Put each label that holds a hash or a role ID last, by its content. Such a label gives another order in each run."""
+    random = [entry for entry in fields.items() if _RANDOM_LABEL.search(entry[0])]
+    if len(random) < 2:
+        return list(fields.items())
+
+    def content(entry: tuple[str, object]) -> str:
+        text = json.dumps(entry, default=str, ensure_ascii=False)
+        return re.sub(r"[0-9a-f]", "0", _HASH.sub("", text))
+
+    return [entry for entry in fields.items() if not _RANDOM_LABEL.search(entry[0])] + sorted(random, key=content)
 
 
 @dataclass
@@ -50,6 +71,8 @@ class Names:
     start: datetime
     questions: dict[str, str] = field(default_factory=dict, init=False)
     copied_faults: set[str] = field(default_factory=set, init=False)
+    # The two starts of one operation get their names from the result, because either start can win.
+    runs: dict[str, str] = field(default_factory=dict, init=False)
     _requests: dict[str, str] = field(default_factory=dict, init=False)
     _operations: list[tuple[datetime, str]] = field(default_factory=list, init=False)
 
@@ -68,11 +91,13 @@ class Names:
         return self._requests[identity]
 
     def _time(self, moment: datetime, key: str) -> str:
-        if key not in _PLANNED:
+        seconds = (moment - self.start).total_seconds()
+        # A planned time that is not a whole minute comes from the clock reading of an operation.
+        if key not in _PLANNED or seconds % 60:
             for at, name in reversed(self._operations):
                 if moment >= at:
-                    return name
-        seconds = (moment - self.start).total_seconds()
+                    hours = (moment - at) // timedelta(hours=1)
+                    return f"{name}+{hours}h" if hours else name
         return f"{int(seconds) if seconds.is_integer() else seconds:+}s"
 
     def _question_text(self, text: str, key: str) -> str:
@@ -144,12 +169,20 @@ class Names:
         if key == "request" and text and self._operations:
             identity, separator, recipient = text.partition("~")
             text = self._identity(identity) + separator + recipient
+        for run, name in self.runs.items():
+            text = re.sub(rf"(?<![\w-]){re.escape(run)}(?![\w-])", lambda match: name, text)
         for identity, role in self.roles.items():
             if "%252F" in text:
                 text = text.replace(f"%252F{identity}%252F", f"%252F{role}%252F")
             text = re.sub(rf"(?<!\w){re.escape(identity)}(?!\w)", lambda match: role, text)
         text = re.sub(r"(?<=%252F)L(?P<number>\d+)\b",
                       lambda match: self.items.get(int(match["number"]), match[0]), text)
+        text = _WAKE_KEY.sub(lambda match: f"not-before:{self.items.get(int(match['number']), match['number'])}:"
+                             + self._time(datetime.fromisoformat(match["time"]), "not_before"), text)
+        text = _ITEM_LIST.sub(lambda words: re.sub(
+            r"\d+", lambda match: self.items.get(int(match[0]), match[0]), words[0]), text)
+        text = _TEMPORARY.sub(".tmp", text)
+        text = _HASH.sub(lambda match: self._identity(match[0], "id:"), text)
         return _REFERENCE.sub(reference, text)
 
     def normalize(self, value: object) -> object:
@@ -187,7 +220,7 @@ class Names:
             if "program" in fields and "arguments" in fields and "time" in fields:
                 fields = self._outbox_line(fields)
             result: dict[str, object] = {}
-            for label, part in fields.items():
+            for label, part in _stable_order(fields):
                 child = key if label in ("before", "after") else label
                 if label == "text" and key == "record-ids/question.water":
                     child = "question_counter"
@@ -222,8 +255,31 @@ class _SavedOperation(TypedDict):
     refusal: str
 
 
-def write_report(folder: Path, revision: str, results: Sequence[OperationResult]) -> None:
-    """Keep each missing part in its place and list it in the summary."""
+class Report(TypedDict):
+    revision: str
+    count: int
+    expected_count: int
+    operations: list[_SavedOperation]
+    failures: list[dict[str, str]]
+    not_built: list[dict[str, str]]
+    not_built_count: int
+    background: list[object]
+
+
+class PartRow(TypedDict):
+    name: str
+    exit_code: int
+    count: int
+    expected_count: int
+    seconds: float
+
+
+class JoinedReport(Report):
+    parts: list[PartRow]
+
+
+def write_report(folder: Path, revision: str, results: Sequence[OperationResult], *, expected: int) -> None:
+    """Keep each missing part in its place and list it in the summary. `expected` is the number of operations of the run."""
     operations: list[_SavedOperation] = []
     background: list[object] = []
     missing: list[dict[str, str]] = []
@@ -261,10 +317,67 @@ def write_report(folder: Path, revision: str, results: Sequence[OperationResult]
                            "refusal": result.refusal,
                            "outbox": outbox, "work": save(name, "work", result.work),
                            "pages": save(name, "pages", result.pages), "failures": result.failures})
-    report = {"revision": revision, "count": len(results), "operations": operations, "failures": failures,
-              "not_built": missing, "not_built_count": len(missing), "background": background}
+    _save_report(folder, {
+        "revision": revision, "count": len(results), "expected_count": expected, "operations": operations,
+        "failures": failures, "not_built": missing, "not_built_count": len(missing), "background": background})
+
+
+def _save_report(folder: Path, report: Report) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     write_text_atomic(folder / "report.json", json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+
+
+def read_report(folder: Path) -> Report:
+    """Read the report of one part. A part that ended before its first operation has an empty report."""
+    path = folder / "report.json"
+    if not path.exists():
+        return {"revision": "", "count": 0, "expected_count": 0, "operations": [], "failures": [], "not_built": [],
+                "not_built_count": 0, "background": []}
+    return cast(Report, json.loads(path.read_text(encoding="utf-8")))
+
+
+@dataclass(frozen=True)
+class PartResult:
+    """The end of one part and its report."""
+    name: str
+    exit_code: int
+    expected_count: int
+    seconds: float
+    report: Report
+
+    @property
+    def count(self) -> int:
+        return self.report["count"]
+
+    @property
+    def incomplete(self) -> bool:
+        return self.count != self.expected_count
+
+    def failures(self) -> list[dict[str, str]]:
+        """Name the part when its operations do not explain its end."""
+        named = self.report["failures"]
+        if not self.incomplete and (named or not self.exit_code):
+            return named
+        detail = f"The part ended with exit code {self.exit_code} after {self.count} of {self.expected_count} operations."
+        return [*named, {"operation": self.name, "detail": detail}]
+
+
+def write_joined_report(folder: Path, revision: str, parts: Sequence[PartResult]) -> None:
+    """Save the operations of all parts in the given order. Without an operation there is no report."""
+    if not any(part.count for part in parts):
+        return
+    reports = [part.report for part in parts]
+    missing = [row for report in reports for row in report["not_built"]]
+    joined: JoinedReport = {
+        "revision": revision, "count": sum(part.count for part in parts),
+        "expected_count": sum(part.expected_count for part in parts),
+        "operations": [row for report in reports for row in report["operations"]],
+        "failures": [row for part in parts for row in part.failures()],
+        "not_built": missing, "not_built_count": len(missing),
+        "background": [line for report in reports for line in report["background"]],
+        "parts": [{"name": part.name, "exit_code": part.exit_code, "count": part.count,
+                   "expected_count": part.expected_count, "seconds": round(part.seconds, 1)} for part in parts]}
+    _save_report(folder, joined)
 
 
 def _read(folder: Path) -> dict[tuple[str, int], dict[str, object]]:
