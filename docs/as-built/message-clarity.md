@@ -81,7 +81,7 @@ The check covers the staff ID, the queue key, and the session or socket address 
 - A saved socket queue of the member stays in its file. A message that reached the copy limit goes to the archive, as for each member.
 - A saved relay reply to the member stays in its file for up to 15 minutes after the time of the reply. The first recovery after that time moves it to `undelivered-replies`.
   The sender of the reply then gets a delivery notice. If the sender has no mailbox that `send.py` can use, the reader for failed messages gets it.
-- The run result of a transferred worker goes to its director, also after a stopped pass. If the director is absent or transferred, it goes to the reader for failed messages.
+- The run result of a transferred worker goes to its director, also after a stopped pass. The result of a stopped run goes to the reader for failed messages, not to the director. If the director is absent or transferred, it goes to the reader for failed messages.
 - Another result or a notice for the member goes to the reader for failed messages. A transferred member is not a reader.
 - The recovery of unread messages does not run for a transferred row.
 - `send.py pending` and the Codex queue hook still show the saved messages of the queue folder to the member. They read only that folder, so they do not show held groups.
@@ -421,6 +421,7 @@ The scan reads each resolved file once and uses its suffix to select the decoder
 The scan of a plain file starts at the saved byte offset.
 Without a usable offset, the scan starts near the start time of the relay attempt.
 A binary search of the record times finds this place. A margin of five minutes allows for records that are out of order.
+A record with a much older time can cause the search to miss an arrival. Send can then send a second copy.
 The scan starts at the first byte if the attempt time or the record times are not available.
 The scan of a compressed file also starts at the first byte. The deadline of the scan also limits the search.
 The scan skips damaged transcript lines.

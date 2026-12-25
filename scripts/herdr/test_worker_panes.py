@@ -163,6 +163,7 @@ class PaneWorld(herdr.Herdr):
         self.requests: list[tuple[str, list[str], dict[str, str]]] = []
         self.outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted = herdr.PromptSubmissionNotRequired()
         self.interrupt = ""
+        self.fresh_launches: dict[str, int] = {}
         self.layouts: dict[str, dict[str, object]] = {}
         self.layout_changes: list[tuple[str, float]] = []
         self.unreadable = False
@@ -418,7 +419,7 @@ class PaneWorld(herdr.Herdr):
                   ) -> herdr.PromptSubmitOutcome | herdr.PromptSubmissionNotRequired:
             del claude_pane
             launched = self.launch(session, destination, prepared, family, arguments, prompt, timeout,
-                                   agent=agent, agent_name=agent_name)
+                                   agent=agent, agent_name=agent_name, configured=configured)
             if launched.pane != pane:
                 raise AssertionError(f"fixture started {launched.pane}; expected {pane}")
             return launched.outcome
@@ -429,13 +430,24 @@ class PaneWorld(herdr.Herdr):
             return LAUNCH_PREPARED_AGENT(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
                 agent=agent, reported_unknown=reported_unknown, agent_name=agent_name, configured=configured)
 
+    def fresh_identity(self, server_name: str, configured: LaunchConfiguration) -> str:
+        """Give a launch without a session a native ID. A staff launch gets an ID that no staff row has."""
+        if isinstance(configured, member_launch.LaunchWithoutStaff):
+            return fixture_runtime_id(f"backend-{server_name}")
+        while True:
+            number = self.fresh_launches.setdefault(server_name, 1)
+            identity = fixture_runtime_id(f"backend-{server_name}" + (f"#{number}" if number > 1 else ""))
+            if staff.snapshot().by_current_session(identity) is None:
+                return identity
+            self.fresh_launches[server_name] = number + 1
+
     def launch(self, name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
                prepared: herdr.PreparedAgentEnvironment, kind: str, agent_arguments: list[str],
                opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
                reported_unknown: str = "",
                agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE,
                configured: LaunchConfiguration = member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
-        del name, opening, reported_unknown, configured
+        del name, opening, reported_unknown
         if isinstance(destination, herdr.NewTab):
             raise AssertionError("a worker must not create a tab")
         server_name = agent_name if isinstance(agent_name, str) else agent
@@ -461,7 +473,7 @@ class PaneWorld(herdr.Herdr):
             self.interrupt = ""
             raise OSError("interrupted after split")
         identity = next((agent_arguments[index + 1] for index, argument in enumerate(agent_arguments[:-1])
-                         if argument in ("--resume", "resume", "--session-id")), fixture_runtime_id("backend-" + server_name))
+                         if argument in ("--resume", "resume", "--session-id")), "") or self.fresh_identity(server_name, configured)
         self.activate(identity, pane, cast(Literal["claude", "codex"], kind))
         pid, family, _ = self.foreground[pane]
         identity = self.processes[pid].identity.id
@@ -2207,6 +2219,109 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(len(self.world.launches), 1)
         self.assertEqual(self.world.stops, [])
         self.assertEqual(self.world.closed, [])
+
+    def release_source(self, source: staff.StaffRow,
+                       backend: staff.ClaudeBackend | staff.CodexBackend | staff.BackendUnavailable) -> SourceReleased:
+        """End the old agent in this fixture's pane server."""
+        del backend
+        _ = self.world.stop(source, self.world)
+        return SourceReleased()
+
+    def start_phase(self, name: str, run: Path, phase: str) -> worker_panes.WorkerStart:
+        """Start a worker as an assignment does, with its run and its phase."""
+        directory = run / "phases" / phase
+        if not work_name.read_work_name(directory):
+            directory.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(directory / work_name.WORK_NAME_FILE,
+                              work_name.legacy_work_name(self.parent.current_session, phase))
+        return worker_panes.start_or_resume(self.parent.id, staff.WorkerName.parse(name), "impl",
+                                            dispatch_run=worker_panes.DispatchRun(run), phase=phase)
+
+    def test_only_new_work_starts_an_empty_conversation(self) -> None:
+        families: tuple[Literal["claude", "codex"], ...] = ("claude", "codex")
+        index = 0
+        for family in families:
+            order = "claude:opus:high, codex:gpt-test:high" if family == "claude" else "codex:gpt-test:high, claude:opus:high"
+            _ = write_registry(self.root / "conf/models.conf", {
+                'roles': {'worker.' + role: order for role in ("implement", "test", "fix", "review")}})
+            for opened in (True, False):
+                for work in ("new phase", "new run", "same phase", "restore"):
+                    index += 1
+                    run = self.root / f"work-{index}"
+                    with (self.subTest(family=family, opened=opened, work=work),
+                          patch.dict(os.environ, {"UNIT_RUN_DIR": str(run)})):
+                        self.world.foreground = {"w1:p0": self.world.foreground["w1:p0"]}
+                        row = self.worker(f"impl{index + 1}", family=family)
+                        _ = self.run_state()
+                        pane = ""
+                        if opened:
+                            started = self.start_phase(row.name, run, "earlier")
+                            assert isinstance(started, worker_panes.OpenWorker), started
+                            pane = started.pane
+                        dispatch = self.recorded_dispatch(row, "completed", at=10)
+                        target = run
+                        if work == "new run":
+                            target = self.root / f"next-{index}"
+                            with patch.dict(os.environ, {"UNIT_RUN_DIR": str(target)}):
+                                _ = self.run_state()
+                        with patch.object(stop_resume, "release_source", side_effect=self.release_source) as released:
+                            result = (self.start(row.name) if work == "restore" else
+                                      self.start_phase(row.name, target, "later" if work == "new phase" else "earlier"))
+                        assert isinstance(result, worker_panes.OpenWorker), result
+                        self.assertEqual((result.row.id, result.row.name, result.row.parent), (row.id, row.name, row.parent))
+                        self.assertEqual(staff.by_id(row.id), result.row)
+                        self.assertEqual(worker_panes.worker_pass(result.row, run)["instance_id"], dispatch)
+                        if work in ("same phase", "restore"):
+                            self.assertEqual(result.row.current_session, row.current_session)
+                            released.assert_not_called()
+                            continue
+                        released.assert_called_once()
+                        self.assertNotEqual(result.row.current_session, row.current_session)
+                        arguments = self.world.requests[-1][1]
+                        self.assertNotIn("resume", arguments)
+                        self.assertNotIn("--resume", arguments)
+                        self.assertNotIn(str(row.current_session), arguments)
+                        self.assertNotIn(pane, self.world.locations)
+                        backend = staff.backend(row)
+                        assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend))
+                        self.assertTrue(worker_admission.transcript_source(row, backend).is_file())
+
+    def test_failed_publication_of_new_work_continues_at_the_next_assignment(self) -> None:
+        run = self.run_state()
+        row = self.worker(family="codex")
+        _ = self.recorded_dispatch(row, "completed", at=10)
+        row = staff.by_id(row.id)
+        assert row is not None
+        with patch.object(stop_resume, "release_source", side_effect=self.release_source):
+            with patch.object(staff, "update_current_session", side_effect=staff.StaffRefused("publication unavailable")):
+                failed = self.start_phase(row.name, run, "later")
+            self.assertNotIsInstance(failed, worker_panes.OpenWorker)
+            self.assertEqual(staff.by_id(row.id), row)
+            started = self.start_phase(row.name, run, "later")
+        assert isinstance(started, worker_panes.OpenWorker), started
+        self.assertEqual(started.row.id, row.id)
+        self.assertNotEqual(started.row.current_session, row.current_session)
+
+    def test_unreadable_last_pass_refuses_a_new_conversation(self) -> None:
+        run = self.run_state()
+        row = self.worker(family="codex")
+        _ = self.recorded_dispatch(row, "completed", at=10)
+        self.record_command("finish-phase", "--status", "completed", at=12)
+        self.record_command("start-phase", "--phase-id", "later", "--phase-title", "Later", at=13)
+        row = staff.by_id(row.id)
+        assert row is not None
+        self.assertIs(worker_panes.last_pass(row, run, "earlier"), worker_panes.LastPass.THIS_PHASE)
+        self.assertIs(worker_panes.last_pass(row, run, "later"), worker_panes.LastPass.OTHER_WORK)
+        with (run / "history.jsonl").open("a", encoding="utf-8") as ledger:
+            _ = ledger.write(f'{{"event_type":"pass_started","worker_id":"{row.id}"\n')
+        with patch.object(stop_resume, "release_source", side_effect=self.release_source) as released:
+            result = self.start_phase(row.name, run, "later")
+        assert isinstance(result, worker_panes.StartRefused), result
+        self.assertIs(result.reason, worker_panes.StartRefusal.LAST_PASS_UNREADABLE)
+        self.assertEqual(len(result.detail.splitlines()), 1)
+        released.assert_not_called()
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertEqual(self.world.launches, [])
 
     def test_policy_change_keeps_the_pane_with_an_unreadable_launch_environment(self) -> None:
         first = self.start()
