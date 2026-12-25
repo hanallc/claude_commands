@@ -180,7 +180,7 @@ from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, AtomicPublicati
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
 from scripts.notify.push_catalog import NEEDS_GO_ASK, NEEDS_GO_TEXT
-from scripts.message import courier_move, courier_send, mailbox_guard, review_hold, send_budget, session_send
+from scripts.message import courier_alarm, courier_move, courier_send, mailbox_guard, review_hold, send_budget, session_send
 from scripts.message.review_hold import (
     log_release_wait as log_release_wait, machine as machine, now as now, report_release_error as report_release_error,
     MESSAGE_LINE_BREAK, quote_sender_lines as quote_sender_lines, sent_line as sent_line,
@@ -16425,7 +16425,17 @@ def _ask_courier(options: Options, message: Message, handoff: courier_send.Couri
                                           courier_send.unknown_report(handoff["id"]))
     if stderr:
         print(stderr.rstrip("\n"), file=sys.stderr)
-    return courier_send.read_answer(returncode, stdout, handoff["id"])
+    answer = courier_send.read_answer(returncode, stdout, handoff["id"])
+    if answer.outcome in ("sent", "kept"):
+        courier_alarm.clear(STATE)
+    return answer
+
+
+def _outbox_times() -> list[float]:
+    """The time of each message that waits for cargo-courier on this machine."""
+    outbox = queue_path(staff_queue_key(outbox_identity("")))
+    return [datetime.fromisoformat(entry["time"]).timestamp()
+            for path in outbox.parent.glob(f"{outbox.stem}*{outbox.suffix}") for entry in read_queue(path)]
 
 
 def _courier_not_started(message: Message, attempt: CourierAttempt, error: OSError | conf.Unusable, *,
@@ -16451,6 +16461,10 @@ def _courier_not_started(message: Message, attempt: CourierAttempt, error: OSErr
     except (OSError, ValueError, conf.Unusable, staff.StaffRefused, mailbox_guard.MailboxNotOwned) as fault:
         # No fault in the notice changes the result of the send.
         print(f"send.py: no notice about {member}: {fault}", file=sys.stderr)
+    try:
+        courier_alarm.report_fault(STATE, now().timestamp(), error, _outbox_times)
+    except (OSError, ValueError) as fault:
+        print(f"send.py: no alert for nate about cargo-courier: {fault}", file=sys.stderr)
     return result
 
 

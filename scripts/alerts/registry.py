@@ -474,6 +474,8 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("send_repeat_guard", "repeat_count", Unit.COUNT, after=" copies"),
                _seconds("send_repeat_guard", "window_seconds")),
               "Sender", NONE, "Window ends", "scripts/message/repeat_guard.py", switch=Switch.ALWAYS),
+        Alert(83, "cargo-courier stopped", "cargo-courier does not start while a message waits for it", _fixed("10 min"), "Phone",
+              _fixed("Once"), "It takes a message", "scripts/message/courier_alarm.py"),
         Alert(47, "Held news", "nate does not see news in time", _fixed("15 min"), "Phone", _fixed("Once"),
               "nate types", "scripts/message/escalate.py"),
         Alert(48, "Phone silence", "nate is idle", _fixed("Idle time"), "Phone", _fixed("Per change"), "nate active",

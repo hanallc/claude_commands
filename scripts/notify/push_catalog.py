@@ -586,6 +586,16 @@ ENTRIES = (
             "free": "140.0 GiB", "floor": "150.0 GiB",
             "recommendation": "Review ~/old-output first (recommended): deleting it frees 26.0 GiB, which covers the 10.0 GiB shortfall."})),
         purpose="A low-disk alert recommends one folder for natedev review."),
+    PushText("message.courier_stopped", "send.py", "decision", "Agent messages are stuck on {machine}",
+        ActionTemplate("Ask a session on {machine} to repair cargo-courier, the program that sends messages between agents."),
+        "cargo-courier did not start for 10 minutes. The cause is: {reason}.\n\n"
+        + "{waiting} for it. No message is lost: they are on the disk and go out when the program starts again.\n\n"
+        + "This command shows them on {machine}: cat ~/.local/state/message/queue/*courier-outbox*",
+        (PushExample("absent", {"machine": "natedev", "waiting": "3 messages wait",
+            "reason": "cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin"}),
+         PushExample("one_waits", {"machine": "Mac", "waiting": "1 message waits",
+            "reason": "Permission denied: /Users/natepiano/.cargo/bin/cargo-courier"})),
+        purpose="The message program does not start, and messages wait for 10 minutes."),
     # GPU watch examples use the Xid codes in the user's 2026-10-30 alert request.
     PushText("nixos.gpu_stopped", "gpu", "decision", "natedev GPU stopped",
         ActionTemplate("Restart natedev."),

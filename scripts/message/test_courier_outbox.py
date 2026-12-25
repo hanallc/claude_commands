@@ -9,12 +9,14 @@ import time
 from typing import cast, override
 from unittest import mock
 
+from scripts.alerts import switch
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import review_hold, send
+from scripts.message import courier_alarm, review_hold, send
 from scripts.message.courier_result_test_support import FAILED, HELD, RESULT_TABLE, SAVED, UNCERTAIN
 from scripts.message.send_test_support import setUpModule as setUpModule
 from scripts.message.test_courier_guard import BODY, MEMBER, OWNER_KEY
 from scripts.message.test_courier_send import NO_RECORD, ONCE, REFUSED, SILENT, Call, CourierSendFixture
+from scripts.notify import push_texts
 from scripts.production import courier_index, staff
 
 RUN = "fixture-run"
@@ -243,6 +245,55 @@ class CourierOutboxTests(CourierSendFixture):
         self.assertEqual(len(notices), 2, notices)
         for text in notices:
             self.assertIn("cargo-courier delivers no message from ", text)
+
+    def release_without_program(self, *minutes: float, sent: bool = True) -> list[str]:
+        """Try the outbox at each time without cargo-courier, and return the text of each push to nate."""
+        with (mock.patch.object(courier_index, "find_courier", side_effect=ABSENT),
+              mock.patch.object(push_texts, "send_user_push", return_value=sent) as push):
+            for at in minutes:
+                _ = self.release(minutes=at)
+        return [cast(push_texts.RenderedPush, call.args[0]).message for call in push.call_args_list]
+
+    def test_nate_gets_one_push_for_one_stop_of_the_program(self) -> None:
+        _ = self.move_readers()
+        self.save_run_result()
+        self.assertEqual(self.release_without_program(0, 9.9), [])
+        text, = self.release_without_program(10.1, 14, 40, 600)
+        # The other one is the daily notice for the reader, which needs the same program.
+        self.assertIn("2 messages wait for it.", text)
+        self.assertIn("The cause is: no program.\n", text)
+        # The program starts again. The message goes out one time, and the fault ends.
+        _ = self.release(minutes=601)
+        _ = self.release(minutes=602)
+        self.assertEqual(([call.body for call in self.sends()], self.outbox()), ([BODY], []))
+        send.queue_run_result(MEMBER, f"{RUN}-second", BODY)
+        self.assertEqual(self.release_without_program(620, 629), [])
+        self.assertEqual(len(self.release_without_program(631, 640)), 1)
+
+    def test_a_push_that_fails_is_sent_again(self) -> None:
+        _ = self.move_readers()
+        self.save_run_result()
+        self.assertEqual(len(self.release_without_program(0, 11, 12, sent=False)), 2)
+        self.assertEqual(len(self.release_without_program(13, 14)), 1)
+
+    def test_nate_gets_no_push_without_a_waiting_message(self) -> None:
+        _ = self.add_reader()
+        self.save_run_result()
+        self.assertEqual(self.release_without_program(*[0] * send.delivery_copy_limit()), [])
+        # The reader has an old mailbox and got the message. The fault stays.
+        self.assertEqual(self.outbox(), [])
+        self.assertTrue((send.STATE / courier_alarm.FAULT).exists())
+        with (mock.patch.object(courier_index, "find_courier", side_effect=ABSENT),
+              mock.patch.object(send, "now", return_value=send.now() + timedelta(minutes=20))):
+            self.assertEqual(self.send_report().outcome, "kept")
+        self.assertEqual(self.release_without_program(25), [])
+        self.assertEqual(len(self.release_without_program(31)), 1)
+
+    def test_nate_gets_no_push_when_the_alert_is_off(self) -> None:
+        _ = self.move_readers()
+        self.save_run_result()
+        with mock.patch.object(switch, "allowed", return_value=False):
+            self.assertEqual(self.release_without_program(0, 11), [])
 
     def test_a_message_goes_to_the_old_mailbox_after_a_rollback(self) -> None:
         self.answer(FAILED)
