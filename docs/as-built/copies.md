@@ -198,14 +198,14 @@ Each completed release writes a `sweep_trim` row with the `copy release` cause a
 
 Both commands use the checkout check of the disk cleanup, `finished_output.check_numbered_checkout` (List 6506).
 The remover does the check under the claim lock and the lease lock, directly before it moves and deletes the folder.
-No option goes around the check. The copy stays for each of these reasons:
+Only `--not-needed` takes away one reason, for exact commits. The copy stays for each of these reasons:
 
 - The checkout has a changed tracked file or an untracked file.
 - HEAD is a commit outside `origin/main`, or Git cannot prove that it is not.
 - The checkout has an ignored file that no build or tool makes again.
 - The checkout holds a lint copy that must stay.
 - Only the HEAD reflog of the copy names a commit that was made in the copy.
-- The HEAD reflog of the copy is absent or damaged, or Git cannot find one of its commits.
+- The HEAD reflog of the copy is absent, empty or damaged, or Git cannot find one of its commits.
 - The Git status or the process scan gives no answer, or a process works in the checkout.
 
 A copy of an unmerged commit thus stays until `origin/main` holds that commit.

@@ -303,8 +303,8 @@ def _reflog_commits_made_here(registration: int) -> list[str]:
         if not stat.S_ISREG(os.fstat(log).st_mode):
             raise ValueError("the reflog is not a regular file")
         data = opened.read()
-    if data and not data.endswith(b"\n"):
-        raise ValueError("the last reflog entry is not complete")
+    if not data.endswith(b"\n"):
+        raise ValueError("the reflog is empty, or its last entry is not complete")
     commits: dict[str, None] = {}
     for number, line in enumerate(data.split(b"\n")[:-1]):
         head, _, message = line.partition(b"\t")
@@ -364,11 +364,13 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                     made = set(_reflog_commits_made_here(checkout.registration)) - reflog.not_needed
                     if made:
                         listed = subprocess.run(
-                            [*command, "rev-list", "--single-worktree", "--no-commit-header", "--format=%H%x09%cI%x09%s",
+                            [*command, "rev-list", "--single-worktree", "--no-commit-header", "--encoding=UTF-8", "--format=%H%x09%cI%x09%s",
                              *sorted(made), "--not", *(f"--exclude={name}" for name in _WORKTREE_REFS), "--all"],
                             cwd=child.work_tree, env=env, pass_fds=checkout.descriptors, capture_output=True,
                             timeout=timeout, check=True)
                         rows = [line.split("\t", 2) for line in listed.stdout.decode(errors="replace").split("\n") if line]
+                        if any(len(row) != 3 or not _COMMIT_ID.fullmatch(row[0].encode()) for row in rows):
+                            raise ValueError("Git gave a commit list that cannot be read")
                         own = tuple(OwnCommit(commit, date, display_field(subject)) for commit, date, subject in rows
                                     if commit in made)
                 failure = WorktreeKeepReason.STATUS_UNAVAILABLE

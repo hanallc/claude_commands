@@ -2807,8 +2807,6 @@ def remove_numbered_copy(path: Path, *, not_needed: Collection[str] = ()) -> Non
                 record_removal=record_unit_lock_removal,
             )
         except (OSError, ValueError) as error:
-            if isinstance(error, CopyError):
-                raise
             raise CopyError(f"kept {path}: {_kept_reason(path, error)}") from error
         if removed_locks:
             print(f"removed {path}: locks of a gone unit")

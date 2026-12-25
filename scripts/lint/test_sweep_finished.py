@@ -3428,6 +3428,24 @@ sys.exit(status)
                 self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), tip)
                 self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
 
+    def test_retired_copy_with_an_own_commit_beside_its_head_stays(self) -> None:
+        path, other = self.unpublished_copy(1)
+        _ = worktrees.git(path, "checkout", "--detach", self.commit)
+        _ = (path / "source.txt").write_text("the work at HEAD")
+        head = commit_repository(path, "The work at HEAD")
+
+        def check() -> checkout_safety.CheckedRetiredHead | None:
+            return finished_output.check_numbered_checkout(path, path, observed.__setitem__, delete_started=False, retired=True)
+
+        observed: dict[Path, checkout_safety.WorktreeKeepReason] = {}
+        with self.assertRaisesRegex(finished_output.CopyCheckoutKept, f"no ref holds: {other[:12]}; owner: unit"):
+            _ = check()
+        self.assertEqual(observed, {path: checkout_safety.WorktreeKeepReason.OWN_COMMITS})
+        _ = worktrees.git(self.source, "branch", "saved", other)
+        checked = check()
+        assert checked is not None
+        self.assertEqual(checked.commit, head)
+
     def test_retired_copy_survives_failed_write_wrong_ref_and_changed_head(self) -> None:
         inbox = self.notice_inbox()
         for number, case in enumerate(("write", "wrong ref", "changed HEAD", "during status"), 1):

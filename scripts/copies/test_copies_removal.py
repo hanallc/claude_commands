@@ -229,6 +229,7 @@ class StandingTests(StandingCopyFixture):
         commit = self.git(self.source, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "No message in the reflog")
         entry = f"{self.head} {commit} Name <name@example.invalid> 1 +0000"
         for case, text, reason in (("absent", None, "Git could not check the reflog of the copy"),
+                                   ("empty", "", "Git could not check the reflog of the copy"),
                                    ("cut", entries + entry, "Git could not check the reflog of the copy"),
                                    ("damaged", entries + "damaged\n", "Git could not check the reflog of the copy"),
                                    ("lost commit", f"{entries}{self.head} {'1' * 40} Name <n@example.invalid> 1 +0000\tcommit: x\n",
