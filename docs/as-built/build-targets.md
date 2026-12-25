@@ -278,6 +278,7 @@ Drain keeps the run of each started step by `BUILDLOG_RUN`, as on natedev, so ea
 
 `clear` stops existing queued gates and running builds outside the hold's allow rules.
 `drain` keeps existing runs that work until they finish, also between their steps; a run that only waits waits for the release.
+A drain over a live hold of the same holder looks for no new runs. It keeps only the runs that the hold already keeps and each `--keep`.
 Both accept `--keep PID` and require `--release-eta HH:MM --zone IANA`.
 Both require a reason with `--for`. The command does not verify the words.
 The dated form `YYYY-MM-DDTHH:MM` permits a later date in that zone.

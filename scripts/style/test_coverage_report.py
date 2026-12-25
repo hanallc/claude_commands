@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.style.fixture_storage_test_support import fast_fixture_storage
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import json
@@ -89,6 +90,7 @@ class CoverageReportTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(fast_fixture_storage())
         cls.repository_seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         builder = cls(methodName="runTest")
         builder.repo = cls.repository_seed
@@ -119,6 +121,7 @@ class CoverageReportTests(unittest.TestCase):
         _ = self.git("config", "user.name", "Coverage report tests")
         _ = self.git("config", "user.email", "coverage@example.invalid")
         _ = self.git("config", "commit.gpgsign", "false")
+        _ = self.git("config", "core.fsync", "none")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\n')
         for crate in ("alpha", "beta"):
             self.write(f"crates/{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "0.1.0"\n')

@@ -94,6 +94,7 @@ The Mac Linux guest stores its affected-module fact cache under `<build root>/cl
 The guest copies the cache through the default gate state folder in the run. It skips the cache when `GATE_STATE_DIR` is set.
 Each numbered copy uses its own real `target` directory.
 Each `r*` test run folder lives in `test-runs` in the checkout's build output, for example `/build/claude/main/test-runs` for `~/.claude` on natedev; a checkout without a model output uses `$TMPDIR/test-runs` (see `merge-gate-and-test-speed.md`).
+A style test with a repository or ledger fixture also makes one `r*` folder in `/dev/shm/test-runs` when the machine has `/dev/shm` (`scripts/style/fixture_storage_test_support.py`).
 
 The unit word names the unit. Use a unit word for only one active unit. A new unit can reuse a retired unit's word. The folder rules reserve `main` and `ci`.
 
@@ -453,9 +454,14 @@ Low build disk is one more trigger. After each measurement, `buildlog disk` call
 Both triggers assess the repository's build folders and registered worktrees.
 The borrower check can read Git metadata outside the repository.
 The push and retirement wait only for submission. A sweep failure stays separate from the push or retirement result.
-Only one unused-folder sweep runs at a time. Each run except `--dry-run` holds `unused-folders.lock` in the lint sweep state folder. A second sweep prints one line and stops before its first check. A run started from the command line reads each later module from the commit that was installed at its start. So a new version of the code does not change the checks of a run.
+Only one unused-folder sweep runs at a time. Each run that reads build folders, except `--dry-run`, holds `unused-folders.lock` in the lint sweep state folder. A second sweep of one repository prints one line and stops before its first check. A second whole-disk sweep waits up to `disk_cleanup.lock_wait_seconds` (`lint.conf`) for the lock. It stops if the lock stays held.
+A sweep that starts in a natedev build hold prints one line and stops before it reads a build folder. This rule covers the timer sweep, the sweep after a push or a retirement, the low-disk sweep and the daily sweep. A full disk makes no exception. A `--dry-run` starts in a hold too.
+A whole-disk sweep checks the hold again when it gets the lock. A sweep that already reads folders continues when a hold starts.
+The sweep saves no request. The timer starts a sweep of all managed repositories each two hours. The first timer sweep after the hold covers the folders of each sweep that did not start. It does not do the full judgment of the daily sweep (`--judge-all`). That judgment waits for the next daily sweep outside a hold.
+A hold of only the Mac does not stop the sweep.
+A run started from the command line reads each later module from the commit that was installed at its start. So a new version of the code does not change the checks of a run.
 A push to main starts the sweep and `tips.py landed` by `systemd-run --user`. In a test run, this start needs a `systemd-run` stub in the test folders. With the real `systemd-run`, `output_sweep_request` starts nothing and prints `lint sweep: submission failed: … a test run starts no real detached sweep`.
-The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
+The nightly sweep (`--all-machines`) sweeps only natedev, with all managed repositories.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 Each sweep, including a report run, sends at most one message to the `build-folder-sweep-alerts` duty holder.
 The message lists new kept folders and their reasons in path order.
@@ -515,7 +521,7 @@ The record is in `judged-outputs.json` in the lint sweep state folder. It names 
 - The record holds a digest of the folder times (`target_leftovers.folder_times`): each profile folder, its `deps`, `.fingerprint`, `build` and `incremental` folders, each package folder and each crate folder. They are read before the judgment, so a build during the judgment makes the record differ.
 - The record also holds the change time of the member that becomes older than the cutoff first. When it is older, the output is judged again.
 - A missing, damaged or older record means a full judgment. A failed read, a held Cargo lock, a stop signal or a listed part makes no record.
-- A build that writes only into a unit that exists can stay hidden from the folder times. The daily sweep (`--all-machines`, which runs `--unused-folders --judge-all`) ignores the records and writes them new, so such a change waits one day at most.
+- A build that writes only into a unit that exists can stay hidden from the folder times. The daily sweep (`--all-machines`, which runs `--unused-folders --judge-all`) ignores the records and writes them new. Such a change waits for the next daily sweep that starts outside a natedev build hold.
 - A full sweep keeps only the records of its outputs. `--dry-run` reads and writes no record.
 - The line `sweep parts: N of M outputs have no change since their last judgment` gives the count.
 
@@ -644,7 +650,16 @@ The same sweep reads the session root (`scripts/lint/session_sweep.py`, List 282
 It does not read a dot name, `claude-<uid>` (`tmp_sweep`) or `run` (`unit_runs`).
 
 Claude starts share publication holds on `.holds`, `.id` and `.lock`.
-Each start holds its candidate folder names exclusively while it checks the session registry.
+Each start reads its candidate names in order without a hold. It skips a name that the record or the files show as taken.
+At the first name whose record it could take, it reads the session registry one time for this walk.
+It skips a name only when this read proves that the recorded session runs.
+It holds each other name exclusively, one name at a time. If the name has a record, it tries the folder lock under this hold.
+A busy folder lock needs no more registry reads. With a free lock, the start reads the registry again and checks the recorded session.
+If that read finds an unreadable registry record, the start reads the registry one more time for that session.
+It then takes the root lock and the folder lock. If the name is no longer free, it releases all and tries the next name.
+Thus the count of open files at a start does not grow with the count of used names.
+For a session without a usable index link, the session mover (`scripts/lib/session_move.py`) holds each candidate name at the same time, through the first name with no prior claim.
+Until the migration of legacy records ends, each hold also includes the legacy names.
 The launcher keeps a folder if its session runs or the launcher cannot confirm that the session ended.
 The root lock protects the final selection, the records and the index.
 Claude inherits the folder lock and uses `<session folder>/unit/tmp` as `TMPDIR`.
