@@ -721,7 +721,7 @@ class StopMoveTests(unittest.TestCase):
             pending, = saved
             self.assertEqual(moves.read_latest_request(identity), pending)
             self.assertEqual(moves.group_admission_target(batch, identity), TARGET)
-            accounts.recover_local_group_batches()
+            accounts.recover_local_group_batches("units")
             recovered = moves.read_latest_request(identity)
             assert isinstance(recovered, moves.LatestMoveRequest)
             self.assertEqual(recovered.target, TARGET)
