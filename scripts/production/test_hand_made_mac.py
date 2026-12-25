@@ -46,6 +46,9 @@ NATEDEV_RAN = b"hand made ran\n"
 MIRROR = "mirror/repo"
 PLACEMENT = MacPlacement("mac-host", "fixture-episode", "attempt-mac")
 ZSH = shutil.which("zsh")
+# The real folders, read before a test puts fixture folders in their place.
+REAL_SYSTEM_FOLDERS = hand_made_mac.MAC_SYSTEM_FOLDERS
+REAL_PROGRAM_FOLDERS = hand_made_mac.MAC_PROGRAM_FOLDERS
 
 
 @dataclass
@@ -430,6 +433,42 @@ class StartScriptTests(unittest.TestCase):
                        "RUSTFLAGS": "-Zcode", "PYTHONPATH": "/nonexistent"}
         return subprocess.run([str(ZSH), "-c", script], env=environment, cwd=self.home, capture_output=True,
                               text=True, check=False)
+
+    def use_real_folder_order(self) -> dict[str, Path]:
+        """Put a fixture folder in the position of each real program folder, and give the fixture folders."""
+        fixtures = {folder: self.home / folder.lstrip("~/") for folder in REAL_PROGRAM_FOLDERS}
+        for path in fixtures.values():
+            path.mkdir(parents=True)
+        for name, real in (("MAC_SYSTEM_FOLDERS", REAL_SYSTEM_FOLDERS), ("MAC_PROGRAM_FOLDERS", REAL_PROGRAM_FOLDERS)):
+            folders = tuple(str(fixtures[folder]) for folder in real)
+            _ = self.enterContext(mock.patch.object(hand_made_mac, name, folders))
+        return fixtures
+
+    def test_a_started_program_finds_cargo_nextest_in_the_cargo_folder_before_the_nix_folders(self) -> None:
+        folders = self.use_real_folder_order()
+        for folder in ("~/.cargo/bin", "/run/current-system/sw/bin", "/nix/var/nix/profiles/default/bin"):
+            write_shell(folders[folder] / "cargo-nextest", f"echo '{folder}'\n")
+        # The starter finds cargo-nextest on its PATH, as cargo does; cargo-nextest is no word of the command.
+        write_shell(folders["/usr/bin"] / "starter", "exec cargo-nextest\n")
+        result = self.run_script(("starter",))
+        self.assertEqual((result.returncode, result.stdout), (0, f"{START}\n~/.cargo/bin\n"), result.stderr)
+
+    def test_a_file_in_the_cargo_folder_with_the_name_of_a_macos_program_does_not_start(self) -> None:
+        folders = self.use_real_folder_order()
+        for folder in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+            name = "program" + folder.replace("/", "-")
+            write_shell(folders[folder] / name, f"echo '{folder}'\n")
+            write_shell(folders[folder] / f"start-{name}", f"exec {name}\n")
+            replacement = folders["~/.cargo/bin"] / name
+            with self.subTest(folder=folder, start="a program that the started program finds on PATH"):
+                write_shell(replacement, "echo replaced\n")
+                result = self.run_script((f"start-{name}",))
+                self.assertEqual((result.returncode, result.stdout), (0, f"{START}\n{folder}\n"), result.stderr)
+            with self.subTest(folder=folder, start="the first word"):
+                # A Mach-O 64 bit start passes the check of the word, so only the folder order selects the program.
+                _ = replacement.write_bytes(bytes.fromhex("cffaedfe") + bytes(12))
+                result = self.run_script((name,))
+                self.assertEqual((result.returncode, result.stdout), (0, f"{START}\n{folder}\n"), result.stderr)
 
     def test_the_program_environment_holds_only_allowed_names(self) -> None:
         result = self.run_script(("env",))

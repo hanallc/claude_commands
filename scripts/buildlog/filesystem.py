@@ -134,18 +134,25 @@ def filesystem_floors(floor: int, targets: Sequence[str], *, lint_settings: conf
 InodeKey = tuple[int, int]
 
 
-def folder_file_blocks(directory: str, excluded: Collection[str] = ()) -> Iterator[tuple[InodeKey, int]]:
+def ignore_error(_error: OSError) -> None:
+    """Continue the walk without the entry that cannot be read."""
+
+
+def folder_file_blocks(directory: str, excluded: Collection[str] = (),
+                       on_error: Callable[[OSError], None] = ignore_error) -> Iterator[tuple[InodeKey, int]]:
     frontier = [directory]
     while frontier:
         try:
             with os.scandir(frontier.pop()) as entries:
                 listed = list(entries)
-        except OSError:
+        except OSError as error:
+            on_error(error)
             continue
         for entry in listed:
             try:
                 info = entry.stat(follow_symlinks=False)
-            except OSError:
+            except OSError as error:
+                on_error(error)
                 continue
             if stat.S_ISDIR(info.st_mode):
                 if entry.path not in excluded:
@@ -155,10 +162,10 @@ def folder_file_blocks(directory: str, excluded: Collection[str] = ()) -> Iterat
 
 
 def directory_blocks(directory: str, seen: set[InodeKey] | None = None,
-                     excluded: Collection[str] = ()) -> int:
-    """Count each file inode once across the measured directories."""
+                     excluded: Collection[str] = (), on_error: Callable[[OSError], None] = ignore_error) -> int:
+    """Count each file inode once across the measured directories. on_error gets each entry that cannot be read."""
     found: dict[InodeKey, int] = {}
-    for key, size in folder_file_blocks(directory, excluded):
+    for key, size in folder_file_blocks(directory, excluded, on_error):
         _ = found.setdefault(key, size)
     if seen is None:
         return sum(found.values())

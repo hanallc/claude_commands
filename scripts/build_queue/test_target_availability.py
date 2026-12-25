@@ -92,7 +92,7 @@ class AvailabilityRowTests(unittest.TestCase):
         self.assertEqual(targets.kept_claim_text(replace(kept, since=SINCE), "", UTC),
                          "kept for cleanup: cargo-liner doc workspace since 13:50 UTC")
         # The date form uses the zone it compares in, not the user zone setting.
-        self.assertEqual(targets.kept_since_text(kept.since, ZoneInfo("America/Los_Angeles")), "Nov 12, 2026, 05:50 PST")
+        self.assertEqual(targets.since_text(kept.since, ZoneInfo("America/Los_Angeles")), "Nov 12, 2026, 05:50 PST")
 
     def test_mac_block_and_two_natedev_holds_name_owner_reason_and_times(self) -> None:
         snapshots = (snapshot(MAC, MAC_BLOCK), snapshot(NATEDEV, *NATEDEV_HOLDS))
@@ -203,6 +203,13 @@ class MacRouteTests(unittest.TestCase):
         unreadable = target_availability.MacRoutes(target_availability.SnapshotsUnreadable("targets.conf: missing"), {}, UTC)
         self.assertEqual(unreadable.holds("/r"), "state unreadable, targets.conf: missing")
         self.assertEqual(target_availability.MacRoutes((snapshot(NATEDEV, targets.Free()),), {}, UTC).holds("/r"), "")
+
+    def test_a_second_mac_first_in_the_order_does_not_take_the_place_of_the_mac(self) -> None:
+        second = replace(MAC, name="second")
+        snapshots = (snapshot(second, targets.Unreachable("away")), snapshot(MAC, targets.Free()))
+        self.assertEqual(target_availability.MacRoutes(snapshots, {}, UTC).holds("/r"), "")
+        self.assertEqual(target_availability.macos_snapshot(snapshots), snapshots[1])
+        self.assertEqual(target_availability.macos_snapshot(snapshots[:1]), snapshots[0])
 
     def test_a_busy_mac_holds_a_repository_only_with_its_own_claims(self) -> None:
         self.use_target_config()

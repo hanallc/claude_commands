@@ -76,7 +76,7 @@ Each operation is a short list of plain steps. A rerun with nothing to change pr
    A configured producer without a row uses the shared first-admission path.
    [Producer launch and admission](../as-built/shutdown-and-restart.md#producer-launch-and-admission) defines its reservation and identity checks.
 3. **Stop all, restart all** (user, 2026-10-08): one loop. Stop each live row, then start each.
-4. **Folder move:** stop the unit and its workers. Run `git worktree move`. Write `worktree`. Start each.
+4. **Folder move:** stop the unit and its workers. Move the checked folder and repair Git. Write `worktree`. Start each.
 5. **Rename** (user, 2026-11-04): write `name`. A same-name rename only sets the displays. A new name replaces the old name at the end of the folder name and the branch name; the prefix and the parent folder stay. Move the folder (step 4). Run `git branch -m`. Set the displays. A folder or branch that does not end with the old name prints one anomaly line and keeps its name.
    - A new unit folder is `<checkout>-<unit>` next to its production checkout: `~/rust/cargo-liner-port`, `~/worktrees/claude-natedev-builds-aws`.
    - The sdlc units and organon sit at `~/worktrees/<unit>` with no prefix. They keep those folders.

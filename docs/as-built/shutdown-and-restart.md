@@ -10,9 +10,11 @@ Callers handle `ProcessLookupError` when the group has ended.
 Shell callers use their checkout's helper through `scripts/lib/py`.
 The helper returns exit 3 for a missing group and exit 2 for refusal or failure.
 `test_process_group.unguarded_group_signals` checks Python references, embedded scripts, and shell commands for unguarded signals.
-`run_process_group(command, timeout=..., env=...)` runs a command in its own group and returns its text output.
+`run_process_group(command, timeout=..., cwd=..., env=...)` runs a command in its own group and returns its text output.
 It waits up to the timeout for the command to exit, then stops the whole group.
 After a timeout it stops the group and raises `subprocess.TimeoutExpired` with the output.
+In a `deferred_stops` region, a signal ends the wait, but it does not interrupt the start or the stop of the group.
+On macOS, a group that holds only its exited leader gives a permission error, which the stop accepts.
 Output goes to temporary files, so a helper process that keeps the output open cannot delay the result.
 Bytes that are not UTF-8 decode as replacement characters.
 `stop_process_group(process)` sends TERM, then KILL, to the group of a `start_new_session` child and closes its pipes.
@@ -338,12 +340,12 @@ It can retire a prompt observed before the stop and preserves a prompt first obs
 Stall-watch retries a failed retirement.
 A move reuses the prepared launch and pane when they identify the same live unit.
 Before launch, Herdr checks that the selected pane contains its empty shell.
-Herdr resets the keyboard mode on the shell terminal before each Ctrl-G.
-It writes the reset and a random title together.
+Before each Ctrl-G, Herdr turns off both extended key modes on the shell terminal: the Kitty keyboard protocol and xterm `modifyOtherKeys`.
+It writes both resets and a random title together.
 It waits for the pane to report that title, then restores the printable characters of the previous title.
 If the terminal lookup or write fails, Herdr prints a warning and sends Ctrl-G.
 Ctrl-G clears unfinished shell input.
-If the last line ends in `3;5u`, Herdr repeats the reset and Ctrl-G.
+If the last line ends in `3;5u` or `103~`, Herdr repeats the reset and Ctrl-G.
 For a continuation prompt, Herdr reads the screen again without another Ctrl-G.
 If the title or a clean prompt does not appear before the deadline, Herdr sends no command.
 The error names the missing step.
@@ -609,19 +611,24 @@ The command uses `--group` when the legacy report names a group.
 The journal writer rolls back an incomplete append before it releases the journal lock.
 The refusal watcher reads the row lock, and the unit watchdog holds it through recovery.
 
-The batch keeps the showrunner notices and sends a phone alert for members that still need help.
+The batch keeps the showrunner notices and sends alert 82 for members that still need help.
+Alert 82 is one urgent message to the holder of the `move-faults` duty. The phone gets no alert.
+The message shows the group, the account to leave, the next account, the qualified names, the cause and the command to retry pending moves.
 A scheduled move can send an alert during a wait. It retries unconfirmed alerts at the end.
 An alert error does not stop the move.
-The push shows qualified names and gives a short command to retry pending moves.
-If the names and the phone footer exceed the push limit, the message gives a command to read the full list.
-The group and target identify the phone push for repeat suppression.
-For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
+The group, the target, the pending sessions and their causes identify the message for repeat suppression.
+The batch ID is not in the key, because each automatic retry makes a new batch.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
 No automatic start uses an account with 0% of its weekly usage left and no paid credits.
 The producer upkeep, the unit watchdog and the start of a parked worker for a run result read `accounts.exhausted_account`.
 An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
-A standalone resume failure uses a keyed `accounts.restart_failed` push.
-If the account has 0% left, the push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
+A start that fails after an account move sends alert 82 to the `move-faults` duty holder and no phone push.
+The stay check that a move starts names its batch. Without that name, an unfinished move request of the session is the proof.
+The target of the request must be the account of the failure. With no such record, the failure has no known move.
+The next account and the resume command name the target of the move. The session can come up on another account.
+A failure that was already delivered causes no staff read and no request read.
+A resume failure without a known move uses a keyed `accounts.restart_failed` push.
+If the account has 0% left, that push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
 A session of a test kind or with a test name sends no phone push, for a failed start or for a pending move.
 One message from `accounts` goes to the holder of the `account-faults` duty.
 For a failed start, it names the session, the account and the reset time if the account has 0% left.
@@ -654,6 +661,10 @@ Supply the staff ID or unique name of an active unit, showrunner, or producer. A
 Use `agents retire NAME --duty-to STAFF` to retire a holder.
 Without `--duty-to`, retirement names the duties, lists eligible staff, and gives the command to run.
 Retirement moves all duties to `STAFF` before it continues. A retry after all moves can omit `--duty-to`.
+Use `--duty-to DUTY=STAFF` for one duty, and give the option again for each other duty. `DUTY=STAFF` wins over `STAFF`.
+Retirement checks each recipient before the first move. If one recipient is refused, no duty moves.
+A change of the staff between this check and a later move can still refuse that move. The earlier duties then stay with their new holders.
+If no member can hold all duties, the text lists the eligible staff for each duty.
 For producer retirement, `--to PRODUCER` selects the recipient of open List items.
 
 Retirement reads process facts on the worktree host.
@@ -731,7 +742,7 @@ Live units keep their build and workspace folders.
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
 Removal of an old staff record preserves files and Git refs.
-Before removal, the command saves the retired unit's current and former names in its retirement record.
+Before removal, the command saves the retired unit's current and former names and the staff ID of its showrunner in its retirement record.
 The staff row and the copy cleanup receipt protect the names during removal.
 An old journal alone contains no unit names. If no proof exists, the command reports this and keeps the build folders.
 If a replacement terminal uses the saved pane address, the command reports an anomaly and keeps that terminal open.
@@ -875,7 +886,59 @@ A live worker uses the steps of [Program change](#program-change) with these dif
 - **Way back.** On a definite start failure, the pass names the old session again and that session continues its task.
 
 A retry of the assignment ignores a saved model of the other program.
-A paused worker does not start. If it has an open task, `worker.py restore` or `agents resume` does this change when the worker starts again.
+A paused worker does not start. If it has an open task, `agents resume <worker>` ends the pause and does this change.
+
+If a change stopped before its end, `worker.restore` finishes it from the switch journal before it reads a transcript. The cases below are exceptions.
+It does this for an open pane also, because the new session can wait there for its task.
+The command prints the new session, its program, its account and its pane.
+It can also finish a switch that has no saved request, from the claim, the journal and the model row, as the account move does (`accounts.md`).
+The restore holds the worker lock, which proves that no other process runs this switch. The open task of the worker stays.
+If the model row names the old program again before the switch finishes, the old session returns on its old account.
+If the switch also did not change the worker, the restore clears the switch and continues as for a worker with no open change.
+If the switch already finished and the worker has no open pane, the restore closes the switch. It then checks the holds and starts the session of the worker, as for a worker with no open change.
+The restore does the same when the worker started a new conversation after the switch gave it the new session.
+After a finished way back, this is the old session.
+A finished switch does not return to the old program. If the model row names the other program, the start refuses, exits 2 and starts nothing. Correct the row with `agents set-model`, then resume the worker.
+The checks use the program and the account that the change starts, because the model row can still name the old program.
+On the way back, this is the old program and its account.
+The same checks apply to a change that is scheduled and has not started.
+The result of a detached run does not start the old session of a worker with an open or a scheduled change.
+The result stays in the queue, and the worker gets it after the change.
+These cases keep the change open:
+
+- The worker is paused or exited, and the restore is not `agents resume <worker>`.
+- No-worker mode is on and the change starts Codex.
+- A hold on worker starts applies to the program or the account that the change starts.
+- The switch has no saved request and cannot be read. The restore exits 8 and prints the reason.
+- The switch has no saved request and did not stop the old session of an active worker. That session runs, or its state is unknown.
+  Only `agents resume <staff ID>` or `agents move <staff ID> <account>` finishes this switch. Another restore continues as for a worker with no open change.
+  For a fenced worker, it exits 8 and prints `worker transcript backend is unavailable`.
+- The process of the Move still runs. The restore changes nothing, exits 8 and names `agents resume <staff ID>` for a later time.
+
+A group move keeps the claim of each finished worker until the group ends. In that time, a restore handles this worker as a worker with no open change, also if its pane stopped.
+A restore also handles a test worker as a worker with no open change when no saved request matches its switch.
+
+#### Paused or exited worker
+
+Of the restores, only `agents resume <worker>` starts a paused or exited worker.
+Each other restore exits 0 if there is no other fault, and it reports the worker as skipped.
+It prints `<worker>: The worker is paused and stays stopped.` and the resume command with the staff ID.
+The report of `agents restart` names the worker only if the worker is one of its targets. The report of `agents reboot` does not name it.
+The pause or the exit, the open task and a program change stay as they are.
+If the session stopped after its `DONE` and before its end-of-turn hook, the restore delivers the finished reply to the director.
+It does not do this for a worker with an open program change.
+If the restore cannot read whether a finished reply exists, it adds the reason to the printed line and exits 0.
+If the delivery cannot close the pane, the restore exits 8. The next restore tries the close again.
+If the assignment ends the worker, the delivery removes the worker. The restore says this and gives no resume command.
+If the session still runs, the restore says so. It sends no prompt and does not stop the session.
+The result of a detached run stays in the queue until the worker resumes.
+An account move also does not start a paused or exited worker. The next `agents resume <worker>` starts it on the new account. An open switch can keep its own account. `accounts.md` describes this move.
+
+`agents resume <worker>` checks no-worker mode and the holds on worker starts first. Then it ends the pause or the exit, and starts the worker.
+This order applies to each worker, with or without a task or a program change. It also applies to a worker that waits for a detached run.
+The saved command of an open pass repeats only after the pause or the exit ends, because an assignment refuses a paused or exited worker.
+If one of these checks refuses the start, the pause or the exit stays, and the command prints the reason and exits 2.
+A change that starts and then fails can leave the pause ended.
 
 ## Producer launch and admission
 
@@ -1014,6 +1077,10 @@ The command reports the staff id, account and tab.
 It updates the session label and tab title.
 When the document folder has the old name, the command moves it to the new name, updates the staff document path, and changes the full old path in the vault.
 Rename and retire refuse while the producer has a pending admission.
+The command saves its steps in `<pane record directory>/.producer-rename-<OLD>` and removes this record at the end.
+If a rename stops, the same command continues from the saved step.
+The command refuses a different new name. The message gives the saved new name.
+If the producer of the record has no staff row, `agents rename` fails and keeps the record.
 
 `agents retire NAME [--to PRODUCER]` requires no open questions.
 If a real producer without a clone source lacks `handoff.md`, the command requests the file and returns.
@@ -1024,14 +1091,31 @@ The retirement receipt keeps the session id and notices.
 The command records notice delivery after the send succeeds.
 A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
+Before it removes the staff record, the command completes the vault lines of each stopped rename that holds the producer's staff ID. It then removes that rename record.
+- If the present document folder of the producer exists, the full old path changes to this folder. If this folder is the old folder, no line changes.
+- If the staff record still gives the old folder, and the old folder and the new folder in the rename record both exist, no line changes. The command prints one line with both folders and the files that have the old path.
+- If the present folder does not exist, the full old path changes to the new folder in the rename record.
+- If neither folder exists, no line changes. The command prints the same line.
+- If the rename moves no folder, no line changes.
+- If a search or a write fails, or a file still has the old path, the command fails. It keeps the staff record, the names and the rename record. It prints the retry command with the staff ID.
+
 It keeps the conversation files.
+The command removes the producer's own creation, cast and saved clone records, and its idle lock files.
+It does this for the current name and each former name, so another producer can use these names.
+A record belongs to the producer when it holds its staff ID or its conversation ID.
+The command keeps a record of another producer.
+A damaged record names no owner. The command removes it only if no staff row and no open creation has the name.
+A damaged rename record with an ID in the file name stays. It blocks no command that uses a name.
+It prints one line for each damaged record. If it keeps the record, the line says that the name is in use.
+If a record is damaged and the staff record is incomplete, the command fails and keeps the damaged record and the receipt.
+The command prints the retry command with the staff ID.
 A real producer keeps its document folder.
 The command removes a test producer's private document folder only if each entry is a regular file named `README.md`, `.gitignore`, or `handoff.md`.
 It keeps unsafe or shared folders and prints the path and the reason.
 The command checks only the recorded local folder directly under `producer_folder_root`.
 It holds the start lock for the folder name and checks all staff rows, clones, pending starts, and the folder mount.
 It prints the path before removal.
-If a system error interrupts removal, the command keeps the receipt. Run `agents retire NAME` again to finish.
+If a system error interrupts removal, the command keeps the receipt. It prints the retry command with the staff ID.
 Producer clones and test producers skip the handoff request.
 The command can retire a test producer in one run without `handoff.md`.
 When staff removes a test producer, it records the model keys for the producer's current and former names.
@@ -1277,7 +1361,8 @@ In no-worker mode, no command starts new worker work. Each refuses with exit 2 a
 In the mode, `style_plan.py next-phase --session-dir` restores the run and phase records of each ticket and sends no assignment. It prints `style-ticket-<id>: <the refusal text>`, and the director does the ticket directly.
 `worker.restore` and account moves keep work that started before the mode, so a Claude worker with an open pass resumes.
 `agents restart`, the restart of a director, `agents resume` and unit recovery all restore workers through `worker.restore`.
-A skipped worker leaves the restart record. The next assignment resumes it.
+A skipped worker leaves the restart record. After the mode ends, the next assignment starts it.
+If the worker is paused or exited, no assignment starts it. Only `agents resume <worker>` starts it.
 `stop_resume` refuses a Codex worker row with `no-worker mode keeps Codex workers stopped`, before it opens a pane.
 `resume_message.worker_mode()` gives `WorkersHeld` in no-worker mode.
 The resume, restart and relaunch messages of an active director then carry the `no_worker_mode_on` text from `config/accounts.conf`.
@@ -1612,6 +1697,7 @@ The record holds only rows that a restart starts:
 - `code_mode.role_mode()` gives the mode of a unit or showrunner: Code Mode, unless `[code_mode]` in `config/models.conf` has `false` for its role. The `code_mode` mark of a staff row gives Code Mode also with `false`.
 - An ordinary conversation of such a row changes to Code Mode at its next `agents restart`, `agents resume` or account move. The row needs no mark. The launcher binds a new Code Mode session to the same row. The opening prompt names the old session, its transcript, and the run folder. A conversation already in Code Mode resumes normally, also when the role has `false`.
   The change costs one full read of the old transcript and the takeover opening of the new conversation. The read of a conversation in Code Mode stops at its last mode entry, near the end of the file.
+  Claude writes `left` in the mode entry when a Code Mode conversation starts one time without Code Mode. That conversation stays ordinary, so `transcript_mode()` reads it as ordinary and its next restart starts a new Code Mode session.
   An unavailable transcript keeps the conversation and prints one anomaly line. The start continues.
   The `accounts.py exec` command and terminal relaunch use plain resume.
   A director on Codex needs no takeover and keeps its conversation.
@@ -1686,6 +1772,7 @@ When the new agent’s composer is ready, the command starts a new snapshot for 
 It reads the source pane and the pane and agent lists again for each check.
 It resumes the same conversation in the same pane.
 For a stopped session, the command reports `The session has no unique live process. Run agents resume NAME`.
+For a worker, it names the staff ID in place of `NAME`.
 A confirmed restart removes the row's entry from the restart record.
 The command prints one result line.
 

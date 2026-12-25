@@ -90,7 +90,7 @@ class StandingTests(StandingCopyFixture):
         published: list[Path] = []
 
         def check_maker(path: Path, **options: object) -> AbstractContextManager[tuple[int, ...]]:
-            if path.parent in (snapshot_root, self.gates, build_folders.build_root()):
+            if path.parent in (snapshot_root, self.gates, build_folders.main_output_path("claude")):
                 require_prefix_before_legacy(path)
                 held[path] = build_folders.held_publication_descriptors()
             return maker(path, publish_lease=options.get("publish_lease", False) is True)
@@ -145,8 +145,8 @@ class StandingTests(StandingCopyFixture):
             with ExitStack() as attempt:
                 if len(paths) == 1 and paths[0].name == "run-code":
                     folder = paths[0].parent
-                    state = folder_publication.publication_state((folder.parent,), paths=(folder,))
-                    key = folder_publication.PublicationKey(folder.parent, (folder.name,))
+                    key, = build_folders.publication_keys(build_folders.path_change_names((folder,)))
+                    state = folder_publication.publication_state((key.root,), paths=(folder,))
                     lock = folder_publication.publication_lock_path(state, key)
                     try:
                         _ = attempt.enter_context(folder_publication.publication_lock(
@@ -172,9 +172,9 @@ class StandingTests(StandingCopyFixture):
             _ = copies.run_copy(args, ("true",), copies.CommittedSource(self.head), copies.NO_MERGE, wait_args=())
         self.assertEqual(stopped.exception.code, 0)
 
-    def test_requested_source_puts_the_snapshot_in_the_build_root(self) -> None:
+    def test_requested_source_puts_the_snapshot_in_the_main_tools_output(self) -> None:
         with copies.requested_source(self.source, copies.CommittedSource(self.head), copies.NO_MERGE) as snapshot:
-            self.assertEqual(snapshot.parent.parent, build_folders.build_root())
+            self.assertEqual(snapshot.parent, build_folders.build_root() / "claude/main/copies-source")
             self.assertFalse(snapshot.is_relative_to(build_folders.inherited_temporary_parent()))
 
     def test_scratch_recorder_clones_a_snapshot_with_an_inherited_hold(self) -> None:
@@ -220,7 +220,7 @@ class StandingTests(StandingCopyFixture):
     def test_clone_holds_its_destination_before_the_build_use_lock(self) -> None:
         root = copy_record.build_root()
         root.mkdir(parents=True, exist_ok=True)
-        destination = root / "gate-publication-hana-planned"
+        destination = root / "checkout/.clone/hana-planned"
         probe = build_folders.path_change_names((destination,))
         self.assertEqual(len(probe), 1)
         real_use = cast(Callable[..., AbstractContextManager[None]], getattr(copies, "_build_folder_use"))
@@ -611,7 +611,7 @@ class StandingTests(StandingCopyFixture):
             payload = Path(os.environ["BUILDLOG_PLACEMENT_FILE"]).read_bytes()
             Path(sys.argv[2]).write_bytes(payload)
         """)
-        target = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest", WHOLE_MAC, 1)
+        target = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest", WHOLE_MAC)
         owner = placement.SubmittingOwner("fixture", os.getpid(), "123")
         source = execution_identity.SourceKeyKnown("fixture-source")
         session = NoOwningSession()
@@ -882,7 +882,7 @@ class StandingTests(StandingCopyFixture):
         source, snapshots = self.verify_admission_source(self.source)
         self.assertEqual(snapshots, 1)
         self.assertNotEqual(source, self.source.resolve())
-        self.assertEqual(source.parent.parent, build_folders.build_root())
+        self.assertEqual(source.parent.parent, build_folders.build_root() / "claude/main")
 
     def test_free_copy_does_not_resolve_the_queue_name(self) -> None:
         command = ("bash", "-c", "bash /fixture/verify.sh check hana")
@@ -1189,7 +1189,7 @@ class StandingTests(StandingCopyFixture):
             self.assertEqual(result.returncode, 0, result.stderr)
         self.write_config(self.settings)
         checkout = Path(result.stdout.strip())
-        self.assertEqual(checkout.parent, self.base / "build")
+        self.assertEqual(checkout.parent, self.base / "build/checkout/copy-owner")
         self.assertEqual((checkout / "tracked.txt").read_text(), "source HEAD\n")
         self.assertFalse((checkout / scratch.BUSY).exists())
         record = scratch.task_of(checkout)
@@ -1389,12 +1389,12 @@ class StandingTests(StandingCopyFixture):
         _ = self.git(origin, "remote", "set-url", "origin", "~missing-home-l6032/upstream.git")
         for source in (self.base / "missing", self.source):
             with self.subTest(source=source):
-                before = list(self.base.glob("build/clone-*"))
+                before = list(self.base.glob("build/*/*/hana-*"))
                 refused = self.cli("clone", str(source), *options)
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertIn("--repository", refused.stderr)
                 self.assertNotIn("Traceback", refused.stderr)
-                self.assertEqual(list(self.base.glob("build/clone-*")), before)
+                self.assertEqual(list(self.base.glob("build/*/*/hana-*")), before)
         _ = self.git(origin, "remote", "set-url", "origin", "https://example.invalid/upstream.git")
         for extra, name in (((), "upstream"), (("--repository", "selected"), "selected")):
             with self.subTest(repository=name):
@@ -1465,7 +1465,9 @@ class StandingTests(StandingCopyFixture):
         """List 6062: a new file of the copy tool must fail here, and not keep each ended session folder."""
         work = self.base / "work"
         _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(work), self.published)
-        with self.clone_build_root(self.base / "ended"):
+        # An old clone lies directly in the build root. Its side files go beside it.
+        with (self.clone_build_root(self.base / "ended"),
+              mock.patch.object(copies, "clone_unit_folder", return_value=copy_record.build_root())):
             tree = copies.clone(work, "gate:ended", owner=self.owner_id, repository="hana", session="fixture")
         session = tree.parent
         with copies.claim_tree(tree, create=True):
@@ -1500,7 +1502,7 @@ class StandingTests(StandingCopyFixture):
                                         session="fixture", register_mirror=case == "registered outside scope")
                     if case == "registered outside scope":
                         outer = floor_claims.mirror_parent_lock_path(tree)
-                        self.assertEqual(outer.parent, copy_record.build_root())
+                        self.assertEqual(outer.parent, copy_record.build_root() / "checkout")
                         self.assertTrue(outer.is_file())
                         self.assertEqual(floor_claims.mirror_parent_lock_path(tree / "checkout").parent, tree.parent)
                 if case in ("no task record", "uncommitted changes"):
@@ -1560,6 +1562,34 @@ class StandingTests(StandingCopyFixture):
                               "live claim": "busy", "uncommitted changes": "uncommitted changes",
                               "dirty build clone": "uncommitted changes"}[case]
                     self.assertIn(reason, line)
+
+    def test_owner_selects_clones_by_record_after_a_rename(self) -> None:
+        build = copy_record.build_root()
+        old_form = build_folders.BuildFolderSpec(kind="scratch", parent=build, suffix_length=6,
+            purpose=copies.clone_owner_prefix(self.owner_id) + "hana", suffix="legacy", owner=self.owner_id)
+
+        def clone(word: str, owner: str) -> Path:
+            return copies.clone(self.source, "gate:select", word, owner=owner, repository="hana", session="fixture")
+
+        with mock.patch.object(scratch, "task_spec", return_value=old_form):
+            old = clone("hana", self.owner_id)
+        first, other = clone("first", self.owner_id), clone("other", "other-unit")
+        _ = staff.rename(staff.StaffId(self.owner_id), "renamed")
+        second = clone("second", self.owner_id)
+        self.assertEqual([path.parent for path in (old, first, other, second)],
+                         [build, *(build / "checkout" / unit for unit in ("copy-owner", "other-unit", "renamed"))])
+        self.assertEqual(sorted(copies.owner_clone_paths(self.owner_id)), sorted((old, first, second)))
+        _ = (first / "tracked.txt").write_text("keep this edit\n")
+        with mock.patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(frozenset())):
+            result = self.cli("remove")
+        self.assertIn("uncommitted changes", result.stderr)
+        self.assertEqual([path.exists() for path in (old, first, other, second)], [False, True, True, False],
+                         result.stdout + result.stderr)
+
+        with self.subTest("a worktree has the name"), mock.patch.object(scratch, "random_suffix", return_value="taken"):
+            (copy_record.worktree_root() / "checkout/renamed/hana-taken").mkdir(parents=True)
+            with self.assertRaisesRegex(copies.CopyError, "a worktree has this name"):
+                _ = clone("hana", self.owner_id)
 
     def test_task_end_during_clone_setup_keeps_completion_fields(self) -> None:
         task = "gate:clone-setup"

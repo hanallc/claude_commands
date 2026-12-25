@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import subprocess
 import unittest
+from unittest import mock
+
+from scripts.build_queue import admission_client, admission_protocol as wire, placement
 from scripts.mac_test.offload_cleanup_test_support import SeededCleanupFixture
 from scripts.mac_test import claim_state, mac_test, offload
 from scripts.mac_test.offload_test_commands import SELECTOR_STUB, write_shell
@@ -186,6 +190,45 @@ class OffloadCommandTests(SeededCleanupFixture):
         self.assert_wire("declined", "backoff")
         self.assertEqual(self.events(), [])
         self.assert_claim_is_kept("previous-mac")
+
+    def test_failed_takeover_with_a_pending_start_closes_the_attempt_as_unreachable(self) -> None:
+        self.assert_failed_takeover_closes_the_attempt(given_back=True)
+
+    def test_failed_takeover_that_keeps_the_claim_closes_the_attempt_as_unreachable(self) -> None:
+        self.assert_failed_takeover_closes_the_attempt(given_back=False)
+
+    def assert_failed_takeover_closes_the_attempt(self, *, given_back: bool) -> None:
+        assigned_options = tuple(self.assignment_options(self.repository, "nextest", self.config_path, ()))
+        old = self.write_kept_claim()
+        kept = mac_test.read_run(self.claim_file)
+        assert not isinstance(kept, mac_test.NoRun)
+        pending = claim_state.claim_pending_start(claim_state.StatePaths(self.state_directory), self.claim_file, kept)
+        pending.parent.mkdir(parents=True, exist_ok=True)
+        _ = pending.write_text(offload.pending_start_key(claim_state.claim_identity(kept)))
+        self.set_leftover_answer("ssh_error")
+        send_report = admission_client.claim_failure
+        replies: list[wire.DispatchStatus] = []
+
+        def record_reply(report: wire.ClaimFailure) -> wire.DispatchStatus:
+            replies.append(send_report(report))
+            return replies[-1]
+
+        give_back = nullcontext() if given_back else mock.patch.object(offload, "give_back_claim")
+        with give_back, mock.patch.object(admission_client, "claim_failure", side_effect=record_reply):
+            result = self.command("--no-fail-fast", runner_options=assigned_options)
+
+        self.assertEqual(result.returncode, 75, result.stdout)
+        self.assert_wire("declined", "unreachable")
+        closed, = replies
+        self.assertEqual(closed.state, placement.ClosedAssignment("unreachable"))
+        self.assertIsInstance(closed.retry, placement.RetryAt)
+        retained = self.remote_claim()
+        self.assertEqual((retained["claim_id"], retained["episode"], retained["attempt"]),
+                         (old["claim_id"], old["episode"], old["attempt"]))
+        self.assertTrue(pending.exists())
+        cleanup, = self.leftover_events()
+        self.assertIn(pending.read_text(), cleanup["args"][-1])
+        self.assertEqual(self.events(), [cleanup])
 
     def test_takeover_under_block_ends_leftovers_before_declining_blocked(self) -> None:
         assigned_options = tuple(self.assignment_options(self.repository, "nextest", self.config_path, ()))

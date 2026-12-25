@@ -8,14 +8,15 @@ import time
 from http.client import HTTPConnection
 from typing import cast
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import SplitResult, parse_qs, urlencode
 
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import (
-    change_browser, change_page, go_ledger, list_page, receipt_alert, send_hold, serve, studio_page,
+    change_browser, change_page, go_ledger, list_page, receipt_alert, save_receipts, send_hold, serve,
+    studio_page, unapplied_saves,
 )
 from scripts.review_links.review_links_test_support import (
     ReviewLinksServerFixture, capture_sender, setUpModule as setUpModule,
@@ -71,6 +72,57 @@ class StoredSignatureTests(ReviewLinksServerFixture):
         self.assertEqual(status, 200, result)
         closed, = (entry for entry in list_records.load(keeper.id, item.id).asks if entry.ask_id == ask.ask_id)
         self.assertIsInstance(closed.status, list_records.GoClosedNo)
+
+    def test_a_checked_no_applies_when_the_secret_changes_before_its_first_run(self) -> None:
+        _ = change_page.console_folder(self.root)
+        keeper, _, item, ask, body = self.go_fixture()
+        apply_post = serve.ReviewLinksHandler.apply_post
+        stored: list[str] = []
+
+        def change_secret_first(handler: serve.ReviewLinksHandler, route: SplitResult) -> None:
+            stored.extend(self.server.send_holds.open_saves())
+            self.write_secret(json.dumps({"token": "another secret", "initial": ""}))
+            apply_post(handler, route)
+
+        hold = send_hold.new_hold_id()
+        headers = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REQUEST_HEADER: hold}
+        with (capture_sender("send_message"), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(serve.ReviewLinksHandler, "apply_post", change_secret_first)):
+            status, _, result = self.held_http("POST", go_ledger.GO_NO_PATH, body.encode(), headers=headers)
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        self.assertEqual((status, stored), (200, [hold]), result)
+        closed, = (entry for entry in list_records.load(keeper.id, item.id).asks if entry.ask_id == ask.ask_id)
+        self.assertIsInstance(closed.status, list_records.GoClosedNo)
+
+    def test_a_checked_no_status_answers_after_the_secret_changed(self) -> None:
+        _ = change_page.console_folder(self.root)
+        _, _, _, _, body = self.go_fixture()
+        with capture_sender("send_message"), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            with self.list_stop():
+                hold = self.press(go_ledger.GO_NO_PATH, body)
+            self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+            with self.list_stop():
+                hold = self.press(go_ledger.GO_NO_PATH, body + "&" + urlencode({"delivery-mode": "status"}))
+                self.write_secret("{")
+            status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{hold}")
+        self.assertEqual(status, 200, result)
+        self.assertIn("words_delivery", result)
+
+    def test_checked_words_without_a_go_are_kept_after_the_secret_changed(self) -> None:
+        _ = change_page.console_folder(self.root)
+        _, _, _, _, body = self.go_fixture()
+        body += "&" + urlencode({"words": WORDS, "delivery-mode": "unsent"})
+        secret = (change_page.console_folder(self.root) / change_page.BROWSER_MANIFEST).read_text(encoding="utf-8")
+        with capture_sender("send_message"), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            with self.list_stop():
+                hold = self.press(go_ledger.GO_PATH, body)
+                self.write_secret("{")
+            status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{hold}")
+            receipt = save_receipts.check(go_ledger.GO_PATH, {}, body.encode(), hold)
+        self.assertEqual(status, 200, result)
+        self.assertIsInstance(receipt, send_hold.Done)
+        self.write_secret(secret)
+        self.assertIsInstance(list_page.unsent_go_note(self.root, self.root, body), unapplied_saves.Note)
 
     def test_a_wrong_token_is_refused_before_the_store_in_a_list_stop(self) -> None:
         keeper, _, item, _, go = self.go_fixture()

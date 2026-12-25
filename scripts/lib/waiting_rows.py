@@ -25,12 +25,12 @@ from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib import build_folders, checkout_move_lock, conf, conf_reads, git_index, index_move, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.checkout_move_lock import journal_path as journal_path
 from scripts.lib.transcripts import config_dirs
 
 WAITING_PATHS = ":(glob)config/*.conf"
 SETTINGS_PATHS = ("settings.json", ".claude/settings.local.json")
 REGISTRY_PATH = "config/models.conf"
-ROLE_CONFIGURATION_PATHS = (REGISTRY_PATH, "config/cli.conf")
 ORDER_PATH = "config/settings-orders.json"
 RegistryReplay = Callable[[str, str, str], str]
 # Each row of this stem is "<key> = <value>  # <name> = <name>", so a reader sees the names.
@@ -161,11 +161,6 @@ class WaitingChangeRecord(TypedDict):
 def migrated_setting_name(stem: str, key: str) -> tuple[str, str]:
     """Return the current name of a saved setting."""
     return stem, conf.current_setting_key(stem, key.lower())
-
-
-def journal_path() -> Path:
-    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
-    return Path(state) / "live-settings" / "waiting.json"
 
 
 @dataclass(frozen=True)
@@ -671,8 +666,7 @@ def _merge_settings(relative: str, original: str, clean: str, incoming: str, tex
 
 
 def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
-         replace_registry: bool, replay_registry: RegistryReplay,
-         configuration_pair: bool = False) -> MovePlan:
+         replace_registry: bool, replay_registry: RegistryReplay) -> MovePlan:
     """Plan writes for paths that Git must leave in place."""
     target = move.tip
     changed = changed_paths(checkout, move.head, target, WAITING_PATHS, *SETTINGS_PATHS)
@@ -684,8 +678,6 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
             plan["before"][relative], plan["after"][relative], notices = settings
             plan.setdefault("kept_settings", []).extend(notices)
     forced = {REGISTRY_PATH} if replace_registry else set[str]()
-    if configuration_pair:
-        forced.update(ROLE_CONFIGURATION_PATHS)
     touched = (changed & set(waiting_files(checkout))) | managed.keys() | forced
     for path in sorted(touched):
         stem, saves = Path(path).stem, managed.get(path, {})
@@ -698,11 +690,7 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
         head = tree_text(checkout, move.head, path)
         local = live_text(checkout / path)
         plan["before"][path] = local
-        if configuration_pair and path in ROLE_CONFIGURATION_PATHS:
-            if local != head:
-                raise worktree_edit(path)
-            plan["after"][path] = incoming
-        elif path == REGISTRY_PATH and incoming is not None:
+        if path == REGISTRY_PATH and incoming is not None:
             plan["after"][path] = incoming if replace_registry else replay_registry(head or "", local or "", incoming)
         else:
             plan["after"][path] = replay_settings(path, head or "", local or "", incoming, saves, settled)
@@ -1078,7 +1066,6 @@ def tree_without(checkout: Path, tree: str, paths: Iterable[str], environment: d
 
 def check_move(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
                replace_registry: bool = False, registry_move: bool = False,
-               configuration_pair: bool = False,
                replay_registry: RegistryReplay = registry_rows.replay_pending) -> WaitingRows:
     """Check the move on a private index before Git changes the checkout."""
     from scripts.production.production_doc import require_no_live_file_conflicts
@@ -1092,10 +1079,7 @@ def check_move(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
         git_index.private_copy(index, trial)
         index_before = git(checkout, "write-tree", environment=environment).strip()
         staged = changed_paths(checkout, move.head, index_before)
-        if configuration_pair and (overlap := staged.intersection(ROLE_CONFIGURATION_PATHS)):
-            raise staged_overlap(min(overlap))
-        plan = hold(checkout, move, pending, replace_registry=replace_registry, replay_registry=replay_registry,
-                    configuration_pair=configuration_pair)
+        plan = hold(checkout, move, pending, replace_registry=replace_registry, replay_registry=replay_registry)
         target_entries = {path: index_entry(checkout, move.tip, path) for path in plan["after"]}
         merged_entries: dict[str, str] = {}
         for path in sorted(staged & target_entries.keys()):

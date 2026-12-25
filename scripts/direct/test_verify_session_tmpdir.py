@@ -74,7 +74,8 @@ if arguments[:2] == ["nextest", "run"]:
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         output = (self.fixture.root / "target").resolve(strict=True)
         self.assert_temp_released(Path(observed.read_text()), output / "test-runs")
-        self.assertEqual(list(output.parent.iterdir()), [output])
+        # Verify refreshes the use mark under the folder lock, and the lock file stays beside the output.
+        self.assertCountEqual(output.parent.iterdir(), [output, output.with_name(output.name + ".lock")])
         self.assertFalse((run / "tmp").exists())
         self.assertEqual(list(run.rglob("fixture-output")), [])
         self.assertEqual((run / "test-prompt.txt").read_text(), "Test the sample package.\n")
@@ -189,7 +190,66 @@ wait() {
         self.assert_temp_released(temporary, (self.fixture.root / "target").resolve(strict=True) / "test-runs")
         self.fixture.assert_nothing_outlives()
 
+    def test_a_killed_verify_leaves_its_files_in_the_folder_of_the_run(self) -> None:
+        temporary = self.fixture.root / "tmp"
+        # The claims keep a lock and an owner record beside the folder. The next claim removes all three.
+        # The helper lock and the exit diagnostics are state files: Verify needs them before and after it has the folder.
+        state = ("verify-helper.", "verify-exit.")
+        claims = {entry for name in ("verify", "verify-tree") for folder in (temporary / name,)
+                  for entry in (folder, folder.with_suffix(".lock"), build_folders.lease_path(folder))}
+        before = set(temporary.iterdir())
+        self.check_killed_verify(temporary)
+        made = set(temporary.iterdir()) - before - claims
+        self.assertEqual([path for path in made if not path.name.startswith(state)], [])
+
+    def test_a_killed_verify_without_tmpdir_leaves_its_files_in_the_cargo_target_folder(self) -> None:
+        self.fixture.environment["TMPDIR"] = ""
+        target = self.fixture.root / "target"
+        self.check_killed_verify(target)
+        self.assertTrue((target / "verify-tree").is_dir())
+        self.assertEqual(len(list(target.glob("verify-exit.*"))), 1)
+
+    def test_verify_without_tmpdir_makes_only_the_target_folder_in_the_checkout(self) -> None:
+        run, _ = self.prepare_session_test(assigned=False)
+        self.fixture.environment["TMPDIR"] = ""
+        target = self.fixture.root / "target"
+        shutil.rmtree(target)
+        before = set(self.fixture.root.iterdir())
+        result = self.run_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally", "--no-cache")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        made = {path.name for path in set(self.fixture.root.iterdir()) - before}
+        self.assertIn("target", made)
+        self.assertEqual({name for name in made if name.startswith("target.")}, set())
+        self.assertEqual([path.name for path in target.iterdir() if path.name.startswith(("verify-result.", "verify-exit."))], [])
+
+    def check_killed_verify(self, temporary: Path) -> None:
+        run, observed = self.prepare_session_test()
+        self.instrument_cargo("""
+    import signal
+    observation = observed.with_suffix(".tmp")
+    observation.write_text(str(temporary))
+    os.replace(observation, observed)
+    while True:
+        signal.pause()
+""")
+        process = self.fixture.start_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally")
+        self.addCleanup(self.fixture.stop_verify, process)
+        self.fixture.wait_for_path(observed, (process,))
+        process.kill()
+        # The step has its own group, so the test ends it after Verify.
+        self.fixture.stop_verify(process)
+        folder = temporary / "verify"
+        self.assertTrue([path for path in folder.iterdir() if path.name.startswith("token-waits.")])
+        self.assertTrue([path for path in folder.iterdir() if path.name.startswith("lint_invoke.")])
+
     def test_removed_build_folder_is_made_again_from_the_record(self) -> None:
+        self.check_removed_build_folder()
+
+    def test_removed_build_folder_is_made_again_without_tmpdir(self) -> None:
+        self.fixture.environment["TMPDIR"] = ""
+        self.check_removed_build_folder()
+
+    def check_removed_build_folder(self) -> None:
         run, observed = self.prepare_session_test()
         checkout = self.fixture.root.resolve()
         output = (checkout / "target").resolve(strict=True)

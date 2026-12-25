@@ -96,6 +96,7 @@ Direct starts outside the desktop (`herdr_sessions.py start` and `resume`) refus
 - If `PromptNotSubmitted` has `never_typed` set, `add_unit` closes the new session with `close_untyped_session`. The staff row and worktree let the same command start the session again.
 - `agent_not_ready` reads the visible screen and raises `AgentNotReady(screen)`. No key is sent.
 - After a ready start, `OpeningPrompt(text)` is sent once with `agent prompt`. `NoOpeningPrompt` sends nothing.
+- A prompt of 128 KiB or more goes through the herdr socket request `agent.prompt`, because it does not fit in one command argument. Herdr types it whole and presses Enter once. A request above 1 MiB is refused before any key: `HerdrCommandNotStarted`.
 
 **Placement.** `HerdrPlace(session, pane)` is where a process lives. `NotInHerdr` means the process has no place.
 
@@ -479,7 +480,7 @@ Run these modules through the queue from the repository root on natedev.
 
 The turn hook closes a completed pane at once after DONE.
 The close retains the staff row and conversation.
-The next assign resumes the conversation in a new pane.
+The next assign in the same run and phase resumes the conversation in a new pane. New work starts an empty conversation.
 The close reads no agent state, dispatch state, transcript, detached run, or foreground activity to permit closure.
 It sends no graceful quit and calls no process check before closure.
 

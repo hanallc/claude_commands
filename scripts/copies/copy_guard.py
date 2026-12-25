@@ -28,7 +28,7 @@ from scripts.lib.file_module import load_file_module
 
 
 class ShellCommands(Protocol):
-    def main(self) -> None: ...
+    def main(self, *, claude: bool = True) -> None: ...
 
 
 SHELL = cast(ShellCommands, cast(object, load_file_module(
@@ -1354,7 +1354,7 @@ def hook_timeout() -> float:
     return load_config().guard_timeout_seconds
 
 
-def main() -> None:
+def main(*, claude: bool = True) -> None:
     """One registered front for copy policy and the existing scratch policy."""
     payload = sys.stdin.read()
     reason = hook_refusal(payload)
@@ -1365,10 +1365,10 @@ def main() -> None:
     previous = sys.stdin
     try:
         sys.stdin = io.StringIO(payload)
-        SHELL.main()
+        SHELL.main(claude=claude)
     finally:
         sys.stdin = previous
 
 
 if __name__ == "__main__":
-    main()
+    main(claude=False)  # Codex runs this file. For Claude Code, hook_dispatch.py calls main.

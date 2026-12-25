@@ -381,7 +381,7 @@ An executable invocation runs `assign_gate.py` before dispatch.
 `assign.py` submits assignments through native worker panes.
 Live displays read staff membership and pane evidence.
 Only test roles use the recorded owner for delivery to a fixed staff ID.
-A live member uses it only while a [program change](shutdown-and-restart.md#program-change) fences its old session. A message then waits for the new session.
+A live member uses it only while a [program change](shutdown-and-restart.md#program-change) fences its old session. A message then waits for the new session. The words of the user from a page do not wait for the fence. They use the ordinary route: the live session, or the staff mailbox when no session is live.
 The fixed staff ID resolves to the current native address and owner generation.
 At all other times, live roles use their native session routes.
 The [worker design](long-lived-workers.md) describes admission, staff identity, family changes, retries, and messages.
@@ -391,6 +391,7 @@ Producers, showrunners and unit directors start fresh document jobs through `ass
 `/astra_review` starts a fresh read-only review for these callers.
 The caller can recover the result with `/astra_review --retry <run folder>`.
 An unregistered caller can use a standalone consultation.
+A standalone Astra review without a model or an effort is refused before a pane opens, and the refusal names the missing option.
 `side_pane.py` supplies pane functions for Astra consultations without a staff row.
 Its command interface retains `send` and `close`.
 A managed Astra review starts through `assign.sh --role review --operation astra-review`.

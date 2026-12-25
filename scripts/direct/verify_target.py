@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 import fcntl
 from hashlib import sha256
+import math
 import os
 from pathlib import Path
 import sys
@@ -15,7 +16,7 @@ try:
 except FileNotFoundError:
     pass
 
-from scripts.lib import build_folder_lock, build_folders, cargo_target_config, conf, folder_publication
+from scripts.lib import build_folder_lock, build_folders, cargo_target_config, conf, copy_record, folder_publication
 
 
 def prepare_folder(root: Path, path: Path) -> None:
@@ -50,6 +51,9 @@ def placement_root(path: Path, root: Path, fixture: Path | None) -> Path | None:
                 if isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy,
                                      build_folders.MainOutput, build_folders.CiOutput)):
                     return root
+            # The path of an old clone directly in the build root has no form. Its task record is the proof.
+            if copy_record.in_build_clone(path):
+                return root
         return None
     if fixture is not None and fixture in path.parents:
         return fixture
@@ -61,12 +65,12 @@ def allocate_output(checkout: Path, root: Path, owner: int) -> Path:
     try:
         repo = build_folders.repo_word(checkout)
     except build_folders.InvalidFolderForm:
-        repo = "verify"
+        repo = build_folder_lock.VERIFY_REPO
     if build_folders.excluded_build_root_child(repo):
-        repo = "verify"
+        repo = build_folder_lock.VERIFY_REPO
     # Dot units use the expiry rule for output without a managed worktree.
-    unit = build_folders.unit_folder(repo, ".verify", root=root)
-    name = "w-" + sha256(os.fsencode(checkout)).hexdigest()
+    unit = build_folders.unit_folder(repo, build_folder_lock.VERIFY_UNIT, root=root)
+    name = build_folder_lock.VERIFY_PREFIX + sha256(os.fsencode(checkout)).hexdigest()
     request = build_folders.BuildFolderSpec(kind="target", parent=unit, purpose=name, suffix_length=0, owner_pid=owner)
     if build_folders.build_folder_path(request) != unit / name:
         raise ValueError("the Cargo target name does not match the worktree output layout")
@@ -75,6 +79,43 @@ def allocate_output(checkout: Path, root: Path, owner: int) -> Path:
         prepare_folder(root, path)
         build_folders.mark_folder_use(path)
         return path
+
+
+class OutputLockBusy(BlockingIOError):
+    """Another process holds the build folder lock."""
+
+
+class OutputLockChanged(ValueError):
+    """The lock file was replaced during the wait."""
+
+
+def mark_output_use(target: Path, root: Path) -> None:
+    """Refresh the use mark, or make an empty one. Wait for the folder lock with no time limit, as Cargo does.
+
+    An empty mark gives only the time. The assignment text in a mark is proof from cargo_folder.py.
+    """
+    timing = build_folder_lock.NO_WAIT
+    lock_changed = False
+    while True:
+        try:
+            with build_folder_lock.hold_named_lock(
+                target, root, mode=fcntl.LOCK_SH, create=True, timing=timing,
+                allocation_check=build_folders.allocation_parent_current,
+                busy=OutputLockBusy(f"{target}: the build folder is held"),
+                changed=OutputLockChanged(f"{target}: the build folder lock changed"),
+            ):
+                # A removal can end between the first preparation and this lock.
+                prepare_folder(root, target)
+                build_folders.mark_folder_use(target)
+            return
+        except OutputLockBusy:
+            print(f"verify.sh: waiting for the lock of the build folder {target}", file=sys.stderr, flush=True)
+            timing = build_folder_lock.ProbeTiming(math.inf, folder_publication.probe_timing().retry_seconds)
+        except OutputLockChanged:
+            # A holder that made the lock file removes it at its end. One more try uses the new file.
+            if lock_changed:
+                raise
+            lock_changed = True
 
 
 def cargo_folders(checkout: Path, root: Path, fixture: Path | None, owner: int) -> tuple[Path, Path]:
@@ -92,19 +133,10 @@ def cargo_folders(checkout: Path, root: Path, fixture: Path | None, owner: int) 
         target, parent = allocate_output(checkout, root, owner), root
     else:
         prepare_folder(parent, target)
-        if isinstance(build_folders.parse_resolved_form(target, root),
-                      (build_folders.WorktreeOutput, build_folders.MainOutput)):
-            # Refresh an existing stamp without making a new target eligible for expiry.
-            stamp = target / build_folders.COPY_USE_STAMP
-            if os.path.lexists(stamp):
-                with build_folder_lock.hold_named_lock(
-                    target, root, mode=fcntl.LOCK_SH, create=False,
-                    allocation_check=build_folders.allocation_parent_current,
-                    busy=BlockingIOError(f"{target}: the build folder is held"),
-                    changed=ValueError(f"{target}: the build folder lock changed"),
-                ) as descriptor:
-                    if descriptor is not None and os.path.lexists(stamp):
-                        build_folders.mark_folder_use(target)
+        if (isinstance(build_folders.parse_resolved_form(target, root),
+                       (build_folders.WorktreeOutput, build_folders.MainOutput))
+                and not build_folders.in_source_checkout(target)):
+            mark_output_use(target, root)
     build = settings.get("build-dir")
     build_dir, build_parent = target, parent
     if build is not None:

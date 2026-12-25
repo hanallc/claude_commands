@@ -392,7 +392,7 @@ def _deliver(turn: ClaudeTurn, native_id: str, environment: Mapping[str, str]) -
                             env=environment, text=True, stdout=subprocess.PIPE, check=False)
     if result.returncode:
         raise _LaunchFailed(2)
-    if not send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True):
+    if not send_result.received(result.returncode, result.stdout, accept_skipped=True):
         print(f"claude_worker: opening prompt was not delivered: {result.stdout.strip()}", file=sys.stderr)
         raise _LaunchFailed(2)
 

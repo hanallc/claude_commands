@@ -27,6 +27,7 @@ from scripts.lib.process_start import Gone, Started, Unreadable, proc_table_star
 from scripts.lib.removal_bwrap_test_support import (
     BuildMount, LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox, inventory, mac_profile,
 )
+from scripts.lint import sweep
 from scripts.lint.test_removal_bwrap import CANARY, PROBE_OUTSIDE
 
 
@@ -603,7 +604,7 @@ def stop(event, args):
     if event != "os.rmdir" or args[0] != stage.name:
         return
     folder = Path.home() / removal_guard.LIST_DIRECTORY
-    listing = folder / (folder / sweep.FULL_SWEEP_REPORT).read_text().strip()
+    listing = max(folder.glob("*.jsonl"), key=lambda path: path.stat().st_mtime_ns)
     rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
     assert any(row.path == stage and sweep.row_kind(row) is None for row in rows), rows
     signal.raise_signal(signal.SIGTERM)
@@ -625,6 +626,315 @@ fcntl.flock(descriptor, fcntl.LOCK_EX)
 result = subprocess.run(sys.argv[2:], capture_output=True, text=True, check=False)
 print(result.returncode)
 print(result.stderr, end="")
+"""
+
+
+# This program waits for a held record lock, then holds the current lock until its input ends.
+WAIT_FOR_RECORD_LOCK = """
+import fcntl
+from pathlib import Path
+import sys
+import time
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folder_lock
+
+path, create = Path(sys.argv[2]), sys.argv[3] == "create"
+sleep = time.sleep
+said = []
+
+
+class Changed(Exception):
+    pass
+
+
+def report_wait(seconds):
+    if not said:
+        said.append("waits")
+        print("waits", flush=True)
+    sleep(seconds)
+
+
+def hold():
+    with build_folder_lock.hold_named_lock(
+            path, path.parent, mode=fcntl.LOCK_EX, create=create, busy=BlockingIOError("busy"), changed=Changed(),
+            timing=build_folder_lock.ProbeTiming(30, 0.01)) as descriptor:
+        print("absent" if descriptor is None else "held", flush=True)
+        _ = sys.stdin.read()
+
+
+with mock.patch.object(time, "sleep", report_wait):
+    try:
+        hold()
+    except Changed:
+        print("changed", flush=True)
+        hold()
+"""
+
+
+# This program removes one folder or its records while the waiter waits for the record lock.
+REMOVE_WITH_WAITER = """
+from contextlib import ExitStack
+import fcntl
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folder_lock, build_folders
+
+path, case, waiter = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+waiters = []
+
+
+def take(target):
+    return build_folder_lock.hold_named_lock(target, target.parent, mode=fcntl.LOCK_EX, create=True,
+                                             busy=BlockingIOError("busy"), changed=ValueError("changed"))
+
+
+def start_waiter(target):
+    child = subprocess.Popen([sys.executable, "-B", "-c", waiter, sys.argv[1], str(target),
+                              "create" if case == "worktree" else "open"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    waiters.append((child, target))
+    assert child.stdout.readline() == "waits\\n"
+
+
+def delete_stage(tree):
+    start_waiter(tree.path)
+    tree.remove(repair_access=True)
+
+
+path.parent.mkdir(parents=True, exist_ok=True)
+with ExitStack() as children:
+    if case == "worktree":
+        with take(path) as descriptor:
+            build_folder_lock.mark_lock(descriptor)
+        build_folders.lease_path(path).write_text('{"released": true}')
+        with build_folders.authorized_removal_parent(path) as parent:
+            print(build_folders.release_removed_folder(path, parent=parent, before_release=start_waiter).name)
+    else:
+        path.mkdir()
+        print(build_folders.remove_build_folder(path, delete=delete_stage))
+    (child, target), = waiters
+    children.callback(child.kill)
+    print(child.stdout.readline(), child.stdout.readline(), sep="", end="")
+    lock = target.with_name(target.name + ".lock")
+    if case == "worktree":
+        try:
+            with take(target):
+                print("two programs hold the lock")
+        except BlockingIOError:
+            print("busy")
+    print(lock.exists(), build_folders.lease_path(target).exists())
+    child.communicate(timeout=30)
+    assert child.returncode == 0, child.returncode
+"""
+
+
+# This program starts and ends run folders below one shared parent after its input gives a line.
+# The hook makes the exclusive hold at a release longer, so a few cycles are sufficient to meet it.
+CYCLE_RUN_FOLDERS = """
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+request = build_folders.TestRunFolder(build_folders.ExplicitBuildParent(Path(sys.argv[2])))
+
+
+def hold_longer(event, args):
+    if event == "os.remove" and str(args[0]).endswith(".lock"):
+        time.sleep(0.001)
+
+
+def cycle():
+    with build_folders.temporary_build_folder(request) as run:
+        (run / "output").write_text("x")
+
+
+sys.addaudithook(hold_longer)
+cycle()
+print("ready", flush=True)
+sys.stdin.readline()
+for _ in range(int(sys.argv[3])):
+    cycle()
+"""
+
+
+# This program holds one run folder until its input ends.
+HOLD_RUN_FOLDER = """
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+request = build_folders.TestRunFolder(build_folders.ExplicitBuildParent(Path(sys.argv[2])))
+with build_folders.temporary_build_folder(request) as run:
+    (run / "output").write_text("x")
+    print(run, flush=True)
+    sys.stdin.read()
+"""
+
+
+# This program runs two folder programs at the same time and gives their errors.
+RUN_TWO_PROGRAMS = """
+import subprocess
+import sys
+
+children = []
+for _ in range(2):
+    # The first program binds the root record before the second program starts.
+    child = subprocess.Popen([sys.executable, "-B", "-c", *sys.argv[1:]], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert child.stdout.readline() == "ready\\n", child.stderr.read()
+    children.append(child)
+for child in children:
+    child.stdin.write("start\\n")
+    child.stdin.flush()
+for child in children:
+    _, errors = child.communicate(timeout=60)
+    sys.stderr.write(errors)
+sys.exit(any(child.returncode for child in children))
+"""
+
+
+# This program tries to remove the run folder of a live program, then ends that program.
+REMOVE_LIVE_RUN_FOLDER = """
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[2])
+from scripts.lib import build_folders
+
+child = subprocess.Popen([sys.executable, "-B", "-c", *sys.argv[1:]], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, text=True)
+try:
+    run = Path(child.stdout.readline().strip())
+    print(build_folders.remove_build_folder_result(run, wait=False).name, (run / "output").read_text())
+    child.communicate(timeout=30)
+    print(child.returncode, run.exists())
+finally:
+    child.kill()
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class SharedTestRunsParentTests(ToolFolderRemovalFixture):
+    # Without the short shared wait, 5 cycles were refused in 10 runs of 10. Twice that count adds a margin.
+    CYCLES: int = 10
+
+    def shared_parent(self, sandbox: RemovalSandbox) -> Path:
+        parent = sandbox.build / "proof/unit/proof/test-runs"
+        sandbox.host_path(parent).mkdir(parents=True)
+        return parent
+
+    def test_two_programs_start_and_end_run_folders_at_the_same_time(self) -> None:
+        sandbox = self.sandbox()
+        parent = self.shared_parent(sandbox)
+        self.assert_child_ok(sandbox.python("-c", RUN_TWO_PROGRAMS, CYCLE_RUN_FOLDERS, str(LINUX_CHECKOUT), str(parent),
+                                            str(self.CYCLES)))
+        self.assertEqual([path for path in sandbox.host_path(parent).iterdir() if path.is_dir()], [])
+
+    def test_removal_keeps_the_run_folder_of_a_live_program(self) -> None:
+        sandbox = self.sandbox()
+        parent = self.shared_parent(sandbox)
+        result = sandbox.python("-c", REMOVE_LIVE_RUN_FOLDER, HOLD_RUN_FOLDER, str(LINUX_CHECKOUT), str(parent))
+        self.assert_child_ok(result)
+        # PROTECTED comes from the held publication name. The folder lease alone gives LOCK_HELD.
+        self.assertEqual(result.stdout.splitlines(), ["PROTECTED x", "0 False"], result.stderr)
+
+
+# This sweep starts the waiter directly before it deletes the lock of a stage without content.
+SWEEP_WITH_WAITER = """
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lint import sweep
+
+stage, create, waiter = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+started, children = [], []
+
+
+def start(event, args):
+    if event != "os.remove" or args[0] != stage.name + ".lock" or started:
+        return
+    started.append(stage)
+    child = subprocess.Popen([sys.executable, "-B", "-c", waiter, sys.argv[1], str(stage), create],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    children.append(child)
+    assert child.stdout.readline() == "waits\\n"
+
+
+sys.addaudithook(start)
+status = sweep.main(["--unused-folders"])
+(child,) = children
+print("waiter:", child.stdout.readline().strip(), child.stdout.readline().strip())
+child.communicate(timeout=30)
+sys.exit(status or child.returncode)
+"""
+
+
+# A remover opens the lock of its new stage. Before it takes the lock, a full sweep runs.
+REMOVE_DURING_SWEEP = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folder_lock, build_folders
+
+source, stage = Path(sys.argv[2]), Path(sys.argv[3])
+lock = stage.with_name(stage.name + ".lock")
+take = build_folder_lock.take_lock
+swept = []
+
+
+def sweep_first(descriptor, mode, timing):
+    if not swept and lock.exists() and os.path.samestat(os.fstat(descriptor), lock.stat()):
+        swept.append(lock)
+        try:
+            result = subprocess.run([sys.argv[1] + "/scripts/lib/py", sys.argv[1] + "/scripts/lint/sweep.py",
+                                     "--unused-folders"], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired as error:
+            sys.exit(f"the inner sweep did not end: {error}; stdout: {error.stdout}; stderr: {error.stderr}")
+        assert result.returncode == 0, result.stderr
+        print(result.stdout, end="")
+        print("the lock stays:", os.path.samestat(os.fstat(descriptor), lock.stat()))
+    return take(descriptor, mode, timing)
+
+
+source.mkdir(parents=True)
+(source / "output").write_text("x")
+with (mock.patch.object(build_folders, "removal_stage_path", return_value=stage),
+      mock.patch.object(build_folder_lock, "take_lock", sweep_first)):
+    print("removed:", build_folders.remove_build_folder(source))
+print("entries:", sorted(path.name for path in source.parent.iterdir()))
+"""
+
+
+# The review of the stages runs as another user than the owner of their lock files.
+REVIEW_AS_OTHER_USER = """
+import os
+import sys
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+root = build_folders.build_root()
+with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
+    for path, result in build_folders.unfinished_removals(root):
+        print(path, type(result).__name__, result.reason)
 """
 
 
@@ -669,6 +979,26 @@ class RemoveStageTests(ToolFolderRemovalFixture):
         self.assertIn(f"removed {str(ready)!r}", result.stdout)
         self.assertIn(f"kept {str(empty)!r}: the stage has an empty lease", result.stdout)
         self.assertEqual(inventory(root), before)
+
+    def test_sweep_removes_a_stage_in_the_main_tools_output_and_none_in_another_main_or_ci_folder(self) -> None:
+        sandbox = self.sandbox()
+        source = self.make_stage(sandbox, sandbox.build / "claude/main", 0, "ready")
+        # A source folder holds its frozen checkout.
+        sandbox.host_path(source / "source/.git").mkdir(parents=True)
+        units = [self.make_stage(sandbox, sandbox.build / name, index, "ready")
+                 for index, name in enumerate(("origin/alpha", "claude/alpha"), 1)]
+        kept = [self.make_stage(sandbox, sandbox.build / name, index, "ready")
+                for index, name in enumerate(("origin/main", "origin/ci", "claude/ci", "clones/.clone"), 3)]
+        held = self.make_stage(sandbox, sandbox.build / "claude/main", 9, "held")
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        self.assert_child_ok(result)
+        for stage in (source, *units):
+            self.assertIn(f"removed {str(stage)!r}", result.stdout)
+            self.assertFalse(sandbox.host_path(stage).exists())
+        self.assertIn(f"kept {str(held)!r}: a program holds the lock of the stage", result.stdout)
+        for stage in (held, *kept):
+            self.assertTrue(sandbox.host_path(stage).is_dir())
+            self.assertTrue(build_folders.lease_path(sandbox.host_path(stage)).is_file())
 
     def test_output_scan_skips_unreadable_and_disappearing_stages(self) -> None:
         sandbox = self.sandbox()
@@ -736,9 +1066,9 @@ class RemoveStageTests(ToolFolderRemovalFixture):
 
         before = inventory(root)
         reason = "a removal of this folder started and did not end"
-        sweep = "scripts/lint/sweep.py"
+        command = "scripts/lint/sweep.py"
         for args, expected in ((("scripts/lib/build_folders.py", "unfinished-removals"), "ready"),
-                               ((sweep, "--unused-folders", "--dry-run"), reason)):
+                               ((command, "--unused-folders", "--dry-run"), reason)):
             with self.subTest(command=args):
                 result = sandbox.script(*args)
                 self.assert_child_ok(result)
@@ -751,16 +1081,197 @@ class RemoveStageTests(ToolFolderRemovalFixture):
         stopped = sandbox.python("-c", STOP_AFTER_STAGE, str(LINUX_CHECKOUT), str(stages["first"]))
         self.assert_child_ok(stopped)
         self.assertIn("1 removed", stopped.stdout)
+        # A stopped sweep does not name its list as the newest full list.
+        newest = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY / sweep.FULL_SWEEP_REPORT)
+        self.assertFalse(newest.exists(), stopped.stdout)
         remaining = inventory(root)
         self.assertEqual(remaining, {name: value for name, value in before.items()
                                      if not str(name).startswith(stages["first"].name)})
-        resumed = sandbox.script(sweep, "--unused-folders")
+        resumed = sandbox.script(command, "--unused-folders")
         self.assert_child_ok(resumed)
         self.assertIn("2 removed", resumed.stdout)
+        [listing] = [line for line in resumed.stdout.splitlines() if line.startswith("removal list: ")]
+        self.assertEqual(newest.read_text(), f"{Path(listing).name}\n")
         for case, why in cases.items():
             self.assertIn(why, next(line for line in resumed.stdout.splitlines() if str(stages[case]) in line))
         self.assertEqual(inventory(root), {name: value for name, value in remaining.items()
                                            if len(name.parts) == 1 or name.parts[0] in cases})
+
+    def test_full_sweep_finishes_only_free_stages_without_content(self) -> None:
+        """List 6305: a stopped removal of our own remover leaves no files. A stage with content goes to a person."""
+        sandbox = self.sandbox()
+        root = sandbox.host_path(sandbox.build)
+        finished = ("empty-lock", "stopped-lease", "empty-folder", "empty-lease", "other-lease")
+        kept = {
+            "content": "the lock file of the stage changed or has no lock mark",
+            "marked-content": "the stage has no lease",
+            "no-lock": "the stage has no lock file",
+            "held": "a program holds the lock of the stage",
+            "keep": "the stage has a keep file",
+            "other-text": "the lock file of the stage has other text",
+            "two-links": "a build folder lock must be a regular file with one link",
+        }
+        for_person = ("content", "marked-content", "no-lock")
+        stages: dict[str, Path] = {}
+        for index, case in enumerate((*finished, *kept)):
+            # The live case is a lock directly in the build root. The other places are a repository and a unit folder.
+            parent = (sandbox.build, sandbox.build / "proof", sandbox.build / "proof/unit")[index % 3]
+            stages[case] = parent / f".removing-1-{index:016x}"
+            local = sandbox.host_path(stages[case])
+            local.parent.mkdir(parents=True, exist_ok=True)
+            if case != "no-lock":
+                lock = self.enterContext(local.with_suffix(".lock").open("xb"))
+                if case in ("stopped-lease", "marked-content"):
+                    build_folder_lock.mark_lock(lock.fileno())
+                if case == "held":
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                if case == "other-text":
+                    _ = local.with_suffix(".lock").write_text("the notes of a person")
+                if case == "two-links":
+                    root.joinpath("second-name").hardlink_to(local.with_suffix(".lock"))
+            if case in ("empty-folder", "empty-lease", "other-lease"):
+                local.mkdir()
+            if case in for_person:
+                self.canary(local / "output")
+            lease = build_folders.lease_path(local)
+            if case == "stopped-lease":
+                lease.with_name(f"{lease.name}.{index:016x}.tmp").touch()
+            if case in ("empty-lease", "other-lease"):
+                _ = lease.write_text("" if case == "empty-lease" else '{"device": 1, "inode": 1}')
+            if case == "keep":
+                self.canary(build_folders.copy_keep_file(local))
+
+        before = inventory(root)
+        listed = sandbox.script("scripts/lint/sweep.py", "--unused-folders", "--dry-run")
+        self.assert_child_ok(listed)
+        self.assertEqual(inventory(root), before)
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        self.assert_child_ok(result)
+        reason = "a removal of this folder started and did not end"
+        for case in finished:
+            self.assertIn(f"would remove {str(stages[case])!r}: {reason}\n", listed.stdout)
+            self.assertIn(f"removed {str(stages[case])!r}: {reason}\n", result.stdout)
+        for case, why in kept.items():
+            for printed in (listed.stdout, result.stdout):
+                self.assertIn(why, next(line for line in printed.splitlines() if str(stages[case]) in line))
+        self.assertIn(f"unfinished removals: {len(finished)} removed, {len(kept)} stay\n", result.stdout)
+        gone = tuple(stages[case].name for case in finished)
+        self.assertEqual({name: value for name, value in inventory(root).items() if ".removing-" in str(name)},
+                         {name: value for name, value in before.items()
+                          if ".removing-" in str(name) and not any(stage in str(name) for stage in gone)})
+        [listing] = [line.removeprefix("removal list: ") for line in result.stdout.splitlines()
+                     if line.startswith("removal list: ")]
+        rows = [cast(dict[str, object], json.loads(line))
+                for line in sandbox.host_path(Path(listing)).read_text().splitlines()]
+        self.assertEqual({row["path"] for row in rows if row["reason"] == "a stopped removal of this folder has content and no valid record"},
+                         {str(stages[case]) for case in for_person})
+
+    def test_a_stage_with_content_and_a_bad_lock_or_lease_goes_to_a_person(self) -> None:
+        sandbox = self.sandbox()
+        unit = sandbox.build / "proof/unit"
+        stages = {case: self.make_stage(sandbox, unit, index, "held" if case == "held" else "ready")
+                  for index, case in enumerate(("lock-link", "lock-two-links", "lease-link", "lease-two-links", "held"))}
+        for case, stage in stages.items():
+            kind, _, change = case.partition("-")
+            local = sandbox.host_path(stage)
+            file = local.with_suffix(".lock") if kind == "lock" else build_folders.lease_path(local)
+            other = local.with_name(f"other-{case}")
+            if change == "link":
+                _ = file.rename(other)
+                file.symlink_to(other.name)
+            elif change:
+                other.hardlink_to(file)
+        before = inventory(sandbox.host_path(unit))
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        self.assert_child_ok(result)
+        self.assertEqual(inventory(sandbox.host_path(unit)), before)
+        self.assertIn(f"kept {str(stages.pop('held'))!r}: a program holds the lock of the stage\n", result.stdout)
+        [listing] = cast(list[str], re.findall(r"^removal list: (.+)$", result.stdout, re.M))
+        rows = [cast(dict[str, object], json.loads(line))
+                for line in sandbox.host_path(Path(listing)).read_text().splitlines()]
+        self.assertEqual({row["path"]: row["reason"] for row in rows if ".removing-" in str(row["path"])},
+                         {str(stage): "a stopped removal of this folder has content and no valid record"
+                          for stage in stages.values()})
+
+    def test_a_stage_with_content_and_a_lock_of_another_user_goes_to_a_person(self) -> None:
+        sandbox = self.sandbox()
+        stage = self.make_stage(sandbox, sandbox.build / "proof/unit", 1, "ready")
+        result = sandbox.python("-c", REVIEW_AS_OTHER_USER, str(LINUX_CHECKOUT))
+        self.assert_child_ok(result)
+        self.assertEqual(result.stdout, f"{stage} StageUnproved another user owns the lock file of the stage\n")
+
+    def test_a_stage_with_a_folder_that_the_sweep_cannot_open_goes_to_a_person(self) -> None:
+        sandbox = self.sandbox()
+        unit = sandbox.build / "proof/unit"
+        stages = [self.make_stage(sandbox, unit, index, "ready") for index in range(2)]
+        bad_lock = sandbox.host_path(stages[0]).with_suffix(".lock")
+        bad_lock.with_name("other").hardlink_to(bad_lock)
+        for stage in stages:
+            local = sandbox.host_path(stage)
+            local.chmod(0)
+            self.addCleanup(local.chmod, 0o700)
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        self.assert_child_ok(result)
+        [listing] = cast(list[str], re.findall(r"^removal list: (.+)$", result.stdout, re.M))
+        rows = [cast(dict[str, object], json.loads(line))
+                for line in sandbox.host_path(Path(listing)).read_text().splitlines()]
+        for stage in stages:
+            self.assertIn(f"kept {str(stage)!r}: cannot open the stage folder: ", result.stdout)
+            self.assertTrue(sandbox.host_path(stage).is_dir())
+            self.assertEqual([row["reason"] for row in rows if row["path"] == str(stage)],
+                             ["a stopped removal of this folder has content and no valid record"])
+
+    def test_a_waiter_never_holds_a_lock_that_the_sweep_deleted(self) -> None:
+        # A waiter that makes the lock gets the new file. A waiter that only opens it finds no lock.
+        for create, then in (("open", "absent"), ("create", "held")):
+            with self.subTest(create=create):
+                sandbox = self.sandbox()
+                stage = sandbox.build / "proof/unit/.removing-1-0000000000000001"
+                lock = sandbox.host_path(stage).with_suffix(".lock")
+                lock.parent.mkdir(parents=True)
+                lock.touch()
+                result = sandbox.python("-c", SWEEP_WITH_WAITER, str(LINUX_CHECKOUT), str(stage), create,
+                                        WAIT_FOR_RECORD_LOCK)
+                self.assert_child_ok(result)
+                self.assertIn(f"removed {str(stage)!r}", result.stdout)
+                self.assertIn(f"waiter: changed {then}\n", result.stdout)
+
+    def test_the_sweep_keeps_the_lock_that_a_live_remover_opened(self) -> None:
+        sandbox = self.sandbox()
+        source = sandbox.build / "proof/unit/landed"
+        stage = source.with_name(".removing-1-0000000000000001")
+        result = sandbox.python("-c", REMOVE_DURING_SWEEP, str(LINUX_CHECKOUT), str(source), str(stage))
+        self.assert_child_ok(result)
+        kept = next(line for line in result.stdout.splitlines() if line.startswith(f"kept {str(stage)!r}: "))
+        self.assertIn("the staff publication name is held", kept)
+        self.assertIn("the lock stays: True\nremoved: True\nentries: []\n", result.stdout)
+
+    def test_full_sweep_keeps_a_stage_of_worktree_output_with_git_data(self) -> None:
+        sandbox = self.sandbox()
+        unit = sandbox.build / "proof" / "unit"
+        ready = self.make_stage(sandbox, unit, 1, "ready")
+        git = self.make_stage(sandbox, unit, 2, "ready")
+        sandbox.host_path(git / "debug/work/.git").mkdir(parents=True)
+        bare = self.make_stage(sandbox, unit, 3, "ready")
+        for name in ("HEAD", "objects", "refs"):
+            sandbox.host_path(bare / "debug/store" / name).mkdir(parents=True)
+        before = inventory(sandbox.host_path(git))
+        bare_before = inventory(sandbox.host_path(bare))
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        self.assert_child_ok(result)
+        self.assertIn(f"removed {str(ready)!r}", result.stdout)
+        self.assertIn(f"kept {str(git)!r}: the stage contains Git data: {git / 'debug/work/.git'}", result.stdout)
+        self.assertIn(f"kept {str(bare)!r}: the stage contains Git data: {bare / 'debug/store'}", result.stdout)
+        self.assertEqual(inventory(sandbox.host_path(git)), before)
+        self.assertEqual(inventory(sandbox.host_path(bare)), bare_before)
+        [listing] = [line.removeprefix("removal list: ") for line in result.stdout.splitlines()
+                     if line.startswith("removal list: ")]
+        rows = [cast(dict[str, object], json.loads(line))
+                for line in sandbox.host_path(Path(listing)).read_text().splitlines()]
+        for stage in (git, bare):
+            self.assertEqual(
+                [(row["path"], row["reason"], row["fingerprint"]) for row in rows if row["path"] == str(stage)],
+                [(str(stage), "a stopped removal of this folder holds Git data", "")])
 
     def test_remove_stage_after_the_verify_copy_disappears(self) -> None:
         sandbox = self.sandbox()
@@ -799,6 +1310,20 @@ class RemoveStageTests(ToolFolderRemovalFixture):
             self.assert_child_ok(result)
             self.assertFalse(local.exists())
             self.assert_canary(keep)
+
+    def test_a_waiter_never_holds_a_deleted_record_lock(self) -> None:
+        sandbox = self.sandbox()
+        # A waiter that makes the lock gets the new file. A waiter that only opens it finds no lock.
+        for case, path, lines in (
+            ("worktree", sandbox.home / "worktrees/proof/unit/landed",
+             ["RELEASED", "changed", "held", "busy", "True False"]),
+            ("stage", sandbox.build / "proof/unit/landed", ["True", "changed", "absent", "False False"]),
+        ):
+            with self.subTest(case=case):
+                result = sandbox.python("-c", REMOVE_WITH_WAITER, str(LINUX_CHECKOUT), str(path), case,
+                                        WAIT_FOR_RECORD_LOCK)
+                self.assert_child_ok(result)
+                self.assertEqual(result.stdout.splitlines(), lines, result.stderr)
 
     def test_remove_stage_removes_only_the_matching_stage(self) -> None:
         sandbox = self.sandbox()

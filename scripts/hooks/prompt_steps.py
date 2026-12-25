@@ -1,16 +1,23 @@
-"""The record steps of a submitted prompt, shared by the Claude and the Codex prompt hook."""
+"""The record steps of a submitted prompt.
+
+The Claude and the Codex prompt hook share these steps. Only the Claude hook calls `record_courier_prompt`.
+"""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from scripts.hooks import conversation_pause
+    from scripts.lib import prompt_ledger
     from scripts.production import staff
 
 
@@ -31,6 +38,8 @@ class SubmittedPrompt:
 
 
 TYPED_ACTIVITY = "UserTypedPrompt"
+# The later steps of the hook need the rest of its five seconds.
+COURIER_PROMPT_SECONDS = 2
 
 
 def activity_name(source: conversation_pause.PromptSource, prompt: str) -> str:
@@ -43,6 +52,28 @@ def activity_name(source: conversation_pause.PromptSource, prompt: str) -> str:
             conversation_pause.PromptSource.PEER: "PeerPrompt",
             conversation_pause.PromptSource.SCHEDULED: "ScriptPrompt",
             conversation_pause.PromptSource.NOTICE: "HarnessNotice"}[source]
+
+
+def record_courier_prompt(prompt: SubmittedPrompt, at: datetime) -> None:
+    """Tell cargo-courier the UTC time of a typed prompt, and wait: the hook releases messages later.
+
+    An absent, damaged or refused cargo-courier changes nothing in the hook, so no result is read or printed.
+    """
+    if not prompt.typed:
+        return
+    try:
+        from scripts.lib import conf
+        from scripts.production import courier_index
+
+        with conf.diagnostics(report=False):
+            program = courier_index.find_courier()
+        from scripts.lib import time_limit
+
+        _ = time_limit.run(time.monotonic() + COURIER_PROMPT_SECONDS, 0, [
+            program, "prompt", "record", "--native", f"session:{prompt.session}",
+            "--at", at.isoformat().replace("+00:00", "Z")], output=time_limit.CommandOutput.DISCARD)
+    except Exception:
+        pass
 
 
 def record_typed_prompt() -> None:
@@ -59,8 +90,8 @@ def record_typed_prompt() -> None:
         )
 
 
-def record_in_ledger(session_id: str, prompt: str, transcript: str) -> None:
-    """Append the typed prompt to the chained prompt record, then start the daily check and the one import.
+def record_in_ledger(session_id: str, prompt: str, transcript: str, source: prompt_ledger.HookSource = "typed") -> None:
+    """Append the prompt to the chained prompt record, then start the daily check and the one import.
 
     Only a prompt to the session transcript in an account folder of Claude or Codex is recorded,
     so a hook call from a test fixture never writes the live record.
@@ -70,11 +101,11 @@ def record_in_ledger(session_id: str, prompt: str, transcript: str) -> None:
 
         from scripts.lib import prompt_ledger, transcripts
 
-        source = Path(transcript).resolve() if transcript else None
-        if source is None or not (source.stem == session_id and transcripts.in_account_projects(source)
-                                  or transcripts.in_codex_account_sessions(source, session_id)):
+        path = Path(transcript).resolve() if transcript else None
+        if path is None or not (path.stem == session_id and transcripts.in_account_projects(path)
+                                or transcripts.in_codex_account_sessions(path, session_id)):
             return
-        prompt_ledger.append(session_id, prompt, datetime.now(UTC))
+        prompt_ledger.append(session_id, prompt, datetime.now(UTC), source=source)
         prompt_ledger.start_daily_check()
         from scripts.production import prompt_record
 
@@ -121,8 +152,19 @@ def record_activity(session_id: str, source: str, prompt: str, record: staff.Sta
         print(f"conversation-pause: auto silence: {type(error).__name__}: {detail}", file=sys.stderr)
 
 
+def _script_words(prompt: SubmittedPrompt) -> bool:
+    """Whether a script gave words that the conversation file shows as words of nate."""
+    from scripts.hooks import conversation_pause
+
+    if prompt.source is not conversation_pause.PromptSource.SCHEDULED:
+        return False
+    from scripts.production import nate_turns
+
+    return bool(nate_turns.typed_words(prompt.text))
+
+
 def record_arrival(prompt: SubmittedPrompt) -> None:
-    """Record the receipt of a move's resume message and the typed words, before a step that can fail."""
+    """Record the receipt of a move's resume message and who typed the words, before a step that can fail."""
     if "Shown sender: shutdown" in prompt.text:
         from scripts.accounts import moves
 
@@ -132,6 +174,8 @@ def record_arrival(prompt: SubmittedPrompt) -> None:
             print(f"Could not save resume delivery: {error}", file=sys.stderr)
     if prompt.typed:
         record_in_ledger(prompt.session, prompt.text, prompt.transcript)
+    elif _script_words(prompt):
+        record_in_ledger(prompt.session, prompt.text, prompt.transcript, "script")
 
 
 def record_user(prompt: SubmittedPrompt, record: staff.StaffSnapshot, now: int) -> None:

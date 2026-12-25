@@ -104,6 +104,8 @@ class VerifyStepOwnerTests(unittest.TestCase):
             shell_function(verify, "collect_child"),
             verify[start:end],
             shell_function(invoke, "sweep_after_step"),
+            "lint_run_folder() { :; }",
+            "lint_remove_run_folder() { :; }",
             'mkdir -p "$BOARD_DIR/locks/cargo.d"',
             'printf "%s" "$$" > "$BOARD_DIR/locks/cargo.d/holder_pid"',
             'printf fixture > "$BOARD_DIR/locks/cargo.d/holder"',

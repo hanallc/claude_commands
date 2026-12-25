@@ -14,7 +14,7 @@ from pathlib import Path
 
 from scripts.direct import plan_sequence, work_record
 from scripts.direct.plan_sequence import SequencedPlan
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file, conf, ssh_command
 from scripts.list_stop import admission
 from scripts.production import list_records, plan_document, record_store, staff, the_list, unit_queue_map
 
@@ -119,6 +119,20 @@ class _Arguments(argparse.Namespace):
 
 
 def main(argv: list[str]) -> int:
+    """Save a linked document and read the owner's format on natedev, because the List and the queue maps are there."""
+    linked = argv[:1] == ["save"] and any(argument.partition("=")[0] == "--item" for argument in argv)
+    if linked:
+        return staff.record_command(__file__, argv, _local_main)
+    if argv[:1] == ["format"] and not staff.is_owner():
+        try:
+            return ssh_command.show(staff.owner_read(__file__, argv))
+        except ssh_command.OwnerSilent as error:
+            print(f"plan_tool: {error}", file=sys.stderr)
+            return 1
+    return _local_main(argv)
+
+
+def _local_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     _ = commands.add_parser("format", help="print the format of the new plans of this session")

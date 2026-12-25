@@ -1,13 +1,14 @@
 """Check the exact lock inode for a build folder."""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Generator
+from collections.abc import Callable, Collection, Generator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
 from importlib import import_module
 import os
 from pathlib import Path
+import re
 import stat
 import time
 from typing import Literal, Protocol, cast
@@ -51,6 +52,20 @@ class ProtectedBuildNames:
 
 
 USER_REMOVAL_ROOTS = frozenset({"slot"})
+# Verify puts the output of a checkout with no output link in <build root>/<repo>/.verify/w-<hash>, but the output of a
+# task clone stays in the clone. The hash is the SHA-256 of the checkout path.
+# The repository is VERIFY_REPO when Git gives no usable name.
+VERIFY_REPO = "verify"
+VERIFY_UNIT = ".verify"
+VERIFY_PREFIX = "w-"
+_VERIFY_NAME = re.compile(re.escape(VERIFY_PREFIX) + r"[0-9a-f]{64}")
+
+
+def names_verify_output(parts: Sequence[str]) -> bool:
+    """Whether a path below the build root, as parts, has the exact form of a Verify output."""
+    return len(parts) == 3 and parts[1] == VERIFY_UNIT and _VERIFY_NAME.fullmatch(parts[2]) is not None
+
+
 _LOCK_MARK = b"build-folder-lock\n"
 
 
@@ -149,18 +164,29 @@ class ProbeTiming:
 NO_WAIT = ProbeTiming(0, 0)
 
 
-def take_lock(descriptor: int, mode: int, timing: ProbeTiming) -> bool:
-    """Try the lock until the probe wait ends."""
+type LockTiming = ProbeTiming | Callable[[], ProbeTiming]
+
+
+def _try_lock(descriptor: int, mode: int) -> bool:
+    try:
+        fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def take_lock(descriptor: int, mode: int, timing: LockTiming) -> bool:
+    """Try the lock until the probe wait ends. A timing function runs only after the first try fails."""
+    if _try_lock(descriptor, mode):
+        return True
+    if not isinstance(timing, ProbeTiming):
+        timing = timing()
     deadline = time.monotonic() + timing.wait_seconds
-    while True:
-        try:
-            fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(timing.retry_seconds, remaining))
+        if _try_lock(descriptor, mode):
             return True
-        except BlockingIOError:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            time.sleep(min(timing.retry_seconds, remaining))
+    return False
 
 
 def parent_current(path: Path, directory: int) -> bool:
@@ -182,7 +208,7 @@ def lock_current(path: Path, directory: int, descriptor: int) -> bool:
 
 @contextmanager
 def hold_named_lock(path: Path, root: Path, *, mode: int, create: bool,
-                    busy: BlockingIOError, changed: Exception, timing: ProbeTiming = NO_WAIT,
+                    busy: BlockingIOError, changed: Exception, timing: LockTiming = NO_WAIT,
                     allocation_check: Callable[[Path, int], bool] | None = None) -> Generator[int | None]:
     """Hold the current lock inode within the specified wait time."""
     for _attempt in range(2):

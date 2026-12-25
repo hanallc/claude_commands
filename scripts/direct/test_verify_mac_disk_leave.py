@@ -126,7 +126,7 @@ class QueueDiskRecoveryTests(unittest.TestCase):
                 candidates = (mac, local)
                 if disabled_linux:
                     linux = placement.PlacementCandidate(placement.PlacementDestination(
-                        "ssh", "disabled-linux", "fixture-linux", RepositoryScope("hana", "key"), 1))
+                        "ssh", "disabled-linux", "fixture-linux", RepositoryScope("hana", "key")))
                     candidates += (linux,)
                     key = fixture.server.host_evidence_key(request, linux.destination)
                     evidence = placement.FreshHostEvidence(key, fixture.clock.now(), "linux-generation",

@@ -105,7 +105,7 @@ run_once cargo check
 
         self.admission.server.before_admission = hold_during_admission
         self.fixture.environment.update({
-            "BUILDLOG_OFF": "0", "BUILDLOG_SYNC": "1",
+            "BUILDLOG_OFF": "0",
         })
         process = self.start("test", "sample", "--local", "memory admission test", "--filter", "smoke")
         _ = self.wait_for_call(process)

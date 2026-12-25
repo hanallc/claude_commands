@@ -1067,15 +1067,17 @@ always=quota-notices
         self.assertEqual(lines, ["quota Claude expiry claude2: models.conf: obsolete section [production.claude]. Use [roles]"])
         self.assertEqual((self.noted, self.sent), ([], []))
 
-    def test_unreadable_claude_history_makes_log_coverage_empty_for_the_reminder(self) -> None:
+    def test_unreadable_claude_history_sends_no_reminder_and_keeps_it_due(self) -> None:
         entry = next_moves.add_next_move("units", 1, "claude3")
         history = accounts.roles_history_file()
         history.parent.mkdir(parents=True, exist_ok=True)
         _ = history.write_bytes(b"not JSON\n")
         _ = self.alert([self.note("claude2.md", "active", "1")], self.now)
-        self.assertEqual([push.id for push in self.noted], ["quota.claude_next_move"])
-        self.assertEqual(self.sent, [])
+        self.assertEqual((self.noted, self.sent), ([], []))
         self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.move_fault.assert_called_once()
+        with quota_alert.state_file() as state:
+            self.assertEqual(state["episodes"]["claude2"].get("push"), "due")
 
     def test_episode_without_push_marker_never_sends_old_news(self) -> None:
         stamp = self.now.isoformat(timespec="seconds")

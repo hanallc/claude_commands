@@ -16,7 +16,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Self, cast, override
 from unittest.mock import patch
-from scripts.accounts import moves, refusal_watch
+from scripts.accounts import move_faults, moves, refusal_watch
 from scripts.agents import restart, stop_resume
 from scripts.agents.stop_results import ClaudeStartState
 from scripts.herdr import herdr, pane_reader, worker_panes
@@ -216,6 +216,8 @@ class MoveWorld(ExitStack):
         _ = self.enter_context(patch.object(stop_resume, "_signal_process", side_effect=self.signal))
         _ = self.enter_context(patch.object(stop_resume, "_resume_move", side_effect=self._resume))
         _ = self.enter_context(patch.object(stop_resume, "_send_move_push"))
+        _ = self.enter_context(patch.object(move_faults, "send", return_value=True))
+        _ = self.enter_context(patch.object(move_faults, "receiver", return_value=""))
         _ = self.enter_context(patch.object(pane_record, "read_strict", return_value={}))
         _ = self.enter_context(patch.object(staff, "local_snapshot", side_effect=self._staff))
         _ = self.enter_context(patch.object(staff, "snapshot", side_effect=self._staff))
