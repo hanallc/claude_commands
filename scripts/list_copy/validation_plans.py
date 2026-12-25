@@ -83,14 +83,22 @@ def with_count(operation: Operation) -> Operation:
     return replace(operation, items=(*operation.items, COUNTED))
 
 
+def turn_into(row: str, item: str, target: ItemType) -> Operation:
+    """Open the menu of the item and press the type."""
+    return Operation(row, (item,), Press(f'button[name="action"][value="turn-into"][data-target="{target.value}"]',
+                                         before=(Click("button[data-work-item-toggle]"),)))
+
+
 def design_take(item: str, owner: str) -> Tool:
     return Tool(owner, ("design-take", "--id", item, "--run", "{run}"))
 
 
 PLAN_DESIGN = (
-    add("design.1", ItemType.PLAN, EAST, item=COUNTED),
-    Operation("design.3", (COUNTED,), Together(design_take(COUNTED, EAST))),
-    Operation("design.4", (COUNTED,), Tool(EAST, (
+    # The add command does not offer the type Plan. The turn gives the Plan to its producer.
+    add("design.1.add", ItemType.ENHANCEMENT, EAST, item=COUNTED),
+    turn_into("design.1", COUNTED, ItemType.PLAN),
+    Operation("design.3", (COUNTED,), Together(design_take(COUNTED, PRODUCER))),
+    Operation("design.4", (COUNTED,), Tool(PRODUCER, (
         "design-restart", "--id", COUNTED, "--ended", "{run:design.3}", "--run", "{run}",
     ))),
     update("design.7", COUNTED, "--owner", WEST),
@@ -151,7 +159,8 @@ LATER = Line("plans.later", after=READY.item)
 ACTIVE_OR_DONE = (READY, SCHEDULED, STUDY_LINE, FIRST)
 APPROVAL = (
     # No List tool makes a Plan with the design "ready". This Plan gets its document first and stays "needed".
-    add("design.1a.add", ItemType.PLAN, EAST, item=SEQUENCE),
+    add("design.1a.add", ItemType.ENHANCEMENT, EAST, item=SEQUENCE),
+    turn_into("design.1a.turn", SEQUENCE, ItemType.PLAN),
     save("design.1a", SEQUENCE, replace(READY, new=True), replace(UNOWNED, new=True),
          Line(WAITING.item, new=True), Line(LATER.item, new=True)),
     approve("approval.4.queue", SEQUENCE, QUEUE, READY),
@@ -164,8 +173,7 @@ APPROVAL = (
     approve("approval.1.now", SEQUENCE, NOW, *ACTIVE_OR_DONE),
     approve("approval.1.queue", COUNTED, QUEUE, *ACTIVE_OR_DONE),
     # The study becomes a New Enhancement with the design "needed".
-    Operation("design.2.turn", (STUDY,), Press('button[name="action"][value="turn-into"][data-target="Enhancement"]',
-                                               before=(Click("button[data-work-item-toggle]"),))),
+    turn_into("design.2.turn", STUDY, ItemType.ENHANCEMENT),
     approve("approval.2.now", SEQUENCE, NOW, STUDY_LINE),
     approve("approval.2.queue", COUNTED, QUEUE, STUDY_LINE),
     close("counted.7", COUNTED),
