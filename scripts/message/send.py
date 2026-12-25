@@ -14263,7 +14263,10 @@ def hand_off_result(member: KeptMember, entry: QueuedMessage, sends: int) -> Dir
     if result_director_accepted(entry):
         return DirectorHandoff.ACCEPTED
     director = entry.get("director_id")
-    if not director or staff_queue_key(director) == entry["to"] or staff.authority_snapshot().by_id(director) is None:
+    if not director or staff_queue_key(director) == entry["to"]:
+        return DirectorHandoff.RETRY
+    director_row = staff.authority_snapshot().by_id(director)
+    if director_row is None:
         return DirectorHandoff.RETRY
     if queued_result_transport(entry):
         return DirectorHandoff.QUEUED if review_hold.request_kept_delivery(director) else DirectorHandoff.RETRY
@@ -14281,7 +14284,7 @@ def hand_off_result(member: KeptMember, entry: QueuedMessage, sends: int) -> Dir
         return DirectorHandoff.RETRY
     if result_director_accepted(entry):
         return DirectorHandoff.ACCEPTED
-    outcome = send_director_handoff(staff_queue_key(director), entry["director_heading"], entry, kept_attempt_key(entry))
+    outcome = send_director_handoff(director_row, entry["director_heading"], entry, kept_attempt_key(entry))
     if outcome is DirectorHandoff.UNKNOWN and not end_unknown_handoff(member, entry):
         return DirectorHandoff.RETRY
     if outcome in (DirectorHandoff.ACCEPTED, DirectorHandoff.UNKNOWN) and not save_director_delivery(entry, accepted=True):
@@ -14317,12 +14320,11 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
     parent = membership.parent_of(row)
     if parent is None or parent.id == row.id:
         return DirectorHandoff.NO_DIRECTOR
-    address = staff_queue_key(parent.id)
     if sends or "review_notice" in entry:
         heading = delivery_heading(row.name, sends)
     else:
         heading = f"The session for {row.name} is not live."
-    return send_director_handoff(address, heading, entry, receipt)
+    return send_director_handoff(parent, heading, entry, receipt)
 
 
 class HandoffCopy(Enum):
@@ -14379,13 +14381,13 @@ def unproved_handoff(address: str, text: str, keys: list[str]) -> HandoffCopy:
     return unknown_copy(max(started, key=datetime.fromisoformat)) if started else HandoffCopy.ABSENT
 
 
-def send_director_handoff(address: str, heading: str, entry: QueuedMessage, receipt: str) -> DirectorHandoff:
+def send_director_handoff(director: staff.StaffRow, heading: str, entry: QueuedMessage, receipt: str) -> DirectorHandoff:
+    address = staff_queue_key(director.id)
     text = director_text(entry, heading)
     key = "kept-handoff:" + receipt
     try:
         context = handoff_context(entry) if result_message(entry) else OrdinaryMessage.ORDINARY
-        director = staff.authority_snapshot().by_id(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
-        transferred = director is not None and mailbox_guard.owned_by_courier(director)
+        transferred = mailbox_guard.owned_by_courier(director)
         if entry["reason"] == RUN_RESULT:
             assert isinstance(context, dict)
             copy = recover_result_handoff(address, text, key, context)
@@ -14399,7 +14401,7 @@ def send_director_handoff(address: str, heading: str, entry: QueuedMessage, rece
                 if transferred or review_hold.kept_once(key):
                     return DirectorHandoff.ACCEPTED
                 key += ":" + uuid.uuid4().hex
-        if director is not None and transferred:
+        if transferred:
             save_in_outbox(Message(address, "send.py", _message_summary(text), text, key), director, entry["reason"], now())
             _ = review_hold.request_kept_delivery(outbox_identity(director.id))
             return DirectorHandoff.ACCEPTED

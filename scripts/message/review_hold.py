@@ -39,7 +39,7 @@ from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_byt
 from scripts.lib.python_startup.message_paths import MessagePaths, pause_directory
 from scripts.lib.user_zone import user_zone
 from scripts.message import repeat_guard
-from scripts.message.address import DIRECTOR_BATCH_PREFIX as DIRECTOR_BATCH_PREFIX
+from scripts.message.batch_key import DIRECTOR_BATCH_PREFIX as DIRECTOR_BATCH_PREFIX
 
 if TYPE_CHECKING:
     from scripts.production.staff import Kind, StaffId, StaffRow, StaffSnapshot

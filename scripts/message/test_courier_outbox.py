@@ -9,7 +9,7 @@ import time
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, send
 from scripts.message.courier_result_test_support import FAILED, HELD, RESULT_TABLE, SAVED, UNCERTAIN
 from scripts.message.send_test_support import setUpModule as setUpModule
@@ -96,14 +96,15 @@ class CourierOutboxTests(CourierSendFixture):
         self.write_record()
         send.queue_run_result(worker.id, RUN, BODY)
         entry, = self.queued(worker.id)
+        director = self.staff_rows[MEMBER]
         for _ in range(2):
-            self.assertIs(send.send_director_handoff(OWNER_KEY, "Heading.", entry, "fixture-receipt"), send.DirectorHandoff.ACCEPTED)
+            self.assertIs(send.send_director_handoff(director, "Heading.", entry, "fixture-receipt"), send.DirectorHandoff.ACCEPTED)
         self.assertEqual(len(self.outbox()), 1)
         _ = self.release()
         call, = self.sends()
         self.assertEqual((call.body.partition("\n")[0], call.body.count(BODY), self.outbox()), ("Heading.", 1, []))
         # The program that hands over the result stops before it saves the end of the row, and starts again.
-        self.assertIs(send.send_director_handoff(OWNER_KEY, "Heading.", entry, "fixture-receipt"), send.DirectorHandoff.ACCEPTED)
+        self.assertIs(send.send_director_handoff(director, "Heading.", entry, "fixture-receipt"), send.DirectorHandoff.ACCEPTED)
         self.assertEqual((self.outbox(), self.calls()), ([], []))
 
     def test_only_a_sent_notice_is_a_proof_of_delivery(self) -> None:
@@ -200,9 +201,10 @@ class CourierOutboxTests(CourierSendFixture):
 
     def test_the_time_limit_ends_the_tries(self) -> None:
         reader = self.add_reader()
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\n")
         self.answer(FAILED)
         self.save_run_result()
-        _ = self.release(minutes=conf.read("send").number("session_batch_minutes"))
+        _ = self.release(minutes=15)
         self.assertEqual((self.outbox(), len(self.queued(reader))), ([], 1))
 
     def test_a_message_waits_for_an_absent_program(self) -> None:
