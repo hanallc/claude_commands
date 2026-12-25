@@ -26,6 +26,9 @@ UNIT = Path("/build/proof/unit")
 # These names have the form of a target triple.
 PERSON_FOLDERS = ("l113-h-before", "shots-before-after", "notes-for-nate")
 IDLE = removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT
+BERTH = removal_approval.RemovalKind.CARGO_BERTH_OUTPUT
+BERTH_WAITS = "cargo-berth-output (build output with test repositories of cargo-berth) waits"
+TEMPLATES = "tmp/cargo-berth-templates"
 
 SETUP = """
 import os
@@ -253,6 +256,16 @@ def old_output(build: Path, name: str, *, parent: str = "proof/unit", marked: bo
     return path
 
 
+def berth_output(build: Path, name: str, templates: str = TEMPLATES) -> Path:
+    """Write an old output with a test repository of cargo-berth in a templates folder."""
+    path = old_output(build, name)
+    git = path / templates / "suite-0123/template/4567/.git"
+    for folder in ("objects", "refs"):
+        (git / folder).mkdir(parents=True)
+    _ = (git / "HEAD").write_text(CANARY)
+    return path
+
+
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class IdleOutputProofTests(unittest.TestCase):
     parent: Path = Path()
@@ -426,6 +439,101 @@ class IdleOutputProofTests(unittest.TestCase):
         records = "".join(path.read_text() for path in self.sandbox.host_path(self.sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"idle worktree output"'), len(gone), records)
 
+    def test_output_with_test_repositories_of_cargo_berth_goes_only_with_its_own_kind(self) -> None:
+        _ = self.add_worktrees("open")
+        shutil.rmtree(self.build / "proof/unit/open")
+        # The worktree of the second output is gone.
+        folders = {name: berth_output(self.build, name) for name in ("open", "gone")}
+        before = {name: inventory(path) for name, path in folders.items()}
+        self.assert_kept(self.sweep(), dict.fromkeys(folders, "waits for the cargo-berth-output proof record"))
+        self.sandbox.write_proof(sweep.CARGO_BERTH_OUTPUT_RULE.record)
+        self.sandbox.withdraw(BERTH)
+        # The approvals of all other kinds stay in force.
+        printed = self.sweep()
+        self.assert_kept(printed, dict.fromkeys(folders, BERTH_WAITS))
+        self.assertIn("(unused output of an open worktree, with test repositories of cargo-berth)", printed)
+        self.assertIn("(finished build folder with test repositories of cargo-berth)", printed)
+        self.assertEqual({name: inventory(path) for name, path in folders.items()}, before)
+        self.sandbox.approve(BERTH)
+        for kind in (IDLE, removal_approval.RemovalKind.BUILD_OUTPUT):
+            self.sandbox.withdraw(kind)
+        printed = self.sweep()
+        for name, path in folders.items():
+            self.assertFalse(path.exists(), f"{name}: {printed}")
+
+    def test_other_git_data_keeps_an_output_with_test_repositories_of_cargo_berth(self) -> None:
+        self.sandbox.write_proof(sweep.CARGO_BERTH_OUTPUT_RULE.record)
+        # Each value names one more Git folder, or the only templates folder at a place that is not exact.
+        beside = {"top": ".git", "in-tmp": "tmp/.git", "beside": "tmp/other/.git", "deep": "debug/work/.git"}
+        places = {"near": "tmp/cargo-berth-templates2", "upper": "tmp/Cargo-berth-templates",
+                  "level": "debug/tmp/cargo-berth-templates", "lower": "tmp/x/cargo-berth-templates",
+                  "above": "debug/cargo-berth-templates"}
+        links = {"link-tmp": "tmp", "link-templates": TEMPLATES}
+        cases = (*beside, *places, *links, "bare")
+        opened = [f"open-{case}" for case in cases]
+        _ = self.add_worktrees(*opened)
+        folders: dict[str, Path] = {}
+        for name in (*opened, *(f"gone-{case}" for case in cases)):
+            if name in opened:
+                shutil.rmtree(self.build / "proof/unit" / name)
+            case = name.partition("-")[2]
+            path = folders[name] = berth_output(self.build, name, places.get(case, TEMPLATES))
+            if case in beside:
+                (path / beside[case]).mkdir(parents=True)
+            elif case in links:
+                target = path / "debug/moved"
+                _ = (path / links[case]).rename(target)
+                (path / links[case]).symlink_to(target.relative_to(path) if case == "link-tmp" else Path("../debug/moved"))
+                self.assertTrue((path / TEMPLATES / "suite-0123/template/4567/.git/HEAD").is_file())
+            elif case == "bare":
+                for part in ("HEAD", "objects", "refs"):
+                    (path / "debug/store" / part).mkdir(parents=True)
+        before = {name: inventory(path) for name, path in folders.items()}
+        printed = self.sweep()
+        # The check of the top names finds this link before the Git check.
+        self.assert_kept(printed, dict.fromkeys(folders, "Git") | {
+            "open-link-tmp": "no build tool makes these names: tmp"})
+        self.assertEqual({name: inventory(path) for name, path in folders.items()}, before, printed)
+
+    def test_a_stopped_removal_of_test_repositories_needs_the_same_kind(self) -> None:
+        record = sweep.CARGO_BERTH_OUTPUT_RULE.record
+        # An empty folder of worktrees shows that the repository is here.
+        self.worktrees.mkdir(parents=True, exist_ok=True)
+        unit = self.build / "proof/unit"
+        stages: list[Path] = []
+        for name in ("only", "no-git-left", "other"):
+            self.sandbox.write_proof(record)
+            path = berth_output(self.build, name)
+            stopped = self.sandbox.python("-c", AT_REMOVAL, str(LINUX_CHECKOUT), name, "stop")
+            self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+            self.assertFalse(path.exists(), stopped.stdout + stopped.stderr)
+            [stage] = [path for path in unit.glob(".removing-*") if path.is_dir() and path not in stages]
+            stages.append(stage)
+            if name == "no-git-left":
+                # A removal can stop after the last Git data.
+                shutil.rmtree(stage / TEMPLATES / "suite-0123")
+            before = inventory(stage)
+            self.sandbox.host_path(self.sandbox.home / "sweep" / record).unlink()
+            self.assertIn(f"kept {str(UNIT / stage.name)!r}: output with test repositories of cargo-berth waits for the "
+                          + "cargo-berth-output proof record", self.sweep())
+            self.sandbox.write_proof(record)
+            self.sandbox.withdraw(BERTH)
+            printed = self.sweep()
+            self.assertIn(f"kept {str(UNIT / stage.name)!r}: {BERTH_WAITS}", printed)
+            self.assertEqual(inventory(stage), before)
+            if name != "other":
+                self.sandbox.approve(BERTH)
+                printed = self.sweep()
+                self.assertIn(f"removed {str(UNIT / stage.name)!r}: {sweep.BERTH_STAGE_REASON}", printed)
+                self.assertFalse(stage.exists(), printed)
+        stage = stages[-1]
+        self.sandbox.approve(BERTH)
+        (stage / "debug/work/.git").mkdir(parents=True)
+        before = inventory(stage)
+        printed = self.sweep()
+        self.assertIn("the stage contains Git data", printed)
+        self.assertEqual(inventory(stage), before, printed)
+
     def test_a_change_after_the_list_keeps_the_output(self) -> None:
         reasons = {
             "renewed": "a build used the output after the cutoff", "keep": "a keep file protects the output",
@@ -514,6 +622,14 @@ class IdleOutputProofTests(unittest.TestCase):
         self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertFalse(folder.exists(), stopped.stdout + stopped.stderr)
         [stage] = [item for item in folder.parent.glob(".removing-*") if item.is_dir()]
+        # A Verify output never allows test repositories of cargo-berth.
+        git = stage / TEMPLATES / "suite-0123/.git"
+        git.mkdir(parents=True)
+        before = inventory(stage)
+        printed = self.sweep()
+        self.assertIn("the stage contains Git data", printed)
+        self.assertEqual(inventory(stage), before, printed)
+        git.rmdir()
 
         printed = self.sweep()
 

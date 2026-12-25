@@ -7606,6 +7606,8 @@ class ReadyStage:
     path: Path
     identity: tuple[int, int]
     has_folder: bool
+    # The stage holds removal_guard.TEST_REPOSITORIES and no other Git data. A stopped removal can delete the Git data first.
+    test_repositories: bool = False
 
 
 def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None = None, *, wait: bool,
@@ -7617,8 +7619,15 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
     from scripts.lib import removal_guard
 
     git: list[Path] = []
+    test_repositories = False
 
     def find_git(folder: Path, folders: set[str], files: set[str]) -> None:
+        nonlocal test_repositories
+        # A Verify output never allows test repositories, so Git data there needs a person.
+        if (path.parent.name != build_folder_lock.VERIFY_UNIT
+                and folder.is_relative_to(path / removal_guard.TEST_REPOSITORIES)):
+            test_repositories = True
+            return
         names = folders | files
         git.extend(folder / name for name in names if name.casefold() == ".git")
         if removal_guard.BARE_REPOSITORY_NAMES <= names:
@@ -7721,6 +7730,8 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
                     return StageKept("cannot obtain the removal lease of a child folder")
                 if git:
                     return StageNeedsPerson(f"the stage contains Git data: {git[0]}")
+                if test_repositories and isinstance(action, ReadyStage) and not action.test_repositories:
+                    return StageKept("the stage got test repositories of cargo-berth after review")
             if (original is not None or strict) and stage.removal_metadata(parent) != expected:
                 return StageKept("the stage metadata changed during the check of child folders")
             if strict:
@@ -7728,7 +7739,7 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
                 if _folder_exists(copy_keep_file(path), directory):
                     return StageKept("the stage has a keep file")
                 if review:
-                    return ReadyStage(path, identity, original is not None)
+                    return ReadyStage(path, identity, original is not None, test_repositories)
                 if action.has_folder != (original is not None):
                     return StageKept("the presence of the stage folder changed after review")
         except (OSError, ValueError) as error:
@@ -7840,7 +7851,8 @@ def _sweep_stage(stage: Path, root: Path, action: _StageAction | ReadyStage,
     """Review or complete one stage of the sweep.
 
     A stage in a unit folder is worktree output. Its removal refused Git data before the rename, so Git data in the
-    stage is new work.
+    stage is new work. Only the test repositories of cargo-berth can be there before the rename, and not in a Verify
+    output.
     """
     in_unit = len(stage.relative_to(root).parts) == 3
     if in_unit and (reason := _copy_stage_keep(stage)):

@@ -159,7 +159,7 @@ class FinishedFolderTests(unittest.TestCase):
             build_top=self.build, names=removal_guard.KnownNames(frozenset({"proof"}), frozenset({"unit"})),
             mount_reader=lambda: (Path("/"), self.build))
 
-        def check(path: Path) -> int | removal_guard.Kept:
+        def check(path: Path) -> finished_output.AssessedFolder | removal_guard.Kept:
             return finished_output.check_whole_folder(
                 guard, path, removal_guard.ListMode.PRINT_ONLY, "idle build folder", check_use=lambda path, guard: "")
 
@@ -175,7 +175,7 @@ class FinishedFolderTests(unittest.TestCase):
                 self.assertEqual(locks.called, not near)
         (plain / "tmp/empty").mkdir(parents=True)
         (plain / "tmp/link").symlink_to(self.build / "proof/unit/top", target_is_directory=True)
-        self.assertIsInstance(check(plain), int)
+        self.assertIsInstance(check(plain), finished_output.AssessedFolder)
 
     def test_a_stop_signal_ends_a_folder_walk_and_the_later_steps(self) -> None:
         """List 2901: the sweep was killed 90 s after its stop signal, while it walked folders or sent notices."""
@@ -390,6 +390,14 @@ class FinishedFolderTests(unittest.TestCase):
             self.assertEqual(scan.unreadable_process_pids, (17,))
             self.assertEqual(finished_worktrees.remove_output(folder), "")
         self.assertFalse(folder.exists())
+
+    def test_a_worktree_release_keeps_an_output_with_test_repositories_of_cargo_berth(self) -> None:
+        folder = self.finished_output_for_removal()
+        (folder / removal_guard.TEST_REPOSITORIES / "suite-0123/template/4567/.git").mkdir(parents=True)
+        with build_folders.authorized_removal_parent(folder) as parent:
+            result = finished_output.remove_finished_output(folder, parent=parent)
+        self.assertEqual(result, removal_guard.Kept(removal_guard.GIT_METADATA))
+        self.assertTrue(folder.is_dir())
 
     def kernel_hidden_process(self, folder: Path) -> Path:
         (self.proc / "self").mkdir()
@@ -1158,12 +1166,15 @@ class FinishedFolderTests(unittest.TestCase):
         unfit = removal_guard.Kept("the folder form does not fit the reason of the row")
         reached = removal_guard.Kept("the row reached the removal")
         idle = finished_output.IDLE_WORKTREE_OUTPUT_REASON
-        rule = sweep.IDLE_WORKTREE_OUTPUT_RULE
-        proved = ProvedRule(rule.rule, rule.record, rule.reasons)
-        with (mock.patch.object(sweep, "IDLE_WORKTREE_OUTPUT_RULE", proved),
+        berth = finished_output.IDLE_BERTH_REASON
+        idle_rule, berth_rule = (ProvedRule(rule.rule, rule.record, rule.reasons) for rule in (
+            sweep.IDLE_WORKTREE_OUTPUT_RULE, sweep.CARGO_BERTH_OUTPUT_RULE))
+        with (mock.patch.object(sweep, "IDLE_WORKTREE_OUTPUT_RULE", idle_rule),
+              mock.patch.object(sweep, "CARGO_BERTH_OUTPUT_RULE", berth_rule),
               mock.patch.object(finished_output, "remove_listed_output", return_value=reached)):
             for path, reason, expected in (
                     (verify, idle, reached), (short, idle, reached), (main, idle, unfit),
+                    (verify, berth, unfit), (short, berth, reached), (main, berth, unfit),
                     (verify, finished_output.FINISHED_REASON, unfit), (verify, sweep.IDLE_REASON, unfit),
                     (verify, target_leftovers.Kind.OLD_UNIT.value, unfit),
                     (short, finished_output.FINISHED_REASON, reached), (main, sweep.IDLE_REASON, reached)):
@@ -3997,7 +4008,7 @@ class VerifyOutputProofTests(unittest.TestCase):
     CHECKOUTS: ClassVar[dict[str, str]] = {
         "free": "rust/proof/free", "plain": "plain/free", "recent": "rust/proof/recent", "lease": "rust/proof/lease",
         "cargo": "rust/proof/cargo", "process": "rust/proof/process", "unmarked": "rust/proof/unmarked",
-        "owner": "rust/proof/owner",
+        "owner": "rust/proof/owner", "berth": "rust/proof/berth",
     }
     FREE: ClassVar[frozenset[str]] = frozenset({"free", "plain"})
 
@@ -4012,6 +4023,8 @@ class VerifyOutputProofTests(unittest.TestCase):
         sandbox.write_proof(target_leftovers.OLD_UNIT_RULE.record)
         if proved:
             sandbox.write_proof(sweep.IDLE_WORKTREE_OUTPUT_RULE.record)
+        # The kind cargo-berth-output is ready too, but it takes no Verify output.
+        sandbox.write_proof(sweep.CARGO_BERTH_OUTPUT_RULE.record)
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
         # This finished output shows that the sweep removes the rows of the approved kinds.
@@ -4028,6 +4041,8 @@ class VerifyOutputProofTests(unittest.TestCase):
             # Each folder has old parts of kind 1, kind 2 and kind 3.
             _ = cargo_profile(path / "debug")
             _ = unit_profile(path / "release")
+            if name == "berth":
+                (path / removal_guard.TEST_REPOSITORIES / "suite-0123/template/4567/.git").mkdir(parents=True)
             stamp = path / build_folders.COPY_USE_STAMP
             stamp.touch()
             if name != "recent":
@@ -4056,6 +4071,7 @@ class VerifyOutputProofTests(unittest.TestCase):
             self.assertIn(f"would remove {places[name]}: ", printed)
         self.assertIn(f"kept {str(places['process'])!r}: pid ", printed)
         self.assertIn(f"kept {str(places['owner'])!r}: ", printed)
+        self.assertIn(f"kept {places['berth']}: {removal_guard.GIT_METADATA}\n", printed)
         self.assertNotIn("sweep parts of ", printed)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
         self.assertEqual(inventory(sandbox.host_path(target)), linked, printed)
@@ -4072,6 +4088,7 @@ class VerifyOutputProofTests(unittest.TestCase):
         kind = removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT
         self.assertEqual({row.path for row in rows if sweep.row_kind(row) is kind},
                          {places[name] for name in self.FREE}, printed)
+        self.assertNotIn(places["berth"], {row.path for row in rows}, printed)
         return sandbox, {name: folders[name] for name in self.FREE}, printed
 
     def assert_free_outputs_stay(self, folders: dict[str, Path]) -> None:
