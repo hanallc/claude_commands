@@ -70,8 +70,8 @@ class ApprovedPromotion:
         advance = installation.advance if installation else None
         if (installation and installation.checkout == checkout) or git(checkout, "rev-parse", "HEAD") == self.sha:
             return land_main.land(checkout, self.sha, install_checkout=advance)
-        return land_main.run_in_hook_checkout(checkout, self.sha, lambda exact: land_main.land(
-            exact, self.sha, retry_source=checkout, install_checkout=advance))
+        with land_main.exact_hook_checkout(checkout, self.sha) as exact:
+            return land_main.land(exact, self.sha, retry_source=checkout, install_checkout=advance)
 
 
 @dataclass(frozen=True)

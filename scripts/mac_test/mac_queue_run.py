@@ -197,8 +197,10 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
         with contextlib.ExitStack() as held:
             try:
                 _ = held.enter_context(build_folders.hold_path_changes((directory, receipt)))
-                made = directory.lstat()
-                descriptor = os.open(directory / "lock", os.O_RDWR)
+                folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                _ = held.callback(os.close, folder)
+                made = os.fstat(folder)
+                descriptor = os.open("lock", os.O_RDWR, dir_fd=folder)
             except OSError:
                 continue
             _ = held.callback(os.close, descriptor)
@@ -206,9 +208,12 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 continue
-            record = directory / "run.json"
-            if record.exists():
-                saved = cast(SavedRun, json.loads(record.read_text()))
+            try:
+                with os.fdopen(os.open("run.json", os.O_RDONLY, dir_fd=folder), encoding="utf-8") as record:
+                    saved = cast(SavedRun, json.load(record))
+            except FileNotFoundError:
+                pass
+            else:
                 try:
                     script = ended_run_callback(saved["lifecycle_script"])
                     argv_file = directory / "argv.json"

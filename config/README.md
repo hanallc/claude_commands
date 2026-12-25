@@ -416,7 +416,7 @@ The `folder_*` keys control the folder audit. The `sweep_*` keys control the bui
 | `folder_rg_files_per_call` | Maximum transcript files in one search. |
 | `folder_start_lines` | Maximum transcript lines for the session start time. |
 | `folder_start_bytes` | Maximum bytes in one transcript start line. |
-| `folder_state_dir` | State folder for the daily folder audit. |
+| `folder_state_dir` | State folder for the folder audit. |
 | `sweep_doc_index_mib` | Maximum size of the rustdoc merge index in MiB. |
 | `sweep_proc_locks_reads` | Number of process lock reads before a lock is absent. |
 | `sweep_dep_info_head_bytes` | Maximum bytes read from a dependency file header. |

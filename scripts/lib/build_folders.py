@@ -5490,9 +5490,9 @@ def remove_at_end(remove: Callable[[], None]) -> Generator[None]:
     except BaseException as error:
         try:
             remove()
-        except Exception as kept:
-            error.add_note(f"The removal failed too: {kept}")
-            print(f"removal failed: {kept}", file=sys.stderr)
+        except Exception as removal_error:
+            error.add_note(f"The removal failed too: {removal_error}")
+            print(f"removal failed: {removal_error}", file=sys.stderr)
         raise
     remove()
 

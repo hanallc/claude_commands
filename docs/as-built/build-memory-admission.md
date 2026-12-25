@@ -2872,7 +2872,7 @@ The sweep lists eligible temporary entries after four idle hours.
 It uses folder modification time in temporary roots because systemd can change folder ctime.
 
 The folder audit (`scripts/lint/folder_audit.py --send`) checks loose folders that can hold work.
-No job runs it. On 2026-11-21, nixos 03c7c81 removed its job on natedev and the Mac.
+No job runs it.
 It checks ~/rust, ~/rust/scratch, /tmp, /tmp/claude and `$TMPDIR`.
 In ~/rust, `config/rust_roots.txt` and `scratch` name kept folders.
 Every folder in ~/rust/scratch is loose.

@@ -16,7 +16,7 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Callable, Generator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 import hashlib
@@ -382,26 +382,20 @@ def exact_hook_checkout(source: Path, sha: str, *, hook_digest: str = "",
 
     folder = Path(tempfile.gettempdir()).resolve() / ("promotion-hook-" + uuid4().hex)
     exact = folder / "checkout"
-    with build_folders.child_publication_descriptors((source, folder), repository=source), ExitStack() as cleanup:
+    with build_folders.child_publication_descriptors((source, folder), repository=source):
         folder.mkdir(mode=0o700)
-        cleanup.enter_context(build_folders.remove_at_end(folder.rmdir))
-        _ = checked_git(source, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(exact), sha,
-                        environment=environment)
+        try:
+            _ = checked_git(source, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(exact), sha,
+                            environment=environment)
+        except BaseException:
+            with suppress(OSError):
+                folder.rmdir()
+            raise
         made = exact.lstat()
         entry = git_files.at(exact)
         registration = scratch.WorktreeRemoval(entry.git_dir, entry.git_dir_status.st_dev,
                                                entry.git_dir_status.st_ino, run_cleanup=False)
-
-        def remove_checkout() -> None:
-            try:
-                with build_folders.authorized_removal_parent(exact, root=folder) as parent:
-                    if parent.contains(exact.name):
-                        build_folders.CheckedRemovalTree(exact, parent, made).remove(repair_access=True)
-                    registration.remove(exact, parent)
-            except (OSError, ValueError, scratch.ScratchError) as error:
-                raise LandError(f"{exact}: could not remove the hook checkout: {error}") from error
-
-        with build_folders.remove_at_end(remove_checkout):
+        try:
             local_hook = source / HOOK_PATH
             exact_hook = exact / HOOK_PATH
             if not exact_hook.resolve().is_relative_to(exact.resolve()):
@@ -414,24 +408,16 @@ def exact_hook_checkout(source: Path, sha: str, *, hook_digest: str = "",
                 exact_hook.parent.mkdir(parents=True, exist_ok=True)
                 _ = exact_hook.write_bytes(contents)
             yield exact
-
-
-def run_in_hook_checkout[Result: Landed | HookAbsent | HookDone | HookSkipped | HookFailed](
-    source: Path, sha: str, run: Callable[[Path], Result], *, hook_digest: str = "",
-    environment: dict[str, str] | None = None,
-) -> Result:
-    """Run in the exact checkout. A failed hook stays the result if the removal then fails."""
-    finished: list[Result] = []
-    try:
-        with exact_hook_checkout(source, sha, hook_digest=hook_digest, environment=environment) as exact:
-            finished.append(run(exact))
-    except (LandError, OSError) as error:
-        failed = any(isinstance(result.hook if isinstance(result, Landed) else result, HookFailed)
-                     for result in finished)
-        if not failed:
-            raise
-        print(f"land_main: {error}", file=sys.stderr)
-    return finished[0]
+        finally:
+            # A removal error keeps the checkout. It does not change the result of the push or the hook.
+            try:
+                with build_folders.authorized_removal_parent(exact, root=folder) as parent:
+                    if parent.contains(exact.name):
+                        build_folders.CheckedRemovalTree(exact, parent, made).remove(repair_access=True)
+                    registration.remove(exact, parent)
+                folder.rmdir()
+            except Exception as error:
+                print(f"land_main: kept {exact}: {error}", file=sys.stderr)
 
 
 def retry_hook(source: Path, sha: str, branch: str, hook_digest: str, *,
@@ -459,13 +445,11 @@ def retry_hook(source: Path, sha: str, branch: str, hook_digest: str, *,
             if order == CommitOrder.REQUESTED_ANCESTOR:
                 raise LandError(f"the hook completion record has a newer commit {completed}; hook retry for {sha} refused")
 
-        def run(exact: Path) -> HookAbsent | HookDone | HookSkipped | HookFailed:
+        with exact_hook_checkout(source, sha, hook_digest=hook_digest, environment=environment) as exact:
             hook = exact / HOOK_PATH
             if not hook.is_file():
                 raise LandError(f"{HOOK_PATH} is missing from the approved checkout")
             return run_hook(exact, hook, record, sha, branch, source, git_config=git_config)
-
-        return run_in_hook_checkout(source, sha, run, hook_digest=hook_digest, environment=environment)
 
 
 def hook_report(hook: HookAbsent | HookDone | HookSkipped | HookFailed) -> str:

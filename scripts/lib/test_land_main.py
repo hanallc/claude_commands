@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -96,13 +97,19 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
 
     def test_exact_hook_checkout_keeps_a_checkout_that_replaced_it(self) -> None:
         commit = self.git("rev-parse", "HEAD").stdout.strip()
-        with (self.private_hook_folder(), redirect_stderr(io.StringIO()),
-              self.assertRaisesRegex(land_main.LandError, "could not remove the hook checkout: .*the removal folder changed"),
+        with (self.private_hook_folder(), redirect_stderr(io.StringIO()) as errors,
               land_main.exact_hook_checkout(self.repo, commit) as exact):
             _ = shutil.copy2(exact / ".git", self.root / "entry")
             self.replace_with_work(exact)
             _ = shutil.copy2(self.root / "entry", exact / ".git")
         self.assertEqual((exact / "work").read_text(), "kept\n")
+        self.assertRegex(errors.getvalue(), f"^land_main: kept {re.escape(str(exact))}: .*the removal folder changed.*\n$")
+
+    def test_exact_hook_checkout_leaves_no_folder_when_git_makes_no_checkout(self) -> None:
+        with (self.private_hook_folder(), self.assertRaises(land_main.LandError),
+              land_main.exact_hook_checkout(self.repo, "0" * 40)):
+            self.fail("Git made a checkout of an absent commit")
+        self.assertEqual(list((self.root / "build").glob("promotion-hook-*")), [])
 
     def test_exact_hook_checkout_removes_many_and_read_only_files(self) -> None:
         commit = self.git("rev-parse", "HEAD").stdout.strip()
@@ -121,12 +128,11 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
     def test_exact_hook_checkout_keeps_the_body_error_first(self) -> None:
         commit = self.git("rev-parse", "HEAD").stdout.strip()
         with (self.private_hook_folder(), redirect_stderr(io.StringIO()) as errors,
-              self.assertRaisesRegex(ValueError, "body failed") as failed,
+              self.assertRaisesRegex(ValueError, "body failed"),
               land_main.exact_hook_checkout(self.repo, commit) as exact):
             self.replace_with_work(exact)
             raise ValueError("body failed")
-        self.assertIn("could not remove the hook checkout", failed.exception.__notes__[0])
-        self.assertIn("could not remove the hook checkout", errors.getvalue())
+        self.assertIn(f"land_main: kept {exact}: ", errors.getvalue())
 
     def test_a_failed_hook_stays_the_result_when_the_checkout_removal_fails(self) -> None:
         commit = self.hook_that_loses_its_checkout(9)
@@ -134,13 +140,14 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
             result = land_main.retry_hook(self.repo, commit, "main", "")
         assert isinstance(result, land_main.HookFailed), result
         self.assertEqual(result.exit_code, 9)
-        self.assertIn("could not remove the hook checkout", errors.getvalue())
+        self.assertIn("land_main: kept ", errors.getvalue())
 
-    def test_a_removal_error_after_a_successful_hook_is_a_land_error(self) -> None:
+    def test_a_successful_hook_stays_the_result_when_the_checkout_removal_fails(self) -> None:
         commit = self.hook_that_loses_its_checkout(0)
-        with (self.private_hook_folder(), redirect_stderr(io.StringIO()),
-              self.assertRaisesRegex(land_main.LandError, "could not remove the hook checkout")):
-            _ = land_main.retry_hook(self.repo, commit, "main", "")
+        with self.private_hook_folder(), redirect_stderr(io.StringIO()) as errors:
+            result = land_main.retry_hook(self.repo, commit, "main", "")
+        self.assertIsInstance(result, land_main.HookDone)
+        self.assertIn("land_main: kept ", errors.getvalue())
 
     def test_fetches_the_symbolic_remote_head_without_updating_local_refs(self) -> None:
         writer = self.root / "writer"
