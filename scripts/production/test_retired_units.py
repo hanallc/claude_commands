@@ -74,6 +74,7 @@ class RetiredUnitTests(StaffTestCase):
         first, = retired_units.read_records().records
         self.assertEqual((first.name, first.former_names), (retired.name, retired.former_names))
         self.assertEqual((retired_units.parent_of("Orchard"), retired_units.parent_of("other")), (parent.id, ""))
+        self.assertEqual((retired_units.parent_of_id(unit.id), retired_units.parent_of_id(parent.id)), (parent.id, ""))
         renamed = replace(retired, name="grove", former_names=("garden", "field"))
         retired_units.record_legacy_retirement(renamed)
         updated, = retired_units.read_records().records

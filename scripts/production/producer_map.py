@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from scripts.lib import conf, tune
 from scripts.lib.waiting_rows import NAMED_ROWS
-from scripts.production import investigation, staff
+from scripts.production import duty_alert, investigation, staff
 from scripts.production.development_roles import base_kind, is_test_kind, staff_kind
 from scripts.production.producer_map_rows import MAPPED_KINDS
 
@@ -97,6 +97,15 @@ def _mapped(identity: str, holder: staff.StaffRow, members: staff.StaffSnapshot)
 def producer_for(identity: staff.StaffId, members: staff.StaffSnapshot) -> MappedProducer | NoProducer:
     """Read the map and find the producer for this member."""
     return read_rows().producer_for(identity, members)
+
+
+def kept_branch_recipient(member: staff.StaffId, members: staff.StaffSnapshot) -> duty_alert.Recipient:
+    """Find the live producer of this member, or the holder of the kept-branches duty. An empty ID has no producer."""
+    if member:
+        mapped = producer_for(member, members)
+        if isinstance(mapped, MappedProducer) and not isinstance(mapped.producer.exited, staff.Exited):
+            return duty_alert.Recipient(mapped.producer.id)
+    return duty_alert.recipient(staff.Duty.KEPT_BRANCHES, members)
 
 
 def showrunner_of(member: staff.StaffRow, members: staff.StaffSnapshot) -> staff.StaffRow:
