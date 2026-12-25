@@ -92,7 +92,7 @@ from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET
 from scripts.build_targets.gate_targets import PARENT_RESERVATION
 
 
-TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 100, 8192, 7, 16, 1024,
+TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 100, 8192, 7, 16,
                                             final_replay_bytes=131072,
                                             scope_loss_grace_seconds=5, seal_retry_count=4, shutdown_timeout_seconds=3)
 

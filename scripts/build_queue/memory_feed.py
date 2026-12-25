@@ -2244,7 +2244,7 @@ class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields)
     parts: list[GroupPart]
     need: NotRequired[float]
     need_part: NotRequired[bool]
-    program_memory: NotRequired[program_memory_feed.ProgramMemoryView]
+    program_memory: NotRequired[str]  # The path of the chart file in the page folder.
 
 
 
@@ -5842,7 +5842,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     used = gib(captured.used)
     total = gib(host.total) if isinstance(host.total, int) else used + gib(captured.available)
     reserved = gib(sum(run.bytes for run in captured.runs))
-    trace_rows: list[tuple[str, float]] = []
+    trace_owners: list[str] = []
     held_slots = {admission_records.run_owner(slot.run.pid, slot.run.start_time): slot
                   for slot in sorted((gate.between_steps(state) for state in explanation.decided_from.slots
                                       if gate.slot_in_force(state, explanation.now)),
@@ -5956,10 +5956,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         if step is None:
             held_run_rows[hold.memory.owner] = walk[-1]
         if program_memory is not None:
-            trace_rows.append((hold.memory.owner, walk[-1]["started_at"]))
+            trace_owners.append(hold.memory.owner)
     if program_memory is not None:
-        for index, view in program_memory.views(trace_rows, trace_reservations, explanation.now, host_name()):
-            walk[index]["program_memory"] = view
+        for index, reservation_id, view in program_memory.views(trace_owners, trace_reservations, explanation.now, host_name()):
+            try:
+                walk[index]["program_memory"] = program_memory_feed.write_chart(configuration.output_folder, reservation_id, view)
+            except OSError as error:
+                print(f"builds: cannot write a program memory chart: {error}", file=sys.stderr)
     if step_cpu is not None:
         for key, share in step_cpu.update(step_seconds, time.monotonic() if outside_sampled_at is None else outside_sampled_at).items():
             step_rows[key]["cpu_share"] = {"now": share}
@@ -6865,6 +6868,9 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
                         _ = expired.pop("cpu_share", None)
                         payload["walk"][index] = expired
         write_text_atomic(target, page_json(payload), new_file_mode=0o644)
+        # The charts go before the page data and are removed after it, so the data never names an absent file.
+        program_memory_feed.remove_other_charts(configuration.output_folder, {
+            row["program_memory"] for row in (payload["walk"] if "walk" in payload else ()) if "program_memory" in row})
         del payload
         if refresh_report:
             release_free_memory()

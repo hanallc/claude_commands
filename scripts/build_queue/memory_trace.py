@@ -36,7 +36,6 @@ _POLICY_SETTINGS = {
     "max_bytes_per_run": ("sample.max_bytes_per_run", 1024, 4194304),
     "past_run_max_age_days": ("feed.past_run_max_age_days", 1, 90),
     "points_per_phase": ("feed.points_per_phase", 3, 4096),
-    "feed_bytes_per_refresh": ("feed.bytes_per_refresh", 1024, 1048576),
     "final_replay_bytes": ("seal.replay_bytes", 1, 1048576),
     "scope_loss_grace_seconds": ("seal.scope_loss_grace_seconds", 1, 60),
     "seal_retry_count": ("seal.retry_count", 0, 10),
@@ -50,7 +49,6 @@ class MemoryTracePolicy:
     max_bytes_per_run: int
     past_run_max_age_days: int
     points_per_phase: int
-    feed_bytes_per_refresh: int
     final_replay_bytes: int
     scope_loss_grace_seconds: int = _POLICY_SETTINGS["scope_loss_grace_seconds"][1]
     seal_retry_count: int = _POLICY_SETTINGS["seal_retry_count"][1]
@@ -59,8 +57,8 @@ class MemoryTracePolicy:
     def __post_init__(self) -> None:
         for setting in fields(self):
             key, policy_low, high = _POLICY_SETTINGS[setting.name]
-            # Direct callers can use small byte budgets to test the limits.
-            low = 1 if setting.name in ("max_bytes_per_run", "feed_bytes_per_refresh") else policy_low
+            # Direct callers can use a small byte budget to test the limit.
+            low = 1 if setting.name == "max_bytes_per_run" else policy_low
             value = cast(object, getattr(self, setting.name))
             if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
                 raise ValueError(f"{key} must be in {low}..{high}")

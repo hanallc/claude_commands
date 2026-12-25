@@ -49,7 +49,7 @@
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
 import {accessSync, constants, statSync, writeSync} from 'node:fs';
-import {copyFile, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
+import {copyFile, cp, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {spawn, execFileSync} from 'node:child_process';
 import {once} from 'node:events';
@@ -1158,8 +1158,9 @@ try {
   // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
   const sharedFixture = liveAwsCostSource || runningCardShots ? undefined : process.env.PAGE_PROOF_FIXTURE;
   if (sharedFixture) {
-    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json', 'program_memory.json'])
+    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json'])
       await copyFile(join(sharedFixture, name), join(folder, name));
+    await cp(join(sharedFixture, 'program_memory'), join(folder, 'program_memory'), {recursive:true});
   }
   const fixtureBuild = sharedFixture ? '' : 'from scripts.build_queue.test_memory_hover import write_page_proof_fixture; write_page_proof_fixture(Path(sys.argv[1])); ';
   const runningFixtures = runningCardShots
@@ -1402,7 +1403,17 @@ try {
     if (unnamedPlace >= 0) members.splice(unnamedPlace, 0, unnamed);
     return {revision:reading.move_revision, members, kept_runs:(reading.held_places ?? []).map(row => row.key)};
   };
+  // The chart file of a run: from the fixture folder, or from chartFiles when a check gives its own. chartHold delays the reply.
+  let chartReads = 0, chartHold;
+  const chartFiles = new Map();
   const server = createServer(async (req, res) => {
+    if (req.url.startsWith('/program_memory/')) {
+      chartReads++;
+      await chartHold;
+      const chart = chartFiles.get(req.url) ?? await readFile(join(folder, req.url), 'utf8').catch(() => null);
+      res.writeHead(chart === null ? 404 : 200, {'Content-Type':'application/json'}).end(chart ?? '{}');
+      return;
+    }
     if (req.method === 'POST' && req.url.startsWith('/send-hold/') && req.url.endsWith('/confirm')) {
       // The page confirms each final reply. This request is not a Kill result.
       res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
@@ -4908,7 +4919,7 @@ try {
         const source = base.walk.find(row => row.queued && !row.ci);
         assert.ok(source);
         const key = 'row:running-tip';
-        const programMemory = JSON.parse(await readFile(join(folder, 'program_memory.json'), 'utf8'));
+        const programMemoryPath = 'program_memory/running-tip.json';
         const run = {...source, key:'running-tip', name:'research nextest hana', unit:'research', showrunner:'hana',
           title:{unit:'research',step:'nextest hana'}, caller:'research', runner:'', detail:'',
           about:'Runs the selected tests', machine:'natedev', started_at:fixtureTime-600, used:2.1, reserved:9.6,
@@ -4918,13 +4929,55 @@ try {
           progress:{kind:'RowProgress',phase:'building',done:830,total:843,percent:98.5,unit:'units'},
           run_folder:{kind:'RecordedRunFolder',home:'/home/fixture',
             path:'/home/fixture/worktrees/hana/research/screen-population-rendering-diagnostics'},
-          program_memory:programMemory, cpu:{seconds:1412.4}};
+          program_memory:programMemoryPath, cpu:{seconds:1412.4}};
         servedReading = {...base, walk:[run], waiters:[], held_places:[]};
+        // One chart of each height that the parts of a run can give, a chart that is missing, and last the chart of the run.
+        const chart = JSON.parse(await readFile(join(folder, programMemoryPath), 'utf8'));
+        const withoutTests = {...chart, test_reserve:null, live:{...chart.live, test:null},
+          past:{...chart.past, test:null, hana_crate_bands:[], hana_compile_ms:0}};
+        const chartCases = {'no-past':{...chart, past:null, peak_run:null, test_reserve:null}, 'no-tests':withoutTests,
+          'two-crate-parts':{...chart, past:{...chart.past, hana_crate_bands:[[1000,4000],[8000,12000]], hana_compile_ms:7000}}};
+        for (const [name, value] of Object.entries(chartCases)) chartFiles.set(`/program_memory/${name}.json`, JSON.stringify(value));
+        const chartPaths = [...Object.keys(chartCases), 'missing'].map(name => `program_memory/${name}.json`).concat(programMemoryPath);
+        async function checkChartArrival(width) {
+          assert.equal(chartReads, 0, 'The page must read no chart file while no tooltip is open.');
+          for (const path of chartPaths) {
+            let release;
+            chartHold = new Promise(resolve => { release = resolve; });
+            const box = `(() => { const {left, top, width, height} = document.querySelector('#tip').getBoundingClientRect();
+              return {box:[left, top, width, height].map(size => Math.round(size * 100) / 100), svg:document.querySelector('#tip .program-phase svg').getBoundingClientRect().top,
+                empty:!!document.querySelector('#tip .program-phase.empty'), words:document.querySelector('#tip .program-phase svg').textContent.trim()}; })()`;
+            const before = await evaluate(`(() => { hideTip(); latest.walk[0].program_memory = '${path}';
+              const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+              showTip('${key}', row.left + 200, row.bottom + 8); return ${box}; })()`);
+            const read = chartReads;
+            release();
+            const after = await evaluate(`(async () => { while (programChart.reading) await new Promise(resolve => setTimeout(resolve, 5));
+              return ${box}; })()`);
+            const missing = path.includes('missing');
+            assert.deepEqual([before.empty, before.words, after.empty], [true, '', missing], `${width} px, ${path}: ` + JSON.stringify({before, after, read}));
+            if (missing) assert.equal(after.words, 'Chart not available.');
+            assert.deepEqual([after.box, after.svg], [before.box, before.svg],
+              `The tooltip must keep its size and place when the chart arrives (${width} px, ${path}).`);
+          }
+          chartHold = undefined;
+          // The next reading reads the chart file of the open tooltip one time, and reads none when no tooltip is open.
+          const reads = [];
+          for (const open of [true, false]) {
+            chartReads = 0;
+            // navigate() stops the drawing of new readings, so this draws one itself.
+            await evaluate(`(async () => { ${open ? '' : 'hideTip();'} renderReading(structuredClone(proofData)); await programChart.reading; })()`);
+            reads.push(chartReads);
+          }
+          assert.deepEqual(reads, [1, 0], 'Only an open tooltip reads its chart file with a new reading.');
+        }
         try {
           for (const width of [1440, 390]) {
             const capture = runningTipProof && width === 1440;
             await call('Emulation.setDeviceMetricsOverride',{width,height:capture ? 1600 : 1400,deviceScaleFactor:1,mobile:false});
+            chartReads = 0;
             await navigate('memory_live.html');
+            await checkChartArrival(width);
             const layout = await evaluate(`(() => {
               const bounds = element => element.getBoundingClientRect();
               const row = document.querySelector('tr[data-tip="${key}"]');
@@ -5108,6 +5161,47 @@ try {
           })()`);
           assert.deepEqual(short, {cardClipped:false, tipScrolls:true, fits:true},
             'In a short window the running tooltip must scroll, never clip its charts. ' + JSON.stringify(short));
+          // The New item dialog opens at the press. It gets only chart values that this opening of the tooltip read;
+          // values that are not here yet come later. test_new_item_dialog.py checks the dialog with late evidence.
+          await navigate('memory_live.html');
+          await evaluate(`(() => {
+            const evidenceLimits = window.reviewNewItem?.evidenceLimits ?? {tipEntries:64, label:200, title:200, text:400};
+            const hasChart = ({evidence, tipPreview}) => ['Compile · Reserved', 'Test · Now'].map(label =>
+              evidence.tip.some(entry => entry.label === label) && tipPreview.textContent.includes(label));
+            window.reviewNewItem = {evidenceLimits, open:options => {
+              window.opened.push({now:hasChart(options), later:options.laterEvidence?.then(added => added && hasChart(added))});
+              return null;
+            }};
+            window.pressNewItem = () => {
+              window.opened = [];
+              document.querySelector('tr[data-tip="${key}"] .row-add').click();
+              return {opened:window.opened.length, now:window.opened[0]?.now, waits:!!window.opened[0]?.later, tip:tips.key() ?? ''};
+            };
+            window.openChart = async () => {
+              const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+              showTip('${key}', row.left + 200, row.bottom + 8);
+              await programChart.reading;
+            };
+          })()`);
+          const noChart = [false, false], withChart = [true, true];
+          const checkHeldPress = async (step, expected) => {
+            let release;
+            chartReads = 0;
+            chartHold = new Promise(resolve => { release = resolve; });
+            assert.deepEqual(await evaluate('pressNewItem()'), {opened:1, now:noChart, waits:true, tip:''},
+              step + ': the dialog must open before the chart reply, without chart values.');
+            release();
+            chartHold = undefined;
+            assert.deepEqual(await evaluate('(async () => ({later:await opened[0].later, opened:opened.length, tip:tips.key() ?? ""}))()'),
+              {later:expected, opened:1, tip:''}, step + ': the chart reply must only give the later evidence.');
+            assert.equal(chartReads, 1, step + ': the press must read the chart file one time.');
+          };
+          await checkHeldPress('No open tooltip', withChart);
+          assert.deepEqual(await evaluate('(async () => { await openChart(); return pressNewItem(); })()'),
+            {opened:1, now:withChart, waits:false, tip:''}, 'The chart of the open tooltip must go in at once.');
+          await checkHeldPress('Chart of an earlier opening', withChart);
+          await evaluate("latest.walk[0].program_memory = 'program_memory/missing.json'");
+          await checkHeldPress('Failed read', null);
         } finally {
           servedReading = base;
           await call('Emulation.setDeviceMetricsOverride',{width:desktopWidth,height:1200,deviceScaleFactor:1,mobile:false});

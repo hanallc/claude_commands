@@ -19,7 +19,7 @@ from scripts.lib.atomic_file import write_bytes_atomic
 
 DAY_MS = 86_400_000
 NOW_MS = 10 * DAY_MS
-POLICY = traces.MemoryTracePolicy(2, 120, 8192, 2, 3, 1024, final_replay_bytes=100000,
+POLICY = traces.MemoryTracePolicy(2, 120, 8192, 2, 3, final_replay_bytes=100000,
                                   scope_loss_grace_seconds=9, seal_retry_count=4,
                                   shutdown_timeout_seconds=3)
 POLICY_SETTINGS = (
@@ -28,7 +28,6 @@ POLICY_SETTINGS = (
     "sample.max_bytes_per_run=8192\n"
     "feed.past_run_max_age_days=2\n"
     "feed.points_per_phase=3\n"
-    "feed.bytes_per_refresh=1024\n"
     "seal.replay_bytes=100000\n"
     "seal.scope_loss_grace_seconds=9\n"
     "seal.retry_count=4\n"

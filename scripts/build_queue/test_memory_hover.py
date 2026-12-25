@@ -98,9 +98,12 @@ def program_memory_fixture(*, started: bool, with_past: bool = True) -> program_
     }
 
 
-def program_memory_row(memory: program_memory_feed.ProgramMemoryView) -> dict[str, object]:
+PROGRAM_MEMORY_PATH = "program_memory/hana.json"
+
+
+def program_memory_row() -> dict[str, object]:
     return {"key": "hana", "name": "Hana · nextest", "used": 4, "reserved": 1, "queued": True,
-            "started_at": 390, "program_memory": memory}
+            "started_at": 390, "program_memory": PROGRAM_MEMORY_PATH}
 
 
 def aws_cost_fixture() -> dict[str, object]:
@@ -193,7 +196,9 @@ def write_page_proof_fixture(folder: Path) -> None:
     test_memory_feed.write_browser_fixture(folder)
     _ = (folder / "legend_ram.json").write_text(json.dumps(RAM_FIXTURE))
     _ = (folder / "aws_cost_fixture.json").write_text(json.dumps(aws_cost_fixture()))
-    _ = (folder / "program_memory.json").write_text(json.dumps(program_memory_fixture(started=False)))
+    charts = folder / "program_memory"
+    charts.mkdir(exist_ok=True)
+    _ = (charts / "running-tip.json").write_text(json.dumps(program_memory_fixture(started=False)))
     page = folder / "memory_live.html"
     _ = write_config_fixture(folder / "review_links.conf")
     _ = write_config_fixture(folder / "user_zone.conf")
@@ -1902,12 +1907,12 @@ document.querySelector('#result').textContent = JSON.stringify([
                 self.assertEqual(caption[:limits["text"]] in "".join(preview.itertext()), not gate_job)
 
     def test_new_item_evidence_includes_the_values_of_the_program_memory_chart(self) -> None:
-        row = program_memory_row(program_memory_fixture(started=True))
         rendered = cast(dict[str, object], self.page_expression(
             "(() => {const capture = buildStepEvidence('row:hana', data, data.walk[0], [], "
             + "tooltipRows('row:hana', data), " + json.dumps(new_item_dialog.BUILD_EVIDENCE_LIMITS)
-            + "); return {evidence:capture.evidence, preview:tipRowsHtml(capture.clippedTip)};})()",
-            {"read_at": 400, "zone": "Asia/Ho_Chi_Minh", "walk": [row]}, walk=True))
+            + ", data.chart); return {evidence:capture.evidence, preview:tipRowsHtml(capture.clippedTip)};})()",
+            {"read_at": 400, "zone": "Asia/Ho_Chi_Minh", "walk": [program_memory_row()],
+             "chart": program_memory_fixture(started=True)}, walk=True))
         evidence = new_item_dialog.read_evidence(rendered["evidence"])
         assert isinstance(evidence, new_item_dialog.BuildStepEvidence)
         expected = (
@@ -2020,10 +2025,23 @@ document.querySelector('#result').textContent = JSON.stringify([
         self.assertFalse({"Uses", "+ Build reserved", "= In queue cap"} & {row["label"] for row in rows})
 
     def program_memory_tip(self, memory: program_memory_feed.ProgramMemoryView, **row: object) -> ElementTree.Element:
-        data = {"read_at": 400, "zone": "Asia/Ho_Chi_Minh", "walk": [{**program_memory_row(memory), **row}]}
-        tip = ElementTree.fromstring(str(self.page_expression("buildsTooltipHtml('row:hana', data)", data, walk=True)))
-        self.assertEqual(len(tip.findall("./dd/section/svg")), 1)
+        data = {"read_at": 400, "zone": "Asia/Ho_Chi_Minh", "walk": [{**program_memory_row(), **row}], "chart": memory}
+        tip = ElementTree.fromstring(str(self.page_expression(
+            "(programChart = {path:data.walk[0].program_memory, memory:data.chart}, buildsTooltipHtml('row:hana', data))",
+            data, walk=True)))
+        chart, = tip.findall("./dd/section/svg")
+        self.assertEqual(self.chart_size(chart), ("344", "185"))
+        # The chart text is 10 px high and its y is the middle, so each label is whole.
+        _, top, _, height = map(float, chart.get("viewBox", "").split())
+        for label in chart.findall(".//text"):
+            middle = float(label.get("y", ""))
+            self.assertTrue(top + 5 <= middle <= top + height - 5, f"{label.text} at {middle} is cut")
         return tip
+
+    @staticmethod
+    def chart_size(chart: ElementTree.Element) -> tuple[str, str]:
+        _, _, width, height = chart.get("viewBox", "").split()
+        return width, height
 
     @staticmethod
     def program_memory_table(tip: ElementTree.Element) -> list[list[str]]:
@@ -2088,8 +2106,7 @@ document.querySelector('#result').textContent = JSON.stringify([
 
     def test_program_memory_shows_live_compile_without_a_past_run(self) -> None:
         tip = self.program_memory_tip(program_memory_fixture(started=False, with_past=False))
-        self.assertIn("none recorded", list(tip.itertext()))
-        self.assertEqual(self.program_memory_key(tip), ["This run (live)", "Reserved"])
+        self.assertEqual(self.program_memory_key(tip), ["This run (live)", "Past run · none recorded", "Reserved"])
         self.assertIsNotNone(tip.find(".//polyline[@class='program-live-line']"))
         self.assertIsNone(tip.find(".//polyline[@class='program-past-line']"))
         self.assertEqual(len(self.reserve_points(tip)), 2)
@@ -2122,13 +2139,125 @@ document.querySelector('#result').textContent = JSON.stringify([
         self.assertEqual([text.text for text in caliper.findall("text")],
                          ["3s", "4s", "Peak run hana crate compile · 7s total"])
 
+    def test_program_memory_with_a_label_above_the_plot_keeps_its_height(self) -> None:
+        memory = program_memory_fixture(started=True)
+        assert memory["past"] is not None
+        # The live line covers the whole plot height, so its peak label finds no free place.
+        points = tuple((index * 40, (index % 2) * 7 * GIB) for index in range(201))
+        memory["live"]["compile"].update(segments=(points,), peak=points[101])
+        tip = self.program_memory_tip(memory)
+        chart, = tip.findall("./dd/section/svg")
+        self.assertEqual(chart.get("viewBox"), "0 0 344 185")
+
+    def test_program_memory_without_data_has_an_empty_chart_of_the_final_height(self) -> None:
+        for failed, words in (("false", ""), ("true", "Chart not available.")):
+            with self.subTest(failed=failed):
+                tip = ElementTree.fromstring(str(self.page_expression(
+                    f"(programChart = {{path:data.walk[0].program_memory, memory:null, failed:{failed}}}, "
+                    + "buildsTooltipHtml('row:hana', data))",
+                    {"read_at": 400, "zone": "Asia/Ho_Chi_Minh", "walk": [program_memory_row()]}, walk=True)))
+                chart, = tip.findall("./dd/section[@class='program-phase empty']/svg")
+                self.assertEqual(self.chart_size(chart), ("344", "185"))
+                self.assertEqual("".join(chart.itertext()).strip(), words)
+                self.assertEqual(self.program_memory_key(tip), ["This run (live)"])
+                self.assertEqual([row[0] for row in self.program_memory_table(tip)], ["", "Reserved", "Elapsed", "Now"])
+
+    def test_the_page_reads_a_chart_file_only_for_the_open_tooltip(self) -> None:
+        source = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
+        state = source[source.index("let programChart = null;"):source.index("const tip =")]
+        reader = source[source.index("async function readProgramMemory("):source.index('document.getElementById("pill").addEventListener("click", hideTip)')]
+        javascript = """
+const requests = [], shown = [], steps = [];
+let latest = {walk:{'row:a':{program_memory:'a.json'}, 'row:b':{program_memory:'b.json'}, 'row:plain':{}}};
+let paused = false, open;
+const stepRow = (key, data) => data.walk[key];
+const pageTooltipHtml = () => '<dl></dl>';
+const programMemoryHtml = memory => memory.name, programEmptyHtml = failed => failed ? 'not available' : 'empty';
+const SECONDS = 3, limits = [];
+const AbortSignal = {timeout:ms => { const limit = new AbortController(); limits.push(ms);
+  return Object.assign(limit.signal, {expire:() => limit.abort()}); }};
+const fetch = (path, {signal}) => new Promise((resolve, reject) => {
+  signal.addEventListener('abort', () => reject(signal.reason));
+  requests.push({path, reject, expire:signal.expire,
+    reply:name => resolve({ok:true, json:async () => ({name})}), refuse:() => resolve({ok:false, status:404})});
+});
+const tips = {key:() => open, refresh:html => shown.push(html.slice(4, -5))};
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const show = key => { openProgramChart(key); open = key; };
+const reading = () => { void refreshProgramChart(); };
+const record = async name => { await settle(); steps.push([name, requests.length, currentBuildsTooltip(open ?? 'row:plain').slice(4, -5), shown.length]); };
+""" + state + reader + """
+(async () => {
+  reading();
+  await record('no open tooltip');
+  show('row:plain'); reading();
+  await record('row without a chart');
+  show('row:a'); reading();
+  await record('one request at a time');
+  requests[0].reply('a1');
+  await record('first data');
+  reading(); open = undefined; requests[1].reply('late');
+  await record('late reply of a closed tooltip');
+  show('row:a'); open = undefined; show('row:a'); requests[2].reply('late');
+  await record('late reply of an earlier opening');
+  requests[3].reply('a2');
+  await record('reply of this opening');
+  reading(); requests[4].refuse();
+  await record('failed read keeps the chart');
+  reading(); show('row:b'); requests[5].reply('late');
+  await record('late reply of another row');
+  requests[6].reject(new Error('offline'));
+  await record('failed first read');
+  reading(); requests[7].reply('b1');
+  await record('next reading tries again');
+  reading(); paused = true; requests[8].reply('b2'); await settle(); reading();
+  await record('paused page keeps the chart');
+  paused = false; reading(); await settle(); reading();
+  await record('request without a reply');
+  requests[9].expire();
+  await record('the time limit ends the request');
+  reading(); requests[10].reply('b3');
+  await record('next reading after the time limit');
+  open = undefined; latest.walk['row:b'] = {}; show('row:b');
+  latest.walk['row:b'] = {program_memory:'b.json'}; reading();
+  await record('chart file that comes back after the opening');
+  steps.push(['time limits', ...new Set(limits)]);
+  process.stdout.write(JSON.stringify(steps));
+})();
+"""
+        result = subprocess.run([test_memory_feed.node_executable(), "-e", javascript], text=True, capture_output=True,
+            timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout), [
+            ["no open tooltip", 0, "", 0],
+            ["row without a chart", 0, "", 0],
+            ["one request at a time", 1, "empty", 0],
+            ["first data", 1, "a1", 1],
+            ["late reply of a closed tooltip", 2, "", 1],
+            ["late reply of an earlier opening", 4, "a1", 1],
+            ["reply of this opening", 4, "a2", 2],
+            ["failed read keeps the chart", 5, "a2", 3],
+            ["late reply of another row", 7, "empty", 3],
+            ["failed first read", 7, "not available", 4],
+            ["next reading tries again", 8, "b1", 5],
+            ["paused page keeps the chart", 9, "b1", 5],
+            ["request without a reply", 10, "b1", 5],
+            ["the time limit ends the request", 10, "b1", 6],
+            ["next reading after the time limit", 11, "b3", 7],
+            ["chart file that comes back after the opening", 12, "empty", 7],
+            ["time limits", 3000],
+        ])
+
     def test_open_program_memory_tooltip_updates_with_the_next_reading(self) -> None:
-        before = program_memory_row(program_memory_fixture(started=False))
-        after = program_memory_row(program_memory_fixture(started=True))
+        path = "program_memory/next.json"
+        before, after = program_memory_row(), {**program_memory_row(), "program_memory": path}
+        charts = {PROGRAM_MEMORY_PATH: program_memory_fixture(started=False), path: program_memory_fixture(started=True)}
         source = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         restore = source[source.index("function restoreReportView("):source.index("function render(d)")]
         expression = """(() => {
           globalThis.latest = data;
+          const setChart = path => { programChart = {path, memory:data.charts[path]}; };
+          setChart(data.walk[0].program_memory);
           globalThis.window = {innerWidth: 1600, innerHeight: 720, addEventListener() {}};
           globalThis.document = {documentElement: {clientWidth: 1600, clientHeight: 720},
             addEventListener() {}, querySelector: () => null};
@@ -2148,6 +2277,7 @@ document.querySelector('#result').textContent = JSON.stringify([
           const before = tip.innerHTML;
           const initialBounds = bounds();
           latest = { ...data, walk: [data.next] };
+          setChart(data.next.program_memory);
         """ + restore + """
           restoreReportView({details: []});
           const refreshed = tip.innerHTML;
@@ -2158,7 +2288,7 @@ document.querySelector('#result').textContent = JSON.stringify([
           return [before, refreshed, key, [initialBounds, refreshedBounds, bounds()]];
         })()"""
         opened, refreshed, key, positions = cast(tuple[str, str, str, list[tuple[int, int]]], self.page_expression(
-            expression, {"read_at": 400, "walk": [before], "next": after}, walk=True))
+            expression, {"read_at": 400, "walk": [before], "next": after, "charts": charts}, walk=True))
         self.assertIn("not started", opened)
         self.assertNotIn("not started", refreshed)
         self.assertEqual(len(ElementTree.fromstring(refreshed).findall(".//polyline[@class='program-live-line']")), 2)

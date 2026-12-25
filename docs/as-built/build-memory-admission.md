@@ -492,7 +492,7 @@ The title spans the label and value columns, so a long title does not widen the 
 The title and each label stay on one line in this tooltip.
 The chart draws again at the measured width, so its text keeps its size. The caption and long lines wrap inside it.
 The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
-The tooltip has no `Program memory` line. The color key starts the chart group, after the `Past run` line when no run is recorded.
+The tooltip has no `Program memory` line. The color key starts the chart group. It shows `Past run · none recorded` when no run is recorded.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The Running tooltip uses space above, below, or beside the rows when the viewport has room.
 Machine names in the tooltip use its foreground color.

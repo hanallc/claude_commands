@@ -954,14 +954,22 @@ Each peak has a dot and its value in GiB.
 A shade and a bracket show the time when the peak run compiled the final `hana` crate. With two or more such times, the last label gives the total.
 The table below the chart shows Reserved, Elapsed and Now for each part. Only the part that runs has a value for Now.
 The Test column shows **not started** until the tests start.
-The New item action adds to the item the start time of the peak run, the table values, the peak and the `hana` crate time of the peak run, and the last sample of a part that does not run.
+If the page has read the chart, the New item action adds to the item the start time of the peak run, the table values, the peak and the `hana` crate time of the peak run, and the last sample of a part that does not run.
 The tooltip shows **Past run** as **none recorded** when no whole run matches within the chart age limit. The chart then shows this run alone.
 The `feed.past_run_max_age_days` setting in `config/memory_trace.conf` applies only to the chart.
 A feed process reads each finished trace file one time. It reads a file again only after a read error, and it writes no error line. It does not open a file older than `feed.past_run_max_age_days`.
-When the trace fields reach `feed.bytes_per_refresh`, the steps that started last have no chart.
+The feed writes each chart to its own file, `program_memory/<reservation id>.json` in the Builds folder. It writes a file only when the chart changed, without a disk flush.
+The row in `memory.json` holds only the path of this file in `program_memory`. Each running row with a trace has its chart.
+In each refresh the feed writes the chart files, then `memory.json`, and then removes each chart file that `memory.json` does not name.
+A refresh that fails keeps the files of the last good reading. While no page is open, the feed changes no file.
+The web server sends a chart file with the same access rules as `report.json`. This read does not mark the Builds folder as viewed.
+A chart file that the feed cannot write or remove gives one line in the feed log in each refresh. Only the row of that chart has no chart.
 The trace worker keeps old trace files.
 On recovery, the worker saves an incomplete copy and keeps the original live trace.
-The open tooltip updates with each `memory.json` reading.
+The page reads a chart file only while the tooltip of its row is open: when the tooltip opens, and after each new `memory.json` reading.
+The tooltip has its final size and place before the chart data comes. If a read fails, it keeps the last chart of that run, or shows **Chart not available.** The next reading tries again.
+While the page is paused, an open tooltip keeps its chart. A tooltip with no chart yet reads its file one time.
+The New item dialog opens at the press. If the open tooltip has read the chart, its values go in at once. If not, they come when the read ends, if the same dialog is still open and its item is not sent. A kept draft keeps its first values. A chart read stops after one refresh interval.
 Disks uses the shared step tooltip fields.
 
 ### Review page

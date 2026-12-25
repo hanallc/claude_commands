@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 import errno
-import json
 import tempfile
 import unittest
-from dataclasses import replace
 from pathlib import Path
 from typing import IO, override
 from unittest import mock
@@ -15,7 +13,7 @@ from scripts.build_queue.queue_fixture import fixture_reservation
 
 
 TRACE_NOW = 10 * 86_400
-TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 64, 8_192, 2, 8, 65_536,
+TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 64, 8_192, 2, 8,
                                             final_replay_bytes=100000,
                                             scope_loss_grace_seconds=4, seal_retry_count=2)
 TRACE_SHAPE = "a" * 64
@@ -49,8 +47,8 @@ class ProgramMemoryFeedTests(unittest.TestCase):
         _ = writer.append(memory_trace.TestSample(6000, 6))
         _ = writer.seal(memory_trace.TraceEnd(ended * 1000, 8000, 100, memory_trace.WholeRun()))
 
-    def trace_rows(self, *ids: str, aggregate: bool = False) -> list[tuple[str, float]]:
-        rows: list[tuple[str, float]] = []
+    def trace_rows(self, *ids: str, aggregate: bool = False) -> list[str]:
+        rows: list[str] = []
         for index, trace_id in enumerate(ids):
             pid = 101 + index
             started_at = TRACE_NOW - 8 - index
@@ -64,12 +62,12 @@ class ProgramMemoryFeedTests(unittest.TestCase):
             entry = admission_records.ExplainedRunningStep(step, started_at, 10, 8, 10, owner=owner)
             self.reservations.setdefault(owner, []).append((reservation, entry))
             if not index or not aggregate:
-                rows.append((owner, started_at))
+                rows.append(owner)
         return rows
 
-    def views(self, feed: program_memory_feed.ProgramMemoryFeed, rows: list[tuple[str, float]]
+    def views(self, feed: program_memory_feed.ProgramMemoryFeed, rows: list[str]
               ) -> dict[int, program_memory_feed.ProgramMemoryView]:
-        return dict(feed.views(rows, self.reservations, TRACE_NOW, "fixture"))
+        return {index: view for index, _, view in feed.views(rows, self.reservations, TRACE_NOW, "fixture")}
 
     def test_program_memory_uses_recorded_reserves_and_sealed_cache(self) -> None:
         store = self.trace_store()
@@ -119,7 +117,7 @@ class ProgramMemoryFeedTests(unittest.TestCase):
         rows = self.trace_rows("live-trace")
 
         def past_peak(now: float) -> tuple[int, int] | None:
-            view = dict(feed.views(rows, self.reservations, now, "fixture"))[0]
+            (_, _, view), = feed.views(rows, self.reservations, now, "fixture")
             return view["past"]["compile"]["peak"] if view["past"] is not None else None
 
         with mock.patch.object(memory_trace, "read_trace", wraps=memory_trace.read_trace) as read:
@@ -277,18 +275,3 @@ class ProgramMemoryFeedTests(unittest.TestCase):
             self.assertEqual(self.views(feed, rows), {})
             read.assert_not_called()
         self.assertIsInstance(store.read_live("live-trace"), memory_trace.TraceUnavailable)
-
-    def test_program_memory_enforces_exact_budget_in_page_order(self) -> None:
-        store = self.trace_store()
-        for trace_id in ("later", "earlier"):
-            writer = self.start_trace(store, trace_id)
-            _ = writer.append(self.compile_trace_sample(2000, 7))
-        rows = self.trace_rows("later", "earlier")
-        view = self.views(program_memory_feed.ProgramMemoryFeed(store), rows).get(1)
-        assert view is not None
-        size = len(json.dumps({"program_memory": view}).encode("utf-8"))
-        for budget, expected in ((size, [1]), (size - 1, [])):
-            with self.subTest(budget=budget):
-                limited = self.trace_store(replace(TRACE_POLICY, feed_bytes_per_refresh=budget))
-                page = self.views(program_memory_feed.ProgramMemoryFeed(limited), rows)
-                self.assertEqual(list(page), expected)

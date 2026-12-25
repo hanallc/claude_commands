@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterable
+import sys
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -12,6 +13,8 @@ from typing import Literal, TypedDict
 
 from scripts.buildlog.store import root as buildlog_root
 from scripts.build_queue import admission_records, memory_trace
+from scripts.build_queue.memory_files import CHART_FOLDER
+from scripts.lib.atomic_file import write_rebuildable_locked_atomic
 from scripts.lib.build_steps import MEMORY_CHART_STEPS
 
 
@@ -226,28 +229,26 @@ class ProgramMemoryFeed:
         return _PastRun(file.reservation_id, trace.header.scope_started_at_ms, file.ended_at_ms, peak, _test_reserve_bytes(trace),
                         _program_memory_run(trace, self.store.policy, file.ended_at_ms, past=True))
 
-    def views(self, rows: Iterable[tuple[str, float]], reservations: ReservationsByOwner,
-              now: float, local_host: str) -> list[tuple[int, ProgramMemoryView]]:
-        """Return charts with their row indices until the refresh reaches its byte limit."""
-        trace_rows: list[tuple[int, float, admission_records.Reservation, float]] = []
-        for index, (owner, started_at) in enumerate(rows):
+    def views(self, owners: Iterable[str], reservations: ReservationsByOwner,
+              now: float, local_host: str) -> list[tuple[int, str, ProgramMemoryView]]:
+        """Return the row index, the reservation id and the chart of each row that has a trace."""
+        now_ms = int(now * 1000)
+        active: set[str] = set()
+        views: list[tuple[int, str, ProgramMemoryView]] = []
+        for index, owner in enumerate(owners):
             entries = reservations.get(owner, ())
             if len(entries) != 1:
                 continue
             reservation, entry = entries[0]
-            if (reservation["step"] in MEMORY_CHART_STEPS and reservation.get("scoped", False) and reservation.get("reservation_id")
-                    and admission_records.execution_host(entry.step, local_host) == local_host
-                    and not isinstance(entry.admitted_at, admission_records.AdmissionTimeNotRecorded)):
-                trace_rows.append((index, started_at, reservation, entry.admitted_at))
-        now_ms = int(now * 1000)
-        active = {reservation.get("reservation_id", "") for _, _, reservation, _ in trace_rows}
-        self.live = {key: value for key, value in self.live.items() if key in active}
-        remaining = self.store.policy.feed_bytes_per_refresh
-        views: list[tuple[int, ProgramMemoryView]] = []
-        for index, _, reservation, admitted in sorted(trace_rows, key=lambda entry: entry[1]):
-            live = self._read_live(reservation.get("reservation_id", ""))
+            reservation_id = reservation.get("reservation_id", "")
+            if (reservation["step"] not in MEMORY_CHART_STEPS or not reservation.get("scoped", False) or not reservation_id
+                    or admission_records.execution_host(entry.step, local_host) != local_host
+                    or isinstance(entry.admitted_at, admission_records.AdmissionTimeNotRecorded)):
+                continue
+            active.add(reservation_id)
+            live = self._read_live(reservation_id)
             if (live is None or live.header.compile_reserve_bytes != reservation["need"]
-                    or not int(admitted * 1000) <= live.header.scope_started_at_ms <= now_ms):
+                    or not int(entry.admitted_at * 1000) <= live.header.scope_started_at_ms <= now_ms):
                 continue
             peak_run = self._peak_run(live.header, now_ms)
             test_reserve: ProgramMemoryReserve | None = None
@@ -261,11 +262,32 @@ class ProgramMemoryFeed:
                 "past": peak_run.run if peak_run is not None else None,
                 "peak_run": {"kind": "saved", "started_at_ms": peak_run.started_at_ms} if peak_run is not None else None,
                 "compile_reserve": {"bytes": reservation["need"], "source": "live"}, "test_reserve": test_reserve}
-            remaining -= len(json.dumps({"program_memory": view}).encode("utf-8"))
-            if remaining < 0:
-                break
-            views.append((index, view))
+            views.append((index, reservation_id, view))
+        self.live = {key: value for key, value in self.live.items() if key in active}
         return views
+
+
+def write_chart(folder: Path, reservation_id: str, view: ProgramMemoryView) -> str:
+    """Write the chart of a run when it changed. Return its path in the page folder. One feed owns the chart folder."""
+    name = f"{CHART_FOLDER}/{reservation_id}.json"
+    path, content = folder / name, json.dumps(view).encode()
+    try:
+        if path.read_bytes() == content:
+            return name
+    except FileNotFoundError:
+        pass
+    write_rebuildable_locked_atomic(path, content, mode=0o644)
+    return name
+
+
+def remove_other_charts(folder: Path, named: Collection[str]) -> None:
+    """Remove each chart file that the published page data does not name."""
+    for path in (folder / CHART_FOLDER).glob("*"):
+        if f"{CHART_FOLDER}/{path.name}" not in named:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                print(f"builds: cannot remove a program memory chart: {error}", file=sys.stderr)
 
 
 def configured_feed() -> ProgramMemoryFeed | None:
