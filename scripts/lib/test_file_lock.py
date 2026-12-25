@@ -139,15 +139,15 @@ class FileLockTests(unittest.TestCase):
                 self.assertIs(result, file_lock.LockResult.ACQUIRED)
 
 
-# The lock is the subject: no sync to the disk, short pauses for many changes of the holder, and no wait limit,
-# because a busy machine can stop a holder for longer than the limit of a real start.
+# The lock is the subject: no sync to the disk, short pauses for many changes of the holder, and no time limits,
+# because a busy test disk can stop each file operation for longer than the limits of a real start.
 OWN_WRITER = """
 import json, os, sys, time
 from pathlib import Path
 from scripts.lib import atomic_file, file_lock
 os.fsync = lambda _descriptor: None
 file_lock.LOCK_RETRY_SECONDS = 0.001
-file_lock.CLAUDE_LOCK_WAIT_SECONDS = float("inf")
+file_lock.CLAUDE_LOCK_WAIT_SECONDS = file_lock.CLAUDE_LOCK_DEAD_SECONDS = float("inf")
 path, name, count = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 print("ready", flush=True)
 _ = sys.stdin.readline()

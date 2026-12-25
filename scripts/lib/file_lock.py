@@ -26,7 +26,7 @@ CLAUDE_LOCK_DEAD_SECONDS = 10
 # A holder renews the time of its lock folder at this interval, so a slow disk does not make a live lock look dead.
 CLAUDE_LOCK_RENEW_SECONDS = 2
 # Claude holds its lock for some milliseconds, so a longer wait shows a fault. The limit must be above the dead age
-# and below start_seconds of config/shutdown.conf, so a start reports the lock before its own limit ends.
+# and below start_seconds of config/shutdown.conf, so the pane shows the lock error before the start limit ends.
 CLAUDE_LOCK_WAIT_SECONDS = 15
 
 
