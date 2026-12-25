@@ -28,7 +28,7 @@ from scripts.production import (
 from scripts.review_links import (
     console_paths, go_ledger, list_question_delivery, console, image_store, item_links, list_draft, list_page, picture_links, serve,
     settings_page, staff_names, studio_cache, studio_page, answer_sources, change_browser, change_page, images,
-    new_item_dialog, page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
+    new_item_dialog, page_frame, page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
     review_submissions,
 )
 from scripts.for_you.action import FOR_YOU_QUERY
@@ -252,6 +252,53 @@ class ListPageTests(ListPageFixture):
         _ = delivery.write_bytes(pending)
         self.assertIsInstance(status.slots(page, row).question, change_page.NoQuestion)
         self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+
+    def move_linked_changes(self, item: list_records.ListItem, page: change_page.ReviewPage) -> None:
+        for number in range(1, 6):
+            history = change_move.read(f"sdlc/C{number}", page.review_list, item, staff.snapshot())
+            change_move.save(MORTY.id, item.id, history, NOW)
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+
+    def test_moved_change_keeps_its_state_and_buttons(self) -> None:
+        item, page, status = self.linked_change_records()
+        sent, replied = change_page.OpenFeedback, change_page.CompletedFeedback
+        no_question, no_delivery = change_page.NoQuestion(), change_page.NoDelivery()
+        cases = (("works", no_question), ("not works: The window closes.", replied("feedback2", "Keep it open.", "It stays open.")),
+                 ("The filter is slow.", no_question), ("not works: Park this.", sent("feedback4", "Park this.", no_delivery)),
+                 ("The menu is small.", sent("feedback5", "Make it larger.", no_delivery)))
+        with patch.object(change_review, "_commit"):
+            for number, (verdict, feedback) in enumerate(cases, 1):
+                with status.locked():
+                    status.write_slots(page, f"C{number}", replace(status.slots(page, f"C{number}"), question=feedback),
+                                       new_handoff=True, answered_at=NOW, answered_by=OWNER.id)
+                _ = change_review.record_verdict(page.review_list, f"C{number}", verdict, NOW.date(), page.production)
+
+        def shown(number: int) -> tuple[review_items.ReviewState, object, tuple[str, ...], bool]:
+            key = f"sdlc/C{number}"
+            change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+            return (review_page.linked_change_state(change), review_page.linked_verdict_action(change),
+                    review_page.linked_change_actions(change), any(event.words.startswith("feedback: ") for event in change.log))
+
+        before = [shown(number) for number in range(1, 6)]
+        waiting, done = review_items.ReviewState.WAITING, review_items.ReviewState.DONE
+        self.assertEqual([state for state, *_ in before], [done, *[review_items.ReviewState.OPEN] * 2, waiting, waiting])
+        self.move_linked_changes(item, page)
+        self.assertEqual([shown(number) for number in range(1, 6)], before)
+
+        self.assertIs(shown(3)[1], review_page.NoMatchingVerdictAction.ABSENT)
+        the_list.apply_linked_change_fault(MORTY.id, item.id, "sdlc/C3", "list-" + uuid4().hex, "It is slow again.")
+        self.assertIs(shown(3)[1], page_frame.VerdictAction.NOT_FIXED)
+
+        # A Works verdict ends the wait of a moved feedback.
+        browser = change_page.ReviewBrowser("studio")
+        change = review_page.read_linked_changes(status.root, {"sdlc/C5"}, staff.snapshot(), zone=user_zone())["sdlc/C5"]
+        target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
+        card = review_page.linked_change_fields(change, target, browser)
+        fields = {name: [value] for name, value in {**card, "outcome": "works", "feedback": ""}.items()}
+        with (patch.object(change_page, "feature_review_id", return_value=""),
+              patch.object(change_review, "end_row_scratch", return_value=[])):
+            _ = review_page.submit_linked_change(status.root, browser, fields, status)
+        self.assertIs(shown(5)[0], done)
 
     def test_moved_feedback_recovers_before_the_delivery_receipt(self) -> None:
         item, page, status = self.linked_change_records()
@@ -1187,6 +1234,25 @@ class ListPageTests(ListPageFixture):
                                               review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertIn('Changes · 0 of 5 closed', detail)
         self.assertNotIn('class="change-verdict-text"', detail)
+
+        def saved_detail() -> str:
+            return list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True).get('detail_html', '')
+
+        with patch.object(change_review, '_commit'), patch.object(change_review, '_caller_name', return_value='sdlc'):
+            for row in ('C2', 'C3'):
+                _ = change_review.record_verdict(page.review_list, row, earlier, NOW.date(), page.production)
+                change_review.record_review_log(page.review_list, row, f'closed: {earlier}', page.production,
+                                                who=change_review.BACKFILL_CLOSER)
+            self.move_linked_changes(item, page)
+            self.assertIn('Changes · 2 of 5 closed', saved_detail())
+            self.save_linked_change_request(item, status, 'C2', 'question', question)
+            self.save_linked_change_request(item, status, 'C3', 'validate', 'Check the window.')
+        self.assertEqual(self.open_work_question(item, 'C2').words, question)
+        self.assertTrue(status.slots(page, 'C3').validation_requested)
+        moved = saved_detail()
+        self.assertIn('Changes · 0 of 5 closed', moved)
+        markup = moved.split('data-studio-change="sdlc/C3"', 1)[1].split('</li>', 1)[0]
+        self.assertRegex(markup, r'data-change-open="validate"[^>]*aria-pressed="true"')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_shows_age_open_badge_and_closed_title(self) -> None:
