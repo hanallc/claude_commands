@@ -1994,8 +1994,8 @@ Test members keep both model families and the timing choices.
 
 The **GitHub access** card shows one line per machine that needs attention.
 Each refresh uses the saved check time for each machine.
-The local check is late after 15 minutes.
-The other check is late after three intervals of `github_unlock_remote_read_minutes` in `config/accounts.conf`.
+On the natedev page, the natedev check is late after 15 minutes.
+Each other check is late after three intervals of `github_unlock_remote_read_minutes` in `config/accounts.conf`.
 The timer uses the configured interval only for a current unlock.
 Otherwise, it uses the shorter of five minutes and the configured interval.
 A late check shows its age in muted text. The warm-up instruction appears only for a current locked check.
@@ -2372,7 +2372,7 @@ Codex workers keep their own moves; the menu shows no Codex account.
 On the Mac, the page shows the data of the Mac:
 
 - **left** uses the newest valid weekly reading for the same login from the Mac usage store or the shared account note.
-  The dot also reflects the local read outcome. A failed usage or renewal check leaves the login state unknown.
+  No Mac job reads account use. Only a command that you type can save a Mac reading.
 - **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes that file.
 - Each **next** cell shows `unavailable`, with the title **First targets require the role-map host.** Natedev owns the role map.
 - The Roles and Models counts are local, as on natedev. With no Claude session on the Mac, they show 0.
