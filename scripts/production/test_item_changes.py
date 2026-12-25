@@ -1129,16 +1129,36 @@ class ItemWrites(ListPageFixture):
         for key in (KEY, native):
             self.assertEqual(item_changes.cells(saved, key), item_changes.cells(before, key))
 
+    def check_again(self, key: str) -> None:
+        """Open this change again and start a newer check with a Later time."""
+        self.assertTrue(review.withdraw_row(self.path, key, "Wrong switch.", MOMENT, self.root))
+        review.reopen_row(self.path, key, "Try again.", MOMENT, self.root)
+        _ = self.open_check(key, "f" * 24)
+        review_later.save(key, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+
+    def test_a_close_leaves_a_change_that_opens_again_during_the_cleanup_of_another(self) -> None:
+        native, ended = self.native(), list[str]()
+        delivery = self.open_check(native)
+
+        def end(_path: Path, key: str) -> list[str]:
+            if not ended:
+                Context().run(self.check_again, native)
+            ended.append(key)
+            return []
+
+        with patch.object(review, "end_row_scratch", end):
+            _ = the_list.close(MORTY.id, self.identity, "Done.", source=records.PAGE_SOURCE)
+        self.assertEqual(len(ended), 1)
+        self.assertNotIn(native, ended)
+        self.assertIn("f" * 24, delivery.read_text())
+        self.assertIn(native, review_later.times())
+
     def test_a_close_leaves_the_check_of_a_change_that_is_open_again(self) -> None:
         native, finish = self.native(), review.finish_close_verdicts
         delivery = self.open_check(native)
-        later = datetime.fromisoformat("2099-01-01T00:00:00-05:00")
 
         def finish_after_a_new_check(keeper: staff.StaffId, before: records.ListItem, item: records.ListItem) -> None:
-            self.assertTrue(review.withdraw_row(self.path, native, "Wrong switch.", MOMENT, self.root))
-            review.reopen_row(self.path, native, "Try again.", MOMENT, self.root)
-            _ = self.open_check(native, "f" * 24)
-            review_later.save(native, later)
+            self.check_again(native)
             finish(keeper, before, item)
 
         with (patch.object(review, "finish_close_verdicts", finish_after_a_new_check),

@@ -7145,8 +7145,6 @@ def with_close_verdicts(item: list_records.ListItem, closer: str) -> list_record
 @item_changes.session
 def finish_close_verdicts(keeper: staff.StaffId, before: list_records.ListItem, item: list_records.ListItem) -> None:
     """End the check and the scratch folders of each change that got its verdict from this close."""
-    # The caller can hold an index from before the close.
-    item_changes.drop_index()
     for key in item.reviews:
         try:
             details = cast(new_records.ChangeDetails, item.record_details.get(key, {}))
@@ -7164,8 +7162,9 @@ def finish_close_verdicts(keeper: staff.StaffId, before: list_records.ListItem, 
             cleanup = (replace(cleanup, list_target=LinkedVerdictTarget(keeper, item.id, attempt, attempt)) if attempt
                        else replace(cleanup, work=VerdictWork.SCRATCH))
             with review_delivery_lock(root):
+                # The change can be open again, or on a different item. An earlier cleanup takes time, so read it now.
+                item_changes.drop_index()
                 held = item_changes.holder(key)
-                # The change can be open again, or on a different item.
                 if (isinstance(held, item_changes.NoChangeHolder) or held.item.id != item.id
                         or cast(new_records.ChangeDetails, held.item.record_details[key]).get("verdict") != verdict):
                     continue
