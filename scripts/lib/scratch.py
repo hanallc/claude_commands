@@ -1381,9 +1381,7 @@ def protected_build_path(path: Path, archive: Path | UseConfiguredValue = UseCon
             scratch_root = copy_record.root().resolve()
             if not (scratch_root != build and location.is_relative_to(scratch_root)
                     or location.is_relative_to(build / "session") or copy_record.is_build_clone(location)):
-                if not recover_removal or location.parent != build:
-                    return True
-                if not pending_build_clone(location):
+                if not recover_removal or not pending_build_clone(location):
                     return True
         if location.is_relative_to(workspace):
             parts = location.relative_to(workspace).parts

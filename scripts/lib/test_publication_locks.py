@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
+from contextvars import Context
 import fcntl
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from typing import final, override
 from unittest import mock
@@ -107,7 +109,7 @@ class PublicationLockFileTests(unittest.TestCase):
 
             build = build_folders.build_root()
             state = folder_publication.publication_state((build,), paths=(first.parent,))
-            key = folder_publication.PublicationKey(build, (first.parent.name,))
+            key = folder_publication.PublicationKey(build, first.parent.relative_to(build).parts)
             lock = folder_publication.publication_lock_path(state, key).with_suffix(".lock")
             self.assertFalse(lock.exists())
             make_folder = build_folders.tool_folder
@@ -193,6 +195,30 @@ class PublicationLockFileTests(unittest.TestCase):
                 self.assertEqual((tree / "fixture").read_text(), "snapshot\n")
             self.assertEqual(probes, [PROBE_HELD])
             self.assertEqual(self.probe_name(tree.parent), 0)
+
+    def test_a_tool_folder_and_a_checkout_hold_wait_for_each_other(self) -> None:
+        root = self.state.resolve()
+        with mock.patch.dict(os.environ, private_copy_config(root).environment):
+            checkout = build_folders.worktree_path("origin", "alpha", "probe")
+            checkout.mkdir(parents=True)
+            parent = build_folders.output_path("origin", "alpha", "probe")
+            parent.mkdir(parents=True)
+            for held, wanted in (
+                    (lambda: build_folders.hold_checkout_publication(checkout),
+                     lambda: build_folders.tool_folder("copies-source", parent)),
+                    (lambda: build_folders.hold_path_changes((parent / "copies-source",)),
+                     lambda: build_folders.hold_checkout_publication(checkout))):
+                other, holder = Context(), ExitStack()
+                _ = other.run(lambda: holder.enter_context(held()))
+
+                def release(_seconds: float) -> None:
+                    other.run(holder.close)
+
+                with (self.subTest(holder=held),
+                      mock.patch.object(time, "sleep", side_effect=release) as sleep,
+                      wanted() as folder):
+                    sleep.assert_called_once()
+                    self.assertIn(folder, (None, parent / "copies-source"))
 
     def test_prune_counts_then_removes_only_the_unheld_lock_files(self) -> None:
         self.prefixes.mkdir()

@@ -63,7 +63,7 @@ from scripts.message.unit_labels import UnitLabels
 from scripts.lib import atomic_file, conf, free_space, process_start, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
-from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, with_route_fields, write_guest_launch, write_guest_no_start_proof, write_guest_proof
+from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, with_route_fields, write_mac_block, write_guest_launch, write_guest_no_start_proof, write_guest_proof
 from scripts.build_queue.test_snapshot_codec import OLDER_CLIENTS, pinned_snapshot_reader
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, PinnedTarget, mac_linux_end_proof_journal
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -7042,10 +7042,12 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             unknown = placement_request(fixture, session=NoOwningSession())
             _ = publish_candidate(fixture, holder)
             assigned = assignment_for(fixture, holder)
+            fixture.enter_context(mock.patch.dict(os.environ, {"MAC_TEST_STATE_DIR": str(fixture.root / "mac-state")}))
             for request in (stranger, unknown):
                 with self.subTest(session=request.constraints.session):
                     reply, = fixture.server.handle_request(request)
                     self.assertIsInstance(reply, wire.PlacementWait)
+                    write_mac_block("holder")
                     _ = publish_candidate(fixture, request, placement.TemporaryExclusion("blocked"))
                     reply, = fixture.server.handle_request(request)
                     self.assertIsInstance(reply, wire.PlacementWait)
@@ -8117,11 +8119,18 @@ class MacProbeFixture(PlacementFixture):
         identity = claim_state.MacMirrorIdentity(HANA_REPOSITORY, "hana", "hana.json", "hana")
         policy = (mock.patch.object(eligibility, "mac_step_eligibility", return_value=eligibility.IneligibleMacStep("off"))
                   if answer == "off" else nullcontext())
+        if "blocked" in self.answers.values():
+            write_mac_block("younger")
+        else:
+            claim_state.state_paths().block.unlink(missing_ok=True)
         with (policy, mock.patch.object(claim_state, "mac_repository_identity", return_value=identity),
               mock.patch.object(mac_test, "free_now", return_value=capacity),
               mock.patch.object(offload, "probe_mac", return_value=probe),
               mock.patch.object(offload, "write_backoff")):
-            return self.read_host_evidence(key)
+            evidence = self.read_host_evidence(key)
+        if not isinstance(evidence, placement.FreshHostEvidence):
+            return evidence
+        return replace(evidence, probe_answered=answer not in ("backoff", "unreachable"))
 
 
 class MacOrderTests(unittest.TestCase):
@@ -8268,6 +8277,69 @@ class MacOrderTests(unittest.TestCase):
                 reply, = fixture.server.handle_request(order.older)
                 self.assertIsInstance(reply, wire.PlacementWait)
 
+    def test_a_macos_step_keeps_its_place_after_a_lost_mac(self) -> None:
+        for older_answer in ("unreachable", "free"):
+            with (self.subTest(older_answer=older_answer), MacProbeFixture() as fixture,
+                  mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
+                self.configure_mac_probe(fixture)
+                fixture.server.mac_outages["mac"] = admission_state.MacOutageFence(fixture.clock.now())
+                fixture.clock.advance(1)
+                older = self.submit_mac_request(fixture, name="older", age=60, answer="unreachable",
+                                                selection=placement.MacOnlyHost(), route=target_config.MAC_ONLY)
+                _ = fixture.run_pass()
+                reply, = fixture.server.handle_request(older)
+                assert isinstance(reply, wire.PlacementWait), reply
+                self.assertEqual(reply.wait, wire.PlacementResourceWait("mac", placement.MAC_OUTAGE_WAIT))
+                fixture.answers[older.constraints.session] = older_answer
+                fixture.clock.advance(1)
+                younger = self.submit_mac_request(fixture, name="younger", age=10, answer="free",
+                                                  selection=placement.ConfiguredOrder(), route=ANY_ELIGIBLE_TARGET)
+                _ = fixture.run_pass()
+                self.assertEqual(self.assigned(fixture, older, younger), [])
+                self.assertTrue(fixture.server.mac_outages["mac"].recovery_observed)
+                worker = fixture.server.host_targets[("mac", "mac")]
+                assert isinstance(worker, ManualEvidenceWorker)
+                fixture.clock.advance(1)
+                _ = worker.probe_next()
+                _ = fixture.run_pass()
+                first = older if older_answer == "free" else younger
+                self.assertEqual(self.assigned(fixture, older, younger), [first.episode])
+
+    def test_a_mac_pin_waits_with_one_episode_line_until_the_mac_is_back(self) -> None:
+        answers: tuple[MacProbeAnswer, ...] = ("unreachable", "backoff", "blocked")
+        for answer in answers:
+            for away in (25, 5 * 3600):
+                with (self.subTest(answer=answer, away=away), MacProbeFixture() as fixture,
+                      mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
+                    self.configure_mac_probe(fixture)
+                    step = self.submit_mac_request(fixture, name="step", age=60, answer=answer,
+                                                   selection=placement.PinnedHost("mac"), route=ANY_ELIGIBLE_TARGET)
+                    key = fixture.server.host_evidence_key(step, step.constraints.candidates[0].destination)
+                    worker = fixture.server.host_targets[("mac", "mac")]
+                    assert isinstance(worker, ManualEvidenceWorker)
+                    path = fixture.state_dir / "episodes" / step.episode
+                    for elapsed in (0, away):
+                        fixture.clock.advance(elapsed)
+                        worker.probe_key(key)
+                        _ = fixture.run_pass()
+                        reply, = fixture.server.handle_request(step)
+                        assert isinstance(reply, wire.PlacementWait), reply
+                        self.assertEqual((reply.wait, reply.since),
+                                         (wire.PlacementResourceWait("mac", answer), step.since))
+                        self.assertEqual(path.read_text(), "waiting mac\n")
+                    fixture.restart()
+                    self.assertEqual(path.read_text(), "waiting mac\n")
+                    fixture.answers[step.constraints.session] = "free"
+                    claim_state.state_paths().block.unlink(missing_ok=True)
+                    self.assertIsInstance(fixture.server.handle_request(step)[0], wire.PlacementWait)
+                    _ = fixture.run_pass()
+                    worker = fixture.server.host_targets[("mac", "mac")]
+                    assert isinstance(worker, ManualEvidenceWorker)
+                    worker.probe_key(key)
+                    _ = fixture.run_pass()
+                    self.assertEqual(self.assigned(fixture, step), [step.episode])
+                    self.assertEqual(path.read_text(), "available mac mac\n")
+
     def test_explicit_mac_only_still_refuses_a_block_without_holding_the_mac(self) -> None:
         with MacProbeFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
             order = self.probe_mac_order(fixture, "blocked", placement.MacOnlyHost(), target_config.MAC_ONLY)
@@ -8276,6 +8348,35 @@ class MacOrderTests(unittest.TestCase):
             self.assertEqual(reply.retry, placement.DoNotRetry("blocked"))
             self.assertEqual(self.assigned(fixture, order.older, order.younger), [order.younger.episode])
             self.assertEqual(fixture.server.placement_holds, {})
+
+    def test_a_macos_step_waits_for_a_new_reading_after_the_block_ends(self) -> None:
+        with MacProbeFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
+            self.configure_mac_probe(fixture)
+            step = self.submit_mac_request(fixture, name="step", age=60, answer="free",
+                                           selection=placement.MacOnlyHost(), route=target_config.MAC_ONLY)
+            _ = fixture.run_pass()
+            assignment = assignment_for(fixture, step)
+            key = fixture.server.host_evidence_key(step, assignment.destination)
+            worker = fixture.server.host_targets[("mac", "mac")]
+            assert isinstance(worker, ManualEvidenceWorker)
+            fixture.answers[step.constraints.session] = "blocked"
+            fixture.clock.advance(1)
+            worker.probe_key(key)
+            refused, = fixture.server.handle_request(wire.ClaimFailure("block", assignment, "blocked"))
+            self.assertIsInstance(refused, wire.DispatchStatus)
+
+            claim_state.state_paths().block.unlink()
+            reading = fixture.server.host_evidence(key)
+            assert isinstance(reading, placement.FreshHostEvidence), reading
+            self.assertEqual(reading.eligibility, placement.TemporaryExclusion("blocked"))
+            reply, = fixture.server.handle_request(step)
+            self.assertIsInstance(reply, wire.PlacementWait, reply)
+
+            fixture.answers[step.constraints.session] = "free"
+            fixture.clock.advance(1)
+            worker.probe_key(key)
+            _ = fixture.run_pass()
+            self.assertEqual(self.assigned(fixture, step), [step.episode])
 
     def test_older_blocked_requests_do_not_alternate_mac_holds(self) -> None:
         self.assert_second_waiter_does_not_extend_the_hold("blocked")
@@ -8286,10 +8387,10 @@ class MacOrderTests(unittest.TestCase):
     def assert_second_waiter_does_not_extend_the_hold(self, answer: MacProbeAnswer) -> None:
         with MacProbeFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
             self.configure_mac_probe(fixture)
-            # A busy waiter takes the Mac through the younger free reading, so the holds use blocked waiters.
-            first = self.submit_mac_request(fixture, name="older-a", age=60, answer="blocked",
+            # A busy waiter takes the Mac through the younger free reading, so the holds use unreachable waiters.
+            first = self.submit_mac_request(fixture, name="older-a", age=60, answer="unreachable",
                                             selection=placement.ConfiguredOrder(), route=target_config.MAC_ONLY)
-            second = self.submit_mac_request(fixture, name="older-b", age=59, answer="blocked",
+            second = self.submit_mac_request(fixture, name="older-b", age=59, answer="unreachable",
                                              selection=placement.ConfiguredOrder(), route=target_config.MAC_ONLY)
             fixture.clock.advance(1)
             younger = self.submit_mac_request(fixture, name="younger", age=10, answer="free",
@@ -8328,6 +8429,37 @@ class MacOrderTests(unittest.TestCase):
                 _ = fixture.run_pass()
             prepared.assert_called_once()
             self.assertEqual(self.assigned(fixture, order.older, order.younger), [order.older.episode])
+
+    def test_a_macos_step_uses_the_free_probe_that_finishes_during_the_pass_after_a_lost_mac(self) -> None:
+        with MacProbeFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
+            self.configure_mac_probe(fixture)
+            fixture.server.mac_outages["mac"] = admission_state.MacOutageFence(fixture.clock.now())
+            fixture.clock.advance(1)
+            older = self.submit_mac_request(fixture, name="older", age=60, answer="unreachable",
+                                            selection=placement.MacOnlyHost(), route=target_config.MAC_ONLY)
+            fixture.clock.advance(1)
+            younger = self.submit_mac_request(fixture, name="younger", age=10, answer="free",
+                                              selection=placement.ConfiguredOrder(), route=ANY_ELIGIBLE_TARGET)
+            key = fixture.server.host_evidence_key(older, older.constraints.candidates[0].destination)
+            worker = fixture.server.host_targets[("mac", "mac")]
+            assert isinstance(worker, ManualEvidenceWorker)
+            prepare = cast(Callable[[service.PlacementEvidenceKeys, int, int], dict[str, float]],
+                           getattr(fixture.server, "_prepare_placements"))
+
+            def finish_probe(keys: service.PlacementEvidenceKeys, hold_seconds: int,
+                             slots_used: int) -> dict[str, float]:
+                mac_busy_refusals = prepare(keys, hold_seconds, slots_used)
+                candidate, = fixture.server.placement_eligibility[older.episode]
+                self.assertEqual(candidate.eligibility, placement.TemporaryExclusion(placement.MAC_OUTAGE_WAIT))
+                fixture.answers[older.constraints.session] = "free"
+                worker.probe_key(key)
+                return mac_busy_refusals
+
+            fixture.clock.advance(1)
+            with mock.patch.object(fixture.server, "_prepare_placements", side_effect=finish_probe) as prepared:
+                _ = fixture.run_pass()
+            prepared.assert_called_once()
+            self.assertEqual(self.assigned(fixture, older, younger), [older.episode])
 
     @staticmethod
     def write_mac_claim(fixture: PlacementFixture, assignment: placement.PlacementAssignment,

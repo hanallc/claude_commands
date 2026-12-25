@@ -9,12 +9,13 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # repo needs >= 3.12.
 PY="$SCRIPT_DIR/../lib/py"
 SOURCE_DIR="$HOME/.claude/commands"
-LOG_DIR="/tmp/claude-to-codex-sync"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/claude-to-codex-sync"
 LOCK_FILE="$LOG_DIR/runner.lock"
 PENDING_FILE="$LOG_DIR/pending"
 EVENT_LOG="$LOG_DIR/events.log"
 LAST_STATUS_FILE="$LOG_DIR/last-status"
 SYNC_SCRIPT="$SCRIPT_DIR/sync.py"
+TRIM_LOG_TOOL="$SCRIPT_DIR/../lib/trim_log.py"
 
 mkdir -p "$LOG_DIR"
 
@@ -49,6 +50,11 @@ if [[ "${1:-}" != --locked ]]; then
         exit 0
     fi
     exit "$status"
+fi
+
+if ! trim_output="$("$PY" "$TRIM_LOG_TOOL" "$EVENT_LOG" 2>&1)"; then
+    trim_output=${trim_output##*$'\n'}
+    log "warning: event log trim failed: $trim_output"
 fi
 
 log "starting sync run"

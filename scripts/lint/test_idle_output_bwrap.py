@@ -16,7 +16,7 @@ from typing import cast, override
 
 from scripts.build_queue import admission_records, queue_snapshot
 from scripts.build_queue.queue_view_test_support import publish_queue_view
-from scripts.lib import build_folders, removal_approval
+from scripts.lib import build_folders, copy_record, removal_approval
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, set_removal_mode
 from scripts.lint import sweep
 from scripts.lint.test_removal_bwrap import CANARY
@@ -437,6 +437,32 @@ class IdleOutputProofTests(unittest.TestCase):
         self.assertEqual(self.sandbox.outside.read_bytes(), outside)
         records = "".join(path.read_text() for path in self.sandbox.host_path(self.sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"idle worktree output"'), len(gone), records)
+
+    def test_a_task_clone_is_not_on_the_list(self) -> None:
+        # An open worktree has the name of the first clone. No worktree has the name of the second clone.
+        names = ("open-a1b2c3", "task-d4e5f6")
+        folders = self.add_worktrees("free", names[0])
+        shutil.rmtree(folders[names[0]])
+        clones: list[Path] = []
+        for name in names:
+            made = self.sandbox.python("-c", "import subprocess, sys; subprocess.run(sys.argv[1:], check=True)", "git",
+                                       "clone", "-q", str(self.sandbox.home / "rust/proof"), str(UNIT / name))
+            self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+            clones.append(old_output(self.build, name))
+            _ = (clones[-1] / copy_record.RECORD).write_text(json.dumps(
+                {"task": "gate:probe", "test_hana_clone": True, "clone_path": str(UNIT / name)}))
+        before = [inventory(clone) for clone in clones]
+        printed = self.sweep()
+        self.assertFalse(folders["free"].exists(), printed)
+        [listing] = [line.removeprefix("removal list: ") for line in printed.splitlines()
+                     if line.startswith("removal list: ")]
+        rows = [cast(dict[str, object], json.loads(line))
+                for line in self.sandbox.host_path(Path(listing)).read_text().splitlines()]
+        listed = [row.get("path") for row in rows]
+        self.assertIn(str(UNIT / "free"), listed)
+        for name in names:
+            self.assertNotIn(str(UNIT / name), listed, printed)
+        self.assertEqual([inventory(clone) for clone in clones], before, printed)
 
     def test_output_with_test_repositories_of_cargo_berth_goes_only_with_its_own_kind(self) -> None:
         _ = self.add_worktrees("open")

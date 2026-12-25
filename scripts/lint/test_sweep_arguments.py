@@ -43,7 +43,7 @@ class SweepArgumentTests(unittest.TestCase):
                 self.assertEqual(sweep.main([flag]), 0)
             self.assertTrue(printed.getvalue().startswith("usage: sweep.py"))
             for form in ("--dry-run", "--floor-only", "--host", "--target-dir", "rebuilds", "hand-check",
-                         "prove", "approve", "first-run", "--unused-folders", "--switch-removal-list"):
+                         "prove", "approve KIND", "approve --words", "first-run", "stop", "--unused-folders", "--switch-removal-list"):
                 self.assertIn(form, printed.getvalue())
             self.assertEqual(errors.getvalue(), "")
             assess.assert_not_called()
@@ -180,7 +180,10 @@ class SweepArgumentTests(unittest.TestCase):
         digest = hashlib.sha256(full.read_bytes()).hexdigest()
         self.assertIn(f"first_run_sha256: {digest}", printed.getvalue())
         self.assertIn("total: 2 rows", printed.getvalue())
-        self.assertIn(printed.getvalue(), approved)
+        listed, request, _ = printed.getvalue().partition("after nate's yes: ")
+        self.assertTrue(request)
+        self.assertIn(listed, approved)
+        self.assertNotIn(request, approved)
         self.assertEqual(status, 0, errors)
         write.assert_called_once_with(removal_approval.RemovalKind.OLD_UNIT, "Approve the listed rows.", digest, full)
 

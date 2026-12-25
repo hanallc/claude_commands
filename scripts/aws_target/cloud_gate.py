@@ -1155,18 +1155,24 @@ class GateWorker:
         """Use the saved bills; a gate makes no Cost Explorer read, so the hourly refresh is the only paid read."""
         _ = self.book.saved_charges(self.settings_path)
 
-    def upload(self, bucket: str, item: Upload) -> None:
+    def upload(self, bucket: str, item: Upload, remaining_s: float) -> None:
+        """Give the large cargo-style pack the remaining launch time. Keep the usual limit for each other input."""
+        style = item.kind == 'cargo-style'
+        if style and remaining_s <= 0:
+            raise AwsUnavailable('No launch time remains for the cargo-style upload')
         try:
-            _ = self.api.call('put-object', '--bucket', bucket, '--key', item.key, '--body', str(item.path), service='s3api')
+            _ = self.api.call('put-object', '--bucket', bucket, '--key', item.key, '--body', str(item.path), service='s3api',
+                              timeout_s=remaining_s if style else self.api.timeout_s)
         except _GATE_ATTEMPT_ERRORS as error:
-            if item.kind == 'cargo-style':
-                raise StylePackFailed(f'cargo-style upload failed: {error}') from error
+            if style:
+                # An AWS error does not name the object. Keep its text first, because launch_error_code reads the start.
+                raise AwsUnavailable(f'{error} (cargo-style upload)') from error
             raise
 
-    def upload_all(self, bucket: str, uploads: Sequence[Upload]) -> None:
+    def upload_all(self, bucket: str, uploads: Sequence[Upload], remaining_s: float) -> None:
         """Write the launch inputs at the same time; the box reads them only after run-instances."""
         with ThreadPoolExecutor(max_workers=max(1, len(uploads))) as pool:
-            writes = [pool.submit(self.upload, bucket, item) for item in uploads]
+            writes = [pool.submit(self.upload, bucket, item, remaining_s) for item in uploads]
         for write in writes:
             write.result()
 
@@ -1177,6 +1183,7 @@ class GateWorker:
         uploads = self._uploads(folder, request)
         pack_count = 2 if request.get('task') == 'cargo' else 1
         packs, inputs = uploads[:pack_count], uploads[pack_count:]
+        remaining_s = remaining()
 
         def check_cargo_upload() -> None:
             if queued_cargo(request):
@@ -1187,7 +1194,7 @@ class GateWorker:
         def upload_input(item: Upload) -> None:
             with self._launch_access(request, deployment):
                 check_cargo_upload()
-                self.upload(bucket, item)
+                self.upload(bucket, item, remaining_s)
 
         def upload_pack(key: str, path: Path) -> bool:
             state = target_config.build_targets_state_root()
@@ -2353,7 +2360,8 @@ class GateWorker:
                                         break
                                     if saved_order.get('uploads_pending'):
                                         try:
-                                            self.upload_all(ledger.text(deployment, 'bucket'), self._uploads(folder, request))
+                                            self.upload_all(ledger.text(deployment, 'bucket'), self._uploads(folder, request),
+                                                            latest_launch - self.clock())
                                         except (AwsUnavailable, subprocess.SubprocessError) as error:
                                             return CloudDeclined(str(error))
                                         del saved_order['uploads_pending']
@@ -2554,7 +2562,8 @@ class GateWorker:
                         credentials = pool.submit(self._credentials)
                     return _LaunchInputs(candidates, prices.result(), credentials.result())
                 if request.get('placement_claim') is None and request.get('source_form') != gate_source.SOURCE_FORM:
-                    self.upload_all(bucket, self._uploads(folder, request))
+                    self.upload_all(bucket, self._uploads(folder, request),
+                                    ledger.instant(request, 'expires') - self.clock())
         return 'serial'
 
     def _start(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,

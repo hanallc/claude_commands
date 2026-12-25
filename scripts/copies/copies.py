@@ -84,7 +84,7 @@ if TYPE_CHECKING:
         precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
     )
     from scripts.build_queue import admission_wire, first_step, placement
-    from scripts.lib import build_folders, process_supervisor, removal_guard
+    from scripts.lib import build_copies, build_folders, process_supervisor, removal_guard
     from scripts.build_queue.pending_replacement import PendingReplacement
     from scripts.copies.copy_run_state import CopyAdmissionRelease, CopyRunWait
     from scripts.lint import tmp_sweep
@@ -922,6 +922,39 @@ def clone_repository(source: Path) -> str:
         raise CopyError(f"Give --repository because Git cannot identify the repository for {source}.") from error
 
 
+UNKNOWN_CLONE_REPOSITORY = "clones"
+# A dot unit cannot meet the output folder of a managed worktree.
+UNOWNED_CLONE_UNIT = ".clone"
+
+
+def clone_unit_folder(source: Path, owner: str) -> Path:
+    """Select <build>/<repo>/<unit> for a new clone. The repo word comes from the upstream name, as in the record.
+
+    A source without an origin or a usable name gets a fixed word.
+    """
+    from scripts.lib import build_folders
+
+    repo = UNKNOWN_CLONE_REPOSITORY
+    with suppress(CopyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        if origin_url(source) is not None:
+            repo = build_folders.build_repository_name(repository_name(source).removesuffix(".git"))
+    if build_folders.excluded_build_root_child(repo):
+        repo = UNKNOWN_CLONE_REPOSITORY
+    return build_folders.unit_folder(repo, copy_owner_names(owner).unit if owner else UNOWNED_CLONE_UNIT)
+
+
+def copy_owner_names(owner: str) -> build_copies.CopyStaffNames:
+    """Give the current staff names of a copy owner, or the owner text for a role or an unreadable record."""
+    from scripts.lib import build_copies
+    from scripts.production.staff import StaffCopyOwner, copy_owner
+
+    caller = copy_owner(owner)
+    if isinstance(caller, StaffCopyOwner):
+        with suppress(build_copies.CopyStaffUnavailable):
+            return build_copies.copy_staff_names(caller.row_id)
+    return build_copies.CopyStaffNames(unit=owner, showrunner=owner)
+
+
 def clone(source: Path, task: str = "", word: str = "hana", now: float | None = None, *,
           owner: str = "", repository: str = "", session: str = "", register_mirror: bool = False,
           scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
@@ -939,13 +972,15 @@ def clone(source: Path, task: str = "", word: str = "hana", now: float | None = 
         repository = clone_repository(source)
     moment = time.time() if now is None else now
     task = scratch.task_or_default(task, moment, scratch_settings=scratch_settings)
-    prefix = clone_owner_prefix(checked_owner(owner)) if owner else ""
-    spec = scratch.task_spec(copy_record.build_root(), scratch.task_slug(task, word), word, scratch_settings,
-                             prefix=prefix, owner=owner)
+    _ = scratch.task_slug(task, word)
+    folder = clone_unit_folder(source, owner)
+    spec = scratch.task_spec(folder, "", word, scratch_settings, owner=owner)
     destination = build_folders.build_folder_path(spec)
     with ExitStack() as allocation:
         try:
             _ = allocation.enter_context(build_folders.hold_path_changes((destination,)))
+            if os.path.lexists(copy_record.worktree_root() / folder.relative_to(copy_record.build_root()) / destination.name):
+                raise CopyError(f"{destination}: a worktree has this name. Run the command again.")
             _ = allocation.enter_context(_build_folder_use(source, destination))
             path = allocation.enter_context(build_folders.leased_build_folder(spec))
         except build_folders.BuildFolderClaimHeld as error:
@@ -1603,7 +1638,7 @@ def snapshot_inputs(source: Path, policy: SourcePolicy, *, movable: bool) -> Gen
 def frozen_at_head(source: Path, policy: SourcePolicy, merge: MergePolicy) -> bool:
     """Whether the source is a snapshot that this process froze, asked for at its own HEAD with no merge.
 
-    A second snapshot of it would name the first one as its repository. That folder is in the build root, which
+    A second snapshot of it would name the first one as its repository. That folder is build output, which
     nix_env does not trust, so direnv blocks the .envrc of the second snapshot (the cargo-liner bump gate).
     """
     return (isinstance(merge, NoMerge) and isinstance(policy, CommittedSource)
@@ -1625,10 +1660,12 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
             # Keep the name until both the snapshot and the command code are ready (List 2887).
             use = (command_use if isinstance(command_use, build_folders.AllocateCommandFolder)
                    else build_folders.AllocatePreparedFolder(preparing))
-            # The snapshot is a full checkout, so it goes in the build root, not in the session temporary folder.
+            # The snapshot is a full checkout, so it goes in the tools' main output beside test-runs, not in the
+            # session temporary folder.
             # A removal service deletes the snapshot after the run, so a stop of the run slice cannot leave a stage.
-            folder = lifetime.enter_context(build_folders.tool_folder("copies-source", build_folders.build_root(),
-                                                                      command_use=use, detached_removal=True))
+            folder = lifetime.enter_context(build_folders.tool_folder(
+                "copies-source", build_folders.main_output_path(build_folders.TOOLS_REPOSITORY),
+                command_use=use, detached_removal=True))
             _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
             tree = folder / "source"
             # Keep the prefix through preparation so each Git command can use the same hold.
@@ -1989,7 +2026,6 @@ def standing(owner: str, repo: str | Path, policy: SourcePolicy, *,
     """Hold a numbered copy through preparation and use."""
     from scripts.lib import build_folders
     from scripts.build_queue.admission_records import ACTIVE_GATES, ActiveGate, checked_owner
-    from scripts.production.staff import StaffCopyOwner, copy_owner
     from scripts.lib import build_copies, scratch
 
     owner = checked_owner(owner)
@@ -2012,13 +2048,7 @@ def standing(owner: str, repo: str | Path, policy: SourcePolicy, *,
                     _ = git(canonical, "fetch", "-q", "--", str(source), base)
         work = step or "build"
         purpose = read_step_names().shown(work)
-        caller = copy_owner(owner)
-        names = build_copies.CopyStaffNames(unit=owner, showrunner=owner)
-        if isinstance(caller, StaffCopyOwner):
-            try:
-                names = build_copies.copy_staff_names(caller.row_id)
-            except build_copies.CopyStaffUnavailable:
-                pass
+        names = copy_owner_names(owner)
         with ExitStack() as held_copy:
             with _copy_preparation():
                 copy = held_copy.enter_context(build_copies.take_copy(canonical, base, showrunner=names.showrunner,
@@ -2951,7 +2981,7 @@ def owned_remote_mirrors(owner: str, scope: RepositoryScope = ALL_REPOSITORIES) 
 
 
 def clone_owner_prefix(owner: str) -> str:
-    """Select a caller's clone names without opening other owners' records."""
+    """Select a caller's old clones, which have the owner in the name."""
     return f"clone-{owner}."
 
 
@@ -3035,7 +3065,7 @@ def mac_clone_processes() -> dict[int, process_start.Started | process_start.Zom
 
 
 def owner_clone_paths(owner: str, *, include_removals: bool = False) -> Iterator[Path]:
-    """List only paths with the selected owner's clone name prefix."""
+    """List the selected owner's clones: by task record in the unit folders, and by name prefix for older clones."""
     from scripts.build_queue.admission_records import OWNER, checked_owner
     from scripts.production.staff import RoleCopyOwner, copy_owner
     from scripts.lib import scratch, session_folder
@@ -3061,6 +3091,31 @@ def owner_clone_paths(owner: str, *, include_removals: bool = False) -> Iterator
             saved, _, _ = path.name.removeprefix("clone-").partition(".")
             if OWNER.fullmatch(saved) and copy_owner(saved) == selected:
                 yield path
+    for path, saved in unit_clone_owners(include_removals=include_removals):
+        if OWNER.fullmatch(saved) and copy_owner(saved) == selected:
+            yield path
+
+
+def unit_clone_owners(*, include_removals: bool) -> Iterator[tuple[Path, str]]:
+    """Read the recorded owner of each task clone in a unit folder. A renamed unit keeps its clones."""
+    from scripts.lib import build_folders, scratch
+    from scripts.mac_test import floor_claims
+
+    suffix = floor_claims.MIRROR_REMOVAL_SUFFIX
+    for unit in build_folders.copy_unit_folders(copy_record.build_root(),
+                                                exclude_root_child=build_folders.copy_exclusions()):
+        if not isinstance(unit, Path):
+            continue
+        paths = {path for path in unit.glob("*") if path.is_dir()}
+        if include_removals:
+            paths.update(path.with_name(path.name[1:-len(suffix)]) for path in unit.glob(".*" + suffix))
+        for path in paths:
+            record = copy_record.build_clone_record(path)
+            if include_removals and isinstance(record, copy_record.NotRegistered) and scratch.pending_build_clone(path):
+                pending = scratch.checked_removal(path)
+                record = pending if isinstance(pending, copy_record.Registered) else record
+            if isinstance(record, copy_record.Registered) and isinstance(owner := record.fields.get("clone_owner"), str):
+                yield path, owner
 
 
 def local_clone_registration(path: Path, owner: str) -> RemoteMirror:
@@ -4271,7 +4326,7 @@ def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: Reposi
         in_scratch = parent.path == copy_record.root().resolve()
         location = parent.canonical(tree)
         in_build = (copy_record.is_build_clone(location)
-                    or parent.path == copy_record.build_root() and scratch.pending_build_clone(location))
+                    or location.is_relative_to(copy_record.build_root()) and scratch.pending_build_clone(location))
         session_folder = scratch.in_session_folder(location)
         clone_root = in_scratch or session_folder or in_build
         if clone_scope is not None and not clone_root:
@@ -4338,7 +4393,8 @@ def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: Reposi
             marker_owner = raw.get("owner")
             clone_path = (clone_root and args.host == "localhost" and OWNER.fullmatch(args.owner) is not None
                           and isinstance(marker_owner, str)
-                          and tree.name.startswith((clone_owner_prefix(args.owner), clone_owner_prefix(marker_owner))))
+                          and (in_build or tree.name.startswith((clone_owner_prefix(args.owner),
+                                                                 clone_owner_prefix(marker_owner)))))
             _require_unclaimed_mirror(tree, location, current, raw, claims,
                                       floor_claims.MirrorIdentity(args.host, args.path), clone_path=clone_path)
             repository, session = args.repository, args.session
