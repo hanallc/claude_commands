@@ -438,7 +438,9 @@ class FinishedFolderTests(unittest.TestCase):
             _ = notes.write_text(CANARY)
 
         with mock.patch.object(removal_guard.ListedEntry, "verify", verify_then_write):
-            self.assertIn("no build tool makes these names: tmp/notes.md", finished_worktrees.remove_output(folder))
+            reason = finished_worktrees.remove_output(folder)
+        assert isinstance(reason, str)
+        self.assertIn("no build tool makes these names: tmp/notes.md", reason)
         self.assertEqual(notes.read_text(), CANARY)
 
     def test_the_names_that_build_tools_make_do_not_keep_an_output(self) -> None:
