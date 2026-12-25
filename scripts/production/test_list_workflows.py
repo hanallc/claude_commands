@@ -224,6 +224,11 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(queue_order.read(OTHER.id)[:-1], new)
                 _ = the_list.update(KEEPER, kept.id, {"owner": r.UnassignedOwner.NATE}, source="morty")
                 self.assertNotIn(kept.id, queue_order.read(RUNNER.id))
+                item, order = add("Old entry", kind, RUNNER.id), queue_order.read(OTHER.id)
+                with queue_order.locked(OTHER.id):
+                    queue_order.write(OTHER.id, (order[0], item.id, *order[1:]))
+                _ = the_list.update(KEEPER, item.id, {"owner": OTHER.id}, source="morty")
+                self.assertEqual(queue_order.read(OTHER.id), (*order, item.id))
 
     def test_queue_error_and_retry(self) -> None:
         first = self.fixture.add(changes={"item_type": ItemType.TASK})

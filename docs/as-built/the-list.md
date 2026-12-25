@@ -1072,6 +1072,10 @@ The SHA-256 of the document text identifies the revision.
 2. Save the open press before the first item changes.
 3. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
    An item with After entries also gets the Blocked mark and the After words in its next step.
+   Each present item also becomes part of the Plan, whatever its state.
+   If the item waits for the Plan, the write removes that link and gives the reason in the log.
+   An item that is part of a different Plan stays there, and the producer gets one line.
+   A line that names the Plan itself gets no link. That line ends as a fault, and the producer gets one line.
 4. Write the missing After links of each line whose item is New, Queued or Scheduled, no matter who made the item.
    The other links, the next step and the marks of the item stay.
    For an item that this Plan made, the write also removes the After words of step 3 and their Blocked mark.

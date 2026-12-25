@@ -130,6 +130,9 @@ def _make(keeper: staff.StaffId, plan: ListItem, number: int, line: plan_sequenc
     if exists:
         item = list_records.load(keeper, identity)
         if not item.log or item.log[0].source != source:
+            parent = the_list.add_to_plan(keeper, identity, plan.number, source=source)
+            if parent != plan.number:
+                problems.append(ProducerLine(line.title, f"Item {number} is part of Plan {parent} and stays there."))
             return False
 
     owner: list_records.ItemOwner = UnassignedOwner.NOT_RECORDED
@@ -241,7 +244,8 @@ def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], butt
            results: dict[int, ButtonResult], order_in_plan: tuple[int, ...],
            queues: dict[staff.StaffId, list[int]], redirected: set[int], fault: LineFault) -> list[int]:
     identities: list[str] = []
-    arrived = {f"L{number}" for number in redirected.intersection(numbers)}
+    arrivals = redirected.intersection(numbers)
+    arrived: set[str] = set()
     redirected.difference_update(numbers)
     try:
         with queue_order.locked(owner):
@@ -261,6 +265,8 @@ def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], butt
                     redirected.add(number)
                 else:
                     identities.append(item.id)
+                    if number in arrivals:
+                        arrived.add(item.id)
             if not identities:
                 return [number for number in numbers if number not in redirected]
             # The owner change put an arrived item last. Place it again in Plan order.
