@@ -53,7 +53,7 @@ from scripts.lib.atomic_file import create_text_atomic, write_text_atomic  # noq
 from scripts.lib.intervals import merged_spans  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.direct.turn_wait import NoTurnWait, TurnWaitKind, declared_turn_wait, turn_wait_reason  # noqa: E402
-from scripts.lib.user_zone import user_zone  # noqa: E402
+from scripts.lib.user_zone import shown_time, user_zone  # noqa: E402
 from scripts.production import session_staff, staff, unit_config, worker_admission  # noqa: E402
 # The name events carried before the rename: every history written before it, and a run still open.
 FORMER_SKILL_NAME = "plan-delegate"
@@ -8934,13 +8934,15 @@ def _review_trial(args: argparse.Namespace) -> None:
     An unnamed command selects the only open phase or the last closed phase.
     Only the selected instance contributes to the line.
     Its ledger supplies the findings and dispatched rounds, including routed and closed findings.
+    A completed `Subagent review` activity without a ledger entry adds the findings that its result names to the code count.
+    If such a result has no readable count, the code count is `unknown` and stderr names the review.
     Review-worker minutes count finished review passes, `UX review` activities and
     `Subagent review` activities.
     UX check minutes count `UX review` activities.
     UX repair minutes count fix passes whose dispatched batch includes a UX finding.
     Each time rounds to the nearest whole minute.
     """
-    from scripts.direct import findings
+    from scripts.direct import findings, subagent_reviews
 
     session_dir = pass_recorder.argument_session_dir(args)
     state = _read_state(session_dir)
@@ -8975,7 +8977,7 @@ def _review_trial(args: argparse.Namespace) -> None:
         started = _past_epoch(pass_recorder.optional_arg(args, "started"), "--started", now)
     ledger = findings.read_phase_ledger(session_dir, instance_id, phase_id, now)
     ux_finding_ids: set[str] = set()
-    code_finding_ids: set[str] = set()
+    code_entries: list[dict[str, object]] = []
     for finding_id, value in (pass_recorder.object_dict(ledger.get("findings")) or {}).items():
         entry = pass_recorder.object_dict(value)
         if entry is None or pass_recorder.number(entry.get("opened_at"), started) < started:
@@ -8984,8 +8986,8 @@ def _review_trial(args: argparse.Namespace) -> None:
         if "ux" in lenses:
             ux_finding_ids.add(finding_id)
         if not lenses or lenses.difference(SEPARATE_TRIAL_LENSES):
-            code_finding_ids.add(finding_id)
-    if not code_finding_ids and not ux_finding_ids:
+            code_entries.append(entry)
+    if not code_entries and not ux_finding_ids:
         points = list(_review_points(session_dir, instance_id, started))
         if points:
             reviews = "review" if len(points) == 1 else "reviews"
@@ -8997,6 +8999,7 @@ def _review_trial(args: argparse.Namespace) -> None:
     review_seconds = 0
     ux_check_seconds = 0
     fix_passes: list[dict[str, object]] = []
+    finished_reviews: list[subagent_reviews.SubagentReview] = []
     events = _run_events(state)
     finished_passes = {pass_recorder.string(event.get("pass_instance_id")): event for event in events
                        if event.get("event_type") == "pass_finished"}
@@ -9025,6 +9028,21 @@ def _review_trial(args: argparse.Namespace) -> None:
             and pass_recorder.string(event.get("activity_label")) == SUBAGENT_REVIEW_ACTIVITY_LABEL
         ):
             review_seconds += pass_recorder.integer(event.get("activity_elapsed_seconds"))
+            # An interrupted or canceled review gave no result.
+            if event.get("status") == "completed":
+                finished_reviews.append(subagent_reviews.finished_review(event))
+    code_findings = len(code_entries)
+    code_count_known = True
+    for review in subagent_reviews.outside_ledger(finished_reviews, code_entries):
+        named = subagent_reviews.named_findings(review.result)
+        if isinstance(named, int):
+            code_findings += named
+            continue
+        code_count_known = False
+        review_start = shown_time(datetime.fromtimestamp(review.started_at, user_zone()), labeled=True)
+        print(f'Warning: the result of the subagent review "{review.activity}" ({review_start}) has no readable finding count: '
+              + f'"{review.result}". Enter each of its findings with findings.py open --phase {phase_id} '
+              + f'--caught-by worker --detail "{review.reference}" ...', file=sys.stderr)
     # A fix pass carries the round the ledger dispatched (`fix_pass`), and the
     # dispatch names the findings that round covers.
     rounds = ledger.get("rounds")
@@ -9041,7 +9059,7 @@ def _review_trial(args: argparse.Namespace) -> None:
         if pass_recorder.integer(event.get("fix_pass")) in ux_rounds
     )
     print(
-        f"review trial: ux {len(ux_finding_ids)} findings, code {len(code_finding_ids)} findings, "
+        f"review trial: ux {len(ux_finding_ids)} findings, code {code_findings if code_count_known else 'unknown'} findings, "
         + f"review-worker minutes {(review_seconds + 30) // 60}, "
         + f"ux check minutes {(ux_check_seconds + 30) // 60}, "
         + f"ux repair minutes {(ux_repair_seconds + 30) // 60}"

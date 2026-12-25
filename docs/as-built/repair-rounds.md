@@ -134,7 +134,7 @@ Each writes its lens result before the next lens starts.
 These commands do not start separate one-shot reviewers.
 The phase review workflow retains its own worker path.
 
-`review-trial --phase-id <id>` reads the selected instance's findings ledger and completed review work.
+`review-trial --phase-id <id>` reads the selected instance's findings ledger, completed review work and subagent review results.
 Checkpoint notices name the checkpointed phase explicitly.
 Without the option, the command reports the current phase.
 The [review regime record](review-regime-trial.md) defines the counts and time fields.

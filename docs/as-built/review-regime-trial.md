@@ -23,7 +23,30 @@ The current instance uses `findings_state.json`; a parked or closed instance use
 The recorder uses the shared reader in `findings.py` to select the instance's ledger.
 It counts each ledger entry once for each applicable lens, including routed and closed entries.
 An entry counts even when its `finding_opened` event is missing.
-Review records and closure replies do not change the counts.
+Review records and closure replies of Codex reviewers do not change the counts.
+
+A completed `Subagent review` activity in the window can also supply code findings.
+An interrupted or canceled review gives no result. It adds only its minutes.
+`scripts/direct/subagent_reviews.py` applies these rules:
+
+- A review is in the ledger when a code finding with `caught_by` `worker` or `both` opened at or after the review's start.
+  The finding must open before the next subagent review that starts at or after this review's end.
+  Reviews that ran at the same time share the same findings.
+  A finding whose only lens is `ux` does not put a review in the ledger.
+- A finding whose `--detail` contains `subagent review <id>` belongs only to that review, at any later time.
+  The `<id>` is the first eight characters of the activity's instance ID.
+- The command ignores the result text of a review that is in the ledger.
+- For each other review, the command adds the number of findings that the result text names.
+
+The command reads the result text clause by clause.
+It accepts counts by severity, a total with an equal breakdown, a verdict, closed old findings, and a statement of no findings.
+A count with a severity can also name its outcome, as in `2 nits accepted`.
+Examples are `2 blockers, 5 minor, 1 nit`, `5 findings: 2 medium, 3 low`, `7 closed, 2 new minor` and `clean`.
+If one clause has a different form, or the text gives no count, the review has no readable count.
+
+If a review that is not in the ledger has no readable count, the line gives `unknown` as the code count.
+One warning on stderr for each such review gives its activity text, start time and result text.
+The warning also gives the `findings.py open` options, with the `--detail` text, that enter each finding of that review.
 
 If the ledger has no entry in the window, the command checks completed reviews of the same instance that started in the window.
 If any have numbered points, one warning on stderr gives the number of those reviews and the total number of points.
@@ -34,7 +57,7 @@ The command still prints the trial line on stdout and exits with status 0.
 | Field | Source |
 | --- | --- |
 | UX findings | Ledger entries whose lens names `ux`. |
-| Code findings | Ledger entries with no lens or any lens other than `ux`. |
+| Code findings | Ledger entries with no lens or any lens other than `ux`, plus the findings named by subagent reviews that are not in the ledger. `unknown` when such a review has no readable count. |
 | Review-worker minutes | Finished review passes, `UX review` activities and `Subagent review` activities. |
 | UX check minutes | Finished `UX review` activities. |
 | UX repair minutes | Finished fix passes joined to ledger rounds that cover a counted UX finding. |
@@ -45,11 +68,12 @@ A ledger finding with several lenses contributes to each applicable count.
 The line has this form:
 
 ```text
-review trial: ux <N> findings, code <N> findings, review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>
+review trial: ux <N> findings, code <N or unknown> findings, review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>
 ```
 
 `scripts/production/merge_checkpoint.py` parses it with `review_numbers(line) -> ReviewTrial`.
 The checkpoint script passes the fields to `review_regime.py add`.
+For an `unknown` code count, it omits `--code-findings`, and the row has no code count.
 The reader ignores unknown keys in old rows.
 
 `review_regime.Row` holds the unit, plan, phase, checkpoint, regime, times, holds, merge defects, findings, review minutes, and optional notes.
