@@ -695,7 +695,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 14)
+                self.assertEqual(repaired["version"], 15)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "report":

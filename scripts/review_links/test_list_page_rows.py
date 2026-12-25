@@ -1115,8 +1115,13 @@ class ListPageTests(ListPageFixture):
  await waitForAction(()=>requests.length>2 || status.textContent.includes(reason));
  check(requests.length===2,'The older action is not sent again.');
  check(status.textContent.includes(reason),'The older action shows its reason: '+status.textContent);
- finishLater({item_state:'Working',item_marks:'[]',needs_me:'false',reply_chip:'',reply_pill:'',unread:'false'});
+ finishLater({reason:'Disk full.'});
  await waitForAction(()=>!later.dataset.sending);
+ // The item has an answer that nate did not read. A failed action leaves it in Answered.
+ const listed=document.querySelector('[data-list-item][data-number="'+number+'"]');
+ listed.dataset.replyChip='answered';
+ show('answered');
+ check(!listed.hidden,'The answer is unread again after the two actions fail.');
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

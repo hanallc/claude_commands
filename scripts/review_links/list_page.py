@@ -13205,11 +13205,10 @@ function bindFeedbackForm(form,view=tableView){
      result=await post();
     }
     const showOlderResult=()=>{if(result?.applied===false && result.reason) showUnsaved(result.reason);};
+    if(result?.applied===false){notApplied=true;answer.end(false);}
     if(!latestRequest()){showOlderResult();return;}
     saved=true;
-    if(result?.applied===false){
-     notApplied=true;
-     answer.end(false);
+    if(notApplied){
      delete item.dataset.undoPending;
      const current=await readSavedItem({receipt:false});
      if(!latestRequest()){showOlderResult();return;}

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import base64
+import html
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
+import unittest
 import zlib
 from collections import Counter
 from collections.abc import Callable, Generator, Mapping
@@ -37,7 +40,7 @@ from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import answer_sources, change_browser, change_page, for_you, for_you_page, list_page, list_question_delivery, moved_saves
-from scripts.review_links import new_item_dialog, old_addresses, page_frame, question_record
+from scripts.review_links import new_item_dialog, old_addresses, page_frame, prove_list_conversation, question_record
 from scripts.review_links import reply_proofs, reply_tokens, review_actions, review_events, review_items, review_later, review_link, review_page, review_save_bug
 from scripts.review_links import review_submissions, save_log, save_receipts, send_hold, serve
 from scripts.lib.user_zone import user_zone
@@ -2459,15 +2462,18 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 shutil.rmtree(list_records.folder(keeper) / ".question-reminders")
                 self.assertEqual(receivers(600), [])
 
+    def row_markup(self, identity: str, rows: list_page.StudioRows) -> str:
+        page = list_page.render(review_link.review_root(), include_counts=False, rows_from=rows).decode()
+        row, = (part for part in page.split("data-list-item")[1:]
+                if f' data-number="{identity[1:]}"' in part.split(">", 1)[0])
+        return row.split("</tr>", 1)[0]
+
     def studio_row(self, identity: str, keeper: staff.StaffId) -> tuple[str, bool, bool]:
         """Return the chip, the Late mark and the New answer mark. The published row must agree with the record."""
         _ = the_list.refresh_list_projections()
 
         def shown(rows: list_page.StudioRows) -> tuple[str, bool, bool]:
-            page = list_page.render(review_link.review_root(), include_counts=False, rows_from=rows).decode()
-            row, = (part for part in page.split("data-list-item")[1:]
-                    if f' data-number="{identity[1:]}"' in part.split(">", 1)[0])
-            row = row.split("data-list-item", 1)[0].split("</tr>", 1)[0]
+            row = self.row_markup(identity, rows)
             return (row.split('data-reply-chip="', 1)[1].split('"', 1)[0], "data-question-late" in row,
                     "<small data-new-answer>" in row)
 
@@ -2495,7 +2501,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 rows = {"waiting": self.studio_row(identity, keeper)}
                 self.assertEqual((receivers(10), receivers(20)), ([first.id], [second.id]))
                 rows["Late"] = self.studio_row(identity, keeper)
-                for version in (12, 13):
+                for version in (12, 13, 14):
                     self.make_old_row(identity, keeper, version)
                     self.assertEqual(self.studio_row(identity, keeper), rows["Late"])
                 report = new_item_dialog.read_submission_key(saved.key).item_id
@@ -2519,6 +2525,32 @@ class MovedSaveTests(ReviewLinksServerFixture):
                             "follow-up answered": (state.ANSWERED, not late, new)}
                 for name, row in rows.items():
                     self.assertEqual(row, expected[name], name)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_page_puts_a_report_row_under_its_chip(self) -> None:
+        """Check the chips that the script of the page gives to a Late, an answered and a read report."""
+        form = SentForm(new_item_dialog.SubmissionKind.INVESTIGATION, Family.INVESTIGATIONS, Route.MOVED)
+        saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+        first, second, *_ = self.route_agents(saved)
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+
+        def page_row(chip: str) -> dict[str, str]:
+            _ = the_list.refresh_list_projections()
+            tag = self.row_markup(identity, list_page.StudioRows.PUBLISHED).split(">", 1)[0]
+            data = {re.sub("-(.)", lambda match: match[1].upper(), name): html.unescape(value)
+                    for name, value in cast(list[tuple[str, str]], re.findall(r' data-([a-z-]+)="([^"]*)"', tag))}
+            return {**data, "expected": json.dumps([chip or data["state"].lower()])}
+
+        self.assertEqual((receivers(10), receivers(20)), ([first.id], [second.id]))
+        self.assertTrue(self.question_is_late(identity, keeper))
+        rows = [page_row("")]
+        report = new_item_dialog.read_submission_key(saved.key).item_id
+        self.assertEqual(self.answer_as(second, identity, report, "The label was wrong."), "")
+        rows.append(page_row("answered"))
+        _ = the_list.mark_read_after_action(keeper, identity, list_records.load(keeper, identity))
+        rows.append(page_row(""))
+        with redirect_stdout(io.StringIO()):
+            prove_list_conversation.check_filters(review_link.review_root(), rows)
 
     def test_an_answer_to_a_new_item_never_waits_for_a_delivery(self) -> None:
         """A close takes the delivery lock before the owner lock. The save of an answer has the owner lock."""

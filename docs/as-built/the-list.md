@@ -403,7 +403,7 @@ The section counts **Works** verdicts and changes closed by the backfill.
 A withdrawn change has no row in the section and no part in its count. The item log keeps the change and its withdrawal.
 If the page reads each linked change as a withdrawn change of the item, the section shows only "Each change was withdrawn."
 An unread answer of a withdrawn change shows as a reply of the item with the title of the change. **Mark read** clears it.
-**Mark read** saves the read marks of the changes in the item with the same write.
+**Mark read** saves the read mark of each moved change in the item with the same write.
 Both verdicts stay available while a change waits for a reply.
 A verdict ends a pending showrunner check.
 An open question can still receive its reply after either verdict.
