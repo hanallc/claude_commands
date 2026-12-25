@@ -47,6 +47,7 @@ from scripts.build_queue.admission_records import (
     StepProfile,
     TestScope,
     UnknownRepository,
+    can_compile_hana_tests,
     read_memory_config,
     test_threads,
 )
@@ -443,11 +444,13 @@ def expected_peak(repository: Repository, step: str, host: str, now: datetime, r
                   fresh: bool = False,
                   shape: BuildShape | NoBuildShape = NO_BUILD_SHAPE,
                   cargo_profile: str = "",
+                  can_compile_tests: bool = False,
                   first_peak_bytes: int,
                   share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE) -> ExpectedPeak:
     """Read the history once and select a fresh or compile promise.
 
     A release test run reads only finished release rows. Without such a row, it uses the normal need with the release headroom.
+    With `can_compile_tests`, the promise is not less than the promise of a full nextest run, which compiles all tests.
     """
     if step == "build":
         return build_expected_peak(repository, shape, host, now, root, first_peak_bytes, share_percent=share_percent)
@@ -458,7 +461,8 @@ def expected_peak(repository: Repository, step: str, host: str, now: datetime, r
     filters = filter_set(filters)
     filtered = scope == "filtered" and bool(package)
     steps = filtered_steps(step) if filtered else (step,)
-    history = read_estimate_history(root, host, steps, now)
+    samples = read_estimate_history(root, host, (*steps, "nextest") if can_compile_tests else steps, now)
+    history = replace(samples, steps=steps)
 
     def peak(tests: TestHistory, first_need: ExpectedPeak) -> ExpectedPeak:
         if fresh and step == "nextest" and package:
@@ -474,10 +478,20 @@ def expected_peak(repository: Repository, step: str, host: str, now: datetime, r
                                  scope, package, history, targets=targets, tests=tests, first_need=first_need,
                                  share_percent=share_percent)
 
-    normal = peak("normal", ExpectedPeak(FILTERED_FLOOR if filtered else first_peak_bytes, "fallback", 0))
-    if not release:
-        return normal
-    return peak("release", replace(normal, bytes=release_need_bytes(normal.bytes, memory_config())))
+    def full_run_peak(tests: TestHistory, first_need: ExpectedPeak) -> ExpectedPeak:
+        return full_history_peak(repository, "nextest", host, now, root, None, "full", "", replace(samples, steps=("nextest",)),
+                                 targets=targets, tests=tests, first_need=first_need, share_percent=share_percent)
+
+    def promise(select: Callable[[TestHistory, ExpectedPeak], ExpectedPeak], first_bytes: int) -> ExpectedPeak:
+        normal = select("normal", ExpectedPeak(first_bytes, "fallback", 0))
+        if not release:
+            return normal
+        return select("release", replace(normal, bytes=release_need_bytes(normal.bytes, memory_config())))
+
+    own = promise(peak, FILTERED_FLOOR if filtered else first_peak_bytes)
+    if not can_compile_tests or step == "nextest" and scope == "full" and not package:
+        return own
+    return max(own, promise(full_run_peak, first_peak_bytes), key=lambda need: need.bytes)
 
 
 def full_history_peak(repository: RepositoryIdentity, step: str, host: str, now: datetime,
@@ -1199,7 +1213,7 @@ def step_estimate(argv: list[str], cwd: str, profile: InferFromArgv | StepProfil
         peak = expected_peak(repository, step, host, estimate_time, root, scope=scope,
                              package=package, filters=filters, targets=check_targets(argv), fresh=fresh,
                              shape=build_shape(argv) if step == "build" else NO_BUILD_SHAPE,
-                             cargo_profile=test_cargo_profile(argv),
+                             cargo_profile=test_cargo_profile(argv), can_compile_tests=can_compile_hana_tests(repo, step, fresh=fresh),
                              first_peak_bytes=first_peak_bytes, share_percent=share_percent)
         profile = StepProfile(repo, step, worktree, peak, repository, scope, estimate_time.timestamp(),
                               generation)

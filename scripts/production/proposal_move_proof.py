@@ -84,7 +84,8 @@ def after_release(plan: family_move.Plan, proof: Proof,
     words = "Show the total for each day."
 
     def file(title: str) -> Issue:
-        return proposal_issue.NewProposal(owner, title, words, {"fields": {"proposed_by": [owner]}}).file()
+        return proposal_issue.NewProposal(owner, title, words, {"fields": {"proposed_by": [owner]}},
+                                          ItemType.PROPOSAL).file()
 
     def page_cards() -> bool:
         """Count the cards of each item under its old key and under its List key."""
@@ -174,7 +175,8 @@ def after_release(plan: family_move.Plan, proof: Proof,
         else:
             issue = proposal_issue.NewProposal(owner, "Style example", proposal_issue.decision_body("One example."),
                 {"fields": {"proposed_by": [owner], "style_rule": ["example"], "style_crate": ["proof"],
-                            "style_rule_blob": ["first"], "style_count": ["1"]}}).file()
+                            "style_rule_blob": ["first"], "style_count": ["1"]}},
+                ItemType.ENHANCEMENT).file()
         _ = proposal_issue.refresh_decision(issue.path, 7, "Seven examples from the proof.", "High", date.today())
         refreshed = proposal_issue.read_proposal(issue.path)
         return "Seven examples from the proof." in refreshed.value("body") and refreshed.value("style_count") == "7"

@@ -174,6 +174,7 @@ from scripts.build_queue.admission_records import (
     WaitingStep,
     WidthNotRecorded,
     WithinSlot,
+    can_compile_hana_tests,
     format_percent,
 )
 from scripts.build_queue.step_estimator import (
@@ -2103,11 +2104,20 @@ def progress_memory(row: Reservation, reading: MeasuredMemory, attributed: Attri
                     counter: progress.ProgressCounter | progress.NoCounter,
                     profile: progress.ProgressProfile | progress.NoMatchingProfile,
                     policy: AdmissionPolicy) -> ProgressAdjustedMemory:
-    """Use a profile only with a current attributed swap-backed reading."""
+    """Use a profile only with a current attributed swap-backed reading.
+
+    A Hana test step that can compile the full test build keeps its need while its counter shows a compile.
+    """
     full_need = reservation_need(row, reading)
-    window = (progress.window_peak(profile, counter, policy.progress_lookahead_percent)
-              if isinstance(attributed.use, AnonymousRunUse) else
-              progress.NoMatchingProfile("swap-backed use unavailable"))
+    if not isinstance(attributed.use, AnonymousRunUse):
+        window = progress.NoMatchingProfile("swap-backed use unavailable")
+    elif (isinstance(counter, progress.ProgressCounter) and counter.phase.startswith("build:")
+          and can_compile_hana_tests(row["repo"], row["step"], fresh=row.get("queue_waiter", {}).get("fresh_test", False))):
+        # A return to the compile phase ends the test-phase need.
+        full_need = row["need"]
+        window = progress.NoMatchingProfile("the step can still compile")
+    else:
+        window = progress.window_peak(profile, counter, policy.progress_lookahead_percent)
     need = full_need
     if isinstance(window, progress.WindowPeak):
         basis = read_need_basis(row.get("queue_waiter", {}).get("need_basis"))

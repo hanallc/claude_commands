@@ -172,16 +172,16 @@ An owner with a queue map reads its work from the List at each start, resume and
 
 #### As-built
 
-A moved owner asks nate about found work with `the_list.py found-work`. An owner that did not move keeps its "-next" file and its add-on list.
+While the plan is written, a moved owner asks nate about found work with `the_list.py found-work`. After development starts, it files a New item and asks no question: a Proposal for work that is not minor, an Enhancement for an improvement of a thing that exists, or a Bug for a broken thing. An owner that did not move keeps its "-next" file and its add-on list.
 
 - The section "Found work" of `docs/direct_plan_format.md` has the full rule: the question, the four answers, the removal question and the late showrunner answer. Each other document names the condition and points to it. `plan_tool.py format` gives the condition: `sequenced` means that the owner moved, also when its plan has phases.
-- The director continues its work after the question. It makes no item and adds no result before the answer. The same `--request` gives the same question.
+- While the plan is written, the director continues after the question. It makes no item and adds no result before the answer. The same `--request` gives the same question.
 - Only the owner or the producer can ask on an item. For another item, the director asks on its own item and names the target.
 - A late showrunner answer goes into the mapping file, and into the log of the item when the director owns it and it is open. It makes no item and starts no work.
 - `the_list.wait_for_words` holds the rule "words for work with no item go into the next step and set the Blocked mark". `wait_after` and `ListQueue._make_item` call it.
 - An add to a unit queue always gives a Queued item at the end of the queue (`add(…, from_unit_queue=True)`). The owner takes a Task in queue order. A Task with an open After link starts at once when its item is done. A Task made outside a unit queue keeps its three starts.
 - `ListQueue.after_work` leaves out Delivered and Closed items. If all the items are done, the entry gets no link, no mark and no words.
-- A queue entry with a Proposal title gets the type Enhancement, because only nate can request a Proposal.
+- A queue entry with a Proposal title gets the type Proposal. The unit is the requester.
 
 **Files:**
 - `docs/direct_plan_format.md` — the section "Found work"
@@ -202,7 +202,7 @@ A moved owner asks nate about found work with `the_list.py found-work`. An owner
 A showrunner gives a moved owner no other new work. The owner takes its top ready item: the first row with `take` in `the_list.py queue --owner <staff id>`.
 
 - Items of different owners run at the same time. A second ready item of one owner starts beside the first when the two are independent.
-- The showrunner does not settle an add-on of a moved owner. nate answers its found-work question. A late answer to an old add-on goes to the director.
+- The showrunner does not settle an add-on of a moved owner. The owner follows “Found work” in `docs/direct_plan_format.md`. A late answer to an old add-on goes to the director.
 - An owner that did not move keeps the rule "new work goes to whichever unit can start it soonest".
 
 **Files:**
@@ -266,7 +266,7 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 - The report is `<staff ID>-report.md` in the mapping folder. The List stays stopped until `release <owner>` or `restore <owner>`.
 - A restore gives back the old records. It removes only the plan documents and the map that its own run made.
 - `answer <owner> <entry> --text "<answer>"` saves a late answer, then writes one line in the log of the item that holds the work. It starts no work, and nate decides an open question.
-- The owner is the requester of each Plan that the move makes. A queue entry with a question title becomes an Enhancement, so the work read shows it.
+- The owner is the requester of each Plan that the move makes. A queue entry with a question title becomes an Enhancement, so the work read shows it. A plan line with a Proposal title also becomes an Enhancement, because its work is approved or started.
 
 **Files:**
 - `scripts/production/owner_transfer.py`, `scripts/production/test_owner_transfer.py` — the command and its tests
@@ -346,7 +346,7 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 1. Remove `/unit:queue`, `/unit:add_ons`, the "-next" files, `next_items_pending.md` and the phased plan format.
 2. An add-on list goes only when each of its entries has a recorded result in a move report.
 3. Keep the style list and each part of the phase tools and the style tools that a ticket uses.
-4. Count the paths where an agent files a Proposal, and close each one. Only nate asks for a Proposal.
+4. Keep each path where an agent files a Proposal. An agent can request a Proposal.
 5. Correct each document that names a removed source.
 6. `plan_tool.py` imports `unit_queue_map` for `format`. Remove that import, the `format` command and the format choice in each plan command. Each new plan is sequenced. Keep `show`, `save`, and the lines that `save` prints for the producer.
 7. The tickets of a style team keep their `### Phase` headings. Thus `work_order.py` and `plan_history.py` keep the phase grammar and the fence reader that tickets and `plan_sequence.py` use. Remove only what serves a phased plan of a usual owner.
