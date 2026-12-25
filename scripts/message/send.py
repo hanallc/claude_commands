@@ -16408,7 +16408,8 @@ def _ask_courier(options: Options, message: Message, handoff: courier_send.Couri
         words += ["--timeout", f"{options.timeout:g}"]
         if handoff["urgent"]:
             words.append("--urgent")
-        if repeat_guard_protected(message):
+        # send.py never holds a pause notice as a repeat. cargo-courier must also accept a third pause in a short time.
+        if repeat_guard_protected(message) or _pause_delivery(message) is PauseDelivery.NOTICE:
             words.append("--human")
     command = session_send.courier_command(courier_index.find_courier(), "status" if status else "send",
                                            handoff["staff_id"], *words)
