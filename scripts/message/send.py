@@ -16269,7 +16269,9 @@ def _hand_over(options: Options, message: Message, transfer: mailbox_guard.Mailb
             result = Result("pending", granted.reason)
     address = STAFF_PREFIX + attempt.claim["staff_id"]
     # The old mailbox keeps no copy of a send with --recipient-kind. The outbox keeps it as each other send.
-    if keeps_failed_send(options._replace(selection=RosterLookup(address))) and not options.broadcast_notice:
+    # A caller with its own delivery ID sends again itself. --once-per-key sets the delivery ID without such a caller.
+    selection = options.selection if options.delivery_id and not options.once_per_key else RosterLookup(address)
+    if keeps_failed_send(options._replace(selection=selection)) and not options.broadcast_notice:
         result = _keep_undelivered(message, attempt, result)
     if result.outcome == "pending" and message.once_per_key:
         result = result._replace(detail=_pending_once(result.detail, message.key))

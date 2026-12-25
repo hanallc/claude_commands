@@ -1395,7 +1395,7 @@ class ProductionResumeTests(StaffTestCase):
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                 code = shutdown.main(["resume", director.name])
             run.assert_called_once()
-            self.assertEqual(remove.call_count, 0 if code else 1)
+            self.assertEqual(remove.call_args_list, [] if code else [call([str(director.id)])])
             return code, output.getvalue(), errors.getvalue()
 
         def answer(outcome: str, code: int) -> Callable[..., subprocess.CompletedProcess[str]]:

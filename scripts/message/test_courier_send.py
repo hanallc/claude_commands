@@ -607,6 +607,10 @@ class CourierSendTests(CourierSendFixture):
                 sent = self.send_report("--delivery-id", delivery_id, to=f"staff:{identity}")
                 return sent, [call.option("--id") for call in self.calls()]
 
+            # No caller repeats a send that gets its delivery ID from --once-per-key, so the outbox keeps it.
+            self.answer(REFUSED)
+            saved = self.send_report("--key", "once", "--once-per-key", to=f"staff:{identity}")
+            self.assertEqual((saved.outcome, len(self.calls())), ("kept", 1), saved.detail)
             refused, (rejected,) = deliver(REFUSED)
             self.assertEqual((refused.outcome, staff.delivery_recorded(identity, delivery_id)), ("refused", False))
             pending, (first,) = deliver(SILENT)
