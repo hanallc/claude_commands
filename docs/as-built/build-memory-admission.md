@@ -750,6 +750,10 @@ The command sends a `RunWithdrawRequest` with the service account.
 A run between two steps is a waiting run. A run works while it holds a grant, a machine, its Mac Linux guest or its AWS place.
 The service frees the memory and the verify place of the run at once.
 The next step request of the run gets the refusal. Its process then ends and releases its numbered copy.
+The same number removes a waiting step outside the unit line, such as a plain Cargo command or a launch.
+The service finds the number in the command scope of the process.
+A run with an identity can also leave between steps.
+Without a run identity, the service refuses only the withdrawn step. The script can request a new step.
 A withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
 For a kept place, use the number of the failed run.
 The service records the unit and command when it removes the place.

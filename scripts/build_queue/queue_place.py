@@ -33,6 +33,7 @@ from scripts.build_queue import program_start as startup
 from scripts.build_queue import step_estimator
 from scripts.lint import memory_admit
 from scripts.build_queue import admission_client, admission_protocol as wire
+from scripts.build_queue.admission_wire import WITHDRAWN_REASON
 import uuid
 
 
@@ -100,6 +101,9 @@ class QueuePlaceRefused(Exception):
 
 def refused_status(error: Exception) -> int:
     """Print why the program did not start, and give the exit status."""
+    if str(error).startswith("Withdrawn: "):
+        print(error, file=sys.stderr)
+        return PLACE_ONCE_REFUSED
     if admission_client.replacement_refused(str(error)):
         # The client printed the service's refusal of the --replace run numbers.
         return 2
@@ -962,9 +966,22 @@ def held_reservation(request: QueueRequest, *,
     With a resume_key, a grant that this process held before it execed wait.sh is used again."""
     output = admission_client.WaitOutput()
     inherited = _inherited_grant(resume_key) if resume_key else None
+    unit = ""
+    if isinstance(request, RefreshedRequest):
+        build_request = request.refresh
+
+        def refresh() -> wire.AdmitRequest:
+            nonlocal unit
+            step = build_request()
+            unit = step.identity.unit
+            return step
+
+        request = RefreshedRequest(refresh)
     # service_admit sets the service estimate timing on the output.
     reply = inherited if inherited is not None else request_place(request, output, before_check=before_check)
     if isinstance(reply, wire.Refused):
+        if reply.reason == WITHDRAWN_REASON:
+            raise QueuePlaceRefused(admission_client.replaced_line(reply.reason, unit) or reply.reason)
         raise QueuePlaceRefused(reply.reason)
     if not isinstance(reply, wire.Admitted):
         raise QueuePlaceRefused("left the admission queue")
