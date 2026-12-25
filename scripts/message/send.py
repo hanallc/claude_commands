@@ -16214,11 +16214,17 @@ def _hand_over_fault(message: Message, member: staff.StaffRow) -> str:
     fault = str(mailbox_guard.MailboxNotOwned(member))
     if member.mailbox_owner != staff.MailboxOwner.CARGO_COURIER:
         return fault
-    if message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
-        return f"{fault}, which cannot keep the rules of an announcement of the user"
-    if _pause_delivery(message) is not PauseDelivery.ORDINARY:
-        return f"{fault}, which cannot keep the rules of a pause message"
+    if _pause_delivery(message) in (PauseDelivery.CONTINUATION, PauseDelivery.FOLLOWUP):
+        return f"{fault}, which cannot keep the rules of a resume message with a key"
     return ""
+
+
+def _urgent_for_courier(options: Options, message: Message, member: staff.StaffRow) -> bool:
+    """An announcement and a pause notice go as urgent mail, because a pause or a batch holds each routine message."""
+    return (options.urgent or message.text.startswith(review_hold.URGENT_PREFIX)
+            or message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT
+            or _pause_delivery(message) is PauseDelivery.NOTICE
+            or isinstance(director_recipient(member), staff.StaffRow) and director_message_is_urgent(message, options))
 
 
 def _repeat_accepted(options: Options, key: str | None, accepted: RepeatAccepted) -> Result:
@@ -16258,8 +16264,7 @@ def _hand_over(options: Options, message: Message, transfer: mailbox_guard.Mailb
             # A first run of this send can have started the delivery before the owner changed.
             _save_transport_proof(options.acceptance, "rejected")
             return MailboxRefused("refused", fault)
-        urgent = (options.urgent or message.text.startswith(review_hold.URGENT_PREFIX)
-                  or isinstance(director_recipient(member), staff.StaffRow) and director_message_is_urgent(message, options))
+        urgent = _urgent_for_courier(options, message, member)
         attempt = CourierAttempt(message.to, started, options.timeout, courier_send.CourierClaim(
             id=courier_send.new_send_id(), staff_id=str(member.id), text_hash=text_hash(message.text), urgent=urgent,
             heading=transfer.heading if isinstance(transfer, HolderNotOwned) else ""))
@@ -16293,6 +16298,10 @@ def _keep_undelivered(message: Message, attempt: CourierAttempt, result: Result)
     address = STAFF_PREFIX + attempt.claim["staff_id"]
     membership = staff.snapshot()
     member = membership.by_id(staff.StaffId(attempt.claim["staff_id"]))
+    if isinstance(result, CourierNotDelivered) and _pause_delivery(message) is PauseDelivery.NOTICE:
+        # The pause can end before a later try. A late notice would then stop a member that works again.
+        return keep_for_reader(address, message.sender, message.text, result.detail, receipt, membership,
+                               context=OrdinaryMessage.ORDINARY)
     if isinstance(result, CourierNotDelivered) and member is not None:
         changed = isinstance(result, CourierTextChanged)
         saved = replace(message, key=f"{receipt}:{text_hash(message.text)}" if changed else receipt,
