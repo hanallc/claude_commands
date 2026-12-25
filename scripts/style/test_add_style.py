@@ -22,7 +22,7 @@ from typing import Protocol, TypedDict, cast, final, override
 from unittest import mock
 
 from scripts.style import add_style, style_config, style_reader
-from scripts.style.fixture_storage_test_support import fast_fixture_storage
+from scripts.lib.fsync_test_support import disk_syncs_skipped
 from scripts.style.ledger_test_support import private_ticket_reader, write_style_units
 from scripts.production import add_unit
 from scripts.style import rules
@@ -169,7 +169,7 @@ class AddStyleTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
-        _ = cls.enterClassContext(fast_fixture_storage())
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.repository_seed = Path(cls.enterClassContext(
             tempfile.TemporaryDirectory(prefix="add-style-seed-"),
         )) / "sample"

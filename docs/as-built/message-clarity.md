@@ -59,15 +59,32 @@ A staff row with `"mailbox": "cargo-courier"` is transferred. `mailbox_guard.py`
 `mailbox_transfer.py start` writes the field only when the old mailbox of the member is empty, so `send.py` delivers the saved mail first.
 The check covers these places:
 
-- The queues, the groups, the pause files, the open claims and the unread requests of the member on this machine.
+- The queues, the groups, the pause files, the open claims and the unread requests of the member on this machine. An address can be an ID, a name in each letter case, a path or a `-unit` form. If `start` cannot find the recipient of a row, it refuses and names the file. A row to a complete ID that no staff member has now stops no start, and `start` prints the number of these messages and their files. If one address is a former session of the member, a person must read them. An unreadable folder also refuses the start.
 - Each unresolved reply. `start` finds the member from the relay sender. If it cannot find the member, it refuses and names the file. `send.py` ends a readable reply after 15 minutes. It never ends a damaged reply, so a person must read that file and remove it.
-- The input of the current session. For Claude, `start` searches the transcript under the pause lock, and then only the new part under the message lock. For Codex, it reads the queue of the daemon under the pause lock.
-- The queues, the unresolved replies and the unread requests on the other machine. That machine runs the same search and returns only paths and addresses, and `start` applies the same rule to them. `start` refuses if that machine does not answer.
+- The input of the current session. For Claude, `start` searches the transcript under the pause lock, and then only the new part under the message lock. For Codex, it reads the queue of the daemon under the pause lock and again under the message lock. If the session ended, the refusal says to run `agents resume` first.
+- The same places on the other machine, without the input of the session. That machine runs the same functions and returns only paths, addresses and the forms of the mail, and `start` applies the same rule to them. `start` refuses if that machine does not answer, or if its copy of the repository does not have one of the functions.
+  `start` first refuses an unread request on this machine, because that request can go to the other machine. It also refuses if the session changes during the check.
 
 The refusal names each file of the queues, the replies and the requests, and the other machine if the file is there. It also tells a person how to continue.
 No program delivers a `peer` row without `peer_host`: the other machine refused it. A person must read the message, send it again and remove the row.
 
 A message with `delivered_unconfirmed` can already be with the member, and `send.py` does not deliver it again. The refusal names its file and the `send.py retire` command that removes it. No command removes such a message for a `codex:` or `peer:` address, so a person removes the row. A person also removes such a row on the other machine.
+
+`start` refuses a paused member. The refusal says to run `agents resume` first.
+A second `start` for a transferred member also refuses if the old mailbox has mail, and the field stays. No person writes the field by hand, because such a write checks nothing.
+`start` holds the message lock of `send.py` during the staff write and the index build. The build takes 5 seconds at most, and each sender waits for that time.
+An announcement without a key takes no pause lock. The last checks of `start` are under the message lock, so they find its message.
+Before the first `start`, the hand-over of `send.py` to cargo-courier must be on `main`. A `send_later.py` timer runs the `send.py` of `main`. Without the hand-over, its message for a transferred member is refused.
+
+After a transfer:
+
+- A duty can move to a transferred member. No check stops this move. The notices of that duty that only `send.py` delivers then go to the other holder of `MESSAGE_OWNER_NOTICES` or `UNROUTED_ALERTS`.
+- The account move of a transferred Codex member can stop, because `send.py` refuses to save the inputs of the old session in the old mailbox.
+- After `mailbox_transfer.py rollback`, the mail in cargo-courier stays there. cargo-courier delivers it when the member is active and the route is on. No command lists it. The rollback prints the folders with the waiting messages. It also prints the `wake` commands, which start only the work that is due.
+  While a message waits there, the member gets the wakes, the restore and the notices of a member of cargo-courier. `staff-accessors.md` gives the rule.
+  Mail in `session-<conversation id>` or `codex-<conversation id>` counts only while that is the current conversation of the member. If the member starts a new conversation after the rollback, the mail in the mailbox of the former conversation counts no more, and nothing starts its delivery. Mail in `staff-<id>` is not affected.
+- If a rollback occurs before the recovery of unread messages ends, the reader for failed messages has a notice, and the member can also get the message.
+- A `start` can write the field between a new session of the member and the unread request for the previous session. The recovery then gives each unread message to the reader for failed messages, so no message is lost.
 
 `send.py` stores no message for a transferred row, or for a row with an unknown value in this field.
 It reads the field from the record on this machine again before each write, under the lock of the mailbox. If it cannot read the record, it writes as usual.
@@ -85,7 +102,7 @@ The check covers the staff ID, the queue key, and the session or socket address 
 - The run result of a transferred worker goes to its director, also after a stopped pass. The result of a stopped run goes to the reader for failed messages, not to the director. If the director is absent, it goes to the reader for failed messages.
 - A run result, a worker result and a delivery notice for the member go through its outbox. See "The outbox of a transferred member".
 - The message that continues a member after a pause goes out one time as urgent mail, after the pause mark is removed. If the send fails, the command that ends the pause reports it.
-- The recovery of unread messages does not run for a transferred row.
+- The recovery of unread messages gives each message of a transferred row to the reader for failed messages, one time. The reader gets a second copy only if no reader existed at the first pass. The request then ends by the usual rules.
 - `send.py pending` and the Codex queue hook still show the saved messages of the queue folder to the member. They read only that folder, so they do not show held groups.
 - The sender of a message that waits in a queue or a group of the member gets no late notice. This can occur only if a person writes the field by hand. `start` prevents it, because it requires an empty mailbox.
 

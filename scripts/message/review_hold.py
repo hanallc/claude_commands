@@ -805,13 +805,19 @@ def remember_legacy_hold_owner(identity: StaffId, session: str) -> bool:
     return True
 
 
-def staff_legacy_review_keys(identity: str, *sessions: str) -> tuple[LegacyReviewHoldKey, ...]:
+def staff_legacy_review_keys(identity: str, *sessions: str, require_readable: bool = False) -> tuple[LegacyReviewHoldKey, ...]:
+    """Find the old review holds of a member. An unreadable folder gives one line, or the error with `require_readable`."""
     directory = _legacy_hold_owner_directory(identity)
     try:
+        if require_readable and _legacy_hold_directory().exists():
+            # The search for the migrated groups does not report an unreadable folder.
+            _ = os.listdir(_legacy_hold_directory())
         retained = sorted(path.name for path in directory.iterdir() if not path.name.startswith("."))
     except FileNotFoundError:
         retained = []
     except OSError as error:
+        if require_readable:
+            raise
         print(f"saved review messages: {directory}: {error}", file=sys.stderr)
         retained = []
     pattern = f"{MIGRATED_BATCH_PREFIX}{quote(identity, safe='')}:*.json"
