@@ -3,7 +3,7 @@
 from scripts.review_links import send_hold
 
 SCRIPT = r'''window.saveOutbox || (() => {
- const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER;
+ const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER;
  const delays=[1000,2000,5000,10000,15000],olderTries=3;
  const wakeups=new Set();
  let consoleView=window;
@@ -145,14 +145,14 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return keys.filter(key=>key.startsWith(prefix)).map(read)
    .filter(entry=>entry?.stored && !entry.final && entry.pressedAt);
  }
- // Only the open page keeps a press that the browser cannot store.
- // The words of a confirmed press arrived. Only its pictures can still wait.
- function unconfirmed(){
+ function unanswered(){
+  // Only the open page keeps a press that the browser cannot store.
+  // The words of a confirmed press arrived. Only its pictures can still wait.
   return [...active.values()].filter(entry=>!entry.stored && !entry.final && entry.pressedAt)
    .concat(waiting()).filter(entry=>!entry.confirmed);
  }
  function lastPress(){
-  return unconfirmed().sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
+  return unanswered().sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
  }
  // Only the open page that made the press can take its pictures back.
  function returnPictures(entry){
@@ -321,6 +321,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const batch=staged.get(id) ?? pasted;
   staged.delete(id);
   if(batch) headers.set('X-Save-Pictures',String(batch.rows.length));
+  const older=unanswered().filter(entry=>entry.id!==id).map(entry=>entry.id);
+  if(older.length) headers.set(olderHeader,older.join(' '));
   const entry={id,key,slot,order:++order,
    path:path.pathname+path.search,headers:[...headers],body,item,button,hasWords,pressedAt:Date.now(),
    stored:true,timeout:(seconds ?? 30)*1000,...(keepRefusal && {keepRefusal}),group};
@@ -594,8 +596,9 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,unconfirmed,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,unanswered,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();
-'''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER))
+'''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER)).replace(
+    "OLDER_HEADER", repr(send_hold.OLDER_HEADER))

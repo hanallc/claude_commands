@@ -142,7 +142,7 @@ function createWaitingPresses({resolve,changed}){
    ...others.filter(press=>press.unsavedReason!=='save_failed')];
  }
  function scan(){
-  const entries=new Map((window.saveOutbox?.unconfirmed?.() ?? []).map(entry=>[entry.key,entry]));
+  const entries=new Map((window.saveOutbox?.unanswered?.() ?? []).map(entry=>[entry.key,entry]));
   let other=false,ended=false,marked=false;
   for(const [key,entry] of entries){
    let save=saves.get(key);
