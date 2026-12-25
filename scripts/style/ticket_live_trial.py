@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 import fcntl
 import gzip
@@ -358,7 +358,9 @@ def fixture(new: bool = False) -> Generator[Path]:
         return {**fixture_git_environment(directory), "GIT_AUTHOR_DATE": stamp(), "GIT_COMMITTER_DATE": stamp()}
 
     # Each pair makes this fixture. One folder name and one time give the same paths and commit IDs.
-    with patch.object(tempfile, "mkdtemp", folder), patch.object(support, "fixture_git_environment", environment):
+    # The fixture stays below the sandbox folder, so it cannot move its temporary folders to /dev/shm.
+    with (patch.object(tempfile, "mkdtemp", folder), patch.object(support, "fixture_git_environment", environment),
+          patch.object(support, "fast_fixture_storage", nullcontext)):
         Case.setUpClass()
     case = Case("runTest")
     try:
@@ -588,8 +590,9 @@ def differences(expected: Path, actual: Path) -> int:
           subprocess.Popen(["gzip", "-dc", actual], stdout=subprocess.PIPE) as right, DIFFERENCES.open("xb") as report):
         assert left.stdout and right.stdout
         inputs = (left.stdout.fileno(), right.stdout.fileno())
-        code = subprocess.run(["diff", "--text", "--speed-large-files", *(f"/dev/fd/{item}" for item in inputs)],
-                              pass_fds=inputs, stdout=report).returncode
+        # The fixture replaces subprocess.run. subprocess.call stays the real function.
+        code = subprocess.call(["diff", "--text", "--speed-large-files", *(f"/dev/fd/{item}" for item in inputs)],
+                               pass_fds=inputs, stdout=report)
     if code not in (0, 1) or left.returncode or right.returncode:
         raise RuntimeError(f"Cannot compare the answers: {code}, {left.returncode}, {right.returncode}")
     count = 0
