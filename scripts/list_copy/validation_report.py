@@ -480,7 +480,7 @@ def _parts(report: ListReport, full: FullRun) -> str:
     names = _unfinished(report) if seconds and report["count"] < total else []
     unfinished = _text(f"No result: {', '.join(names)}") if names else ""
     return _section("The six parts", _card(
-        early, _text(f"Completed operations: {completed} of {total}."), unfinished,
+        early, _text(f"Completed operations: {completed} of {total}.") if total else "", unfinished,
         _table({"Part": 10, "Name": 46, "Result": 22, "Time": 22}, rows)))
 
 

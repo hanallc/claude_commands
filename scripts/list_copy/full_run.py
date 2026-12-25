@@ -211,6 +211,18 @@ def cutover_parts(copy: SealedCopy, folder: Path, revision: str, owner_failures:
         _ = shutil.copy2(copy.work / OUTBOX.name, folder)
 
 
+def add_end_failure(folder: Path) -> None:
+    """Add a failure for a bad end of the box after all parts passed. The page already shows each other bad end."""
+    path = folder / "full.json"
+    with continue_after("The run did not add the bad end of the box to full.json"):
+        data = cast(FullRun, json.loads(path.read_text(encoding="utf-8")))
+        if data["ended"] and all(part["state"] == "passed" and not part["failures"] for part in data["parts"]):
+            last = data["parts"][-1]
+            last["state"] = "failed"
+            last["failures"] = ["All parts passed, but the program that ran them did not end correctly."]
+            write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
 def full(copy: SealedCopy, folder: Path, *, cutover_only: bool, stays: Sequence[int]) -> int:
     """Run all parts, or only parts (b) to (e). Write the page, also after a failure."""
     revision = subprocess.check_output(["git", "-C", str(copy.code), "rev-parse", "HEAD"], text=True).strip()
@@ -220,6 +232,8 @@ def full(copy: SealedCopy, folder: Path, *, cutover_only: bool, stays: Sequence[
         # The second copy must not get these files. They are not part of the List operations.
         owner_failures = copy_owner_reviews(copy)
         moved = cutover_parts(copy, folder, revision, owner_failures, stays)
+        if not moved:
+            add_end_failure(folder)
         return 0 if listed and moved else 1
     finally:
         print(write_page(folder))
@@ -421,7 +435,7 @@ class Camera:
                    str(REPORT / RECORDING)]
         try:
             _ = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=True,
-                               timeout=manifest.read_proof().wait_seconds)
+                               timeout=manifest.wait_seconds())
             self.data["recording"] = RECORDING
         except subprocess.CalledProcessError as error:
             self.data["recording_failure"] = f"ffmpeg failed: {cast(str, error.stderr).strip()}"

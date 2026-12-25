@@ -242,6 +242,12 @@ class ReportPageTests(unittest.TestCase):
         row = self.section(page, "The six parts").partition("The List operations")[2].partition("</tr>")[0]
         self.assertIn("Failed", row)
 
+    def test_report_that_expects_no_operations_gives_no_count(self) -> None:
+        write_report(self.folder, REVISION, [], expected=0)
+        page = write_page(self.folder).read_text(encoding="utf-8")
+        self.assertIn("The List operations", self.section(page, "The six parts"))
+        self.assertNotIn("Completed operations:", page)
+
     def test_work_rows_and_steps_of_both_forms_show(self) -> None:
         old = {"item": "task", "state": "queued", "in_queue": True, "place": 1, "row": NotBuilt("23"), "reason": NotBuilt("23")}
         new = {"item": "task", "state": "queued", "case": "waits", "visible": False, "place": "no place",

@@ -19,7 +19,7 @@ from scripts.list_copy.box import OUTBOX, REPORT, SealedCopy
 from scripts.list_copy.full_run import PlanEntry
 from scripts.list_copy.validation_actions import PRODUCER
 from scripts.list_copy.validation_list import FIRST
-from scripts.list_copy.validation_report import EMPTY_FULL_RUN, EMPTY_LIST_REPORT, ListReport
+from scripts.list_copy.validation_report import EMPTY_FULL_RUN, EMPTY_LIST_REPORT, FullRun, ListReport
 from scripts.production.followers import FOLLOW_SOURCE
 from scripts.production.list_records import FieldChange, ItemChange, ItemState
 from scripts.production.test_cutover_plan import BLOCKED, MOMENT
@@ -177,6 +177,37 @@ class FullRunTests(unittest.TestCase):
             self.assertEqual(full_run.full(copy, folder / "report", cutover_only=True, stays=[]), 1)
         for name in ("full.json", OUTBOX.name, "report.html"):
             self.assertTrue((folder / "report" / name).is_file(), name)
+
+    def test_a_bad_end_of_the_box_after_the_last_part_is_one_failure(self) -> None:
+        words = "All parts passed, but the program that ran them did not end correctly."
+        ended: subprocess.CompletedProcess[bytes] = subprocess.CompletedProcess(["box"], 1)
+        late = subprocess.TimeoutExpired("box", 1)
+        for name, end, moment, failures, expected in (
+                ("code", ended, MOMENT.isoformat(), [], [words]),
+                ("time limit", late, MOMENT.isoformat(), [], [words]),
+                ("failed part", ended, MOMENT.isoformat(), ["The scan failed."], ["The scan failed."]),
+                ("early end", ended, "", [], [])):
+            with self.subTest(name=name):
+                folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                copy = SealedCopy(folder / "copy")
+                data = deepcopy(EMPTY_FULL_RUN)
+                data["ended"] = moment
+                for part in data["parts"]:
+                    part["state"] = "passed"
+                if failures:
+                    data["parts"][0].update(state="failed", failures=failures)
+                (copy.work / REPORT.name).mkdir(parents=True)
+                _ = (copy.work / REPORT.name / "full.json").write_text(json.dumps(data), encoding="utf-8")
+                (copy.work / OUTBOX.name).touch()
+                with (patch.object(subprocess, "check_output", return_value="abc\n"),
+                      patch.object(full_run, "copy_owner_reviews", failed_reviews),
+                      patch.object(SealedCopy, "command", return_value=["box"]),
+                      patch.object(subprocess, "run", side_effect=[end])):
+                    self.assertEqual(full_run.full(copy, folder / "report", cutover_only=True, stays=[]), 1)
+                saved = cast(FullRun, json.loads((folder / "report/full.json").read_text(encoding="utf-8")))
+                self.assertEqual([row for part in saved["parts"] for row in part["failures"]], expected)
+                page = (folder / "report/report.html").read_text(encoding="utf-8")
+                self.assertEqual(words in page, expected == [words])
 
 
 if __name__ == "__main__":
