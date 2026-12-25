@@ -171,6 +171,16 @@ def open_work_keep_reason(path: Path, work: UnfinishedWorkCheck) -> WorktreeKeep
     return None
 
 
+def worktree_lint_copy_keep(path: Path) -> str:
+    """Give the reason that a lint copy in a worktree or in its build output keeps the worktree."""
+    try:
+        record = worktree_records.checkout_record(path)
+        output = None if record is None else worktrees.output_folder(record)
+    except (OSError, ValueError, worktree_records.Refused) as error:
+        return f"cannot read the build output of the worktree: {removal_guard.single_line(error)}"
+    return finished_output.lint_copy_keep(path) or ("" if output is None else finished_output.lint_copy_keep(output))
+
+
 def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
                             read_directories: checkout_safety.ProcessDirectoryScan
                             = checkout_safety.process_directories, paths: tuple[Path, ...] | None = None,
@@ -421,6 +431,8 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
         return worktrees.Kept(path, reason)
     if (output := worktrees.output_folder(record)) is not None and (reason := output_lease_use(output)):
         return worktrees.Kept(path, f"the build output {output} is in use: {reason}")
+    if copy := worktree_lint_copy_keep(path):
+        return worktrees.Kept(path, copy)
     if discard:
         return CheckedFinish(snapshot, worktrees.save_discard(record, found[1]))
     return CheckedFinish(snapshot)

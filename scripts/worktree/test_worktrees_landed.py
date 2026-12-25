@@ -598,6 +598,26 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertFalse(output.exists())
         self.assert_ended(tree, branch)
 
+    def test_finish_removes_nothing_when_a_lint_copy_is_in_the_worktree_or_its_output(self) -> None:
+        tree, branch, output = self.landed_with_output()
+        saved = self.record_path(tree).read_bytes()
+        before = self.repository_state()
+        for folder in (tree, output):
+            for discard in (False, True):
+                with self.subTest(folder=folder, discard=discard):
+                    # Git status shows no empty folder.
+                    copy = folder / "package/verify-lint-copy"
+                    copy.mkdir(parents=True)
+                    result = self.finish_worktree(tree, discard=discard)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, f"{tree} kept: {finished_output.LINT_COPY_REASON}\n")
+                    self.assertTrue(copy.is_dir())
+                    self.assertEqual(self.record_path(tree).read_bytes(), saved)
+                    self.assertEqual(self.repository_state(), before)
+                    for repository in (self.repository, self.origin):
+                        _ = self.git(repository, "rev-parse", "--verify", f"refs/heads/{branch}")
+                    copy.rmdir()
+
     def test_end_landed_keeps_the_record_and_branches_until_finish_removes_output(self) -> None:
         tree, branch, output = self.landed_with_output()
         _ = self.git(self.repository, "worktree", "remove", str(tree))
