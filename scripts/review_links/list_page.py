@@ -2187,13 +2187,14 @@ def review_answer_targets(entry: ListRecord, reviews: ReviewDisplay, links: Answ
     if entry.item.state is list_records.ItemState.CLOSED or reviews is LinkedReviewRead.AFTER_RENDER:
         return ()
     item = entry.item
-    details = waiting_reasons(item, reviews, change_keys) + _report_review_details(item, reviews, change_keys=change_keys)
+    details = [*waiting_reasons(item, reviews, change_keys),
+               _report_review_details(item, reviews, change_keys=change_keys)]
     if (isinstance(report := list_records.ask_report(item), list_records.ListReport)
             and (review := reviews.get(report.evidence_key)) is not None
             and isinstance(review.source, review_items.InvestigationSource)):
-        details += item_text_html(review.source.record.answer, paragraphs=True)
-    return item_links.named_targets(links, sorted(set(item_links.reference_numbers(details))),
-                                    sorted(set(item_links.reference_tags(details))))
+        details.append(item_text_html(review.source.record.answer, paragraphs=True))
+    return item_links.named_targets(links, sorted({n for text in details for n in item_links.reference_numbers(text)}),
+                                    sorted({tag for text in details for tag in item_links.reference_tags(text)}))
 
 
 def linked_html(markup: str, links: AnswerLinks | None, *,
@@ -3705,7 +3706,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                        agent_question=the_list.question_needs_nate(item))
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
     return ('<div class="list-panel list-panel-column"><div>' + ('' if status else created_line)
-            + linked_html(needs_me + done + report + report_evidence, answer_links) + asks
+            + "".join(linked_html(text, answer_links) for text in (needs_me, done, report, report_evidence) if text) + asks
             + '<div class="list-lead-cards">' + latest_answer + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
@@ -3963,12 +3964,12 @@ def linked_validation_result(item: list_records.ListItem, change: review_items.R
     return ''
 
 
-def waiting_reasons(item: list_records.ListItem, reviews: ReviewRecords, change_keys: frozenset[str]) -> str:
+def waiting_reasons(item: list_records.ListItem, reviews: ReviewRecords, change_keys: frozenset[str]) -> Iterator[str]:
     """Show each reason that a linked review waits. Show the same reason one time."""
     reasons = dict.fromkeys(review.waiting_why for key in review_detail_keys(item, change_keys=change_keys)
                             if (review := reviews.get(key)) is not None
                             and review.state is review_items.ReviewState.WAITING and review.waiting_why)
-    return ''.join(review_page.waiting_reason_html(reason) for reason in reasons)
+    return (review_page.waiting_reason_html(reason) for reason in reasons)
 
 
 def review_links(item: list_records.ListItem, reviews: ReviewDisplay, today: datetime, answer_links: AnswerLinks, *,
@@ -3979,8 +3980,8 @@ def review_links(item: list_records.ListItem, reviews: ReviewDisplay, today: dat
             cards = (review_card(identity, reviews) for identity in keys)
             links = ('<p>' + review_summary(item, reviews, today, change_keys=change_keys)
                      + '</p><p>' + ' · '.join(cards) + '</p>')
-        links += linked_html(waiting_reasons(item, reviews, change_keys)
-                             + _report_review_details(item, reviews, change_keys=change_keys), answer_links)
+        links += "".join(linked_html(reason, answer_links) for reason in waiting_reasons(item, reviews, change_keys))
+        links += linked_html(_report_review_details(item, reviews, change_keys=change_keys), answer_links)
     return '<div data-list-review-links>' + links + '</div>'
 
 

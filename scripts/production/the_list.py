@@ -1814,7 +1814,7 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 16
+_LIST_PROJECTION_VERSION = 18
 # Later versions add only targets that refresh a card, so a page can show each row from this version on.
 # The first page after a new version then does not wait for the new index.
 _SHOWN_PROJECTION_VERSION = 14
@@ -1878,7 +1878,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1937,8 +1937,12 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
 
 def _compatible_older_row(version: int, kind: str, identity: str, content: bytes) -> bool:
     """Reuse a row only when the record rules out each field missing from that version."""
+    # Version 18 changes the item and tag forms and the scope of a code fence.
+    if re.search(rb"(?i)items|lists|[0-9]/[0-9]|/#|see:#|```|investigation/|#none\b"
+                 + rb"|#[^\s#]*-|(?:#[\w\x80-\xff-]+|\bl[0-9]+|(?:item|list)\s+[0-9]+)\.[\w-]|#[\x80-\xff]|#\\u", content):
+        return False
     # Version 16 names the tags in each text of the card.
-    if _TAG_WORDS.search(content):
+    if version < 16 and _TAG_WORDS.search(content):
         return False
     if version >= 15:
         return True

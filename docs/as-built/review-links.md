@@ -3525,16 +3525,36 @@ The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
 
-These texts of an item link existing item numbers and `#tag` words: the status, the next step, the done text, the closing words, the Description, questions, answers and log rows.
-The What, Why and Then of an ask, the sentence for nate, a report and its evidence link them too.
-The answer and the waiting reason of a linked review and the Question and Answer of an old closed import link them too.
-These texts stay plain: the State note, the condition of a blocker, and the old proposal or change text of a closed import.
-Review change text links them too.
-The next step links them in the row, the open item and the top band. A number in the top band goes to the item and opens no dialog. Code, commands and URLs get no item link and no tag link.
-A `#tag` word is a link only if an item has that tag. The word starts with a letter, thus `#1` and `#90fe42` name no tag.
-A press on a tag link shows the List filtered for that tag and removes the other filters. It opens no row. An open row stays open if its item has the tag.
-The forms of an item number are `item N`, `items N, N and N`, `List N`, and `#N` and `LN` with two digits or more.
-These numbers name no item: a run number (`run #812`), a line range (`lines L10-L20`), `list 5 reasons`, `L2 caches`, `item 3 of the plan`, `queue item 7` and `item 7.9`.
+Studio links existing items and tags in these texts.
+
+- The status, next step, done text, closing words, Description, questions, answers and log rows
+- The What, Why and Then of an ask, the sentence for nate, a report and its evidence
+- The answer and waiting reason of a linked review and the Question and Answer of an old closed import
+- Review change text
+
+The State note, blocker condition and old proposal or change text of a closed import stay plain.
+The next step shows links in the row, the open item and the top band.
+A number in the top band goes to the item without a dialog.
+A code fence can cross paragraphs in one text. It ends at the text boundary, including the end of a log row.
+Code, commands, URLs, paths, file names and anchors such as `page.html#2275` and `owner/repo#2275` stay plain.
+
+A `#tag` word links to a tag that an item has. The word starts with a letter and can include digits, underscores and hyphens.
+A tag with a space or a digit at the start gets no tag link.
+For `#gpuhana-`, the exact tag wins if it exists. Otherwise, the link to `gpuhana` excludes the final hyphen.
+Both tags in `#gpuhana/#hanadocs` can link. The prefix in `see:#gpuhana` stays plain.
+A press on a tag link filters the List for that tag and removes the other filters.
+It opens no row. An open row stays open if its item has the tag.
+
+The matcher links each written item number in these forms.
+
+- `item N`, `List N` and `item 2262/2263`
+- `#N` and `LN` with at least two digits, including `#2275/#2281` and `see:#2275`
+- Sequences with commas or `and`, such as `items 1079, 1112 and 2262` and `Lists 2268 and 2517`
+- A single number with at least three digits after `items`
+- Both ends of `items 2281 to 2292`, `items 2281-2292` and `items 2281–2292`
+
+Lowercase `list` and `lists` with one or two digits stay plain.
+The matcher skips `run #812`, `lines L10-L20`, `L2 caches`, `item 3 of the plan`, `queue item 7` and `item 7.9`.
 An item has no link to itself.
 An open item reads each named item one time.
 The links use the Sequence number style and show the item title on hover.
@@ -3558,7 +3578,6 @@ Closing the dialog returns focus to the Studio link that opened it.
 The matcher skips markup, existing links, code, and complete addresses with their queries and fragments.
 It also skips `item N of M`, `item N of the M`, `Item N:` at the start of a line, and `list N times`.
 It skips `#N` after `color`, `PR`, or `attempt`, and `LN` after a filename or before `cache`.
-After `items`, commas and `and` join a sequence. The matcher links each existing item in the sequence.
 Other numbers stay as text.
 
 List and Mockups questions share one delivery record for each question and recipient.

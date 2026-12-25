@@ -77,6 +77,19 @@ class ItemLinkTests(unittest.TestCase):
         untagged = item_links.link_html(markup, replace(links, tags=frozenset()), item_links.ItemLinkLocation.STUDIO_DIALOG)
         self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', untagged), ["#2461"])
 
+        for words, known, candidates, expected in (
+            ("#gpuhana-", {"gpuhana"}, ("gpuhana-", "gpuhana"), "[#gpuhana]-"),
+            ("#gpuhana-", {"gpuhana", "gpuhana-"}, ("gpuhana-", "gpuhana"), "[#gpuhana-]"),
+            ("#gpuhana/#hanadocs", {"gpuhana", "hanadocs"}, ("gpuhana", "hanadocs"), "[#gpuhana]/[#hanadocs]"),
+            ("see:#gpuhana", {"gpuhana"}, ("gpuhana",), "see:[#gpuhana]"),
+            ("#gpu hana #1gpu #none", {"gpu hana", "1gpu", "none"}, ("gpu",), "#gpu hana #1gpu #none"),
+            ("page.html#gpu /#gpu/#docs #gpu.md", {"gpu", "docs"}, (), "page.html#gpu /#gpu/#docs #gpu.md"),
+        ):
+            with self.subTest(words=words, known=known):
+                self.assertEqual(tuple(item_links.reference_tags(words)), candidates)
+                linked = item_links.link_html(words, replace(links, tags=frozenset(known)), item_links.ItemLinkLocation.STUDIO_DIALOG)
+                self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'[\1]', linked), expected)
+
     def test_css_property_names_do_not_hide_list_references_in_prose(self) -> None:
         for words, number in (
             ("Background: the page broke after #2461 merged", 2461),
@@ -157,6 +170,13 @@ class ItemLinkTests(unittest.TestCase):
              f"host.test/lookup(x)#22 and index.html?item=L120 and {link12}"),
             ("list 2262", (2262,), f"list {anchor}2262</a>"),
             ("review item 2262.", (2262,), f"review item {anchor}2262</a>."),
+            ("Lists 1079 and 1112", (1079, 1112), f"Lists {link1079} and {link1112}"),
+            ("Lists 1079, 9999, and 1112", (1079, 9999, 1112), f"Lists {link1079}, 9999, and {link1112}"),
+            ("items 120", (120,), f"items {low_link(120, '120')}"),
+            *((f"items 1079{join}1112", (1079, 1112), f"items {link1079}{join}{link1112}") for join in (" to ", "-", "–")),
+            ("item 1079/1112", (1079, 1112), f"item {link1079}/{link1112}"),
+            ("#12/#22", (12, 22), f"{link12}/{low_link(22, '#22')}"),
+            ("see:#12", (12,), f"see:{link12}"),
             ("items 1079 and 1112", (1079, 1112), f"items {link1079} and {link1112}"),
             ("items 1079, 9999 and 1112 took 3 runs", (1079, 9999, 1112),
              f"items {link1079}, 9999 and {link1112} took 3 runs"),
@@ -195,6 +215,10 @@ class ItemLinkTests(unittest.TestCase):
             "run #812",
             "the #1 cause",
             "list 5 reasons",
+            "lists 12 and 22",
+            "items 5 or items 12",
+            "page.html#12 http://host/#12 owner/repo#12 #12.md L120.txt item 1079/1112.md",
+            "https://host/#12/#22 /see:#12 file:#12 List 1079/1112",
             "lines L10-L20 and lines L30, L40 and L50",
             "L10-L20",
             "line L120",

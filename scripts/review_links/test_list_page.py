@@ -5779,6 +5779,16 @@ addEventListener('load',async()=>{
             self.studio_click(links + "[0]")
             self.studio_wait(f"{card}.hidden && !document.querySelector('[data-list-item][data-number=\"2518\"]').hidden")
 
+    def test_log_fences_leave_other_rows_visible_to_links_and_row_facts(self) -> None:
+        target = self.add("The target", number=62)
+        _ = the_list.add_tag(MORTY.id, target.id, list_records.Tag("gpuhana"), source="morty")
+        item = self.add("Separate log texts", number=71)
+        for status in ("First ```", "See item 62 and #gpuhana.", "Last ```", "Done."):
+            item = the_list.update(MORTY.id, item.id, {"latest_status": status}, source="morty")
+        entry = list_page.ListRecord(MORTY.id, item)
+        self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry)), ([62], ["gpuhana"]))
+        self.assertRegex(self.render_sequence_detail(item), r"See item <a [^>]+>62</a> and <a [^>]+>#gpuhana</a>")
+
     def test_each_text_of_an_item_links_existing_items_and_tags(self) -> None:
         """List 2268 and List 2517: a missing item or tag, code and a URL get no link."""
         named = self.add("The named item", number=62)
