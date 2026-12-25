@@ -47,15 +47,17 @@ function imageLine(line) {
 }
 function withImages(words, paths) {
  if (!paths.length) return words;
- const lead = words && !words.endsWith('\n') ? '\n' : '';
- return words + lead + paths.map(path => PREFIX + path).join('\n') + '\n';
+ const text = words.replace(/\n+$/, '');
+ return (text && text + '\n') + paths.map(path => PREFIX + path).join('\n') + '\n';
 }
 function storeValue(box, text) {
  const lines = String(text).split('\n'), paths = lines.filter(imageLine).map(line => line.slice(PREFIX.length).trim());
  images.set(box, paths);
  // The image lines end the value, so the words lose the line break before them.
  const words = lines.filter(line => !imageLine(line)).join('\n');
- nativeValue.set.call(box, paths.length ? words.replace(/\n+$/, '') : words === pictureOnly ? '' : words);
+ const shown = paths.length ? words.replace(/\n+$/, '') : words === pictureOnly ? '' : words;
+ // A write moves the caret, so line breaks at the end that the value cannot carry stay in the box.
+ if (!paths.length || nativeValue.get.call(box).replace(/\n+$/, '') !== shown) nativeValue.set.call(box, shown);
 }
 Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
  configurable: true, enumerable: nativeValue.enumerable,

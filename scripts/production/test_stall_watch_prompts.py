@@ -1229,6 +1229,18 @@ class StallWatchTests(StallWatchFixture):
                 self.assertEqual(self.priority_escapes(), [])
                 self.assertEqual(self.permission_refusals(), [])
 
+    def test_a_credential_prompt_after_escape_logs_no_new_decision(self) -> None:
+        for index, (command, subject) in enumerate((("git push", "permission"), (TOP_PRIORITY_COMMAND, "top priority"))):
+            with self.subTest(command=command):
+                at = START + index * (self.priority_delay() + 2)
+                _ = self.stage_priority_prompt(command=command, at=at, tool=f"toolu_escaped_{index}")
+                at += self.priority_delay()
+                self.assertEqual(self.decisions(self.tick(at).stderr), [f"unit-one: {subject} prompt: Escape sent"])
+                self.panes["unit-one"]["pane"] = "Paste your token:\n[Esc] Cancel"
+                result = self.tick(at + 1)
+                self.assertIn("pane shows a credential prompt", result.stderr)
+                self.assertEqual(self.decisions(result.stderr), [])
+
     def test_permission_refusal_rechecks_for_a_credential_prompt(self) -> None:
         _ = self.stage_priority_prompt(command="git push")
         dialog = str(self.panes["unit-one"]["pane"])
@@ -1292,6 +1304,8 @@ class StallWatchTests(StallWatchFixture):
         result = self.tick(at)
         self.assertEqual(result.returncode, 0)
         self.assertIn("Bash prompt layout missing", result.stderr)
+        self.assertEqual(self.decisions(result.stderr),
+                         [f"{name}: top priority prompt: not refused: Bash prompt layout missing"])
         path, = (self.state / "top-priority").glob("*.json")
         saved = stall_watch.read_top_priority_attempt(path)
         self.assertEqual(saved.get("last_skip", ""), "Bash prompt layout missing")
@@ -1301,16 +1315,20 @@ class StallWatchTests(StallWatchFixture):
         self.panes[name].update(pane=PANE, agent_status="working")
         result = self.tick(at + 1)
         self.assertIn("producer pane is not blocked", result.stderr)
+        self.assertEqual(self.decisions(result.stderr), [])
         saved = stall_watch.read_top_priority_attempt(path)
         self.assertEqual((saved.get("last_skip", ""), saved.get("last_skip_at")), ("producer pane is not blocked", at + 1))
 
+        self.panes[name].update(pane=wrong, agent_status="blocked")
+        self.assertEqual(self.decisions(self.tick(at + 2).stderr), [])
+
         self.panes[name].update(pane=valid, agent_status="blocked")
         with mock.patch.object(herdr, "check_target", return_value=False):
-            result = self.tick(at + 2)
+            result = self.tick(at + 3)
         self.assertIn("would send keys to an unproved target", result.stderr)
         saved = stall_watch.read_top_priority_attempt(path)
         self.assertIn("would send keys to an unproved target", saved.get("last_skip", ""))
-        self.assertEqual(saved.get("last_skip_at"), at + 2)
+        self.assertEqual(saved.get("last_skip_at"), at + 3)
         self.assertEqual(self.priority_escapes(), [])
 
     def test_top_priority_refusal_rechecks_the_prompt_before_pressing_escape(self) -> None:
