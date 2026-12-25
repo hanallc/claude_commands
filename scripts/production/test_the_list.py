@@ -817,7 +817,9 @@ class TheListTests(unittest.TestCase):
         example = LIST_ROW_EXAMPLES / "rows.json"
         rows = json.dumps(self.saved_example_rows(), ensure_ascii=False, indent=1) + "\n"
         self.maxDiff = None
-        order = "Add 1 to _LIST_PROJECTION_VERSION in the_list.py, so that each saved row is made again."
+        order = ("Add 1 to _LIST_PROJECTION_VERSION in the_list.py, so that each saved row is made again. "
+                 "If a link, a tag, a source, a change key, the Plan number or the state changed, "
+                 "also add 1 to the first number of _LINK_ROWS_VERSION.")
         self.assertEqual(rows, example.read_text(),
                          f"\nThe saved List rows changed. {order} Then put this text in {example}:\n{rows}")
 
@@ -1433,6 +1435,9 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(self.link_rows_after_restart(), (full, set()))
         the_list.save_link_rows()
         self.assertEqual(record_store.file_stamp(saved), stamp)
+        version = the_list._LIST_PROJECTION_VERSION  # pyright: ignore[reportPrivateUsage]
+        with patch.object(the_list, "_LIST_PROJECTION_VERSION", version + 1):
+            self.assertEqual(self.link_rows_after_restart(), (full, set()), "A new index version keeps the saved links.")
 
         added = self.add("Added")
         _ = the_list.add_tag(MORTY.id, second.id, list_records.Tag("later"), source="morty")
