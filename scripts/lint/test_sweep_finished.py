@@ -3069,6 +3069,156 @@ class OldUnitProofTests(unittest.TestCase):
         self.assertEqual((live["session"] / "output").read_text(), CANARY)
 
 
+# Verify allocates each folder. A checkout below rust/proof has a repository name. A checkout below plain has none.
+VERIFY_ALLOCATE = """
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.direct import verify_target
+
+for name in sys.argv[2:]:
+    checkout = Path.home() / name
+    checkout.mkdir(parents=True)
+    print(verify_target.allocate_output(checkout, Path("/build"), os.getpid()))
+"""
+VERIFY_PROOF = """
+from pathlib import Path
+import subprocess
+import sys
+
+checkout, hold, used = sys.argv[1:]
+holder = subprocess.Popen([sys.executable, "-c", hold, used], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+assert holder.stdin is not None and holder.stdout is not None
+assert holder.stdout.readline() == "ready\\n"
+result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
+                         "--unused-folders"], capture_output=True, text=True)
+holder.stdin.close()
+_ = holder.wait(timeout=10)
+print(result.stdout, end="")
+print(result.stderr, end="", file=sys.stderr)
+raise SystemExit(result.returncode)
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class VerifyOutputProofTests(unittest.TestCase):
+    """The verify-output kind removes only a whole, unused Verify output. No other kind removes one or a part of it."""
+
+    CHECKOUTS: ClassVar[dict[str, str]] = {
+        "free": "rust/proof/free", "plain": "plain/free", "recent": "rust/proof/recent", "lease": "rust/proof/lease",
+        "cargo": "rust/proof/cargo", "process": "rust/proof/process", "unmarked": "rust/proof/unmarked",
+    }
+    FREE: ClassVar[frozenset[str]] = frozenset({"free", "plain"})
+
+    def run_sweep(self, mode: str, *, proved: bool = True, withdraw: tuple[removal_approval.RemovalKind, ...] = (),
+                  ) -> tuple[RemovalSandbox, dict[str, Path], str]:
+        """Run the sweep on Verify outputs. Check that each folder except the free ones stays with all its content."""
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-verify-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        sandbox.withdraw(*withdraw)
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
+        sandbox.write_proof(target_leftovers.OLD_UNIT_RULE.record)
+        if proved:
+            sandbox.write_proof(sweep.VERIFY_OUTPUT_RULE.record)
+        outside = sandbox.outside.read_bytes()
+        build = sandbox.host_path(Path("/build"))
+        # This finished output shows that the sweep removes the rows of the approved kinds.
+        sandbox.host_path(sandbox.home / "worktrees/proof/unit").mkdir(parents=True)
+        gone = output(build, "gone")
+        made = sandbox.python("-c", VERIFY_ALLOCATE, str(LINUX_CHECKOUT), *self.CHECKOUTS.values())
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        places = dict(zip(self.CHECKOUTS, map(Path, made.stdout.splitlines()), strict=True))
+        self.assertEqual({path.parent for path in places.values()},
+                         {Path("/build/proof/.verify"), Path("/build/verify/.verify")})
+        places["near"] = Path("/build/proof/.verify") / f"w-{'0' * 63}"
+        folders = {name: sandbox.host_path(path) for name, path in places.items()}
+        for name, path in folders.items():
+            # Each folder has old parts of kind 1, kind 2 and kind 3.
+            _ = cargo_profile(path / "debug")
+            _ = unit_profile(path / "release")
+            stamp = path / build_folders.COPY_USE_STAMP
+            stamp.touch()
+            if name != "recent":
+                for used in (stamp, path):
+                    os.utime(used, (OLD, OLD))
+            if name == "unmarked":
+                # The time of a folder without its use mark proves no age.
+                stamp.unlink()
+                os.utime(path, (OLD, OLD))
+        target = sandbox.home / "linked"
+        _ = shutil.copytree(folders["free"], sandbox.host_path(target))
+        link = folders["free"].with_name(f"w-{'f' * 64}")
+        link.symlink_to(target)
+        before = inventory(build)
+        linked = inventory(sandbox.host_path(target))
+        with ExitStack() as builds:
+            # Builds in another process namespace hold these locks.
+            for lock, operation in ((folders["lease"].with_name(folders["lease"].name + ".lock"), fcntl.LOCK_SH),
+                                    (folders["cargo"] / "debug/.cargo-lock", fcntl.LOCK_EX)):
+                fcntl.flock(builds.enter_context(lock.open()), operation)
+            result = sandbox.python("-c", VERIFY_PROOF, str(LINUX_CHECKOUT), HOLD, str(places["process"] / "debug"))
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        self.assertEqual(gone.exists(), mode != "remove", printed)
+        for name in self.FREE:
+            self.assertIn(f"would remove {places[name]}: ", printed)
+        self.assertIn(f"kept {str(places['process'])!r}: pid ", printed)
+        self.assertNotIn("sweep parts of ", printed)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+        self.assertEqual(inventory(sandbox.host_path(target)), linked, printed)
+        after = inventory(build)
+        free = {folders[name].relative_to(build) for name in self.FREE}
+        stays = {path: entry for path, entry in before.items()
+                 if ".verify" in path.parts and not any(path.parts[:2] == item.parts[:2]
+                                                        and path.parts[2:3] and path.parts[2].startswith(item.name)
+                                                        for item in free)}
+        self.assertIn(link.relative_to(build), stays)
+        self.assertEqual({path: after.get(path) for path in stays}, stays, printed)
+        [listing] = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl")
+        rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
+        self.assertEqual({row.path for row in rows if sweep.row_kind(row) is removal_approval.RemovalKind.VERIFY_OUTPUT},
+                         {places[name] for name in self.FREE}, printed)
+        return sandbox, {name: folders[name] for name in self.FREE}, printed
+
+    def assert_free_outputs_stay(self, folders: dict[str, Path]) -> None:
+        for path in folders.values():
+            for part in ("debug/deps", "debug/.fingerprint", "debug/incremental/proof-0abc/s-a-1-svh",
+                         "release/incremental/proof-0aaa/out", "release/build/proof/0123456789abcdef/out"):
+                self.assertEqual((path / part / "output").read_text(), CANARY)
+
+    def test_report_mode_lists_the_unused_outputs_for_the_first_run(self) -> None:
+        sandbox, folders, printed = self.run_sweep("report")
+        self.assertNotIn("removed ", printed)
+        self.assert_free_outputs_stay(folders)
+        listed = sandbox.script("scripts/lint/sweep.py", "first-run", "verify-output")
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        self.assertEqual(listed.stdout.count(f" GiB\t{finished_output.VERIFY_REASON}\n"), len(folders), listed.stdout)
+        self.assertIn(f"total: {len(folders)} rows, ", listed.stdout)
+        self.assertRegex(listed.stdout, r"(?m)^first_run_sha256: [0-9a-f]{64}$")
+
+    def test_remove_mode_removes_the_unused_outputs_with_their_side_files(self) -> None:
+        _, folders, printed = self.run_sweep("remove")
+        for path in folders.values():
+            self.assertEqual(list(path.parent.glob(f"{path.name}*")), [], printed)
+            self.assertTrue(path.parent.is_dir())
+
+    def test_without_the_approval_each_output_stays(self) -> None:
+        """The build-output and old-unit approvals and proofs remove no Verify output and no part of one."""
+        _, folders, printed = self.run_sweep("remove", withdraw=(removal_approval.RemovalKind.VERIFY_OUTPUT,))
+        self.assert_free_outputs_stay(folders)
+        self.assertEqual(printed.count("verify-output (unused Verify build output) waits for nate's approval"),
+                         len(folders), printed)
+
+    def test_without_the_proof_record_each_output_stays(self) -> None:
+        _, folders, printed = self.run_sweep("remove", proved=False)
+        self.assert_free_outputs_stay(folders)
+        self.assertEqual(printed.count("unused Verify build output waits for the verify-output proof record"),
+                         len(folders), printed)
+
+
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FixedFolderPartProofTests(unittest.TestCase):
     """L2828 part 6: a per-repository build folder stays whole; the sweep lists and removes only its parts."""

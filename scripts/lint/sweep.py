@@ -10,7 +10,8 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
-Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run, scratch or session.
+Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run, scratch,
+session or verify-output.
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
@@ -2363,6 +2364,21 @@ def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.C
     return removal_guard.Removed()
 
 
+def release_verify_pair(path: Path, parent: build_folders.AuthorizedRemovalParent,
+                        removed: removal_guard.Removed) -> removal_guard.Removed:
+    """Remove the lock and lease of a removed Verify output. No later worktree uses its name again."""
+    try:
+        release = build_folders.release_removed_folder(path, parent=parent)
+    except (OSError, RuntimeError, ValueError) as error:
+        fault = removal_guard.single_line(error)
+    else:
+        if release in (build_folders.FolderPairRelease.RELEASED, build_folders.FolderPairRelease.PAIR_ABSENT):
+            return removed
+        fault = release.value
+    detail = f"the lock and lease stay: {fault}"
+    return removal_guard.Removed(f"{removed.detail}. {detail}" if removed.detail else detail)
+
+
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                          ) -> removal_guard.Removed | removal_guard.Kept:
     if (kind := row_kind(row)) is None:
@@ -2373,6 +2389,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Kept(fault)
     if kind is removal_approval.RemovalKind.BUILD_OUTPUT and not BUILD_OUTPUT_RULE.proved():
         return removal_guard.Kept("old build output waits for the build-output proof record")
+    if kind is removal_approval.RemovalKind.VERIFY_OUTPUT and not VERIFY_OUTPUT_RULE.proved():
+        return removal_guard.Kept("unused Verify build output waits for the verify-output proof record")
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
         if row.path != row.anchor:
@@ -2383,12 +2401,17 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
                     return removal_guard.Kept(removal_guard.single_line(error), stop=True)
                 raise
         # The guard checks the path template before the removal opens any folder.
-        _ = guard.checked_location(row.path)
+        _, form = guard.checked_location(row.path)
+        if (form is removal_guard.Form.VERIFY) != (row.reason == finished_output.VERIFY_REASON):
+            return removal_guard.Kept("the folder form does not fit the reason of the row")
         with build_folders.authorized_removal_parent(row.path, root=guard.root) as parent:
-            return finished_output.remove_listed_output(
+            result = finished_output.remove_listed_output(
                 row, guard, parent=parent, check_use=form_folder_use, on_failure=on_failure,
                 record_delete=lambda path: record_target_deletes([path], known_targets=[path]),
             )
+            if form is removal_guard.Form.VERIFY and isinstance(result, removal_guard.Removed):
+                return release_verify_pair(row.path, parent, result)
+            return result
     except removal_guard.Refused as error:
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.GUARD_REFUSAL, str(error)))
         raise
@@ -5968,7 +5991,8 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
             kinds.RETIRED_UNIT_BUILD: RETIRED_BUILD_RULE,
-            kinds.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE}
+            kinds.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE,
+            kinds.VERIFY_OUTPUT: VERIFY_OUTPUT_RULE}
 
 
 def prove_main(argv: list[str]) -> int:
@@ -5990,6 +6014,9 @@ BUILD_OUTPUT_REASONS = frozenset({
 BUILD_OUTPUT_RULE = removal_proof.RemovalProof(
     removal_approval.RemovalKind.BUILD_OUTPUT.value,
     f"{removal_approval.RemovalKind.BUILD_OUTPUT.value}-removal-proof.json", BUILD_OUTPUT_REASONS)
+VERIFY_OUTPUT_RULE = removal_proof.RemovalProof(
+    removal_approval.RemovalKind.VERIFY_OUTPUT.value,
+    f"{removal_approval.RemovalKind.VERIFY_OUTPUT.value}-removal-proof.json", frozenset({finished_output.VERIFY_REASON}))
 
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
@@ -6013,6 +6040,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
         return kinds.FINISHED_WORKTREE
+    if row.reason == finished_output.VERIFY_REASON:
+        return kinds.VERIFY_OUTPUT
     if row.reason == target_leftovers.Kind.OLD_UNIT.value:
         return kinds.OLD_UNIT
     # A numbered copy name is a decimal number; a worktree short name has another character.
@@ -7126,6 +7155,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                 del plan.rows[path]
     finished = replace(finished,
                        worktree_outputs=tuple(path for path in finished.worktree_outputs if not copy_record.in_build_clone(path)),
+                       verify_outputs=tuple(path for path in finished.verify_outputs if not copy_record.in_build_clone(path)),
                        numbered_copies=tuple(item for item in finished.numbered_copies if not copy_record.in_build_clone(item.path)))
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
                      else finished_worktree_rows(plan, scope=scope))
@@ -7166,7 +7196,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                                mode=0o600)
         if removing:
             with steps.step("outputs"):
-                if finished.worktree_outputs:
+                if finished.worktree_outputs or finished.verify_outputs:
                     digest = hashlib.sha256(listing.read_bytes()).hexdigest()
                     status = removal_guard.remove_list(
                         listing, digest,

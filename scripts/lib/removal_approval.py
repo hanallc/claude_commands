@@ -43,6 +43,7 @@ class RemovalKind(Enum):
     ENDED_WORK_FOLDER = "ended-work-folder"
     SCRATCH = "scratch"
     DATACLASS_CODE = "dataclass-code"
+    VERIFY_OUTPUT = "verify-output"
 
     @property
     def words(self) -> str:
@@ -63,6 +64,7 @@ KIND_WORDS = {
     RemovalKind.ENDED_WORK_FOLDER: "folders of ended work",
     RemovalKind.SCRATCH: "scratch folders of ended sessions",
     RemovalKind.DATACLASS_CODE: "expired dataclass code cache files",
+    RemovalKind.VERIFY_OUTPUT: "unused Verify build output",
 }
 
 

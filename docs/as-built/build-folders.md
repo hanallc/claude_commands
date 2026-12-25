@@ -9,7 +9,7 @@ Verify keeps an existing target under the configured build root, including workt
 For other checkouts, Verify allocates `<build root>/<repo>/.verify/w-<checkout-path hash>` through `build_folders.py`.
 Verify uses the repository name `verify` when it cannot use the Git origin name.
 The allocation records the Verify process and updates the use stamp.
-The output follows the existing sweep rule for expired output.
+The sweep removes the whole output after `folders.unused_days` without use ("Unused Verify output" below).
 Verify sets both the target directory and Cargo's intermediate build directory to paths under the configured build root.
 If it cannot prepare the output, it prints the checkout and reason on stderr and exits 2.
 
@@ -545,6 +545,22 @@ A finished build folder, an idle build folder, a kind 1 row and a kind 2 row are
 The sweep removes such a row only with nate's approval of `build-output` and the proof record `build-output-removal-proof.json` (`sweep.BUILD_OUTPUT_RULE`).
 With the approval but without the proof record, the row stays with `old build output waits for the build-output proof record`.
 `BuildOutputProofTests` proves in bubblewrap that only the listed rows go. A folder in use, a changed folder and a row of another reason stay.
+
+Unused Verify output:
+
+- The form is `<build root>/<repo>/.verify/w-<hash>` (`removal_guard.Form.VERIFY`). The hash has exactly 64 lower case hex digits.
+- `<repo>` is an approved repository or `verify`, the name that Verify uses without a Git origin name. No other form accepts `verify`.
+- `removal.path_templates.natedev` in `config/build_folders.conf` must name the form. Without that entry, the folder stays on the manual list.
+- A folder with no use for `folders.unused_days` is of the removal kind `verify-output`. It has the same checks as an idle build folder.
+- A folder with no `.lint-sweep-used` mark stays. The time of the folder does not replace the mark.
+- The sweep removes it only with nate's approval of `verify-output` and the proof record `verify-output-removal-proof.json` (`sweep.VERIFY_OUTPUT_RULE`).
+- With the approval but without the proof record, the row stays with `unused Verify build output waits for the verify-output proof record`.
+- The removal also removes the lock and the lease beside the folder (`sweep.release_verify_pair`).
+- The sweep lists no part of a Verify output, so the kinds `build-output` and `old-unit` remove nothing in `.verify`. The guard refuses each such part.
+- The empty `.verify` folder stays.
+- On the Mac, a Verify output is one of the repository build outputs of the Mac sweep, of the kind `mac`.
+- `VerifyOutputProofTests` proves these rules for natedev in bubblewrap.
+
 A kind 3 row removes only when its proof record `old-unit-removal-proof.json` exists (`target_leftovers.OLD_UNIT_RULE`, the session proof idiom below).
 Until then the line of the output ends with `kept n: kind 3 rows wait for the old-unit proof record`.
 With the record, a kind 3 row also waits for nate's approval of `old-unit` ("nate's approval of each kind" below).
@@ -722,6 +738,7 @@ After the tests are on main and three report runs in a row passed, `scripts/lint
 writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
 `sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
 `sweep.py prove build-output <list> <list> <list>` writes `build-output-removal-proof.json` the same way. Each list must hold a `build-output` row.
+`sweep.py prove verify-output <list> <list> <list>` writes `verify-output-removal-proof.json` the same way. Each list must hold a `verify-output` row.
 `sweep.py prove ended-work-folder <list> <list> <list>` writes `ended-work-folder-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain an ended work folder row.
 A run was successful when its line in `~/.local/state/lint-sweep/tmp-sweep-summary.jsonl` has an end time and no `failed` entry.
@@ -832,7 +849,7 @@ See [Repository copies](copies.md) for the copy commands and [Worktrees](worktre
 ### nate's approval of each kind
 
 A proof record alone does not start a kind. Each kind also needs its own approval record (`scripts/lib/removal_approval.py`, List 2828).
-The kinds are `build-output`, `finished-worktree`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are `build-output`, `verify-output`, `finished-worktree`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.

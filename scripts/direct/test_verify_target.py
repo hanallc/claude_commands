@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.direct import verify_target
-from scripts.lib import build_folders
+from scripts.lib import build_folder_lock, build_folders
 
 
 class VerifyTargetTests(unittest.TestCase):
@@ -36,6 +36,19 @@ class VerifyTargetTests(unittest.TestCase):
                 else:
                     self.assertGreater(stamp.stat().st_mtime, 1)
                 self.assertEqual(stamp.read_text(), assignment)
+
+    def test_an_allocated_output_has_the_form_that_the_guard_accepts(self) -> None:
+        folder = Path(self.enterContext(TemporaryDirectory())).resolve()
+        root = folder / "build"
+        checkout = folder / "checkout"
+        for path in (root, checkout):
+            path.mkdir()
+        with (patch.dict(os.environ, {"HOME": str(folder)}, clear=True),
+              patch.object(build_folders, "build_root", return_value=root)):
+            output = verify_target.allocate_output(checkout, root, os.getpid())
+        parts = output.relative_to(root).parts
+        self.assertEqual(parts[0], build_folder_lock.VERIFY_REPO)
+        self.assertTrue(build_folder_lock.names_verify_output(parts), parts)
 
     def test_assigned_output_without_a_stamp_stays_unstamped(self) -> None:
         folder = Path(self.enterContext(TemporaryDirectory())).resolve()

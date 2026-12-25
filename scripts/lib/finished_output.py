@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 
 FINISHED_REASON = "finished build folder"
 RETIRED_BUILD_REASON = "the build folder belongs to a retired unit"
+VERIFY_REASON = "unused Verify build output"
 NO_RETIRED_NAMES: frozenset[str] = frozenset()
 PROC_DIR = "/proc"
 DELETED_SUFFIX = " (deleted)"
@@ -1105,6 +1106,7 @@ class FinishedBuildFolders:
 
     worktree_outputs: tuple[Path, ...] = ()
     numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
+    verify_outputs: tuple[Path, ...] = ()
     kept_outputs: tuple[Path, ...] = ()
     """Outputs that stay whole. The sweep lists their target folder parts that no later build reads."""
 
@@ -1640,15 +1642,16 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         if not isinstance(form, build_folders.CiOutput):
             expiry_candidates[path] = form
     old = build_folders.folders_with_old_use(expiry_candidates, cutoff=cutoff)
-    owners = TargetOwnerIndex([str(path) for path in finished])
+    verify = [path for path in old if build_folder_lock.names_verify_output(path.relative_to(root).parts)]
+    owners = TargetOwnerIndex([str(path) for path in (*finished, *verify)])
     runner_uses: dict[str, TargetUse] = {}
 
     copy_locations = {location: path for path, locations in saved.items() for location in locations}
     copy_locations.update((path, path) for path in old if isinstance(expiry_candidates[path], build_folders.BuildCopy))
     unused = frozenset(unprotected_output_folders(
-        (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset(finished),
+        (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset((*finished, *verify)),
         report_checkouts=copy_locations, ignore_unreadable=True,
-        read_runner_uses=partial(_record_runner_use, owners, runner_uses) if finished else None,
+        read_runner_uses=partial(_record_runner_use, owners, runner_uses) if finished or verify else None,
         on_failure=on_failure, on_listed=on_assess,
     ))
     copy_paths: set[Path] = set()
@@ -1658,8 +1661,15 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
             copy_paths.add(path)
             list_copy(plan, path, root, "saved numbered copy removal", remove=remove_copies)
     finished = [path for path in finished if path in unused]
+    verify = [path for path in verify if path in unused]
+
+    def list_expired(path: Path) -> None:
+        print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
+        if isinstance(plan, removal_guard.RemovalList):
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
+
     for path in old:
-        if path not in unused:
+        if path not in unused or path in verify:
             continue
         if (reason := _worktree_work_keep(expiry_candidates[path], workspace)) is not None:
             print(f"kept {str(path)!r}: {reason.value}")
@@ -1671,17 +1681,19 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
             if remove_copies:
                 list_copy(plan, path, root, "expired build folder", remove=True)
                 continue
-        print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
-        if isinstance(plan, removal_guard.RemovalList):
-            _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
-    if finished:
+        list_expired(path)
+    if finished or verify:
         try:
             guard = removal_guard.read()
         except removal_guard.Refused as error:
             detail = removal_guard.single_line(error)
-            print(f"kept {len(finished)} finished build folders: {detail}")
+            if finished:
+                print(f"kept {len(finished)} finished build folders: {detail}")
             for path in finished:
                 on_failure(path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, detail))
+            for path in verify:
+                list_expired(path)
+            verify = []
         else:
             check_use = partial(
                 form_folder_use, platform=sys.platform, process_paths_checked=True, check_hold=whole_folder_build_held,
@@ -1690,9 +1702,31 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                 assess_whole_folder(
                     guard, path, plan, FINISHED_REASON, runner_uses, check_use=check_use, on_failure=on_failure,
                 )
+            if removal_guard.Form.VERIFY not in guard.forms:
+                # This machine has no Verify form in removal.path_templates.
+                for path in verify:
+                    list_expired(path)
+                verify = []
+
+            def check_verify_use(path: Path, guard: removal_guard.RemovalGuard,
+                                 uses: Mapping[str, TargetUse] | None) -> str:
+                # The folder lock is held now, so no build can start after this read of the age.
+                if not (path / build_folders.COPY_USE_STAMP).is_file():
+                    return "the folder has no use mark"
+                if form_last_used(path, path.lstat().st_mtime) > cutoff:
+                    return "the folder was used after the expiry time"
+                return check_use(path, guard, uses)
+
+            for path in verify:
+                assess_whole_folder(
+                    guard, path, plan, VERIFY_REASON, runner_uses, check_use=check_verify_use, on_failure=on_failure,
+                )
     whole = {*finished, *copy_paths, *saved, *saved_locations}
-    kept = tuple(path for path, _ in forms if path not in whole)
-    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)), kept)
+    # A Verify output goes whole, with its own approval. No parts rule applies to it.
+    kept = tuple(path for path, _ in forms
+                 if path not in whole and path.parent.name != build_folder_lock.VERIFY_UNIT)
+    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)),
+                                tuple(verify), kept)
 
 
 def list_copy(plan: removal_guard.RemovalList | removal_guard.ListMode, path: Path, root: Path, reason: str, *,
