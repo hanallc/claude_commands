@@ -250,11 +250,11 @@ def kept_claim(claim: mac_test.HeldClaim) -> KeptClaim:
 
 def kept_claim_text(kept: KeptClaim, owner: str, zone: tzinfo) -> str:
     """Name a kept claim with its owner and start: the holder session name when known, else the repository."""
-    return f"kept for cleanup: {owner or kept.repository} {kept.what} since {kept_since_text(kept.since, zone)}"
+    return f"kept for cleanup: {owner or kept.repository} {kept.what} since {since_text(kept.since, zone)}"
 
 
-def kept_since_text(since: datetime, zone: tzinfo) -> str:
-    """A kept claim can stay for days, so a start before today shows its date."""
+def since_text(since: datetime, zone: tzinfo) -> str:
+    """A kept claim or a run can stay for days, so a start before today shows its date."""
     from scripts.lib.user_zone import shown_time
 
     return (clock(since, zone) if since.astimezone(zone).date() == utc_now().astimezone(zone).date()

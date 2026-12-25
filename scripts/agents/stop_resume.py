@@ -3369,7 +3369,7 @@ def _deliver_move_prompt(identity: str, message: str) -> moves.MoveResumeMessage
         saved = send.Message(address, sender, summary, message, None, stamp=stamp, sent_header="")
         send.enqueue(saved, reason, send.now(), membership=staff.StaffSnapshot(()),
                      mailbox=send.ConversationRecipient(send.machine(), identity))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, staff.StaffRefused) as error:
         reason = str(error)
     else:
         print(f"{identity}: prompt anomaly: resume message queued: {reason}", file=sys.stderr)

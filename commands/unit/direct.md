@@ -191,7 +191,7 @@ Other prompts carry the Three Gods and Type Design Contract under <WritePromptCo
   In the home worktree, create only the branch that <PushCheckpoint/> pushes.
   Never switch to an existing branch.
 - The unit director does not write implementation code unless the user explicitly asks.
-  Exceptions: <FastTrack/>, the Hana limit of <NoWorkerMode/>, and agreed doc-only/trivial post-review fixes.
+  Exceptions: <FastTrack/>, <NoWorkerMode/>, and agreed doc-only/trivial post-review fixes.
 - `single` never commits. Loop and verbose modes create one
   <CheckpointCommit/> and one <ShrinkCommit/> per completed phase, plus the one
   <FinalGateCommit/> that closes verification and the one <AsBuiltCommit/> that
@@ -219,7 +219,8 @@ That self-on mode lasts through the current phase; try a normal assign at the ne
 A broadcast-on mode keeps its longer lifetime if both triggers occur.
 The no-capacity broadcast also stops every Codex worker and ends each of their open passes as canceled.
 A stop report names your stopped workers, your canceled passes, and each worker that is not proved stopped.
-Send no assign while this mode is on. Subagents do the work of the workers, except in the Hana repository.
+Send no assign while this mode is on. Write the code, the tests and the repairs yourself.
+Run at most one subagent at a time, only for a review or a test. In the Hana repository, run none.
 Read `~/.claude/docs/direct/no_worker_mode.md` in full when this mode turns on.
 </NoWorkerMode>
 
@@ -286,6 +287,7 @@ The closed list:
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
   Put reads for different questions in separate commands.
+  Use no form of `git stash`, also not `git stash list`: the permission rules refuse it and the complete command with it.
   Record each auto-mode refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   It opens the root cause case and sends no push: the user gets nothing while work continues.
   If you have no showrunner and a refusal stops work, file the For you question.
