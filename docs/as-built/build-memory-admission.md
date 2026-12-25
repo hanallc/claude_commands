@@ -1463,7 +1463,8 @@ A dev build uses `ceil(base × dev_size_factor + margin_bytes)`.
 The Phase 39 replay uses the original 126-build cohort and the 64 measured builds from the latest three days.
 The cargo-berth increase sets the margin. The measured S2 build sets the factor.
 The S2 history peak of 6.3 GiB gives a promise of 8.03 GiB without truncation.
-Release builds use `release_headroom`, currently 1.314. A build without same-shape history retains the same-profile fallback without headroom.
+Release builds use `release_headroom`, currently 1.314. Release test runs also use it until they have release history
+(see [Test selection and fresh-build evidence](#test-selection-and-fresh-build-evidence)). A build without same-shape history retains the same-profile fallback without headroom.
 The retry after a memory kill stays unchanged.
 
 Each estimate stores its history rule, factors, and failed-peak floor.
@@ -1500,7 +1501,8 @@ Nested registered scopes enter the subtraction once. Process subtraction exclude
 An unavailable reading keeps the full accepted need aside and makes the cap unavailable.
 The service freezes `TestPhaseNeed` and its margin when it writes a nextest reservation need.
 A width update selects history again at the recorded width.
-`test_phase_need` uses the existing history selector through `store.locked_rows`.
+`test_phase_need` reads the history window through `step_estimator.nextest_history`, which keeps release rows apart.
+A release run uses the finished release rows. Without such a row, it uses the normal test-phase need times `release_headroom`.
 The selector uses the ranked test-phase peak from matching repository, scope, package, filters, and width history.
 When the exact filter set has no history, the selector uses the rows of any filter set, unfiltered rows included.
 It applies the same width rule to those rows and holds their highest peak, not less than 1 GiB.
@@ -2178,6 +2180,8 @@ It publishes the hold with the first keep list and records a boot-relative start
 A second scan adds only identities that started before that bound.
 The command merges those identities under the release lock before starting the enforcer.
 If release removes the holder file during discovery, the command ends without restoring the file.
+A drain by a holder that already has a hold on the target, also a clear hold, is a renewal. It does no scan.
+It keeps only the runs that the hold already keeps and each `--keep`, so a run that started during the hold waits for the release.
 Each keep entry has a PID and a start time.
 The enforcer and the admission service use this same keep list for descendants.
 The lineage reader uses process identity files without reading private environments or command lines.
@@ -2402,6 +2406,8 @@ This includes absolute Rust toolchain, cargo bin, and Nix paths under direnv, sy
 Matches include building cargo verbs from the shared set in `hold_applies.py`, nextest, compilers, clippy-driver, cargo-tile-real, and session-owned rust-analyzer.
 They also include Python unittest, pytest, `test_*.py`, basedpyright, and shells that run `test_*.sh`.
 Mac coordination scripts, version probes, cargo lookup verbs, and basedpyright-langserver continue.
+The type check hook (`post-tool-use-basedpyright.py`) does not start basedpyright while a natedev holder file exists.
+It says "not checked: build hold", also to the session that owns the hold.
 
 The sole holder's runs continue.
 Its `--keep <pid>` list and descendants continue after PID and start-time checks.
@@ -2648,6 +2654,7 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   With the live `/tmp/claude` root, it also checks `/dev/shm` (`MEMORY_ROOT`, List 2673), where agents make hand folders with mktemp.
   There it judges only an entry this user owns that is no link and has no `MEMORY_SYSTEM_PREFIXES` name (`lttng-ust-wait-`, `sem.`).
   Such an entry takes the 4-hour rule and the process-use and git checks. The sweep only lists it; removal is by hand.
+  It does not judge `test-runs`, the parent of the `r*` folders of the style tests. The next style test removes the folder of a stopped test.
   It checks legacy `-`-prefixed project folders in each `/tmp/claude-<uid>` folder the user owns.
   It also checks them in each `/session/<name>/unit/tmp/claude-<uid>` folder the user owns, where natedev keeps most session scratch. A session that started before List 5699 keeps its tree in `/session/<name>/claude-<uid>`, which the sweep also reads. A missing or unreadable parent holds none.
   This leaves Claude Code's `bash-edit-diff/` folder in place.
@@ -3102,11 +3109,16 @@ The showrunner of the merge unit gets the one Kill message, with that command. W
 A CI row offers Kill when its step has a `GitHubRun`: the repository, the run id and the run attempt.
 The runners on natedev use a pinned copy that sends no run, and the Mac reader cannot read the run of the user `hana-ci`.
 For such a row, `ci_runs.py` finds the run through the running jobs at GitHub.
+It reads the jobs of each run with the status `in_progress` or `queued`.
+GitHub gives a run the status `queued` while one of its jobs waits for a runner, also when its other jobs run.
 A job owns the row when it runs on the machine and the runner of the row, started at or before the row, and was still running after the row started.
 A Mac row records no runner, so exactly one of our Mac jobs must match.
 The feed asks GitHub only while such a row with no known job is on the page, and at most once in `memory_feed.mac_activity_refresh_seconds`.
 It saves one answer, `ci-runner-jobs.json`, in the feed folder. Each page view and the page server use that answer.
 Without an answer, the row has no Kill.
+`ci.py` finds `gh` and `github-warm-status` in `PATH` first, then in the profile folders, because the `PATH` of the feed service has neither.
+When a read fails, the feed writes one line with the cause to stderr. A missing program and a cold sign-in have different texts.
+The feed writes the line again only when the cause changes, or for the first fault after a good read.
 At confirmation the server reads that attempt at GitHub.
 Exactly one running job must have the runner and the machine of the row, and a start at or before the start of the row.
 The server then runs `gh run cancel`, which cancels each job of the run.
@@ -4017,6 +4029,23 @@ The repository fallback ranks each step separately and uses indexed peaks when t
 The workspace fallback uses `FILTERED_FLOOR` when its estimate is below 1 GiB or it has no estimate.
 A full-suite estimate does not cap this compile estimate.
 The recorded package, filters, and scope take priority over values recovered from argv.
+
+A test row in `anon_peaks.jsonl` stores the Cargo build profile of its command in `cargo_profile`.
+The row has no such field when the command does not prove a profile.
+`test_cargo_profile` reads the profile from the arguments before `--`.
+For nextest, `--cargo-profile`, `--release`, and `-r` select it. The nextest `--profile` and `-P` do not.
+For `cargo test`, `--profile`, `--release`, and `-r` select it.
+A command without these flags, or with the `test` profile, has the profile `dev`.
+A row without the field takes its profile from the indexed arguments. A row without that proof stays in the normal history.
+A release test run reads only the rows of finished release runs. All other test runs read only the rows without the release profile.
+A finished run has status 0 or 100. Status 100 means that nextest ran the tests and a test failed.
+A release run with another status, or without a status, counts in no history: `in_test_history`.
+This includes status 101 of `cargo test`, which can be a compile error.
+This applies to exact-filter, package, full-scope, fresh, indexed, workspace, and test-phase history.
+Without a finished release row, a release test run uses the normal need times `release_headroom`.
+A finished release row of the workspace can raise that first need for a filtered nextest run, but it cannot lower it.
+Release rows of other repositories do not supply or cap the need of a release run.
+Compile rows do not change.
 
 `is_fresh_test` reads the last completed nextest step for the same worktree, package, and scope.
 That step must have the same `test_build_key` and either status 0 or a positive test count.

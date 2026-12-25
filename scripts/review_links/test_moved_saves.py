@@ -5,12 +5,14 @@ import base64
 import io
 import json
 import os
+import shutil
+import subprocess
 import threading
 import zlib
 from collections import Counter
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -21,12 +23,13 @@ from urllib.parse import urlencode
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message import session_send
 from scripts.production import change_move, change_review, item_changes, record_store
 from scripts.production.change_review_test_support import pictured_changes
 from scripts.production import producer_map
 from scripts.production import family_move, investigation, list_records, list_settings, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
-from scripts.production.list_exchange import ConversationAction, Nate
+from scripts.production.list_exchange import ConversationAction, Message, Nate
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
@@ -1720,6 +1723,12 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual(code, 1 if errors.getvalue() else 0)
         return errors.getvalue()
 
+    def answer_output(self, member: staff.StaffRow, identity: str, question: str, words: str) -> str:
+        """Save an answer as this member, and return the output of the command."""
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.answer_as(member, identity, question, words), "")
+        return output.getvalue()
+
     def test_a_notice_of_a_moved_question_has_the_words_of_the_item(self) -> None:
         saved, identity, keeper = self.moved_submission("Which width should the page use?")
         text = saved.path.read_text(encoding="utf-8")
@@ -1761,11 +1770,11 @@ class MovedSaveTests(ReviewLinksServerFixture):
         with self.assertRaisesRegex(Exception, "no longer accepts this reply"):
             _ = review_submissions.answer(saved.key, "Use the wide one.", saved.reply_token)
 
-    def test_a_waiting_new_item_question_gets_both_orders_and_the_late_mark(self) -> None:
+    def test_a_waiting_new_item_question_goes_along_its_route_and_shows_late(self) -> None:
         """List 5816: the first message to the producer was lost, and no reminder found the question for three days."""
         words = "Why does the page show unknown?"
         saved, identity, keeper = self.runner_question(words)
-        runner, producer, _ = self.question_agents(saved)
+        runner, producer, last = self.question_agents(saved)
         store, members = list_records.item_store(keeper), staff.snapshot()
         item = list_records.load(keeper, identity)
         waiting, = the_list.waiting_native_questions(item)
@@ -1806,9 +1815,15 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 remind(30)
             self.assertEqual(len(sent), 1)
             remind(30)
-            remind(300)
             self.assertEqual([recipient for recipient, _ in sent], [runner.id, producer.id])
             self.assertIn(f"it still has no answer from {runner.name}.", sent[1][1])
+            self.assertTrue(shown_late())
+            remind(39)
+            self.assertEqual(len(sent), 2)
+            remind(40)
+            remind(300)
+            self.assertEqual([recipient for recipient, _ in sent], [runner.id, producer.id, last.id])
+            self.assertIn(f"it still has no answer from {producer.name}.", sent[2][1])
             self.assertTrue(shown_late())
             # A row saved before the version that names the waiting questions is made again.
             entry, = store.folder().parent.glob(f".*-projection/{identity}.json.z")
@@ -1822,91 +1837,452 @@ class MovedSaveTests(ReviewLinksServerFixture):
             for receipt in (store.folder() / ".question-reminders").iterdir():
                 receipt.unlink()
             remind(600)
-            self.assertEqual(len(sent), 2)
+            self.assertEqual(len(sent), 3)
+
+    def question_job(self, saved: review_submissions.SavedSubmission, identity: str, keeper: staff.StaffId,
+                     stopped: set[staff.StaffId], sent: list[tuple[staff.StaffId, str]]
+                     ) -> Callable[[int], list[staff.StaffId]]:
+        """Return the reminder job at a number of minutes after the question. It gives the receivers of its orders."""
+        waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
+        asked = datetime.fromisoformat(waiting.question.asked_at)
+
+        def is_stopped(member: staff.StaffRow) -> bool:
+            return member.id in stopped
+
+        def run(minutes: int) -> list[staff.StaffId]:
+            sent.clear()
+            with (patch.object(the_list, "now", return_value=asked + timedelta(minutes=minutes)),
+                  patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+                  patch.object(the_list, "_session_stopped", side_effect=is_stopped),
+                  patch.object(the_list, "_send_assignment_notice", side_effect=self.record_order(saved, identity, sent))):
+                the_list.remind_unanswered_questions(list_records.item_store(keeper), staff.snapshot())
+            return [recipient for recipient, _ in sent]
+        return run
+
+    def question_is_late(self, identity: str, keeper: staff.StaffId) -> bool:
+        return the_list.question_late(list_records.load(keeper, identity), keeper)
 
     def test_a_question_goes_on_when_its_agent_is_not_available(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, last = self.question_agents(saved)
+        stopped: set[staff.StaffId] = set()
+        sent: list[tuple[staff.StaffId, str]] = []
+        receivers = self.question_job(saved, identity, keeper, stopped, sent)
+        # An account move stops a session for a short time. The question stays with its agent.
+        stopped.add(runner.id)
+        self.assertEqual(receivers(1), [])
+        stopped.clear()
+        self.assertEqual(receivers(2), [])
+        stopped.add(runner.id)
+        self.assertEqual(receivers(3), [])
+        self.assertEqual(receivers(4), [producer.id])
+        self.assertIn(f"{runner.name} is not available.", sent[0][1])
+        # The question does not go back.
+        stopped.clear()
+        self.assertEqual(receivers(5), [])
+        stopped.add(producer.id)
+        self.assertEqual(receivers(6), [])
+        self.assertEqual(receivers(7), [last.id])
+        self.assertIn(f"{producer.name} is not available.", sent[0][1])
+        # The question is Late when the wait of the last agent ends.
+        stopped.clear()
+        self.assertEqual(receivers(16), [])
+        self.assertFalse(self.question_is_late(identity, keeper))
+        self.assertEqual(receivers(17), [])
+        self.assertTrue(self.question_is_late(identity, keeper))
+        self.assertEqual(receivers(300), [])
+
+    def test_a_question_goes_to_each_agent_one_time(self) -> None:
         saved, identity, keeper = self.runner_question("Why does the page show unknown?")
         runner, producer, last = self.question_agents(saved)
         store, members = list_records.item_store(keeper), staff.snapshot()
         waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
         asked = datetime.fromisoformat(waiting.question.asked_at)
-        sent: list[tuple[staff.StaffId, str]] = []
-        stopped: set[staff.StaffId] = set()
-
-        def is_stopped(member: staff.StaffRow) -> bool:
-            return member.id in stopped
-
-        def receivers(minutes: int) -> list[staff.StaffId]:
-            sent.clear()
-            with patch.object(the_list, "now", return_value=asked + timedelta(minutes=minutes)):
-                the_list.remind_unanswered_questions(store, members)
-            return [recipient for recipient, _ in sent]
-
-        with (patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
-              patch.object(the_list, "_session_stopped", side_effect=is_stopped),
-              patch.object(the_list, "_send_assignment_notice", side_effect=self.record_order(saved, identity, sent))):
-            # An account move stops a session for a short time. The question stays with its agent.
-            stopped.add(runner.id)
-            self.assertEqual(receivers(1), [])
-            stopped.clear()
-            self.assertEqual(receivers(2), [])
-            stopped.add(runner.id)
-            self.assertEqual(receivers(3), [])
-            self.assertEqual(receivers(4), [producer.id])
-            self.assertIn(f"{runner.name} is not available.", sent[0][1])
-            # The waits start again at the new agent. The question does not go back.
-            stopped.clear()
-            self.assertEqual(receivers(13), [])
-            self.assertEqual(receivers(14), [producer.id])
-            stopped.add(producer.id)
-            self.assertEqual(receivers(15), [])
-            self.assertEqual(receivers(16), [last.id])
-            self.assertIn(f"{producer.name} is not available.", sent[0][1])
-
-    def test_a_new_agent_gets_its_full_waits_after_the_orders_of_the_last_agent(self) -> None:
-        """The orders of the last agent do not count for the next agent. The question stays Late."""
-        for both_orders in (False, True):
-            with self.subTest(both_orders=both_orders):
-                saved, identity, keeper = self.runner_question("Why does the page show unknown?")
-                runner, producer, last = self.question_agents(saved)
-                store, members = list_records.item_store(keeper), staff.snapshot()
-                waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
-                asked = datetime.fromisoformat(waiting.question.asked_at)
-                sent: list[tuple[staff.StaffId, str]] = []
+        never = 100
+        cases = (
+            ("no answer", never, never, never, [(10, runner.id), (20, producer.id), (30, last.id)], 20),
+            ("the asked agent stops before its producer has the question", 12, never, never,
+             [(10, runner.id), (13, producer.id), (23, last.id)], 23),
+            ("the asked agent stops after its producer has the question", 22, never, never,
+             [(10, runner.id), (20, producer.id), (30, last.id)], 20),
+            ("the run of the send cannot save its file", never, 20, never,
+             [(10, runner.id), (20, producer.id), (31, last.id)], 21),
+            ("the send fails", never, never, 20, [(10, runner.id), (21, producer.id), (31, last.id)], 20),
+        )
+        for name, stop_at, save_fails_at, send_fails_at, expected, late_at in cases:
+            with self.subTest(name=name):
+                shutil.rmtree(store.folder() / ".question-reminders", ignore_errors=True)
                 accepted: list[tuple[int, staff.StaffId]] = []
+                late: list[int] = []
                 keys: set[str] = set()
-                stop_at = 22 if both_orders else 12
-                stopped: set[staff.StaffId] = set()
+                for minute in range(1, 61):
 
-                def is_stopped(member: staff.StaffRow) -> bool:
-                    return member.id in stopped
+                    def is_stopped(member: staff.StaffRow, *, stopped: bool = minute >= stop_at) -> bool:
+                        return stopped and member.id == runner.id
 
-                def send(recipient: staff.StaffRow, _text: str, *, urgent: bool, once_key: str) -> None:
-                    """Drop a repeat, as the message sender does."""
-                    self.assertTrue(urgent)
-                    if once_key not in keys:
-                        keys.add(once_key)
-                        sent.append((recipient.id, once_key))
+                    def send(recipient: staff.StaffRow, _text: str, *, urgent: bool, once_key: str, minute: int = minute,
+                             fails: bool = minute == send_fails_at, keys: set[str] = keys,
+                             accepted: list[tuple[int, staff.StaffId]] = accepted) -> None:
+                        """Drop a repeat, as the message sender does."""
+                        self.assertTrue(urgent)
+                        if fails:
+                            raise list_records.ListError("The send failed.")
+                        if once_key not in keys:
+                            keys.add(once_key)
+                            accepted.append((minute, recipient.id))
 
-                def late() -> bool:
-                    return the_list.question_late(list_records.load(keeper, identity), keeper)
+                    # This run saves nothing, so the next run sends the order again.
+                    fault = (patch.object(the_list, "write_text_atomic", side_effect=OSError("The save failed."))
+                             if minute == save_fails_at else nullcontext())
+                    with (fault, redirect_stderr(io.StringIO()),
+                          patch.object(the_list, "now", return_value=asked + timedelta(minutes=minute)),
+                          patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+                          patch.object(the_list, "_session_stopped", side_effect=is_stopped),
+                          patch.object(the_list, "_send_assignment_notice", side_effect=send)):
+                        the_list.remind_unanswered_questions(store, members)
+                    if self.question_is_late(identity, keeper):
+                        late.append(minute)
+                self.assertEqual(accepted, expected)
+                self.assertEqual(late, list(range(late_at, 61)))
 
-                with (patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
-                      patch.object(the_list, "_send_assignment_notice", side_effect=send)):
-                    for minute in range(1, 61):
-                        if minute >= stop_at:
-                            stopped.add(runner.id)
-                        sent.clear()
-                        with (patch.object(the_list, "now", return_value=asked + timedelta(minutes=minute)),
-                              patch.object(the_list, "_session_stopped", side_effect=is_stopped)):
-                            the_list.remind_unanswered_questions(store, members)
-                        accepted.extend((minute, recipient) for recipient, _ in sent)
-                        if both_orders and minute >= 20:
-                            self.assertTrue(late())
-                moved = stop_at + 1
-                before = [(10, runner.id), (20, producer.id)] if both_orders else [(10, runner.id)]
-                self.assertEqual(accepted, [*before, (moved, producer.id), (moved + 10, producer.id), (moved + 20, last.id)])
-                self.assertTrue(late())
+    def test_a_question_goes_on_when_its_order_is_not_delivered(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, last = self.question_agents(saved)
+        store, members = list_records.item_store(keeper), staff.snapshot()
+        waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
+        asked = datetime.fromisoformat(waiting.question.asked_at)
+
+        def tries(agent: staff.StaffRow, first: int, last_try: int) -> list[tuple[int, str]]:
+            return [(minute, agent.id) for minute in range(first, last_try + 1)]
+
+        failed, pending = (3, "FAILED: no route\n"), (5, "PENDING: no proof\n")
+        # The last agent has no next agent, so its order is tried again until its delivery.
+        never = [*tries(runner, 10, 19), *tries(producer, 20, 29), *tries(last, 30, 45)]
+        cases: tuple[tuple[str, tuple[int, str], dict[str, int], list[tuple[int, str]], int], ...] = (
+            ("each send fails", failed, {}, never, 20),
+            ("each send is pending", pending, {}, never, 20),
+            ("a later try delivers the order", pending, {producer.id: 25, last.id: 37},
+             [*tries(runner, 10, 19), *tries(producer, 20, 25), *tries(last, 35, 37)], 20),
+            ("a later try delivers the order to the asked agent", pending, {runner.id: 15},
+             [*tries(runner, 10, 15), *tries(producer, 25, 34), *tries(last, 35, 45)], 25),
+        )
+        for name, (code, output), delivered_at, expected, late_at in cases:
+            with self.subTest(name=name):
+                shutil.rmtree(store.folder() / ".question-reminders", ignore_errors=True)
+                sent: list[tuple[int, str]] = []
+                texts: dict[str, set[str]] = {}
+                late: list[int] = []
+                for minute in range(1, 46):
+
+                    def send(text: str, *arguments: str, urgent: bool, timeout: float | None = None, minute: int = minute,
+                             code: int = code, output: str = output, delivered_at: dict[str, int] = delivered_at,
+                             sent: list[tuple[int, str]] = sent, texts: dict[str, set[str]] = texts
+                             ) -> subprocess.CompletedProcess[str]:
+                        del timeout
+                        self.assertTrue(urgent)
+                        recipient = arguments[arguments.index("--to") + 1]
+                        sent.append((minute, recipient))
+                        texts.setdefault(recipient, set()).add(text)
+                        if minute >= delivered_at.get(recipient, 100):
+                            return subprocess.CompletedProcess([], 0, "SENT: delivered\n", "")
+                        return subprocess.CompletedProcess([], code, output, "")
+
+                    with (redirect_stderr(io.StringIO()),
+                          patch.object(the_list, "now", return_value=asked + timedelta(minutes=minute)),
+                          patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+                          patch.object(the_list, "_session_stopped", return_value=False),
+                          patch.object(session_send, "send_words", side_effect=send)):
+                        the_list.remind_unanswered_questions(store, members)
+                    if self.question_is_late(identity, keeper):
+                        late.append(minute)
+                self.assertEqual(sent, expected)
+                self.assertEqual(late, list(range(late_at, 46)))
+                # Each try of an order has the same words.
+                for agent, reason in ((runner, "it has no answer"), (producer, f"it still has no answer from {runner.name}"),
+                                      (last, f"it still has no answer from {producer.name}")):
+                    text, = texts[agent.id]
+                    self.assertIn(f"and {reason}. Answer it now.", text)
+
+    def test_the_last_agent_gets_one_order_when_nate_asked_it(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, _, _ = self.question_agents(saved)
+        sent: list[tuple[staff.StaffId, str]] = []
+        receivers = self.question_job(saved, identity, keeper, set(), sent)
+        with patch.object(the_list, "question_route", return_value=(runner,)):
+            self.assertEqual(receivers(9), [])
+            self.assertEqual(receivers(10), [runner.id])
+            self.assertIn("and it has no answer.", sent[0][1])
+            self.assertEqual(receivers(19), [])
+            self.assertFalse(self.question_is_late(identity, keeper))
+            for minutes in (20, 30, 300):
+                self.assertEqual(receivers(minutes), [])
+                self.assertTrue(self.question_is_late(identity, keeper))
+
+    def test_a_question_never_goes_back_when_the_route_changes(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, last = self.question_agents(saved)
+        other = fixture_member("producer", name="other-last-producer")
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        self.assertEqual((receivers(10), receivers(20)), ([runner.id], [producer.id]))
+        members = staff.snapshot()
+        exited = staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request")
+        without_producer = replace(members, rows=tuple(
+            replace(row, exited=exited) if row.id == producer.id else row for row in members.rows))
+        with patch.object(staff, "snapshot", return_value=without_producer):
+            self.assertEqual((receivers(21), receivers(22)), ([last.id], []))
+        # The producer is at work again. The duty moves to a new holder, then back.
+        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, other.id)
+        self.assertEqual((receivers(23), receivers(24)), ([other.id], []))
+        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, last.id)
+        self.assertEqual((receivers(25), receivers(300)), ([], []))
+
+    def test_an_agent_that_had_the_question_can_answer_after_the_duty_moves(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, last = self.question_agents(saved)
+        other = fixture_member("producer", name="other-last-producer")
+        outsider = fixture_member("producer", name="page-outsider")
+        sent: list[tuple[staff.StaffId, str]] = []
+        receivers = self.question_job(saved, identity, keeper, set(), sent)
+        self.assertEqual((receivers(10), receivers(20), receivers(30)), ([runner.id], [producer.id], [last.id]))
+        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, other.id)
+        self.assertEqual(receivers(31), [other.id])
+        self.assertIn(f"{last.name} is no longer its agent.", sent[0][1])
+        self.assertIn(f"Only {runner.name} or {producer.name} or {other.name} or {last.name} can answer this question.",
+                      self.answer_as(outsider, identity, saved.id, "It was lost."))
+        self.assertEqual(self.answer_as(last, identity, saved.id, "It was hidden."), "")
+        native, = the_list.native_questions(list_records.load(keeper, identity))
+        assert native.reply is not None
+        self.assertEqual((native.reply.sender, native.reply.words), (last.id, "It was hidden."))
+
+    def test_an_order_goes_out_when_its_files_cannot_be_written(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, _ = self.question_agents(saved)
+        waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
+        asked = datetime.fromisoformat(waiting.question.asked_at)
+        stopped: set[staff.StaffId] = set()
+        receivers = self.question_job(saved, identity, keeper, stopped, [])
+        folder = list_records.folder(keeper) / ".question-reminders"
+        with (patch.object(the_list, "write_text_atomic", side_effect=OSError("No space left on device")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(receivers(10), [runner.id])
+            # The first check of a stopped session cannot save its file.
+            stopped.add(runner.id)
+            self.assertEqual(receivers(11), [runner.id])
+            # The record from an old receipt cannot be saved.
+            folder.mkdir(exist_ok=True)
+            _ = (folder / f"{identity}-{saved.id}-owner").write_text((asked + timedelta(minutes=10)).isoformat())
+            self.assertEqual(receivers(20), [producer.id])
+        for name in ("route", f"stopped-{runner.id}"):
+            self.assertIn(f"the_list: {identity}-{saved.id}-{name}: question reminder: No space left", errors.getvalue())
+
+    def test_the_next_run_sends_the_order_when_the_job_stops_before_the_send(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, last = self.question_agents(saved)
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        for minutes, agent in ((10, runner), (21, producer), (32, last)):
+            with self.subTest(agent=agent.name):
+                # The job makes the text after the first save and before the send.
+                with (patch.object(the_list, "_question_order_text", side_effect=KeyboardInterrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    _ = receivers(minutes)
+                route = list_records.folder(keeper) / ".question-reminders" / f"{identity}-{saved.id}-route"
+                self.assertIn(agent.id, route.read_text())
+                self.assertEqual(receivers(minutes + 1), [agent.id])
+                self.assertEqual(receivers(minutes + 2), [])
+
+    def test_a_bad_route_file_never_stops_its_question(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, last = self.question_agents(saved)
+        waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        folder = list_records.folder(keeper) / ".question-reminders"
+        future = (datetime.fromisoformat(waiting.question.asked_at) + timedelta(days=1)).isoformat()
+        for content in (b"", b"yesterday waiting agent", f"{waiting.question.asked_at} waiting".encode(), b"\xff late agent",
+                        f"{future} waiting {runner.id}".encode(), f"9999-12-31T23:59:59+00:00 waiting {runner.id}".encode()):
+            with self.subTest(content=content):
+                shutil.rmtree(folder, ignore_errors=True)
+                folder.mkdir()
+                _ = (folder / f"{identity}-{saved.id}-route").write_bytes(content)
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(receivers(10), [runner.id])
+                self.assertIn(f"the_list: {identity}: question reminder:", errors.getvalue())
+                self.assertFalse(self.question_is_late(identity, keeper))
+                self.assertEqual(receivers(20), [producer.id])
+                self.assertTrue(self.question_is_late(identity, keeper))
+                self.assertEqual((receivers(30), receivers(300)), ([last.id], []))
+
+    def test_a_damaged_conversation_stops_only_the_orders_of_its_item(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        recipient = case.ready_submission_recipient().id
+        for words in ("Which width?", "Which height?"):
+            _ = review_submissions.submit(replace(
+                case.submission_request(new_item_dialog.SubmissionKind.QUESTION, recipient), words=words,
+                page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED))
+        bad, good = sorted((item.id for item in the_list.records(row.keeper) if item.id != row.item.id),
+                           key=lambda identity: int(identity[1:]))
+        ask = the_list.save_message(row.keeper, bad, sender=Nate.USER, action=ConversationAction.ASK,
+                                    words="Which depth?", request="depth", recipient=row.keeper)
+        assert ask is not None and isinstance(ask.message.time, datetime)
+        # With this route, the job also reads each conversation for a question on a change.
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.CHANGES: Route.MOVED})
+        store = list_records.item_store(row.keeper)
+        fields, body = store.read(bad)
+        thread = cast(dict[str, object], json.loads(fields["conversation"]))
+        *earlier, newest = cast(list[dict[str, object]], thread["messages"])
+
+        def without(row: dict[str, object], key: str) -> dict[str, object]:
+            return {name: value for name, value in row.items() if name != key}
+
+        def with_newest(message: dict[str, object]) -> dict[str, object]:
+            return {**thread, "messages": [*earlier, message]}
+
+        damaged: tuple[tuple[str, dict[str, object]], ...] = (
+            *((f"no {key}", without(thread, key)) for key in ("version", "first")),
+            *((f"no message {key}", with_newest(without(newest, key))) for key in ("id", "intent", "recorded_sender")),
+            ("wrong messages", {**thread, "messages": {"local_question": "Q1", "source_slot": ""}}),
+            ("wrong words", with_newest({**newest, "words": 5})),
+        )
+        for name, conversation in damaged:
+            with self.subTest(name=name):
+                shutil.rmtree(store.folder() / ".question-reminders", ignore_errors=True)
+                store.write(bad, {**fields, "conversation": json.dumps(conversation)}, body)
+                with (patch.object(the_list, "now", return_value=ask.message.time + timedelta(minutes=10)),
+                      patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+                      patch.object(the_list, "_session_stopped", return_value=False),
+                      patch.object(the_list, "_send_assignment_notice") as send,
+                      redirect_stderr(io.StringIO()) as errors):
+                    the_list.remind_unanswered_questions(store, staff.snapshot())
+                send.assert_called_once()
+                self.assertIn(f":{good}-", cast(str, send.call_args.kwargs["once_key"]))
+                # The List questions, the New item questions and the changes each report the item, and go on.
+                self.assertEqual(errors.getvalue().count(f"the_list: {bad}: question reminder:"), 3)
+
+    def test_a_receipt_for_each_order_stops_a_second_order(self) -> None:
+        """Receipts with one file for each order can be on disk. Only the next-agent receipt names its agent."""
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, last = self.question_agents(saved)
+        waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
+        asked = datetime.fromisoformat(waiting.question.asked_at)
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        folder = list_records.folder(keeper) / ".question-reminders"
+        cases: tuple[tuple[str, dict[str, tuple[int, str]], dict[int, list[staff.StaffId]], int], ...] = (
+            ("the asked agent has its order", {"owner": (10, "")}, {11: [], 20: [producer.id], 30: [last.id], 300: []}, 20),
+            ("the producer has its order", {"owner": (10, ""), "producer": (20, "")}, {21: [], 30: [last.id], 300: []}, 21),
+            ("the producer has the question", {"next-agent": (5, f" {producer.id}"), "owner": (15, "")},
+             {16: [], 25: [last.id], 300: []}, 25),
+            ("the producer has the question and the last agent has its order",
+             {"next-agent": (5, f" {producer.id}"), "owner": (15, ""), "producer": (25, "")}, {26: [], 300: []}, 26),
+            ("the last agent has the question", {"next-agent": (5, f" {last.id}")}, {6: [], 15: [], 300: []}, 15),
+        )
+        for name, receipts, expected, late_at in cases:
+            with self.subTest(name=name):
+                shutil.rmtree(folder, ignore_errors=True)
+                folder.mkdir()
+                for order, (minutes, agent) in receipts.items():
+                    _ = (folder / f"{identity}-{saved.id}-{order}").write_text(
+                        f"{(asked + timedelta(minutes=minutes)).isoformat()}{agent}\n")
+                for minutes, agents in expected.items():
+                    self.assertEqual(receivers(minutes), agents, minutes)
+                    self.assertEqual(self.question_is_late(identity, keeper), minutes >= late_at, minutes)
+                self.assertNotIn(runner.id, [agent for agents in expected.values() for agent in agents])
+
+    def test_a_list_question_gets_one_order_only_while_it_waits(self) -> None:
+        """The conversation holds the question. The questions field can hold it also."""
+        _, identity, keeper = self.moved_submission("Which width should the page use?")
+        store = list_records.item_store(keeper)
+        ask = the_list.save_message(keeper, identity, sender=Nate.USER, action=ConversationAction.ASK,
+                                    words="Which height?", request="height", recipient=keeper)
+        assert ask is not None and isinstance(ask.message.time, datetime)
+        moment = ask.message.time + timedelta(days=1)
+        asked = list_records.load(keeper, identity)
+        thread = asked.conversation
+        assert thread is not None
+        # The questions field keeps a question whose message has no request.
+        both = replace(thread, messages=tuple(replace(message, request="") if message.id == ask.message.id else message
+                                              for message in thread.messages))
+        reply = Message("message/reply", keeper, "The low one.", moment, ask.message.id, "reply", ConversationAction.REPLY)
+        one = [(identity, "Which height?", the_list.QuestionReminder.OWNER)]
+
+        def orders(headers: dict[str, dict[str, str]]) -> list[tuple[str, str, the_list.QuestionReminder]]:
+            return [(item.id, question.words, reminder)
+                    for item, question, reminder in the_list.due_question_reminders(store, moment, headers)]
+
+        for in_field, waiting in ((False, thread), (True, both)):
+            for name, item, expected in (
+                    ("waits", replace(asked, conversation=waiting), one),
+                    ("answered", replace(asked, conversation=waiting.append(reply)), []),
+                    ("withdrawn", replace(asked, conversation=replace(
+                        waiting, cancelled=waiting.cancelled | {ask.message.id})), []),
+                    ("parked", replace(asked, conversation=waiting, parked_until=moment + timedelta(days=1)), [])):
+                with self.subTest(name=name, in_field=in_field):
+                    with store.locked():
+                        the_list.save_item(store, item)
+                    headers = the_list.question_headers(store)
+                    self.assertEqual("null" in headers[identity].get("questions", ""), in_field)
+                    self.assertEqual(orders(headers), expected)
+                    headers[identity]["state"] = list_records.ItemState.CLOSED
+                    self.assertEqual(orders(headers), [])
+
+    def check_two_questions_with_one_id(self, *, list_answer_first: bool) -> None:
+        """Ask a List question that gets the ID of the New item question on the same item, and answer both."""
+        _, identity, keeper = self.moved_submission("Which width should the page use?")
+        native, = the_list.waiting_native_questions(list_records.load(keeper, identity))
+        question_id = native.question.question_id
+        self.assertRegex(question_id, r"^Q[1-9][0-9]*$")
+        number = int(question_id[1:])
+        reserved = (f"Q{number - 1}",) if number > 1 else ()
+        ask = the_list.save_message(keeper, identity, sender=Nate.USER, action=ConversationAction.ASK,
+                                    words="Which height?", request="height", recipient=keeper,
+                                    reserved_questions=reserved)
+        assert ask is not None and isinstance(ask.message.time, datetime)
+        self.assertEqual(ask.message.local_question, question_id)
+        keys: list[str] = []
+        texts: list[str] = []
+
+        def record(_recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
+            self.assertTrue(urgent)
+            keys.append(once_key.split(":")[1])
+            texts.append(text)
+
+        with (patch.object(the_list, "now", return_value=ask.message.time + timedelta(minutes=10)),
+              patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+              patch.object(the_list, "_session_stopped", return_value=False),
+              patch.object(the_list, "_send_assignment_notice", side_effect=record)):
+            for _ in range(2):
+                the_list.remind_unanswered_questions(list_records.item_store(keeper), staff.snapshot())
+        self.assertEqual(keys, [f"{identity}-{question_id}-owner", f"{identity}-{question_id}-route"])
+        self.assertTrue(texts[0].endswith("nate's question: Which height?"))
+        agent = staff.snapshot().by_id(keeper)
+        assert agent is not None
+        for_new_item = f'answered {identity}: the question from New item, "Which width should the page use?"'
+        if list_answer_first:
+            _ = the_list.save_message(keeper, identity, sender=keeper, action=ConversationAction.REPLY,
+                                      words="The low one.", request=f"reply/{question_id}", reply_to=ask.message.id)
+            self.assertEqual(self.answer_output(agent, identity, question_id, "The wide one."), f"{for_new_item}\n")
+        else:
+            for _ in range(2):
+                self.assertEqual(self.answer_output(agent, identity, question_id, "The wide one."),
+                                 f"{for_new_item}. A List question with the ID {question_id} is still open. "
+                                 + "Answer it with the same command and other words.\n")
+                question, = list_records.load(keeper, identity).questions
+                self.assertIsNone(question.answer)
+            for _ in range(2):
+                self.assertEqual(self.answer_output(agent, identity, question_id, "The low one."),
+                                 f'answered {identity}: the List question, "Which height?"\n')
+        item = list_records.load(keeper, identity)
+        native, = the_list.native_questions(item)
+        assert native.reply is not None
+        self.assertEqual(native.reply.words, "The wide one.")
+        question, = item.questions
+        assert question.answer is not None
+        self.assertEqual(question.answer.text, "The low one.")
+
+    def test_an_answer_goes_to_the_new_item_question_then_to_the_list_question_with_the_same_id(self) -> None:
+        self.check_two_questions_with_one_id(list_answer_first=False)
+
+    def test_an_answer_goes_to_the_open_new_item_question_after_the_list_question_has_its_answer(self) -> None:
+        self.check_two_questions_with_one_id(list_answer_first=True)
 
     def test_each_agent_on_the_route_can_answer_and_the_first_answer_stays(self) -> None:
         saved, identity, keeper = self.runner_question("Why does the page show unknown?")

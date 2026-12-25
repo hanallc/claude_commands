@@ -147,6 +147,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "The check-gate child and its fast-track parent share this exit status for the time limit.",
     ),
     InternalLiteral(
+        "scripts/lib/code_pin.py", "NEW_START_LIMIT",
+        "Bound the new starts of one command. The module loads before the config reader.",
+    ),
+    InternalLiteral(
         "scripts/agents/pane_record.py", "ANCESTOR_LIMIT",
         "Bound the process walk that identifies a pane.",
     ),

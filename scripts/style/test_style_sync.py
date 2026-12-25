@@ -218,6 +218,8 @@ class StyleSyncTests(unittest.TestCase):
             "patterns.legacy-unique={purpose}{suffix}\n"
             + f"roots.build={self.root / 'build'}\nroots.build.natedev={self.root / 'build'}\n"
             + f"roots.workspace={self.root / 'worktrees'}\n")
+        # A child process reads this file. The installed reader and ticket library use protocol number 1.
+        _ = write_config_fixture(Path(environment["CONF_DIR"]) / "style_reader.conf", "protocol=1\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment,
             "HOME": str(self.root / "gate-home"),
@@ -1716,7 +1718,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         checkout = Path(__file__).resolve().parents[2]
         stopped = REAL_RUN([sys.executable, "-c", command, str(self.repo), str(directory)], cwd=checkout,
                            capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
+        self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
         stage, = (folder for folder in directory.glob(".removing-*") if folder.is_dir())
         with (mock.patch.object(style_sync, "_remove_lint_registration", side_effect=Refusal("Git cleanup failed")),
               redirect_stdout(io.StringIO()) as report):

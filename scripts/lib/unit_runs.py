@@ -43,6 +43,8 @@ HEARTBEAT = "heartbeat.log"
 LIVE_HEARTBEAT_SECS = 600
 # Names the run's history, whose first line is the `run_started` event `start-run` writes.
 STATE_FILE = "progress_history_state.json"
+# A unit that has no run level keeps the state of each ended run here, with the run id as its name.
+ENDED_RUNS_DIR = "ended_runs"
 OWNER_FIELD = "owner_staff_id"
 PRIVATE_HELPER_SLOT = "private_helper_slot"
 # Every run's durable history: runs/, review_turns/, archives. The former name is read until
@@ -235,15 +237,26 @@ def session_unit_folders(override: str | Path | None = None, *, strict: bool = F
 
 
 def named_runs(run_id: str, override: str | Path | None = None) -> tuple[Path, ...]:
-    """The folders that can hold this run: one path in each run root and each unit folder that saved the id."""
+    """The folders that can hold this run: one path in each run root and each unit folder that has a record of it."""
     return (*(root / run_id for root in run_roots(override)),
-            *(folder for folder in unit_folders(override) if _saved_run_id(folder) == run_id))
+            *(folder for folder in unit_folders(override)
+              if _saved_run_id(folder) == run_id or _ended_record(folder, run_id).is_file()))
+
+
+def run_record(folder: Path, run_id: str) -> Path:
+    """The state file of this run in its folder. A unit folder can hold the state of a later run beside it."""
+    ended = _ended_record(folder, run_id)
+    return ended if ended.is_file() else folder / STATE_FILE
+
+
+def _ended_record(folder: Path, run_id: str) -> Path:
+    return folder / ENDED_RUNS_DIR / f"{run_id}.json"
 
 
 def present_runs(saved: Path, run_id: str) -> tuple[Path, ...]:
     """The folders that hold the record of this run now. The history keeps the folder from before a unit move."""
     folders = (saved, *(named_runs(run_id) if run_id else ()))
-    return tuple(dict.fromkeys(folder for folder in folders if (folder / STATE_FILE).is_file()))
+    return tuple(dict.fromkeys(folder for folder in folders if run_record(folder, run_id).is_file()))
 
 
 def _saved_run_id(folder: Path) -> object:
