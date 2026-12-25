@@ -35,6 +35,7 @@ nateroids
 nate_style
 obsidian_knife
 rust-template
+studio
 tool-based-ui-demo
 tool-based-ui-frame-time
 tool-based-ui-frame-time-benchmark
