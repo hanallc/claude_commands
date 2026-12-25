@@ -682,6 +682,8 @@ class TheListTests(unittest.TestCase):
                 if change == "title":
                     _ = path.write_text(path.read_text().replace("Old title", "New title"))
                 expected = "New title" if change == "title" else item.title
+                # A page shows an unchanged row from version 14 on, and the repair reads its record later.
+                early = version < 14 or change == "title"
                 with patch.object(the_list, "read_item", wraps=list_records.read_item) as decode:
                     for scan in (the_list.list_projections(), the_list.list_projections()):
                         row, = (row for row in scan.rows if row.number == item.number)
@@ -697,8 +699,8 @@ class TheListTests(unittest.TestCase):
                             later, = row.studio.display.later_reports
                             self.assertEqual(later.evidence_key, "runner/C13")
                         self.assertEqual(list_records.held_change_keys(row.studio.display), list_records.held_change_keys(item))
-                        self.assertEqual(scan.unindexed, bool(decodes))
-                    self.assertEqual(decode.call_count, decodes)
+                        self.assertEqual(scan.unindexed, early and bool(decodes))
+                    self.assertEqual(decode.call_count, decodes if early else 0)
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
@@ -830,7 +832,7 @@ class TheListTests(unittest.TestCase):
         entry = the_list._projection_path(folder, "L103")  # pyright: ignore[reportPrivateUsage]
         saved = cast(dict[str, dict[str, object]], json.loads(zlib.decompress(entry.read_bytes())))
         self.assertEqual(saved["fields"]["unread_since"], "")
-        version = the_list._SHOWN_PROJECTION_VERSION  # pyright: ignore[reportPrivateUsage]
+        version = the_list._LIST_PROJECTION_VERSION  # pyright: ignore[reportPrivateUsage]
         old = {**saved, "version": version - 1,
                "fields": {**saved["fields"], "unread_since": START.isoformat()}}
         _ = entry.write_bytes(zlib.compress(json.dumps(old).encode()))
@@ -852,13 +854,17 @@ class TheListTests(unittest.TestCase):
         old = zlib.compress(json.dumps({**saved, "version": version}).encode())
         _ = entry.write_bytes(old)
         the_list._decoded_projections.clear()  # pyright: ignore[reportPrivateUsage]
-        # The first read takes the row from the disk, and the second read takes the kept row.
-        for _ in range(2):
-            scan = the_list.list_projections()
-            self.assertFalse(scan.unindexed)
-            self.assertIn(103, {row.number for row in scan.rows})
-        self.assertEqual(entry.read_bytes(), old)
-        self.assertFalse(the_list.refresh_list_projections().unindexed)
+        # The record can name a target that the old row does not have.
+        with patch.object(the_list, "_compatible_older_row", return_value=False):
+            # The first read takes the row from the disk, and the second read takes the kept row.
+            for _ in range(2):
+                scan = the_list.list_projections()
+                self.assertFalse(scan.unindexed)
+                self.assertIn(103, {row.number for row in scan.rows})
+            self.assertEqual(entry.read_bytes(), old)
+            self.assertFalse(the_list.refresh_list_projections().unindexed)
+        repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+        self.assertEqual(repaired["version"], version + 1)
         self.assertEqual(self.saved_example_rows(), rows)
 
     def test_the_list_reports_each_missing_cache_limit(self) -> None:

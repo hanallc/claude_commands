@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
@@ -5977,6 +5978,39 @@ addEventListener('load',async()=>{
                 self.assertNotEqual(before[named.id], after[named.id])
             self.assertEqual(before[other.id], after[other.id])
             before = after
+
+    def test_an_open_card_reads_its_detail_again_after_the_repair_of_its_old_row(self) -> None:
+        """List 2268: an old row can miss a tag of the card. The last use of the tag can end before the repair."""
+        named, tag = self.add("Use the GPU", number=71), list_records.Tag("gpuhana")
+        _ = the_list.add_tag(MORTY.id, named.id, tag, source="morty")
+        source, closed = self.add("Name a tag", number=72), self.add("Name a tag", number=73)
+        for item in (source, closed):
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": "See #gpuhana."}, source="morty")
+        _ = the_list.close(MORTY.id, closed.id, "Done.", source="morty")
+        _ = the_list.refresh_list_projections()
+        for item in (source, closed):
+            path = the_list._projection_path(list_records.folder(MORTY.id), item.id)  # pyright: ignore[reportPrivateUsage]
+            row = cast(dict[str, object], json.loads(zlib.decompress(path.read_bytes())))
+            for facts in (row["studio_facts"], row["closed"]):
+                if facts:
+                    cast(dict[str, object], facts)["prose_tags"] = []
+            _ = path.write_bytes(zlib.compress(json.dumps(row | {"version": 15}).encode()))
+        the_list._decoded_projections.clear()  # pyright: ignore[reportPrivateUsage]
+
+        def versions() -> dict[str, str]:
+            root = self.root / "reviews"
+            page = (list_page.render(root, include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
+                    + list_page.render_closed_rows(root)).decode()
+            return {found[1]: found[2] for found in re.finditer(
+                r'data-key="[^"]+/(L\d+)"[^>]* data-list-card-version="([^"]+)"', page)}
+
+        before = versions()
+        _ = the_list.remove_tag(MORTY.id, named.id, tag, source="morty")
+        _ = the_list.refresh_list_projections()
+        after = versions()
+        for item in (source, closed):
+            with self.subTest(item=item.id):
+                self.assertNotEqual(before[item.id], after[item.id])
 
     def test_item_links_in_the_rows_add_no_store_read(self) -> None:
         target = self.add("The named item", number=62)

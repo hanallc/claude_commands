@@ -280,13 +280,26 @@ class RestartedServerTests(ReviewLinksServerFixture):
             sweep.assert_not_called()
 
     def test_only_the_first_page_does_not_wait_without_a_passed_page(self) -> None:
-        with self.restarted(passed_page=False) as server:
-            self.assertEqual({self.turns.next(), self.turns.next()}, {(StartJob.REVIEW, True), (StartJob.STUDIO, True)})
-            self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
-            self.wait_for_all_jobs()
-            start_order.QUIET_SECONDS = 0.0
-            with server.studio_cache.readers.start_order.item_read():
-                pass
+        release, build = threading.Event(), review_page.ReviewSnapshotCache._build_from_stores  # pyright: ignore[reportPrivateUsage]
+
+        def held(cache: review_page.ReviewSnapshotCache) -> review_page.ReviewSnapshot:
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return build(cache)
+
+        with (patch.object(review_page.ReviewSnapshotCache, "_build_from_stores", held),
+              self.restarted(passed_page=False) as server):
+            try:
+                self.assertEqual({self.turns.next(), self.turns.next()}, {(StartJob.REVIEW, True), (StartJob.STUDIO, True)})
+                for waiting in self.turns.waiting.values():
+                    self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                order = server.studio_cache.readers.start_order
+                start_order.QUIET_SECONDS = 0.0
+                with order.item_read():
+                    pass
+                # No job after the Review build can start before its end, also with no item read.
+                self.assertEqual(order._start(StartJob.INDEX), order._end)  # pyright: ignore[reportPrivateUsage]
+            finally:
+                release.set()
             self.assertEqual([self.turns.next() for _ in range(3)],
                              [(StartJob.INDEX, True), (StartJob.SWEEP, True), (StartJob.REPLY_PROOFS, True)])
 

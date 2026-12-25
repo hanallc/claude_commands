@@ -4708,6 +4708,9 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     version_data = (facts["revision"], mark, visibility, parked, sequence, question_late,
                     linked_review_versions, replies.read_data(), change_versions,
                     picture_versions(pictures, entry.keeper, item.id, facts["picture_urls"]), prose_version)
+    if facts.get("waits_for_repair"):
+        # This row can miss a link target, so its open card reads the detail again after the repair.
+        version_data += ("waits for repair",)
     if isinstance(plan, plan_panel.PlanView):
         version_data += (plan.items, document_version, today.date())
     if model is list_settings.Model.NEW:
@@ -7833,7 +7836,8 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
                                        display["prose_numbers"], display["prose_tags"])
     prose_version = hashlib.sha256(repr((targets, ())).encode()).hexdigest()[:24] if targets else ""
     sequence = links.sequence_version(item, today, model=model)
-    version_data = (display["revision"], sequence, picture_versions(pictures, item.keeper, item.id, display["picture_urls"]), prose_version)
+    version_data = (display["revision"], sequence, picture_versions(pictures, item.keeper, item.id, display["picture_urls"]), prose_version,
+                    row.studio.facts.get("waits_for_repair", False))
     version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     if model is list_settings.Model.NEW:
         cells = (*cells[:2], "", *cells[2:])

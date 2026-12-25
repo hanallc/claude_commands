@@ -6022,6 +6022,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     When the rows do not prove the holders, or when the process keeps the full List, the page uses the full read.
     The head of the file holds a version, the time zone and the stamp of `the_list.conf`. A different head gives no saved rows.
     This version is not the version of the List index. A new index version keeps the rows, so the first List item after the restart does not wait for the new index.
+    Until the repair of the index, a page shows a List row from an older version, and the version of its card names this. An open card thus reads its detail again after the repair.
     When the time zone or `the_list.conf` changes while the server runs, the server does not save the link rows, and the next start makes one full read.
     While the pages show a backup of the List, the server does not write this file. It never holds rows of a backup.
   - `<unit history>/delivery_records.json` holds the text of each readable file in the `merge_records` folder beside it.
@@ -6725,7 +6726,8 @@ An undo needs the console host and origin, as other POST requests do.
 
 `sweep_snapshots(root: Path, now: float, *, stopping) -> int` deletes expired snapshot folders and returns the number deleted.
 `ReviewLinksServer.start_snapshot_sweep` runs it in the `Snapshot sweep` thread, so the page answers during a sweep.
-The first sweep starts after the port is open. It is the start job after the check of the List index (`start_order.py`).
+The first sweep starts after the port is open. On natedev, it is the start job after the check of the List index (`start_order.py`).
+The Mac checks no List index, so its first sweep does not wait.
 It waits at most 15 seconds for its turn. A server close during this wait runs no sweep.
 A later sweep does not wait. The next one starts after each `snapshot_sweep_seconds` interval.
 That interval starts at one hour.

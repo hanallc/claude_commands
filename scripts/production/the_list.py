@@ -1708,6 +1708,8 @@ class StudioRowFacts(TypedDict):
     question_review_key: str
     prose_numbers: list[int]
     prose_tags: list[str]
+    # Only a row from an older index version has this mark, and only until the repair makes it again.
+    waits_for_repair: NotRequired[bool]
     picture_urls: tuple[str, ...]
     question_updates: tuple[tuple[str, str], ...]
     question_read_updates: list[str]
@@ -1883,23 +1885,25 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             allowed = tuple(data["allowance_stamp"]) in (record_store.MISSING_STAMP, allowance_stamp)
             older = data["version"] != _LIST_PROJECTION_VERSION
             turn_known = _TEAM_TURN in data["studio_fields"] or not _question_of_nate_waits(data["studio_fields"])
+            # A saved unread mark must agree with the Studio unread time.
+            unread = data["fields"]["unread_since"]
+            unread_agrees = not unread or unread == data["studio_facts"]["unread_at"]
             unchanged = allowed and turn_known and tuple(data["stamp"]) == stamp
-            if unchanged and older and not repair and data["version"] >= _SHOWN_PROJECTION_VERSION:
+            if unchanged and unread_agrees and older and not repair and data["version"] >= _SHOWN_PROJECTION_VERSION:
                 publication = ProjectionPublication.OLDER
+                data["studio_facts"]["waits_for_repair"] = True
             elif older or not unchanged:
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
                     return UnindexedListRevision.MISSING, True
                 revision = hashlib.sha256(content).hexdigest()
-                # A saved unread mark must agree with the Studio unread time.
-                unread = data["fields"]["unread_since"]
                 # Version 13 reads an answer by its time and names a Tell that waits for the producer.
                 reply_can_change = data["version"] < 13 and (
                     bool(data["studio_facts"]["replies"])
                     or data["fields"]["state"] != ItemState.CLOSED.value and b'"feedback"' in content)
                 if (allowed and turn_known and not reply_can_change
                         and revision == data["studio_facts"]["revision"]
-                        and (not unread or unread == data["studio_facts"]["unread_at"])
+                        and unread_agrees
                         and (data["version"] != 6 or _compatible_version_six(content))
                         and (not older or _compatible_older_row(data["version"], data["fields"]["kind"], path.stem, content))):
                     if data["version"] < 8:
