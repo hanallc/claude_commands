@@ -11769,7 +11769,7 @@ def _send_reserved(options: Options, ownership: staff.StaffOwner, membership: st
     if transport.started:
         pending = UncertainRelayDelivery if isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)) else Result
         return pending("pending", f"{_staff_delivery_uncertainty(delivery_id)}: {result.detail}", arrival=result.arrival,
-                       courier=result.courier)
+                       not_arrived=result.not_arrived, courier=result.courier)
     if result.outcome == "skipped" and is_once_accepted_skip(result.detail):
         if staff.delivery_recorded(ownership.staff_id, delivery_id):
             return result
@@ -16351,8 +16351,10 @@ def _report_missing_proof(message: Message, attempt: CourierAttempt, result: Res
             or result.courier.state is SendState.CONFIRMED or now() - attempt.started < timedelta(minutes=minutes)):
         return result
     reason = f"No proof of arrival after {minutes:g} minutes."
-    _ = keep_for_reader(STAFF_PREFIX + attempt.claim["staff_id"], message.sender, message.text,
-                        f"{reason} Ask the recipient. Do not resend the message.",
+    # The claim has no copy of the accepted text, and the page can have another text now.
+    step = ("Ask the recipient. Do not resend the message." if attempt.claim["text_hash"] == text_hash(message.text) else
+            "This is about an earlier text of the message. The text below is newer and was not sent. Ask the recipient.")
+    _ = keep_for_reader(STAFF_PREFIX + attempt.claim["staff_id"], message.sender, message.text, f"{reason} {step}",
                         f"{COURIER_RETRY}{attempt.claim['id']}:unconfirmed", staff.snapshot(), context=OrdinaryMessage.ORDINARY)
     return result._replace(not_arrived=reason)
 

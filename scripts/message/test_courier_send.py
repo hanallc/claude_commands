@@ -614,6 +614,7 @@ class CourierSendTests(CourierSendFixture):
 
     def test_a_delivery_id_follows_the_result(self) -> None:
         _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\n")
         path = self.root / "staff.json"
         name = f"i6211-{uuid4().hex[:8]}-1-producer"
         native = staff.native_id(fixture_runtime_id(name))
@@ -654,6 +655,12 @@ class CourierSendTests(CourierSendFixture):
             self.assertTrue(staff.delivery_recorded(identity, delivery_id))
             skipped, calls = deliver(SAVED)
             self.assertEqual((skipped.outcome, calls), ("skipped", []))
+            self.answer(SILENT)
+            for age, not_arrived in ((0, ""), (15, "No proof of arrival after 15 minutes.")):
+                with mock.patch.object(send, "now", return_value=self.start + timedelta(minutes=age)):
+                    words = self.send_report("--review-delivery", "--key", "words", "--delivery-id", f"{name}-words",
+                                             to=f"staff:{identity}")
+                self.assertEqual((words.outcome, words.not_arrived), ("pending", not_arrived), words.detail)
 
     def test_a_send_that_loses_a_rule_is_refused(self) -> None:
         self.session("recipient", "Recipient")
@@ -745,6 +752,13 @@ class CourierSendTests(CourierSendFixture):
                 self.answer(CONFIRMED)
                 self.assertEqual(self.words_of_the_user(limit * 3).not_arrived, "")
                 _ = send.reopen(KEY)
+        self.answer(SAVED)
+        _ = self.words_of_the_user()
+        _ = self.words_of_the_user(limit, "Another report.")
+        copy, = self.take(reader)
+        self.assertTrue(copy["text"].endswith("Another report."), copy["text"])
+        self.assertIn("The text below is newer and was not sent.", copy["text"])
+        self.assertNotIn("Do not resend", copy["text"])
 
     def test_an_absent_program_keeps_the_claim_of_accepted_words(self) -> None:
         self.session("recipient", "Recipient")
