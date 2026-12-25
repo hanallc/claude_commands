@@ -284,6 +284,12 @@ check();
                     raise
         self.assertTrue(cast(dict[str, object], result)["value"], condition)
 
+    def navigate(self, path: str) -> None:
+        """Open the path. Return when Firefox shows the new page, because Navigate returns before that."""
+        previous = cast(float, self.browser.script("return performance.timeOrigin;", []))
+        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + path})
+        self.until(f"performance.timeOrigin!=={previous!r}")
+
     def check_result(self) -> None:
         self.assertTrue(self.confirmed.wait(20))
         self.until("!localStorage.length")
@@ -341,7 +347,7 @@ return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failed
         self.block_first = True
         self.open_sender(framed=True)
         pressed = self.browser.script("return JSON.parse(localStorage.getItem(localStorage.key(0))).pressedAt;", [])
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.check_result()
         self.assertEqual(self.confirmations[0][1], pressed)
 
@@ -349,7 +355,7 @@ return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failed
         self.block_first = True
         self.faults = 1
         self.open_sender(framed=True, send=SEND.replace("itemName:", "keepRefusal:true,itemName:"))
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.assertTrue(self.confirmed.wait(20))
         self.until("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
         self.assertEqual(self.browser.script("""
@@ -372,7 +378,7 @@ return [take('/console'),take('/answer?item=7'),take('/answer?item=7'),localStor
                 self.pages["/console"] = setup + "<script>" + save_outbox.SCRIPT + "</script>"
                 if denied:
                     self.pages["/frame"] = self.pages["/console"] + '<iframe src="/send"></iframe>'
-                    _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/frame"})
+                    self.navigate("/frame")
                     self.assertTrue(self.first.wait(10))
                 else:
                     self.open_sender("""
@@ -401,7 +407,7 @@ window.fetch=(url,options)=>{top.firstSend ??= options;return send(url,options);
         second = cast(dict[str, str], self.browser.command("WebDriver:NewWindow", {"type": "tab"}))["handle"]
         try:
             _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": second})
-            _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+            self.navigate("/console")
             self.assertTrue(self.second.wait(10))
             self.check_result()
             self.release.set()
@@ -462,7 +468,7 @@ saveOutbox.stage(id,saveOutbox.describe(pictures,5),pictures);
         self.assertTrue(self.confirmed.is_set())
         self.until("!document.querySelector('textarea').value && saveOutbox.active.size===1")
         self.until("JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===1")
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.check_pictures(5)
 
     def test_unavailable_storage_keeps_the_field_until_confirmation(self) -> None:
@@ -533,7 +539,7 @@ addEventListener('console-save-failed',()=>failures++);
         kept = "saveOutbox.active.size===1 && JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===3"
         self.until("!document.querySelector('textarea').value && " + kept)
         self.assertEqual(self.browser.script("return failures;", []), 0)
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.until("!document.querySelector('textarea') && window.saveOutbox && " + kept)
         self.refuse_pictures = False
         self.until("!saveOutbox.active.size && !localStorage.length")
@@ -548,7 +554,9 @@ const script=document.createElement('script');
 script.textContent=`{
  const row=JSON.parse(localStorage.getItem(localStorage.key(0))).pictures[0];
  const look=async()=>{
-  if((await saveOutbox.draftTransaction('readonly',store=>store.get(row.id)))?.file) document.title='kept';
+  // A failed read must not stop the check.
+  const saved=await saveOutbox.draftTransaction('readonly',store=>store.get(row.id)).catch(()=>null);
+  if(saved?.file) document.title='kept';
   else requestAnimationFrame(look);
  };
  void look();
@@ -581,7 +589,7 @@ addEventListener('pageshow',()=>setTimeout(async()=>{
     def test_an_entry_of_an_older_page_gets_the_limit_and_sends_its_picture(self) -> None:
         self.refuse_pictures = True
         hold = self.seed_entry({"name": "old.png"}, file="image")
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.assertTrue(self.refusals.acquire(timeout=10))
         self.assertEqual(self.browser.script("""
 const entry=JSON.parse(localStorage.getItem(localStorage.key(0)));
@@ -597,7 +605,7 @@ return [entry.keepSeconds,saveOutbox.active.size,Boolean(saveOutbox.lastPress())
         capture = {"path": "/console/review/new-item", "page": "review", "key": "copy"}
         hold = self.seed_entry({"name": "absent.png"}, {"name": "copy.png", "capture": capture},
                                age=31000, keepSeconds=self.keep_seconds)
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.until("window.saveOutbox && !saveOutbox.active.size && !localStorage.length")
         self.assertEqual(self.uploads, {"absent.png": [(hold, "1", b"", "")], "copy.png": [(hold, "2", b"", "")]})
         self.assertEqual(self.page_copies, [])
@@ -607,7 +615,7 @@ return [entry.keepSeconds,saveOutbox.active.size,Boolean(saveOutbox.lastPress())
         capture = {"path": "/console/review/new-item", "page": "review", "key": "copy"}
         _ = self.seed_entry({"name": "copy.png", "capture": capture}, file="{}", keepSeconds=120)
         self.pages["/console"] = "<script>" + OUTAGE + MARK_END + "</script>" + self.pages["/console"]
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.until("document.body?.dataset.ended")
         copies = len(self.page_copies)
         self.assertGreater(copies, 3)
@@ -632,7 +640,7 @@ return [entry.keepSeconds,saveOutbox.active.size,Boolean(saveOutbox.lastPress())
         # A page that loads after the limit starts no try.
         self.pages["/console"] = "<script>const now=Date.now;Date.now=()=>now()+121000;</script>" + self.pages["/console"]
         self.refuse_pictures = False
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.until(f"!document.querySelector('textarea') && window.saveOutbox && {kept} && performance.now()>500")
         self.check_kept_picture()
         self.assertEqual(len(sent), tries)
@@ -648,7 +656,7 @@ return [entry.keepSeconds,saveOutbox.active.size,Boolean(saveOutbox.lastPress())
  return entry?.refused && entry.pictures.length===3;
 })()"""
         for _ in range(2):
-            _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+            self.navigate("/console")
             self.until(kept + " && performance.now()>500")
             self.check_kept_picture()
             # The second page load sends no request.
@@ -673,7 +681,7 @@ const choose=pageLatestSave({saved:'Blue',show:value=>document.title=value,faile
 choose('Dark');choose('Blue');choose('Light');
 """)
         self.assertEqual(self.browser.script("return [document.title,localStorage.length];", []), ["Light", 2])
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.until("!localStorage.length")
         self.assertEqual(list(self.applications.values()), [[b"words=Dark"], [b"words=Light"]])
 
@@ -793,5 +801,5 @@ document.body.append(script);
         self.assertTrue(self.confirmed.wait(10))
         self.until("!document.querySelector('textarea').value && !saveOutbox.active.size")
         self.assertEqual(self.browser.script("return localStorage.length;", []), 1)
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.check_result()
