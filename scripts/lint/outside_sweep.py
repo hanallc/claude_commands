@@ -56,7 +56,7 @@ RULE = removal_proof.RemovalProof(
     RemovalKind.OUTSIDE.value, f"{RemovalKind.OUTSIDE.value}-removal-proof.json", frozenset({REASON}))
 # These folders hold temporary data. The folder itself never goes.
 TEMPORARY_ROOTS = tuple(Path(name) for name in (
-    "/build", "/dev/shm", "/session", "/tmp", tmp_sweep.TMP_ROOT, "/var/tmp"))
+    "/build", tmp_sweep.MEMORY_ROOT, "/session", "/tmp", tmp_sweep.TMP_ROOT, "/var/tmp"))
 # Cloud tests save results in the Git folder of ~/.claude. No Git command reads them.
 CLOUD_RESULTS = ".claude/.git/worktrees/*/cloud-gates/*"
 OPEN_SOCKET = "a program can have a socket in it open"
@@ -353,7 +353,7 @@ def main(argv: list[str]) -> int:
     _ = listing.add_argument("--review", type=Path, required=True, help="the review file (JSON)")
     arguments = parser.parse_args(argv, namespace=Arguments())
     if sys.platform != "linux":
-        print("outside sweep: it runs only on natedev", file=sys.stderr)
+        print("outside sweep: it runs only on Linux", file=sys.stderr)
         return 1
     try:
         return list_main(arguments.review)

@@ -13,12 +13,11 @@ import unittest
 
 from scripts.lib import removal_guard
 from scripts.lib.removal_approval import RemovalKind
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, set_removal_mode
-from scripts.lint import outside_sweep
+from scripts.lib.removal_bwrap_test_support import (LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox, inventory,
+                                                    set_removal_mode)
+from scripts.lint import outside_sweep, tmp_sweep
 
 LISTS = Path("/home/removal-proof") / removal_guard.LIST_DIRECTORY
-# The private roots that hold a path of the review.
-ROOTS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
 # A program works in one folder and listens on a socket in another folder. Then the review ends, and a file changes.
 LIST_IN_USE = """
 from datetime import UTC, datetime
@@ -58,7 +57,7 @@ class OutsideSweepProofTests(unittest.TestCase):
         self.sandbox.configure()
         self.sandbox.withdraw(*RemovalKind)
         set_removal_mode(self.sandbox.host_path(self.sandbox.home / "config/build_folders.conf"), "remove")
-        for root in ROOTS:
+        for root in LINUX_PRIVATE_PATHS:
             self.sandbox.host_path(root).mkdir(parents=True, exist_ok=True)
 
     def folder(self, path: str) -> Path:
@@ -84,7 +83,8 @@ class OutsideSweepProofTests(unittest.TestCase):
         state = self.sandbox.home.relative_to("/home")
         kept = (state / ".local", state / ".claude", state / ".cache", state / "sweep", state / "buildlog", state / "review.json")
         return {root: {path: entry for path, entry in inventory(self.sandbox.host_path(root)).items()
-                       if root != Path("/home") or not any(path.is_relative_to(part) for part in kept)} for root in ROOTS}
+                       if root != Path("/home") or not any(path.is_relative_to(part) for part in kept)}
+                for root in LINUX_PRIVATE_PATHS}
 
     def check_unchanged(self, before: dict[Path, dict[Path, tuple[int, bytes | str]]], printed: str) -> None:
         after = self.contents()
@@ -115,7 +115,7 @@ class OutsideSweepProofTests(unittest.TestCase):
             "/tmp/link/file": "the path has a link", "/tmp/missing": "it does not exist",
             str(source): "it is, or it holds, a folder that must stay",
             str(source.parent): "it is, or it holds, a folder that must stay",
-            "/dev/shm": "it is, or it holds, a folder that must stay",
+            tmp_sweep.MEMORY_ROOT: "it is, or it holds, a folder that must stay",
         }
         goes = ["/tmp/gone", "/session/gone", "/build/gone", "/var/tmp/gone.lock", "/tmp/around"]
         review = self.review(*goes, *stays)

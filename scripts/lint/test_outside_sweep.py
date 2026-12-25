@@ -151,19 +151,23 @@ class OutsideSweepTests(unittest.TestCase):
 
     def test_a_mount_and_a_running_session_keep_each_folder_above_them(self) -> None:
         mounted, session, free = self.folder("around/mounted"), self.folder("sessions/one"), self.folder("free")
-        with (mock.patch.object(folder_publication, "linux_mount_points", return_value=(mounted / "file",)),
+        home, temporary = self.folder("home"), self.folder("temporary")
+        own = (home, self.folder("home/.claude"), self.folder(f"home/{removal_guard.LIST_DIRECTORY}"), temporary)
+        with (mock.patch.object(Path, "home", return_value=home),
+              mock.patch.object(outside_sweep, "TEMPORARY_ROOTS", (temporary,)),
+              mock.patch.object(folder_publication, "linux_mount_points", return_value=(mounted / "file",)),
               mock.patch.object(outside_sweep, "running_session_folders", return_value=(session,)),
               mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows=()))):
             protected = outside_sweep.protected_folders()
         self.assertEqual([protected.get(outside_sweep.file_id(path))
                           for path in (mounted / "file", mounted.parent, session, session.parent, free)],
                          [outside_sweep.MUST_STAY] * 4 + [None])
-        for path in (Path.home(), Path.home() / ".claude", Path.home() / removal_guard.LIST_DIRECTORY, *outside_sweep.TEMPORARY_ROOTS):
-            if path.exists():
-                self.assertEqual(protected.get(outside_sweep.file_id(path)), outside_sweep.MUST_STAY, path)
+        for path in own:
+            self.assertEqual(protected.get(outside_sweep.file_id(path)), outside_sweep.MUST_STAY, path)
 
     def test_unknown_running_sessions_give_no_list(self) -> None:
-        with (mock.patch.object(tmp_sweep, "running_session_ids", return_value=None),
+        with (mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows=())),
+              mock.patch.object(tmp_sweep, "running_session_ids", return_value=None),
               mock.patch.object(removal_guard.RemovalList, "publish", side_effect=AssertionError("it wrote a list"))):
             status, printed = self.run_list(REVIEW)
         self.assertEqual((status, printed), (1, "outside sweep: the running sessions cannot be read\n"))
