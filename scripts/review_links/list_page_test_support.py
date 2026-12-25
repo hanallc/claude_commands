@@ -2878,12 +2878,12 @@ window.fixtureRefreshList=async()=>{
 })()""".replace("NUMBERS", json.dumps(numbers)))
 
     def answer_studio_question(self, item: list_records.ListItem) -> None:
-        question, = list_records.load(MORTY.id, item.id).questions
+        question = list_records.load(MORTY.id, item.id).questions[-1]
         recipient = staff.snapshot().by_id(question.recipient_id(MORTY.id))
         assert recipient is not None
         with (patch.object(staff, "caller_identity", return_value=recipient.current_session),
               redirect_stdout(io.StringIO())):
-            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--keeper", MORTY.id,
+            self.assertEqual(the_list.main(["answer", item.id, "--question", question.question_id, "--keeper", MORTY.id,
                                             "--text", "The check passed."]), 0)
 
     def answered_item(self, title: str) -> list_records.ListItem:

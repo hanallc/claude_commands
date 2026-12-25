@@ -5051,12 +5051,13 @@ def _mark_read_after_action(root: Path, keeper: staff.StaffId, identity: str, sh
     if shown is None:
         return None
     try:
-        if isinstance(shown_read.cutoff, datetime):
+        replies_shown = isinstance(shown_read.cutoff, datetime)
+        if replies_shown and shown.reviews:
             # Also read the answers of the linked Changes that the page showed.
             with change_review.linked_answer_read_lock(root):
                 return the_list.mark_read_after_action(
                     keeper, identity, shown, partial(prepare_item_reply_read, root, keeper, shown_read))
-        if not isinstance(shown.unread_at, datetime):
+        if not replies_shown and not isinstance(shown.unread_at, datetime):
             return None
         return the_list.mark_read_after_action(keeper, identity, shown)
     except (OSError, ValueError, list_records.ListError, change_review.ChangeReviewError):

@@ -44,6 +44,7 @@ from scripts.lib import atomic_file, conf, file_lock, operation_deadline, ssh_co
 from scripts.lib.garbage_test_support import loop_objects
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
+from scripts.message.courier_result_test_support import SAVED, SUBMITTED
 from scripts.notify import review
 from scripts.production import list_records, list_settings, plan_state, producer_map, readiness, unrouted_alert
 from scripts.production.list_records import ItemState, ItemType, NoStep, StepStarted, WorkStep, shown_step
@@ -86,12 +87,13 @@ def fixed_scheduled_clock() -> Generator[None]:
 
 
 @contextmanager
-def accept_scheduled_sends(record: Callable[[str, list_records.RunNotice], None]) -> Generator[None]:
+def accept_scheduled_sends(record: Callable[[str, list_records.RunNotice], None], *,
+                           reply: str = "SENT: delivered\n") -> Generator[None]:
     def launch(command: list[str], *, stdout: IO[bytes], pass_fds: tuple[int, ...],
                **_options: object) -> MagicMock:
         _, identity, _, kind = command[command.index("--key") + 1].split(":")
         record(identity, list_records.RunNotice[kind.upper()])
-        output_size = stdout.write(b"SENT: delivered\n")
+        output_size = stdout.write(reply.encode())
         _ = os.write(pass_fds[0], f"0 {output_size} 0\n".encode())
         return MagicMock(returncode=0)
 
@@ -2885,6 +2887,26 @@ else:
                 list_records.ScheduledNotice(owner, list_records.NoticeState.ACCEPTED),
                 list_records.ScheduledNotice(producer, list_records.NoticeState.ACCEPTED),
             ))
+
+    def test_an_owner_start_without_proof_of_arrival_stays_uncertain_and_gets_no_second_send(self) -> None:
+        schedule = list_records.ScheduledRun(START, "Check the figures.")
+        owner, producer = list_records.RunNotice.OWNER_START, list_records.RunNotice.PRODUCER_START
+        for result in (SAVED, SUBMITTED):
+            with self.subTest(text=result.text):
+                item = self.add(result.text.partition("\n")[0], changes={"state": list_records.ItemState.SCHEDULED, "schedule": schedule})
+                sends: list[list_records.RunNotice] = []
+
+                def record(_identity: str, notice: list_records.RunNotice, sends: list[list_records.RunNotice] = sends) -> None:
+                    sends.append(notice)
+
+                with (fixed_scheduled_clock(), patch.object(remote, "local_machine", return_value="natedev"),
+                      accept_scheduled_sends(record, reply=result.text)):
+                    for _ in range(3):
+                        the_list.fire_scheduled(UPKEEP_INTERVAL)
+                self.assertEqual(sends, [owner, producer])
+                self.assertEqual(list_records.load(MORTY.id, item.id).run_deliveries[0].notices, (
+                    list_records.ScheduledNotice(owner, list_records.NoticeState.UNCERTAIN),
+                    list_records.ScheduledNotice(producer, list_records.NoticeState.ACCEPTED)))
 
     def test_short_upkeep_budget_sends_one_notice_per_item_on_each_pass(self) -> None:
         schedule = list_records.ScheduledRun(START, "Check the figures.")
