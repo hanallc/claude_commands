@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable
 
 from scripts.lib import conf
-from scripts.review_links import new_item_dialog, page_frame, review_submissions
+from scripts.review_links import new_item_dialog, page_frame, review_submissions, save_fault
 
 PATH = "/console/pasted-image"
 PICTURE_PATH = "/console/save-picture"
@@ -59,7 +59,7 @@ const appendWords=(current,returned)=>{
 """
 
 _SCRIPT = r"""<script>(() => {
-if (window.pasteImageReady) return;
+__SAVE_FAULT__if (window.pasteImageReady) return;
 window.pasteImageReady = true;
 const {path: PATH, prefix: PREFIX, imageBytes: LIMIT, imageSide: SIDE, imagePixels: PIXELS, types: TYPES} = __SETTINGS__;
 const NAME = /\/([0-9a-f]{20}\.(?:png|jpeg|gif|webp))$/;
@@ -302,12 +302,15 @@ async function uploadImage(file, signal, nextTry) {
  let body;
  try { body = JSON.stringify({media_type: file.type, base64_data: await readImage(file)}); } catch { return ''; }
  while (!signal.aborted) {
+  let fault = 'no_answer';
   try {
    const response = await fetch(PATH, {method: 'POST', signal, headers: {'Content-Type': 'application/json'}, body});
    if (response.ok) return (await response.json()).path;
    if (response.status < 500) return '';
+   fault = response.headers.get('__FAULT_HEADER__') || 'other';
   } catch {}
-  if (!signal.aborted) await nextTry();
+  if (fault === 'no_answer' && navigator.onLine === false) fault = 'no_network';
+  if (!signal.aborted) await nextTry(fault);
  }
  return '';
 }
@@ -382,8 +385,8 @@ function addPreview(found, file, before) {
   showUploadStatus(found);
  }
  // Without a box on the page, the next try waits for the same box or a new box.
- async function nextTry() {
-  showFailure('The picture is not saved yet. Keep this page open until it is saved.');
+ async function nextTry(fault) {
+  showFailure(notSavedText('picture', fault, false));
   await new Promise(resolve => setTimeout(resolve, 5000));
   if (!found.box.isConnected) await new Promise(resolve => previews.addEventListener('box-on-page', resolve, {once: true}));
  }
@@ -504,7 +507,8 @@ def assets(config: conf.ConfigRead | None = None) -> str:
     settings = {"path": PATH, "prefix": LINE_PREFIX, "imageBytes": limits.image_bytes,
                 "imageSide": review_submissions.PICTURE_SIDE_PIXELS, "imagePixels": review_submissions.PICTURE_AREA_PIXELS,
                 "types": list(new_item_dialog.IMAGE_FORMATS)}
-    script = _SCRIPT.replace("__SETTINGS__", json.dumps(settings)).replace("__ATTRIBUTE__", ATTRIBUTE)
+    script = (_SCRIPT.replace("__SETTINGS__", json.dumps(settings)).replace("__ATTRIBUTE__", ATTRIBUTE)
+              .replace("__FAULT_HEADER__", save_fault.HEADER).replace("__SAVE_FAULT__", save_fault.SCRIPT))
     return STYLE + script
 
 

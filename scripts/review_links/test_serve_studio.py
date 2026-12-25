@@ -1666,7 +1666,8 @@ changes.observe(document.body,{childList:true,subtree:true,characterData:true});
                 self.assertTrue(evaluate("""
 recordDetails(titleRow()).querySelector('[data-feedback-form] [value="tell"]').disabled
 """))
-                waiting = "Your words are not saved yet. They stay here until they are saved. You do nothing."
+                waiting = ("Your words are not saved yet, because of a fault in the Studio. "
+                           + "They stay here until they are saved. You do nothing.")
                 self.assertTrue(evaluate(f"titleWait(()=>waitingText()==={json.dumps(waiting)})"))
             # The page shows no refusal, and the waiting text goes away after the save.
             self.assertEqual(evaluate("""
