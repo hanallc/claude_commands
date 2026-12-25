@@ -48,13 +48,19 @@ R1 is the commit of main at the start of this row.
 3. Confirm that main includes `list_copy.py validate --part` and the compare rules of commit a23db51f5b8627bf3098f375efc899154f3cff01.
    `git -C ~/.claude merge-base --is-ancestor a23db51f5b8627bf3098f375efc899154f3cff01 HEAD` must end with exit 0.
 4. Confirm that main includes `workflow_scan_job.py start` from step 28.
-5. Check each marked command against today's main before the stop. Run the scan start only in row 8.
-6. `APPROVED` is run 1 of happy on commit 392eb0f493825d6f5c5ff0ac29bd96ede4336cd4. It has one folder for each part.
+5. Confirm that main includes each commit in this list.
+   `git -C ~/.claude merge-base --is-ancestor <commit> HEAD` must end with exit 0 for each commit.
+   - ce49e7e01d1fa7111f8a06884bb533262aea9ac5: List 6410. The Description shows the words that filed the item.
+   - 6b5069b6422b80f94bf8e44866257b908138f8cd: the copy tool approves only the Plan document that the operation wrote.
+   - 12b82c009bb4461acc7be44a6f65e7dee3789e03: the picture step waits for a slow Studio page.
+   - f5c316e95cea9bd54a4071938646fdcc9a63fff5: the copy tool reads an item only after Studio shows its current details.
+6. Check each marked command against today's main before the stop. Run the scan start only in row 8.
+7. `APPROVED` is run 1 of happy on commit 392eb0f493825d6f5c5ff0ac29bd96ede4336cd4. It has one folder for each part.
    Its start number is 6392 in all four parts (`start_numbers.json` beside the folders).
-7. Use a unit worktree whose HEAD is R1, and use its path as `W`.
+8. Use a unit worktree whose HEAD is R1, and use its path as `W`.
    The `list_copy.py` commands stop with exit 1 in `~/.claude`. They run only from a worktree.
-8. Use your run folder as `RUN`.
-9. Keep the report folder outside the List stores. The `mktemp` command creates it there.
+9. Use your run folder as `RUN`.
+10. Keep the report folder outside the List stores. The `mktemp` command creates it there.
 
 Set the values. Stop if the two commits are different:
 
