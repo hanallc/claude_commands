@@ -1183,6 +1183,9 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
 
   The direct test limit covers loading and running tests. Unittest checks each direct selection before it runs.
   If a direct selection contains more than one case from gate discovery, it exits before the first case.
+  A direct test holds the one lock of its session, so a session runs one direct test at a time.
+  The lock is `direct-test/lock` in the session folder. The cleanup of ended sessions removes it with that folder.
+  An agent without a session folder has its own `direct-test-<agent address>` folder in its `TMPDIR`.
   A direct run gives its folder to children after the selection passes the case limit.
   A child skips the case-count check while the inherited folder lease is held.
   A Linux child that has no enforced deadline starts its own runtime limit.
