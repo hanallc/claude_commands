@@ -2102,7 +2102,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
             claim = moves.read_member_move_claims(row.id).admitted
             if isinstance(claim, moves.MemberMoveClaim) and claim.request.driver is moves.ProfileFamilyMove.SWITCH:
                 result["status"] = "pending"
-                result["reason"] = (f"the member paused during the switch. To finish the move, run `agents resume {row.name}`."
+                result["reason"] = (f"the member paused during the switch. To finish the move, run `agents resume {staff.command_reference(row)}`."
                                     if claim.request.operation in (operation.id, operation.previous)
                                     else stop_resume.open_move_refusal(row, claim.request))
                 return result

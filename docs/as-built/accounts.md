@@ -603,7 +603,7 @@ An account move ends an open switch between Claude and Codex before it moves the
 A group move also selects a worker whose old session ended, because its row names no program until the switch ends.
 The move refuses when another process runs the switch, the worker is paused or exited, the request is not saved, or a step fails.
 The refusal names the reason and the command that finishes the switch. For a paused or exited worker, this is `agents resume <staff ID>`, which also ends the pause or the exit.
-A `move` or `resume` command in a refusal names a worker by its staff ID (`staff.command_reference`), because workers of different directors can have the same name.
+A `move` or `resume` command in a refusal names a worker by its staff ID (`staff.command_reference`). Workers of different directors can have the same name.
 No command finishes a switch whose request is not saved. Its refusal names none.
 `agents move <worker> <account>` uses the same worker move for a Codex target or an open switch (`accounts._move_pane_worker`).
 It waits for the run lock. Then it reads the staff row and checks the program again.

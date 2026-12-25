@@ -669,6 +669,8 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 self.assertIn(f"To finish it, run `agents resume {identity}`.", refusal)
             command = shlex.split(refusals[source.id].split("`")[1])
             self.assertEqual(command[:2], ["agents", "resume"])
+            self.assertEqual(self.move(source, "codex", f"stopped-{source.id}").report.get("reason"),
+                             f"the member paused during the switch. To finish the move, run `agents resume {source.id}`.")
             self.check_resume_changes_the_program(source, "codex", command[2])
         self.assertEqual(self.current(other), before)
         self.assertTrue(moves.has_open_family_switch(other.id))
