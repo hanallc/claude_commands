@@ -14,7 +14,7 @@ from unittest.mock import patch
 from scripts.agents.remote import local_machine
 from scripts.production import list_records
 from scripts.production import staff
-from scripts.review_links import change_page, list_page, page_frame, studio_page
+from scripts.review_links import change_page, list_page, page_frame, save_fault, studio_page
 from scripts.review_links.browser_test_support import MarionetteFirefox, UNTIL_SCRIPT, firefox_probe_results, shared_firefox
 
 
@@ -168,6 +168,29 @@ return visible ? 'visible' : 'clipped';
   await until(()=>!keys().length,'The commands did not finish.');
   if(posts.join()!=='pause,resume,resume' || button.getAttribute('aria-checked')!=='true')
    throw Error('The commands lost their order.');
+ }catch(error){failures.push(String(error));}
+ await send('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    def test_an_org_chart_that_does_not_load_names_the_cause(self) -> None:
+        page = """<!doctype html><body><div data-studio-view><button data-studio-view-button="org-chart">Org</button></div>
+<div data-org-view></div>
+<script>""" + save_fault.SCRIPT + """
+const content=document.body,actionPath='/studio',listRequestSignal=()=>undefined;
+""" + page_frame.HELD_SEND_SCRIPT + studio_page.org_script("Studio") + """
+(async()=>{""" + UNTIL_SCRIPT + """
+ const send=fetch,failures=[],line=()=>orgView.querySelector('.org-failure')?.textContent;
+ try{
+  for(const [answer,reason] of [[()=>Promise.reject(new TypeError('Lost.')),'the Studio does not answer'],
+                                [()=>Promise.resolve(new Response('',{status:500})),'of a fault in the Studio']]){
+   window.fetch=answer;
+   orgView.replaceChildren();
+   document.querySelector('[data-studio-view-button]').click();
+   await until(line,'The page shows no text.');
+   if(line()!=='The org chart is not here yet, because '+reason+'. You do nothing.') failures.push(line());
+  }
  }catch(error){failures.push(String(error));}
  await send('/results',{method:'POST',body:JSON.stringify(failures)});
 })();

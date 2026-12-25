@@ -10,7 +10,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.production import list_records, staff, the_list
-from scripts.review_links import change_page, for_you, go_ledger, list_page, new_item_dialog, studio_page, waiting_presses
+from scripts.review_links import change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, studio_page, waiting_presses
 from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.waiting_presses import WaitingPress
@@ -23,9 +23,19 @@ REASONS = {
     "write_failed": "because the Studio cannot write to its disk", "other": "because of a fault in the Studio",
     "a_later_name": "because of a fault in the Studio",
 }
-ON_ITS_WAY = "Your answer is not saved yet. It stays here until it is saved. You do nothing."
-NOT_SAVED = ON_ITS_WAY.replace("yet.", f"yet, {REASONS['other']}.")
-NO_ANSWER = ON_ITS_WAY.replace("yet.", f"yet, {REASONS['no_answer']}.")
+
+
+def not_saved(reason: str, kind: str = "answer") -> str:
+    return f"Your {kind} is not saved yet, {REASONS[reason]}. It stays here until it is saved. You do nothing."
+
+
+def words_not_saved(reason: str) -> str:
+    return f"Your words are not saved yet, {REASONS[reason]}. They stay here until they are saved. You do nothing."
+
+
+ON_ITS_WAY = "The Studio is saving your answer. It stays here until it is saved."
+NOT_SAVED = not_saved("other")
+NO_ANSWER = not_saved("no_answer")
 
 # The page loses each answer while "block" is set. It gets no reply with "silent". The server refuses it with "refuse".
 # The server has it but cannot save it with "fail". With "wait", the server has it and has no result yet.
@@ -292,7 +302,7 @@ class SavedAnswerTests(ListPageFixture):
                     self.assertFalse(any(ask.is_open for ask in list_records.load(MORTY.id, item.id).asks))
 
     def test_a_waiting_press_names_what_is_not_saved(self) -> None:
-        """A press with words names its words. A press without words names its answer. The end of the save removes the failure text."""
+        """A press names its words, its answer or its action. The end of the save removes the failure text."""
         item = self.add("Read the plan")
         place = {"keeper": str(MORTY.id), "id": item.id}
         go = {"path": go_ledger.GO_PATH, "body": urlencode({**place, "ask": "A1", "words": "Merge it."}), "button": "Go"}
@@ -302,11 +312,16 @@ class SavedAnswerTests(ListPageFixture):
                                                                ("question", "Is it ready?", "Ask")))
         later = {"path": new_item_dialog.STUDIO_CARD_PATH, "button": "Later",
                  "body": urlencode({"studio_item": f"{MORTY.id}/{item.id}", "row": "Q1", "outcome": "later"})}
+        actions = {action: {"path": studio_page.PAGE_PATH, "body": urlencode({**place, "action": action}), "button": action}
+                   for action in ("read", "remove", "park", "schedule", "unpark", "unschedule", "start-now")}
+        close_with_words = {"path": studio_page.PAGE_PATH, "button": "Close",
+                            "body": urlencode({**place, "action": "remove", "words": "It is done."})}
+        clear = {"path": for_you_page.CLEAR_PATH, "body": urlencode({"card": "one"}), "button": "Clear"}
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=all")
             # A new page object reads each save, as a page does after a reload.
             shown = self.studio_evaluate("""(()=>{
- const [go,works,tell,question,later]=""" + json.dumps([go, works, tell, question, later]) + """,key=""" + json.dumps(f"{MORTY.id}/{item.id}") + """;
+ const [go,works,tell,question,later]=""" + json.dumps([go, works, tell, question, later]) + """,actions=""" + json.dumps(actions) + """,key=""" + json.dumps(f"{MORTY.id}/{item.id}") + """;
  function opened(save){
   let entries=[],check;
   const changes=[],window={saveOutbox:{unanswered:()=>entries,active:new Map()},
@@ -322,7 +337,7 @@ class SavedAnswerTests(ListPageFixture):
     check();
     return [...changes];
    },
-   text:answer=>savedAnswerText(presses.unsaved(key) ?? presses.find(key,answer)),
+   text:(answer,item=key)=>savedAnswerText(presses.unsaved(item) ?? presses.find(item,answer)),
   };
  }
  const result={};
@@ -341,20 +356,33 @@ class SavedAnswerTests(ListPageFixture):
  older.scan({unsavedReason:'no_answer'});
  result.olderPage=older.text('');
  result.later=texts(later,'Q1')[0];
+ result.actions=Object.fromEntries(Object.entries(actions).map(([name,save])=>[name,texts(save,'')[0]]));
+ result.closeWithWords=texts(""" + json.dumps(close_with_words) + """,'')[0];
+ const cleared=opened(""" + json.dumps(clear) + """);
+ cleared.scan({unsavedReason:'server_error',fault:'disk_full'});
+ result.clear=cleared.text('one','');
+ const sending=opened({...works,stored:false});
+ sending.scan({});
+ result.onItsWayNotStored=sending.text('');
  result.notStored=[[go,'A1'],[works,''],[tell,''],[question,'']].map(([save,answer])=>texts({...save,stored:false},answer));
  return result;
 })()""")
-        # A press that is on its way shows no reason.
-        words = "Your words are not saved yet. They stay here until they are saved. You do nothing."
+        # The save of a press that is on its way did not fail.
+        words = "The Studio is saving your words. They stay here until they are saved."
         not_stored_words = [f"Your words are not saved yet, {reason}. Keep this page open until they are saved."
                             for reason in REASONS.values()]
         self.assertEqual(shown, {
-            **{name: [[text, [False]], [text.replace("yet.", f"yet, {REASONS['disk_full']}."), [False]],
-                      [self.waiting_text(button), [True]]]
-               for name, button, text in (("go", "Go", words), ("works", "Works", ON_ITS_WAY), ("tell", "Tell", words))},
+            **{name: [[text, [False]], [failed, [False]], [self.waiting_text(button), [True]]]
+               for name, button, text, failed in (
+                   ("go", "Go", words, words_not_saved("disk_full")), ("works", "Works", ON_ITS_WAY, not_saved("disk_full")),
+                   ("tell", "Tell", words, words_not_saved("disk_full")))},
             "olderPage": NO_ANSWER,
-            "later": ON_ITS_WAY.replace("yet.", f"yet, {REASONS['no_network']}."),
-            "question": [words.replace("yet.", f"yet, {reason}.") for reason in REASONS.values()],
+            "later": not_saved("no_network"),
+            "actions": dict.fromkeys(actions, not_saved("no_network", "action")),
+            "closeWithWords": words_not_saved("no_network"),
+            "clear": not_saved("disk_full", "action"),
+            "onItsWayNotStored": "The Studio is saving your answer. Keep this page open until it is saved.",
+            "question": [words_not_saved(reason) for reason in REASONS],
             "notStored": [not_stored_words, [f"Your answer is not saved yet, {reason}. Keep this page open until it is saved."
                            for reason in REASONS.values()], not_stored_words, not_stored_words]})
 
