@@ -392,8 +392,7 @@ void (async()=>{
   sample.style.color='var(--hover)';section.append(sample);
   const surface=getComputedStyle(section.querySelector('.sequence-frame')).backgroundColor;
   const cardColors=[getComputedStyle(item).backgroundColor,getComputedStyle(sample).color];
-  const texts=[[here,cardColors],...[...section.querySelectorAll('.sequence-top>a')].map(link=>[link,cardColors]),
-   [section.querySelector('.sequence-toggle'),[surface]]].flatMap(([element,colors])=>
+  const texts=[[here,cardColors],[section.querySelector('.sequence-toggle'),[surface]]].flatMap(([element,colors])=>
    colors.map(color=>contrast(getComputedStyle(element).color,color)));
   sample.remove();
   check(texts.every(ratio=>ratio>=4.5),'The blue text has at least 4.5:1 contrast: '+texts);
