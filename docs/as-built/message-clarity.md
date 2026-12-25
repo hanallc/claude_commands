@@ -293,7 +293,8 @@ If the shared lock stays busy, the worker releases the conversation locks before
 The worker retries until the batch retry interval ends or the caller reaches its deadline, whichever comes first.
 If the release finds the shared lock busy again, the worker pauses before the next lock check.
 The first attempt reports the late messages of a director group. The repeated attempts do not report them again.
-If the last attempt finds a busy lock, the worker reports the late messages of each director conversation one more time.
+If the last attempt finds a busy lock, the worker reports the late messages of the director conversation one more time.
+A release request for one conversation reports each conversation of that director. The scan gives each conversation its own report.
 The worker keeps up to one second of the retry time for this report.
 Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
@@ -383,6 +384,11 @@ At the saved limit, the release scans the transcripts for every pending claim, i
 The release checks the claim before it reads the queue at the saved limit.
 The scan reads plain and compressed files and checks user records and queued prompts from peers.
 The scan reads each resolved file once and uses its suffix to select the decoder.
+The scan of a plain file starts at the saved byte offset.
+Without a usable offset, the scan starts near the start time of the relay attempt.
+A binary search of the record times finds this place. A margin of five minutes allows for records that are out of order.
+The scan starts at the first byte if the attempt time or the record times are not available.
+The scan of a compressed file also starts at the first byte. The deadline of the scan also limits the search.
 The scan skips damaged transcript lines.
 Before the saved limit, each scan uses the earlier of the caller's deadline and the claim's saved limit.
 At the saved limit, the scan uses the delivery timeout, subject to the caller's deadline.
