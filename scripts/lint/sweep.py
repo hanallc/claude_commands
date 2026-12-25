@@ -6764,6 +6764,14 @@ def send_sweep_notice(recipient: duty_alert.Recipient, text: str, lines: Sequenc
                           capture_output=True, text=True, check=False, timeout=send_budget.seconds())
 
 
+def merged_worktrees(scope: finished_output.MergedWorktreeSweep) -> tuple[Path, ...]:
+    """Give the linked worktrees of the merged branches. A branch without one gets a line and no judgment."""
+    trees = [tree for tree in worktrees.linked_trees(scope.checkout) if tree.branch in scope.branches]
+    for branch in sorted(scope.branches.difference(tree.branch for tree in trees)):
+        print(f"lint sweep: no worktree has the merged branch {branch!r}; the timer sweep covers all folders")
+    return tuple(tree.path for tree in trees)
+
+
 def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, *,
                            scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> list[FinishedWorktree]:
     """List the finished worktrees of each unit under the worktree root."""
@@ -6781,6 +6789,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
     unfinished = finished_worktrees.open_work(snapshot)
     rows: list[FinishedWorktree] = []
     notices = SWEEP_NOTICES.get()
+    paths = merged_worktrees(scope) if isinstance(scope, finished_output.MergedWorktreeSweep) else None
     if isinstance(scope, finished_output.AllSweepFolders):
         repositories = sorted(root.iterdir())
     else:
@@ -6800,7 +6809,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                 continue
             try:
                 assessed = finished_worktrees.assess_unit_worktrees(
-                    source, unit_folder, unit_folder.name, snapshot, keep_unfinished_work=unfinished)
+                    source, unit_folder, unit_folder.name, snapshot, paths=paths, keep_unfinished_work=unfinished)
             except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
                 print(f"kept the worktrees of {unit_folder}: {removal_guard.single_line(error)}")
                 continue
@@ -7001,10 +7010,15 @@ def remove_finished_worktree(row: FinishedWorktree, hung: set[Path] | None = Non
 
 def end_finished_worktrees(plan: removal_guard.RemovalList | removal_guard.ListMode, scope: finished_output.SweepScope,
                            steps: StepTimes, *, removing: bool) -> int:
-    """List the finished worktrees and end each one, with the approval of this kind."""
+    """List the finished worktrees and end each one, with the approval of this kind.
+
+    A sweep after a merge leaves an end that an earlier sweep did not complete to the timer sweep.
+    """
     status = 0
     with steps.step("worktrees"):
-        rows = [*unfinished_worktree_ends(plan, scope=scope), *finished_worktree_rows(plan, scope=scope)]
+        unfinished = ([] if isinstance(scope, finished_output.MergedWorktreeSweep)
+                      else unfinished_worktree_ends(plan, scope=scope))
+        rows = [*unfinished, *finished_worktree_rows(plan, scope=scope)]
         if not rows or not removing or not isinstance(plan, removal_guard.RemovalList):
             return status
         if fault := removal_approval.approval_fault(removal_approval.RemovalKind.FINISHED_WORKTREE):
@@ -7097,10 +7111,10 @@ def take_unused_folder_lock(lock: io.TextIOWrapper, scope: finished_output.Sweep
                             lint_settings: conf.ConfigRead) -> bool:
     """Take the unused-folder sweep lock, and say whether this sweep holds it.
 
-    A land to main starts a sweep of one repository. That sweep can hold the lock when the timer
-    starts the whole-disk sweep. The whole-disk sweep waits for the lock, so that the other
-    repositories keep their slot. The wait must leave the timer run inside its 20-minute limit.
-    A sweep of one repository does not wait: a running whole-disk sweep covers its folders.
+    A merge to main starts a sweep of the merged worktrees. A retirement starts a sweep of one repository.
+    Such a sweep can hold the lock when the timer starts the whole-disk sweep. The whole-disk sweep
+    waits for the lock, so that the other repositories keep their slot. The wait must leave the timer
+    run inside its 20-minute limit. The other sweeps do not wait: the next whole-disk sweep covers their folders.
     """
     def try_lock() -> bool:
         try:
@@ -7151,6 +7165,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
     With removal.mode=remove, remove free finished output, finished worktrees, and idle numbered copies.
     With judge_all, judge the parts of each output, also of one with no change since its last judgment.
+    A sweep after a merge ends only the finished worktrees of the merged branches. It judges no build folder.
     A sweep does not start in a build hold. A hold that starts after the first folder read does not stop it.
     """
     from scripts.lint import tmp_sweep
@@ -7172,7 +7187,9 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
             lock = held.enter_context(lock_path.open("a"))
             if not take_unused_folder_lock(lock, scope, lint_settings):
                 # Two sweeps never judge the same folders at one time; the second stops before its first check.
-                print("lint sweep: another unused-folder sweep runs; this sweep stops")
+                later = ("; the next timer sweep ends the merged worktrees"
+                         if isinstance(scope, finished_output.MergedWorktreeSweep) else "")
+                print(f"lint sweep: another unused-folder sweep runs; this sweep stops{later}")
                 return 0
             # A hold can start while this sweep waits for the lock.
             if build_hold_stops_sweep():
@@ -7688,7 +7705,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     # The finished worktrees go before the judgment of the build folders, so a merge to main ends them at once.
     # Their build folders go with them, so the judgment below does not list these folders.
     status = end_finished_worktrees(plan, scope, steps, removing=removing)
-    if stop_requested():
+    if stop_requested() or isinstance(scope, finished_output.MergedWorktreeSweep):
         if isinstance(plan, removal_guard.RemovalList):
             print(f"removal list: {plan.publish()}")
         print(steps.line())
@@ -7720,10 +7737,6 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                        idle_worktree_outputs=tuple(path for path in finished.idle_worktree_outputs
                                                    if not copy_record.in_build_clone(path)),
                        numbered_copies=tuple(item for item in finished.numbered_copies if not copy_record.in_build_clone(item.path)))
-    from scripts.lint import session_sweep
-
-    session_rows = (session_sweep.session_rows(plan, cutoff)
-                    if isinstance(scope, finished_output.AllSweepFolders) else session_sweep.SessionRows())
     fixed = finished_output.fixed_build_folders(root) if has_root else ()
     if isinstance(scope, finished_output.RepositorySweep):
         fixed = tuple(path for path in fixed if path.parent == root / scope.word)
@@ -7746,13 +7759,11 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     walks = target_leftovers.WALKS.set({})
     try:
         if not isinstance(plan, removal_guard.RemovalList):
+            _ = judge_sessions(plan, scope, cutoff, steps)
             _ = sweep_leftover_parts(outputs, plan, cutoff, removing=False)
             return sweep_idle_outputs(finished, plan, cutoff, notices, removing=False)
         listing = plan.publish()
         print(f"removal list: {listing}")
-        if isinstance(scope, finished_output.AllSweepFolders):
-            write_bytes_atomic(listing.with_name(FULL_SWEEP_REPORT), f"{listing.name}\n".encode("ascii"),
-                               mode=0o600)
         if removing:
             with steps.step("outputs"):
                 if finished.worktree_outputs:
@@ -7769,6 +7780,16 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
             if full_linux:
                 with steps.step("stages"):
                     status |= stages.finish()
+        # The search for Git borrowers has a time limit of use. The removals of the sessions and of the copies follow
+        # this judgment directly, so one search can serve all three (List 6305).
+        session_rows = judge_sessions(plan, scope, cutoff, steps)
+        # The published list names each session folder before its removal.
+        _ = plan.publish()
+        if isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
+            # The first-run review reads this list, so the list has the session rows before it becomes the newest one.
+            write_bytes_atomic(listing.with_name(FULL_SWEEP_REPORT), f"{listing.name}\n".encode("ascii"),
+                               mode=0o600)
+        if removing:
             status |= remove_finished_kinds(finished, session_rows, cutoff, notices, steps,
                                             remove_copies=remove_copies)
         judged = JudgedOutputs() if judge_all else JudgedOutputs.read()
@@ -7793,6 +7814,17 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
             finished_output.assess_finished_numbered_copy(copy, notices.record_failure)
     print(steps.line())
     return status if removing else 0
+
+
+def judge_sessions(plan: removal_guard.RemovalList | removal_guard.ListMode, scope: finished_output.SweepScope,
+                   cutoff: float, steps: StepTimes) -> session_sweep.SessionRows:
+    """List the ended sessions in a sweep of all managed repositories. A stopped sweep judges none."""
+    from scripts.lint import session_sweep
+
+    if not isinstance(scope, finished_output.AllSweepFolders) or stop_requested():
+        return session_sweep.SessionRows()
+    with steps.step("sessions"):
+        return session_sweep.session_rows(plan, cutoff)
 
 
 def remove_finished_kinds(finished: finished_output.FinishedBuildFolders,
@@ -7886,6 +7918,7 @@ class UnusedFolderArguments(argparse.Namespace):
     dry_run: bool = False
     judge_all: bool = False
     repo: Path | None = None
+    branch: list[str] = []
 
 
 def unused_folders_main(argv: list[str]) -> int:
@@ -7896,7 +7929,11 @@ def unused_folders_main(argv: list[str]) -> int:
     _ = parser.add_argument("--judge-all", action="store_true",
                             help="judge each output, also one with no change since its last judgment")
     _ = parser.add_argument("--repo", type=Path)
+    _ = parser.add_argument("--branch", action="append", default=[],
+                            help="end only the finished worktree of this merged branch of --repo; can occur more than one time")
     args = parser.parse_args(argv, namespace=UnusedFolderArguments())
+    if args.branch and args.repo is None:
+        parser.error("--branch requires --repo")
     if args.all_machines:
         if args.dry_run or args.repo is not None:
             parser.error("--all-machines cannot be used with --dry-run or --repo")
@@ -7905,7 +7942,9 @@ def unused_folders_main(argv: list[str]) -> int:
     try:
         scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS
         if args.repo is not None:
-            scope = finished_output.RepositorySweep(args.repo.expanduser().resolve())
+            checkout = args.repo.expanduser().resolve()
+            scope = (finished_output.MergedWorktreeSweep(checkout, frozenset(args.branch)) if args.branch
+                     else finished_output.RepositorySweep(checkout))
         return sweep_unused_folders(args.dry_run, now=time.time(), lint_settings=conf.read("lint"), scope=scope,
                                     judge_all=args.judge_all)
     except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffRefused) as error:
@@ -7926,7 +7965,8 @@ SWEEP_USAGE = f"""usage: sweep.py [options] or sweep.py <command>
   approve KIND                      Record approval for a removal kind at a terminal, with sudo.
   first-run KIND                    Show one removal kind from the newest full sweep list.
   stop KIND [KIND ...]              Switch off removal kinds until a newer approval.
-  --unused-folders [--all-machines | [--dry-run] [--judge-all] [--repo PATH]]  Sweep unused folders.
+  --unused-folders [--all-machines | [--dry-run] [--judge-all] [--repo PATH [--branch NAME]...]]
+                                    Sweep unused folders.
   --switch-removal-list             List legacy build folders for the switch."""
 
 

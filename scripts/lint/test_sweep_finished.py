@@ -2629,6 +2629,16 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(status, 0, printed)
         self.assertFalse(path.exists())
 
+    def test_a_sweep_after_a_merge_stops_while_one_runs_and_names_the_timer_sweep(self) -> None:
+        lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        scope = finished_output.MergedWorktreeSweep.__new__(finished_output.MergedWorktreeSweep)
+        with lock_path.open("a") as running, redirect_stdout(io.StringIO()) as printed:
+            fcntl.flock(running, fcntl.LOCK_EX)
+            status = sweep.sweep_unused_folders(False, now=self.now, lint_settings=conf.read("lint"), scope=scope)
+        self.assertEqual(status, 0)
+        self.assertEqual(printed.getvalue(), "lint sweep: another unused-folder sweep runs; this sweep stops; "
+                                             + "the next timer sweep ends the merged worktrees\n")
 
     def test_a_whole_disk_sweep_waits_for_a_running_sweep_and_then_runs(self) -> None:
         path = self.idle_copy(1)
@@ -4700,6 +4710,29 @@ if mode == "keeps":
             row["run"] = str(run)
     (home / "staff.json").write_text(json.dumps(record))
 sweep = [str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"), "--unused-folders"]
+merged = mode.startswith("merged=")
+if merged or mode == "again":
+    # The end line tells how many outputs the sweep judged.
+    sweep = [sweep[0], "-c", (
+        "import sys\\n"
+        "sys.path.insert(0, sys.argv[1])\\n"
+        "from scripts.lib import finished_output\\n"
+        "from scripts.lint import sweep\\n"
+        "judged = set()\\n"
+        "judge, parts = finished_output.finished_build_folders, sweep.sweep_leftover_parts\\n"
+        "def count_judge(*arguments, on_assess, **options):\\n"
+        "    return judge(*arguments, on_assess=lambda path: (judged.add(path), on_assess(path)), **options)\\n"
+        "def count_parts(outputs, *arguments, **options):\\n"
+        "    judged.update(outputs)\\n"
+        "    return parts(outputs, *arguments, **options)\\n"
+        "finished_output.finished_build_folders, sweep.sweep_leftover_parts = count_judge, count_parts\\n"
+        "status = sweep.main(['--unused-folders', *sys.argv[2:]])\\n"
+        "print('judged outputs:', len(judged))\\n"
+        "raise SystemExit(status)\\n"), checkout]
+if merged:
+    if "dirty" in names:
+        (units / "dirty/new.txt").write_text("keep")
+    sweep += ["--repo", str(source), *(f"--branch={branch}" for branch in mode.removeprefix("merged=").split(","))]
 if mode == "stop":
     # The process stops directly after Git removed the checkout.
     sweep = [sweep[0], "-c", (
@@ -4842,6 +4875,40 @@ class FinishedWorktreePartsProofTests(unittest.TestCase):
                     sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record).unlink()
                 printed = self.run_sweep(sandbox, "remove", "landed")
                 self.assertEqual(self.parts(sandbox, "landed"), (True, True, True, True), printed)
+
+    def test_a_sweep_after_a_merge_ends_only_the_worktree_of_the_merged_branch(self) -> None:
+        sandbox = self.sandbox("landed", "other", "dirty")
+        units = sandbox.home / "worktrees/proof/unit"
+        printed = self.run_sweep(sandbox, "merged=landed,dirty,absent", "landed", "other", "dirty")
+        self.assertEqual(self.parts(sandbox, "landed"), (False, False, False, False), printed)
+        self.assertFalse(sandbox.host_path(PRIVATE / "landed").exists())
+        for name in ("other", "dirty"):
+            self.assertEqual(self.parts(sandbox, name), (True, True, True, True), printed)
+        self.assertIn(f"kept {units / 'dirty'}: {checkout_safety.WorktreeKeepReason.DIRTY.value}", printed)
+        self.assertNotIn(str(units / "other"), printed)
+        self.assertIn("no worktree has the merged branch 'absent'; the timer sweep covers all folders\n", printed)
+        self.assertIn("judged outputs: 0\n", printed)
+
+        printed = self.run_sweep(sandbox, "again")
+        self.assertEqual(self.parts(sandbox, "other"), (False, False, False, False), printed)
+        self.assertEqual(self.parts(sandbox, "dirty"), (True, True, True, True), printed)
+        self.assertEqual(sandbox.host_path(units / "dirty/new.txt").read_text(), "keep")
+        self.assertIn("judged outputs: 1\n", printed)
+
+    def test_one_sweep_ends_the_worktrees_of_two_merged_branches(self) -> None:
+        sandbox = self.sandbox("first", "second", "other")
+        printed = self.run_sweep(sandbox, "merged=first,second", "first", "second", "other")
+        for name in ("first", "second"):
+            self.assertEqual(self.parts(sandbox, name), (False, False, False, False), printed)
+        self.assertEqual(self.parts(sandbox, "other"), (True, True, True, True), printed)
+        self.assertIn("judged outputs: 0\n", printed)
+
+    def test_a_sweep_after_a_merge_of_an_unknown_branch_judges_nothing(self) -> None:
+        sandbox = self.sandbox("landed")
+        printed = self.run_sweep(sandbox, "merged=absent", "landed")
+        self.assertEqual(self.parts(sandbox, "landed"), (True, True, True, True), printed)
+        self.assertNotIn(str(sandbox.home / "worktrees/proof/unit/landed"), printed)
+        self.assertIn("judged outputs: 0\n", printed)
 
     def test_the_next_sweep_ends_the_parts_that_a_stop_left(self) -> None:
         sandbox = self.sandbox("landed")

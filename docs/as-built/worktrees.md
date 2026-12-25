@@ -83,7 +83,7 @@ The command removes the pending file after all required steps succeed.
 ## Finish
 
 `worktrees.py finish <path>` ends a phase worktree after its merge reaches main.
-The unused-folder sweep ends each finished worktree with the same function. [Build folders](build-folders.md) gives the rule and the approval.
+The unused-folder sweep ends each finished worktree with the same function. After a push to main, it does this at once for the worktrees of the merged branches. [Build folders](build-folders.md) gives the rule and the approval.
 The sweep keeps a checkout whose HEAD is detached or on another branch than the record names.
 Before it removes the checkout, it checks these conditions.
 
