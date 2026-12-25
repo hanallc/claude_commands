@@ -536,6 +536,39 @@ class WorkerCommandTests(unittest.TestCase):
             session_dir=self.run_dir, slot="impl", phase="8", kind=role,
             launcher_command=["assign.sh", "--phase", "8", "--prompt", str(self.prompt)], reply=self.reply)
 
+    def use_claude_workers(self) -> None:
+        profiles = {"worker." + role: "claude:opus:high, codex:gpt-test:high" for role in ("implement", "test", "fix")}
+        _ = write_registry(self.fixture.root / "conf/models.conf", {
+            "roles": {**profiles, "worker.review": "claude:opus:xhigh, codex:gpt-test:high"}})
+
+    @contextmanager
+    def starts_without_transcript(self) -> Generator[None]:
+        """A live Claude session has a process record, but no transcript before its first prompt."""
+        start = cast(Callable[..., worker_panes.WorkerStart], worker_panes.start_or_resume)
+
+        def started(*arguments: object, **options: object) -> worker_panes.WorkerStart:
+            result = start(*arguments, **options)
+            if isinstance(result, worker_panes.OpenWorker):
+                session = result.row.current_session
+                pid = self.fixture.world.foreground[result.pane][0]
+                with patch.dict(os.environ, {"FAKE_CLAUDE_PID": str(pid)}):
+                    record_fixture_claude_start(["--resume", session])
+                for path in sessions.transcript_locations(session):
+                    path.unlink()
+            return result
+
+        with (patch.object(worker_panes, "start_or_resume", side_effect=started),
+              patch.object(stop_resume, "release_source", side_effect=self.fixture.release_source)):
+            yield
+
+    def next_phase(self, phase: str) -> None:
+        """Finish the open phase, then start the named one."""
+        for arguments in (["finish-phase", "--status", "completed"],
+                          ["start-phase", "--phase-id", phase, "--phase-title", "Next phase"]):
+            with (patch.object(sys, "argv", ["progress_history.py", *arguments, "--session-dir", str(self.run_dir)]),
+                  redirect_stdout(io.StringIO())):
+                progress_history.main()
+
     @contextmanager
     def rename_at_worker_lock(self, row: staff.StaffRow, name: str, *, replacement: staff.StaffRow | None = None
                               ) -> Generator[None]:
@@ -3782,11 +3815,7 @@ class WorkerCommandTests(unittest.TestCase):
         earlier = self.receipt()
         self.assertIsInstance(earlier, worker.DispatchComplete)
         delivery = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
-        for arguments in (["finish-phase", "--status", "completed"],
-                          ["start-phase", "--phase-id", "9", "--phase-title", "Next phase"]):
-            with (patch.object(sys, "argv", ["progress_history.py", *arguments, "--session-dir", str(self.run_dir)]),
-                  redirect_stdout(io.StringIO())):
-                progress_history.main()
+        self.next_phase("9")
         following = self.prompt.with_name("next-phase.md")
         atomic_file.write_text_atomic(following, "Build the next phase.\n")
         with (patch.object(worker, "_spawn_compaction") as compaction,
@@ -3805,6 +3834,94 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(self.agent.compactions, [])
         self.assertTrue(line.startswith("Read the unchanged prompt file "), line)
         self.assertEqual(worker.dispatch_receipt(current, delivery.line, delivery.completion_id, run=self.run_dir), earlier)
+
+    def test_a_new_run_prompts_a_claude_worker_that_has_a_stopped_pass(self) -> None:
+        self.use_claude_workers()
+        next_run = self.run_dir.with_name("next-run")
+        next_run.mkdir()
+        state = cast(dict[str, object], json.loads((self.run_dir / unit_runs.STATE_FILE).read_text()))
+        state["history_file"] = str(pane_fixtures.prepare_recorder_history(next_run / "history.jsonl"))
+        atomic_file.write_text_atomic(next_run / unit_runs.STATE_FILE, json.dumps(state))
+        self.agent.finish_after = 1
+        with fake_unit_host.private_process_registry():
+            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+            row = self.agent.row(self.agent.submitted[-1][0])
+            _ = self.fixture.world.stop(row, self.fixture.world)
+            self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
+            _ = turn_end.recover_stopped_in_run(self.run_dir, row.id)
+            prompts = len(self.agent.submitted)
+            with (patch.object(self, "run_dir", next_run), patch.object(self, "reply", next_run / self.reply.name),
+                  self.starts_without_transcript(), redirect_stderr(io.StringIO()) as errors):
+                self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED, errors.getvalue())
+            current = self.agent.row(self.agent.submitted[-1][0])
+        self.assertEqual(len(self.agent.submitted), prompts + 1)
+        self.assertEqual(current.id, row.id)
+        self.assertNotEqual(current.current_session, row.current_session)
+        self.assertNotIn("--resume", self.fixture.world.requests[-1][1])
+
+    def test_a_start_that_stops_before_its_prompt_gets_an_empty_conversation_at_the_retry(self) -> None:
+        self.use_claude_workers()
+        parent = self.fixture.parent
+
+        def assign_phase(phase: str) -> worker.DispatchSubmission | worker.ExitCode:
+            return worker.dispatch(parent.id, staff.WorkerName.parse("impl"), "impl", self.prompt,
+                session_dir=self.run_dir, slot="impl", phase=phase, kind="impl",
+                launcher_command=["assign.sh", "--phase", phase], reply=self.run_dir / f"reply-{phase}.md")
+
+        with fake_unit_host.private_process_registry(), self.starts_without_transcript():
+            self.assertIs(assign_phase("8"), worker.DispatchSubmission.SUBMITTED)
+            staff_id = self.agent.row(self.agent.submitted[-1][0]).id
+            stops: tuple[tuple[str, object, str], ...] = (
+                ("9", progress_history, "begin_dispatch"), ("10", worker, "dispatch_turn"))
+            for phase, module, step in stops:
+                with self.subTest(stopped_at=step):
+                    self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+                    self.next_phase(phase)
+                    prompts = len(self.agent.submitted)
+                    with patch.object(module, step, side_effect=OSError("stopped")), self.assertRaises(OSError):
+                        _ = assign_phase(phase)
+                    stopped = staff.by_id(staff_id)
+                    assert stopped is not None
+                    _ = self.fixture.world.stop(stopped, self.fixture.world)
+                    for path in Path(os.environ["NOTIFIER_SESSIONS_DIR"]).glob("*.json"):
+                        if stopped.current_session in path.read_text():
+                            path.unlink()
+                    self.assertIsInstance(staff.backend(stopped), staff.BackendUnavailable)
+                    launches = len(self.fixture.world.launches)
+                    with patch.object(worker_admission, "discover_claude_config_dirs",
+                                      return_value=([], OSError("the home is unreadable"))):
+                        self.assertEqual(assign_phase(phase), worker.ExitCode.UNCERTAIN)
+                    self.assertEqual(len(self.fixture.world.launches), launches)
+                    self.assertEqual(staff.by_id(staff_id), stopped)
+                    self.assertIs(assign_phase(phase), worker.DispatchSubmission.SUBMITTED)
+                    self.assertEqual(len(self.fixture.world.launches), launches + 1)
+                    self.assertNotIn("--resume", self.fixture.world.requests[-1][1])
+                    self.assertEqual(len(self.agent.submitted), prompts + 1)
+                    current = self.agent.row(self.agent.submitted[-1][0])
+                    self.assertEqual(current.id, staff_id)
+                    self.assertNotEqual(current.current_session, stopped.current_session)
+
+    def test_restore_after_an_earlier_phase_keeps_the_conversation(self) -> None:
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+        row = self.agent.row(self.agent.submitted[-1][0])
+        self.next_phase("9")
+        _ = progress_history.begin_dispatch(self.run_dir, slot="impl", phase="9", role="impl",
+            worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"], prompt=self.prompt, kind="impl", lens="")
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        launches = len(self.fixture.world.launches)
+        with (patch.object(stop_resume, "release_source", side_effect=self.fixture.release_source) as released,
+              patch.object(worker, "_resume_launcher", return_value=worker.ExitCode.OK) as resume):
+            self.assertEqual(worker.restore(self.fixture.parent.id), worker.ExitCode.OK)
+        released.assert_not_called()
+        resume.assert_called_once()
+        restored = staff.by_id(row.id)
+        assert restored is not None
+        self.assertEqual(restored.current_session, row.current_session)
+        self.assertEqual(len(self.fixture.world.launches), launches + 1)
+        arguments = self.fixture.world.requests[-1][1]
+        self.assertIn("resume", arguments)
+        self.assertIn(str(row.current_session), arguments)
 
     def test_closed_conversation_compacts_before_the_next_dispatch(self) -> None:
         for index, (tokens, failure) in enumerate(((43000, ""), (43001, ""), (43001, "compact unavailable"))):
@@ -6131,6 +6248,13 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertEqual(worker.select_worker(self.fixture.parent.id, "impl", staff.snapshot(),
                                                       work=worker.AssignedPhase(run, phase)),
                                  staff.WorkerName.parse(expected))
+        with (patch.object(sys, "argv", ["progress_history.py", "finish-phase", "--phase-id", "9", "--status", "completed",
+                                        "--session-dir", str(self.run_dir)]), redirect_stdout(io.StringIO())):
+            progress_history.main()
+        # The open phase 8 can still get a repair, so its worker keeps its conversation.
+        self.assertEqual(worker.select_worker(self.fixture.parent.id, "impl", staff.snapshot(),
+                                              work=worker.AssignedPhase(self.run_dir, "10")),
+                         staff.WorkerName.parse("impl2"))
 
     def test_selector_uses_role_number_order_and_reuses_a_stopped_worker(self) -> None:
         second = self.opened("impl2")

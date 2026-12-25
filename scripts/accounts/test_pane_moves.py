@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from contextlib import ExitStack
 from uuid import uuid4
@@ -15,8 +16,10 @@ from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, test_accounts, test_moves, unit_watchdog
 from scripts.agents import restart, stop_results, stop_resume, worker_lifecycle
-from scripts.direct import progress_history
+from scripts.berth import work_name
+from scripts.direct import phase_paths, progress_history
 from scripts.herdr import herdr, worker_panes
+from scripts.lib import atomic_file, unit_runs
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
@@ -77,6 +80,34 @@ class PaneMoveRecoveryTests(unittest.TestCase):
                 result = pane_moves.move_worker(row, staff.snapshot(), target, "Hand move.", fixture.run_dir)
                 self.assertIsInstance(result, stop_results.ClaudeUp, result)
                 self.assertEqual(sum(command[:2] == ("agent", "prompt") for command in fixture.world.commands), prompts)
+
+    def test_a_move_after_an_earlier_phase_keeps_the_conversation(self) -> None:
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+        row = fixture.worker()
+        fixture.dispatch(row)
+        row = staff.by_id(row.id)
+        assert row is not None
+        path = fixture.run_dir / unit_runs.STATE_FILE
+        state = cast(dict[str, object], json.loads(path.read_text()))
+        passes = cast(dict[str, dict[str, object]], state["pass"])
+        passes[row.name]["phase"] = {"id": "earlier"}
+        state["open_phases"] = [{"id": "later", "title": "Later", "instance_id": "later-phase",
+                                 "started_at": 2, "status": "active"}]
+        atomic_file.write_text_atomic(path, json.dumps(state))
+        atomic_file.write_text_atomic(fixture.run_dir / "history.jsonl", json.dumps({
+            "event_type": "pass_started", "worker_id": row.id, "phase_id": "earlier"}) + "\n")
+        directory = phase_paths.phase_directory(fixture.run_dir, "later")
+        directory.mkdir(parents=True)
+        atomic_file.write_text_atomic(directory / work_name.WORK_NAME_FILE,
+                                      work_name.legacy_work_name(fixture.owner.current_session, "later"))
+        self.assertIs(worker_panes.last_pass(row, fixture.run_dir, "later"), worker_panes.LastPass.OTHER_WORK)
+        result = pane_moves.move_worker(row, staff.snapshot(), "claude2", "Hand move.", fixture.run_dir)
+        self.assertIsInstance(result, stop_results.ClaudeUp, result)
+        moved = staff.by_id(row.id)
+        assert moved is not None
+        self.assertEqual(moved.current_session, row.current_session)
+        arguments = fixture.world.requests[-1][1]
+        self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
 
     def test_selection_keeps_a_closed_worker_with_an_admitted_move(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())

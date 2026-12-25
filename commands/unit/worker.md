@@ -35,8 +35,9 @@ Pane launchers call `assign <role> <prompt-file>` with these options:
 - `--early-ready <sentinel>` for a review with two stages
 
 Use `impl`, `test`, `fix`, or `review` as the explicit role.
-Selection first takes an idle worker whose last pass has this run and this phase.
-Then it takes the first idle or resumable worker in role-number order.
+Selection sees only workers of the assigned role.
+It first takes an idle worker whose last pass has this run and this phase.
+Then it takes an idle or closed worker whose last phase is not open in this run, then the others. Each group is in role-number order.
 An assign with another run or phase starts an empty conversation and keeps the worker's row and name.
 An assign with the same run and phase continues the conversation.
 The first standard assignment creates the default team.

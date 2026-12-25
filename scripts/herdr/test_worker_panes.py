@@ -163,6 +163,7 @@ class PaneWorld(herdr.Herdr):
         self.requests: list[tuple[str, list[str], dict[str, str]]] = []
         self.outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted = herdr.PromptSubmissionNotRequired()
         self.interrupt = ""
+        self.fresh_launches: dict[str, int] = {}
         self.layouts: dict[str, dict[str, object]] = {}
         self.layout_changes: list[tuple[str, float]] = []
         self.unreadable = False
@@ -429,6 +430,15 @@ class PaneWorld(herdr.Herdr):
             return LAUNCH_PREPARED_AGENT(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
                 agent=agent, reported_unknown=reported_unknown, agent_name=agent_name, configured=configured)
 
+    def fresh_identity(self, server_name: str) -> str:
+        """Give a launch without a session a native ID that no staff row has."""
+        while True:
+            number = self.fresh_launches.setdefault(server_name, 1)
+            identity = fixture_runtime_id(f"backend-{server_name}" + (f"#{number}" if number > 1 else ""))
+            if staff.snapshot().by_current_session(identity) is None:
+                return identity
+            self.fresh_launches[server_name] = number + 1
+
     def launch(self, name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
                prepared: herdr.PreparedAgentEnvironment, kind: str, agent_arguments: list[str],
                opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
@@ -461,7 +471,7 @@ class PaneWorld(herdr.Herdr):
             self.interrupt = ""
             raise OSError("interrupted after split")
         identity = next((agent_arguments[index + 1] for index, argument in enumerate(agent_arguments[:-1])
-                         if argument in ("--resume", "resume", "--session-id")), fixture_runtime_id("backend-" + server_name))
+                         if argument in ("--resume", "resume", "--session-id")), "") or self.fresh_identity(server_name)
         self.activate(identity, pane, cast(Literal["claude", "codex"], kind))
         pid, family, _ = self.foreground[pane]
         identity = self.processes[pid].identity.id
@@ -2240,9 +2250,12 @@ class WorkerPaneTests(StaffTestCase):
                           patch.dict(os.environ, {"UNIT_RUN_DIR": str(run)})):
                         self.world.foreground = {"w1:p0": self.world.foreground["w1:p0"]}
                         row = self.worker(f"impl{index + 1}", family=family)
-                        pane = f"w1:p{len(self.world.used_panes) + 1}"
+                        _ = self.run_state()
+                        pane = ""
                         if opened:
-                            self.world.add(row, pane, family=family)
+                            started = self.start_phase(row.name, run, "earlier")
+                            assert isinstance(started, worker_panes.OpenWorker), started
+                            pane = started.pane
                         dispatch = self.recorded_dispatch(row, "completed", at=10)
                         target = run
                         if work == "new run":
@@ -2266,7 +2279,7 @@ class WorkerPaneTests(StaffTestCase):
                         self.assertNotIn("resume", arguments)
                         self.assertNotIn("--resume", arguments)
                         self.assertNotIn(str(row.current_session), arguments)
-                        self.assertNotIn(pane if opened else "", self.world.locations)
+                        self.assertNotIn(pane, self.world.locations)
                         backend = staff.backend(row)
                         assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend))
                         self.assertTrue(worker_admission.transcript_source(row, backend).is_file())
@@ -2275,6 +2288,8 @@ class WorkerPaneTests(StaffTestCase):
         run = self.run_state()
         row = self.worker(family="codex")
         _ = self.recorded_dispatch(row, "completed", at=10)
+        row = staff.by_id(row.id)
+        assert row is not None
         with patch.object(stop_resume, "release_source", side_effect=self.release_source):
             with patch.object(staff, "update_current_session", side_effect=staff.StaffRefused("publication unavailable")):
                 failed = self.start_phase(row.name, run, "later")
@@ -2291,6 +2306,8 @@ class WorkerPaneTests(StaffTestCase):
         _ = self.recorded_dispatch(row, "completed", at=10)
         self.record_command("finish-phase", "--status", "completed", at=12)
         self.record_command("start-phase", "--phase-id", "later", "--phase-title", "Later", at=13)
+        row = staff.by_id(row.id)
+        assert row is not None
         self.assertIs(worker_panes.last_pass(row, run, "earlier"), worker_panes.LastPass.THIS_PHASE)
         self.assertIs(worker_panes.last_pass(row, run, "later"), worker_panes.LastPass.OTHER_WORK)
         with (run / "history.jsonl").open("a", encoding="utf-8") as ledger:

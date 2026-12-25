@@ -328,7 +328,7 @@ See [build-memory-admission.md](build-memory-admission.md) for the keep list, en
   If the staff row is also absent, it removes the recipient from the cycle's recipient list.
   Release omits that recipient from `Not reached` and skips it on retry.
   It records `WorkerClosed` when the sender finds a closed Codex worker with no route.
-  The next assignment resumes a closed worker.
+  The next assignment starts a closed worker.
   The notice names each hold, its purpose, and its start time in the user zone.
   For example: `fps hold for frame capture, from 07:33:20 EST`.
   An old cycle without a purpose still names the hold and its start time.

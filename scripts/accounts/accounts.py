@@ -5054,7 +5054,7 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
 
 def move_result_line(result: SessionMoveOutcome) -> str:
     if isinstance(result, SessionIdlePaneClosed):
-        return f"{result.session_id}: idle pane closed; the next assign resumes its conversation"
+        return f"{result.session_id}: idle pane closed; the next assign starts it"
     if isinstance(result, SessionMoveRefused):
         return f"{result.session_id}: not moved: {result.reason}"
     if isinstance(result, stop_results.ResumePending):
@@ -5231,7 +5231,7 @@ def _preview_worker_moves(target: str, why: str) -> GroupMoveDryRun:
             nothing += 1
             continue
         if isinstance(decision, IdleWorkerPaneClose):
-            preview = f"would close its idle pane; the next assign resumes it on {target}"
+            preview = f"would close its idle pane; the next assign starts it on {target}"
         else:
             preview = (f"not moved: {decision.reason}" if isinstance(decision, SessionMoveRefused) else
                        f"would stop and resume the same conversation on {target} in its worker pane")

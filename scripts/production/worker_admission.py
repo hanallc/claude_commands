@@ -19,7 +19,10 @@ from typing import BinaryIO, cast
 from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import pane_launch
 from scripts.lib import unit_runs
-from scripts.lib.transcripts import codex_rollouts, open_transcript, uncompressed_path
+from scripts.lib.transcripts import (
+    claude_transcript_candidates, codex_rollouts, discover_claude_config_dirs, open_transcript, uncompressed_path,
+)
+from scripts.lib.transcripts import transcript_source as transcript_file
 from scripts.production import staff, session_staff
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents.stop_results import ReleaseSource, SourceReleased
@@ -287,6 +290,35 @@ def transcript_source(row: staff.StaffRow, backend: staff.ClaudeBackend | staff.
     if not paths:
         raise ValueError("no source transcript found")
     return max(paths, key=lambda path: path.stat().st_mtime)
+
+
+def has_transcript(row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend | staff.BackendUnavailable) -> bool:
+    """A session that got no prompt can have no transcript. An unreadable Claude home raises OSError."""
+    if not isinstance(backend, staff.BackendUnavailable):
+        try:
+            return transcript_source(row, backend).is_file()
+        except ValueError:
+            if isinstance(backend, staff.CodexBackend):
+                return False
+    elif isinstance(row.home, staff.SessionHome):
+        home = row.home.path
+        if any(True for folder in ("sessions", "archived_sessions") for _ in codex_rollouts(home / folder, row.current_session)):
+            return True
+    directories, unreadable = discover_claude_config_dirs()
+    if unreadable is not None:
+        raise OSError(str(unreadable)) from unreadable
+    for directory in directories:
+        try:
+            candidates = tuple(claude_transcript_candidates(directory, row.current_session))
+        except FileNotFoundError:
+            continue
+        for candidate in candidates:
+            try:
+                _ = transcript_file(candidate).stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            return True
+    return False
 
 
 def reply_ends_dispatch(reply: str, dispatch_id: str) -> bool:

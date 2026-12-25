@@ -2550,6 +2550,10 @@ def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached:
             delivery = pass_recorder.dispatch_delivery(passed)
             if receipt is None or receipt.completion_id != delivery.completion_id or receipt.line != delivery.line:
                 continue
+            if receipt.worker_session and receipt.worker_session != row.current_session:
+                # The current session cannot hold a reply to a pass of another session.
+                reusable.add(receipt.instance_id)
+                continue
             result = dispatch_receipt(row, receipt.line, receipt.completion_id, run=directory, pane_pass=receipt,
                                       require_transcript=True)
             if isinstance(result, DispatchEvidenceUnknown):
@@ -2619,6 +2623,14 @@ class NoAssignedPhase(Enum):
     ADD = "the command adds a worker without work"
 
 
+def _phase_order(last: worker_panes.LastPass | worker_panes.LastPassUnreadable) -> int:
+    """Put the worker of this phase first, and the worker of another open phase last."""
+    if last is worker_panes.LastPass.THIS_PHASE:
+        return 0
+    # That worker can still get a repair, so it keeps its conversation if another worker is free.
+    return 2 if last is worker_panes.LastPass.OPEN_PHASE or isinstance(last, worker_panes.LastPassUnreadable) else 1
+
+
 def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot, *,
                   runs: unit_runs.LauncherRunDirectories | None = None,
                   work: AssignedPhase | NoAssignedPhase = NoAssignedPhase.ADD) -> (
@@ -2630,9 +2642,10 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
     candidates.sort(key=lambda item: _assignment_role_number(item.row, role))
     reusable = [item for item in candidates if worker_panes.worker_state(item) == "idle"]
     if isinstance(work, AssignedPhase):
-        # The worker that knows this phase repairs its own work.
-        reusable.sort(key=lambda item: worker_panes.last_pass(item.row, work.run, work.phase, record=record)
-                      is not worker_panes.LastPass.THIS_PHASE)
+        # One selection reads the state and the history ledger of a run one time.
+        read, history = cache(worker_panes.run_state), cache(worker_panes.run_history)
+        reusable.sort(key=lambda item: _phase_order(worker_panes.last_pass(
+            item.row, work.run, work.phase, record=record, read=read, history=history)))
     additional_runs = (work.run,) if isinstance(work, AssignedPhase) else ()
     if (chosen := _first_reusable(parent, role, record, reusable, runs=runs, additional_runs=additional_runs)) is not None:
         return chosen
@@ -4097,7 +4110,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             if restore_idle(state, hold, selected_row):
                                 continue
                             if only != "all" and report is None:
-                                print(f"{name}: closed; its next assign resumes it")
+                                print(f"{name}: closed; its next assign starts it")
                             if isinstance(report, RestoreReport):
                                 report.skipped[state.row.id] = "The worker has no active dispatch"
                             continue
@@ -4234,7 +4247,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         elif restore_idle(state, hold, selected_row):
                             continue
                         if only != "all" and report is None:
-                            print(f"{name}: closed; its next assign resumes it")
+                            print(f"{name}: closed; its next assign starts it")
                         if isinstance(report, RestoreReport):
                             report.skipped[state.row.id] = "The worker has no active dispatch"
                         continue

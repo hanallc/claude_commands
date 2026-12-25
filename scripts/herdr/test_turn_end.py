@@ -3713,13 +3713,19 @@ class TurnEndTests(unittest.TestCase):
                 if recovery == "managed review":
                     self.assertIsNotNone(staff.by_id(row.id))
                     self.assertEqual(errors.getvalue(), "")
-                # Another run is new work, so the old pane closes and the worker has a new session.
-                self.assertNotIn(pane, self.case.fixture.world.locations)
-                self.assertEqual(self.case.fixture.world.closed, [*closed, (pane, "terminal-" + pane)])
                 current = self.case.agent.row(self.case.agent.submitted[-1][0])
                 self.assertEqual(current.id, row.id)
-                self.assertNotEqual(current.current_session, row.current_session)
                 self.assertEqual(worker_panes.worker_run(current), next_run)
+                if recovery == "managed review":
+                    # A document reviewer keeps its conversation for the next run.
+                    self.assertIn(pane, self.case.fixture.world.locations)
+                    self.assertEqual(self.case.fixture.world.closed, closed)
+                    self.assertEqual(current.current_session, row.current_session)
+                else:
+                    # Another run is new work, so the old pane closes and the worker has a new session.
+                    self.assertNotIn(pane, self.case.fixture.world.locations)
+                    self.assertEqual(self.case.fixture.world.closed, [*closed, (pane, "terminal-" + pane)])
+                    self.assertNotEqual(current.current_session, row.current_session)
 
     def test_restored_stage_one_done_submits_stage_two(self) -> None:
         name = "review"

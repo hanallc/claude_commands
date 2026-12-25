@@ -133,9 +133,11 @@ Use `worker.py end <name>` only for permanent removal.
 Each new item or phase starts an empty conversation for the worker, on Claude and on Codex.
 The worker keeps its staff ID and its name. It knows nothing of its earlier work.
 An assign in the same run and phase continues the conversation, for each role. A repair is such an assign.
-Assign without `--to`. The selector first takes a free worker of this phase, then the first free worker. It skips a held worker.
+Assign without `--to`. The selector sees only workers of the assigned role, and it skips a held worker.
+It first takes a free worker of this phase, then a free worker whose last phase is not open, then the first free worker.
 It makes a new worker only when every worker of the role is in work. `worker.py add` without a name selects the same way.
 Use `--to` only to continue a named worker's own work, with its short name from `worker.py list all`.
+A repair with `--role fix` is such work: use `--to` with the name of the worker that wrote the code.
 Keep every busy or unknown worker unchanged.
 Successful prompt delivery returns the launcher.
 The transcript prevents replay and proves completion with the matching `DONE <dispatch id>` reply.

@@ -21,15 +21,22 @@ Unit workers keep their staff rows and names across assignments.
 Staff records identify each worker independently of its current session, run or account.
 `worker_panes.last_pass` compares the last pass of a worker with the run and the phase of the assignment.
 An assignment with the same run and the same phase resumes the native conversation, for each role.
+A worker with the role `astra-reviewer` keeps its conversation for each assignment while its holder keeps the worker.
 An assignment with another run or another phase is new work. It starts an empty native conversation.
 New work uses the family switch path without an extract, so it sends no `/compact` and no text of the old conversation.
 The old conversation file stays on disk. The old pane closes and a new pane opens in the director's tab.
 A retry of the same pass, a restore, an account move, an answer and a run result always keep the conversation.
 A worker with no earlier pass keeps its conversation.
+A start can stop before the first prompt and leave a closed Claude worker whose session has no transcript.
+The next assignment starts an empty session for that worker, because Claude cannot resume such a session.
+If a Claude home is unreadable, that assignment stops and starts no session.
+A stopped pass of an earlier session does not hold a worker that has a new session.
 If the last pass or its phase is unreadable, the launcher refuses with one line and starts no session.
 A busy or unknown worker keeps its conversation, because `can_close` and the worker lock apply before the new start.
-Without `--to`, selection first takes an idle worker whose last pass has this run and this phase.
-Then it takes the first idle worker in role-number order.
+Without `--to`, `select_worker` reads the workers of the assigned role with no hold.
+It first takes an idle worker whose last pass has this run and this phase.
+Then it takes an idle worker whose last phase is not open in this run, then the others. Each group is in role-number order.
+Thus a worker that can still get a repair keeps its conversation if another worker is free.
 If a new start fails before publication, the staff row keeps the old session. The next assignment starts again.
 Codex code review uses read-only review workers.
 Codex workers compact before an assignment that continues their conversation if their recorded token count exceeds `unit_compact_above_tokens`.
@@ -1108,7 +1115,6 @@ Daemon sessions retain their `codex:<thread>` route.
 
 Unit retirement stops workers through the pane worker path.
 DONE closure preserves worker rows and conversations.
-`select_worker` gives the next task to the first idle worker with no hold, in role-number order.
 `worker.py add` without a name uses the same selector. It takes the lowest free name only when no idle worker is free.
 A worker name is a role and the lowest free number, for example `impl2`.
 `worker_for_name` applies this to `worker.py add --name` and to `assign.sh --new-worker` and `--to`.

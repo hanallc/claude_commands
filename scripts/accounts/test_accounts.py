@@ -11483,7 +11483,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
             self.assertEqual(self.fixture.staff_state(), before)
         assert isinstance(result, accounts.GroupMoveDryRun)
         self.assertEqual(sorted(result.lines), sorted((
-            f"{opened.name} ({opened.id}): would close its idle pane; the next assign resumes it on codex2",
+            f"{opened.name} ({opened.id}): would close its idle pane; the next assign starts it on codex2",
             f"{kept.name} ({kept.id}): would stop and resume the same conversation on codex2 in its worker pane; "
             + f"Detached run {kept.name} remains live. "
             + f"Result: {self.run_dir}/detached_runs/{kept.name}.json; "
@@ -11491,8 +11491,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
             + f"`cat -- {self.run_dir}/detached_runs/{kept.name}.json {self.run_dir}/detached_runs/{kept.name}.log`. "
             + "Its result follows this worker after the move.",
             f"{locked.name} ({locked.id}): not moved: dispatch lock is held",
-            f"{stopped.name} ({stopped.id}): would close its idle pane; the next assign resumes it on codex2",
-            f"{unknown.name} ({unknown.id}): would close its idle pane; the next assign resumes it on codex2",
+            f"{stopped.name} ({stopped.id}): would close its idle pane; the next assign starts it on codex2",
+            f"{unknown.name} ({unknown.id}): would close its idle pane; the next assign starts it on codex2",
             "2 workers: nothing to move",
         )))
         for row in (closed, empty, other):

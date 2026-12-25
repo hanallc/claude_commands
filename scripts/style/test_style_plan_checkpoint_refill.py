@@ -18,7 +18,7 @@ from unittest import mock
 
 
 from scripts.style import style_plan
-from scripts.agents import detached_runs
+from scripts.agents import detached_runs, stop_resume
 from scripts.direct import progress_history
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture, invoke_assignment
 from scripts.herdr import pass_notices
@@ -312,9 +312,15 @@ class TicketWorkerTests(AssignLauncherFixture):
             if args[:2] == ["bash", str(style_plan.SCRIPTS / "direct/assign.sh")]:
                 return invoke_assignment(args[2:], os.environ.copy())
             return original(args, **kwargs)
-        with mock.patch.object(subprocess, "run", side_effect=command):
+        threads: list[object] = []
+        with (mock.patch.object(subprocess, "run", side_effect=command),
+              mock.patch.object(stop_resume, "release_source", side_effect=self.native.fixture.release_source)):
             for ticket in ("7", "8", "7"):
                 style_plan.restore_ticket_worker(self.session_dir, self.project, plan, ticket, ("src/worker.py",))
+                threads.append(self.assignment_records()["impl"]["thread_id"])
+        # The next ticket is new work, so the same worker gets an empty conversation. The finished ticket changes nothing.
+        self.assertNotEqual(threads[0], threads[1])
+        self.assertEqual(threads[1], threads[2])
         self.assertEqual(list(self.assignment_records()), ["impl"])
         self.assertEqual(self.turn_starts, 2)
 
