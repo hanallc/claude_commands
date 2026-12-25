@@ -1218,3 +1218,4 @@ It also defines `peak_hold_seconds.gate` and `peak_hold_seconds.test-affected`.
 
 `style_reader.cargo_style_commit` names the full cargo-liner commit for cargo-style and its ticket extension.
 The style unit changes the key in the same commit as its Python part.
+Commit a change of the key before you start a test run directly. `copies.py run` makes that commit itself.
