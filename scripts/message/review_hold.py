@@ -39,6 +39,7 @@ from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_byt
 from scripts.lib.python_startup.message_paths import MessagePaths, pause_directory
 from scripts.lib.user_zone import user_zone
 from scripts.message import repeat_guard
+from scripts.message.batch_key import DIRECTOR_BATCH_PREFIX as DIRECTOR_BATCH_PREFIX
 
 if TYPE_CHECKING:
     from scripts.production.staff import Kind, StaffId, StaffRow, StaffSnapshot
@@ -85,7 +86,6 @@ def read_and_format_review(path: Path) -> Generator[None]:
 
 
 URGENT_PREFIX = "URGENT:"
-DIRECTOR_BATCH_PREFIX = "director:"
 MIGRATED_BATCH_PREFIX = "migrated-batch:"
 RELEASED_AT = "Released at "
 PAUSE_NOTICE = "Finish your current turn. Hold at the prompt. Do not start new work. Wait for agents resume."
