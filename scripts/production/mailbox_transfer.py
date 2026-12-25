@@ -473,11 +473,13 @@ def _stop_mailboxes(member: staff.StaffRow) -> StoppedMail:
         try:
             if courier_index.read_stop(record, mailbox) is courier_index.MailboxStop.TAKEN:
                 continue
-            courier_index.save_stop(record, mailbox, courier_index.MailboxStop.STOPPING, member.id)
             # cargo-courier refuses a mailbox that does not exist and whose conversation is not in the staff record. The name
-            # of a former conversation comes only from its mark, so such a mailbox has no mail.
-            if mailbox in present or courier_index.has_mailbox(mailbox):
-                stopped.messages.extend(courier_move.stop_mailbox(mailbox))
+            # of a former conversation comes only from its mark. Such a mailbox has no mail, and no stop is necessary.
+            if mailbox not in present and not courier_index.has_mailbox(mailbox):
+                courier_index.clear_stop(record, mailbox)
+                continue
+            courier_index.save_stop(record, mailbox, courier_index.MailboxStop.STOPPING, member.id)
+            stopped.messages.extend(courier_move.stop_mailbox(mailbox))
         except (OSError, conf.Unusable) as error:
             stopped.faults[mailbox] = f"{mailbox}: {error}"
         else:

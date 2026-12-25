@@ -726,8 +726,9 @@ class MailboxTransferTests(StaffTestCase):
         self.assertEqual(self.saved_mail(self.member.id), [BODY])
         self.assertIs(courier_index.read_stop(staff.record_path(), former), courier_index.MailboxStop.TAKEN)
 
-    def test_a_former_conversation_without_a_mailbox_has_a_complete_stop(self) -> None:
+    def test_a_former_conversation_without_a_mailbox_needs_no_stop(self) -> None:
         self.assertEqual(self.transfer("start")[0], 0)
+        first_session = self.member.current_session
         former = staff.courier_mailboxes(self.member)[1]
         with patch.object(courier_move, "stop_mailbox", side_effect=OSError("the program is absent")):
             self.assertEqual(self.transfer("rollback", "courier", "--take-mail")[0], 2)
@@ -741,8 +742,12 @@ class MailboxTransferTests(StaffTestCase):
 
         with patch.object(courier_move, "stop_mailbox", side_effect=refuse_the_former):
             _ = self.take_mail()
-        self.assertIs(courier_index.read_stop(staff.record_path(), former), courier_index.MailboxStop.TAKEN)
         self.assertEqual(self.transfer("start")[0], 0)
+        # The member returns to that conversation, and its mailbox now has mail.
+        self.member = self.change(self.member.id, lambda row: replace(row, current_session=first_session))
+        self.save_in_courier(former, self.courier_message(courier_move.MessageState.WAITING, "One."))
+        _ = self.take_mail()
+        self.assertEqual(self.saved_mail(self.member.id), ["One."])
 
     def test_a_rollback_leaves_only_the_mail_that_cargo_courier_cannot_give_back(self) -> None:
         self.assertEqual(self.transfer("start")[0], 0)
