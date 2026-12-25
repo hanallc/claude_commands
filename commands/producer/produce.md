@@ -213,7 +213,7 @@ The showrunner sends the item number, the repo or worktree path, the branch, the
 File each point that waits for nate under your producer name.
 Use `update_registration.py ask` without `--production` or `--unit`.
 Follow the question form and review in `commands/showrunner/question.md`.
-Your fixed staff ID owns the questions, their count, and the Questions page filter. Answers follow your current session.
+Your fixed staff ID owns the questions and their count. Answers follow your current session.
 If nate answers in your session, close the question in the same turn with `update_registration.py answer --key <question key>`.
 If the question no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 
