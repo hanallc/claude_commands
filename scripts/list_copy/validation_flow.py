@@ -41,7 +41,7 @@ def answer_found_work(row: str, item: str, question: str, answer: FoundWorkAnswe
 def answered_question(row: str, item: str) -> tuple[Operation, ...]:
     return (
         Operation(f"{row}_file", (item,), FileQuestion(PRODUCER, f"Which color does {item} use?")),
-        Operation(f"{row}_answer", (item,), AnswerQuestion(PRODUCER, ("answer-question", "--text", "It uses blue."))),
+        Operation(f"{row}_answer", (item,), AnswerQuestion(PRODUCER, ("--text", "It uses blue."))),
     )
 
 
