@@ -884,7 +884,7 @@ class OffloadSettingsTests(unittest.TestCase):
         broken = io.StringIO()
         broken.write = mock.Mock(side_effect=BrokenPipeError("The reader of stderr left"))
         for error, stderr, expected, traced in (
-                (admission_client.ReplacementRefused("--replace 11:22 names no waiting run of unit queue"),
+                (admission_client.ReplacementRefused("--replace 20261225T082204-11-96dd names no waiting run of unit queue"),
                  io.StringIO(), 2, False),
                 (replaced, io.StringIO(), 2, False),
                 (replaced, broken, 2, False),

@@ -34,7 +34,7 @@
 #   --run-ignored only   test: run only ignored tests, with optional filters
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
-#   --replace <pid:start>  Take the place of a waiting run. Repeat for each run.
+#   --replace <run number>  Take the place of a waiting run. Repeat for each run.
 #   --attached           build: stay in the foreground; never detach
 #   --linux-only         build: the output must be Linux
 #   --item LNNNN        name the List item for all steps
@@ -682,12 +682,8 @@ while (( $# )); do
         export BUILDLOG_ITEM="$2" BUILDLOG_ITEM_SOURCE=SUBMITTED
         shift 2
     elif [[ "$1" == --replace ]]; then
-        if [[ ! "${2:-}" =~ ^0*[1-9][0-9]*:[0-9]+$ ]]; then
-            printf 'verify.sh: --replace %s is not a run id; a run id is pid:start, as the submit reply prints it\n' "${2:-}" >&2
-            exit 2
-        fi
-        VERIFY_REPLACE_ARGS+=("$1" "$2")
-        shift 2
+        VERIFY_REPLACE_ARGS+=("$1" "${2:-}")
+        shift "$(( $# > 1 ? 2 : 1 ))"
     elif [[ "$1" == --session-dir ]] || verify_option_takes_value "$1"; then
         verify_item_args+=("${@:1:2}")
         shift "$(( $# > 1 ? 2 : 1 ))"
@@ -727,6 +723,11 @@ esac
 VERIFY_START_DIR="${BASH_SOURCE[0]%/*}"
 [[ "$VERIFY_START_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_START_DIR=.
 VERIFY_START_DIR="$(cd -- "$VERIFY_START_DIR" && pwd -P)"
+# Refuse a wrong run number before a detached run starts.
+if [[ -n "${VERIFY_REPLACE_ARGS[0]:-}" ]]; then
+    CLAUDE_PYTHON="${CLAUDE_PYTHON:-python3}" CLAUDE_DISABLE_DATACLASS_CODE_CACHE=1 PYTHONDONTWRITEBYTECODE=1 \
+        "$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../lib/run_number.py" "${VERIFY_REPLACE_ARGS[@]}" || exit 2
+fi
 VERIFY_VERBS=()
 VERIFY_COMMA_PACKAGE=()
 VERIFY_COMMA_GPU_ARGS=()

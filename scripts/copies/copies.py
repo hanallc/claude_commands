@@ -2249,7 +2249,7 @@ def gate_command_source_check(command: Sequence[str], *,
 def _command_copy(
     owner: str, repo: str | Path, policy: SourcePolicy, command: Sequence[str], *,
     merge: MergePolicy, step: str = "", gate_targets: placement.GateTargets | None = None, place_unnamed_gate: bool = True,
-    check_source: Callable[[Path], None] | None = None, replaces: tuple[admission_wire.RunIdentity, ...] = (),
+    check_source: Callable[[Path], None] | None = None, replaces: tuple[admission_wire.NamedRun, ...] = (),
     prepare_code: Callable[[Path], None] | None = None,
     release_source: Callable[[Path], None] | None = None,
     hold_command: bool = False,
@@ -4689,8 +4689,8 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
     return subprocess.CompletedProcess(command, status)
 
 
-def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ...]:
-    """Read the --replace run ids; each is pid:start, as the submit reply prints it (List 590)."""
+def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.NamedRun, ...]:
+    """Read the --replace run numbers; the start message of a run shows its number (List 590)."""
     from scripts.build_queue import admission_client
     try:
         return tuple(admission_client.replacement_run(value) for value in values)
@@ -4698,8 +4698,8 @@ def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ..
         raise CopyError(str(error)) from error
 
 
-def direct_replacement(replaces: tuple[admission_wire.RunIdentity, ...]) -> PendingReplacement:
-    """This run and the --replace run ids. The queue knows a run by its start time in /proc."""
+def direct_replacement(replaces: tuple[admission_wire.NamedRun, ...]) -> PendingReplacement:
+    """This run and the --replace run numbers. The queue knows a run by its start time in /proc."""
     from scripts.build_queue import admission_records, pending_replacement
     from scripts.build_queue.admission_wire import RunIdentity
 
@@ -5007,7 +5007,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 _ = (output / "paths.json").write_text(json.dumps(args.publish))
                 captured = environment["COPIES_STEP_OUTPUT"] = str(output)
         else:
-            # A host with no /proc refuses the ids before the copy is made.
+            # A host with no /proc refuses --replace before the copy is made.
             pending = direct_replacement(replaces) if replaces else None
             if command_program(command) in GATE_SCRIPTS:
                 _ = scope.enter_context(hold_gate_publication(absolute_gate_outputs({**os.environ, **assignments})))
@@ -6063,8 +6063,8 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = run.add_argument("--apply-uncommitted")
     _ = run.add_argument("--merge")
     _ = run.add_argument(MERGE_TEST_FLAG, action="store_true", help="mark a test gate as a merge test run (List 1670)")
-    _ = run.add_argument("--replace", action="append", default=[], metavar="RUN_ID", dest="replaces",
-                         help="replace a waiting run of your unit and keep the earliest place (List 590)")
+    _ = run.add_argument("--replace", action="append", default=[], metavar="RUN_NUMBER", dest="replaces",
+                         help="replace a waiting run of your unit and keep the earliest place; the start message shows the number (List 590)")
     _ = run.add_argument("--publish", action="append", default=[], metavar="PATH",
                          help="copy a built relative path into a scratch folder")
     _ = run.add_argument("command", nargs=argparse.REMAINDER)
