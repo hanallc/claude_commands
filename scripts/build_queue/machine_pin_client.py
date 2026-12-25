@@ -51,7 +51,9 @@ def machine_pin() -> wire.MachinePin | NoAnswer:
             return NoAnswer("no answer from the build queue: it has no socket")
         except TimeoutError:
             pass
-        except (OSError, ValueError, wire.AdmissionUnavailable):
+        except (ValueError, wire.AdmissionUnavailable) as error:
+            return NoAnswer(f"the build queue gave an answer that this run cannot read: {error}")
+        except OSError:
             time.sleep(max(min(pause, deadline - time.monotonic()), 0))
         if time.monotonic() >= deadline:
             return NoAnswer(f"no answer from the build queue in {limit.seconds:g} s")
@@ -76,8 +78,9 @@ def _ask(deadline: float) -> wire.MachinePin | NoAnswer:
     reply = wire.parse_reply(bytes(pending[:pending.index(b"\n")]), request)
     if isinstance(reply, wire.MachinePin):
         return reply
-    reason = reply.reason if isinstance(reply, wire.Refused) else "the reply has another type"
-    return NoAnswer(f"no answer from the build queue: {reason}")
+    if isinstance(reply, wire.Refused):
+        return NoAnswer(f"the build queue refused the question: {reply.reason}")
+    raise ValueError(f"it is a {type(reply).__name__}")
 
 
 def _remaining(deadline: float) -> float:

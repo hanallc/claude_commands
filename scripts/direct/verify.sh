@@ -102,6 +102,7 @@
 # workspace.metadata.dev.claude_checkout names a variable that gets a ~/.claude
 # checkout for the tests of its listed packages, at the commit of verify.sh.
 # --no-cache ignores saved results. A pin to a named target also ignores them.
+# A run with no answer from the build queue does the same.
 # End help.
 #
 # Help lint:
@@ -344,6 +345,12 @@ require_machine_pin_answer() {
     exit 2
 }
 
+# Say one time in each step that the queue gave no answer and the run continues.
+report_missing_machine_pin_answer() {
+    if [[ -z "$MACHINE_PIN_NO_ANSWER" ]]; then return 0; fi
+    printf 'verify.sh: %s. The run continues without saved results.\n' "$MACHINE_PIN_NO_ANSWER" >&2
+}
+
 # Set the run's machine from the producer's permission.
 apply_machine_pin() {
     read_machine_pin
@@ -492,10 +499,8 @@ parse_routing_arguments() {
         echo 'verify.sh: --outside-daily-limit needs a run that a producer pinned to hana-gpu (admission_client.py allow-machine).' >&2
         exit 2
     fi
-    if [[ -n "${MACHINE_PIN_NO_ANSWER:-}" ]]; then
-        printf 'verify.sh: %s. The run continues. The queue applies a machine permission when it places a step.\n' "$MACHINE_PIN_NO_ANSWER" >&2
-    fi
-    if [[ -n "$PINNED_TARGET" ]]; then NO_CACHE=1; fi
+    # With no answer, a saved pass can come from another machine than the permission names.
+    if [[ -n "$PINNED_TARGET" || -n "${MACHINE_PIN_NO_ANSWER:-}" ]]; then NO_CACHE=1; fi
     export BUILDLOG_PINNED_TARGET="$PINNED_TARGET"
 }
 
@@ -3013,6 +3018,7 @@ format_verify_call "${VERIFY_ORIGINAL_ARGS[@]}"
 VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 
 parse_routing_arguments "$@"
+report_missing_machine_pin_answer
 parse_command_arguments "${ARGS[@]}"
 resolve_verify_item || exit $?
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
