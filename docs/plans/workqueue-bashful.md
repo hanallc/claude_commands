@@ -20,7 +20,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
   - `scripts/production/workflow.py` — `read()` gives the shown words of states, marks and types only. The unit happy changes it (branch `origin/happy-p2`).
   - `scripts/review_links/serve.py` — the page server. `do_GET` sends each fixed path to its page; the Settings route (`settings_page.PAGE_PATH`) is a short example with a Content-Security-Policy. The unit grumpy owns this file.
   - `scripts/review_links/page_frame.py` — `icon_svg(name)` reads one icon from `scripts/review_links/lucide/`. Each icon that `workflow.conf` names is there.
-  - `scripts/review_links/list_page.py` — `SequenceGroup` (2578), `sequence_html` (2602), `sequence_add_button` (2679), `ListLinks.group` (2441), the Sequence style (6567 to 6606 and 6687 to 6696) and the Sequence script (12273 to 12284 and 12378 to 12630).
+  - `scripts/review_links/list_page.py` — `ListLinks.group` and `sequence_html` give the cards to `sequence_view.py`, which holds `SequenceGroup`, the style and the script of the Sequence.
   - `scripts/list_copy/box.py`, `inside.py`, `proof.py`, `list_copy.py` — the copy, the box, the scripted role, the page server and browser of the box, the proof of the seal.
   - `docs/as-built/list-copy.md` — how to use a sealed copy.
   - `/home/natepiano/rust/hanadocs/morty/work-queue-complete-plan-v7.md` — the source plan. Section 2 holds the model, section 4 the Plan tables, section 5 step 30.
@@ -117,44 +117,32 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 **Gotchas:** a complete run needs about 25 minutes. Each run copies the live List of its moment, so a live change between two runs can make a real difference in the comparison.
 
-### Phase 4 — The Sequence view (step 17)  · status: todo
+### Phase 4 — The Sequence view (step 17)  · status: done
 
-**Depends on:** Phase 1. Outside this plan: step 13 and the release of step 14F for the merge; Phase 4 of happy for the step control.
+#### As-built
 
-#### Work Order
+The details of an item show its Sequence. `sequence_view.sequence_html` draws it from a `SequenceGroup` and one `Card` or `MissingCard` for each item. `STYLE` and `SCRIPT` of the same module hold its style and its script. `list_page.sequence_html` finds the data of each card.
 
-**Goal:** an item that is part of a sequence shows it as in the approved picture `a63419d2475f`.
-
-**Spec:**
-1. The picture is http://100.103.14.30:8765/images/a63419d2475f/image.png. Its source is `/home/natepiano/rust/hanadocs/morty/mockups/work-queue/sequence-view.html`. The three notes below its frame explain the picture to nate. They are not part of the view.
-2. The four rules of the source plan, section 4: completed items collapse to the left into one stack with a count; the view scrolls up and down and left and right; each step has its color; an item of a sequence shows that sequence when nate opens it.
-3. `sequence_view.py` replaces `sequence_html`, `SequenceGroup`, their style and their script in `list_page.py`. Remove the old code in the same change. `list_page.py` keeps only the calls.
-4. A completed step has only Delivered or Closed items. The first step that is not completed has "now" in its label. One press shows the completed steps; one more press hides them.
-5. The heading shows the place of the item, the plan (`ListItem.part_of`) and its count. The count comes from the counted state of happy (`plan_state.py`). With no plan, the heading shows only the place.
-6. The step beside "Working" is the control of happy (Phase 4 of happy). Do not make a second one. An item with no step shows only its state.
-7. The view opens with the current item in sight. A change of the page keeps the scroll place and the opened stack.
-8. The controls are as in the approved picture `9860053ad40a` (nate, Dec 22): http://100.103.14.30:8765/images/9860053ad40a/image.png. Its source is `/session/worktree-43/workqueue-bashful-phase-1/pictures/sequence-view-controls.html`.
-   - The type icon and the ETA are always on the card. Each time has its zone, for example "ETA today 21:00 +07". An item with no ETA shows "No ETA yet".
-   - The start delay is on the card of the opened item, and on an item that has a delay.
-   - Unlink shows on pointer hover and on keyboard focus of a card.
-   - Two + buttons show on pointer hover and on keyboard focus of a step. The + in the label adds an item in parallel. The + on the arrow adds an item after the step.
+- The completed steps from step 1 are one stack with a count. One press shows them, and one more press hides them. The first open step shows "now". A completed step has only Delivered or Closed items, and a missing item keeps a step open.
+- The heading shows the place, the Plan (`part_of`) and its closed count, for example "part of plan #1 · 1 of 3 closed". `plan_state.closed_counts` counts all members in the List folder, also those outside the Sequence. An item without a Plan shows only its place.
+- The frame scrolls in both directions and opens at the current item. A refresh keeps the scroll place, the stack and the open add box with its words.
+- A card shows the type icon, owner, title, state and ETA with its zone. An active item without an ETA shows "No ETA yet". A card shows no work step.
+- The two + buttons and Unlink show on hover and keyboard focus, and always on touch screens. The + in the label adds an item in parallel. The + on the arrow adds an item after the step.
+- The approved pictures are http://100.103.14.30:8765/images/a63419d2475f/image.png (the view) and http://100.103.14.30:8765/images/9860053ad40a/image.png (the controls).
 
 **Files:**
-- `scripts/review_links/sequence_view.py` — new: the view, its style and its script
-- `scripts/review_links/test_sequence_view.py` — new: tests
-- `scripts/review_links/list_page.py` — the old Sequence goes; the calls stay
-- `scripts/review_links/test_list_page*.py` — the tests of the old Sequence move or change
-- `docs/as-built/the-list.md` — the Sequence view
+- `scripts/review_links/sequence_view.py` — the view, its style and its script
+- `scripts/review_links/list_page.py` — `ListLinks.group`, `ListLinks.sequence_version`, the card data and the calls
+- `scripts/production/plan_state.py` — `closed_counts`
+- `scripts/production/the_list.py` — the Plan number and the state in the saved link rows
+- `scripts/review_links/test_sequence_view.py` — the tests; the shared helpers are in `list_page_test_support.py`
+- `docs/as-built/the-list.md`, `docs/as-built/review-links.md` — the view and its refresh
 
-**Workers:** 1 writer + 1 tester — the move out of `list_page.py` is one change.
-- `impl` — `sequence_view.py`, `list_page.py`, `docs/as-built/the-list.md`
-- `test` — `test_sequence_view.py` and the Sequence tests of `test_list_page*.py`: the stack, its count and its two presses, a sequence with no completed step, one with only completed steps, a missing item, a held unlink, a keyboard user
+**Binds later work:** the closed count is in the heading and in the version of the Sequence, with both models. `[data-item-step]` is only in the State cell of the List row.
 
-**State:** none
+**Gotchas:** each value that changes the text must be in `SequenceGroup.version` or `data-sequence-version`, or an open page keeps the old text. Code that replaces a detail calls `rememberSequence` before and `installSequence` after. `sequence_html` and `layoutSequence` both calculate the completed steps, so change them together. A new field of `_FolderRow` needs a change of its writer, its reader and `_LINK_ROWS_VERSION`, because the reader hides a `TypeError`.
 
-**Constraints from prior phases:** none from this plan. The merge goes between two steps of happy on `list_page.py`.
-
-**Acceptance gate:** `review_links/test_sequence_view.py` and the List page tests pass, the type check is clean and the affected gate passes. A browser picture from a sealed copy, with a long sequence, agrees with `a63419d2475f`. Each Sequence control that stays works in the box browser.
+**Ruled out:** an arrow after the stack, labels in lower case and an ETA at the left edge, because they change the approved look; default values for the Plan number and the state in the saved link rows, because they give incorrect counts.
 
 ### Phase 5 — The move of the proposals (step 14D)  · status: done
 
@@ -232,8 +220,7 @@ The efficiency lines are in their List items, and the live route of the family i
 5. For each take case, start two tool processes together. Exactly one starts the work or the design.
 6. For a failed wake, set `inside.answer_sends("failed 3")`, restore the sends and run the scheduled job again. Check the same once key, one delivery and one wake entry. The item stays Queued until its owner takes it. Restart `PageServer` only for a pending page delivery.
 7. Read the visible `[data-item-step]` of each page and change its words to the fixed name through `steps.*.shown`. Record an absent step explicitly. Use the Turn into menu for each required target. Test the step events also across a restart. For `rules.8`, use the workflow rename of `proof.py`.
-8. Show the closed count in the Sequence heading ("14 of 31 closed"). Pass `PlanCount.text` from `plan_state.py` through `list_page.py` to `sequence_view.py`, and put it in the version of the Sequence. Test a Plan member outside the sequence, a changed count and an item without a Plan.
-9. Let two validations start from the same sealed starting records. A change of the live List between two copies then makes no difference.
+8. Let two validations start from the same sealed starting records. A change of the live List between two copies then makes no difference.
 
 **Files:**
 - `scripts/list_copy/validation_list.py` — the operations
@@ -243,11 +230,10 @@ The efficiency lines are in their List items, and the live route of the family i
 - `scripts/list_copy/stand_ins/clock/usercustomize.py` — the clock
 - `config/list_copy.conf` — the limits
 - `scripts/list_copy/test_validation.py`, `scripts/list_copy/test_list_copy.py` — tests
-- `scripts/review_links/list_page.py`, `scripts/review_links/sequence_view.py`, `scripts/review_links/test_sequence_view.py` — the closed count
 
 **Workers:** 1 writer + 1 tester — the operations are one table and one driver.
-- `impl` — `validation_list.py`, `validation.py`, `validation_result.py`, `inside.py`, `proof.py`, `box.py`, `usercustomize.py`, `list_copy.conf`, `list_page.py`, `sequence_view.py`
-- `test` — `test_validation.py`, `test_list_copy.py`, `test_sequence_view.py`
+- `impl` — `validation_list.py`, `validation.py`, `validation_result.py`, `inside.py`, `proof.py`, `box.py`, `usercustomize.py`, `list_copy.conf`
+- `test` — `test_validation.py`, `test_list_copy.py`
 
 **State:** only files in the sealed copy and the report folder
 
@@ -257,13 +243,15 @@ The efficiency lines are in their List items, and the live route of the family i
 - The clock is fixed and moves one hour for each operation. Monotonic time stays real.
 - The live List has the route `moved` for questions, investigations, proposals and efficiency lines, so each copy has it too. On this route a new proposal or efficiency line gets only an L number, and its data is in the List item.
 - One operation has 420 seconds and a run has 7200 seconds. The present 140 operations need about 25 minutes. Measure the complete run.
+- Read `[data-item-step]` from the State cell of the List row. A Sequence card shows its state without a step.
+- The Sequence heading shows the closed count with both models. It counts all members of the Plan in the same List folder.
 - Read these tools and do not repeat their code: `scripts/production/owner_work.py`, `work_read.py`, `plan_state.py`, `plan_approval.py`, `scripts/direct/plan_tool.py`, `plan_sequence.py`. Read `config/workflow.conf` for each fixed name.
 
-**Acceptance gate:** two validations from the same starting records and the same revision give complete reports with no failure and `not_built_count == 0`, and `compare` returns 0. The comparison keeps each unexpected record change. `list_copy/test_validation.py`, `list_copy/test_list_copy.py` and `review_links/test_sequence_view.py` pass, the type check is clean and the affected gate passes. After a change of the copy, the seal proof passes again.
+**Acceptance gate:** two validations from the same starting records and the same revision give complete reports with no failure and `not_built_count == 0`, and `compare` returns 0. The comparison keeps each unexpected record change. `list_copy/test_validation.py` and `list_copy/test_list_copy.py` pass, the type check is clean and the affected gate passes. After a change of the copy, the seal proof passes again.
 
 ### Phase 8 — The report for nate (step 30, parts b to e)  · status: todo
 
-**Depends on:** Phase 7. Outside this plan: steps 17, 27B, 28B and 29, and the result of step 29a.
+**Depends on:** Phase 7. Outside this plan: steps 27B, 28B and 29, and the result of step 29a.
 
 #### Work Order
 
