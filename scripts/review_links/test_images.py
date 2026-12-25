@@ -947,6 +947,20 @@ class ImagesTests(ImagesFixture):
   await until(() => status.textContent.startsWith('The image send failed.'), 'The card did not show the failure.');
   check(card.getClientRects().length && group() && form.elements.feedback.value === 'Too dark.',
         'A failed send restores the card, its group and its words.');
+  // The browser stores no copy of the last save.
+  const store = Storage.prototype.setItem;
+  Storage.prototype.setItem = function(key, value) {
+   if (key.startsWith('console-save:')) throw new DOMException('Full', 'QuotaExceededError');
+   store.call(this, key, value);
+  };
+  const last = form.querySelector('[value="question"]'), wait = form.querySelector('[data-save-wait]');
+  await until(() => !last.disabled && !host.querySelector('[data-send-undo] button'), 'The failed send did not end.');
+  form.requestSubmit(last);
+  await until(() => host.querySelector('[data-send-undo] button'), 'The last Undo toast did not show.');
+  check(!wait.hidden && wait.textContent === 'Sending your words. Keep this page open.', 'The wait has the save line.');
+  host.querySelector('[data-send-undo] button').click();
+  check(card.getClientRects().length && wait.hidden && !wait.textContent, 'The save line goes away at the press on Undo.');
+  await until(() => status.textContent === 'Undone. Edit and send again.', 'The card did not say Undone after the wait.');
  } catch (error) {
   failures.push(String(error));
  }
@@ -1259,6 +1273,7 @@ class ImagesTests(ImagesFixture):
             + f'<input type="hidden" name="feedback_round" value="{images.feedback_round(set())}">'
             + f'<label for="feedback-{record['id']}">Feedback</label>'
             + f'<textarea id="feedback-{record['id']}" name="feedback" rows="3" autocomplete="off" data-paste-image="feedback-{record['id']}"></textarea>'
+            + '<p class="answer-help" role="status" data-save-wait hidden></p>'
             + '<div class="review-actions"><div class="review-action-group"><span>Closes the item</span><div>'
             + '<button data-send-receiver="shot-owner" aria-label="Approved, shot-owner"'
             + ' type="submit" name="action" value="approved">Approved</button>'
@@ -2270,6 +2285,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    const button = form(id).querySelector('button[value=' + action + ']');
    button.form.dispatchEvent(new SubmitEvent('submit', {bubbles:true, cancelable:true, submitter:button}));
    check(!shown(id), 'The ' + action + ' card leaves at the press.');
+   check(form(id).querySelector('[data-image-status]').hidden && form(id).querySelector('[data-save-wait]').hidden, 'The stored ' + action + ' save shows no status.');
  }
  check(posts.length === 3, 'Each press sends its answer.');
  for (const resolve of posts) resolve(new Response(JSON.stringify({reason:'Fixture failure'}), {status:400}));
@@ -2282,6 +2298,34 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    check(form(id).querySelector('[data-image-status]').textContent.startsWith('Fixture failure'),
          'The ' + action + ' card shows the failure.');
  }
+ // The browser stores no copy of the next save.
+ const store = Storage.prototype.setItem;
+ Storage.prototype.setItem = function(key, value) {
+   if (key.startsWith('console-save:')) throw new DOMException('Full', 'QuotaExceededError');
+   store.call(this, key, value);
+ };
+ const id = IDS.feedback, status = () => form(id).querySelector('[data-image-status]');
+ const wait = () => form(id).querySelector('[data-save-wait]');
+ const send = () => form(id).querySelector('button[value=feedback]');
+ for (let step = 0; step < 80 && send().disabled; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ send().click();
+ check(posts.length === 4, 'The next press sends its answer.');
+ check(shown(id) && form(id).elements.feedback.readOnly, 'The card stays closed in view.');
+ check([...form(id).querySelectorAll('button')].every(button => Number(getComputedStyle(button).opacity) < 1), 'The buttons look off.');
+ check(status().hidden && !wait().hidden && wait().textContent === 'Sending your words. Keep this page open.',
+       'The closed box says why.');
+ check(form(id).elements.feedback.compareDocumentPosition(wait()) & Node.DOCUMENT_POSITION_FOLLOWING &&
+       wait().nextElementSibling.matches('.review-actions'), 'The line stands between the box and the buttons.');
+ posts[3](new Response(JSON.stringify({reason:'Fixture failure'}), {status:400}));
+ for (let step = 0; step < 80 && send().disabled; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(!form(id).elements.feedback.readOnly && status().textContent.startsWith('Fixture failure') &&
+       wait().hidden && !wait().textContent, 'The refusal opens the box and replaces the reason.');
+ send().click();
+ const line = wait();
+ check(posts.length === 5 && status().hidden && !line.hidden && line.textContent === 'Sending your words. Keep this page open.', 'The next wait shows the line.');
+ posts[4](new Response(JSON.stringify({state:'done'})));
+ for (let step = 0; step < 80 && line.isConnected; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(!line.isConnected && line.hidden && !line.textContent, 'The line goes away after the accepted save.');
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
 </script>""".replace("IDS", json.dumps(dict(zip(("approved", "feedback", "question"), identities)))).replace(

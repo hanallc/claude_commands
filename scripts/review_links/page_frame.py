@@ -73,6 +73,10 @@ COUNTED_FOLD_STYLE = '''
 .list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
 '''
 
+# The save line of a closed text box stands between the box and its buttons, in the style of the help line of a box.
+ANSWER_HELP_STYLE = '.answer-help{margin:4px 0 8px;font-size:14px;opacity:.8}'
+SAVE_WAIT = '<p class="answer-help" role="status" data-save-wait hidden></p>'
+
 COUNTED_FOLD_SCRIPT = r'''function createCountedFolds(keyFor) {
  const openFolds = new Set();
  function show(button, open) {
@@ -2019,7 +2023,7 @@ function includesTypedWords(body,control){
  return [...boxes].some(box=>box.value.trim() && submitted.getAll(box.name).includes(box.value));
 }
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          slot,replace,keepRefusal,onStored,itemName,buttonName,hasWords,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
+                          slot,replace,keepRefusal,onStored,closedStatus,itemName,buttonName,hasWords,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const headers=new Headers(init.headers);
  if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
@@ -2074,6 +2078,8 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
   return undo===true;
  }
  try{
+  // Without a browser copy, the box stays closed until the final reply. Its status element says why.
+  if(closedStatus && !entry.stored){closedStatus.textContent=heldFetch.closedText;closedStatus.hidden=false;}
   onStored?.(entry.stored);
   // A keepalive request must continue after the page closes.
   const ends=[!keepalive && closing.signal,init.signal].filter(Boolean);
@@ -2090,12 +2096,14 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
   return response;
  }finally{
   removeEventListener('pagehide',stop);
+  if(closedStatus?.textContent===heldFetch.closedText){closedStatus.textContent='';closedStatus.hidden=true;}
   if(joinHold) request.closeToast?.();
   request.finish();
  }
 }
 heldFetch.setting=(url,init)=>heldFetch(url,{holdRequestId:newHoldId(),...init,allowUndo:false,releaseOnPageHide:false});
 heldFetch.newId=newHoldId;
+heldFetch.closedText='Sending your words. Keep this page open.';
 heldFetch.showReceipt=showImmediateReceipt;
 heldFetch.resume=async(id,{requestTimeoutSeconds,onPending}={})=>{
  const response=await saveOutbox.resumeHold(id,requestTimeoutSeconds,

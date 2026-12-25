@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -89,6 +90,33 @@ def sends(folder: Path, items: frozenset[str]) -> list[str]:
         elif state != "confirmed":
             _ = requests.setdefault(request)
     return list(reversed(requests))
+
+
+@dataclass(frozen=True)
+class LastRecord:
+    """What the log says about one request."""
+
+    target: Target
+    state: State | Literal["none"]
+
+
+def last_records(folder: Path, requests: Iterable[str]) -> dict[str, LastRecord]:
+    """Return the item, the action and the last state of each request. The first line of a request names its press."""
+    found = dict.fromkeys(requests, LastRecord(Target("", ""), "none"))
+    try:
+        lines = (folder / FILE).read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return found
+    for line in lines:
+        try:
+            entry = cast(dict[str, str], json.loads(line))
+            last = found.get(entry["request_id"])
+            if last is not None:
+                press = Target(entry["item"], entry["action"]) if last.state == "none" else last.target
+                found[entry["request_id"]] = LastRecord(press, cast(State, entry["state"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return found
 
 
 def end(folder: Path) -> int:

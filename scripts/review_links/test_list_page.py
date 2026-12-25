@@ -1249,6 +1249,7 @@ class ListPageTests(ListPageFixture):
   submit(action,reply);
   check(!reply.getClientRects().length,'immediate response');
   if(action==='question') check(!row.hidden && chip.dataset.filterCount==='1','Ask question back keeps the item.');
+  check(reply.querySelector('[role=alert]').hidden && reply.querySelector('[data-save-wait]').hidden,'A stored save shows no status.');
   check(requests.at(-1).get('question_id')==='W1','question identity');
   finishPost({reason:'Cannot save '+action});
   await waitForAction(()=>reply.getClientRects().length);
@@ -1260,11 +1261,17 @@ class ListPageTests(ListPageFixture):
  check(reply.getClientRects().length && field.value==='Use blue.','Unsaved words stay visible.');
  const posts=requests.length;
  check(field.readOnly,'The words cannot change while the save waits.');
+ const notice=reply.querySelector('[role=alert]'),wait=reply.querySelector('[data-save-wait]');
+ const closed=()=>notice.hidden && !wait.hidden && wait.textContent==='Sending your words. Keep this page open.';
+ check(closed(),'The closed box says why.');
+ const [boxPlace,linePlace,buttonPlace]=[field,wait,reply.querySelector('button[value]')].map(node=>node.getBoundingClientRect());
+ check(linePlace.top>=boxPlace.bottom && buttonPlace.top>=linePlace.bottom,'The line stands between the box and the buttons.');
  check([...reply.querySelectorAll('button[value]')].every(button=>button.disabled),'No second press is possible.');
  reply.querySelector('[value="answer-question"]').click();
  check(requests.length===posts,'One press sends one save.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Storage unavailable.');
+ check(wait.hidden && !wait.textContent,'The line goes away at a refusal.');
  check(!field.readOnly && field.value==='Use blue.','A refusal opens the box with the same words.');
  check([...reply.querySelectorAll('button[value]')].every(button=>!button.disabled),'A refusal gives the buttons back.');
  field.value='Use dark blue.';
@@ -1273,6 +1280,11 @@ class ListPageTests(ListPageFixture):
  check(requests.at(-1).get('words')==='Use dark blue.','The next press sends the changed words.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>!field.readOnly);
+ submit('answer-question',reply);
+ check(closed(),'Each wait says why the box is closed.');
+ finishPost({});
+ await waitForAction(()=>!reply.isConnected);
+ check(notice.hidden && wait.hidden && !wait.textContent,'The line goes away at the reply.');
 """, add_item=False, open_number=item.number)
 
     def browser_answer_sequence(self, steps: str) -> None:
