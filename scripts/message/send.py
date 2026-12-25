@@ -11859,7 +11859,7 @@ def _receiving_director(route: DeliveryRoute, recipient: ClaudeRecipientIdentity
 
 
 # cargo-courier can save a pause notice and deliver it after the resume. No program sees that the member then stops.
-LATE_PAUSE_RULE = "If a later message or a later start told you to continue, do not stop."
+LATE_PAUSE_RULE = "If a message or a start after the time of this notice told you to continue, do not stop."
 
 
 class PauseDelivery(Enum):
