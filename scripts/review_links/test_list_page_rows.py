@@ -25,7 +25,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links import (
     console, for_you, for_you_page, list_question_delivery, go_ledger, list_page, page_frame, serve, staff_names, studio_page, change_page,
-    question_record, review_items, send_hold, unapplied_saves,
+    question_record, review_items, send_hold, unapplied_saves, waiting_presses,
 )
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states
 from scripts.review_links.server_test_support import started_review_server
@@ -2121,7 +2121,7 @@ class ListPageTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_two_presses_of_one_go_count_once(self) -> None:
-        """Press Go, reload while the save waits, and press Go again. The second save waits for the first."""
+        """Press Go. A device that does not know of this press sends Go again. The second save waits for the first."""
         item = self.add("Push the branch", number=1)
         ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Push the branch.",
                                why="The push needs approval.", config=False, requester=MORTY.id, source="morty")
@@ -2156,7 +2156,12 @@ class ListPageTests(ListPageFixture):
                 self.open_studio_review_fixture(origin, "#show=needs-me")
                 press(1)
                 self.reload_studio()
-                press(2)
+                self.studio_wait("document.querySelector('.stop-row[data-saved-answer] [data-saved-text]')")
+                self.assertFalse(self.studio_evaluate("document.querySelector('[data-go-box-form=go] button').getClientRects().length"))
+                with patch.object(waiting_presses, "read", return_value=()):
+                    _ = self.studio_evaluate("localStorage.clear()")
+                    self.reload_studio()
+                    press(2)
                 release.set()
                 self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
             finally:

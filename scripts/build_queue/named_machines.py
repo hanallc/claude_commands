@@ -214,6 +214,11 @@ def pinned_request(request: wire.PlacementRequest, permission: wire.MachinePermi
         constraints, candidates=candidates, selection=placement.PinnedHost(permission.machine)))
 
 
+def offers_mac(request: wire.PlacementRequest) -> bool:
+    """True when one of the candidates is a macOS target."""
+    return any(candidate.destination.provider == "mac" for candidate in request.constraints.candidates)
+
+
 def permission_route(permission: wire.MachinePermission) -> target_config.StepRoute:
     """The route of a step that a producer pinned: the local machine runs it on the local route; another is a pin."""
     try:

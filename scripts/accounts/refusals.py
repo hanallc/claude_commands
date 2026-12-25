@@ -393,23 +393,34 @@ def write_refusal(refusal: AccountRefusal) -> None:
             Path(temporary).unlink(missing_ok=True)
 
 
-def resolved(refusal: AccountRefusal, reading: FreshReading | StaleReading | NoReading, now: datetime) -> bool:
+def _reset_passed(refusal: AccountRefusal, now: datetime) -> bool:
     if isinstance(refusal.family, ModelFamily) or isinstance(refusal.window, FableWeeklyWindow):
-        # A family refusal resolves at its reset.
         return now >= (refusal.reset.at if isinstance(refusal.reset, KnownReset) else refusal.at + FAMILY_WINDOW)
-    if isinstance(refusal.window, KnownWindow) and isinstance(refusal.reset, KnownReset) and refusal.reset.at <= now:
+    return isinstance(refusal.window, KnownWindow) and isinstance(refusal.reset, KnownReset) and refusal.reset.at <= now
+
+
+def _refused_windows(refusal: AccountRefusal, reading: FreshReading) -> tuple[ReadingWindow | NoWindow, ...]:
+    """The windows that must have quota again before the refusal ends."""
+    if refusal.family == FABLE_FAMILY or isinstance(refusal.window, FableWeeklyWindow):
+        return (reading.weekly_fable,)
+    if isinstance(refusal.family, ModelFamily):
+        return (NoWindow(),)  # The store has no reading for another family.
+    if isinstance(refusal.window, KnownWindow):
+        return (reading.weekly if refusal.window.name == "weekly" else reading.five_hour,)
+    return (reading.weekly,) if isinstance(reading.five_hour, NoWindow) else (reading.weekly, reading.five_hour)
+
+
+def resolved(refusal: AccountRefusal, reading: FreshReading | StaleReading | NoReading, now: datetime) -> bool:
+    """A refusal ends at its reset, or when a later reading shows more than the low-quota percent left."""
+    if _reset_passed(refusal, now):
         return True
     if not isinstance(reading, FreshReading):
         return False
-    if isinstance(refusal.window, KnownWindow):
-        window = reading.weekly if refusal.window.name == "weekly" else reading.five_hour
-        return (isinstance(window, ReadingWindow) and window.at > refusal.at
-                and (window.left > 0 and (isinstance(window.reset, NoResetKnown) or window.reset != refusal.reset)
-                     or isinstance(window.reset, KnownReset)
-                     and isinstance(refusal.reset, KnownReset) and window.reset.at > refusal.reset.at))
-    windows = ((reading.weekly,) if isinstance(reading.five_hour, NoWindow)
-               else (reading.weekly, reading.five_hour))
-    return all(window.at > refusal.at and window.left > 0 for window in windows)
+    windows = _refused_windows(refusal, reading)
+    left = [window.left for window in windows if isinstance(window, ReadingWindow) and window.at > refusal.at]
+    if len(left) < len(windows):
+        return False
+    return min(left) > conf.read_or_repository("showrunners").number("threshold_percent")
 
 
 def applies_to_family(scope: ModelFamily | AllModels, family: ModelFamily | UnknownFamily) -> bool:
