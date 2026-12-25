@@ -931,17 +931,30 @@ The console shell inlines the icons and makes no CDN, font, script, or styleshee
 
 ### Builds memory tooltip
 
-Hover over a running local Hana nextest step with a program memory trace to see Compile and Test charts.
-The charts show program memory without file cache.
-On a viewport 900 px or wider, the tooltip is 36rem wide, and each chart fills its width at the normal text size.
-Blue shows this run, and purple shows the latest whole run with the same build shape.
-Each chart has its own elapsed time axis and a dashed line for the phase reserve when known.
-The Compile chart scales this run to the past run's time axis and labels the scale.
-It shades the time when the past run compiled the final `hana` crate.
-The values show the latest sample, the past peak, and the past time above half its reserve.
-The Test chart shows **Not started** until tests start.
-The tooltip shows **No past run yet** when no whole run matches within the chart age limit.
+Hover over a running local step with a program memory trace to see one memory chart.
+Module test steps, AWS runs and Mac runs have no chart.
+Only the steps in `MEMORY_CHART_STEPS` (`scripts/lib/build_steps.py`) have a chart. A step that can run a program and records no test start, such as cargo run, cargo test or a hand made command, has none.
+The chart shows program memory without file cache. It fills the width of the tooltip at the normal text size.
+The chart has a Compile part and a Test part. Before the tests start, a run without a peak run has no Test part in the chart; the table has the Test column. Only a nextest step, in each repository, has a Test part. For all other steps, the feed sends `test` as null.
+Only Hana nextest records a test reserve. A nextest run without a recorded test start is not used as the peak run.
+Blue shows this run. Purple shows the peak run: the whole run of the same build shape with the highest memory peak inside the chart age limit.
+If two peaks are equal, the feed uses the newer run.
+The feed sends the start time of the peak run as `peak_run.started_at_ms`. The key shows it in the user's time zone, which comes from the AWS cost report.
+Without that report, the key shows the time in UTC.
+A dashed line shows the reserve of each part.
+Before the tests start, the Test part shows the test reserve of the peak run, with the source `past`.
+The parts share one time scale, but each part is at least 64 px wide.
+While the tests run, the Test part ends at the next whole minute, or at the end of the peak run if that is later.
+The **Now** line is at the last sample of the part that runs. A trace that ends before its step has no **Now** line.
+Each peak has a dot and its value in GiB.
+A shade and a bracket show the time when the peak run compiled the final `hana` crate. With two or more such times, the last label gives the total.
+The table below the chart shows Reserved, Elapsed and Now for each part. Only the part that runs has a value for Now.
+The Test column shows **not started** until the tests start.
+The New item action adds to the item the start time of the peak run, the table values, the peak and the `hana` crate time of the peak run, and the last sample of a part that does not run.
+The tooltip shows **Past run** as **none recorded** when no whole run matches within the chart age limit. The chart then shows this run alone.
 The `feed.past_run_max_age_days` setting in `config/memory_trace.conf` applies only to the chart.
+A feed process reads each finished trace file one time. It reads a file again only after a read error, and it writes no error line. It does not open a file older than `feed.past_run_max_age_days`.
+When the trace fields reach `feed.bytes_per_refresh`, the steps that started last have no chart.
 The trace worker keeps old trace files.
 On recovery, the worker saves an incomplete copy and keeps the original live trace.
 The open tooltip updates with each `memory.json` reading.

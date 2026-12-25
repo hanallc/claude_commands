@@ -67,30 +67,32 @@ def step_text(element: ElementTree.Element, path: str) -> str:
     return "".join(cell.itertext())
 
 
+# 19:06 in Asia/Ho_Chi_Minh.
+PEAK_RUN_START_MS = int(datetime(2026, 11, 27, 12, 6, tzinfo=UTC).timestamp()) * 1000
+
+
 def program_memory_fixture(*, started: bool, with_past: bool = True) -> program_memory_feed.ProgramMemoryView:
     compile_phase: program_memory_feed.ProgramMemoryPhase = {
-        "state": "complete", "duration_ms": 8000, "segments": (((2000, GIB), (8000, 4 * GIB)),),
-        "peak": (8000, 4 * GIB), "reserve_bytes": 5 * GIB, "above_half_reserve_ms": 2000,
+        "state": "complete", "duration_ms": 8000, "segments": (((2000, GIB), (8000, 4 * GIB)),), "peak": (8000, 4 * GIB),
     }
     test_phase: program_memory_feed.ProgramMemoryPhase = {
-        "state": "sampling", "duration_ms": 6000, "segments": (((2000, GIB), (6000, 2 * GIB)),),
-        "peak": (6000, 2 * GIB), "reserve_bytes": 3 * GIB, "above_half_reserve_ms": 0,
+        "state": "sampling", "duration_ms": 6000, "segments": (((2000, GIB), (6000, 2 * GIB)),), "peak": (6000, 2 * GIB),
     }
     past: program_memory_feed.ProgramMemoryRun = {
-        "compile": {**compile_phase, "duration_ms": 12000, "reserve_bytes": 6 * GIB,
-                    "segments": (((2000, GIB), (4000, 7 * GIB)), ((10000, 4 * GIB), (12000, GIB))),
-                    "peak": (4000, 7 * GIB), "above_half_reserve_ms": 4000},
-        "test": {**test_phase, "state": "complete", "duration_ms": 10000, "reserve_bytes": 4 * GIB},
+        "compile": {**compile_phase, "duration_ms": 12000, "peak": (4000, 7 * GIB),
+                    "segments": (((2000, GIB), (4000, 7 * GIB)), ((10000, 4 * GIB), (12000, GIB)))},
+        "test": {**test_phase, "state": "complete", "duration_ms": 10000},
         "hana_crate_bands": ((8000, 12000),), "hana_compile_ms": 4000,
     }
     not_started: program_memory_feed.ProgramMemoryPhase = {
         "state": "not_started", "duration_ms": 0, "segments": (), "peak": None,
-        "reserve_bytes": None, "above_half_reserve_ms": None,
     }
     return {
         "live": {"compile": compile_phase if started else {**compile_phase, "state": "sampling"},
                  "test": test_phase if started else not_started, "hana_crate_bands": (), "hana_compile_ms": 0},
-        "past": past if with_past else None, "compile_reserve": {"bytes": 5 * GIB, "source": "live"},
+        "past": past if with_past else None,
+        "peak_run": {"kind": "saved", "started_at_ms": PEAK_RUN_START_MS} if with_past else None,
+        "compile_reserve": {"bytes": 5 * GIB, "source": "live"},
         "test_reserve": ({"bytes": 3 * GIB, "source": "live"} if started else
                          {"bytes": 4 * GIB, "source": "past"} if with_past else None),
     }
@@ -191,7 +193,7 @@ def write_page_proof_fixture(folder: Path) -> None:
     test_memory_feed.write_browser_fixture(folder)
     _ = (folder / "legend_ram.json").write_text(json.dumps(RAM_FIXTURE))
     _ = (folder / "aws_cost_fixture.json").write_text(json.dumps(aws_cost_fixture()))
-    _ = (folder / "program_memory.json").write_text(json.dumps(program_memory_fixture(started=False, with_past=False)))
+    _ = (folder / "program_memory.json").write_text(json.dumps(program_memory_fixture(started=False)))
     page = folder / "memory_live.html"
     _ = write_config_fixture(folder / "review_links.conf")
     _ = write_config_fixture(folder / "user_zone.conf")
@@ -1898,23 +1900,26 @@ document.querySelector('#result').textContent = JSON.stringify([
                 preview = ElementTree.fromstring(cast(str, rendered["preview"]))
                 self.assertEqual(caption[:limits["text"]] in "".join(preview.itertext()), not gate_job)
 
-    def test_new_item_evidence_includes_the_values_from_both_program_memory_charts(self) -> None:
+    def test_new_item_evidence_includes_the_values_of_the_program_memory_chart(self) -> None:
         row = program_memory_row(program_memory_fixture(started=True))
         rendered = cast(dict[str, object], self.page_expression(
             "(() => {const capture = buildStepEvidence('row:hana', data, data.walk[0], [], "
             + "tooltipRows('row:hana', data), " + json.dumps(new_item_dialog.BUILD_EVIDENCE_LIMITS)
             + "); return {evidence:capture.evidence, preview:tipRowsHtml(capture.clippedTip)};})()",
-            {"read_at": 400, "walk": [row]}, walk=True))
+            {"read_at": 400, "zone": "Asia/Ho_Chi_Minh", "walk": [row]}, walk=True))
         evidence = new_item_dialog.read_evidence(rendered["evidence"])
         assert isinstance(evidence, new_item_dialog.BuildStepEvidence)
         expected = (
-            ("Compile · Live last sample", "4.0 GiB"),
-            ("Compile · Past peak", "7.0 GiB"),
-            ("Compile · Past >½ reserve", "4s"),
-            ("Compile · Past hana crate", "4s"),
-            ("Test · Live sample", "2.0 GiB"),
-            ("Test · Past peak", "2.0 GiB"),
-            ("Test · Past >½ reserve", "0s"),
+            ("Peak run", "Nov 27, 2026 · 19:06 GMT+7"),
+            ("Compile · Reserved", "5.0 GiB"),
+            ("Compile · Elapsed", "8s"),
+            ("Compile · Last sample", "4.0 GiB"),
+            ("Compile · Peak run peak", "7.0 GiB"),
+            ("Compile · Peak run hana crate compile", "4s"),
+            ("Test · Reserved", "3.0 GiB"),
+            ("Test · Elapsed", "6s"),
+            ("Test · Now", "2.0 GiB"),
+            ("Test · Peak run peak", "2.0 GiB"),
         )
         self.assertEqual(evidence.tip[-len(expected):], tuple(new_item_dialog.TipField(*pair) for pair in expected))
         preview = ElementTree.fromstring(cast(str, rendered["preview"]))
@@ -2013,62 +2018,108 @@ document.querySelector('#result').textContent = JSON.stringify([
         rows = cast(list[dict[str, object]], self.page_expression("tooltipRows('row:fixture-run-0', data)", data))
         self.assertFalse({"Uses", "+ Build reserved", "= In queue cap"} & {row["label"] for row in rows})
 
-    def test_program_memory_draws_both_phases_with_separate_reserves_and_axes(self) -> None:
-        row = program_memory_row(program_memory_fixture(started=True))
-        html = self.page_expression("buildsTooltipHtml('row:hana', data)", {"read_at": 400, "walk": [row]}, walk=True)
-        tip = ElementTree.fromstring(str(html))
-        self.assertEqual(["".join(item.itertext()) for item in tip.findall("./dd/div[@class='program-key']/span")],
-                         ["This run (live)", "Past run"])
-        compile_phase, test_phase = tip.findall("./dd/section[@class='program-phase']")
-        self.assertEqual(compile_phase.findtext("div/h2"), "Compile")
-        self.assertEqual(test_phase.findtext("div/h2"), "Test")
-        fields = [(cell.text, tip[index + 1].text) for index, cell in enumerate(tip) if cell.tag == "dt"]
-        self.assertIn(("Elapsed", "8s"), fields)
-        self.assertIn(("Axis", "scaled to past run"), fields)
-        self.assertEqual(compile_phase.findtext("./div[@class='program-times']/span[3]"), "12s")
-        self.assertEqual(test_phase.findtext("./div[@class='program-times']/span[3]"), "10s")
-        self.assertEqual(len(compile_phase.findall("./svg/polyline[@class='program-past-line']")), 2)
-        self.assertEqual(len(compile_phase.findall("./svg/rect[@class='program-crate']")), 1)
-        self.assertIn("hana crate", list(compile_phase.itertext()))
-        self.assertIn("7.0 GiB peak", list(compile_phase.itertext()))
-        self.assertIn("5.0 GiB reserved", list(compile_phase.itertext()))
-        self.assertIn("3.0 GiB reserved", list(test_phase.itertext()))
-        self.assertEqual([chart.get("x1") for chart in tip.findall(".//line[@class='program-marker']")],
-                         ["238", "144.4"])
-        self.assertEqual(fields[-3:], [("Live sample", "2.0 GiB"), ("Past peak", "2.0 GiB"), ("Past >½ reserve", "0s")])
+    def program_memory_tip(self, memory: program_memory_feed.ProgramMemoryView, **row: object) -> ElementTree.Element:
+        data = {"read_at": 400, "zone": "Asia/Ho_Chi_Minh", "walk": [{**program_memory_row(memory), **row}]}
+        tip = ElementTree.fromstring(str(self.page_expression("buildsTooltipHtml('row:hana', data)", data, walk=True)))
+        self.assertEqual(len(tip.findall("./dd/section/svg")), 1)
+        return tip
+
+    @staticmethod
+    def program_memory_table(tip: ElementTree.Element) -> list[list[str]]:
+        return [["".join(cell.itertext()) for cell in row] for row in tip.iterfind(".//table//tr")]
+
+    @staticmethod
+    def program_memory_key(tip: ElementTree.Element) -> list[str]:
+        return ["".join(item.itertext()) for item in tip.findall("./dd/div[@class='program-key']/span")]
+
+    @staticmethod
+    def reserve_points(tip: ElementTree.Element) -> list[tuple[float, float]]:
+        line = tip.find(".//polyline[@class='program-reserve']")
+        assert line is not None
+        points = [point.split(",") for point in line.get("points", "").split()]
+        return [(float(x), float(y)) for x, y in points]
+
+    def test_program_memory_draws_both_phases_in_one_chart(self) -> None:
+        tip = self.program_memory_tip(program_memory_fixture(started=True))
+        self.assertEqual(self.program_memory_key(tip),
+                         ["This run (live)", "Peak run · Nov 27, 2026 · 19:06 GMT+7", "Reserved"])
+        self.assertEqual(self.program_memory_table(tip), [["", "Compile", "Test"], ["Reserved", "5.0 GiB", "3.0 GiB"],
+                                                          ["Elapsed", "8s", "6s"], ["Now", "—", "2.0 GiB"]])
+        words = list(tip.itertext())
+        for word in ("Compile", "Test", "Now", "12s", "1m", "Peak run hana crate compile · 4s"):
+            self.assertIn(word, words)
+        self.assertEqual([(mark.get("data-series"), mark.get("data-phase"), mark.findtext("text"))
+                          for mark in tip.findall(".//g[@class='program-peak']")],
+                         [("past", "compile", "7.0"), ("past", "test", "2.0"), ("live", "compile", "4.0"), ("live", "test", "2.0")])
+        self.assertEqual(len(tip.findall(".//polyline[@class='program-past-line']")), 3)
+        self.assertEqual(len(tip.findall(".//polyline[@class='program-live-line']")), 2)
+        self.assertEqual(len(tip.findall(".//rect[@class='program-crate']")), 1)
+        # Compile takes its least width, 64 px. The tests run for 6 s of the 60 s in the Test part.
+        now = tip.find(".//line[@class='program-current-time']")
+        assert now is not None
+        self.assertAlmostEqual(float(now.get("x1", "")), 27 + 64 + (344 - 5 - 27 - 64) * 6 / 60)
         self.assertFalse(tip.findall(".//dl"))
-        unavailable = {**row, "used": {"kind": "RunUseUnavailable", "reason": "memory.stat is missing"}}
-        html = self.page_expression("buildsTooltipHtml('row:hana', data)",
-                                    {"read_at": 400, "walk": [unavailable]}, walk=True)
-        tip = ElementTree.fromstring(str(html))
         # bob, 11-30 (List 913): a row with no memory sample shows its state, never unavailable.
+        tip = self.program_memory_tip(program_memory_fixture(started=True),
+                                      used={"kind": "RunUseUnavailable", "reason": "memory.stat is missing"})
         self.assertEqual(tip.findtext("./dd[@class='title']"), "running 10s")
         self.assertNotIn("unavailable", "".join(tip.itertext()))
-        self.assertEqual([section.findtext("div/h2") for section in tip.findall("./dd/section")],
-                         ["Compile", "Test"])
-        self.assertEqual(len(tip.findall("./dd/section/svg")), 2)
+
+    def test_program_memory_now_label_stays_off_the_axis_at_the_start_of_a_run(self) -> None:
+        memory = program_memory_fixture(started=False)
+        memory["live"]["compile"].update(duration_ms=100, segments=(((100, GIB),),), peak=(100, GIB))
+        tip = self.program_memory_tip(memory)
+        now = tip.find(".//text[@class='program-current-label']")
+        name = tip.find(".//text[@class='program-phase-name']")
+        assert now is not None and name is not None
+        self.assertEqual((now.get("x"), name.text, name.get("x")), ("39", "Compile", "55"))
 
     def test_program_memory_test_before_start_uses_the_past_reserve(self) -> None:
-        row = program_memory_row(program_memory_fixture(started=False))
-        html = self.page_expression("buildsTooltipHtml('row:hana', data)", {"walk": [row]}, walk=True)
-        tip = ElementTree.fromstring(str(html))
-        test_phase = tip.findall(".//section[@class='program-phase']")[1]
-        self.assertIn("not started", list(tip.itertext()))
-        self.assertIn("4.0 GiB reserved", list(test_phase.itertext()))
-        fields = [(cell.text, tip[index + 1].text) for index, cell in enumerate(tip) if cell.tag == "dt"]
-        self.assertEqual(fields[-4:-2], [("Reserve source", "past run"), ("Live sample", "not started")])
-        self.assertIsNone(test_phase.find("./svg/polyline[@class='program-live-line']"))
+        tip = self.program_memory_tip(program_memory_fixture(started=False))
+        self.assertEqual(self.program_memory_table(tip)[1:], [["Reserved", "5.0 GiB", "4.0 GiB"], ["Elapsed", "8s", "—"],
+                                                              ["Now", "4.0 GiB", "not started"]])
+        start, split, step, end = self.reserve_points(tip)
+        axis = tip.find(".//line[@class='program-axis']")
+        assert axis is not None
+        self.assertEqual((start[0], end[0]), (float(axis.get("x1", "")), float(axis.get("x2", ""))))
+        self.assertEqual((split[0], step[1]), (step[0], end[1]))
+        self.assertLess(split[1], step[1])
 
     def test_program_memory_shows_live_compile_without_a_past_run(self) -> None:
-        row = program_memory_row(program_memory_fixture(started=False, with_past=False))
-        html = self.page_expression("buildsTooltipHtml('row:hana', data)", {"walk": [row]}, walk=True)
-        tip = ElementTree.fromstring(str(html))
-        compile_phase, test_phase = tip.findall(".//section[@class='program-phase']")
+        tip = self.program_memory_tip(program_memory_fixture(started=False, with_past=False))
         self.assertIn("none recorded", list(tip.itertext()))
-        self.assertEqual(compile_phase.findtext("./div[@class='program-times']/span[3]"), "8s")
-        self.assertIsNotNone(compile_phase.find("./svg/polyline[@class='program-live-line']"))
-        self.assertIsNone(compile_phase.find("./svg/polyline[@class='program-past-line']"))
-        self.assertIsNone(test_phase.find("./svg/line[@class='program-reserve']"))
+        self.assertEqual(self.program_memory_key(tip), ["This run (live)", "Reserved"])
+        self.assertIsNotNone(tip.find(".//polyline[@class='program-live-line']"))
+        self.assertIsNone(tip.find(".//polyline[@class='program-past-line']"))
+        self.assertEqual(len(self.reserve_points(tip)), 2)
+
+    def test_program_memory_of_a_step_without_tests_has_only_the_compile_part(self) -> None:
+        memory = program_memory_fixture(started=False)
+        assert memory["past"] is not None
+        memory["live"]["test"] = memory["past"]["test"] = memory["test_reserve"] = None
+        tip = self.program_memory_tip(memory)
+        self.assertEqual(self.program_memory_table(tip), [["", "Compile"], ["Reserved", "5.0 GiB"], ["Elapsed", "8s"],
+                                                          ["Now", "4.0 GiB"]])
+        self.assertNotIn("Test", list(tip.itertext()))
+        axis = tip.find(".//line[@class='program-axis']")
+        assert axis is not None
+        self.assertEqual([x for x, _ in self.reserve_points(tip)], [float(axis.get("x1", "")), float(axis.get("x2", ""))])
+
+    def test_program_memory_of_an_ended_trace_has_no_value_now(self) -> None:
+        memory = program_memory_fixture(started=False)
+        memory["live"]["compile"]["state"] = "stopped"
+        tip = self.program_memory_tip(memory)
+        self.assertEqual(self.program_memory_table(tip)[-1], ["Now", "—", "not started"])
+        self.assertIsNone(tip.find(".//line[@class='program-current-time']"))
+
+    def test_program_memory_gives_the_total_time_of_two_hana_crate_parts(self) -> None:
+        memory = program_memory_fixture(started=True)
+        assert memory["past"] is not None
+        memory["past"].update(hana_crate_bands=((1000, 4000), (8000, 12000)), hana_compile_ms=7000)
+        caliper = self.program_memory_tip(memory).find(".//g[@class='program-caliper']")
+        assert caliper is not None
+        self.assertEqual([text.text for text in caliper.findall("text")],
+                         ["3s", "4s", "Peak run hana crate compile · 7s total"])
 
     def test_open_program_memory_tooltip_updates_with_the_next_reading(self) -> None:
         before = program_memory_row(program_memory_fixture(started=False))
@@ -2109,8 +2160,7 @@ document.querySelector('#result').textContent = JSON.stringify([
             expression, {"read_at": 400, "walk": [before], "next": after}, walk=True))
         self.assertIn("not started", opened)
         self.assertNotIn("not started", refreshed)
-        test_phase = ElementTree.fromstring(refreshed).findall(".//section[@class='program-phase']")[1]
-        self.assertIsNotNone(test_phase.find("./svg/polyline[@class='program-live-line']"))
+        self.assertEqual(len(ElementTree.fromstring(refreshed).findall(".//polyline[@class='program-live-line']")), 2)
         self.assertEqual(key, "row:hana")
         for stage, (top, bottom) in zip(("initial", "refreshed", "reopened"), positions, strict=True):
             with self.subTest(stage=stage):
@@ -4474,7 +4524,8 @@ document.querySelector('#result').textContent = JSON.stringify(results);
         functions = html[html.index("function field("):html.index("const tip =")]
         if history:
             functions += html[html.index("function awsCurrentNote("):html.index("function renderAwsCosts(")]
-        constants = ""
+        # The page measures text on a canvas, which node does not have.
+        constants = "const programTextWidth = text => 6 * text.length;\n"
         if walk:
             functions += html[html.index("function rowAdd("):html.index("const queueMovePath =")]
             start = html.index("const RUN_COST_FORMAT")

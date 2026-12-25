@@ -246,14 +246,14 @@ __PAGE_FRAME_STYLE__
   --program-past: color-mix(in srgb, var(--agents) 72%, var(--bg));
   --program-muted: color-mix(in srgb, var(--bg) 68%, var(--ink));
   --program-rule: color-mix(in srgb, var(--bg) 22%, var(--ink));
+  --program-compile-shade: color-mix(in srgb, var(--program-past) 26%, var(--ink));
   grid-column: 1 / -1; min-width: min(344px, calc(100vw - 40px)); padding-left: 0;
   text-align: left; white-space: normal; font-size: .75rem;
 }
-.program-memory .program-key { display: flex; flex-wrap: wrap; gap: 0 18px; margin: 4px 0 6px; font-weight: 600; }
+.program-memory .program-key { display: flex; flex-wrap: wrap; gap: 0 9px; margin: 4px 0 6px; font-weight: 600; }
+.program-key > span { white-space: nowrap; }
 .program-swatch { display: inline-block; width: 18px; margin-right: 6px; vertical-align: middle; border-top: 3px solid var(--program-live); }
 .program-swatch.past { border-color: var(--program-past); }
-.program-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 3px; }
-.program-heading h2 { margin: 0; font-size: .85rem; }
 .program-phase svg { display: block; width: 100%; font-size: 10px; }
 .program-phase svg text { fill: var(--program-muted); dominant-baseline: middle; }
 .program-phase svg .past { fill: var(--program-past); }
@@ -263,15 +263,31 @@ __PAGE_FRAME_STYLE__
 }
 .program-past-line { stroke: var(--program-past); stroke-width: 1.75; }
 .program-live-line { stroke: var(--program-live); stroke-width: 2.25; }
-.program-crate { fill: color-mix(in srgb, var(--program-past) 14%, var(--ink)); }
+.program-crate { fill: var(--program-compile-shade); }
+.program-phase svg .program-caliper, .program-phase svg .program-peak[data-series="past"] { color: var(--program-past); }
+.program-phase svg .program-peak[data-series="live"] { color: var(--program-live); }
+.program-caliper path, .program-peak path { fill: none; stroke: currentColor; }
+.program-peak path { opacity: .8; }
+.program-peak circle { fill: currentColor; stroke: var(--ink); stroke-width: 1; }
+.program-phase svg .program-peak text { fill: currentColor; font-weight: 650; }
+.program-caliper path { stroke-width: 1.5; }
+.program-phase svg .program-caliper text { fill: currentColor; }
 .program-axis { stroke: var(--program-rule); }
-.program-reserve { stroke: var(--program-muted); stroke-dasharray: 4 3; }
-.program-marker { stroke: var(--program-muted); opacity: .65; }
+.program-reserve { fill: none; stroke: var(--program-muted); stroke-dasharray: 4 3; }
 /* nate, 12-01 (List 1086): a tooltip with program memory is as wide as its text, up to 36rem, and the charts fill that width.
    contain: inline-size keeps the charts, the caption and long lines out of the width. */
 #tip > .tip:has(dd.program-memory) { width: max-content; min-width: min-content; max-width: min(36rem, var(--tip-width, 36rem)); }
 .tip:has(dd.program-memory) :is(.program-memory, .caption, .long) { min-width: 0; contain: inline-size; }
-.program-times { display: flex; justify-content: space-between; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
+.program-swatch.reserve { border-top: 2px dashed var(--program-muted); }
+.program-test-start { stroke: var(--program-muted); opacity: .5; }
+.program-current-time { stroke: var(--program-live); stroke-width: 3; }
+.program-phase svg .program-current-label { fill: var(--program-live); font-weight: 700; }
+.program-phase svg .program-phase-name { font-weight: 600; }
+.program-memory .program-phase-values { font-size: inherit; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.program-phase-values :is(th, td) { padding: 2px 0; color: inherit; border: 0; }
+.program-phase-values td, .program-phase-values thead th:not(:first-child) { text-align: right; padding-left: 8px; white-space: nowrap; }
+.program-phase-values tbody th { text-align: left; font-weight: 400; }
+.program-phase-values thead { border-bottom: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
 /* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
 .seg-remote { background: color-mix(in srgb, var(--remote-memory) 35%, transparent); }
 /* The machine color map ignores case, so "AWS" matches "aws".
@@ -1212,16 +1228,13 @@ function sumMemory(parts) {
   return parts.reduce((sum, bytes) => sum + (recorded(bytes) ? bytes : 0), 0);
 }
 function programReadings(memory, add) {
-  function phase(live, past, reserve) {
-    const last = live.segments.at(-1)?.at(-1);
-    const peak = past?.peak ?? live.peak;
-    const current = last && add(memoryBreakdown(last[1]));
-    const sameSample = !past?.peak && last && peak && last[0] === peak[0] && last[1] === peak[1];
-    return {current, peak: sameSample ? current : peak && add(memoryBreakdown(peak[1])),
-      reserve: reserve && add(memoryBreakdown(reserve.bytes))};
+  // Only the phase that runs has a value now.
+  function phase(live, reserve) {
+    const last = live.state === 'sampling' && live.segments.at(-1)?.at(-1);
+    return {current: last && add(memoryBreakdown(last[1])), reserve: reserve && add(memoryBreakdown(reserve.bytes))};
   }
-  return {compile: phase(memory.live.compile, memory.past?.compile, memory.compile_reserve),
-    test: phase(memory.live.test, memory.past?.test, memory.test_reserve)};
+  return {compile: phase(memory.live.compile, memory.compile_reserve),
+    test: memory.live.test && phase(memory.live.test, memory.test_reserve)};
 }
 const shownReadings = new WeakMap();
 function shownReading(data) {
@@ -3064,99 +3077,220 @@ const programMemoryMarkup = new WeakMap();
 // nate, 12-01 (List 1086): the charts fill the width of the tooltip text. fitProgramCharts draws them at that width,
 // so their text keeps its size; the first draw of a tooltip uses the last width.
 let programChartWidth = 344;
-// The plot ends 106 px before the chart's right edge; the reserve and peak labels use that space.
-const programPlotRight = width => width - 106;
 function programSeconds(ms) { return durationMinutes(ms / 60000); }
 function programSwatch(series) { return `<span class="program-swatch ${series}" aria-hidden="true"></span>`; }
-function programValues(live, past, amounts, hanaDuration = null) {
-  const last = live.segments.at(-1)?.at(-1);
-  const current = last ? amounts.current.text : live.state === 'not_started' ? 'not started' : 'no samples';
-  const currentName = last && live.state !== 'sampling' ? 'Live last sample' : 'Live sample';
-  return [
-    [currentName, current],
-    ...(past?.peak ? [['Past peak', amounts.peak.text]] : []),
-    ...(past?.above_half_reserve_ms != null
-      ? [['Past >½ reserve', programSeconds(past.above_half_reserve_ms)]] : []),
-    ...(hanaDuration != null ? [['Past hana crate', programSeconds(hanaDuration)]] : []),
-  ];
+const PROGRAM_START = {month:"short", day:"numeric", year:"numeric", hour:"2-digit", minute:"2-digit", hourCycle:"h23", timeZoneName:"short"};
+function programPeakStart(date) {
+  const {month, day, year, hour, minute, timeZoneName} = awsZoneParts(date, "en-US", PROGRAM_START);
+  return `${month} ${day}, ${year} · ${hour}:${minute} ${timeZoneName}`;
 }
-function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, memoryMax, peakReading, width) {
-  const plotTop = bands.length ? 20 : 9;
-  const base = bands.length ? 79 : 67;
-  const left = 4, right = programPlotRight(width);
-  const labelX = right + 7;
-  const x = ms => left + ms / axisEnd * (right - left);
-  const y = bytes => base - bytes / memoryMax * (base - plotTop);
-  const coords = ([ms, bytes], factor = 1) => [x(ms * factor).toFixed(2), y(bytes).toFixed(2)];
-  const dot = (point, series, factor, radius) => {
-    const [cx, cy] = coords(point, factor);
-    return `<circle class="${series}" cx="${cx}" cy="${cy}" r="${radius}"/>`;
-  };
-  const lines = (phase, series, factor) => (phase?.segments ?? []).map(segment => {
-    if (segment.length === 1) return dot(segment[0], series, factor, 2);
-    return `<polyline class="program-${series}-line" points="${segment.map(point => coords(point, factor).join(',')).join(' ')}"/>`;
+function programTraceTouchesLabel([[x0, y0], [x1, y1]], [left, top, right, bottom]) {
+  const start = Math.max(left, Math.min(x0, x1));
+  const end = Math.min(right, Math.max(x0, x1));
+  if (start > end) return false;
+  if (x0 === x1) return Math.min(y0, y1) <= bottom && Math.max(y0, y1) >= top;
+  const at = x => y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+  const first = at(start), last = at(end);
+  return Math.min(first, last) <= bottom && Math.max(first, last) >= top;
+}
+// Each peak label takes the first free place near its dot. With no free place, it goes above the plot.
+function programPeakMarks(peaks, strokes, occupied, {width, divider, labelBottom, now}) {
+  let viewTop = 27;
+  const directions = [[0,-1], [-1,-2], [1,-2], [-1,-1], [1,-1], [-2,-1], [2,-1],
+    [-1,0], [1,0], [-2,1], [2,1], [-1,1], [1,1], [-1,2], [1,2], [0,1]];
+  const overlaps = ([left, top, right, bottom], other) =>
+    left <= other[2] && right >= other[0] && top <= other[3] && bottom >= other[1];
+  const markup = peaks.map(peak => {
+    const {series, phase, cx, cy, value} = peak;
+    const textWidth = programTextWidth(value, 650);
+    const phaseLeft = phase === 'test' ? divider : 2;
+    const phaseRight = phase === 'compile' ? Math.min(divider, width - 2) : width - 2;
+    const candidates = [8, 14, 22, 34, 50].flatMap(length => directions.map(([dx, dy]) => {
+      const scale = length / Math.hypot(dx, dy);
+      const endX = cx + dx * scale, endY = cy + dy * scale;
+      const textX = endX + Math.sign(dx) * 3;
+      const textY = endY + (dx === 0 ? dy * 8 : 0);
+      const anchor = dx < 0 ? 'end' : dx > 0 ? 'start' : 'middle';
+      return {endX, endY, textX, textY, anchor};
+    }));
+    const bounds = ({textX, textY, anchor}) => {
+      const left = textX - (anchor === 'end' ? textWidth : anchor === 'middle' ? textWidth / 2 : 0);
+      return [left - 2, textY - 10, left + textWidth + 2, textY + 7];
+    };
+    const crossesNow = ({endX}) => now !== null && (cx - now) * (endX - now) < 0;
+    const clear = mark => {
+      const box = bounds(mark);
+      return box[0] >= phaseLeft && box[1] >= 23 && box[2] <= phaseRight && box[3] <= labelBottom &&
+        !occupied.some(other => overlaps(box, other)) && !strokes.some(stroke => programTraceTouchesLabel(stroke, box));
+    };
+    const free = candidates.filter(clear);
+    let mark = free.find(mark => !crossesNow(mark)) ?? free[0];
+    if (!mark) {
+      const phasePeaks = peaks.filter(other => other.phase === phase);
+      const textX = phaseLeft + (phaseRight - phaseLeft) * (phasePeaks.indexOf(peak) + .5) / phasePeaks.length;
+      const textY = 12;
+      const scale = 8 / Math.hypot(textX - cx, textY - cy);
+      mark = {endX:cx + (textX - cx) * scale, endY:cy + (textY - cy) * scale, textX, textY, anchor:'middle'};
+    }
+    const box = bounds(mark);
+    occupied.push(box);
+    viewTop = Math.min(viewTop, Math.floor(box[1] - 2));
+    const {endX, endY, textX, textY, anchor} = mark;
+    return `<g class="program-peak" data-series="${series}" data-phase="${phase}" aria-label="${value} GiB peak">
+      <path d="M ${cx} ${cy} L ${endX} ${endY}"/>
+      <circle cx="${cx}" cy="${cy}" r="2.5"/>
+      <text x="${textX}" y="${textY}" text-anchor="${anchor}">${esc(value)}</text>
+    </g>`;
   }).join('');
-  const rule = (height, kind) => `<line class="program-${kind}" x1="${left}" x2="${right}" y1="${height}" y2="${height}"/>`;
-  const last = live.segments.at(-1)?.at(-1);
-  const reserveY = reserve ? y(reserve.bytes) : null;
-  const peak = past?.peak ?? live.peak;
-  const peakSeries = past?.peak ? 'past' : 'live';
-  let peakLabel = '';
-  if (peak) {
-    const peakY = y(peak[1]);
-    const labelY = reserveY === null ? peakY : peakY <= reserveY
-      ? Math.max(7, Math.min(peakY, reserveY - 12))
-      : Math.min(base - 1, Math.max(peakY, reserveY + 12));
-    peakLabel = dot(peak, peakSeries, peakSeries === 'past' ? 1 : scale, 3) +
-      `<text class="${peakSeries}" x="${labelX}" y="${labelY}">${esc(peakReading.text)} peak</text>`;
+  return {markup, viewTop};
+}
+function programRunChart({live, past, compile_reserve: compileReserve, test_reserve: testReserve}, memoryMax, width) {
+  const testing = live.test && live.test.state !== 'not_started';
+  const running = testing ? 'test' : 'compile';
+  const compileSpan = Math.max(live.compile.duration_ms, past?.compile.duration_ms ?? 0) || 1000;
+  // The Test part of a live run ends at the next whole minute, so its scale does not change at each reading.
+  const testSpan = Math.max(testing ? (Math.floor(live.test.duration_ms / 60000) + 1) * 60000 : 0, past?.test?.duration_ms ?? 0);
+  const top = 48, base = 157, left = 27, right = width - 5;
+  // Each part keeps room for its name. The parts share one time scale unless a part is shorter than that.
+  const partMin = 64, plotWidth = right - left;
+  const split = !testSpan ? right
+    : left + Math.max(partMin, Math.min(plotWidth - partMin, plotWidth * compileSpan / (compileSpan + testSpan)));
+  const x = {compile:ms => left + ms / compileSpan * (split - left), test:ms => split + ms / testSpan * (right - split)};
+  const y = bytes => base - bytes / memoryMax * (base - top);
+  const at = (phase, [ms, bytes]) => [x[phase](ms), y(bytes)];
+  const dot = ([cx, cy], series, radius) => `<circle class="${series}" cx="${cx}" cy="${cy}" r="${radius}"/>`;
+  const upright = (cx, kind) => `<line class="${kind}" x1="${cx}" x2="${cx}" y1="${top}" y2="${base}"/>`;
+  const segmentsOf = path => path.slice(1).map((point, index) => [path[index], point]);
+
+  const traces = [['past', 'compile', past?.compile], ['past', 'test', past?.test],
+    ['live', 'compile', live.compile], ['live', 'test', live.test]].filter(([,, trace]) => trace)
+    .map(([series, phase, trace]) => ({series, phase, peak:trace.peak && at(phase, trace.peak), peakBytes:trace.peak?.[1],
+      paths:trace.segments.map(segment => segment.map(point => at(phase, point)))}));
+  const lines = traces.flatMap(({series, paths}) => paths.map(path => path.length === 1 ? dot(path[0], series, 2)
+    : `<polyline class="program-${series}-line" points="${path.map(([px, py]) => `${px.toFixed(2)},${py.toFixed(2)}`).join(' ')}"/>`)).join('');
+  const lastSample = live[running].segments.at(-1)?.at(-1);
+  const lastPoint = lastSample && at(running, lastSample);
+  // A trace that stopped before its step has a last sample, but no value now.
+  const now = ['sampling', 'no_samples'].includes(live[running].state) ? x[running](live[running].duration_ms) : null;
+
+  // The Now label moves beside a part name that it would meet, but stays at its line. If it cannot, the name moves.
+  const names = [{text:'Compile', start:left + 4, end:split}, ...(testSpan ? [{text:'Test', start:split + 4, end:right}] : [])]
+    .map(name => ({...name, size:programTextWidth(name.text, 600)}));
+  const meets = (label, {start, size}) => now !== null && label - 14 < start + size && label + 14 > start;
+  const nowAt = Math.max(left + 12, Math.min(now, right - 12));
+  const nowLabel = [nowAt, ...names.flatMap(({start, size}) => [start + size + 14, start - 14])]
+    .find(label => Math.abs(label - now) <= 14 && label >= left + 12 && label <= right - 12 && !names.some(name => meets(label, name))) ?? nowAt;
+  const partNames = names.flatMap(({text, size, end, ...name}) => {
+    const start = meets(nowLabel, {...name, size}) ? nowLabel + 16 : name.start;
+    if (start !== name.start && start + size > end) return [];
+    return [{box:[start - 2, 30, start + size + 2, 46], markup:`<text class="program-phase-name" x="${start}" y="38">${text}</text>`}];
+  });
+
+  // Before the tests start, the line shows the test reserve of the peak run over the whole Test part.
+  const compileY = y(compileReserve.bytes);
+  const reservePath = [[left, compileY], [split, compileY]];
+  if (testSpan && testReserve) {
+    const testY = y(testReserve.bytes);
+    reservePath.push([split, testY], [testing ? x.test(live.test.duration_ms) : right, testY]);
   }
-  let crateBands = '';
-  if (bands.length) {
-    const widest = bands.reduce((a, b) => b[1] - b[0] > a[1] - a[0] ? b : a);
-    const center = Math.max(left + 24, Math.min(right - 24, x((widest[0] + widest[1]) / 2)));
-    crateBands = bands.map(([start, end]) =>
-      `<rect class="program-crate" x="${x(start)}" y="1" width="${Math.max(1, x(end) - x(start))}" height="${base - 1}"/>`).join('') +
-      `<text class="past" x="${center}" y="9" text-anchor="middle">hana crate</text>`;
-  }
-  return `<svg viewBox="0 0 ${width} ${base + 5}" role="img" aria-label="${name} program memory by elapsed time">
-    ${crateBands}${rule(base, 'axis')}
-    ${reserveY === null ? '' : rule(reserveY, 'reserve') + `<text x="${labelX}" y="${reserveY}">${esc(reserve.text)} reserved</text>`}
-    ${last ? `<line class="program-marker" x1="${x(last[0] * scale)}" x2="${x(last[0] * scale)}" y1="${plotTop}" y2="${base}"/>` : ''}
-    ${lines(past, 'past', 1)}${lines(live, 'live', scale)}${peakLabel}${last ? dot(last, 'live', scale, 3.5) : ''}
+
+  const strokes = [
+    ...traces.flatMap(({paths}) => paths.flatMap(path => path.length === 1 ? [[path[0], path[0]]] : segmentsOf(path))),
+    ...segmentsOf(reservePath), ...segmentsOf([[left, top], [left, base], [right, base]]),
+    ...(testSpan ? [[[split, top], [split, base]]] : []), ...(now === null ? [] : [[[now, top], [now, base]]]),
+  ];
+  const around = ([cx, cy], radius) => [cx - radius, cy - radius, cx + radius, cy + radius];
+  const peaks = traces.filter(({peak}) => peak).map(({series, phase, peak:[cx, cy], peakBytes}) =>
+    ({series, phase, cx, cy, value:f1(peakBytes / GIB)}));
+  const occupied = [
+    ...partNames.map(({box}) => box), ...peaks.map(({cx, cy}) => around([cx, cy], 3)),
+    [0, 30, left - 3, 46], [0, top - 6, left - 2, top + 6], [0, base - 6, left - 2, base + 6], [left, base + 6, right, base + 18],
+    ...(now === null ? [] : [[nowLabel - 13, 33, nowLabel + 13, 49]]), ...(lastPoint ? [around(lastPoint, 4)] : []),
+  ];
+  const peakMarks = programPeakMarks(peaks, strokes, occupied, {width, divider:split, labelBottom:base + 4, now});
+  const bands = (past?.hana_crate_bands ?? []).map(([start, end]) => ({start:x.compile(start), end:x.compile(end), ms:end - start}));
+  const tick = (cx, label, anchor) => `<text x="${cx}" y="${base + 12}" text-anchor="${anchor}">${label}</text>`;
+  const height = base + (bands.length > 1 ? 68 : bands.length ? 55 : 22) - peakMarks.viewTop;
+  return `<svg viewBox="0 ${peakMarks.viewTop} ${width} ${height}" role="img" aria-label="${testSpan ? 'Compile and test' : 'Compile'} memory by elapsed time">
+    ${bands.map(({start, end}) => `<rect class="program-crate" x="${start}" y="${top}" width="${end - start}" height="${base - top}"/>`).join('')}
+    <line class="program-axis" x1="${left}" x2="${right}" y1="${base}" y2="${base}"/>${upright(left, 'program-axis')}
+    <polyline class="program-reserve" points="${reservePath.map(point => point.join(',')).join(' ')}"/>
+    ${testSpan ? upright(split, 'program-test-start') : ''}
+    ${lines}${lastPoint ? dot(lastPoint, 'live', 3.5) : ''}
+    ${now === null ? '' : upright(now, 'program-current-time') +
+      `<text class="program-current-label" x="${nowLabel}" y="41" text-anchor="middle">Now</text>`}
+    ${peakMarks.markup}
+    <text x="${left - 5}" y="${top}" text-anchor="end">${memoryMax / GIB}</text>
+    <text x="${left - 5}" y="${base}" text-anchor="end">0</text>
+    <text x="${left - 5}" y="38" text-anchor="end">GiB</text>
+    ${partNames.map(({markup}) => markup).join('')}
+    ${tick(left, '0s', 'start')}${testSpan ? tick(split, programSeconds(compileSpan), 'middle') + tick(right, programSeconds(testSpan), 'end')
+      : tick(right, programSeconds(compileSpan), 'end')}
+    ${bands.length ? programCalipers(bands, past.hana_compile_ms, split, base + 34) : ''}
   </svg>`;
 }
-function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memoryMax, amounts, width) {
-  const last = live.segments.at(-1)?.at(-1);
-  const pastDuration = past?.duration_ms ?? 0;
-  const scaled = name === 'Compile' && pastDuration > 0 && live.duration_ms > 0 && !!last;
-  const axisEnd = (scaled ? pastDuration : Math.max(live.duration_ms, pastDuration)) || 1000;
-  const scale = scaled ? axisEnd / live.duration_ms : 1;
-  const values = programValues(live, past, amounts, bands.length ? hanaDuration : null);
-  const elapsed = last ? programSeconds(live.duration_ms) : '';
-  const rows = [field('Elapsed', elapsed),
-    field('Axis', scaled ? 'scaled to past run' : ''),
-    field('Reserve source', reserve?.source === 'past' ? 'past run' :
-      reserve && past?.reserve_bytes != null && reserve.bytes !== past.reserve_bytes ? 'this run' : ''),
-    ...values.map(([label, value]) => field(label, value))].filter(row => row.value);
-  return `<dd class="program-memory group"><section class="program-phase">
-    <div class="program-heading"><h2>${name}</h2></div>
-    ${programPhaseChart(name, live, past, amounts.reserve, bands, axisEnd, scale, memoryMax, amounts.peak, width)}
-    <div class="program-times" style="width: ${(programPlotRight(width) / width * 100).toFixed(2)}%"><span>0s</span><span>time</span><span>${programSeconds(axisEnd)}</span></div>
-  </section></dd>` + tipCellsHtml(rows);
+// One hana crate part has one label. With more parts, each bracket has its own time if it has room, and the last label gives the total.
+function programCalipers(bands, totalMs, compileEnd, y) {
+  const label = (text, center, row) => {
+    const inset = programTextWidth(text, 400) / 2 + 2;
+    const at = Math.max(inset, Math.min(center, Math.max(compileEnd, 2 * inset) - inset));
+    return {left:at - inset, right:at + inset, markup:`<text x="${at}" y="${y + 12 + row * 13}" text-anchor="middle">${text}</text>`};
+  };
+  const parted = bands.length > 1;
+  let labelEnd = -Infinity;
+  const brackets = bands.map(({start, end, ms}) => {
+    const part = label(programSeconds(ms), (start + end) / 2, 0);
+    const shown = parted && part.left > labelEnd + 4;
+    if (shown) labelEnd = part.right;
+    return `<path d="M ${start} ${y - 4} v 8 M ${start} ${y} H ${end} m 0 -4 v 8"/>${shown ? part.markup : ''}`;
+  });
+  const total = label(`Peak run hana crate compile · ${programSeconds(totalMs)}${parted ? ' total' : ''}`,
+    (bands[0].start + bands.at(-1).end) / 2, parted ? 1 : 0);
+  return `<g class="program-caliper">${brackets.join('')}${total.markup}</g>`;
+}
+function programPhases({live, past}, amounts) {
+  return [
+    {name:'Compile', live:live.compile, past:past?.compile, hanaCompileMs:past?.hana_compile_ms, amounts:amounts.compile},
+    // A step without tests has no Test part.
+    ...(live.test ? [{name:'Test', live:live.test, past:past?.test, amounts:amounts.test}] : []),
+  ];
+}
+function programNow({live, amounts}) {
+  return {not_started:'not started', no_samples:'no samples'}[live.state] ?? amounts.current?.text;
+}
+const PROGRAM_VALUES = [
+  ['Reserved', ({amounts}) => amounts.reserve?.text],
+  ['Elapsed', ({live}) => live.state !== 'not_started' && programSeconds(live.duration_ms)],
+  ['Now', programNow],
+];
+function programPhaseValues(memory, amounts) {
+  const phases = programPhases(memory, amounts);
+  const rows = PROGRAM_VALUES.map(([label, valueFor]) => {
+    const values = phases.map(valueFor);
+    return values.some(Boolean) ? `<tr><th scope="row">${label}</th>` +
+      values.map(value => `<td>${esc(value || '—')}</td>`).join('') + '</tr>' : '';
+  });
+  return `<table class="program-phase-values"><thead><tr><th></th>${phases.map(({name}) => `<th scope="col">${name}</th>`).join('')}</tr></thead>
+    <tbody>${rows.join('')}</tbody></table>`;
 }
 function programMemoryHtml(memory, amounts) {
   const width = programChartWidth;
   const cached = programMemoryMarkup.get(memory);
-  if (cached?.width === width) return cached.html;
-  const {live, past, compile_reserve: compileReserve, test_reserve: testReserve} = memory;
-  const memoryMax = Math.max(GIB, compileReserve.bytes, testReserve?.bytes ?? 0,
-    live.compile.peak?.[1] ?? 0, live.test.peak?.[1] ?? 0, past?.compile.peak?.[1] ?? 0, past?.test.peak?.[1] ?? 0);
+  if (cached?.width === width && cached.zone === awsZone) return cached.html;
+  const {live, past, peak_run: peakRun, compile_reserve: compileReserve, test_reserve: testReserve} = memory;
+  const peakStart = peakRun && new Date(peakRun.started_at_ms);
+  const memoryMax = GIB * Math.ceil(Math.max(GIB, compileReserve.bytes, testReserve?.bytes ?? 0,
+    ...[live, past].flatMap(run => [run?.compile, run?.test]).map(phase => phase?.peak?.[1] ?? 0)) / GIB);
   const html = tipCellsHtml(groupRows([field('Past run', past ? '' : 'none recorded')])) + `<dd class="program-memory">
-    <div class="program-key"><span>${programSwatch('live')}This run (live)</span><span>${programSwatch('past')}Past run</span></div>
-  </dd>` +
-    programMemoryPhase('Compile', live.compile, past?.compile, compileReserve, past?.hana_crate_bands ?? [], past?.hana_compile_ms, memoryMax, amounts.compile, width) +
-    programMemoryPhase('Test', live.test, past?.test, testReserve, [], 0, memoryMax, amounts.test, width);
-  programMemoryMarkup.set(memory, {width, html});
+    <div class="program-key"><span>${programSwatch('live')}This run (live)</span>${peakStart
+      ? `<span>${programSwatch('past')}Peak run · <time datetime="${peakStart.toISOString()}">${programPeakStart(peakStart)}</time></span>` : ''
+    }<span>${programSwatch('reserve')}Reserved</span></div>
+  </dd>
+  <dd class="program-memory group"><section class="program-phase">
+    ${programRunChart(memory, memoryMax, width)}
+    ${programPhaseValues(memory, amounts)}
+  </section></dd>`;
+  programMemoryMarkup.set(memory, {width, zone:awsZone, html});
   return html;
 }
 let displayedQueue = null;
@@ -3219,6 +3353,12 @@ function fitProgramCharts(box) {
   if (width <= 0 || width === programChartWidth) return;
   programChartWidth = width;
   box.innerHTML = currentBuildsTooltip(tips.key());
+}
+// The width of a word in the font of the memory chart, which is 10 px.
+const programTextContext = document.createElement("canvas").getContext("2d");
+function programTextWidth(text, weight) {
+  programTextContext.font = `${weight} 10px ${getComputedStyle(document.body).fontFamily}`;
+  return programTextContext.measureText(text).width;
 }
 function runningRowBounds(key) {
   if (!/^(call:)?row:/.test(key)) return null;
@@ -4055,11 +4195,15 @@ function buildStepEvidence(key, data, row, cells, tooltip, limits) {
   const shown = shownReading(data);
   const trace = row.program_memory;
   const amounts = shown.programReadings.get(trace);
+  // The item has no chart, so it also gets the values that only the chart shows.
   const programRows = trace ? [
-    ['Compile', programValues(trace.live.compile, trace.past?.compile, amounts.compile,
-      trace.past?.hana_crate_bands?.length ? trace.past.hana_compile_ms : null)],
-    ['Test', programValues(trace.live.test, trace.past?.test, amounts.test)],
-  ].flatMap(([phase, values]) => groupRows(values.map(([label, value]) => field(`${phase} · ${label}`, value)))) : [];
+    ...groupRows([field('Peak run', trace.peak_run ? programPeakStart(new Date(trace.peak_run.started_at_ms)) : '')]),
+    ...programPhases(trace, amounts).flatMap(phase => groupRows([...PROGRAM_VALUES,
+      ['Last sample', ({live}) => live.state !== 'sampling' && live.segments.length && memoryAmount(live.segments.at(-1).at(-1)[1] / GIB)],
+      ['Peak run peak', ({past}) => past?.peak && memoryAmount(past.peak[1] / GIB)],
+      ['Peak run hana crate compile', ({hanaCompileMs}) => hanaCompileMs && programSeconds(hanaCompileMs)],
+    ].map(([label, valueFor]) => field(`${phase.name} · ${label}`, valueFor(phase) || '')))),
+  ] : [];
   const clippedTip = [...tooltip.slice(0, limits.tipEntries + 1 - programRows.length), ...programRows].map((entry, index) => {
     const label = clip(entry.label, index ? limits.label : limits.title);
     const value = clip(entry.value, index ? limits.text : limits.title);

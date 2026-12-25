@@ -1,12 +1,13 @@
 """Check the program memory charts and trace cache."""
 from __future__ import annotations
 
+import errno
 import json
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from typing import override
+from typing import IO, override
 from unittest import mock
 
 from scripts.build_queue import admission_records, memory_trace, program_memory_feed
@@ -39,10 +40,10 @@ class ProgramMemoryFeedTests(unittest.TestCase):
     def compile_trace_sample(self, at: int, used: int) -> memory_trace.CompileSample:
         return memory_trace.CompileSample(at, used, memory_trace.CargoProgress(1, 2), "hana")
 
-    def seal_past_trace(self, store: memory_trace.TraceStore, trace_id: str, ended: int) -> None:
+    def seal_past_trace(self, store: memory_trace.TraceStore, trace_id: str, ended: int, *, peak: int = 8) -> None:
         writer = self.start_trace(store, trace_id, start=ended - 8, reserve=4)
         _ = writer.append(self.compile_trace_sample(0, 3))
-        _ = writer.append(self.compile_trace_sample(2000, 8))
+        _ = writer.append(self.compile_trace_sample(2000, peak))
         _ = writer.append(memory_trace.TestStarted(4000, 6))
         _ = writer.append(memory_trace.TestSample(4000, 4))
         _ = writer.append(memory_trace.TestSample(6000, 6))
@@ -82,11 +83,12 @@ class ProgramMemoryFeedTests(unittest.TestCase):
             assert first is not None
             self.assertEqual(first["compile_reserve"], {"bytes": 10, "source": "live"})
             self.assertEqual(first["test_reserve"], {"bytes": 6, "source": "past"})
-            self.assertEqual(first["live"]["test"]["state"], "not_started")
+            waiting_test = first["live"]["test"]
+            assert waiting_test is not None
+            self.assertEqual(waiting_test["state"], "not_started")
+            self.assertEqual(first["peak_run"], {"kind": "saved", "started_at_ms": (TRACE_NOW - 18) * 1000})
             past = first["past"]
             assert past is not None
-            self.assertEqual(past["compile"]["above_half_reserve_ms"], 2000)
-            self.assertEqual(past["test"]["above_half_reserve_ms"], 2000)
             self.assertEqual(past["compile"]["peak"], (2000, 8))
             self.assertEqual(past["hana_crate_bands"], ((0, 2000),))
             self.assertEqual(past["hana_compile_ms"], 2000)
@@ -100,26 +102,111 @@ class ProgramMemoryFeedTests(unittest.TestCase):
             assert second is not None
             self.assertEqual(second["test_reserve"], {"bytes": 8, "source": "live"})
             self.assertEqual(second["live"]["compile"]["state"], "complete")
-            self.assertEqual(second["live"]["test"]["peak"], (2000, 5))
+            tests = second["live"]["test"]
+            assert tests is not None
+            self.assertEqual(tests["peak"], (2000, 5))
             self.assertEqual(read.call_count, 2)
-            sealed, = (store.root / "finished" / TRACE_SHAPE).glob("*.jsonl")
-            _ = sealed.write_bytes(b"invalid\n")
-            after = self.views(feed, rows).get(0)
-            assert after is not None
-            self.assertIsNone(after["past"])
-            self.assertEqual(read.call_count, 3)
 
-    def test_program_memory_ignores_general_traces(self) -> None:
+    def test_program_memory_shows_the_highest_past_peak_and_reads_each_file_once(self) -> None:
         store = self.trace_store()
-        rows = self.trace_rows("lint", "nextest")
-        reservation, entry = self.reservations["lint"][0]
-        self.reservations["lint"] = [({**reservation, "step": "lint"}, entry)]
-        for identifier in ("lint", "nextest"):
-            shape = memory_trace.GeneralTraceShape("fixture", "git-root:hana", identifier, ("cargo", identifier))
-            writer = store.start(memory_trace.TraceHeader(identifier, memory_trace.shape_key(shape),
-                (TRACE_NOW - 6) * 1000, store.policy.sample_interval_ms, 10, shape))
-            _ = writer.append(self.compile_trace_sample(0, 3))
-        self.assertEqual(self.views(program_memory_feed.ProgramMemoryFeed(store), rows), {})
+        writer = self.start_trace(store, "live-trace")
+        _ = writer.append(self.compile_trace_sample(2000, 7))
+        day = 86_400
+        for trace_id, ended, peak in (("too-old", TRACE_NOW - 3 * day, 30), ("highest", TRACE_NOW - 2 * day + 60, 20),
+                                      ("second", TRACE_NOW - day, 15), ("newest", TRACE_NOW - 10, 9)):
+            self.seal_past_trace(store, trace_id, ended, peak=peak)
+        feed = program_memory_feed.ProgramMemoryFeed(store)
+        rows = self.trace_rows("live-trace")
+
+        def past_peak(now: float) -> tuple[int, int] | None:
+            view = dict(feed.views(rows, self.reservations, now, "fixture"))[0]
+            return view["past"]["compile"]["peak"] if view["past"] is not None else None
+
+        with mock.patch.object(memory_trace, "read_trace", wraps=memory_trace.read_trace) as read:
+            self.assertEqual(past_peak(TRACE_NOW), (2000, 20))
+            self.assertEqual(read.call_count, 4)  # The live file and the three files inside the age limit.
+            self.seal_past_trace(store, "added", TRACE_NOW - 1, peak=12)
+            self.assertEqual(past_peak(TRACE_NOW), (2000, 20))
+            self.assertEqual(read.call_count, 5)
+            self.assertEqual(past_peak(TRACE_NOW + 120), (2000, 15))
+            self.assertEqual(read.call_count, 5)
+
+    def test_program_memory_draws_a_test_part_only_for_general_steps_that_record_tests(self) -> None:
+        store = self.trace_store()
+        steps = ("clippy", "nextest", "gate", "run", "test", "bench", "miri", "hand-made", "node")
+        rows = self.trace_rows(*steps)
+        for identifier in steps:
+            reservation, entry = self.reservations[identifier][0]
+            self.reservations[identifier] = [({**reservation, "repo": "other", "step": identifier}, entry)]
+            shape = memory_trace.GeneralTraceShape("fixture", "git-root:other", identifier, ("cargo", identifier))
+            for trace_id, start in ((f"past-{identifier}", TRACE_NOW - 60), (identifier, TRACE_NOW - 6)):
+                writer = store.start(memory_trace.TraceHeader(trace_id, memory_trace.shape_key(shape),
+                    start * 1000, store.policy.sample_interval_ms, 10, shape))
+                _ = writer.append(self.compile_trace_sample(2000, 3))
+                if identifier == "nextest" and trace_id == "nextest":
+                    _ = writer.append(memory_trace.TestStarted(3000, memory_trace.TestReserveUnavailable()))
+                    _ = writer.append(memory_trace.TestSample(4000, 5))
+                if trace_id != identifier:
+                    _ = writer.seal(memory_trace.TraceEnd((start + 4) * 1000, 4000, 0, memory_trace.WholeRun()))
+        views = self.views(program_memory_feed.ProgramMemoryFeed(store), rows)
+        self.assertEqual(set(views), {0, 1})  # The other steps run tests or a program without a recorded start.
+        clippy, nextest = views[0], views[1]
+        past = clippy["past"]
+        assert past is not None
+        self.assertEqual((clippy["live"]["compile"]["peak"], past["compile"]["peak"]), ((2000, 3), (2000, 3)))
+        self.assertIsNone(clippy["live"]["test"])
+        self.assertIsNone(past["test"])
+        tests = nextest["live"]["test"]
+        assert tests is not None
+        self.assertEqual((nextest["live"]["compile"]["peak"], tests["peak"]), ((2000, 3), (1000, 5)))
+        self.assertIsNone(nextest["past"])  # The old run has no test start.
+        self.assertIsNone(nextest["test_reserve"])
+
+    def test_program_memory_keeps_an_ended_compile_part_without_samples_complete(self) -> None:
+        store = self.trace_store()
+        writer = self.start_trace(store, "live-trace")
+        _ = writer.append(memory_trace.TestStarted(1000, 6))
+        _ = writer.append(memory_trace.TestSample(4000, 5))
+        view = self.views(program_memory_feed.ProgramMemoryFeed(store), self.trace_rows("live-trace"))[0]
+        self.assertEqual(view["live"]["compile"], {"state": "complete", "duration_ms": 1000, "segments": (), "peak": None})
+
+    def test_program_memory_does_not_use_the_live_run_as_its_peak_run(self) -> None:
+        store = self.trace_store()
+        self.seal_past_trace(store, "live-trace", TRACE_NOW - 10)
+        writer = self.start_trace(memory_trace.TraceStore(self.root / "other", TRACE_POLICY), "live-trace")
+        _ = writer.append(self.compile_trace_sample(2000, 7))
+        _ = writer.path.replace(store.root / "live" / writer.path.name)
+        view = self.views(program_memory_feed.ProgramMemoryFeed(store), self.trace_rows("live-trace"))[0]
+        self.assertIsNone(view["past"])
+        self.assertIsNone(view["peak_run"])
+
+    def test_program_memory_reads_a_finished_file_again_only_after_a_failed_read(self) -> None:
+        store = self.trace_store()
+        writer = self.start_trace(store, "live-trace")
+        _ = writer.append(self.compile_trace_sample(2000, 7))
+        self.seal_past_trace(store, "past-trace", TRACE_NOW - 10)
+        invalid = store.shape_folder(TRACE_SHAPE) / f"{(TRACE_NOW - 5) * 1000}-invalid.jsonl"
+        _ = invalid.write_bytes(b"invalid\n")
+        feed = program_memory_feed.ProgramMemoryFeed(store)
+        rows = self.trace_rows("live-trace")
+        path_open = Path.open
+        opened: list[str] = []
+        failing = True
+
+        def open_past(path: Path, mode: str = "r") -> IO[bytes]:
+            if path.parent.name == TRACE_SHAPE:
+                opened.append(path.stem.partition("-")[2])
+                if failing and path != invalid:
+                    raise OSError(errno.EMFILE, "too many open files")
+            assert mode == "rb"
+            return path_open(path, "rb")
+
+        with mock.patch.object(Path, "open", open_past):
+            self.assertIsNone(self.views(feed, rows)[0]["past"])
+            failing = False
+            for _ in range(2):
+                self.assertIsNotNone(self.views(feed, rows)[0]["past"])
+        self.assertEqual(opened, ["invalid", "past-trace", "past-trace"])
 
     def test_program_memory_skips_aggregate_rows(self) -> None:
         store = self.trace_store()
@@ -147,6 +234,7 @@ class ProgramMemoryFeedTests(unittest.TestCase):
         self.assertEqual(current["live"]["compile"]["state"], "stopped")
         self.assertEqual(current["live"]["compile"]["peak"], (0, 7))
         self.assertIsNone(current["past"])
+        self.assertIsNone(current["peak_run"])
         self.assertIsNone(current["test_reserve"])
         self.assertEqual(old_trace.read_bytes(), original)
         foreign = self.start_trace(store, "other-trace")

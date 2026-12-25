@@ -12,6 +12,7 @@ from typing import Literal, TypedDict
 
 from scripts.buildlog.store import root as buildlog_root
 from scripts.build_queue import admission_records, memory_trace
+from scripts.lib.build_steps import MEMORY_CHART_STEPS
 
 
 type ReservationsByOwner = dict[str, list[tuple[admission_records.Reservation, admission_records.ExplainedRunningStep]]]
@@ -26,13 +27,11 @@ class ProgramMemoryPhase(TypedDict):
     duration_ms: int
     segments: tuple[tuple[ProgramMemoryPoint, ...], ...]
     peak: ProgramMemoryPoint | None
-    reserve_bytes: int | None
-    above_half_reserve_ms: int | None
 
 
 class ProgramMemoryRun(TypedDict):
     compile: ProgramMemoryPhase
-    test: ProgramMemoryPhase
+    test: ProgramMemoryPhase | None
     hana_crate_bands: tuple[tuple[int, int], ...]
     hana_compile_ms: int
 
@@ -42,9 +41,15 @@ class ProgramMemoryReserve(TypedDict):
     source: Literal["live", "past"]
 
 
+class ProgramMemoryPeakRun(TypedDict):
+    kind: Literal["saved"]
+    started_at_ms: int
+
+
 class ProgramMemoryView(TypedDict):
     live: ProgramMemoryRun
     past: ProgramMemoryRun | None
+    peak_run: ProgramMemoryPeakRun | None
     compile_reserve: ProgramMemoryReserve
     test_reserve: ProgramMemoryReserve | None
 
@@ -76,22 +81,38 @@ class _LiveTraceRead:
 
 
 @dataclass(frozen=True)
-class _PastTraceRead:
-    folder: _TraceFileStamp
-    file: tuple[Path, _TraceFileStamp] | None
-    trace: memory_trace.MemoryTrace | memory_trace.NoMatchingWholeRun
+class _PastRun:
+    reservation_id: str
+    started_at_ms: int
+    ended_at_ms: int
+    peak_bytes: int
+    test_reserve_bytes: int | None
+    run: ProgramMemoryRun
+
+
+@dataclass(frozen=True)
+class _ShapeHistory:
+    """The finished runs of a shape that this process read."""
+    folder: _TraceFileStamp | None
+    files: frozenset[memory_trace.SealedTraceFile]
+    # Newest first. Each run has a higher peak than all newer runs, so the last run inside the age limit is the peak run.
+    runs: tuple[_PastRun, ...]
 
 
 def _program_memory_phase(chart: memory_trace.PhaseChart | memory_trace.NoPhaseSamples, state: ProgramMemoryPhaseState,
-                          reserve: int | None, duration_ms: int = 0) -> ProgramMemoryPhase:
+                          duration_ms: int = 0) -> ProgramMemoryPhase:
     if isinstance(chart, memory_trace.NoPhaseSamples):
-        return {"state": state if state in ("not_started", "stopped") else "no_samples", "duration_ms": duration_ms,
-                "segments": (), "peak": None, "reserve_bytes": reserve, "above_half_reserve_ms": None}
+        return {"state": "no_samples" if state == "sampling" else state, "duration_ms": duration_ms,
+                "segments": (), "peak": None}
     return {"state": state, "duration_ms": chart.duration_ms,
             "segments": tuple(tuple((point.elapsed_ms, point.program_bytes) for point in segment)
                               for segment in chart.segments),
-            "peak": (chart.peak.elapsed_ms, chart.peak.program_bytes), "reserve_bytes": reserve,
-            "above_half_reserve_ms": (chart.above_half_reserve_ms if isinstance(chart.above_half_reserve_ms, int) else None)}
+            "peak": (chart.peak.elapsed_ms, chart.peak.program_bytes)}
+
+
+def _test_reserve_bytes(trace: memory_trace.MemoryTrace) -> int | None:
+    start = trace.test_start
+    return start.reserve_bytes if isinstance(start, memory_trace.TestStarted) and isinstance(start.reserve_bytes, int) else None
 
 
 def _program_memory_run(trace: memory_trace.MemoryTrace, policy: memory_trace.MemoryTracePolicy,
@@ -99,7 +120,6 @@ def _program_memory_run(trace: memory_trace.MemoryTrace, policy: memory_trace.Me
     charts = memory_trace.project_trace(trace, policy)
     test_start = trace.test_start
     started = isinstance(test_start, memory_trace.TestStarted)
-    reserve = test_start.reserve_bytes if isinstance(test_start, memory_trace.TestStarted) else None
     test_ms = test_start.elapsed_ms if isinstance(test_start, memory_trace.TestStarted) else 0
     samples = trace.test_samples or trace.compile_samples
     last_ms = max(test_ms, samples[-1].elapsed_ms if samples else 0)
@@ -109,10 +129,9 @@ def _program_memory_run(trace: memory_trace.MemoryTrace, policy: memory_trace.Me
     elif (isinstance(trace.state, memory_trace.TraceLimit)
           or now_ms > trace.header.scope_started_at_ms + last_ms + trace.header.max_gap_ms):
         state = "stopped"
-    return {"compile": _program_memory_phase(charts.compile, "complete" if started else state,
-                                             trace.header.compile_reserve_bytes, test_ms),
-            "test": _program_memory_phase(charts.test, state if started else "not_started",
-                                          reserve if isinstance(reserve, int) else None),
+    return {"compile": _program_memory_phase(charts.compile, "complete" if started else state, test_ms),
+            "test": (_program_memory_phase(charts.test, state if started else "not_started")
+                     if trace.header.records_tests else None),
             "hana_crate_bands": tuple((band.start_ms, band.end_ms) for band in charts.hana_crate_bands) if past else (),
             "hana_compile_ms": charts.hana_compile_ms if past else 0}
 
@@ -123,7 +142,7 @@ class ProgramMemoryFeed:
     def __init__(self, store: memory_trace.TraceStore) -> None:
         self.store: memory_trace.TraceStore = store
         self.live: dict[str, _LiveTraceRead] = {}
-        self.past: dict[str, _PastTraceRead] = {}
+        self.past: dict[str, _ShapeHistory] = {}
 
     def _read_live(self, reservation_id: str) -> memory_trace.MemoryTrace | None:
         if re.fullmatch(r"[A-Za-z0-9_-]+", reservation_id) is None:
@@ -161,33 +180,51 @@ class ProgramMemoryFeed:
         except (OSError, ValueError, RecursionError):
             return None
 
-    def _read_past(self, live: memory_trace.TraceHeader, now_ms: int) -> memory_trace.MemoryTrace | None:
+    def _peak_run(self, live: memory_trace.TraceHeader, now_ms: int) -> _PastRun | None:
+        """Return the run of this shape with the highest memory peak inside the age limit."""
         key = live.shape_key
-        folder = self.store.root / "finished" / key
-        stamp = _trace_file_stamp(folder)
-        previous = self.past.get(key)
-        if (previous is not None and previous.folder == stamp
-                and (previous.file is None or _trace_file_stamp(previous.file[0]) == previous.file[1])):
-            trace = previous.trace
-        else:
-            _ = self.past.pop(key, None)
-            trace = self.store.newest_whole_run(key)
-            file: tuple[Path, _TraceFileStamp] | None = None
-            if isinstance(trace, memory_trace.MemoryTrace) and isinstance(trace.state, memory_trace.TraceEnd):
-                path = folder / f"{trace.state.ended_at_ms}-{trace.header.reservation_id}.jsonl"
-                file_stamp = _trace_file_stamp(path)
-                if file_stamp is not None:
-                    file = (path, file_stamp)
-            if stamp is not None and stamp == _trace_file_stamp(folder) and (
-                    file is not None or isinstance(trace, memory_trace.NoMatchingWholeRun)):
-                self.past[key] = _PastTraceRead(stamp, file, trace)
-        if isinstance(trace, memory_trace.MemoryTrace) and trace.header.reservation_id == live.reservation_id:
-            trace = self.store.newest_whole_run(key, exclude_reservations=(live.reservation_id,))
         cutoff = now_ms - self.store.policy.past_run_max_age_days * 86_400_000
-        if (isinstance(trace, memory_trace.MemoryTrace) and isinstance(trace.state, memory_trace.TraceEnd)
-                and trace.state.ended_at_ms >= cutoff):
-            return trace
-        return None
+        folder = _trace_file_stamp(self.store.shape_folder(key))
+        history = self.past.get(key, _ShapeHistory(None, frozenset(), ()))
+        if history.folder != folder:
+            files = self.store.finished_files(key, ended_since_ms=cutoff)
+            runs, failed = self._rising_peaks(key, files - history.files, history.runs)
+            # The next refresh reads the failed files again.
+            history = self.past[key] = _ShapeHistory(None if failed else folder, files - failed, runs)
+        return next((run for run in reversed(history.runs)
+                     if run.ended_at_ms >= cutoff and run.reservation_id != live.reservation_id), None)
+
+    def _rising_peaks(self, key: str, unread: Iterable[memory_trace.SealedTraceFile], runs: tuple[_PastRun, ...]
+                      ) -> tuple[tuple[_PastRun, ...], frozenset[memory_trace.SealedTraceFile]]:
+        """Read each new file one time. Drop each run that a newer run with the same or a higher peak replaces.
+
+        Return the runs and the files that this process could not read.
+        """
+        rising: list[_PastRun] = []
+        failed: set[memory_trace.SealedTraceFile] = set()
+        highest = -1
+        for entry in sorted((*unread, *runs), key=lambda entry: entry.ended_at_ms, reverse=True):
+            try:
+                run = entry if isinstance(entry, _PastRun) else self._read_past_run(entry, key, highest)
+            except OSError:
+                assert isinstance(entry, memory_trace.SealedTraceFile)
+                failed.add(entry)
+                continue
+            if run is not None and run.peak_bytes > highest:
+                rising.append(run)
+                highest = run.peak_bytes
+        return tuple(rising), frozenset(failed)
+
+    def _read_past_run(self, file: memory_trace.SealedTraceFile, key: str, above_bytes: int) -> _PastRun | None:
+        """Read a whole run and draw its chart when its peak is above this value."""
+        trace = self.store.read_whole_run(file, key)
+        # Without a test start, the tests of the run would show as compile memory.
+        if trace is not None and trace.header.records_tests and isinstance(trace.test_start, memory_trace.TestNotStarted):
+            return None
+        if trace is None or (peak := trace.peak_bytes) is None or peak <= above_bytes:
+            return None
+        return _PastRun(file.reservation_id, trace.header.scope_started_at_ms, file.ended_at_ms, peak, _test_reserve_bytes(trace),
+                        _program_memory_run(trace, self.store.policy, file.ended_at_ms, past=True))
 
     def views(self, rows: Iterable[tuple[str, float]], reservations: ReservationsByOwner,
               now: float, local_host: str) -> list[tuple[int, ProgramMemoryView]]:
@@ -198,41 +235,36 @@ class ProgramMemoryFeed:
             if len(entries) != 1:
                 continue
             reservation, entry = entries[0]
-            if (admission_records.is_hana(reservation["repo"]) and reservation["step"] == "nextest"
-                    and reservation.get("scoped", False) and reservation.get("reservation_id")
+            if (reservation["step"] in MEMORY_CHART_STEPS and reservation.get("scoped", False) and reservation.get("reservation_id")
                     and admission_records.execution_host(entry.step, local_host) == local_host
                     and not isinstance(entry.admitted_at, admission_records.AdmissionTimeNotRecorded)):
                 trace_rows.append((index, started_at, reservation, entry.admitted_at))
         now_ms = int(now * 1000)
         active = {reservation.get("reservation_id", "") for _, _, reservation, _ in trace_rows}
         self.live = {key: value for key, value in self.live.items() if key in active}
-        shapes: set[str] = set()
         remaining = self.store.policy.feed_bytes_per_refresh
         views: list[tuple[int, ProgramMemoryView]] = []
         for index, _, reservation, admitted in sorted(trace_rows, key=lambda entry: entry[1]):
             live = self._read_live(reservation.get("reservation_id", ""))
-            if (live is None or live.header.general is not None or live.header.compile_reserve_bytes != reservation["need"]
+            if (live is None or live.header.compile_reserve_bytes != reservation["need"]
                     or not int(admitted * 1000) <= live.header.scope_started_at_ms <= now_ms):
                 continue
-            shapes.add(live.header.shape_key)
-            past = self._read_past(live.header, now_ms)
-            live_run = _program_memory_run(live, self.store.policy, now_ms)
-            past_run = _program_memory_run(past, self.store.policy, now_ms, past=True) if past is not None else None
+            peak_run = self._peak_run(live.header, now_ms)
             test_reserve: ProgramMemoryReserve | None = None
-            known = live_run["test"]["reserve_bytes"]
-            if known is not None:
+            if (known := _test_reserve_bytes(live)) is not None:
                 test_reserve = {"bytes": known, "source": "live"}
-            elif isinstance(live.test_start, memory_trace.TestNotStarted) and past_run is not None:
-                known = past_run["test"]["reserve_bytes"]
-                if known is not None:
-                    test_reserve = {"bytes": known, "source": "past"}
-            view: ProgramMemoryView = {"live": live_run, "past": past_run,
+            elif (isinstance(live.test_start, memory_trace.TestNotStarted) and peak_run is not None
+                  and peak_run.test_reserve_bytes is not None):
+                test_reserve = {"bytes": peak_run.test_reserve_bytes, "source": "past"}
+            view: ProgramMemoryView = {
+                "live": _program_memory_run(live, self.store.policy, now_ms),
+                "past": peak_run.run if peak_run is not None else None,
+                "peak_run": {"kind": "saved", "started_at_ms": peak_run.started_at_ms} if peak_run is not None else None,
                 "compile_reserve": {"bytes": reservation["need"], "source": "live"}, "test_reserve": test_reserve}
             remaining -= len(json.dumps({"program_memory": view}).encode("utf-8"))
             if remaining < 0:
                 break
             views.append((index, view))
-        self.past = {key: value for key, value in self.past.items() if key in shapes}
         return views
 
 

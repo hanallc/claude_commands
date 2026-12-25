@@ -20125,7 +20125,39 @@ class MemoryTraceCaptureTests(unittest.TestCase):
             self.assertEqual(partial.read_bytes(), original)
             assert isinstance(trace.state, memory_trace.TraceEnd)
             self.assertEqual(trace.state.coverage, memory_trace.IncompleteRun(memory_trace.IncompleteReason.RESTART))
-            self.assertIsInstance(run.store.newest_whole_run(trace.header.shape_key), memory_trace.NoMatchingWholeRun)
+            file, = run.store.finished_files(trace.header.shape_key, ended_since_ms=0)
+            self.assertIsNone(run.store.read_whole_run(file, trace.header.shape_key))
+
+    def test_general_nextest_records_the_test_start_without_a_log(self) -> None:
+        for step, late in (("nextest", False), ("nextest", True), ("clippy", False)):
+            with self.subTest(step=step, late=late), AdmissionFixture() as fixture:
+                _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.other=99\n")
+                run = self.grant(fixture, repository="other", step=step)
+
+                def start_tests() -> None:
+                    phase = buildlog_record.test_phase_context(
+                        wire.encode_record(run.grant.sampling_context), list(run.request.argv))
+                    phase.update(test_phase_peak_bytes=3 * GIB, test_phase_started_at=fixture.clock.now())
+                    path = run.sidecar.with_suffix(".test-phase.json")
+                    _ = path.write_text(json.dumps(phase))
+                    stamp = round(fixture.clock.now() * 1_000_000_000)
+                    os.utime(path, ns=(stamp, stamp))
+
+                def release() -> None:
+                    self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest(
+                        "general-release", run.grant.reservation, 0)), [wire.Ok()])
+
+                with mock.patch.object(progress, "CaptureReader", side_effect=AssertionError("a general step opened a log")):
+                    self.drive(fixture, run, 6, ((4.5 if late else 3, start_tests), (5, release)))
+                trace = self.sealed(run)
+                tests = step == "nextest"
+                self.assertEqual(trace.test_start, memory_trace.TestStarted(
+                    4500 if late else 3000, memory_trace.TestReserveUnavailable()) if tests else memory_trace.TestNotStarted())
+                self.assertEqual([sample.elapsed_ms for sample in trace.compile_samples],
+                                 [0, 2000] if tests and not late else [0, 2000, 4000])
+                self.assertEqual([sample.elapsed_ms for sample in trace.test_samples], [4000] if tests and not late else [])
+                assert isinstance(trace.state, memory_trace.TraceEnd)
+                self.assertEqual(trace.state.coverage, memory_trace.WholeRun())
 
     def test_other_scoped_steps_record_general_traces_and_unscoped_steps_record_none(self) -> None:
         for repository, step, scoped in (("other", "nextest", True), ("hana", "check", True), ("hana", "nextest", False)):

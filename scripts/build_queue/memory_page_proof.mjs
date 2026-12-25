@@ -4975,6 +4975,14 @@ try {
                   tipBox.width <= parseFloat(getComputedStyle(card).maxWidth) + 1 &&
                   fitsValue('dd.folder'),
                 charts:card.querySelectorAll('.program-memory svg').length,
+                chartParts:[...card.querySelectorAll('.program-phase-name')].map(name => name.textContent),
+                // Each peak label and the Now label is inside the chart and over no other text.
+                badLabels:[...card.querySelectorAll('.program-peak text, .program-current-label')].filter(label => {
+                  const box = bounds(label), frame = bounds(label.ownerSVGElement);
+                  return box.left < frame.left || box.right > frame.right || box.top < frame.top - 1 || box.bottom > frame.bottom ||
+                    [...label.ownerSVGElement.querySelectorAll('text')].some(other => { const taken = bounds(other); return other !== label &&
+                      box.left < taken.right && box.right > taken.left && box.top + 2 < taken.bottom && box.bottom - 2 > taken.top; });
+                }).map(label => label.textContent),
                 fields:labels.map(label => [label.textContent, label.nextElementSibling?.textContent ?? '']),
                 // nate, 12-01 (List 1086): the tooltip is as wide as its longest text line; the charts add no width.
                 textWidth:(() => {
@@ -4999,8 +5007,10 @@ try {
             })()`);
             if (runningTipProof) console.log(JSON.stringify(layout));
             assert.equal(layout.cpu, '1,412 s', 'The running tooltip must show the exact CPU seconds of the run.');
-            assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,2,[]],
+            assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,1,[]],
               'The running tooltip must keep words and values inside its columns. ' + JSON.stringify(layout));
+            assert.deepEqual([layout.chartParts,layout.badLabels], [['Compile','Test'],[]],
+              'The memory chart must show both parts, and each label must have free space.');
             // nate, 12-01 (List 1086): the row memory bar shows Uses, Build reserved and In queue cap, and the Step cell shows the call.
             const shownLabels = layout.fields.map(([label]) => label);
             for (const gone of ['Uses','+ Build reserved','= In queue cap','Call','Program memory','Done'])
@@ -5014,7 +5024,7 @@ try {
               assert.ok(Math.abs(layout.textWidth[0] - Math.min(576, layout.longest)) <= 1,
                 'The desktop tooltip must be as wide as its longest line. ' + JSON.stringify({card:layout.textWidth,
                   tip:layout.tooltip[0], longest:layout.longest, tracks:layout.tracks, lines:layout.lineWidths, other:layout.otherWidths}));
-              assert.deepEqual(layout.chartScale, [1, 1], 'The desktop charts must draw at their own width, so text keeps its size.');
+              assert.deepEqual(layout.chartScale, [1], 'The desktop chart must draw at its own width, so text keeps its size.');
             }
             if (capture) {
               assert.ok(layout.belowRow, 'The tooltip covers the running row in the screenshot.');
@@ -5085,7 +5095,7 @@ try {
               'The run tooltip must stay inside the window and wrap long values in full. ' + JSON.stringify(placed));
           }
           servedReading = {...base, walk:[run], waiters:[], held_places:[]};
-          // The 1440 tooltip is about 643 px tall, so a 540 px window is shorter than the tooltip.
+          // The tooltip is taller than a 540 px window.
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:540,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
           const short = await evaluate(`(() => {
