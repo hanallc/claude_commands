@@ -1534,8 +1534,11 @@ titleWait(()=>recordDetails(titleRow())?.querySelector('[data-feedback-form]'))
                             changes={"state": list_records.ItemState.WORKING})
         evaluate = self.open_save_form(item)
         _ = evaluate("""
-window.refused=false;
-window.changes=new MutationObserver(()=>{if(document.body.innerText.match(/Not saved|not sent/i)) refused=true;});
+window.failures=new Set();
+window.changes=new MutationObserver(()=>{
+ for(const line of document.body.innerText.split('\\n')) if(/not saved|not sent/i.test(line)) failures.add(line.trim());
+});
+window.waitingText=()=>recordDetails(titleRow())?.querySelector('[data-saved-text]')?.textContent;
 changes.observe(document.body,{childList:true,subtree:true,characterData:true});
 """)
         with capture_sender("send_to_staff") as sent, patch.object(send_hold, "result_wait", return_value=0.1):
@@ -1544,12 +1547,16 @@ changes.observe(document.body,{childList:true,subtree:true,characterData:true});
                 self.assertTrue(evaluate("""
 recordDetails(titleRow()).querySelector('[data-feedback-form] [value="tell"]').disabled
 """))
+                waiting = "Your words are not saved yet. The server tries again."
+                self.assertTrue(evaluate(f"titleWait(()=>waitingText()==={json.dumps(waiting)})"))
+            # The page shows no refusal, and the waiting text goes away after the save.
             self.assertEqual(evaluate("""
-titleWait(()=>recordDetails(titleRow())?.textContent.includes('Check the page.')).then(()=>{
+titleWait(()=>recordDetails(titleRow())?.textContent.includes('Check the page.') &&
+ !/not saved|not sent/i.test(document.body.innerText)).then(()=>{
  changes.disconnect();
- return refused;
+ return [...failures];
 })
-"""), False)
+"""), [waiting])
             sent.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
             sent.assert_called_once()
         saved = list_records.load(keeper.id, item.id)
