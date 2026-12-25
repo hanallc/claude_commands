@@ -8516,11 +8516,11 @@ section:is(.list-changes,.list-investigations)>:last-child{margin-bottom:0}
 .studio-change-card :is(.review-source,[data-change-exchange] time){color:var(--ink-3);font-size:13px}
 .studio-change-card [data-change-exchange]{border-block:1px solid var(--line);padding-block:4px 8px;margin-block:12px}
 .studio-change-card [data-review-form]{margin-top:12px}
-.studio-change-card .review-actions{display:grid;gap:8px}
-.studio-change-card .review-action-group>span{display:block;color:var(--ink-3);font-size:11px;text-transform:uppercase}
-.studio-change-card .review-action-group{border:0;padding:0}
-.studio-change-card .review-action-group>div{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
-.studio-change-card .review-actions button{font-size:14px;min-height:34px;padding:4px 10px}
+.review-actions.change-actions{display:grid;gap:8px}
+.change-actions .review-action-group>span{display:block;color:var(--ink-3);font-size:11px;text-transform:uppercase}
+.change-actions .review-action-group{border:0;padding:0}
+.change-actions .review-action-group>div{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+.review-actions.change-actions button{font-size:14px;min-height:34px;padding:4px 10px}
 .change-notice{display:block;font-size:13px;color:var(--ink-2)}
 .item-links .item-link-label{color:var(--accent);font-weight:600;text-decoration:none}
 .item-links .item-link-label:is(:hover,:focus-visible){text-decoration:underline}
@@ -8648,8 +8648,8 @@ overflow-wrap:anywhere}
 .page-question time{color:var(--ink-3);font-size:13px}
 .page-question[data-studio-question-card]{padding-block:8px 16px;border-bottom:1px solid var(--line)}
 [data-studio-question-card] [data-review-form]{margin-top:12px}
-[data-studio-question-card] .review-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
-[data-studio-question-card] .review-actions>.later-menu{margin-inline-start:auto}
+.review-actions.inline-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.review-actions.inline-actions>.later-menu{margin-inline-start:auto}
 [data-studio-question-card] [data-review-body] h2{font-size:14px;margin:12px 0 4px}
 [data-studio-question-card] .question-choices{display:grid;gap:4px;border:0;margin:12px 0;padding:0}
 [data-studio-question-card] .question-choices label{display:flex;gap:8px;align-items:baseline}
@@ -9771,7 +9771,8 @@ document.addEventListener('visibilitychange',()=>{
  if(document.hidden) clearStudioPointerHold(studioPointerHold);
 });
 async function waitForStudioPointerHold(){
- while(studioPointerHold) await studioPointerHold.promise;
+ // The List reads more after the pause of a refresh, so its last wait before each new card also waits for the feedback pane.
+ while(studioPointerHold || document.feedbackPane) await (studioPointerHold ?? document.feedbackPane).promise;
 }
 
 const actionPath=content.dataset.listPath || location.pathname;
@@ -11631,7 +11632,7 @@ async function replaceOldDetail(key,view,old){
      await waitForStudioPointerHold();
      await typingPauseInDetail(shown);
      while(shown() && inUse(shown())) await new Promise(resolve=>setTimeout(resolve,200));
-    }while(shown() && studioPointerHold);
+    }while(shown() && (studioPointerHold || document.feedbackPane));
    }
    const item=shown();
    if(!item) return;

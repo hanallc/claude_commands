@@ -3106,7 +3106,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                   if names is not None and isinstance(source, review_items.ChangeSource) else "showrunner")
     if linked is not None:
         heading = (names or staff_names.StaffNames(staff.StaffSnapshot(()))).role_label(showrunner, showrunner)
-        groups = '<div class="review-actions">'
+        groups = '<div class="review-actions change-actions">'
         if closes:
             groups += '<div class="review-action-group"><span>Your verdict</span><div>' + ''.join(closes) + '</div></div>'
         if returns:
@@ -3114,7 +3114,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                        + ''.join(returns) + '</div></div>')
         groups += '</div>'
     elif inline:
-        groups = '<div class="review-actions">'+''.join((*closes, *returns))+later+'</div>'
+        groups = '<div class="review-actions inline-actions">'+''.join((*closes, *returns))+later+'</div>'
     elif item.type == ReviewType.RESPONSE:
         receiver = receivers.get('question')
         label = receiver.name if isinstance(receiver, page_frame.SendTo) else owner
