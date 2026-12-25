@@ -2043,14 +2043,15 @@ class OutputParts:
     lock_seconds: float = 0.0
     lock_step: str = ""
     notes: dict[str, int] = field(default_factory=dict)
-    kept: dict[str, int] = field(default_factory=dict)
+    kept: dict[tuple[str, str], int] = field(default_factory=dict)
     # The user that owns an output of another user; the sweep can not remove its parts, so it does not judge them.
     owner: str = ""
     tried: int = 0
     stopped: str = ""
 
-    def keep(self, reason: str) -> None:
-        self.kept[reason] = self.kept.get(reason, 0) + 1
+    def keep(self, reason: str, state: str = "kept") -> None:
+        """Count a part that stays, or that waits in a stage."""
+        self.kept[state, reason] = self.kept.get((state, reason), 0) + 1
 
     def record(self, row: removal_guard.ListedEntry, result: removal_guard.Removed | removal_guard.Kept) -> None:
         """Count the result of one listed row."""
@@ -2059,12 +2060,10 @@ class OutputParts:
             if result.stop:
                 self.stopped = removal_guard.single_line(result.reason)
             else:
-                self.keep(removal_guard.single_line(result.reason))
+                self.keep(removal_guard.single_line(result.reason), result.state)
             return
         self.removed += 1
         self.removed_bytes += row.size
-        if result.lock_seconds > self.lock_seconds:
-            self.lock_seconds, self.lock_step = result.lock_seconds, result.lock_step
         if result.detail and not result.lock_seconds:
             detail = removal_guard.single_line(result.detail)
             self.notes[detail] = self.notes.get(detail, 0) + 1
@@ -2078,7 +2077,7 @@ class OutputParts:
         if self.lock_seconds:
             text += f", longest Cargo lock hold {self.lock_seconds:.2f} s ({self.lock_step})"
         text += "".join(f"; removed {count}: {detail}" for detail, count in sorted(self.notes.items()))
-        text += "".join(f"; kept {count}: {reason}" for reason, count in sorted(self.kept.items()))
+        text += "".join(f"; {state} {count}: {reason}" for (state, reason), count in sorted(self.kept.items()))
         if self.removal_ran and (self.stopped or self.tried < len(self.listed)):
             text += f"; stopped at row {self.tried} of {len(self.listed)}: {self.stopped or 'a stop signal'}"
         return text
@@ -2231,27 +2230,40 @@ def sweep_output_parts(output: Path, plan: removal_guard.RemovalList | removal_g
         return parts, 0
     listing = plan.publish()
     parts.removal_ran = True
-    with finished_output.part_stage(output):
-        return parts, removal_guard.remove_listed_rows(listing, hashlib.sha256(listing.read_bytes()).hexdigest(),
-                                                       frozenset(parts.listed), guard, parts.record,
-                                                       stop_requested=stop_requested)
+    with finished_output.part_stage(output) as stage:
+        status = removal_guard.remove_listed_rows(listing, hashlib.sha256(listing.read_bytes()).hexdigest(),
+                                                  frozenset(parts.listed), guard, parts.record,
+                                                  stop_requested=stop_requested)
+    parts.lock_seconds, parts.lock_step = stage.lock_seconds, stage.lock_step
+    return parts, status
 
 
 @dataclass
 class CargoHold:
-    """The Cargo locks of one part removal, and the time of each step under them."""
+    """The Cargo locks of one part, and the time of each step under them. A part that stays counts too."""
 
     group: finished_output.LeasedCargoGroup
     locks: ExitStack
+    stage: finished_output.PartStage
     steps: StepTimes = field(default_factory=StepTimes)
+    released: removal_guard.Removed | None = None
+
+    def __post_init__(self) -> None:
+        _ = self.locks.callback(self.release)
 
     def release(self) -> removal_guard.Removed:
-        """Release the locks, and give the seconds of the hold and its longest step."""
-        self.locks.close()
-        seconds = time.monotonic() - self.steps.started
-        name, longest = max(self.steps.seconds.items(), key=lambda step: step[1])
-        step = f"{name} {longest:.2f} s"
-        return removal_guard.Removed(f"Cargo lock held {seconds:.2f} s ({step})", seconds, step)
+        """Release the locks one time, and give the seconds of the hold and its longest step."""
+        if self.released is None:
+            # The locks call this method when they close, so the result is set before that.
+            self.released = removal_guard.Removed()
+            self.locks.close()
+            seconds = time.monotonic() - self.steps.started
+            name, longest = max(self.steps.seconds.items(), key=lambda step: step[1])
+            step = f"{name} {longest:.2f} s"
+            if seconds > self.stage.lock_seconds:
+                self.stage.lock_seconds, self.stage.lock_step = seconds, step
+            self.released = removal_guard.Removed(f"Cargo lock held {seconds:.2f} s ({step})", seconds)
+        return self.released
 
 
 PART_REASONS = frozenset(kind.value for kind in target_leftovers.Kind)
@@ -2279,14 +2291,14 @@ def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.Remo
             return times
         stage.open()
         lease = locks.enter_context(finished_output.form_folder_locks(row.anchor, children=children))
-        hold = CargoHold(finished_output.LeasedCargoGroup.OUTPUT_PART, locks)
         if isinstance(lease, str):
             return removal_guard.Kept(lease)
+        hold = CargoHold(finished_output.LeasedCargoGroup.OUTPUT_PART, locks, stage)
         with hold.steps.step("checks"):
             reason = finished_output.form_folder_use(row.anchor, guard)
         if reason:
             return removal_guard.Kept(reason)
-        return remove_unchanged_part(row, checked, times, stage, hold)
+        return remove_unchanged_part(row, checked, times, hold)
 
 
 def part_times(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry) -> str | removal_guard.Kept:
@@ -2299,37 +2311,39 @@ def part_times(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEnt
 
 
 def remove_unchanged_part(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry, times: str,
-                          stage: finished_output.PartStage, hold: CargoHold) -> removal_guard.Removed | removal_guard.Kept:
+                          hold: CargoHold) -> removal_guard.Removed | removal_guard.Kept:
     """Remove one part when nothing changed since part_times read it.
 
     Under the Cargo locks are only the checks and the move into the stage. The delete and the build log row come after
     them (List 6305). A part that cannot move goes under the locks.
     """
     with hold.steps.step("checks"):
-        checked.recheck()
         changed = target_leftovers.member_times(row.path) != times
     if changed:
         return removal_guard.Kept("a build changed the part, a sibling or a Cargo record after the check")
-    taken = take_part(checked, stage, hold)
+    account = delete_part(checked, hold)
     released = hold.release()
-    if isinstance(taken, removal_guard.CheckedEntry):
-        taken = finished_output.remove_checked_entry(taken, finished_output.LeasedCargoGroup.STAGED_PART)
-    result = record_part_removal(row, taken)
+    result = record_part_removal(row, account, hold.stage.left)
     return released if result == removal_guard.Removed() else result
 
 
-def take_part(checked: removal_guard.CheckedEntry, stage: finished_output.PartStage, hold: CargoHold,
-              ) -> removal_guard.CheckedEntry | ConfirmedDeletion:
-    """Move the part into the stage, or delete it in place when it cannot move."""
-    try:
-        with hold.steps.step("rename"):
-            staged = stage.take(checked)
-    except OSError as error:
-        return ConfirmedDeletion(0, 1, 0, {}, error)
-    if staged is not None:
-        return staged
-    with hold.steps.step("delete"):
-        return finished_output.remove_checked_entry(checked, hold.group)
+def delete_part(checked: removal_guard.CheckedEntry, hold: CargoHold) -> ConfirmedDeletion:
+    """Move the part into the stage, release the locks and delete it there. A part that cannot move goes under the locks."""
+    with ExitStack() as names:
+        try:
+            with hold.steps.step("names"):
+                _ = names.enter_context(hold.stage.hold_names(checked))
+            with hold.steps.step("checks"):
+                checked.recheck()
+            with hold.steps.step("rename"):
+                staged = hold.stage.take(checked)
+        except OSError as error:
+            return ConfirmedDeletion(0, 1, fault=error)
+        if staged is not None:
+            _ = hold.release()
+            return hold.stage.delete(staged)
+        with hold.steps.step("delete"):
+            return finished_output.remove_checked_entry(checked, hold.group)
 
 
 type ProfileUses = dict[Path, tmp_sweep.ProcessUsesKnown | str]
@@ -2376,13 +2390,21 @@ def remove_old_unit(row: removal_guard.ListedEntry, guard: removal_guard.Removal
         if isinstance(cargo, finished_output.TargetLockBusy):
             return removal_guard.Kept(f"the Cargo lock is busy: {cargo.path}")
         _ = locks.callback(finished_output.release, cargo.held)
-        return remove_unchanged_part(row, checked, times, stage,
-                                     CargoHold(finished_output.LeasedCargoGroup.PROFILE_PART, locks))
+        return remove_unchanged_part(row, checked, times,
+                                     CargoHold(finished_output.LeasedCargoGroup.PROFILE_PART, locks, stage))
 
 
-def record_part_removal(row: removal_guard.ListedEntry, account: ConfirmedDeletion,
+def record_part_removal(row: removal_guard.ListedEntry, account: ConfirmedDeletion, left: Path | None,
                         ) -> removal_guard.Removed | removal_guard.Kept:
-    """Record the removal of one part in the build log with its path in the output, and give its result."""
+    """Record the removal of one part in the build log with its path in the output, and give its result.
+
+    After a failure the entry can be in a stage. Then left is its place there, and the result names both paths.
+    """
+    def unfinished(detail: str, *, stop: bool = False) -> removal_guard.Kept:
+        if left is None:
+            return removal_guard.Kept(detail, stop=stop)
+        return removal_guard.Kept(f"the entry from {row.path} is in {left}: {detail}", stop=stop, state="in a stage")
+
     on_failure = SWEEP_NOTICES.get().record_failure
     stop = account.fault is not None and ends_output(account.fault)
     extent: Literal["whole", "partial"] = "partial" if account.failures else "whole"
@@ -2392,15 +2414,16 @@ def record_part_removal(row: removal_guard.ListedEntry, account: ConfirmedDeleti
             return removal_guard.Removed("cannot save the removal in the build log")
         detail = "cannot save the partial removal in the build log"
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, detail))
-        return removal_guard.Kept(detail)
+        return unfinished(detail)
     if stop and account.fault is not None:
         # The cause holds for each part of the output: one notice and one line for the output (List 2901).
         detail = removal_guard.single_line(account.fault)
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, detail))
-        return removal_guard.Kept(detail, stop=True)
+        return unfinished(detail, stop=True)
     if account.failures or not account.removed:
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL))
-        return removal_guard.Kept("removal did not complete")
+        return unfinished("removal did not complete" if left is None or account.fault is None
+                          else removal_guard.single_line(account.fault))
     return removal_guard.Removed()
 
 

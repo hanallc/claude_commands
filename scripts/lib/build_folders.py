@@ -5665,11 +5665,26 @@ def removal_stage_path(path: Path) -> Path:
     return path.with_name(f".removing-{os.getpid()}-{secrets.token_hex(8)}")
 
 
+@dataclass(frozen=True)
+class RemovalStage:
+    """A held stage. Its lease tells the full sweep that a check approved all content of the stage."""
+
+    folder: AuthorizedRemovalParent
+    unit: int
+
+    def approve(self) -> None:
+        _publish_lease(self.folder.path, self.unit, _staging_identity(os.fstat(self.folder.directory)))
+
+    def withdraw(self) -> None:
+        with suppress(FileNotFoundError):
+            os.unlink(self.folder.path.name + ".lease.json", dir_fd=self.unit)
+
+
 @contextmanager
-def removal_stage(output: Path) -> Generator[AuthorizedRemovalParent | None]:
+def removal_stage(output: Path) -> Generator[RemovalStage | None]:
     """Hold a new stage beside an output, or None where the full sweep does not look for a stage.
 
-    The order is lock, folder, lease. So the full sweep can complete the removal after a stop at each point.
+    The stage has no lease, so the full sweep completes it only while it is empty.
     """
     path = removal_stage_path(output)
     if sys.platform != "linux" or not _can_hold_stages(path.parent, build_root()):
@@ -5685,19 +5700,17 @@ def removal_stage(output: Path) -> Generator[AuthorizedRemovalParent | None]:
                 raise RemovalTreeChanged(f"{path}: the lock of the new stage is not free")
             _ = opened.callback(_end_removal_stage, path, parent, lease)
             os.mkdir(path.name, 0o700, dir_fd=parent.directory)
-            info = parent.check_entry(path.name)
-            _publish_lease(path, parent.directory, _staging_identity(info))
-            stage = opened.enter_context(parent.open_child(path.name, info))
-        yield stage
+            stage = opened.enter_context(parent.open_child(path.name, parent.check_entry(path.name)))
+        yield RemovalStage(stage, parent.directory)
 
 
 def _end_removal_stage(path: Path, parent: AuthorizedRemovalParent, lease: HeldFolderRemovalLease) -> None:
-    """Remove the empty stage. A stage with content keeps its lock and its lease for the next full sweep."""
+    """Remove the empty stage. A stage with content stays with its lock and its lease for the next full sweep."""
     try:
         with hold_removal_names(path, parent):
-            _retire_empty_stage(path, parent, lease)
+            _retire_empty_stage(path, parent, lease, lease.removal_metadata(parent))
     except (OSError, ValueError) as error:
-        print(f"the next full sweep completes {path}: {error}", file=sys.stderr)
+        print(f"{path} stays for the next full sweep: {error}", file=sys.stderr)
 
 
 def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.stat_result, *,
@@ -7684,30 +7697,45 @@ def _stage_is_empty(path: Path, parent: AuthorizedRemovalParent) -> bool:
         return not os.listdir(folder.directory)
 
 
-def _retire_empty_stage(path: Path, parent: AuthorizedRemovalParent, stage: HeldFolderRemovalLease) -> None:
+def _bad_lock_file(path: Path, directory: int) -> bool:
+    """Tell whether the lock file of a stage is a link, has a second link or belongs to another user."""
+    lock = os.stat(path.name + ".lock", dir_fd=directory, follow_symlinks=False)
+    return not stat.S_ISREG(lock.st_mode) or lock.st_nlink > 1 or lock.st_uid != os.geteuid()
+
+
+def _bad_proof(path: Path, parent: AuthorizedRemovalParent, reason: str) -> StageKept:
+    """Keep a stage with a bad lock or lease. Only a stage with content needs a person."""
+    return StageKept(reason) if _stage_is_empty(path, parent) else StageUnproved(reason)
+
+
+def _retire_empty_stage(path: Path, parent: AuthorizedRemovalParent, stage: HeldFolderRemovalLease,
+                        expected: dict[str, SidecarIdentity]) -> None:
     """Remove the folder without content, the lease files and then the lock. The system refuses a folder with an entry."""
+    if _folder_exists(copy_keep_file(path), parent.directory):
+        raise RemovalTreeChanged(f"{path}: the stage has a keep file")
     with suppress(FileNotFoundError):
         os.rmdir(path.name, dir_fd=parent.directory)
-    stage.retire_removal_metadata(parent, stage.removal_metadata(parent))
+    stage.retire_removal_metadata(parent, expected)
 
 
 def _finish_empty_stage(path: Path, parent: AuthorizedRemovalParent, stage: HeldFolderRemovalLease,
                         action: _StageAction | ReadyStage) -> StageRemoved | StageKept | ReadyStage:
     """Review or remove the files of a stage without content (List 6305).
 
-    A remover holds the stage lock from before it makes the folder until the folder is gone. The caller holds that lock,
-    so the remover stopped. A remover that waits for the lock finds it deleted and refuses.
+    The caller holds the stage lock, so no program works in the stage. A program that waits for the lock finds it deleted.
+    The removal service of a stage that is gone has nothing to do.
     """
+    # The delete refuses a file that changed after this read.
+    expected = stage.removal_metadata(parent)
     lock = os.fstat(stage.descriptor)
     if lock.st_size and not build_folder_lock.is_marked_lock(path.name + ".lock", parent.directory, lock):
         return StageKept("the lock file of the stage has other text")
-    _ = stage.removal_metadata(parent)
     if not isinstance(action, ReadyStage):
         return ReadyStage(path, None, False)
     if action.has_folder:
         return StageKept("the presence of the stage folder changed after review")
     try:
-        _retire_empty_stage(path, parent, stage)
+        _retire_empty_stage(path, parent, stage, expected)
     except (OSError, ValueError) as error:
         return StageKept.error("cannot remove the stage metadata", error)
     return StageRemoved()
@@ -7767,10 +7795,14 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
             _check_removal_sidecars(path, parent)
             if strict and _folder_exists(copy_keep_file(path), directory):
                 return StageKept("the stage has a keep file")
-            stage = _hold_free_lease(path, directory, leases, wait=wait, authorized=parent)
+            try:
+                stage = _hold_free_lease(path, directory, leases, wait=wait, authorized=parent)
+            except (OSError, ValueError) as error:
+                if strict and _bad_lock_file(path, directory):
+                    return _bad_proof(path, parent, StageKept.error("cannot verify the stage", error).reason)
+                raise
             if strict and isinstance(stage, UnreservedRemovalFolder):
-                reason = "the stage has no lock file"
-                return StageKept(reason) if _stage_is_empty(path, parent) else StageUnproved(reason)
+                return _bad_proof(path, parent, "the stage has no lock file")
             if isinstance(stage, UnreservedRemovalFolder):
                 if _folder_exists(path, directory):
                     return StageKept("the stage has no lock file")
@@ -7788,12 +7820,16 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
             lock_name = path.name + ".lock"
             lock = os.fstat(stage.descriptor)
             if lock.st_uid != os.geteuid():
-                return StageKept("another user owns the lock file of the stage")
+                reason = "another user owns the lock file of the stage"
+                return _bad_proof(path, parent, reason) if strict else StageKept(reason)
             if strict and _stage_is_empty(path, parent):
                 return _finish_empty_stage(path, parent, stage, action)
             if not build_folder_lock.is_marked_lock(lock_name, directory, lock):
                 return StageUnproved("the lock file of the stage changed or has no lock mark")
-            expected = stage.removal_metadata(parent) if strict else {}
+            try:
+                expected = stage.removal_metadata(parent) if strict else {}
+            except RemovalTreeChanged as error:
+                return StageUnproved.error("cannot verify the stage", error)
             try:
                 recorded = _read_folder_lease(path, directory, allow_empty=True, authorized=parent)
             except FileNotFoundError:

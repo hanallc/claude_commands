@@ -1260,8 +1260,6 @@ class Removed:
     detail: str = ""
     # The seconds that the removal held a Cargo lock; 0 when it held none.
     lock_seconds: float = 0.0
-    # The longest step of that hold, with its seconds.
-    lock_step: str = ""
 
 
 @dataclass(frozen=True)
@@ -1269,6 +1267,8 @@ class Kept:
     reason: str
     # The cause holds for each row of the output, so its other rows are not tried (List 2901).
     stop: bool = False
+    # The word of the printed line. A part whose delete failed in a stage is not kept.
+    state: str = "kept"
 
 
 class _BuildRemoval(Protocol):
@@ -1291,7 +1291,7 @@ type RowReport = Callable[[ListedEntry, Removed | Kept], None]
 def print_row(row: ListedEntry, result: Removed | Kept) -> None:
     """Print one line for each processed row."""
     if isinstance(result, Kept):
-        print(f"kept {str(row.path)!r}: {single_line(result.reason)}")
+        print(f"{result.state} {str(row.path)!r}: {single_line(result.reason)}")
     else:
         print(f"removed {str(row.path)!r}" + (f": {single_line(result.detail)}" if result.detail else ""))
 

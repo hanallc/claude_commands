@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -714,49 +714,81 @@ _NO_MOVE = frozenset((errno.EXDEV, errno.EACCES, errno.ENOSPC))
 class PartStage:
     """Take the parts of one output out of it under the Cargo locks, so that their delete needs no Cargo lock (List 6305).
 
-    The stage is beside the output. No build reads it there, and the full sweep completes it after a stop.
+    The stage is beside the output, and no build reads it there. Each part goes into an empty stage without a lease.
+    The stage gets its lease when the check of the moved part passes. So after a stop the full sweep deletes only a
+    part that a check approved, and it lists each other entry for a person.
     """
 
     output: Path
     opened: ExitStack
-    tried: bool = False
-    folder: build_folders.AuthorizedRemovalParent | None = None
+    stage: build_folders.RemovalStage | None = None
     taken: int = 0
+    # The place in the stage where the last entry stays.
+    left: Path | None = None
+    fault: str = ""
+    # The longest Cargo lock hold of the output, and its longest step.
+    lock_seconds: float = 0.0
+    lock_step: str = ""
 
     def open(self) -> None:
-        """Make the stage one time, before the Cargo locks. Without a stage, each part goes in place."""
-        if self.tried:
+        """Get an empty stage before the Cargo locks. Without a stage the part goes in place, and the next part tries again."""
+        if self.left is not None:
+            self.stage = self.left = None
+        if self.stage is not None:
             return
-        self.tried = True
         try:
-            self.folder = self.opened.enter_context(build_folders.removal_stage(self.output))
+            self.stage = self.opened.enter_context(build_folders.removal_stage(self.output))
         except (OSError, ValueError) as error:
-            print(f"no removal stage beside {self.output}: {removal_guard.single_line(error)}", file=sys.stderr)
+            fault = removal_guard.single_line(error)
+            if fault != self.fault:
+                print(f"no removal stage beside {self.output}: {fault}", file=sys.stderr)
+            self.fault = fault
+
+    def hold_names(self, checked: removal_guard.CheckedEntry) -> AbstractContextManager[object]:
+        """Hold the names of the part and of its place in the stage, from before the rename until after the delete."""
+        if self.stage is None:
+            return nullcontext()
+        return build_folders.hold_path_changes((checked.path, self.stage.folder.path / str(self.taken)))
 
     def take(self, checked: removal_guard.CheckedEntry) -> removal_guard.CheckedEntry | None:
         """Move one checked part into the stage and give its new place, or None when the part must go in place."""
-        if self.folder is None:
+        if self.stage is None:
             return None
-        stage, name = self.folder, str(self.taken)
-        with build_folders.hold_path_changes((checked.path, stage.path / name)):
-            checked.recheck()
-            try:
-                build_folders.rename_exclusive(checked.parent, checked.name, stage.directory, name)
-            except OSError as error:
-                if error.errno in _NO_MOVE:
-                    return None
-                raise
-            self.taken += 1
-            moved = os.stat(name, dir_fd=stage.directory, follow_symlinks=False)
-            if not os.path.samestat(moved, checked.info):
-                build_folders.rename_exclusive(stage.directory, name, checked.parent, checked.name)
-                raise removal_guard.ChangedEntry(f"entry changed before removal: {checked.path}")
+        folder, name = self.stage.folder, str(self.taken)
+        try:
+            build_folders.rename_exclusive(checked.parent, checked.name, folder.directory, name)
+        except OSError as error:
+            if error.errno in _NO_MOVE:
+                return None
+            raise
+        self.taken += 1
+        self.left = folder.path / name
+        moved = os.stat(name, dir_fd=folder.directory, follow_symlinks=False)
+        if not os.path.samestat(moved, checked.info):
+            build_folders.rename_exclusive(folder.directory, name, checked.parent, checked.name)
+            self.left = None
+            raise removal_guard.ChangedEntry(f"entry changed before removal: {checked.path}")
         # A build can change the folders of the output now, so the check goes only from the build root to the stage.
-        depth = len(stage.path.relative_to(checked.root).parts) - 1
+        depth = len(folder.path.relative_to(checked.root).parts) - 1
         unit = checked.ancestors[depth][0]
-        folder = os.fstat(stage.directory)
-        return replace(checked, path=stage.path / name, parent=stage.directory, name=name,
-                       ancestors=(*checked.ancestors[:depth], (unit, stage.path.name, removal_guard.identity(folder))))
+        stage = removal_guard.identity(os.fstat(folder.directory))
+        return replace(checked, path=self.left, parent=folder.directory, name=name,
+                       ancestors=(*checked.ancestors[:depth], (unit, folder.path.name, stage)))
+
+    def delete(self, staged: removal_guard.CheckedEntry) -> ConfirmedDeletion:
+        """Approve and delete the part that take moved."""
+        assert self.stage is not None
+        # A full disk can refuse the lease. A stop during the delete then leaves the stage for a person.
+        with suppress(OSError, ValueError):
+            self.stage.approve()
+        account = remove_checked_entry(staged, LeasedCargoGroup.STAGED_PART)
+        if not account.failures:
+            self.left = None
+            try:
+                self.stage.withdraw()
+            except OSError:
+                self.stage = None
+        return account
 
 
 PART_STAGE: ContextVar[PartStage | None] = ContextVar("PART_STAGE", default=None)

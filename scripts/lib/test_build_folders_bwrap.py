@@ -784,8 +784,11 @@ swept = []
 def sweep_first(descriptor, mode, timing):
     if not swept and lock.exists() and os.path.samestat(os.fstat(descriptor), lock.stat()):
         swept.append(lock)
-        result = subprocess.run([sys.argv[1] + "/scripts/lib/py", sys.argv[1] + "/scripts/lint/sweep.py",
-                                 "--unused-folders"], capture_output=True, text=True)
+        try:
+            result = subprocess.run([sys.argv[1] + "/scripts/lib/py", sys.argv[1] + "/scripts/lint/sweep.py",
+                                     "--unused-folders"], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired as error:
+            sys.exit(f"the inner sweep did not end: {error}; stdout: {error.stdout}; stderr: {error.stderr}")
         assert result.returncode == 0, result.stderr
         print(result.stdout, end="")
         print("the lock stays:", os.path.samestat(os.fstat(descriptor), lock.stat()))
@@ -798,6 +801,22 @@ with (mock.patch.object(build_folders, "removal_stage_path", return_value=stage)
       mock.patch.object(build_folder_lock, "take_lock", sweep_first)):
     print("removed:", build_folders.remove_build_folder(source))
 print("entries:", sorted(path.name for path in source.parent.iterdir()))
+"""
+
+
+# The review of the stages runs as another user than the owner of their lock files.
+REVIEW_AS_OTHER_USER = """
+import os
+import sys
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+root = build_folders.build_root()
+with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
+    for path, result in build_folders.unfinished_removals(root):
+        print(path, type(result).__name__, result.reason)
 """
 
 
@@ -1023,6 +1042,40 @@ class RemoveStageTests(ToolFolderRemovalFixture):
                 for line in sandbox.host_path(Path(listing)).read_text().splitlines()]
         self.assertEqual({row["path"] for row in rows if row["reason"] == "a stopped removal of this folder has content and no valid record"},
                          {str(stages[case]) for case in for_person})
+
+    def test_a_stage_with_content_and_a_bad_lock_or_lease_goes_to_a_person(self) -> None:
+        sandbox = self.sandbox()
+        unit = sandbox.build / "proof/unit"
+        stages = {case: self.make_stage(sandbox, unit, index, "held" if case == "held" else "ready")
+                  for index, case in enumerate(("lock-link", "lock-two-links", "lease-link", "lease-two-links", "held"))}
+        for case, stage in stages.items():
+            kind, _, change = case.partition("-")
+            local = sandbox.host_path(stage)
+            file = local.with_suffix(".lock") if kind == "lock" else build_folders.lease_path(local)
+            other = local.with_name(f"other-{case}")
+            if change == "link":
+                _ = file.rename(other)
+                file.symlink_to(other.name)
+            elif change:
+                other.hardlink_to(file)
+        before = inventory(sandbox.host_path(unit))
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        self.assert_child_ok(result)
+        self.assertEqual(inventory(sandbox.host_path(unit)), before)
+        self.assertIn(f"kept {str(stages.pop('held'))!r}: a program holds the lock of the stage\n", result.stdout)
+        [listing] = cast(list[str], re.findall(r"^removal list: (.+)$", result.stdout, re.M))
+        rows = [cast(dict[str, object], json.loads(line))
+                for line in sandbox.host_path(Path(listing)).read_text().splitlines()]
+        self.assertEqual({row["path"]: row["reason"] for row in rows if ".removing-" in str(row["path"])},
+                         {str(stage): "a stopped removal of this folder has content and no valid record"
+                          for stage in stages.values()})
+
+    def test_a_stage_with_content_and_a_lock_of_another_user_goes_to_a_person(self) -> None:
+        sandbox = self.sandbox()
+        stage = self.make_stage(sandbox, sandbox.build / "proof/unit", 1, "ready")
+        result = sandbox.python("-c", REVIEW_AS_OTHER_USER, str(LINUX_CHECKOUT))
+        self.assert_child_ok(result)
+        self.assertEqual(result.stdout, f"{stage} StageUnproved another user owns the lock file of the stage\n")
 
     def test_a_waiter_never_holds_a_lock_that_the_sweep_deleted(self) -> None:
         # A waiter that makes the lock gets the new file. A waiter that only opens it finds no lock.

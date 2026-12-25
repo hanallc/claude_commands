@@ -377,6 +377,7 @@ A stage in a unit folder that holds `tmp/cargo-berth-templates` and no other Git
 In `.verify`, that place is no exception, so Git data there keeps the stage.
 A stage in a unit folder with other Git data stays. It gets a row for a person with the reason `a stopped removal of this folder holds Git data`.
 A stage with content and no valid lock or lease also stays. Its row for a person has the reason `a stopped removal of this folder has content and no valid record`.
+A lock or lease that is a link or has a second link is not valid. A lock file of another user is not valid. A stage whose lock a program holds gets no row.
 It lists each ready stage before it removes anything.
 In remove mode, it checks each stage again under its lock and completes one removal at a time.
 A stop request leaves the remaining stages for the next sweep.
@@ -384,6 +385,7 @@ A stop request leaves the remaining stages for the next sweep.
 A stage with content needs a free, marked lock and a valid lease with the device and inode of the folder.
 A keep file, a protected folder, an unsafe mount or a busy child lease prevents removal.
 A stage whose folder is absent or empty needs only a lock file that the sweep can lock (`build_folders._finish_empty_stage`). The lock file is empty or has the lock mark.
+The sweep checks the keep file again immediately before the delete.
 The sweep then deletes the empty folder, the lease, the temporary lease files (`.lease.json.<id>.tmp`) and, as the last file, the lock.
 It does not wait for a lock that another process holds. The stage stays for the next sweep.
 A process that waited for the deleted lock file finds the change and refuses.
@@ -598,7 +600,8 @@ The sweep works output by output (`sweep.sweep_output_parts`, L2901):
 2. Publish the list.
 3. In `remove` mode, remove the rows of that output (`removal_guard.remove_listed_rows`).
 4. Print one line: `sweep parts of <output>: N listed (G GiB), M removed (G GiB), longest Cargo lock hold X s (<step> Y s); kept n: <reason>`.
-   The step is the longest one of that hold: `checks`, `rename` or `delete`.
+   The step is the longest one of that hold: `names`, `checks`, `rename` or `delete`. The hold of a part that stays also counts.
+   A part that left the output and is not deleted has `; in a stage n: the entry from <path> is in <stage>/<number>: <error>`, not `kept`.
 
 The next output is judged only after this. A run cut in the middle leaves no removal without its list row.
 An output with no change since a judgment that listed nothing is skipped (`scripts/lib/judged_outputs.py`, List 2901).
@@ -665,8 +668,11 @@ Under the Cargo locks are only the checks and one rename for each part (`finishe
 
 - The rename moves the part into a stage beside the output (`build_folders.removal_stage`). The parts of one output use one stage. The sweep makes it before it takes the first Cargo lock.
 - The sweep releases the Cargo locks. Then it deletes the part in the stage and writes the build log row with the path that the part had in the output.
-- A part that is not the checked part after the rename goes back to its place.
-- The sweep holds the lock of the stage until the stage is gone. If the sweep stops, or a delete fails, the next full sweep completes the stage.
+- One hold of the publication names spans the rename and the delete. The sweep takes it under the Cargo locks with no wait.
+- The stage has no lease until the sweep finds that the moved part is the checked part. The sweep deletes the lease after the part is gone.
+- An entry that is not the checked part goes back to its place. If it cannot go back, it stays in the stage for a person.
+- The sweep holds the lock of the stage until the stage is gone. If the sweep stops during the delete, or the delete fails, the next full sweep completes the stage. If the sweep stops between the rename and the lease, or cannot write the lease before such a stop, the stage gets a row for a person.
+- After an entry stays in a stage, the next part gets a new stage. If the sweep cannot make a stage, only that part goes in place, and the next part tries again.
 - The sweep deletes the part in place, under the Cargo locks, when it cannot move the part. The causes are a full disk, another mount, no write permission, or a stage that the sweep cannot make.
 - It also deletes in place on the Mac and in `ci`, `main` and `p-<suffix>` unit folders, because the full sweep looks for no stage there.
 - `PartStageProofTests` proves this in bubblewrap.
