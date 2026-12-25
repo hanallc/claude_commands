@@ -52,6 +52,8 @@ if TYPE_CHECKING:
 
 FINISHED_REASON = "finished build folder"
 RETIRED_BUILD_REASON = "the build folder belongs to a retired unit"
+# The worktree still exists, and no build used its output for folders.unused_days (List 6356).
+IDLE_WORKTREE_OUTPUT_REASON = "unused output of an open worktree"
 NO_RETIRED_NAMES: frozenset[str] = frozenset()
 PROC_DIR = "/proc"
 DELETED_SUFFIX = " (deleted)"

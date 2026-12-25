@@ -2373,6 +2373,9 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Kept(fault)
     if kind is removal_approval.RemovalKind.BUILD_OUTPUT and not BUILD_OUTPUT_RULE.proved():
         return removal_guard.Kept("old build output waits for the build-output proof record")
+    # On the Mac each row is of the kind mac, so this check reads the reason.
+    if row.reason == finished_output.IDLE_WORKTREE_OUTPUT_REASON and not IDLE_WORKTREE_OUTPUT_RULE.proved():
+        return removal_guard.Kept("unused output of an open worktree waits for the idle-worktree-output proof record")
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
         if row.path != row.anchor:
@@ -5962,6 +5965,7 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
 
     kinds = removal_approval.RemovalKind
     return {kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
+            kinds.IDLE_WORKTREE_OUTPUT: IDLE_WORKTREE_OUTPUT_RULE,
             kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
             kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
@@ -5990,6 +5994,10 @@ BUILD_OUTPUT_REASONS = frozenset({
 BUILD_OUTPUT_RULE = removal_proof.RemovalProof(
     removal_approval.RemovalKind.BUILD_OUTPUT.value,
     f"{removal_approval.RemovalKind.BUILD_OUTPUT.value}-removal-proof.json", BUILD_OUTPUT_REASONS)
+IDLE_WORKTREE_OUTPUT_RULE = removal_proof.RemovalProof(
+    removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT.value,
+    f"{removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT.value}-removal-proof.json",
+    frozenset({finished_output.IDLE_WORKTREE_OUTPUT_REASON}))
 
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
@@ -6001,6 +6009,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         return kinds.MAC
     if row.tool is removal_guard.Tool.BUILD and row.reason == finished_output.RETIRED_BUILD_REASON:
         return kinds.RETIRED_UNIT_BUILD
+    if row.tool is removal_guard.Tool.BUILD and row.reason == finished_output.IDLE_WORKTREE_OUTPUT_REASON:
+        return kinds.IDLE_WORKTREE_OUTPUT
     if row.tool is removal_guard.Tool.DATACLASS:
         return kinds.DATACLASS_CODE
     if row.tool is removal_guard.Tool.TEMPORARY:
