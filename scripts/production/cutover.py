@@ -110,6 +110,18 @@ def _command(*args: str) -> str:
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
 
 
+def _checkout() -> str:
+    return str(Path.home() / ".claude")
+
+
+def _same_programs(revision: str, other: str) -> bool:
+    """A saved setting is live before its commit, so a commit of only config files changes no program."""
+    if other == revision:
+        return True
+    return subprocess.run(("git", "-C", _checkout(), "diff", "--quiet", "--end-of-options", revision, other,
+                           "--", ".", ":(exclude)config"), check=False).returncode == 0
+
+
 def _open_files() -> tuple[str, ...]:
     server = _command("systemctl", "--user", "show", "review-links", "--property=MainPID", "--value")
     root = record_store.state_root().resolve()
@@ -134,7 +146,7 @@ def _open_files() -> tuple[str, ...]:
 def local_facts(machine: str, deadline: float) -> MachineFacts:
     """Read the checkout and the page server of this machine."""
     port = conf.read("review_links").whole("server_port")
-    checkout = _command("git", "-C", str(Path.home() / ".claude"), "rev-parse", "HEAD")
+    checkout = _command("git", "-C", _checkout(), "rev-parse", "HEAD")
     while True:
         try:
             server = review_link.tailscale_ip(), port
@@ -303,7 +315,7 @@ def _change(stop: ListStop, report: Report, programs: Programs) -> None:
         deadline = _start_deadline()
         report.facts = programs.facts(deadline)
         for machine in report.facts:
-            if machine.checkout != report.revision or machine.loaded != report.revision:
+            if not all(_same_programs(report.revision, found) for found in (machine.checkout, machine.loaded)):
                 raise ValueError(f"{machine.machine} has a different revision.")
     with report.measure("Read checks"):
         _read_checks(before, report, programs, deadline)

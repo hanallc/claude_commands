@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
 
+from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 from scripts.list_stop.admission import StopRecord, StopState
@@ -392,6 +393,41 @@ class CutoverTests(unittest.TestCase):
                 self.assertIn(fault, self.command(expected=1))
                 self.check_original()
                 self.assertEqual(programs.restarts, [Model.NEW, Model.OLD])
+
+    def test_commit_during_the_run(self) -> None:
+        repository = self.fixture.root / "programs"
+        for folder in ("config", "scripts"):
+            (repository / folder).mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(repository)], check=True)
+
+        def commit(name: str, text: str) -> str:
+            _ = (repository / name).write_text(text)
+            return commit_repository(repository, name)
+
+        _ = commit("config/gate.conf", "push=on\n")
+        start = commit("scripts/page.py", "pass\n")
+        setting = commit("config/gate.conf", "push=off\n")
+        program = commit("scripts/page.py", "print()\n")
+        self.arguments[2] = start
+        for name, checkout, loaded, accepted in (
+            ("same revision", start, start, True),
+            ("setting before the restart", setting, setting, True),
+            ("setting after the restart", setting, start, True),
+            ("program in the checkout", program, start, False),
+            ("program in the server", start, program, False),
+            ("unknown revision", start, MOVED, False),
+            ("reason in place of a revision", start, "Cannot read the revision.", False),
+            ("option in place of a revision", start, "--stat", False),
+        ):
+            with self.subTest(name=name), patch.object(cutover, "_checkout", return_value=str(repository)):
+                self.programs = TestPrograms(checkout, loaded)
+                self.arguments[-1] = str(self.report / name)
+                output = self.command(expected=int(not accepted))
+                self.assertIn(f"- natedev runs {loaded} since {STARTED}. The checkout is {checkout}.", output)
+                self.assertEqual("natedev has a different revision." in output, not accepted)
+                if accepted:
+                    _ = self.command("restore")
+                self.check_original()
 
     def test_unreadable_queue_order(self) -> None:
         order = queue_order.path(RUNNER.id)

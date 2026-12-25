@@ -269,7 +269,7 @@ class Programs(Protocol):  # restart(), facts(), check_pages()
 
 - `plan.json` holds each change with its reasons and its old and new values. The tool writes it before it changes a record.
 - `report.md` gives the count of each `ChangeReason`, which includes `QUESTION_WORKING`. It also gives the faults, the program facts and the time of each part.
-- A fault before the switch restores the backup. A fault after the switch also restarts the server. A different revision on natedev is such a fault. The cutover does not contact a Mac.
+- A fault before the switch restores the backup. A fault after the switch also restarts the server. A different revision on natedev is such a fault, unless the two revisions differ only in `config/`: a page setting is live before its commit. The cutover does not contact a Mac.
 - `restore` always restarts the server. After a release it changes no data.
 - `Programs` is the connection to the real server. The proof gives a local server in its place.
 - A List command that waited for the stop reads the model after the wait.
