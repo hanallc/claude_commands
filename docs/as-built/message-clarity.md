@@ -153,7 +153,7 @@ The claim stays until a result ends it. A repeat that finds the claim follows th
   Each other answer starts `cargo-courier send` again with the saved ID. The member can then get the message two times, and no message is lost.
 - Another text does not go out under this key, unless the repeat window is zero. `send.py` saves it in the outbox. The claim stays. `send.py reopen KEY` removes it.
 - If the program refuses the repeat, is absent or does not start, the result is `PENDING` and the claim stays.
-- `send.py` replaces wrong bytes in the output of each program that it starts, for all members. A result line with such bytes is then not usable, and `send.py` does not stop with an error.
+- If `cargo-courier` prints bytes that are not text, the result of the send is `PENDING`, because the program can have sent the message.
 - If the time of the operation ends between the second `send` and `status`, the result is `PENDING` and the claim stays.
 
 A claim has a time limit. The repeat window of the present send sets it:
