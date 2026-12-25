@@ -4114,30 +4114,57 @@ def _read_list_question_source(owner: staff.StaffId, filename: str, members: sta
         raise ListError(f"Cannot read the source question. {error}") from error
 
 
-def _linked_change_lock(item: ListItem) -> AbstractContextManager[object]:
-    """Take the delivery lock of the linked Changes before a question owner lock. A saved close needs both."""
-    if not item.reviews:
-        return nullcontext()
+_held_start_notices: ContextVar[list[tuple[staff.StaffId, str, PageFeedback]] | None] = ContextVar(
+    "held start notices", default=None)
+
+
+@contextmanager
+def start_notices_after_locks() -> Generator[None]:
+    """Send the start notices of an edit after it releases its locks.
+
+    Each notice is saved with its start. If the process stops before the send, the saved notice goes out later.
+    """
+    if _held_start_notices.get() is not None:
+        yield
+        return
+    held: list[tuple[staff.StaffId, str, PageFeedback]] = []
+    token = _held_start_notices.set(held)
+    try:
+        yield
+    finally:
+        _held_start_notices.reset(token)
+        for keeper, identity, notice in held:
+            try:
+                deliver_start_notice(keeper, identity, notice)
+            except (OSError, ListError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+                details = " ".join(str(error).splitlines())
+                print(f"the_list: Cannot send the start notice of {identity}. {details}", file=sys.stderr)
+
+
+def _linked_change_locks() -> AbstractContextManager[object]:
+    """Take the locks of the Changes in the order of a page action, before a question owner lock.
+
+    A close saves the verdicts of the Changes that the item has at the write. A writer can link one before that.
+    """
     from scripts.production import change_review, change_routing
 
     root = change_routing.review_root()
     root.mkdir(parents=True, exist_ok=True)
-    return change_review.review_delivery_lock(root)
+    return change_review.linked_answer_read_lock(root)
 
 
 @contextmanager
 def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *,
                     close_moved: bool = False, allow_unreadable: bool = False
                     ) -> Generator[update_registration.QuestionRecord | None]:
-    item = list_records.load(keeper, identity) if enabled else None
-    prompt = _refusal_prompt(item) if item is not None else None
-    if item is None or prompt is None:
+    prompt = _refusal_prompt(list_records.load(keeper, identity)) if enabled else None
+    if prompt is None:
         yield None
         return
     key, episode = prompt
     _, owner_text, filename = key.split("/", 2)
     owner = staff_id(owner_text, "question owner")
-    with _linked_change_lock(item), update_registration.wrap_question_locks(owner):
+    with _linked_change_locks(), update_registration.wrap_question_locks(owner):
         members = staff.snapshot()
         try:
             record = _read_list_question_source(owner, filename, members)
@@ -4167,6 +4194,7 @@ def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *,
             update_registration.file_studio_refusal_end(record, members)
 
 
+@start_notices_after_locks()
 def close_refusal_from_for_you(owner: staff.StaffId, filename: str, episode: str) -> None:
     """Close the refusal shown on the card and its Studio item if it has one."""
     def read_refusal() -> update_registration.QuestionRecord:
@@ -4184,7 +4212,7 @@ def close_refusal_from_for_you(owner: staff.StaffId, filename: str, episode: str
         if saved is not None:
             path = item_store(saved[0].keeper).path(saved[1].id)
             _ = locks.enter_context(_question_locks(path, guarded))
-            _ = locks.enter_context(_linked_change_lock(saved[1]))
+            _ = locks.enter_context(_linked_change_locks())
         _ = locks.enter_context(update_registration.wrap_question_locks(owner))
         record = read_refusal()
         if record.status == "closed":
@@ -8858,6 +8886,11 @@ class AssignmentFailure:
 
 def deliver_start_notice(keeper: staff.StaffId, identity: str, notice: PageFeedback) -> None:
     """Use the same key if the process stops before it saves the receipt."""
+    held = _held_start_notices.get()
+    if held is not None:
+        held.append((keeper, identity, notice))
+        return
+
     def send(item: ListItem, saved: PageFeedback) -> PageFeedback:
         if saved.action != "follower-start":
             raise ListError(f"{item.id} has a different notice for this start")
@@ -11214,6 +11247,7 @@ def make_plan(keeper: staff.StaffId, identity: str, items: tuple[int, ...], requ
     return plan
 
 
+@start_notices_after_locks()
 def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kind: WorkItemKind | PageRequest,
                   source: str, assignment: TaskAssignment | WorkItemAssignment) -> ListItem:
     if (item_type is ItemType.TASK) != isinstance(assignment, TaskAssignment):
@@ -11578,8 +11612,8 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
     _, owner_text, filename = key.split("/", 2)
     owner = staff_id(owner_text, "question owner")
     store = item_store(keeper)
-    with (_linked_change_lock(list_records.load(keeper, identity)),
-          update_registration.filed_staff_question_lock(owner, filename), lock_exchange_source(key) as locked):
+    with (_linked_change_locks(), update_registration.filed_staff_question_lock(owner, filename),
+          lock_exchange_source(key) as locked):
         with store.locked():
             members = staff.snapshot()
             member = members.by_current_session(caller.member.current_session)
@@ -11768,6 +11802,7 @@ def close_mistaken_report(destination: list_destination.ListDestination, key: st
     _ = _change(destination.keeper, identity, edit, event, caller.name, unread=False, question_move=QuestionMove.CLOSE)
 
 
+@start_notices_after_locks()
 def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
           proposal_change: Callable[[ListItem], ListItem] = lambda item: item,
           guarded: frozenset[str] | None = None,
@@ -11967,6 +12002,7 @@ def prepare_report_closure(kind: ReportKind, evidence_key: str, *, source: str) 
                          and any(report.kind is kind and report.evidence_key == evidence_key
                                  for report in list_records.item_reports(entry.item)))
 
+    @start_notices_after_locks()
     def close_items(words: str) -> None:
         for destination in destinations:
             identity = f"L{destination.number}"

@@ -5165,7 +5165,8 @@ def linked_answer_read_lock(root: Path) -> Generator[None]:
     """Keep change answers stable while the List saves a read."""
     folder = change_routing.lists_directory_if_configured()
     with (review_delivery_lock(root),
-          _list_image_lock(folder) if folder is not None and folder.is_dir() else nullcontext()):
+          _list_directory_lock(folder) if folder is not None and folder.is_dir() else nullcontext(),
+          image_reference_lock()):
         yield
 
 
