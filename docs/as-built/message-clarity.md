@@ -255,6 +255,12 @@ The file `courier-fault` in the state folder of `send.py` has the time of the fi
 Thus one fault gives one push, and a new fault after a good start gives a new push. If the push fails, the next failed start sends it again. A stop between the push and the save of `courier-fault.told` can give a second push.
 Alert 83, **cargo-courier stopped**, on the Alerts page sets this push to off.
 
+`cargo-courier` saves its own alerts in the mailbox of the holder of `MESSAGE_OWNER_NOTICES`, also while the mailbox of that member stays with `send.py`. If the holder does not get an alert, `cargo-courier` tells no other person.
+`courier_unread.py` sends one push to the phone of nate when such an alert waits for 15 minutes (`LATE_SECONDS`). It reads `pending/` in the mailbox `staff-<id>` of the holder. An alert is an urgent message with the identity reason `service_notice`, and its file stays there until the receipt.
+Each tick of `notifier.sh` looks for late files with that reason, and only then starts `courier_unread.py`. No other timer is necessary.
+The file `courier-unread.told` in the state folder of `send.py` exists while nate knows that an alert is late. While it exists, more late alerts give no second push. The check removes it when no alert is late, and a later one gives a new push. If the push fails, the next tick sends it again.
+Alert 84, **cargo-courier alert not read**, on the Alerts page sets this push to off.
+
 A `SENT` result of a notice proves that its reader received it. A saved run result can then leave its queue.
 A `KEPT` result gives no such proof. The saved result stays in its queue, without more tries.
 

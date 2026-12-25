@@ -652,6 +652,12 @@ cmd_tick() {
     if (( ${#queues} )) && grep -Fq -e '"result_context"' -e 'Detached run result.' -e 'kept-handoff:kept' -- "${queues[@]}" >/dev/null; then
       launch_job "message-reply-timers" "$PY" "$SEND" check-reply-timers --results-only || log_error "message timer check failed"
     fi
+    # The same 15 minutes as in courier_unread.py. A mailbox has a small limit of files.
+    local -a late_mail=("${XDG_STATE_HOME:-$HOME/.local/state}/cargo-courier/mailboxes"/staff-*/pending/*.json(N.mm+14))
+    if [[ -e ${XDG_STATE_HOME:-$HOME/.local/state}/message/courier-unread.told ]] ||
+       { (( ${#late_mail} )) && grep -Fqs '"service_notice"' -- "${late_mail[@]}" }; then
+      launch_job "courier-unread" "$PY" "${SEND:h}/courier_unread.py" || log_error "courier alert check failed"
+    fi
     launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends
   fi
   local job_staff_file=${STAFF_FILE:-$HOME/.local/state/staff/staff.json}
