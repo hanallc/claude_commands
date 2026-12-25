@@ -288,6 +288,37 @@ class HoursComparisonUnavailableData(TypedDict):
     reason: str
 
 
+class StoredImageCopy(TypedDict):
+    region: str
+    name: str
+    size_gib: int
+    replaced: bool
+
+
+class StoredImageSample(StoredImageCopy):
+    age_days: int
+    daily_cents: dict[str, int]
+
+
+class MonthlyImageCostSample(StoredImageCopy):
+    estimated_monthly_cents: int
+
+
+class ImageStorageHistoryPreview(TypedDict):
+    as_of: str
+    last_read_at: str
+    images: list[StoredImageSample]
+
+
+class MonthlyImageStoragePreview(TypedDict):
+    layout: Literal['monthly']
+    last_read_at: str
+    images: list[MonthlyImageCostSample]
+
+
+ImageStoragePreview = ImageStorageHistoryPreview | MonthlyImageStoragePreview
+
+
 class PageData(TypedDict):
     read_at: int
     render_seconds: float
@@ -296,6 +327,7 @@ class PageData(TypedDict):
     # A Spend line for each day that a late bill change put over the daily limit.
     limit_notes: list[str]
     late_bill: LateBillData
+    image_storage_preview: NotRequired[ImageStoragePreview]
     # The configured regions for both filter rows.
     regions: list[str]
     region_names: dict[str, str]
@@ -776,7 +808,8 @@ def waiting_quota_requests(directory: Path, *, configured_regions: Set[str]) -> 
             + '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div></section>')
 
 
-def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | None = None) -> Path:
+def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | None = None,
+            image_storage_preview: ImageStoragePreview | None = None) -> Path:
     """Write the page with the tables of the local snapshot and run ledger."""
     started = time.perf_counter()
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
@@ -812,6 +845,13 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
                      limit_notes=limit_notes, late_bill=late_bill_data(watched),
                      gate_switch=aws_config.cloud_gate_launch_switch(),
                      saved_amounts=saved_amounts)
+    image_period_script = ''
+    if image_storage_preview is not None:
+        data['image_storage_preview'] = image_storage_preview
+        # Use the Builds AWS history periods in the mockup.
+        builds = (Path(__file__).parents[1] / 'build_queue/memory_live.html').read_text(encoding='utf-8')
+        start = builds.index('const AWS_DAY_MS = ')
+        image_period_script = builds[start:builds.index('function awsState(', start)]
     comparisons = run_cost.gate_comparisons(directory, now, gate_configuration, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(_table_in_regions(gate_time_price_table(comparisons), configured_regions))
     gate_time_data = {'table': gate_time_price, 'regions': data['regions']}
@@ -822,6 +862,7 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     data['render_seconds'] = time.perf_counter() - started
     page = (page_frame.template(source, 'AWS', 'aws')
             .replace('__AWS_PRICES_DATA__', json.dumps(data).replace('</', '<\\/'), 1)
+            .replace('__AWS_IMAGE_PERIOD_SCRIPT__', image_period_script, 1)
             .replace('__AWS_QUOTA_HELP__', quota_help(), 1)
             .replace('__AWS_GATE_TIME_DATA__', json.dumps(gate_time_data).replace('</', '<\\/'), 1)
             .replace('__AWS_QUOTA_REQUESTS__', requests, 1))

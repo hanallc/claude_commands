@@ -131,8 +131,17 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 #accounts td { vertical-align: top; white-space: normal; }
 #accounts td:first-child { white-space: nowrap; }
 /* nate, List 951: a limit that is not in AWS yet says so until the List 950 deploy. */
-#accounts .later { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--warning); border-radius: 4px;
+#accounts .later, #image-storage .replaced { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--warning); border-radius: 4px;
   color: var(--warning); font-size: 0.78rem; white-space: nowrap; }
+#image-storage[hidden] { display: none; }
+#image-storage .image-read { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+#image-storage .image-period { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+#image-storage .image-period[hidden] { display: none; }
+#image-storage .image-older { margin-top: 8px; }
+#image-storage .image-read-label { color: var(--ink-2); font-size: 0.86rem; }
+#image-storage .image-read-status:empty { margin: 0; }
+#image-storage .region-name { color: var(--ink-2); }
+#image-storage tfoot :is(th, td) { padding-top: 8px; color: var(--ink); font-weight: 700; border-bottom: 0; }
 #quota-help a, #quota-requests a { color: var(--ink); overflow-wrap: anywhere; }
 #quota-help p, .quota-requests p { margin: 0; color: var(--ink-2); }
 #quota-help p + p { margin-top: 4px; }
@@ -151,6 +160,31 @@ __PAGE_TITLE__
   <div class="tiles" id="spend-tiles"></div>
   <p class="note" id="spend-note"></p>
   <div id="limit-notes"></div>
+</section>
+<section class="card" id="image-storage" aria-labelledby="image-storage-heading" hidden>
+  <div class="card-head">
+    <h2 id="image-storage-heading">Image storage</h2>
+    <div class="image-read">
+      <span class="image-read-label">Last read <time></time></span>
+      <span class="filter"><button type="button" id="image-read-now">Read now</button></span>
+    </div>
+  </div>
+  <div class="image-period">
+    <span class="regions-label" id="image-period-label">Period</span>
+    <div class="filter" role="group" aria-labelledby="image-period-label" id="image-periods"></div>
+  </div>
+  <p class="note" id="image-storage-note"></p>
+  <p class="note image-read-status" role="status" id="image-read-status"></p>
+  <div class="scroll">
+    <table>
+      <thead><tr></tr></thead>
+      <tbody></tbody>
+      <tfoot><tr></tr></tfoot>
+    </table>
+  </div>
+  <div class="image-older" hidden>
+    <span class="filter"><button type="button" id="image-older">Show older days</button></span>
+  </div>
 </section>
 <nav class="regions" data-page-top-offset aria-label="AWS table filters">
   <span class="regions-label" id="geographies-label">Geography</span>
@@ -509,6 +543,120 @@ addEventListener("resize", markOverflow);
 function scopeCosts() {
   return data.runs.find(entry => entry.scope === scope) || data.runs[0];
 }
+
+__AWS_IMAGE_PERIOD_SCRIPT__
+let imagePeriod = "month";
+let imageShowAllDays = false;
+
+function imageHistoryPeriods(section, images) {
+  const controls = document.getElementById("image-periods");
+  if (!controls.children.length) {
+    for (const [period, [label]] of Object.entries(AWS_PERIODS)) {
+      controls.appendChild(button(label, "period", period, next => {
+        if (next === imagePeriod) return;
+        imagePeriod = next;
+        drawImageStorage();
+        markOverflow();
+      }));
+    }
+  }
+  for (const control of controls.children) {
+    control.setAttribute("aria-pressed", String(control.dataset.period === imagePeriod));
+  }
+  const days = [...new Set(images.flatMap(image => Object.keys(image.daily_cents)))].sort();
+  const periods = awsPeriods(imagePeriod, days.map(day => ({day, runs: 0})));
+  const olderDays = periods.length - AWS_HISTORY_DAYS;
+  const limitDays = imagePeriod === "day" && olderDays > 0;
+  section.querySelector(".image-older").hidden = !limitDays;
+  document.getElementById("image-older").textContent = imageShowAllDays ? "Show fewer days" :
+    `Show ${olderDays} older ${olderDays === 1 ? "day" : "days"}`;
+  return limitDays && !imageShowAllDays ? periods.slice(-AWS_HISTORY_DAYS) : periods;
+}
+
+function drawImageStorage() {
+  const section = document.getElementById("image-storage");
+  const preview = data.image_storage_preview;
+  section.hidden = !preview;
+  if (!preview) return;
+
+  const monthly = preview.layout === "monthly";
+  section.querySelector(".image-period").hidden = monthly;
+  if (monthly) section.querySelector(".image-older").hidden = true;
+  const stamp = section.querySelector("time");
+  stamp.dateTime = preview.last_read_at;
+  stamp.textContent = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", timeZoneName: "short", hourCycle: "h23",
+    month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit"
+  }).format(new Date(preview.last_read_at));
+  document.getElementById("image-storage-note").textContent = monthly ? "Sample monthly estimates." :
+    `Sample through ${preview.as_of}. Costs use UTC.`;
+  const visible = monthly ? [] : imageHistoryPeriods(section, preview.images);
+  const monthName = new Intl.DateTimeFormat("en-US", {timeZone: "UTC", month: "short", year: "numeric"});
+  const imageHeaders = ["Region", "Name", "Image", "Size"];
+  if (!monthly) imageHeaders.push("Age");
+  const costPeriods = visible.map(period => {
+    switch (period.period) {
+      case "day": return AWS_SHORT_DAY.format(period.start);
+      case "week": return `week of ${AWS_SHORT_DAY.format(period.start)}`;
+      case "month": return monthName.format(period.start);
+      default: return awsPeriodName(period);
+    }
+  });
+  const headers = imageHeaders.map((label, index) => {
+    const cell = element("th", label, index >= 3 ? "n" : "");
+    cell.scope = "col";
+    return cell;
+  });
+  if (monthly) {
+    const cell = element("th", "Cost per month", "n");
+    cell.scope = "col";
+    headers.push(cell);
+  }
+  for (const label of costPeriods) {
+    const cell = element("th", "Cost ", "n");
+    cell.scope = "col";
+    cell.appendChild(element("span", label));
+    headers.push(cell);
+  }
+  section.querySelector("thead tr").replaceChildren(...headers);
+  const totals = monthly ? [0] : visible.map(() => 0);
+  section.querySelector("tbody").replaceChildren(...preview.images.map(image => {
+    const row = element("tr");
+    const region = element("td", image.region);
+    const name = element("td", data.region_names[image.region] ?? "", "region-name");
+    const imageCell = element("td", image.name);
+    if (image.replaced) imageCell.append(" ", element("span", "Replaced", "replaced"));
+    row.append(region, name, imageCell, element("td", `${image.size_gib} GiB`, "n"));
+    let costs = [image.estimated_monthly_cents];
+    if (!monthly) {
+      row.appendChild(element("td", `${image.age_days} d`, "n"));
+      const charges = Object.entries(image.daily_cents).map(([day, cents]) => ({day, amount_usd: cents / 100, runs: 0}));
+      const byPeriod = new Map(awsPeriods(imagePeriod, charges).map(period => [period.id, period.cents]));
+      costs = visible.map(period => byPeriod.get(period.id) ?? 0);
+    }
+    costs.forEach((cents, index) => {
+      totals[index] += cents;
+      row.appendChild(element("td", awsMoney(cents), "n"));
+    });
+    return row;
+  }));
+  const total = element("th", "Total");
+  total.scope = "row";
+  total.colSpan = imageHeaders.length;
+  section.querySelector("tfoot tr").replaceChildren(total,
+    ...totals.map(cents => element("td", awsMoney(cents), "n")));
+}
+
+document.getElementById("image-older").addEventListener("click", () => {
+  imageShowAllDays = !imageShowAllDays;
+  drawImageStorage();
+  markOverflow();
+});
+
+document.getElementById("image-read-now").addEventListener("click", () => {
+  drawImageStorage();
+  document.getElementById("image-read-status").textContent = "Sample read complete.";
+});
 
 function priceHeader(row, name, unit, className, sortColumn) {
   const cell = element("th", name, className);
@@ -942,6 +1090,7 @@ function drawHours() {
 }
 
 function draw() {
+  drawImageStorage();
   drawPrices();
   drawPlacementScores();
   fill(document.getElementById("gate-time-price"), data.gateTimePrice,
