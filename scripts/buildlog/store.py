@@ -18,6 +18,7 @@ import fcntl
 import json
 import mmap
 import os
+import re
 import socket
 import sys
 import traceback
@@ -43,6 +44,8 @@ DISK_NAME = "disk.json"
 DISK_WALK_REQUEST_NAME = "disk-walk-request.json"
 DEFAULT_ROOT_DISPLAY = "~/.local/state/buildlog"
 ERRORS_DISPLAY_PATH = f"{DEFAULT_ROOT_DISPLAY}/{ERRORS_NAME}"
+# An episode id that can name a file in admission/episodes: no path separator, and no "." or ".." name.
+EPISODE_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def live_root() -> Path:

@@ -1292,6 +1292,9 @@ class ExchangeVerifier:
         native = isinstance(source, update_registration.QuestionRecord)
         accepted = self.resolve(key, ())
         exchanges = tuple(exchange for exchange in accepted.exchanges if _eligible(exchange))
+        if native and update_registration.list_question_path(source.path):
+            # The List item holds this question, so its conversation replaces the filed copy.
+            saved = tuple(map(list_exchange.FiledExchange.from_exchange, exchanges))
         card_can_move = native or self.report is not None
         current = {content for exchange in exchanges if (content := self._handoff_content(
             list_exchange.FiledExchange.from_exchange(exchange))) is not None}

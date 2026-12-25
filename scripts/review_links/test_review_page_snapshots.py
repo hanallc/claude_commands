@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 from scripts.production.investigation import InvestigationKind
 from scripts.review_links import (
     change_browser, change_page, console, record_table, review_items, review_page, image_store,
-    page_version, question_path, reply_proofs, serve, studio_cache, review_later,
+    page_version, pasted_image, question_path, reply_proofs, serve, studio_cache, review_later,
 )
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, newer_script_reload_results, shared_firefox
 from scripts.statusline import counts_row
@@ -1945,6 +1945,41 @@ frame.src=PLACE;
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_keeps_an_upload_when_a_refresh_brings_a_new_card(self) -> None:
+        self.studio_card_refresh_probe(r"""
+ let uploadSignal,savePicture;
+ // The test ends the upload with savePicture.
+ win.fetch=(path,options)=>path!=='/console/pasted-image' ? Promise.resolve(fresh()) : new Promise(done=>{
+  uploadSignal=options.signal;
+  savePicture=()=>done({ok:true,json:async()=>({path:'/pictures/0123456789abcdef0123.png'})});
+  doc.body.dataset.uploadStarted='';
+ });
+ const box=()=>form().elements.feedback,pending=()=>doc.querySelectorAll('[data-upload=pending]').length;
+ const saw=()=>' The card shows '+JSON.stringify({uploadStopped:uploadSignal?.aborted,pendingPictures:pending(),words:box().value})+'.';
+ field.focus();
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new win.Event('input',{bubbles:true}));
+ const clipboard=new win.DataTransfer();
+ clipboard.items.add(new win.File(['picture'],'screen.png',{type:'image/png'}));
+ const paste=new win.ClipboardEvent('paste',{bubbles:true,cancelable:true});
+ Object.defineProperty(paste,'clipboardData',{value:clipboard});
+ field.dispatchEvent(paste);
+ await until(()=>savePicture,'the upload',doc.body);
+ check(pending()===1 && !uploadSignal.aborted,'The card does not show the upload.'+saw());
+ refresh();
+ await until(()=>revision()==='fresh-revision' && !form().dataset.sending,'the fresh card',doc.body);
+ await frames();
+ check(form()!==original,'The refresh kept the old card.');
+ check(!uploadSignal.aborted && pending()===1,'The new card stopped the upload.'+saw());
+ check(box().value==='Keep the delivery note.','The new card lost the words.'+saw());
+ savePicture();
+ await until(()=>!pending(),'the end of the upload',doc.body);
+ await frames();
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n','The card lost the picture or the words.'+saw());
+ check(doc.querySelector('[data-paste-image-name="0123456789abcdef0123.png"]'),'The card does not show the saved picture.'+saw());
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_defers_refresh_until_the_later_picker_closes(self) -> None:
         self.studio_card_refresh_probe(r"""
  const reply=Promise.withResolvers(),url=win.location.href,realFetch=win.fetch.bind(win);
@@ -2084,6 +2119,106 @@ frame.src=PLACE;
 """
         self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
             page, {'initial': initial, 'stale': stale, 'card': card, 'fresh': fresh}, steps)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_open_question_keeps_an_upload_when_a_refresh_brings_a_new_body(self) -> None:
+        key = self.question()
+        question = replace(next(item for item in review_items.read(self.root) if item.key == key), key='change-1')
+        assert isinstance(question.source, review_items.QuestionSource)
+        parts = update_registration.QuestionParts(ask='Which layout?', context='The first context.', items=[],
+                                                  recommend='', choices=['Compact', 'Wide'])
+        question.source.record.item['parts'] = parts
+        page, initial = self.browser_snapshot([question])
+        question.source.record.item['parts'] = update_registration.QuestionParts(
+            ask=parts['ask'], context='Another session changed the context.', items=[], recommend='', choices=parts['choices'])
+        changed = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=1)))
+        _, fresh = self.browser_snapshot([changed])
+        page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        steps = r"""
+ const original=window.fetch;
+ let uploadSignal,savePicture;
+ // The test ends the upload with savePicture.
+ window.fetch=(path,options)=>path!=='/console/pasted-image' ? original(path,options) : new Promise(done=>{
+  uploadSignal=options.signal;
+  savePicture=()=>done({ok:true,json:async()=>({path:'/pictures/0123456789abcdef0123.png'})});
+ });
+ row(1).querySelector('.list-toggle').click();
+ const field=(await readyReviewCard(row(1))).elements.feedback;
+ const detail=()=>recordDetails(row(1)),box=()=>detail()?.querySelector('textarea[name=feedback]');
+ const newBody=()=>Boolean(detail()?.textContent.includes('Another session changed the context.'));
+ const caret=()=>document.activeElement===box() ? box().selectionStart : 'not in the box';
+ const saw=()=>' The page shows '+JSON.stringify({open:recordIsOpen(row(1)),newBody:newBody(),
+  uploadStopped:uploadSignal?.aborted,pendingPictures:detail()?.querySelectorAll('[data-upload=pending]').length,
+  words:box()?.value,caret:caret()})+'.';
+ const wait=async(predicate,message)=>{
+  try{await until(predicate,'the page');}catch(_){throw new Error(message+saw());}
+ };
+ check(!newBody(),'The first body has the new context.'+saw());
+ field.focus();
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const clipboard=new DataTransfer();
+ clipboard.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
+ const paste=new ClipboardEvent('paste',{bubbles:true,cancelable:true});
+ Object.defineProperty(paste,'clipboardData',{value:clipboard});
+ field.dispatchEvent(paste);
+ field.setSelectionRange(4,4);
+ await wait(()=>savePicture,'The upload does not start.');
+ check(detail().querySelector('[data-upload=pending]') && !uploadSignal.aborted,'The open question does not show the upload.'+saw());
+ refresh();
+ await wait(newBody,'The open question does not show the new body during the upload.');
+ await nextFrame(2);
+ check(recordIsOpen(row(1)),'The refresh closed the question.'+saw());
+ check(!uploadSignal.aborted && detail().querySelectorAll('[data-upload=pending]').length===1,'The new body stopped the upload.'+saw());
+ check(box()?.value==='Keep the delivery note.','The new body lost the words.'+saw());
+ check(caret()===4,'The new body moved the caret.'+saw());
+ savePicture();
+ await wait(()=>detail().querySelector('[data-paste-image-name="0123456789abcdef0123.png"]'),'The open question lost the picture.');
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n','The box lost the picture or the words.'+saw());
+ check(!detail().querySelector('[data-upload]'),'The saved picture still shows as an upload.'+saw());
+ check(newBody(),'The save removed the new body.'+saw());
+ check(caret()===4,'The save moved the caret.'+saw());
+"""
+        self.assertEqual(self.firefox_probe_results(pasted_image.with_assets(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps))), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_a_picture_saved_without_a_review_form_is_in_the_next_form(self) -> None:
+        key = self.question()
+        question = replace(next(item for item in review_items.read(self.root) if item.key == key), key='change-1')
+        page, initial = self.browser_snapshot([question])
+        later = [replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=second)))
+                 for second in (1, 2)]
+        (_, fresh), (_, again) = (self.browser_snapshot([record]) for record in later)
+        bodies = cast(dict[str, str], fresh['bodies'])
+        bodies['change-1'], removed = re.subn(r'<form\b.*?</form>', '<p>No form.</p>', bodies['change-1'], flags=re.DOTALL)
+        self.assertEqual(removed, 1)
+        page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        steps = r"""
+ const errors=[];
+ addEventListener('error',event=>errors.push(event.message));
+ row(1).querySelector('.list-toggle').click();
+ const old=(await readyReviewCard(row(1))).elements.feedback;
+ const detail=()=>recordDetails(row(1)),box=()=>detail()?.querySelector('textarea[name=feedback]');
+ old.focus();
+ old.value='Keep the delivery note.';
+ old.dispatchEvent(new Event('input',{bubbles:true}));
+ refresh();
+ await until(()=>!old.isConnected && detail()?.textContent.includes('No form.'),'the body without a form');
+ const text='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n';
+ old.value=text;
+ old.dispatchEvent(new Event('input',{bubbles:true}));
+ check(!errors.length,'The old form threw: '+errors.join('; '));
+ shown='again';
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(box,'the next form');
+ await nextFrame(2);
+ check(box().value===text,'The next form does not have the words and the picture. It has '+JSON.stringify(box().value)+'.');
+ check(detail().querySelector('[data-paste-image-name="0123456789abcdef0123.png"]') && !detail().querySelector('[data-upload]'),
+  'The next form does not show the saved picture.');
+"""
+        self.assertEqual(self.firefox_probe_results(pasted_image.with_assets(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh, 'again': again}, steps))), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:

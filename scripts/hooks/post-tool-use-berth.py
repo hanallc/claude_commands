@@ -257,17 +257,29 @@ def _notice(summary: str, text: str) -> Answer:
     return {"systemMessage": summary, "hookSpecificOutput": {"hookEventName": EVENT, "additionalContext": text}}
 
 
-def _overlap_notice(overlaps: tuple[Overlap, ...]) -> Answer:
+def _overlap_notice(root: str, overlaps: tuple[Overlap, ...]) -> Answer:
     """Name the paths and the holders. The worker continues, and the director decides."""
+    from pathlib import Path
+
+    from scripts.berth.holders import FileSentence, Refusal, ShortPart, held_files, notice_in_limit, show_holders
+
     def named(overlap: Overlap) -> str:
-        held = f"{', '.join(overlap.paths)}: {overlap.holders.rstrip('.')}."
+        held = f"{', '.join(overlap.paths)}: {overlap.holders.text()}."
         free = overlap.unclaimed
         return f"{held} The check of {', '.join(free.paths)} was not clear: {free.refusal}" if free.paths else held
 
-    found = " ".join(map(named, overlaps))
-    text = (f"Another unit holds files that this worktree changed. {found} Continue your work. Both changes stay in the "
-            + "files. No claim and no order was recorded for these files. Send your unit director these file names and the "
-            + "name of the other unit. The director decides the order. The next shell command checks these files again.")
+    intro = "Another unit holds files that this worktree changed"
+    next_step = ("Continue your work. Both changes stay in the files. No claim and no order was recorded for these files. "
+                 + "Send your unit director these file names and the name of the other unit. The director decides the order. "
+                 + "The next shell command checks these files again.")
+    short: list[ShortPart] = [
+        FileSentence(f"{intro}:", held_files((overlap.paths, overlap.holders) for overlap in overlaps))]
+    if unclaimed := [overlap.unclaimed for overlap in overlaps if overlap.unclaimed.paths]:
+        free = dict.fromkeys(path for each in unclaimed for path in each.paths)
+        short += [FileSentence("The check of", tuple(free), " was not clear:"),
+                  Refusal(" ".join(dict.fromkeys(each.refusal for each in unclaimed)))]
+    text = notice_in_limit(f"{intro}. {' '.join(map(named, overlaps))} {next_step}",
+                           [*short, next_step, show_holders([Path(root)])])
     return _notice(text, text)
 
 
@@ -401,7 +413,7 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False,
     if answer.reason:
         return _legacy_stop(answer.reason)
     overlaps += answer.overlaps
-    notice = _overlap_notice(overlaps) if overlaps else None
+    notice = _overlap_notice(root, overlaps) if overlaps else None
     if recorded_order := default_order_notice(answer.default_orders):
         notice = _with_check(recorded_order, recorded_order, notice)
     if answer.ledger_unread:
