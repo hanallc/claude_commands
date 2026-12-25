@@ -491,13 +491,13 @@ The tooltip keeps label words intact. Long values wrap or clip in the value colu
 In a running row with no recorded Folder and no program memory charts, the title stays on one line, and a long title ends in an ellipsis.
 In a waiting row with no recorded Folder, a long title wraps.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
-A step tooltip with a Folder or program memory charts is as wide as its longest line, up to 36rem (List 1086).
+A step tooltip with a Folder or a program memory chart is as wide as its longest line, up to 36rem (List 1086).
 The longest line is the larger of the title with its status and the widest label plus the widest value.
 The title spans the label and value columns, so a long title does not widen the label column.
 The title and each label stay on one line in this tooltip.
-The charts draw again at the measured width, so their text keeps its size. The caption and long lines wrap inside it.
+The chart draws again at the measured width, so its text keeps its size. The caption and long lines wrap inside it.
 The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
-The tooltip has no `Program memory` line; `Past run` starts the chart group.
+The tooltip has no `Program memory` line. The color key starts the chart group. It shows `Past run · none recorded` when no run is recorded.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The Running tooltip uses space above, below, or beside the rows when the viewport has room.
 Machine names in the tooltip use its foreground color.
@@ -689,35 +689,42 @@ Older run records use empty defaults for the queue row ID and repository name.
 ### Waiting runs of one unit
 
 A unit can have several waiting runs in one repository.
-Use the run id `pid:start` from `BUILDLOG_RUN`.
+The start message of a detached run shows the run number, for example `20261225T082204-1464073-96dd`.
+Only this number names a run in `--replace` and `queue_place.py withdraw`. A staff ID after the number changes nothing.
+A run in an open shell has no start message, so it has no number. No command can name it in `--replace` or `withdraw`.
+`scripts/lib/run_number.py` owns the form. It reads the number of a process from the command scope in its cgroup.
+The service reads the number when the run enters the line, and keeps it with the run place and the kept place.
 Without `--replace`, a new run replaces no waiting run.
 
-1. Add `--replace <run id>` to `copies.py run` or `verify.sh` to change the tests of a waiting run.
+1. Add `--replace <run number>` to `copies.py run` or `verify.sh` to change the tests of a waiting run.
 2. Repeat the option for each run to replace.
 
-Verify sends the ids with its first placement request, including when it starts through `copies.py run` or detaches.
-For another command, such as `cargo nextest run`, `copies.py run` keeps the ids in a file in the private folder of the run.
+Verify sends the numbers with its first placement request, including when it starts through `copies.py run` or detaches.
+For another command, such as `cargo nextest run`, `copies.py run` keeps the numbers in a file in the private folder of the run.
 `pending_replacement.py` owns this file, and `step_request` reads it.
-Each request of the same run sends the ids until the first grant of the run. That grant removes the file.
-The service ignores the ids of a run that has its place, so a repeated request changes nothing.
+Each request of the same run sends the numbers until the first grant of the run. That grant removes the file.
+The service ignores the numbers of a run that has its place, so a repeated request changes nothing.
 A refusal keeps the file, so a later step of the refused run gets the same refusal.
-Later steps of a run with a grant, and a program with its own run id, send no ids.
-A nested `copies.py run` with no `--replace` is part of the same run and can use the ids.
+Later steps of a run with a grant, and a program with its own run identity, send no numbers.
+A nested `copies.py run` with no `--replace` is part of the same run and can use the numbers.
 If the command passes and no step of it got a grant, the run ends with `copies: --replace had no effect: this run took no place in the build queue`.
 On a host with no `/proc`, `copies.py run` refuses `--replace` for such a command before it makes the copy.
 
-With `--replace`, such a command also has a run id in `BUILDLOG_RUN`. This id has four more effects:
+With `--replace`, such a command also has a run identity (`pid:start`) in `BUILDLOG_RUN`. This identity has four more effects:
 
 - The service can keep the run's slot between its steps.
 - `memory_gate.sh` does not declare the plan 1/1 for the command.
-- The build log rows have the run id.
+- The build log rows have the run identity.
 - If the command runs `verify.sh` two times, the first call ends the step plan of the run, so the second call keeps no slot between its steps.
 
-The ids do not change the command match, the build key or the saved result.
+The numbers do not change the command match, the build key or the saved result.
 The option works in each line, the AWS line included.
 
-Each named run must wait in the same unit and repository.
-If any id fails this check, the service refuses the new run before it enters the line.
+Each number must name exactly one waiting run of the same unit and repository.
+If any number fails this check, the service refuses the new run before it enters the line.
+The runs of one detached command share its number. While one of them has a grant, `--replace` and `withdraw` refuse the number.
+After the started run of the command ends, the number names the run that still waits, and both commands take it.
+If the started run failed and keeps its place while another run of the command waits, `withdraw` refuses the number until that place ends.
 A refused Cargo step or direct Mac run prints the reason of the service one time and ends with status 2.
 A direct Mac run with `--replace` sends its local part, because the service gives a place only to a request with one.
 The `macos` fact keeps the run off this machine.
@@ -729,15 +736,22 @@ Each old run ends with `Replaced: a newer run of <unit> took the place of this r
 
 At the first wait, the copies client reads the queue view once.
 It shows the total number of waiting steps and the other waiting runs of the unit in the repository.
-Each entry gives the run id, job, place and the message `Submit with --replace <run id> to keep place <N>.`
-The withdraw command follows.
+Each entry gives the run number, job, place and the message `Submit with --replace <run number> to keep place <N>.`
+An entry has no such message in these cases:
 
-Use `queue_place.py withdraw <run id>` to remove a waiting run or a kept place of your unit.
+- Its run has no number.
+- Two of these runs have the same number.
+- A running step of another run has the number.
+
+The withdraw command follows when at least one entry has a run number.
+
+Use `queue_place.py withdraw <run number>` to remove a waiting run or a kept place of your unit.
 The command sends a `RunWithdrawRequest` with the service account.
 A withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
-For a kept place, use the id of the failed run.
+For a kept place, use the number of the failed run.
 The service records the unit and command when it removes the place.
 The service refuses a run of another unit, a run with a grant or an ended run without a kept place.
+It also refuses a number that names more than one waiting run or kept place of the unit.
 
 A failed run keeps its place for the next run with the same unit, repository and job kind.
 If several runs match, only the oldest takes the place.
@@ -2518,13 +2532,15 @@ No paused record or thaw exists.
 `release_overdue(release, now)` decides whether a known release time has passed.
 Status shows `release overdue since HH:MM <zone>` for that hold.
 The hold status and holder text add `, overdue` after the ETA.
-The enforcer sends one overdue message through `send_holder_message`, which also serves `tell_wait_holder`.
-The message names the purpose, release time, continued hold, and commands to release or set a later ETA.
-An accepted send writes an atomic marker under the enforcer's `overdue-notices/` folder.
-The marker identifies the holder, hold start, and release instant across restarts.
-Failed sends retry after at least 60 seconds and use `hold_sender_timeout_seconds` from `build_targets.conf`.
-When no hold remains, the enforcer removes the marker folder.
-The message never changes a hold file or releases a hold.
+The enforcer ends a hold at its release time (`end_holds_at_end_time`).
+It releases the hold and then sends the holder one message through `send_holder_message`, which also serves `tell_wait_holder`.
+The message names the machine, the purpose and the release time, and says that new work can start.
+If a release fails and the hold remains, the enforcer tries again after 60 seconds.
+If the hold has ended but its release notices have an error, the notices stay pending, and the enforcer sends the holder no message.
+A failed message is printed to stderr and is not sent again.
+At its start, the enforcer removes the `overdue-notices/` folder of the former overdue message.
+On natedev, a pass judges the builds once while the holds do not change.
+An old gate from before a `clear` adds one judgment to each pass until the enforcer stops it or it ends.
 `scan` reads state without changes and prints allowed, kept, or would stop, with the owner, reason, and pass time.
 Status and the hold-start audit print kept runs and `--keep <pid>` for runs that would stop.
 A read-only pass after release on 2026-10-28 took 0.585030 seconds over 1,736 processes.
@@ -2802,7 +2818,7 @@ A folder made without `--worker` uses `<scratch root>/<kind>-<name>-<word>-<6 ch
 The scratch root is `build_folders.conf` `roots.scratch`: `/tmp/claude/scratch` on natedev and on the Mac.
 An `until:` task's folder is `<word>-<6 chars>`, or `scratch-<6 chars>` with no word. Its record keeps the time.
 Each folder holds `.scratch.json` with its task, maker staff id, and times.
-A Git worktree uses `git worktree remove` for removal.
+The removal of a Git worktree also removes its Git registration.
 A failed removal prints a warning and does not fail the merge or the verdict.
 
 The scratch guard, a `PreToolUse` hook on `Bash` for Claude Code (`settings.json`) and Codex (`codex_hooks.py`), refuses a command that makes a new folder directly in /tmp, `$TMPDIR`, /tmp/claude, ~/rust or ~/rust/scratch (and judges a Write or NotebookEdit file path where its matcher names them): mkdir, mktemp -d, git clone, git worktree add, cp -r/-R/-a, mv of a folder, rsync, cargo new/init, and tar extraction into a root. Allowed there: the legacy scratch roots (`/tmp/claude-<uid>`), `/tmp/claude/unit`, `/tmp/claude/delegate`, `/tmp/claude/session` and both scratch roots; ~/worktrees is no root, and a `make_a_worktree` command is never judged. A heredoc body, a quoted argument and a comment are data. The file of a redirect is no argument of its command. A path the hook cannot follow (a variable other than HOME or TMPDIR, a command substitution, a command inside `bash -c` or ssh) is allowed, and the tmp sweep lists eligible folders for vetted manual removal. A `TMPDIR` inside a session scratchpad, a session temp root or a run folder is no root.

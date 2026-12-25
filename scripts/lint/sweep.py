@@ -6282,7 +6282,8 @@ class FirstRun:
         if self.kind not in FINISHED_WORKTREE_RULES:
             return ()
         with redirect_stdout(io.StringIO()) as printed:
-            judged = tuple(judge_finished_worktree(row.path, self.kind) for row in self.rows)
+            hung: set[Path] = set()
+            judged = tuple(judge_finished_worktree(row.path, self.kind, hung) for row in self.rows)
         # The check of each row reads the work records again and prints the same line for a record that it cannot read.
         for line in dict.fromkeys(printed.getvalue().splitlines()):
             print(line)
@@ -6324,11 +6325,19 @@ class FirstRun:
 MAC_NEEDS_SUDO = f"nate approves mac at a terminal of the Mac: sudo {SWEEP_COMMAND} approve mac"
 
 
-def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> GoingWorktree | StayingWorktree:
+def hung_origin(source: Path) -> str:
+    """Why a worktree stays after a read of its origin got no answer. Each more read could wait for the full limit."""
+    return f"a read of the origin of {source} reached the time limit in this sweep"
+
+
+def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind,
+                            hung: set[Path]) -> GoingWorktree | StayingWorktree:
     """Find the parts that go with the checkout, or the reason that the worktree stays.
 
-    A checkout that exists gets the check that the sweep runs before the removal. Without the checkout, the sweep
-    continues only an end that it started, with the kind in the marker.
+    A repository whose origin reaches the time limit goes into hung.
+
+    A checkout that exists gets the checks that the sweep and finish run before the removal, also of the branch on
+    origin. Without the checkout, the sweep continues only an end that it started, with the kind in the marker.
     """
     try:
         record = worktree_records.checkout_record(path)
@@ -6338,6 +6347,15 @@ def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> G
             row = FinishedWorktree(Path(record.repo), listed_unit_folder(path), path, kind)
             if reason := worktrees.head_branch_change(path, record.branch) or WorktreeEndCheck(row).keep_reason():
                 return StayingWorktree(removal_guard.single_line(reason))
+            if row.source in hung:
+                return StayingWorktree(hung_origin(row.source))
+            checked = finished_worktrees.check_finish(
+                path, record, timeout=build_folders.repository_git_timeout(),
+                accept_equal_changes=kind is removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL)
+            if not isinstance(checked, finished_worktrees.CheckedFinish):
+                if isinstance(checked, worktrees.OriginTimedOut):
+                    hung.add(row.source)
+                return StayingWorktree(removal_guard.single_line(checked.reason))
         else:
             try:
                 started = WorktreeEnd.read(worktree_end_marker(path)).kind
@@ -6349,6 +6367,8 @@ def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> G
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, worktree_records.Refused,
             staff.StaffRefused) as error:
         return StayingWorktree(removal_guard.single_line(error))
+    if output is not None and (reason := finished_output.unknown_names_keep(output)):
+        return StayingWorktree(finished_worktrees.output_next_step(reason, path))
     folder = BuildFolder(output, build_folder_size(output)) if output is not None else NoBuildFolder.ABSENT
     return GoingWorktree(folder, record.branch)
 
@@ -7220,8 +7240,7 @@ def end_finished_worktrees(plan: removal_guard.RemovalList | removal_guard.ListM
                 stopped.add(row.kind)
                 continue
             if row.source in hung:
-                # Each more read could wait for the full limit while this sweep holds its lock.
-                print(f"kept {str(row.path)!r}: a read of the origin of {row.source} reached the time limit in this sweep")
+                print(f"kept {str(row.path)!r}: {hung_origin(row.source)}")
                 continue
             status |= remove_finished_worktree(row, hung)
     return status

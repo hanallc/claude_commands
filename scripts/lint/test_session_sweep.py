@@ -17,6 +17,7 @@ from typing import final, override
 from unittest import mock
 
 from scripts.lib import build_folder_lock, build_folders, cargo_output, copy_record, finished_output, removal_guard, scratch, session_folder
+from scripts.lib.python_startup import sitecustomize as startup
 from scripts.lib.removal_bwrap_test_support import HOLD, LINUX_CHECKOUT, RemovalSandbox, set_removal_mode
 from scripts.lint import session_sweep, sweep, tmp_sweep
 from scripts.lint.test_removal_bwrap import CANARY
@@ -525,6 +526,24 @@ class EndedFolderTests(unittest.TestCase):
         _ = self.write("cache/CACHEDIR.TAG", scratch.CACHE_TAG_SIGNATURE + "\nThe cache tag\n")
         _ = self.write("cache/objects/output")
         self.assertIsInstance(self.ended(), int)
+
+    def test_the_lock_of_the_direct_tests_goes_with_the_folder_after_the_test(self) -> None:
+        lock_folder = self.folder / "direct-test"
+        with mock.patch.object(startup, "_agent_command", return_value=None):
+            held = startup._claim_direct_test(str(lock_folder))  # pyright: ignore[reportPrivateUsage]
+        try:
+            uses = finished_output.user_process_uses(str(self.root) + os.sep)
+            assert isinstance(uses, tmp_sweep.ProcessUsesKnown), uses
+            self.uses = uses
+            # The cleanup is another process than the test.
+            with mock.patch.object(os, "getpid", return_value=1):
+                self.assertIn(REASON.IN_USE.value, str(self.ended()))
+        finally:
+            os.close(held)
+        self.uses = tmp_sweep.ProcessUsesKnown([])
+        self.assertIsInstance(self.ended(), int)
+        self.assertIsInstance(self.remove(), session_sweep.Removed)
+        self.assertFalse(self.folder.exists())
 
     def test_two_clones_that_only_name_each_other_keep_the_session(self) -> None:
         first, second = self.folder / "first", self.folder / "second"

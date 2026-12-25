@@ -343,10 +343,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Keep the 300 most recent completed merge groups, as specified in the List 2467 plan.",
     ),
     InternalLiteral(
-        "scripts/review_links/capture_profile.py", "MEMORY_FREE_BYTES",
-        "Leave memory for the 12 MB Firefox profiles of the pictures that run at the same time.",
-    ),
-    InternalLiteral(
         "scripts/review_links/form_nonce.py", "NONCE_BYTES",
         "Each form of a page carries a random value of this fixed size.",
     ),

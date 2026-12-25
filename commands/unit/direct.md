@@ -414,8 +414,9 @@ only to complete a report.
   The sender restores a parked worker for delivery.
 - A detached `verify.sh` run uses the same record and command: `verify.sh`
   detaches through `detached_runs.py` and handles TERM to stop its step.
-- Change the tests of a waiting run with `--replace <run id>` on `copies.py run` or `verify.sh`.
-- Remove a waiting run or a kept place with `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/queue_place.py withdraw <run id>`.
+- Change the tests of a waiting run with `--replace <run number>` on `copies.py run` or `verify.sh`.
+- Remove a waiting run or a kept place with `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/queue_place.py withdraw <run number>`.
+  The start message of the run shows the run number.
 </WorkerRuns>
 
 <WorkerLaunchFailure>

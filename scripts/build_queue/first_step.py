@@ -126,7 +126,7 @@ class FirstStepAdmission:
             os.environ['BUILDLOG_FIRST_STEP_ASSIGNMENT'] = str(self.assignment_file)
             os.environ['BUILDLOG_FIRST_STEP_SINCE'] = str(self.queue_position.since)
             os.environ['BUILDLOG_FIRST_STEP_ROUTE'] = '\t'.join((destination.provider, destination.target,
-                destination.host, str(destination.slot), grant.assignment.episode, grant.assignment.attempt))
+                destination.host, grant.assignment.episode, grant.assignment.attempt))
             return
         self.grant = HandedOff()
 
@@ -277,8 +277,8 @@ class HeldVerifyStep:
                        'BUILDLOG_FIRST_STEP_ASSIGNMENT': str(self.assignment_file),
                        'BUILDLOG_FIRST_STEP_SINCE': str(self.position.since),
                        'BUILDLOG_FIRST_STEP_ROUTE': '\t'.join((destination.provider, destination.target,
-                                                               destination.host, str(destination.slot),
-                                                               grant.assignment.episode, grant.assignment.attempt))}
+                                                               destination.host, grant.assignment.episode,
+                                                               grant.assignment.attempt))}
         if isinstance(grant, wire.LocalPlacementGranted):
             shell_grant = self.assignment_file.with_name('grant.sh')
             client.write_local_shell_grant(shell_grant, grant, self.request.constraints.command, 0)
@@ -373,7 +373,7 @@ def held_verify_step(command: Sequence[str], source: Path, environment: Mapping[
 def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
                      position: CopyQueuePosition, run: wire.RunIdentity,
                      targets: placement.GateTargets | None = None,
-                     replaces: tuple[wire.RunIdentity, ...] = (), *,
+                     replaces: tuple[wire.NamedRun, ...] = (), *,
                      run_kind: placement.RunKind = placement.STANDARD_RUN) -> queue_place.RefreshedRequest:
     program = parse_command_program(command)
     script_arguments = () if isinstance(program, OtherCommand) else program[1]
@@ -412,7 +412,7 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
 def _program_grant(command: Sequence[str], source: Path, owner: wire.Owner,
                    position: CopyQueuePosition, run: wire.RunIdentity,
                    targets: placement.GateTargets | None = None,
-                   replaces: tuple[wire.RunIdentity, ...] = (), *,
+                   replaces: tuple[wire.NamedRun, ...] = (), *,
                    run_kind: placement.RunKind = placement.STANDARD_RUN) -> wire.Admitted:
     program = _program_request(command, source, owner, position, run, targets, replaces, run_kind=run_kind)
     unit = ''
@@ -650,7 +650,7 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
-                  sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = (), *, no_handoff: bool = False,
+                  sidecar: Path, replaces: tuple[wire.NamedRun, ...] = (), *, no_handoff: bool = False,
                   run_kind: placement.RunKind = placement.STANDARD_RUN) -> wire.PlacementRequest:
     from scripts.build_targets.gate_targets import gate_placement, local_only_flag, parent_reservation
 
@@ -753,7 +753,7 @@ def admitted_run(command: Sequence[str], source: Path, *,
                  targets: placement.GateTargets | None = None,
                  place_unnamed_gate: bool = True,
                  inherit_placement: bool = True,
-                 replaces: tuple[wire.RunIdentity, ...] = (),
+                 replaces: tuple[wire.NamedRun, ...] = (),
                  no_handoff: bool = False,
                  run_kind: placement.RunKind = placement.STANDARD_RUN) -> Generator[FirstStepAdmission]:
     """Admit the first step before any caller takes or prepares a copy.
@@ -832,8 +832,8 @@ def admitted_run(command: Sequence[str], source: Path, *,
             if isinstance(verify, VerifyCommand):
                 request = _verify_request(verify, source, folder, owner, position)
                 if replaces:
-                    ids = (*request.identity.replaces, *replaces)
-                    request = replace(request, identity=replace(request.identity, replaces=ids))
+                    named = (*request.identity.replaces, *replaces)
+                    request = replace(request, identity=replace(request.identity, replaces=named))
                 grant = _placement_grant(request)
             elif selection is not None and selection.names:
                 _select_early(command, source, assignment_file)

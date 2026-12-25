@@ -1553,7 +1553,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                     with book.transaction() as state:
                         state.gate_reservations.append(booking)
                 assignment = placement.PlacementAssignment(
-                    claim.episode, claim.attempt, placement.PlacementDestination(claim.provider, machine, machine, scope, 1),
+                    claim.episode, claim.attempt, placement.PlacementDestination(claim.provider, machine, machine, scope),
                     execution_identity.SourceKeyKnown("tree"), placement.SubmittingOwner("natedev", run.pid, run.start_time),
                     OwningSession("session"), start)
                 active = admission_wire.KnownPlacementStatus(assignment, placement.CurrentAssignment(), claim)

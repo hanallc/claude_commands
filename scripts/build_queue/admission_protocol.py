@@ -38,6 +38,7 @@ from scripts.build_queue.admission_wire import (
     UnsupportedVersion as UnsupportedVersion,
     Owner as Owner,
     RunIdentity as RunIdentity,
+    NamedRun as NamedRun,
     NoRun as NoRun,
     LocalPlace as LocalPlace,
     CloudPlace as CloudPlace,

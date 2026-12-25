@@ -292,6 +292,8 @@ A clone stays if its current linked checkouts differ from the planned set.
 A move renames the checkout into the destination only when both paths are on the same mount.
 A move across mounts copies the checkout and renames the source into the backup.
 This includes bind mounts of the same filesystem.
+The move makes the stage itself and copies only into that open folder.
+Each copy tool writes to `.`, with the open stage as its working folder.
 After relocation, recovery continues with publication and repair.
 Recovery repairs nested linked checkouts at their paths under the verified destination.
 Both modes plan from the Git registrations that recovery would produce.
@@ -557,9 +559,17 @@ Without test repositories of cargo-berth, the row has the reason `unused output 
 A commit outside `origin/main` or a changed file does not keep the output. An active staff home does not keep it. Cargo makes the output again at the next build.
 These checks run when the sweep lists the output and again before the removal, under the folder locks:
 
-1. The use mark `.lint-sweep-used` is a regular file and is older than the cutoff. No other time counts. In remove mode, the sweep first gives a mark to each output that has none (`first_marks`), with the time of its last build record. The sweep can miss a build without a record. The loss is that one build output.
+1. The use mark `.lint-sweep-used` is a regular file and is older than the cutoff. Each file with content in the output is older than the cutoff too, because a build can write without a new mark. The walk of the output reads these times, so there is no second walk. In remove mode, the sweep first gives a mark to each output that has none (`first_marks`), with the time of its last build record. The sweep can miss a build without a record. The loss is that one build output.
 2. No `<name>.keep` file is beside the output.
-3. Each top name is a name that a build tool here makes: the names of `cargo_output.CARGO_TARGET_DIRS`, `CARGO_TARGET_FILES` and `CARGO_PROFILES`, `test-runs`, a folder with a `.cargo-lock` file, `target`, or a target triple. `target` is known only when it is a real folder and its one entry is the real folder `package`, which `fix_return.copy_parent` makes. A `.cargo-lock` file does not make `target` known. A folder is a target triple only when it has a Cargo profile folder and all its own top names are known. In a target triple, a folder with a Cargo lock or `.fingerprint` is also a profile folder. An output with another name stays, and the sweep puts it on the manual list.
+3. Each name is a name that a build tool here makes (`finished_output.unknown_output_names`). The top names are: the names of `cargo_output.CARGO_TARGET_DIRS`, `CARGO_TARGET_FILES` and `CARGO_PROFILES`, `test-runs`, a folder with a `.cargo-lock` file, `target`, or a target triple. In the output of a removed worktree, `gate-test-runs`, `hang-records` (the hang recorder of the Hana repository) and a tool run (`build_folders.tool_folder`: a folder, its `.lock` and its `.lease.json`) are known too. In an unused output of an open worktree they are not, because that removal always kept them. `target` is known only when it is a real folder and its one entry is the real folder `package`, which `fix_return.copy_parent` makes. A `.cargo-lock` file does not make `target` known. A folder is a target triple only when it has a Cargo profile folder. Its names get the same check. In a target triple, a folder with a Cargo lock or `.fingerprint` is also a profile folder. The check also reads one level of these folders:
+   - `tmp`: only `cargo-berth-templates` and the Cargo output of a test are known. Such an output has a `CACHEDIR.TAG` file, and each name in it is known. The programs that a build starts put their files here, and so do persons.
+   - `test-runs` and `gate-test-runs`: only a test run (`r` and 8 characters) and a tool run are known.
+   - A profile folder such as `debug`: only the folders of Cargo, a lock, a `.d` file and a compiled file are known. The first bytes show a compiled file. So a program that a person copies into such a folder goes with the output.
+
+   In these folders, an empty file or folder does not count. The check does not read a known folder that is not in this list, because that would walk the full output. Examples are `deps`, `build`, `incremental`, `doc`, `package`, `mend-analyzing`, a test run and a tool run.
+   An output with another name stays with the names in the reason. The sweep puts an unused output of an open worktree on the manual list too.
+   The same check holds for the output of a removed worktree (`FINISHED_REASONS`), for the sweep and for `worktrees.py finish`. It runs before the checkout goes, before the walk and again before the rename. So a finished worktree with such a file in its output stays complete. It does not hold for the outputs of a retired unit and for a removal by hand.
+   To remove such an output, move the files out of the folder. Then run `worktrees.py finish <worktree path>` again, or wait for the next sweep.
 4. No program that builds (`cargo`, `rustc`, `rustdoc`, `clippy-driver`, `verify.sh`, `cargo-nextest`, `mend`) works in the worktree. If the process table is unreadable, all outputs of worktrees stay. The check does not see a program of another user, or a sandbox that has another path for the worktree. A shell or an agent session in the worktree does not keep the output.
 5. The checks of each whole build folder pass: no lease, Cargo lock, rustdoc lock, build hold, waiting or running step, or process uses the output. If the queue view is absent, unreadable or old, the output stays. The output has no mount, no Git metadata and no bare Git repository. Test repositories of cargo-berth are the one exception, as the next paragraph tells.
 6. The output holds no lint copy, as the paragraph after that tells. An output with a lint copy goes on the manual list.
@@ -778,12 +788,10 @@ A worktree is finished when all of these are true:
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
 5. No lint copy is in the worktree or in its build output (`finished_worktrees.worktree_lint_copy_keep`). `finish` makes the same check before its first removal.
 6. The sweep keeps a worktree if any open phase or worker task names it or a folder inside it.
-   An open phase can have no phase folder, or no `worktree` file in it. Then the sweep compares the phase name with each worktree of the unit that owns the run.
-   The names of a worktree are its short name, its recorded branch and its HEAD branch. The prefix `<unit>-` of a branch does not count.
-   The sweep keeps a worktree if one of its names is equal to the folder form of the phase name, if one name contains the other, or if both have the same number of 3 or more digits.
-   Upper and lower case are equal. An equal name gives the reason before a near name. Of several near names, the longest phase name gives the reason. The unit home always stays (point 1).
-   The printed reason is `open phase <phase>`.
-   The run of a worker counts for its unit. For the run of a showrunner or a producer, only the `worktree` file and the worker tasks count.
+   An open phase can have no phase folder, or no `worktree` file in it. Then nothing proves which worktree it uses, so each worktree that it can use stays.
+   A phase of a unit or of its worker can use each worktree of that unit. A phase of a showrunner can use the worktrees of each unit below it, at any depth (`finished_worktrees.units_below`). No staff row names the producer of a showrunner, so a phase of a producer keeps the worktrees of every unit.
+   With an owner that the staff record does not know, every worktree stays. The unit home always stays (point 1).
+   The printed reason is `open phase <phase> of <owner> names no worktree`. End the phase, or write its `worktree` file, and the worktree gets its check again.
    The sweep checks all open staff runs again before removal and keeps the worktree if it cannot read the records.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
@@ -1052,7 +1060,7 @@ For a checkout that exists, `first-run` runs the check that the sweep runs befor
 For a checkout that is gone, `first-run` reads the marker of the started end. Without a marker of the kind of the row, the worktree stays.
 A worktree that is now of the other kind, or that is no longer finished, gets the line `stays: <reason>`. It does not count in the worktrees that go or in the size.
 Only these two kinds measure at `first-run`: they measure the build folder of each worktree that goes. A folder with a part that it cannot read is `not measured`. A folder without files has the size `0.00 GiB`.
-The sweep checks each worktree again before the removal and can keep it. It then also checks the branch here and on origin, and that no process uses the build output.
+`first-run` runs all checks of `finish` for each worktree (`finished_worktrees.check_finish`), also of the branch here and on origin. A worktree that the removal keeps counts as one that stays. The sweep checks each worktree again before the removal.
 The digest is the SHA-256 of the list lines of those rows. The command removes nothing.
 Then it prints the approve command with the kind and the list path, and two lines to show nate in the text that asks for the yes:
 `A yes also covers later rows of this kind.` and `<kind words>: <total> (<kind> <first 12 characters of the digest>)`.
@@ -1384,6 +1392,30 @@ The separate process then holds the leases until the kernel reports that the gro
 A disconnect interrupts the transfer only if the group still has active members.
 If the leader returned success and the group ended, the order of the two pipe closures does not affect success.
 It retires recovered removal authority after the transfer succeeds.
+
+## Folder operations that use a name
+
+The removals through `CheckedRemovalTree` and the copy to a move stage use an open folder or a saved identity.
+The operations in this table use the name of a folder or file after its check.
+A program that replaces the entry between the two gets the write or the move.
+The first 11 operations keep the name because they can lose no work of a person.
+The last two can move a folder that replaced the checked one. They move it and delete nothing.
+
+| Operation | Place | What a replacement can change |
+| --- | --- | --- |
+| Creation of a linked checkout or a numbered copy | `lib/build_folders.py`, `_create_build_folder` | Git data in another repository: a branch, a registration, objects. No work file. |
+| Fetch, push and `git worktree add` of a landing | `lib/land_main.py`, `run_git` | Git objects and refs. No work file. |
+| Registration of a fixed build checkout | `lib/build_folders.py`, `_register_fixed_build_checkout` | Registration data of a build checkout. |
+| `git worktree repair` after a move | `worktree/worktrees.py`, `_publish_move_source` | Git pointer files or a registration. |
+| Fetch for a Mac smoke folder | `mac_test/mac_queue_worker.py`, `run_smoke_folder` | More Git objects. Nothing is lost. |
+| Write and removal of a Mac run bundle | `production/mac_run.sh`, prepare and cleanup | One temporary file with a random name. |
+| Replacement of a `target` folder with its link | `worktree/worktrees.py`, `_link_with_held_target` and `_save_target_and_link` | Build output. |
+| Clone into a copy | `copies/copies.py`, `initialize_git` | Data of a scratch copy. |
+| Publication of a Mac queue run folder | `mac_test/mac_queue_run.py`, `run_directory` | Run state. |
+| Move of a conversation entry | `worktree/worktree_links.py`, `MovedEntry` | One conversation file. Only its own session writes it, and that session is stopped. |
+| Removal of a dispatch fence | `mac_test/offload_folder_record.py` and `mac_test/offload.py` | One empty lock file. |
+| `git worktree move` | `worktree/worktrees.py`, the worktree moves | The location of a checkout. |
+| Rename of a conversation folder | `worktree/worktree_links.py`, `ProjectFolderRename` | The location of a conversation folder. |
 
 ## Publication root record
 
