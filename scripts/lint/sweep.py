@@ -36,6 +36,7 @@ import json
 import math
 import os
 import pwd
+import random
 import re
 import resource
 import select
@@ -103,6 +104,7 @@ from scripts.lib.finished_output import (
     read_mac_process_table, read_target_deletes as read_target_deletes, record_sweep_removal,
     release as release, remove_checked_entry as remove_checked_entry, removed_entry_account,
     RUSTC_INFO as RUSTC_INFO, target_deletes_path as target_deletes_path, target_lock_paths, try_lock as try_lock,
+    unused_cutoff,
 )
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_start import ProcessStart, Started, proc_table_start, process_start
@@ -2025,11 +2027,6 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
                     collect(Path(inner.path))
     for _, path in sorted(candidates):
         finished_output.assess_whole_folder(guard, path, plan, IDLE_REASON, check_use=form_folder_use)
-
-
-def unused_cutoff(now: float) -> float:
-    """Give the sweep cutoff: a folder unused since this time is old (build_folders.conf folders.unused_days)."""
-    return now - conf.read_or_repository("build_folders").whole("folders.unused_days") * 86400
 
 
 @dataclass
@@ -7075,6 +7072,7 @@ class RetiredBuildSweep:
 
 
 UNFINISHED_REASON = "a removal of this folder started and did not end"
+GIT_STAGE_REASON = "a stopped removal of this folder holds Git data"
 
 
 @dataclass
@@ -7087,6 +7085,8 @@ class UnfinishedRemovals:
             if isinstance(result, build_folders.StageKept):
                 print(f"kept {str(path)!r}: {result.reason}")
                 self.kept += 1
+                if isinstance(result, build_folders.StageNeedsPerson) and isinstance(plan, removal_guard.RemovalList):
+                    _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, GIT_STAGE_REASON)
                 continue
             if isinstance(plan, removal_guard.RemovalList):
                 if path in plan.rows:
@@ -7133,6 +7133,46 @@ def save_judged_outputs(judged: JudgedOutputs, outputs: Collection[Path] | None)
         print(f"sweep parts: cannot save the judged outputs: {removal_guard.single_line(error)}")
 
 
+def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
+                       plan: removal_guard.RemovalList | removal_guard.ListMode, cutoff: float, notices: SweepNotices, *,
+                       removing: bool) -> int:
+    """Judge and list the unused outputs of open worktrees; with removing, remove each one before the next one.
+
+    The order is random, so a slow output cannot stop each sweep before the same outputs.
+    """
+    waiting = random.sample(finished.idle_worktree_outputs, len(finished.idle_worktree_outputs))
+    if not waiting:
+        return 0
+    try:
+        guard = removal_guard.read()
+    except removal_guard.Refused as error:
+        detail = removal_guard.single_line(error)
+        print(f"kept {len(waiting)} unused outputs of open worktrees: {detail}")
+        for path in waiting:
+            notices.record_failure(path, finished_output.SweepFailure(
+                finished_output.SweepFailureKind.GUARD_REFUSAL, detail))
+        return 0
+    assessment = finished_output.UnusedOutputAssessment.read(
+        build_folders.build_root(), guard, cutoff, finished.runner_uses)
+    status = 0
+    while waiting and not stop_requested():
+        path = waiting[-1]
+        assessment.assess(path, plan, notices.record_failure)
+        listed = isinstance(plan, removal_guard.RemovalList) and path in plan.rows
+        if stop_requested() and not listed:
+            break
+        _ = waiting.pop()
+        if removing and isinstance(plan, removal_guard.RemovalList) and listed and plan.rows[path].fingerprint:
+            listing = plan.publish()
+            status |= removal_guard.remove_listed_rows(
+                listing, hashlib.sha256(listing.read_bytes()).hexdigest(), frozenset((path,)), guard,
+                removal_guard.print_row, stop_requested=stop_requested)
+    if waiting:
+        print(f"unused outputs of open worktrees: the sweep stopped, {len(waiting)} of "
+              + f"{len(finished.idle_worktree_outputs)} not assessed")
+    return status
+
+
 def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.SweepScope,
                           notices: SweepNotices, *, judge_all: bool = False) -> int:
     steps = StepTimes()
@@ -7140,9 +7180,16 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     settings = conf.read_or_repository("build_folders")
     cutoff = unused_cutoff(now)
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
-    remove_copies = (not dry_run and settings.text("removal.mode") == "remove"
-                     and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY))
+    removing = not dry_run and settings.text("removal.mode") == "remove"
+    remove_copies = removing and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY)
     has_root = removal_guard.is_real_directory(root)
+    full_linux = has_root and sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders)
+    if removing and full_linux:
+        from scripts.lint import first_marks
+
+        # The marks come first: a later change in a folder would make its removal row stale.
+        with steps.step("first marks"):
+            first_marks.give_first_marks(root, stop_requested)
     retired = retired_units.free_names() if sys.platform != "darwin" else retired_units.CleanupNames(frozenset(), ())
     for problem in retired.problems:
         print(f"retired unit sweep: {problem}")
@@ -7159,7 +7206,8 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                 del plan.rows[path]
     finished = replace(finished,
                        worktree_outputs=tuple(path for path in finished.worktree_outputs if not copy_record.in_build_clone(path)),
-                       verify_outputs=tuple(path for path in finished.verify_outputs if not copy_record.in_build_clone(path)),
+                       idle_worktree_outputs=tuple(path for path in finished.idle_worktree_outputs
+                                                   if not copy_record.in_build_clone(path)),
                        numbered_copies=tuple(item for item in finished.numbered_copies if not copy_record.in_build_clone(item.path)))
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
                      else finished_worktree_rows(plan, scope=scope))
@@ -7171,12 +7219,10 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     if isinstance(scope, finished_output.RepositorySweep):
         fixed = tuple(path for path in fixed if path.parent == root / scope.word)
     outputs = tuple(path for path in dict.fromkeys((*finished.kept_outputs, *fixed)) if not copy_record.in_build_clone(path))
-    removing = isinstance(plan, removal_guard.RemovalList) and settings.text("removal.mode") == "remove"
     retirement = RetiredBuildSweep(root, retired.names, notices)
     if has_root and retired.names:
         retirement.assess(scope, plan, removing)
     stages = UnfinishedRemovals()
-    full_linux = has_root and sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders)
     if full_linux:
         stages.review(root, plan)
         if not removing:
@@ -7185,14 +7231,15 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     status = 0
     # Each kind removes only with its own approval record (List 2828); a kind without one stays in report mode.
     # The published list is the record of each removal, and it exists before the first removal.
-    # Whole outputs go first, then finished worktrees, sessions and copies. The parts go last, because their
+    # Whole outputs go first, then finished worktrees, sessions and copies. The parts go after them, because their
     # backlog has no fixed end: each kept output is judged, listed and cleared before the next one (List 2901).
+    # The unused outputs of open worktrees use only the time that is left after the other kinds (List 6356).
     scans = PROFILE_USES.set({})
     walks = target_leftovers.WALKS.set({})
     try:
         if not isinstance(plan, removal_guard.RemovalList):
             _ = sweep_leftover_parts(outputs, plan, cutoff, removing=False)
-            return 0
+            return sweep_idle_outputs(finished, plan, cutoff, notices, removing=False)
         listing = plan.publish()
         print(f"removal list: {listing}")
         if isinstance(scope, finished_output.AllSweepFolders):
@@ -7200,11 +7247,12 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                                mode=0o600)
         if removing:
             with steps.step("outputs"):
-                if finished.worktree_outputs or finished.verify_outputs:
+                if finished.worktree_outputs:
                     digest = hashlib.sha256(listing.read_bytes()).hexdigest()
                     status = removal_guard.remove_list(
                         listing, digest,
-                        select=lambda row: row.reason not in (finished_output.RETIRED_BUILD_REASON, UNFINISHED_REASON),
+                        select=lambda row: row.reason not in (finished_output.RETIRED_BUILD_REASON, UNFINISHED_REASON,
+                                                              GIT_STAGE_REASON),
                         stop_requested=stop_requested)
             if retirement.approved:
                 with steps.step("retired units"):
@@ -7221,6 +7269,9 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
             finally:
                 save_judged_outputs(judged, outputs if isinstance(scope, finished_output.AllSweepFolders) else None)
         status |= removed
+        if finished.idle_worktree_outputs:
+            with steps.step("unused outputs"):
+                status |= sweep_idle_outputs(finished, plan, cutoff, notices, removing=removing)
     finally:
         target_leftovers.WALKS.reset(walks)
         PROFILE_USES.reset(scans)

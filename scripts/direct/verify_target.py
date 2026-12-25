@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 import fcntl
 from hashlib import sha256
+import math
 import os
 from pathlib import Path
 import sys
@@ -77,6 +78,43 @@ def allocate_output(checkout: Path, root: Path, owner: int) -> Path:
         return path
 
 
+class OutputLockBusy(BlockingIOError):
+    """Another process holds the build folder lock."""
+
+
+class OutputLockChanged(ValueError):
+    """The lock file was replaced during the wait."""
+
+
+def mark_output_use(target: Path, root: Path) -> None:
+    """Refresh the use mark, or make an empty one. Wait for the folder lock with no time limit, as Cargo does.
+
+    An empty mark gives only the time. The assignment text in a mark is proof from cargo_folder.py.
+    """
+    timing = build_folder_lock.NO_WAIT
+    lock_changed = False
+    while True:
+        try:
+            with build_folder_lock.hold_named_lock(
+                target, root, mode=fcntl.LOCK_SH, create=True, timing=timing,
+                allocation_check=build_folders.allocation_parent_current,
+                busy=OutputLockBusy(f"{target}: the build folder is held"),
+                changed=OutputLockChanged(f"{target}: the build folder lock changed"),
+            ):
+                # A removal can end between the first preparation and this lock.
+                prepare_folder(root, target)
+                build_folders.mark_folder_use(target)
+            return
+        except OutputLockBusy:
+            print(f"verify.sh: waiting for the lock of the build folder {target}", file=sys.stderr, flush=True)
+            timing = build_folder_lock.ProbeTiming(math.inf, folder_publication.probe_timing().retry_seconds)
+        except OutputLockChanged:
+            # A holder that made the lock file removes it at its end. One more try uses the new file.
+            if lock_changed:
+                raise
+            lock_changed = True
+
+
 def cargo_folders(checkout: Path, root: Path, fixture: Path | None, owner: int) -> tuple[Path, Path]:
     """Keep safe Cargo settings and assign a folder to an unplaced checkout."""
     cwd = os.getcwd()
@@ -92,19 +130,10 @@ def cargo_folders(checkout: Path, root: Path, fixture: Path | None, owner: int) 
         target, parent = allocate_output(checkout, root, owner), root
     else:
         prepare_folder(parent, target)
-        if isinstance(build_folders.parse_resolved_form(target, root),
-                      (build_folders.WorktreeOutput, build_folders.MainOutput)):
-            # Refresh an existing stamp without making a new target eligible for expiry.
-            stamp = target / build_folders.COPY_USE_STAMP
-            if os.path.lexists(stamp):
-                with build_folder_lock.hold_named_lock(
-                    target, root, mode=fcntl.LOCK_SH, create=False,
-                    allocation_check=build_folders.allocation_parent_current,
-                    busy=BlockingIOError(f"{target}: the build folder is held"),
-                    changed=ValueError(f"{target}: the build folder lock changed"),
-                ) as descriptor:
-                    if descriptor is not None and os.path.lexists(stamp):
-                        build_folders.mark_folder_use(target)
+        if (isinstance(build_folders.parse_resolved_form(target, root),
+                       (build_folders.WorktreeOutput, build_folders.MainOutput))
+                and not build_folders.in_source_checkout(target)):
+            mark_output_use(target, root)
     build = settings.get("build-dir")
     build_dir, build_parent = target, parent
     if build is not None:

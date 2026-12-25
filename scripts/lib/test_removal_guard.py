@@ -23,6 +23,17 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 
 
+class SurveyTests(unittest.TestCase):
+    def test_a_hard_linked_file_counts_one_time(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="survey-") as name:
+            folder = Path(name).resolve() / "output"
+            folder.mkdir()
+            _ = (folder / "built").write_bytes(b"x" * 100_000)
+            size = removal_guard.survey(folder).size
+            os.link(folder / "built", folder / "linked")
+            self.assertEqual(removal_guard.survey(folder).size, size)
+
+
 class RemovalGuardTests(unittest.TestCase):
     fixture: Path = Path()
     home: Path = Path()
