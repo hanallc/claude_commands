@@ -1447,17 +1447,50 @@ const runningCard = row.closest('.card');
 const cardStyle = getComputedStyle(runningCard);
 const lastBadge = Math.max(...[...runningCard.querySelectorAll('.machine-key .machine-badge')]
   .map(badge => bounds(badge).bottom));
-document.querySelector('#result').textContent = JSON.stringify({
+const measured = {
   rowOverlap:overlaps(card, bounds(row)) || overlaps(card, bounds(neighbor)),
   columnHeadingOverlap:overlaps(card, runningHeadings),
   highlightOffset:Math.round(bounds(band).top - bounds(highlighted).top),
   titleLines:lines.size, titleStatusOverlap:overlaps(range.getBoundingClientRect(), titleStatus),
   headingOverlap:[...heading.children].some(text => overlaps(bounds(text), bounds(bar))),
+  sameBand:getComputedStyle(heading.parentElement, '::before').backgroundColor
+    === getComputedStyle(document.querySelector('.walk-head')).backgroundColor,
   bottomPaddingMatches:cardStyle.paddingBottom === cardStyle.paddingLeft,
   legendClearance:Math.round(bounds(runningCard).bottom - parseFloat(cardStyle.borderBottomWidth) - lastBadge),
   titleWidth:bounds(title).width, textWidth:range.getBoundingClientRect().width,
   cardWidth:card.width, statusWidth:titleStatus.width,
-});
+};
+const walk = document.querySelector('#walk');
+const showBand = (cap, used, room) => {
+  render({...latest, cap, room, taken:used, ram:{...ram, cap_bytes:cap * GIB, build_covered_bytes:used * GIB, room_bytes:room * GIB}});
+  stopCapMotion();
+  fitLabels();
+  const head = walk.querySelector('.walk-chart .queue-head'), title = head.querySelector('.queue-title');
+  const [words, count] = title.children;
+  const label = head.querySelector('.free-amount'), box = bounds(label), room_ = bounds(head.querySelector('.roomb'));
+  const middle = part => (bounds(part).top + bounds(part).bottom) / 2 - (bounds(head).top + bounds(head).bottom) / 2;
+  const memory = head.querySelector('.track'), column = walk.querySelector('.walk-table tr.queue-head .step');
+  const twoLines = bounds(memory).top >= bounds(title).bottom;
+  const near = (a, b) => Math.abs(a - b) <= 1;
+  const inside = label.classList.contains('in-bar');
+  return {lines:twoLines ? 2 : 1, height:bounds(head).height,
+    side:inside && near(box.left + box.right, room_.left + room_.right) && room_.left + 6 <= box.left + 0.1 ? 'inside'
+      : !inside && near(room_.left - box.right, 6) ? 'left' : !inside && near(box.left - room_.right, 6) ? 'right' : 'wrong',
+    centered:near(middle(column), 0) && near(middle(label), middle(memory))
+      && (twoLines ? near(middle(title) + middle(memory), 0) : near(middle(title), 0) && near(middle(memory), 0)),
+    sameHeight:near(bounds(head).height, bounds(column.parentElement).height),
+    touches:[box, room_].some(part => overlaps(bounds(title), part)),
+    wordsCut:words.scrollWidth > words.clientWidth,
+    countCut:count.scrollWidth > Math.ceil(bounds(count).width) || bounds(count).right > bounds(title).right + 0.5
+      || bounds(title).right > bounds(column.parentElement).left,
+    barClear:bounds(title).right + 6 < room_.left,
+    place:[bounds(memory).left, bounds(memory).width, bounds(walk.querySelector('.walk-table')).left].map(Math.round)};
+};
+measured.bands = {idle:showBand(28, 0, 28), busy:showBand(28, 16, 12), nearTitle:showBand(11.5, 10.5, 1),
+  narrow:showBand(28, 27, 1), right:showBand(28, 0.5, 1)};
+document.body.style.width = '390px';
+measured.phone = {idle:showBand(28, 0, 28), busy:showBand(28, 27, 1)};
+document.querySelector('#result').textContent = JSON.stringify(measured);
 } catch (error) { document.querySelector('#result').textContent = JSON.stringify({error:String(error.stack)}); }
 """.replace("__READING__", memory_feed.page_json(reading))
         with tempfile.TemporaryDirectory(prefix="running-card-layout-") as folder:
@@ -1472,9 +1505,26 @@ document.querySelector('#result').textContent = JSON.stringify({
         self.assertNotIn("error", measured, measured)
         for check, expected in (("rowOverlap", False), ("columnHeadingOverlap", False), ("highlightOffset", 0),
                                 ("titleLines", 1), ("titleStatusOverlap", False),
-                                ("headingOverlap", False), ("bottomPaddingMatches", True), ("legendClearance", 18)):
+                                ("headingOverlap", False), ("sameBand", True),
+                                ("bottomPaddingMatches", True), ("legendClearance", 18)):
             with self.subTest(check=check):
                 self.assertEqual(measured[check], expected, measured)
+        bands = cast(dict[str, dict[str, object]], measured["bands"])
+        phone = cast(dict[str, dict[str, object]], measured["phone"])
+        # A Free bar or an amount near the full title goes to a second line. The words end in an ellipsis only on a phone.
+        for name, band, lines, side, words_cut in (
+                ("idle", bands["idle"], 2, "inside", False), ("busy", bands["busy"], 1, "inside", False),
+                ("near title", bands["nearTitle"], 2, "left", False), ("narrow", bands["narrow"], 1, "left", False),
+                ("right", bands["right"], 2, "right", False),
+                ("phone idle", phone["idle"], 2, "left", True), ("phone busy", phone["busy"], 2, "left", True)):
+            with self.subTest(band=name):
+                self.assertEqual(band, {"lines": lines, "height": 60 if lines == 2 else 44, "side": side, "centered": True,
+                                        "sameHeight": True, "touches": False, "wordsCut": words_cut, "countCut": False,
+                                        "barClear": band["barClear"], "place": band["place"]})
+        # Near the title, only the amount is too near: the bar has its space.
+        self.assertTrue(bands["nearTitle"]["barClear"])
+        # The memory use does not move the tracks or the table.
+        self.assertEqual(bands["idle"]["place"], bands["busy"]["place"])
 
     def test_running_and_queued_names_color_only_the_leading_unit(self) -> None:
         names = staff_names.StaffNames(staff.StaffSnapshot((
