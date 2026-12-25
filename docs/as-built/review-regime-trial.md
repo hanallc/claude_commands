@@ -41,6 +41,7 @@ One UX finding in the ledger settles all UX reviews, because a UX review after a
 Without a UX finding, the UX count is the number of findings that one UX review names. Other UX reviews can name 0.
 If two or more UX reviews name findings, they can repeat the same rows, and the UX count is `unknown`.
 One warning on stderr then gives the `findings.py open` options one time and no known number.
+It replaces the warnings for unreadable UX reviews.
 
 The command reads the result text clause by clause.
 It accepts counts by severity, one total, a verdict, closed old findings, and a statement of no findings.
