@@ -860,11 +860,14 @@ def check_origin_landing(record: WorktreeRecord, origin: CheckedOriginTip) -> Ch
     return origin
 
 
-def ignored_files_check(path: Path) -> Kept | Clean:
-    """Keep a checkout with ignored files that no build or tool makes again; a removal would delete them."""
+def ignored_files_check(path: Path, *, generated: tuple[str, ...] = ()) -> Kept | Clean:
+    """Keep a checkout with ignored files that no build or tool makes again; a removal would delete them.
+
+    The caller names more files that do not keep the checkout in generated.
+    """
     entries = git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching",
                   "--untracked-files=all").stdout.split("\0")
-    kept = checkout_safety.kept_ignored_files(entries)
+    kept = checkout_safety.kept_ignored_files(entries, generated=generated)
     return Kept(path, "ignored files that only the worktree holds: " + " ".join(kept)) if kept else Clean()
 
 

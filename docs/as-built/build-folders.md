@@ -701,6 +701,7 @@ A worktree is finished when all of these are true:
    No process holds the `<worktree>.lock` file beside it.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
    It holds no ignored file except `__pycache__`, `.pytest_cache` and `.direnv` folders and the `target` link.
+   The sweep only: an unchanged copy of the [settings template](worktrees.md#settings-template-copy) does not keep it.
 3. No process has its working folder in it.
    On Linux the scan reads each thread's cwd link in `/proc`. A thread in exit has no cwd link.
    The scan skips that thread only when a second read of its stat proves the exit: the entry is gone, the state is Z or X, or the flags have `PF_EXITING`.
@@ -727,7 +728,7 @@ Both modes print `kept <worktree>: <reason>` for each worktree that stays, for e
 On Linux, a sweep that a land starts runs as a transient user unit. Its lines go to the user journal with the identifier `python3`.
 The sweep checks the rule above again before `finish` reads origin, and again under the publication names of the checkout (`sweep.WorktreeEndCheck`).
 Under the `<worktree>.lock` file it checks the open work and HEAD again, and requests normal release of the checkout's Berth reservations.
-A refusal keeps the worktree and prints the reason. After the release, it takes the move lock and checks HEAD one more time. Then it runs `git worktree remove`, which refuses a changed worktree. It does not wait for the move lock.
+A refusal keeps the worktree and prints the reason. After the release, it takes the move lock and checks HEAD and the ignored files one more time. Then it runs `git worktree remove`, which refuses a changed worktree. It does not wait for the move lock.
 If another worktree command holds the move lock, the checkout stays until the next sweep, without its reservations.
 The sweep holds the worktree lock through the removal.
 If a process takes that lock after the check, the sweep keeps the worktree.

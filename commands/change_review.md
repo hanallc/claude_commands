@@ -519,7 +519,7 @@ A try folder with uncommitted changes, or with commits that are on no remote, st
 The verdict or withdraw then prints one line with the path, the reason and the command the team runs after it saves the work.
 A Git, file or removal error prints `<path> not removed: <first line of the error>`.
 Any other error prints `try folder not checked: <first line of the error>`, and the row's verdict stays.
-A verdict from the review page keeps its retry record after a `try folder not checked:` line.
+A verdict from the Studio keeps its retry record after a `try folder not checked:` line.
 Cargo stores final binaries in `target_directory` and intermediates in `build_directory`.
 Check both output filesystems with `df -h` before a large build.
 
@@ -531,7 +531,7 @@ other start returns it to its unit. In a Hana or `~/.claude` production, the sho
 feature-log step of `/showrunner:produce` → `<CloseChangeReview/>`; a failure
 there leaves the row open.
 Different review rows can land feature-log notes on one merge link without `--separate-result`.
-The review page sends one failure alert per list, row, and error text.
+The Studio sends one feature-log failure alert per list, row, and error text.
 Then:
 
 ```sh

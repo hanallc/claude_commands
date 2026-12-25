@@ -1350,6 +1350,10 @@ class BatchMessageStateBusy(DirectorBatchLockBusy):
     """The worker can retry after it takes the shared message lock."""
 
 
+class RepeatedReleaseBusy(DirectorBatchLockBusy):
+    """The repeats ended with a busy lock. The late messages of each director conversation are reported."""
+
+
 def busy_release(error: review_hold.DirectorReleaseLockBusy) -> DirectorBatchLockBusy:
     if isinstance(error, review_hold.MessageStateBusy):
         return BatchMessageStateBusy("kept", str(error))
@@ -11500,7 +11504,7 @@ def try_producer_batch(key: review_hold.BatchRecipientKey, *, urgent_id: str = "
             legacy = review_hold.staff_legacy_review_keys(identity, row.current_session, previous_session)
             keys = (key, *review_keys_for_owner(legacy, identity, membership))
             try:
-                with review_hold.producer_release():
+                with review_hold.producer_release(wait_for_message_state=not urgent_id):
                     return release_review_files(keys, FixedStaffLookup.for_member(row, membership),
                                                 review_hold.director_pause(row, directory=STATE),
                                                 grouped=True, urgent_id=urgent_id, timer_unit=timer_unit)
@@ -12171,6 +12175,10 @@ def save_director_receipt(error: DirectorReceiptBusy) -> None:
     log(message, Result("sent", "The relay accepted the group before the message lock became busy."), now())
 
 
+# retry_busy_message_state sets this value while it repeats a release.
+_repeats_busy_release: ContextVar[bool] = ContextVar("repeats_busy_release", default=False)
+
+
 def release_director_batch(session: str, *, force: bool = False, stopped: bool = False,
                            retired: staff.StaffRow | None = None, schedule: bool = True,
                            wait_for_message_state: bool = True) -> Result:
@@ -12189,7 +12197,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
             operation_deadline.check()
             review_hold.scan_director_batches().require_complete()
             if wait_for_message_state and not stopped:
-                # Wait before either conversation lock. Later attempts under those locks cannot wait.
+                # Wait before either conversation lock. Each wait under those locks is short.
                 with locked():
                     pass
             caller_deadline = worker_lifecycle.effective_deadline()
@@ -12353,12 +12361,14 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
         return Result("retry", str(error))
     except review_hold.DirectorReleaseLockBusy as error:
         if isinstance(error, DirectorReceiptBusy):
-            # Save acceptance before the next reservation check. A caller that still holds a conversation lock does not wait.
+            # Save acceptance before the next reservation check. The wait is short if the caller still holds a conversation lock.
             with review_hold.try_director_release_locks(wait_for_message_state=wait_for_message_state and not stopped):
                 save_director_receipt(error)
         # A deadline does not replace the busy result. The next release reports the other messages.
-        with suppress(TimeoutError), review_hold.try_director_release_locks():
-            report_overdue_messages(review_hold.BatchRecipientKey.director(session))
+        # The first attempt reports the late messages before the repeats.
+        if not _repeats_busy_release.get():
+            with suppress(TimeoutError), review_hold.try_director_release_locks():
+                report_overdue_messages(review_hold.BatchRecipientKey.director(session))
         return busy_release(error)
     except OSError as error:
         if isinstance(error, (TimeoutError, ConnectionError, BlockingIOError)) or _transient_socket_error(str(error)):
@@ -16842,7 +16852,9 @@ def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result,
                              *, scan: bool = False) -> Result:
     if not isinstance(result, BatchMessageStateBusy):
         return result
-    deadline = worker_lifecycle.effective_deadline(time.monotonic() + review_hold.batch_retry_seconds())
+    limit = worker_lifecycle.effective_deadline(time.monotonic() + review_hold.batch_retry_seconds())
+    # Keep a part of the time for the report of the late messages.
+    deadline = limit - min(1.0, (limit - time.monotonic()) / 4)
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             with review_hold.lock_message_state(STATE, timeout=remaining):
@@ -16852,18 +16864,38 @@ def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result,
         if time.monotonic() >= deadline:
             break
         # A previous attempt can replace the timer. Read the reservations again.
-        with operation_deadline.within(deadline):
-            if scan:
-                result = release_director_batch(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), schedule=False)
-            else:
-                result = release_producer_batch(key, worker=True, previous_session=previous_session)
+        token = _repeats_busy_release.set(True)
+        try:
+            with operation_deadline.within(deadline):
+                if scan:
+                    result = release_director_batch(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), schedule=False)
+                else:
+                    result = release_producer_batch(key, worker=True, previous_session=previous_session)
+        finally:
+            _repeats_busy_release.reset(token)
         if not isinstance(result, BatchMessageStateBusy):
             break
         # The lock can be free at each check and busy again during each release.
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(file_lock.LOCK_RETRY_SECONDS, remaining))
+    if isinstance(result, DirectorBatchLockBusy) and key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
+        session = key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX)
+        # The first attempt cannot report a conversation that becomes busy or late during the repeats.
+        with (suppress(TimeoutError), operation_deadline.within(limit),
+              review_hold.try_director_release_locks(wait_for_message_state=True)):
+            for conversation in (session,) if scan else late_report_sessions(session):
+                report_overdue_messages(review_hold.BatchRecipientKey.director(conversation))
+        return RepeatedReleaseBusy(*result)
     return result
+
+
+def late_report_sessions(session: str) -> tuple[str, ...]:
+    """Name each conversation of the release. An unreadable group must not stop the report of this one."""
+    try:
+        return director_group_sessions(session, timer=True)
+    except (OSError, ValueError, staff.StaffRefused):
+        return (session,)
 
 
 def release_owner(key: review_hold.BatchRecipientKey) -> str:
@@ -17063,6 +17095,7 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
             notices[identity] = 0.0
 
     def batch(key: review_hold.BatchRecipientKey) -> None:
+        reported = False
         try:
             with recipient_release_budget():
                 acquired = review_hold.wait_for_release_turn(key)
@@ -17072,7 +17105,9 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
                     result = retry_busy_message_state(key, result)
                     if not isinstance(result, DirectorBatchLockBusy) and result.outcome in ("sent", "queued", "skipped", "kept"):
                         return
-                report_overdue_messages(key)
+                    reported = isinstance(result, RepeatedReleaseBusy)
+                if not reported:
+                    report_overdue_messages(key)
                 review_hold.renew_release_timer(key)
             if not acquired:
                 log_busy_reservations(key, "The conversation lock is busy.")
@@ -18573,7 +18608,8 @@ def main(argv: list[str]) -> int:
     return 0
 
 
-review_hold.release_marked_group = release_director_batch
+# A sender holds the conversation lock during this release.
+review_hold.release_marked_group = partial(release_director_batch, wait_for_message_state=False)
 review_hold.release_clock = lambda: now()
 review_hold.release_log_directory = lambda: STATE
 
