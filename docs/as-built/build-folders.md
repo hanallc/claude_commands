@@ -642,7 +642,7 @@ The check of another machine reads only the home worktree of a unit. A second wo
 Both modes print `kept <worktree>: <reason>` for each worktree that stays, for example a merge checkpoint's gate checkout.
 On Linux, a sweep that a land starts runs as a transient user unit. Its lines go to the user journal with the identifier `python3`.
 The sweep checks the rule above again before `finish` reads origin, and again under the publication names of the checkout (`sweep.WorktreeEndCheck`).
-Under the `<worktree>.lock` file it checks the open work again and requests normal release of the checkout's Berth reservations.
+Under the `<worktree>.lock` file it checks the open work and HEAD again, and requests normal release of the checkout's Berth reservations.
 A refusal keeps the worktree and prints the reason. After the release, it takes the move lock for `git worktree remove`, which refuses a changed worktree. It does not wait for the move lock.
 If another worktree command holds the move lock, the checkout stays until the next sweep, without its reservations.
 The sweep holds the worktree lock through the removal.
@@ -655,6 +655,7 @@ When all parts are gone, the sweep removes the marker. An absent checkout withou
 A sweep removes the marker of a checkout that Git still registers. A `--dry-run` keeps each marker.
 If Git removed only a part of a checkout, the marker stays. Each sweep prints the reason and records a failure, so the second one sends a notice. A person removes the rest, and the next sweep ends the other parts.
 A marked worktree with an unreadable record also records a failure at each sweep.
+If the sweep cannot tell if Git registers the checkout, it keeps the marker, prints the read error and records a failure.
 Directly after the checkout removal, the build log records the checkout with its size and the cause `finished worktree`. The build folder gets its own row with its size.
 `FinishedWorktreePartsProofTests` proves in bubblewrap that all four parts go, that each kept case keeps all four, and that a sweep continues after a stop.
 

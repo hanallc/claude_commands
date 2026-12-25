@@ -1321,6 +1321,60 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertTrue((kept / ".git").exists())
 
+    def test_a_marker_stays_when_git_cannot_tell_if_the_checkout_is_registered(self) -> None:
+        landed = self.push_landed()
+        marker = sweep.worktree_end_marker(landed)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        _ = marker.write_text(str(landed))
+        reason = "cannot tell if Git registers the checkout: the fixture gives no list"
+        row = sweep.FinishedWorktree(self.source, landed.parent, landed)
+        with (mock.patch.object(worktrees, "linked_trees", side_effect=OSError("the fixture gives no list")),
+              mock.patch.object(sweep, "send_sweep_keep", return_value=True) as send):
+            for notices in (0, 1):
+                printed = self.sweep("report")
+                self.assertIn(f"kept {landed}: {reason}\n", printed)
+                self.assertEqual(self.assert_notice(send, landed, notices, printed), "" if not notices else reason)
+                self.assertTrue(marker.exists())
+            with (mock.patch.object(finished_worktrees, "finish", return_value=worktrees.Kept(landed, "a fixture reason")),
+                  redirect_stdout(io.StringIO()) as output_text):
+                self.assertEqual(sweep.remove_finished_worktree(row), 0)
+        self.assertIn(f"kept {str(landed)!r}: {reason}\n", output_text.getvalue())
+        self.assertTrue(marker.exists())
+        self.assertTrue((landed / ".git").exists())
+
+    def test_a_head_that_changes_inside_finish_keeps_every_part(self) -> None:
+        landed = self.push_landed(built=True)
+        remove = finished_worktrees.remove_checkout
+
+        def switch_first(path: Path, saved: worktree_records.WorktreeRecord, checked: finished_worktrees.CheckedFinish,
+                         *, discard: bool, recheck: finished_worktrees.RemovalRecheck | None) -> worktrees.Kept | None:
+            # The first HEAD check and the read of origin are complete.
+            self.git(path, "switch", "-q", "-c", "other")
+            return remove(path, saved, checked, discard=discard, recheck=recheck)
+
+        with mock.patch.object(finished_worktrees, "remove_checkout", switch_first):
+            printed = self.sweep("remove")
+        self.assertIn(f"kept {str(landed)!r}: HEAD is refs/heads/other; expected refs/heads/landed\n", printed)
+        self.assertEqual(self.parts(), (True, True, True, True), printed)
+        self.assertFalse(sweep.worktree_end_marker(landed).exists())
+
+    def test_the_reservation_release_runs_without_the_move_lock(self) -> None:
+        from scripts.direct import phase_reservation
+
+        landed = self.push_landed()
+        released: list[Path] = []
+
+        def release(checkout: Path, *_arguments: object, **_options: object) -> list[str]:
+            # A second take of a held move lock fails, also in one process.
+            with worktrees.move_lock():
+                released.append(checkout)
+            return []
+
+        with mock.patch.object(phase_reservation, "release_before_removal", release):
+            printed = self.sweep("remove")
+        self.assertEqual(released, [landed], printed)
+        self.assertEqual(self.parts(), (False, False, False, False), printed)
+
     def test_an_unreadable_record_of_a_started_end_gives_a_notice(self) -> None:
         gone = self.workspace / "proof/unit/gone"
         _ = write_worktree_record(self.base / ".local/state/worktrees", gone, self.source, self.output).write_text("{")

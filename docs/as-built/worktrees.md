@@ -118,7 +118,7 @@ In each case, `finish` exits with code 1 and keeps the checkout and its output.
 
 After the checks pass, `finish` takes the checkout publication names and the checkout lock, and releases the reservations.
 Then it takes the move lock and runs `git worktree remove` under all three. It waits for none of these locks while it holds another one.
-If it keeps the checkout or an error stops it, the record names its first branch again.
+If the checkout stays, the record names its first branch again.
 `finished_output.remove_finished_output` removes the build output.
 `finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
 A rerun after a stop continues from the first part that is still present.

@@ -6555,12 +6555,18 @@ def worktree_end_marker(path: Path) -> Path:
 
 
 def registered_worktree(source: Path, path: Path) -> bool:
-    """Tell if the path is a checkout that the repository registers. The rest of a broken removal is not."""
+    """Tell if the path is a checkout that the repository registers. The rest of a broken removal is not.
+
+    A failed read raises OSError, because it does not prove a broken removal.
+    """
     try:
-        return (finished_worktrees.matches_repository(path, git_files.at(source).common_dir)
+        common = git_files.at(path).common_dir
+        return (common == git_files.at(source).common_dir
                 and any(tree.path == path for tree in worktrees.linked_trees(source)))
-    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused):
+    except (git_files.NotACheckout, git_files.MissingReferencedGitDirectory):
         return False
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, worktree_records.Refused) as error:
+        raise OSError(f"cannot tell if Git registers the checkout: {removal_guard.single_line(error)}") from error
 
 
 def unfinished_worktree_ends(plan: removal_guard.RemovalList | removal_guard.ListMode, *,
@@ -6594,12 +6600,16 @@ def unfinished_worktree_ends(plan: removal_guard.RemovalList | removal_guard.Lis
         if isinstance(scope, finished_output.RepositorySweep) and source.resolve() != scope.checkout:
             continue
         if os.path.lexists(path):
-            if registered_worktree(source, path):
+            reason = "Git removed only a part of the checkout; remove the rest by hand"
+            try:
+                registered = registered_worktree(source, path)
+            except OSError as error:
+                registered, reason = False, str(error)
+            if registered:
                 # The end did not remove this checkout. A later removal by hand must not end its branches.
                 if listing:
                     marker.unlink(missing_ok=True)
             else:
-                reason = "Git removed only a part of the checkout; remove the rest by hand"
                 print(f"kept {path}: {reason}")
                 failed(path, reason)
             continue
@@ -6642,11 +6652,14 @@ class WorktreeEndCheck:
         return ""
 
     def under_lock(self) -> staff.StaffSnapshot | str:
-        """Check the open work again, then save the start of the end."""
+        """Check the open work and HEAD again, then save the start of the end."""
         current = staff.authority_snapshot()
         reason = finished_worktrees.open_work_keep_reason(self.row.path, finished_worktrees.open_work(current))
         if reason is not None:
             return reason.value
+        record = worktree_records.read_record(worktree_records.record_file(self.row.path))
+        if change := worktrees.head_branch_change(self.row.path, record.branch):
+            return change
         write_text_atomic(worktree_end_marker(self.row.path), str(self.row.path), new_file_mode=0o600)
         return current
 
@@ -6694,7 +6707,14 @@ def remove_finished_worktree(row: FinishedWorktree, hung: set[Path] | None = Non
     print(f"kept {str(result.path)!r}: {removal_guard.single_line(result.reason)}")
     if hung is not None and isinstance(result, worktrees.OriginTimedOut):
         hung.add(row.source)
-    if not gone and registered_worktree(row.source, row.path):
+    try:
+        registered = not gone and registered_worktree(row.source, row.path)
+    except OSError as error:
+        registered = False
+        print(f"kept {str(row.path)!r}: {error}")
+        notices.record_failure(row.path, finished_output.SweepFailure(
+            finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, str(error)))
+    if registered:
         worktree_end_marker(row.path).unlink(missing_ok=True)
     failed = isinstance(result, finished_worktrees.CheckoutRemovalFailed)
     if (gone or isinstance(result, (worktrees.NotOnMain, worktrees.CleanupTipsUnread))
