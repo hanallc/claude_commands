@@ -487,10 +487,13 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
 | `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run; snapshot, `producer_map.producer_for` and `Duty.KEPT_BRANCHES` find the receiver of a saved commit |
 | `scripts/lint/tmp_sweep.py` | read | snapshot, StaffRow, StaffId; keeps the runs and sessions of staff rows |
+| `scripts/list_copy/full_run.py` | read | local_snapshot, by_id, snapshot, list_keeper_id, StaffId, StaffRow, StaffSnapshot (type), OpenRun; reads the staff file of the sealed copy to find the owners to move, the test roles, the List producer and the name of the producer that gets the Go. Before the box starts, it reads the open runs in the staff file of this machine. |
 | `scripts/list_copy/inside.py` | read | Uses `local_snapshot`, `list_keeper_row`, `active` and `parent_of` to select the List producer and a unit from the copy. |
 | `scripts/list_copy/manifest.py` | read | `with_productions` uses `decode_authority_snapshot` on the copied staff file. It selects each local showrunner with a `LiveDoc`, including paused and exited rows. `production_merge_git` identifies each merge worktree and its branch. |
 | `scripts/list_copy/proof.py` | read | `StaffId` identifies the keeper of the items that the seal proof makes. |
 | `scripts/list_copy/validation.py` | read and write | local_snapshot, record_path, native_id, list_keeper_id, StaffId, StaffRow, ReportsTo; adds the test roles of a validation run to the staff file of the sealed copy only |
+| `scripts/list_copy/validation_flow.py` | write | Uses the `set-hold` command of the staff tool to pause and resume a test unit in the staff file of the sealed copy only. |
+| `scripts/list_copy/validation_work.py` | read | `StaffId` makes the path of the queue order of a test unit. It reads no staff file. |
 | `scripts/maintenance/agent_notes_job.py` | read | snapshot |
 | `scripts/maintenance/folder_size.py` | read | snapshot and active select producers. LiveDoc supplies the recorded path. StaffId identifies the notice recipient. |
 | `scripts/maintenance/herdr_upkeep.py` | read | StaffRefused reports a staff read failure during the scheduled List check. |

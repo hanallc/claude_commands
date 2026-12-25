@@ -156,7 +156,7 @@ class FirstMarkTests(unittest.TestCase):
         folders = {name: self.folder(f"proof/{name}") for name in (
             "unit/recorded", "main", "unit/below", "unit/newer", "unit/unrecorded", "unit/elsewhere",
             "unit/marked", "unit/held", "unit/building", "unit/linked", "unit/linked-below", "unit/checkout",
-            "source/target")}
+            "source/target", f".verify/w-{'0' * 64}")}
         for name, path in folders.items():
             if name not in ("unit/unrecorded", "unit/elsewhere", "unit/below", "unit/linked", "unit/linked-below"):
                 self.record_step(path, self.recorded - DAY)
