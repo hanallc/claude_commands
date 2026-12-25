@@ -386,7 +386,7 @@ The server reads Git once at startup and again after each restart.
   - Its modification time is at or after process start, even before the server records its first stamp.
   - Its size or modification time differs from the recorded stamp.
 
-The navigation shows Accounts, Alerts, AWS, Builds, Disks, Jack panel, Machines, Mockups, Placement disk POC, Review, Studio, and Workflows.
+The navigation shows Accounts, Alerts, AWS, Builds, Disks, Jack panel, Machines, Mockups, Placement disk POC, Studio, and Workflows.
 The desktop has no top bar: each page shows its title once, as its own heading.
 The two POC pages use their own layouts and styles. Each has a title and owner control.
 The other pages use `page_frame.STYLE`.
@@ -695,7 +695,7 @@ Older browser folders still accept answers that a page posts to them.
 The server reads it through `conf.read("console")` at each console request.
 Each entry defines `page.<id>.label`, `.icon`, `.title`, and `.url`, and can define `.items`.
 The configuration has no Changes, Investigations or Questions entries or age limits.
-The console renders every configured entry without a skip rule for Review.
+The console renders every configured entry.
 The URL value has the form `python:<module>:<function>`.
 The function takes no arguments and returns a URL path under the review root.
 The console also accepts a full URL from the configured review origin and converts it to a path.
@@ -771,6 +771,23 @@ An old `?page=for-you` link and the old Studio place `#go-requests` open the sam
 The Needs me chip count adds the rows that stop work now.
 While a stop row shows, Needs me hides the empty result and **Show all items**.
 When neither group shows a row, the empty result returns without a reload.
+
+#### Saved answers that wait
+
+A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
+Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
+The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
+An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
+`waiting_presses.py` joins two sources:
+
+- The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
+- The browser lists the answers in its own save outbox.
+
+The page that has the press shows its usual result. After a reload, and in each other window, the item is a saved answer.
+A press that is only in one browser does not show on a different device before the server has it.
+If the server refuses the answer, the item goes back to its place with its buttons.
+The Needs me chip, the total line and the Studio menu count leave out the saved answers.
+`/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
@@ -868,7 +885,6 @@ The New item command uses `for_you.host` in `console.conf` to find the console p
 A navigation entry shows the Lucide `sparkle` icon when its page holds an item added after the user last opened that page.
 An optional `page.<id>.items` key names the page's items function, in the form `python:<module>:<function>`.
 The function takes a `console.NewsRequest` and returns the keys of the items that wait on the page.
-Review uses `review_page.waiting_items` for Open records.
 Mockups uses `images.waiting_images` for registered images without `feedback_at`.
 The Mockups page and its items function share the same waiting-record filter.
 Temporary change images stay outside the Mockups page and its new mark.
@@ -895,11 +911,9 @@ A page with no record takes its present keys, so the first visit marks nothing.
 Opening a page clears its icon at once.
 An item that leaves a page and comes back after the user opens the page shows as new again.
 An items function that fails writes one line to the server log, and its page shows no icon.
-While Review has no snapshot, for example during the first build after a restart, the answer also holds `"not_read": ["review"]` (List 5924).
-The open tab then keeps the Review icon that it has, until an answer has a result for Review. It asks again at its normal time.
-Such an answer does not change the record of Review, also when Review is the open page.
-If the user opens Review during its first build and leaves it before a complete answer, the icon can show again until the next visit to Review.
-The server saves no icons. A tab that opens or loads again during the build thus shows no Review icon until the build ends and the tab asks again.
+An items function returns `console.PageNotRead.NO_RESULT` while it has no result. The answer then also names that page in `"not_read"` (List 5924).
+The open tab keeps the icon that the page has, until an answer has a result for it. It asks again at its normal time.
+Such an answer does not change the record of the page, also when it is the open page.
 In the open sidebar the icon's center lines up with the status dots of unavailable pages.
 In the collapsed rail the icon sits at the top right of the page icon.
 At phone width the menu button shows the icon while any page holds new items.
@@ -970,15 +984,19 @@ The open row's log scrolls in its own area, like the List log, with the same `li
 A refresh, a detail load, or a save result keeps the log's first visible entry at the same place.
 The question cards show at the top of the open item, above the fields (List 1087).
 
-A Review link with `type=for-you` and no action or rebuild key opens Review with Type All.
-Review keeps the requested state or selects Open if the link gives no state.
-Review removes the unused type from the address.
+A Review link with `type=for-you` and no action or rebuild key opens Studio with the Needs me filter.
 An action or rebuild key in `item`, `jump`, `row`, `key`, `filter-key` or `body` opens Needs me in Studio.
 This rule applies to the query and the fragment, with or without a type.
-A direct link opens the console. A link in the Review frame uses the outer console.
+The link opens the console on Studio.
 The Review snapshot reads the action files to report a Bug for each unreadable file.
 The Review index excludes action records. It keeps saved questions about refused actions.
-If the frame shows an error, the console reloads Review at the requested place.
+
+The console menu has no Review entry.
+A console link that names Review, Changes, Questions or Investigations goes through the old addresses.
+If the old addresses keep the link, the server opens its saved place as a full page.
+A console link with no saved Review place opens Studio.
+A console tab from before the removal still posts `open=review`. The server reads it as no page and sends the new menu version.
+The tab then reloads on Studio. Typed words, an open dialog or a running save delay the reload.
 
 `/console/review.html` accepts Review links, including old notices and evidence.
 The server checks the family route for each selected record.
@@ -999,7 +1017,6 @@ The server translates each key in a linked set to its Studio item key.
 It omits filters that have no Studio equivalent.
 A filter without a type or record opens Studio only when all five families use the List.
 The Review body, filed, index and version reads keep their response formats.
-The Review navigation entry uses the Lucide `inbox` icon.
 Selected-row snapshots retain their signed legacy forms.
 
 `review_items.py` reads the existing question, change, investigation, proposal and efficiency stores.
@@ -1449,10 +1466,8 @@ The first wait is 1 s. Each next wait is twice as long, up to `new_item.max_rese
 The page also sends again at once when the network returns or when the user returns to the page.
 If the server cannot write the item, it keeps the Send and tries again. The window stays closed.
 If the page loses the server or its result, the window opens again with the words. It shows **Sending…** and no error.
-**Close** hides the window, and the page continues to send. The server files one item.
-**Cancel** ends the sends of the page and clears its draft. It does not tell the server.
-If the server already has the Send, it still files the item and sends the message.
-If the user writes the item again after **Cancel** and presses **Send**, there can be two items.
+**Cancel** is off from **Send** until the Send has its answer. During the repeated Sends, **Close** and Escape only hide the window.
+The page continues to send, and the server files one item.
 After a reload, the page sends each stored draft again without the window.
 Only the first Send of a draft offers **Undo**, unless the reply to that Send was lost.
 A refusal of the fields opens the window with its reason, and the user can edit the draft.
@@ -1461,7 +1476,6 @@ When New item opens with a submitted draft, it checks the filing receipt for tha
 The check only reads the receipt.
 If a receipt exists, the dialog clears the submitted draft and opens with empty words.
 If the check cannot confirm filing, the dialog keeps the submitted fields and sends the original request again by itself.
-**Cancel** clears the submitted draft from the browser.
 Review refreshes when Send succeeds and opens the new item if it matches the current filters.
 Review tells you when the current filters hide the new item.
 A save conflict shows its reason and preserves the current filters.
@@ -1918,8 +1932,6 @@ Its log keeps the first visible entry at the same place.
 If the assignee becomes unavailable, Assign keeps the choice and shows “not available”.
 Approve refuses an unavailable assignee.
 Select another option to approve.
-The Review navigation entry marks new Open items.
-Each Review type can set this mark.
 Approved and declined proposals become Done in the shared reader.
 
 Approve and Decline make a proposal or an efficiency Done at once.
@@ -3440,7 +3452,7 @@ In Studio, an item link opens the item dialog and reads a closed item on demand.
 In the Console, an item link inside a Studio Review card replaces that card in the same dialog.
 An open card updates its links and hover titles when the targets change.
 Filed questions use Review's item lookup for their links and card updates.
-On the Review tab, a link selects Studio and keeps the Review card open.
+On the full Review page, a link opens the console on Studio.
 Each Studio dialog shows one card. A new target replaces the current card.
 When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
 This also applies when a Review card replaces the target.
