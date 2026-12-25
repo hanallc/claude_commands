@@ -1025,8 +1025,9 @@ A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
 Before it removes the staff record, the command completes the vault lines of each stopped rename that holds the producer's staff ID. It then removes that rename record.
 - If the present document folder of the producer exists, the full old path changes to this folder. If this folder is the old folder, no line changes.
+- If the staff record still gives the old folder, and the old folder and the new folder in the rename record both exist, no line changes. The command prints one line with both folders and the files that have the old path.
 - If the present folder does not exist, the full old path changes to the new folder in the rename record.
-- If neither folder exists, no line changes. The command prints one line with the files that have the old path.
+- If neither folder exists, no line changes. The command prints the same line.
 - If the rename moves no folder, no line changes.
 - If a search or a write fails, or a file still has the old path, the command fails. It keeps the staff record, the names and the rename record. It prints the retry command with the staff ID.
 

@@ -573,18 +573,21 @@ def _complete_vault_lines(row: staff.StaffRow, path: Path, saved: Mapping[str, o
     if not isinstance(new := saved.get("destination"), str) or new == old:
         return
     folder, destination, present = Path(old), Path(new), _document_folder(row)
-    if os.path.lexists(present):
-        if present == folder:
-            return
+    old_stays = present == folder and os.path.lexists(folder)
+    if old_stays and not os.path.lexists(destination):
+        return
+    if not old_stays and os.path.lexists(present):
         destination = present
-    moved = os.path.lexists(destination)
+    # Both folders can exist: the session made the old one again, or another producer has the new one.
+    moved = not old_stays and os.path.lexists(destination)
     if moved and (lines := rewrite_old_paths(folder, destination)):
         print(f"{destination.name}: {lines} vault lines have the new folder path")
     if remaining := _old_path_files(folder, destination):
         text = f"These vault files still have {_full_path_text(folder)}: {', '.join(map(str, remaining))}"
         if moved:
             raise ValueError(text)
-        print(f"anomaly: {row.name}: the producer has no document folder. {text}", file=sys.stderr)
+        print(f"anomaly: {row.name}: the document folder is not certain. The stopped rename was from {folder} "
+              + f"to {destination}. {text}", file=sys.stderr)
 
 
 def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], previous: str, destination: Path) -> None:

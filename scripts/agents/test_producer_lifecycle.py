@@ -1532,8 +1532,34 @@ class ProducerLifecycleTests(unittest.TestCase):
         _ = (self.root / "documents/new").rename(self.root / "documents/elsewhere")
         with patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"):
             self.assertEqual(command("retire", row.id), (0, "dwight: retired\n",
-                "anomaly: dwight: the producer has no document folder. "
+                "anomaly: dwight: the document folder is not certain. The stopped rename was from "
+                + f"{self.root / 'documents/dwight'} to {self.root / 'documents/new'}. "
                 + f"These vault files still have documents/dwight/: {file}\n"))
+        self.assertFalse(producer_lifecycle.pending_rename("dwight"))
+        self.assertEqual(file.read_text(), "Open ~/documents/dwight/notes.md\n")
+
+    def test_retirement_changes_no_vault_line_if_the_handoff_makes_the_old_folder_again(self) -> None:
+        _ = self.list_producer()
+        row = self.producer("dwight")
+        file = self.vault_file()
+        old, new = self.root / "documents/dwight", self.root / "documents/new"
+        with patch.object(staff, "set_doc", side_effect=OSError("fixture stop")):
+            self.assertIn("fixture stop", command("rename", "dwight", "new")[2])
+        self.assertTrue(new.is_dir())
+        self.assertFalse(old.exists())
+        handoff = old / "handoff.md"
+        with patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send:
+            self.assertEqual(command("retire", "dwight"),
+                             (0, f"dwight: run agents retire again after {handoff} exists.\n", ""))
+        send.assert_called_once()
+        self.assertTrue(producer_lifecycle.pending_rename("dwight"))
+        old.mkdir()
+        _ = handoff.write_text("No work.")
+        with patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"):
+            self.assertEqual(command("retire", "dwight"), (0, "dwight: retired\n",
+                f"anomaly: dwight: the document folder is not certain. The stopped rename was from {old} to {new}. "
+                + f"These vault files still have documents/dwight/: {file}\n"))
+        self.assertIsNone(staff.snapshot().by_id(row.id))
         self.assertFalse(producer_lifecycle.pending_rename("dwight"))
         self.assertEqual(file.read_text(), "Open ~/documents/dwight/notes.md\n")
 
