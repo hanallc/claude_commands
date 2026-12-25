@@ -7,28 +7,28 @@ except FileNotFoundError:
 
 import sys
 
-from scripts.message.session_send import Refusal
+from scripts.message.session_send import SendFault
 
 
-def _refuse(refusal: Refusal, member: str, reason: str) -> None:
-    """Refuse the send, and report the fault. No fault in the notice changes the exit code of a refusal."""
+def _refuse(member: str, reason: str) -> None:
+    """Refuse the send, and report the unknown mailbox owner. No fault in the notice changes the exit code of a refusal."""
     print(f"REFUSED: {reason}", flush=True)
     try:
         # The refusal is already on stdout. A failed import here is a failed notice, and the refusal keeps its exit code.
         from scripts.message import send
 
-        send.queue_refusal_notice(refusal, member, reason, program="session_send.py", outcome="refused")
+        send.queue_refusal_notice(SendFault.UNKNOWN_MAILBOX, member, reason, program="session_send.py", outcome="refused")
     except Exception as error:
         print(f"session_send: no notice about {member}: {error}", file=sys.stderr)
     raise SystemExit(2)
 
 
 def main() -> None:
-    """Refuse the send that the arguments name: the cause, the staff id of the recipient and the reason."""
+    """Refuse the send that the arguments name: the staff id of the recipient and the reason."""
     arguments = sys.argv[1:]
-    if len(arguments) != 3 or arguments[0] not in Refusal:
-        raise SystemExit("usage: refused_send {--refuse-unknown-mailbox|--refuse-missing-program} MEMBER REASON")
-    _refuse(Refusal(arguments[0]), arguments[1], arguments[2])
+    if len(arguments) != 2:
+        raise SystemExit("usage: refused_send MEMBER REASON")
+    _refuse(arguments[0], arguments[1])
 
 
 if __name__ == "__main__":

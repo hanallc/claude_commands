@@ -1379,6 +1379,36 @@ class ProductionResumeTests(StaffTestCase):
         self.assertEqual(output.getvalue(), "selected: active\n")
         self.assertEqual(staff.by_id(director.id), director)
 
+    def test_a_transferred_member_gets_its_continuation_after_the_end_of_the_pause(self) -> None:
+        director = local_unit("selected", fixture_member("showrunner", name="production").id)
+        pause = staff.Paused("2026-11-24T08:31:00-08:00", "director", "review")
+        text = "Continue where you stopped. Resume your existing workers. Do not open new workers."
+        for outcome, code in (("SENT", 0), ("KEPT", 0), ("PENDING", 1)):
+            with self.subTest(outcome=outcome):
+                director = staff.set_mailbox_owner(director, staff.MailboxOwner.CARGO_COURIER)
+                _ = staff.set_hold(str(director.id), pause)
+                _ = staff.begin_resume(director.id, pause)
+
+                def deliver(command: list[str], *, input: str, outcome: str = outcome,
+                            **_options: object) -> subprocess.CompletedProcess[str]:
+                    # The pause ended before the send, and the text is no pause message with a key.
+                    self.assertEqual(staff.by_id(director.id), director)
+                    self.assertEqual((input, "--key" in command), (text, False))
+                    self.assertIn("--urgent", command)
+                    return subprocess.CompletedProcess(command, 0 if outcome != "PENDING" else 5, f"{outcome}: a reason\n", "")
+
+                with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+                      patch.object(quota_state, "no_worker_mode", return_value=False),
+                      patch.dict(os.environ, SHUTDOWN_SEND="send.py"),
+                      patch.object(subprocess, "run", side_effect=deliver) as run,
+                      patch.object(shutdown_record, "remove_started") as remove,
+                      redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(shutdown.main(["resume", director.name]), code, errors.getvalue())
+                run.assert_called_once()
+                remove.assert_called_once_with([str(director.id)])
+                self.assertEqual(output.getvalue(), "" if code else "selected: active\n")
+                self.assertEqual("anomaly: selected: continuation delivery" in errors.getvalue(), bool(code))
+
     def test_production_resume_reads_the_pause_mode_after_the_previous_resume(self) -> None:
         owner = fixture_member("showrunner", name="production")
         units = [local_unit(name, owner.id) for name in ("alpha", "beta")]

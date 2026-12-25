@@ -340,9 +340,8 @@ def _require_notice_reader(member: staff.StaffRow) -> None:
     try:
         _ = send.message_notice_holder(others)
     except staff.StaffRefused as error:
-        raise TransferRefused(member, "after the transfer, no member with a mailbox in send.py can read the notices of failed "
-                              + f"messages. Give the duty {staff.Duty.MESSAGE_OWNER_NOTICES} or {staff.Duty.UNROUTED_ALERTS} "
-                              + "to a member whose mailbox stays with send.py") from error
+        raise TransferRefused(member, "no other member can read the notices of failed messages. Give the duty "
+                              + f"{staff.Duty.MESSAGE_OWNER_NOTICES} or {staff.Duty.UNROUTED_ALERTS} to another member") from error
 
 
 def _require_empty(member: staff.StaffRow) -> None:
