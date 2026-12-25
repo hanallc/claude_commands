@@ -8681,14 +8681,15 @@ done
         """Keep a step off a provider resource that a retained claim still holds.
 
         A cleanup claim whose owner ended lets one step through when the probe finds no process for it.
-        Other steps wait while that step holds an open assignment on the same resource. A claim
-        with a closed refused attempt waits until the claim goes.
+        Other steps wait while that step holds an open assignment on the same resource. The same rule
+        holds for a Mac claim of an attempt that ended as unreachable, for example after a lost link.
+        After each other refusal the steps wait until the claim goes.
         """
         from scripts.mac_test.mac_test import scopes_overlap
 
         if is_box_destination(destination):
             return allowed
-        retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
+        retained = tuple((attempt, report.received_at) for attempt in self.assignments.values()
             for report in (attempt.terminal_report,)
             if isinstance(attempt.state, placement.ClosedAssignment)
             and isinstance(report, placement.TerminalAttemptReport)
@@ -8702,6 +8703,11 @@ done
                            if saved.assignment.episode != episode and isinstance(saved.state, placement.CurrentAssignment)
                            and same_remote_resource(saved.assignment.destination, destination))
 
+        def owner_ended(claim: placement.AdoptedProviderClaim | placement.RetainedCleanupClaim) -> bool:
+            if isinstance(claim, placement.RetainedCleanupClaim):
+                return claim.owner is placement.CleanupOwner.ENDED
+            return destination.provider == "mac" and self._confirmed_local_holder_ended(claim.holder)
+
         def taker_open(claim: placement.ProviderClaimReference) -> bool:
             # The ended step that left the claim is not a taker when the probe shows no start for the claim (L3119).
             # A step of another repository does not take over the claim, so it does not hold the claim (L3119).
@@ -8709,13 +8715,16 @@ done
                        and not (self._left_claim(saved, claim) and self._claim_not_started(evidence, claim))
                        for saved in open_steps)
 
-        if any(scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac")
-                and (isinstance(claim, placement.RetainedCleanupClaim)
-                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open(claim.reference)
-                          or self._observed_claim_process(evidence, claim.reference))
-                     or any(claim.reference == item[0] for item in retained))
-                for claim in (*evidence.cleanup_claims, *evidence.claims)):
-            return placement.TemporaryExclusion("busy")
+        for claim in (*evidence.cleanup_claims, *evidence.claims):
+            if not scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac"):
+                continue
+            refused = tuple(attempt for attempt, _ in retained if attempt.provider == claim.reference)
+            if not refused and not isinstance(claim, placement.RetainedCleanupClaim):
+                continue
+            if (not owner_ended(claim) or taker_open(claim.reference)
+                    or self._observed_claim_process(evidence, claim.reference)
+                    or any(attempt.state != placement.ClosedAssignment("unreachable") for attempt in refused)):
+                return placement.TemporaryExclusion("busy")
         if evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
             return placement.EvidenceNeeded("provider evidence predates the retained claim report")
         return allowed

@@ -123,12 +123,15 @@ Run `admission_client.py placement-status --episode E --attempt A` for one tab-s
 The fields are state, target, owner, session, claim ID, and reason.
 The owner uses `host:pid:start_time`.
 Absent fields use `-`.
-The command returns 0 for current, 1 for closed or unknown, and 2 for an unreachable service.
+The command returns 0 for current, 1 for closed or unknown, and 2 for a check without a placement answer.
+For a service that gives no answer, the state is `unreachable` and each other field is `-`. The Mac cargo gate reads this record as a failed link.
+A refusal of the service, an invalid answer and an unusable memory configuration return 2 without a record.
 A live service that answers slowly makes it wait, as the placement requests do. A missing socket or a refused connection returns 2 at once.
 A service that stays silent until `unreachable_limit_seconds` returns 2 with "build queue unreachable for <time>".
 A query holds no step and no cargo token, so its reason does not say "step stopped; cargo token given back".
 `_query` does not print a refusal. The caller prints the reason once.
 The Mac cargo gate runs this check over ssh. A failed check refuses the call with the status and the last error line of the check.
+When the link of the check fails in a queued Mac step, the step goes back to the queue. See "Cargo gate without an answer" in `mac-test-offload.md`.
 The check grants no permission and records no caller version.
 
 ### cargo-berth on Mac return
@@ -370,6 +373,8 @@ The queue allows one step to take over a kept Mac claim for cleanup.
 A live cleanup holder or an observed Mac process keeps the claim busy.
 Only an open step of the claim's own repository keeps the claim busy (L3119).
 The ended step that left the claim does not, when the probe shows no start for the claim.
+The same rule holds for a Mac claim of an attempt that ended as `unreachable`, for example after a lost link. The queue waits until the holder ends.
+After each other refusal, the steps wait until the claim goes. Examples are a process in the mirror and a takeover that found leftovers.
 A normal step can take the place of a live speculative copy that can give way.
 An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
 When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.

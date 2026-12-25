@@ -275,7 +275,7 @@ if [[ $remote == *'select_leftovers()'* && $remote == *lsof* ]]; then
     exit "$cleanup_status"
 fi
 if [[ $remote == *'lint nextest'* || $remote == *'lint check'* || $remote == *'lint clippy'* || $remote == *'lint build'* ||
-      $remote == *'lint mend-check'* || $remote == *'lint doc'* ]]; then
+      $remote == *'lint mend-check'* || $remote == *'lint mend-fix'* || $remote == *'lint doc'* ]]; then
     exec 3>&2
     if [[ $remote == $'(\n'* && $remote == *$'\n) 2>&1' ]]; then
         exec 2>&1
