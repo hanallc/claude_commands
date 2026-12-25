@@ -27,7 +27,7 @@ from scripts.worktree.worktree_links import project_folder
 LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
 LINUX_CHECKOUT = Path("/home/removal-source")
 MAC_BACKEND = Path("/usr/bin/sandbox-exec")
-CONFIG_ROOT_KEYS = frozenset(("sweep_floor_roots", "sweep_ci_targets", "folder_state_dir", "holds_file"))
+CONFIG_ROOT_KEYS = frozenset(("sweep_floor_roots", "sweep_ci_targets", "holds_file"))
 PRODUCER = "11111111-1111-4111-8111-111111111111"
 SHOWRUNNER = "33333333-3333-4333-8333-333333333333"
 UNIT = "22222222-2222-4222-8222-222222222222"
