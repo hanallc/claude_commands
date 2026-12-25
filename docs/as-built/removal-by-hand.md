@@ -45,10 +45,11 @@ Do all five checks for each path. If one check fails, keep the folder and tell t
 5. **Sweep checks.** For a path under the build root, run `~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py hand-check <path>`.
    The command runs the sweep's checks and removes nothing. Exit 0 lets the path go. Exit 1 prints why the path stays.
    - An output stays while its worktree exists, because the next phase of the unit builds there.
-   - A path stays while a waiting build step builds in it, in a child or in a parent (item 2795).
-     The check reads the waiting steps from the queue's published view, `admission/<view>.json` in the build queue store.
-     It matches each step's folder against the output names that Cargo recorded for that folder.
-     An unreadable view keeps the path.
+     Only the sweep removes the unused output of an open worktree. That rule has its own approval ([Build folders](build-folders.md)).
+   - A path stays while a waiting or running build step builds in it, in a child or in a parent (item 2795).
+     The check reads the steps from the queue's published view, `admission/<view>.json` in the build queue store.
+     It matches the path against the output names recorded for each step's folder, and against the build folder that contains that folder, such as a numbered copy.
+     An absent, unreadable or old view keeps the path. A view is old after its `fresh_until` time.
    - A path stays while a lease, a Cargo lock, a build hold or a live process uses it.
    - A kept target folder also lists the parts that no later build reads (List 2798). The owner confirms each part.
      - Kind 1: `deps/` and `.fingerprint/` of a profile folder, when its newest entry is older than the newest `build/<package>/<hash>/` unit. The newest build then used the new Cargo layout. `examples/` stays, because Cargo still copies example binaries there.

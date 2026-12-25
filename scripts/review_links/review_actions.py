@@ -244,8 +244,9 @@ def linked_change_target(keeper: staff.StaffId, item: list_records.ListItem | li
     replies = item.conversation.replies() if questions and isinstance(item, list_records.ListItem) and item.conversation else {}
     authors = tuple((q.question_id, staff.StaffId(reply.sender)) for q in questions
                     if (reply := replies.get(q.question_id)) is not None and isinstance(reply.sender, str))
+    shown = the_list.shown_questions(item, questions) if isinstance(item, list_records.ListItem) else ()
     return change_page.LinkedChange(keeper, item.id, owner, item.producer, questions,
-                                    tuple(q.question_id for q in questions if q.question_id in unread), authors)
+                                    tuple(q.question_id for q in questions if q.question_id in unread), authors, shown)
 
 
 def read_linked_change_target(address: str, change: review_items.ReviewItem) -> change_page.LinkedChange:
@@ -1162,8 +1163,11 @@ def _submission_reference(saved: review_submissions.SavedSubmission) -> str:
     return f"“{review_submissions.title_for_kind(saved.kind, saved.words)}”"
 
 
-def _summary_title_line(saved: review_submissions.SavedSubmission) -> str:
-    """Ask the producer of the List row that a New item filed for its summary title."""
+def _summary_title_line(saved: review_submissions.SavedSubmission, recipient: staff.StaffId) -> str:
+    """Ask the recipient for the summary title of the filed List row if the recipient writes it.
+
+    The assignee that nate chose writes it if it is a showrunner or a unit. Else the producer writes it.
+    """
     reserved = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
     if not isinstance(reserved, list_destination.ListDestination):
         return ""
@@ -1171,7 +1175,16 @@ def _summary_title_line(saved: review_submissions.SavedSubmission) -> str:
         item = list_records.load(reserved.keeper, f"L{reserved.number}")
     except list_records.ListError:
         return ""  # The filing was skipped: no List row has a title to change.
-    return "\n\n" + the_list.summary_title_request(item.id, item.item_type) if item.producer == saved.owner else ""
+    assignment = saved.details.assignment
+    writer = item.producer
+    if (isinstance(assignment, new_item_dialog.ChosenAssignee) and assignment.id == item.owner
+            and (assignee := staff.by_id(assignment.id)) is not None and the_list.uses_owner_update(assignee)
+            and the_list.nate_filed_with_new_item(item)):
+        writer = assignment.id
+    if writer != recipient:
+        return ""
+    source = review_items.name(writer, staff.snapshot()) if writer == reserved.keeper else ""
+    return "\n\n" + the_list.summary_title_request(item.id, list_records.item_type(item), source=source)
 
 
 def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: review_submissions.ListFilingRoute,
@@ -1475,7 +1488,7 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
             elif (recipient := staff.by_id(saved.owner)) is not None and base_kind(recipient.kind) == "producer":
                 assignment_line = "\nYou assign it."
             # The evidence stays last: the List report delivery rewrites it in place.
-            title_line = _summary_title_line(saved)
+            title_line = _summary_title_line(saved, saved.owner)
             message = (f'New {label} {_submission_reference(saved)}{source}.{assignment_line}\n\n{words or saved.words}{title_line}{evidence}\n\n'
                        + change_page.reply_command(saved.key))
             question = review_submissions.list_question_reply(saved.key)
@@ -1508,7 +1521,8 @@ def save_submission_assignee_copy(saved: review_submissions.SavedSubmission,
     assignment = saved.details.assignment
     if not isinstance(assignment, new_item_dialog.ChosenAssignee) or assignment.id == saved.owner:
         return change_page.NoMessageDelivery()
-    message = f'New {saved.kind.value} {_submission_reference(saved)}. You are the assignee.'
+    message = (f'New {saved.kind.value} {_submission_reference(saved)}. You are the assignee.'
+               + _summary_title_line(saved, assignment.id))
     atomic_file.sync_folder(saved.path.parent)
     author = new_item_dialog.filing_author(new_item_dialog.command_filing(saved.details.notice))
     source = submission_delivery_path(saved, status, saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX)

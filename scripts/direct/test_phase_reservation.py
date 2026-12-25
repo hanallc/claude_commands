@@ -461,7 +461,7 @@ class WorktreeAttributionTests(unittest.TestCase):
         active = "phase reservation: Active, reservation r1\n"
 
         def notice(holders: str) -> str:
-            return (f"phase reservation: Another unit also holds these files. first.txt: held by {holders}. The claim recorded that "
+            return (f"phase reservation: Other work also holds these files. first.txt: held by {holders}. The claim recorded that "
                     + "this work merges after these holders. Continue your work. Decide the order if this is wrong. "
                     + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder.\n")
 
@@ -478,6 +478,39 @@ class WorktreeAttributionTests(unittest.TestCase):
                 code = phase_reservation.main(["claim", "--session-dir", str(self.session), "--phase", "1",
                                                "--repo", str(self.first), *order])
                 self.assertEqual((code, output.getvalue()), expected)
+
+    def test_claim_with_many_holders_gives_a_short_notice(self) -> None:
+        from scripts.berth import holders
+        from scripts.lib import berth_board
+
+        held_by = {"crates/hana/src/tool/geometry.rs": range(20), "docs/hana/hana-organon-design.md": range(15, 24),
+                   "crates/hana/src/tool/mod.rs": range(22, 25), "docs/hana/one.md": range(24, 25)}
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        _ = (directory / phase_reservation.FILES_FILE).write_text("".join(f"{path}\n" for path in held_by))
+        names = [f"01a25692-9bbe-7182-b112-{number:012d}" for number in range(25)]
+        entries: list[berth_board.Reservation] = []
+        for number, name in enumerate(names):
+            scopes = tuple(f"file:{path}" for path, numbers in held_by.items() if number in numbers)
+            entries.append(berth_board.Reservation(
+                name, "main", Path(f"/tmp/worktrees/hana/unit-{number}/home"), f"refs/heads/unit-{number}", scopes, "active",
+                "blocking", merge_extent=berth_board.MergeProtected(scopes)))
+        held = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", phase_reservation.Acquisition(
+            "r1", "c1", phase_reservation.commit_id(self.first, "HEAD")))
+        overlap = (phase_reservation.CheckAnswer("answered", "", None), {"blockers": names})
+        with (contextlib.redirect_stdout(io.StringIO()) as output,
+              mock.patch.object(berth_board, "read_board", return_value=berth_board.Board(tuple(entries))),
+              mock.patch.object(phase_reservation, "_run_claim", side_effect=[overlap, (held, {})])):
+            self.assertEqual(phase_reservation.main(["claim", "--session-dir", str(self.session), "--phase", "1",
+                                                     "--repo", str(self.first)]), 0)
+        notice = output.getvalue().splitlines()[0]
+        self.assertEqual(notice, (
+            "phase reservation: Other work also holds these files: crates/hana/src/tool/geometry.rs (20 holders), "
+            + "docs/hana/hana-organon-design.md (9 holders), crates/hana/src/tool/mod.rs (3 holders), docs/hana/one.md (1 holder). "
+            + "The claim recorded that this work merges after these holders. Continue your work. Decide the order if this is "
+            + "wrong. Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder. "
+            + holders.show_holders([self.first])))
+        self.assertLessEqual(len(notice), holders.notice_limit())
 
     def test_record_active_names_the_order_of_a_default_answer(self) -> None:
         from scripts.lib import berth_board
@@ -4280,9 +4313,10 @@ phase_reservation.enroll(Path(sys.argv[1]), "34h", "board_ready")
                 self.assertEqual((directory / phase_reservation.STATE_FILE).exists(), not refused)
 
     def test_the_write_guard_keeps_the_configured_session_root(self) -> None:
-        with mock.patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir}):
-            for name in (session_folder.ROOT_ENV, "CONF_DIR"):
-                _ = os.environ.pop(name, None)
+        # The child names its live root from the settings of the checkout, so this process reads the same folder.
+        settings = Path(__file__).resolve().parents[2] / "config"
+        with mock.patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir, "CONF_DIR": str(settings)}):
+            _ = os.environ.pop(session_folder.ROOT_ENV, None)
             configured = session_folder.configured_root().resolve()
         with mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(self.root / "private")}):
             child = subprocess.run([sys.executable, "-c", "import os; print(os.environ['DEVTOOLS_TEST_LIVE_SESSIONS'])"],

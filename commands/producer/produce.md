@@ -110,7 +110,8 @@ Use `the_list.py update --id L<n>` to update your items in the List producer's f
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
-A New item message asks for a short, clear summary title. Set it at once with `--title`.
+When a New item message asks for a short, clear summary title, set it at once with `--title`.
+When nate chose a showrunner or a unit as the assignee, that assignee gets the request and writes the title. Do not write it.
 For a Bug or Enhancement, start with "Fix:" and a verb in the imperative, and state the result wanted.
 Give the number now and the number wanted when there is one. Never write a fact sentence.
 For other types, use plain words that state the work to do. A Scheduled item keeps its instruction as the title.
@@ -137,7 +138,7 @@ Keep the permission prompt open for nate to answer.
 Nate can change the top priority item on the Studio page.
 
 Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
-The type is one of Bug, Enhancement, Feature, Investigation, Proposal, Question or Task.
+The type is one of Bug, Enhancement, Feature, Investigation, Proposal, Question or Task. To choose it, see "Type" in `~/.claude/commands/new_item.md`.
 Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
 `park`, `unpark`, `close`, and `reopen` use the List producer's folder.
 Park, unpark, close, or reopen your own item only on nate's word. Quote his words in `--source`.
@@ -212,7 +213,7 @@ The showrunner sends the item number, the repo or worktree path, the branch, the
 File each point that waits for nate under your producer name.
 Use `update_registration.py ask` without `--production` or `--unit`.
 Follow the question form and review in `commands/showrunner/question.md`.
-Your fixed staff ID owns the questions, their count, and the Questions page filter. Answers follow your current session.
+Your fixed staff ID owns the questions and their count. Answers follow your current session.
 If nate answers in your session, close the question in the same turn with `update_registration.py answer --key <question key>`.
 If the question no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 

@@ -32,6 +32,8 @@ Use `/showrunner:units` for production status.
 | `scripts/direct/progress_history.py` | `progress` restarts the unit's instance on every call, refused ones included, and names its next tick in the report's clock line. |
 
 
+| `scripts/production/producer_wakeup.py` | The run of the `producer-wakeup` instance: one fixed message to each producer at a set interval. |
+
 | `scripts/production/production_lifecycle.py` | `wrap` removes the showrunner instance. |
 
 | `scripts/agents/restart.py`, `restart_support.py` | Legacy record-driven restart restores the recorded notifier state. The shared session stop leaves notifier state unchanged. |
@@ -222,6 +224,56 @@ It runs `zsh notifier.sh health <instance>` when the unit has a live session and
 The instance is `unit-<run id>`, or `delegate-<run id>` for a run under the former root.
 Health exit 1 prints `TICKS FAILING (<health line without "failing: ">)`.
 A row without a run produces no health check.
+
+### Producer wakeup
+
+`scripts/production/producer_wakeup.py` sends each current producer one fixed message about its top priority item.
+A run-only instance starts it one time each hour, outside all sessions.
+The first interval starts when the instance is made. A restart or an account move of a producer does not stop it.
+
+- **Order.** Each run reads the producers from the staff record. It sends to the due producers that waited longest.
+  A producer without a saved time goes first. Test producers get no message.
+- **Hold.** A paused or exited producer gets no message. It keeps its saved time and counts as a current producer.
+  A pause of its timers in a conversation with nate is no such hold. The message then waits in the producer's group
+  until `producer_batch_minutes` after the last input of nate.
+- **Settings.** `config/producer_wakeup.conf` holds `repeat_hours`, `tolerance_minutes` and `run_share`. Each run reads them.
+  `repeat_hours` is the time between two messages to one producer.
+  `run_share` is the largest part of the producers that gets a message in one run. The count rounds up.
+- **Send.** `send.py` sends a normal message to `staff:<id>` with the key `producer-wakeup`.
+  The key stops a second message to one producer inside the interval, also in a new session.
+- **Tolerance.** A producer is due `tolerance_minutes` before `repeat_hours` ends, and `--repeat-minutes` has the same value.
+  For 4 hours and 30 minutes of tolerance, this value is 210 minutes.
+  A run can start some seconds early, and a message can arrive `producer_batch_minutes` after its send.
+  If the tolerance is not shorter than `repeat_hours`, the run sends no message to a producer and exits 1.
+- **State.** `~/.local/state/producer-wakeup/accepted-sends.json` holds the time of the last accepted send by staff ID.
+  A lock in the same folder stops two runs at the same time. A run removes the entry of a staff row that is no current producer.
+  A run reports a damaged file, uses no saved time, and exits 1. A saved time in the future is damage.
+  The next send that saves a time replaces the file. Until then, each run reports it and exits 1.
+- **Results.** `sent`, `kept` and `queued` save the time and use one place of the run. `skipped` does neither.
+  `pending` also saves the time and uses a place, because the message can still arrive. The run exits 1.
+  Each other result saves no time and uses no place. The run continues with the next producer and exits 1.
+- **Failure notice.** A run that exits 1 sends one message to the holder of `message-owner-notices`.
+  The message has the time of the run, the reason lines of its output, and the `health` command of the instance.
+  The key has the UTC date, so `send.py` accepts one notice each day.
+  The reason of a later fault of that day is only in `run.log`, until the next run ends.
+  If no staff row holds the duty, the default console owner gets the message, with a line about the missing holder.
+  If the notice fails, the run prints one line on stderr. The exit code, the saved times and the messages to producers do not change.
+  Without a readable staff record, no notice goes out.
+
+This command makes the instance on natedev:
+
+```sh
+zsh ~/.claude/scripts/message/notifier.sh new producer-wakeup --every 60 --timeout 1500 --run "$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/producer_wakeup.py"
+```
+
+The timeout of 1500 seconds permits a send to each of 7 producers at the full time limit of the sender, 193 seconds.
+These sends use 1351 seconds, so a failure notice after them has 149 seconds. If the timeout stops the notice,
+the next failed run of the day sends its own notice.
+This command removes the instance:
+
+```sh
+zsh ~/.claude/scripts/message/notifier.sh remove producer-wakeup
+```
 
 ## Invariants
 

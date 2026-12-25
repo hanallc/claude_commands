@@ -74,7 +74,7 @@ from scripts.message.roster import UnitLabels
 from scripts.lint.build_shape import build_shape
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_service as service
 from scripts.build_queue import admission_wire as status_wire
-from scripts.build_queue import admission_code, approved_moves, queue_snapshot, queue_view, memory_trace, placement
+from scripts.build_queue import admission_code, approved_moves, mac_install_hold, queue_snapshot, queue_view, memory_trace, placement
 from scripts.build_queue import admission_records as records, progress_profile as progress, step_estimator
 from zoneinfo import ZoneInfo
 from scripts.build_queue.queue_fixture import write_memory_config, write_process, write_scope
@@ -4350,13 +4350,13 @@ class LocalHoldPlacementTests(unittest.TestCase):
                         server.host_requests[key] = request
                         evidence = self.read_mac_return(server, key)
                         self.assertEqual(evidence.eligibility,
-                                         placement.TemporaryExclusion(service.MAC_BERTH_INSTALL_PENDING))
+                                         placement.TemporaryExclusion(mac_install_hold.MAC_BERTH_INSTALL_PENDING))
                         self.assertTrue(evidence.probe_answered)
                         server.publish_host_evidence(evidence)
                     result, = server.handle_request(queued)
                     assert isinstance(result, wire.PlacementWait), result
                     self.assertEqual(result.eligibility, (placement.CandidateEligibility(
-                        queue_key.destination, placement.TemporaryExclusion(service.MAC_BERTH_INSTALL_PENDING)),))
+                        queue_key.destination, placement.TemporaryExclusion(mac_install_hold.MAC_BERTH_INSTALL_PENDING)),))
                     installing = server.mac_berth_install
                     assert installing is not None
                 finally:
@@ -4453,7 +4453,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 with mock.patch.object(server, "_start_mac_berth_install") as start_install:
                     evidence = self.read_mac_return(server, on_key)
                 self.assertTrue(evidence.probe_answered)
-                self.assertEqual(evidence.eligibility, placement.TemporaryExclusion(service.MAC_BERTH_INSTALL_PENDING))
+                self.assertEqual(evidence.eligibility, placement.TemporaryExclusion(mac_install_hold.MAC_BERTH_INSTALL_PENDING))
                 start_install.assert_called_once()
                 self.assertEqual(send.call_count, 2)
 
@@ -4628,10 +4628,13 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 alert.assert_called_once()
                 message, = cast(tuple[str], alert.call_args.args)
                 self.assertIn(failure, message)
-                self.assertEqual(alert.call_args.kwargs, {"once_key": f"mac-berth-install-failed:{failure}"})
                 held = server.mac_berth_return
                 assert held is not None
-                self.assertEqual(held.reason, f"{service.MAC_BERTH_INSTALL_FAILED}: {failure}")
+                once_key = f"mac-berth-install-failed:{int(held.since)}:{failure}"
+                self.assertEqual(alert.call_args.kwargs, {"once_key": once_key})
+                self.assertEqual(held.reason, f"{mac_install_hold.MAC_BERTH_INSTALL_FAILED}: {failure}")
+                # The idle Mac watches read this hold and send no message beside its alert.
+                self.assertTrue(mac_install_hold.alerted_install_holds_mac(server.state_dir))
                 cargo_liner = "cargo-liner-2"
                 probe()
                 probe()
@@ -4647,9 +4650,104 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 server._mark_mac_berth_return("unreachable")  # pyright: ignore[reportPrivateUsage]
                 probe()
                 self.assertEqual(install.call_count, 4)
-                # The alert sender keeps one alert for each once_key, so the same failure text alerts once.
+                # The alert sender keeps one alert for each once_key, so the same failure text alerts once in one hold.
+                self.assertEqual({call.kwargs["once_key"] for call in alert.call_args_list}, {once_key})
+
+    def test_each_mac_install_hold_saves_its_own_sent_alert(self) -> None:
+        from scripts.build_queue.admission_test_support import NOW
+        from scripts.mac_test import offload
+
+        failure = "no space left"
+        cargo_liner = 0
+        alert_allowed = False
+        during_install: list[bool] = []
+        connection_lost = False
+
+        with self.mac_backoff_fixture(backoff=False) as fixture:
+            admission = fixture.admission
+            build = admission.server.host_requests[fixture.key]
+
+            def alerted() -> bool:
+                return mac_install_hold.alerted_install_holds_mac(admission.server.state_dir)
+
+            def install(*_arguments: object) -> str:
+                during_install.append(alerted())
+                if connection_lost:
+                    lose_connection()
+                return failure
+
+            def attempt(*, thread_starts: bool = True) -> None:
+                """Run one install attempt with a new cargo-liner commit."""
+                nonlocal cargo_liner
+                cargo_liner += 1
+                server = admission.server
+                server.mac_recovery_retry_at.clear()
+                with mock.patch.object(threading.Thread, "start", autospec=True,
+                                       side_effect=None if thread_starts else RuntimeError("no thread")):
+                    _ = self.read_mac_return(server, fixture.key)
+                if (running := server.mac_berth_install) is not None:
+                    running.thread.run()
+
+            def allowed(_alert: int) -> bool:
+                return alert_allowed
+
+            def inputs(claude_head: str) -> service.MacBerthInputs:
+                return service.MacBerthInputs(f"cargo-liner-{cargo_liner}", claude_head)
+
+            def lose_connection() -> None:
+                admission.server._mark_mac_berth_return("unreachable")  # pyright: ignore[reportPrivateUsage]
+
+            fixture.probe.reply(offload.CommandOutput(0, "free_gib=1000\nhost=fixture-mac\nclaude_head=claude-1\nrc=0\n", ""))
+            with mock.patch.object(switch, "allowed", side_effect=allowed), \
+                    mock.patch.object(service, "_mac_berth_inputs", side_effect=inputs), \
+                    mock.patch.object(offload, "refresh_cargo_berth", side_effect=install), \
+                    mock.patch.object(service.AdmissionAlertSend, "send_build_queue_alert", return_value=False) as alert:
+                lose_connection()
+                attempt(thread_starts=False)
+                self.assertFalse(alerted(), "the install thread did not start")
+                attempt()
+                alert.assert_not_called()
+                self.assertFalse(alerted(), "the alert is off")
+                alert_allowed = True
+                attempt()
+                alert.assert_called_once()
+                self.assertFalse(alerted(), "the send failed")
+                alert.return_value = True
+                attempt()
+                self.assertTrue(alerted())
+
+                # The start time and the sent alert stay through a lost connection, a restart and a refused attempt.
+                during_install.clear()
+                admission.clock.advance(60)
+                lose_connection()
+                self.assertTrue(alerted())
+                admission.restart()
+                admission.server.host_requests[fixture.key] = build
+                attempt()
+                failure = "mac cargo gate refused: fixture placement closed"
+                attempt()
+                self.assertEqual((during_install, alerted()), ([True, True], True))
                 self.assertEqual({call.kwargs["once_key"] for call in alert.call_args_list},
-                                 {f"mac-berth-install-failed:{failure}"})
+                                 {f"mac-berth-install-failed:{int(NOW)}:no space left"})
+
+                failure = ""
+                attempt()
+                self.assertFalse(admission.server.mac_berth_pending_file.exists())
+                alert.reset_mock()
+                lose_connection()
+                self.assertFalse(alerted())
+                # A connection that is lost during an install keeps the hold, and its result sends no alert.
+                connection_lost = True
+                for failure in ("", "no space left"):
+                    attempt()
+                    self.assertTrue(admission.server.mac_berth_pending_file.exists())
+                    self.assertFalse(alerted())
+                alert.assert_not_called()
+                connection_lost = False
+                attempt()
+                self.assertTrue(alerted())
+                self.assertEqual(alert.call_args.kwargs,
+                                 {"once_key": f"mac-berth-install-failed:{int(admission.clock.now())}:no space left"})
 
     def test_mac_install_inputs_pair_the_mac_claude_commit_with_cargo_liner_main(self) -> None:
         def git(repository: Path, *arguments: str) -> str:
@@ -4695,21 +4793,25 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
                 fixture.probe.reply(offload.CommandOutput(0, "free_gib=1000\nhost=fixture-mac\nrc=0\n", ""))
 
+                def saved_reason() -> str:
+                    return mac_install_hold.read_mac_install_hold(server.mac_berth_pending_file).reason
+
                 def finish_install() -> None:
                     with mock.patch.object(threading.Thread, "start", autospec=True) as start:
                         evidence = self.read_mac_return(server, fixture.key)
                         self.assertTrue(evidence.probe_answered)
                         self.assertEqual(evidence.eligibility,
-                                         placement.TemporaryExclusion(service.MAC_BERTH_INSTALL_PENDING))
+                                         placement.TemporaryExclusion(mac_install_hold.MAC_BERTH_INSTALL_PENDING))
                         install_thread = server.mac_berth_install
                         assert install_thread is not None
                         start.assert_called_once_with(install_thread.thread)
-                        self.assertEqual(server.mac_berth_pending_file.read_text().strip(), "pending")
+                        self.assertEqual(saved_reason(), mac_install_hold.MAC_BERTH_INSTALL_PENDING)
                     install_thread.thread.run()
 
                 finish_install()
-                reason = f"{service.MAC_BERTH_INSTALL_FAILED}: {refusal}"
-                self.assertEqual(server.mac_berth_pending_file.read_text().strip(), reason)
+                reason = f"{mac_install_hold.MAC_BERTH_INSTALL_FAILED}: {refusal}"
+                self.assertEqual(saved_reason(), reason)
+                self.assertFalse(mac_install_hold.alerted_install_holds_mac(server.state_dir))
 
                 local = placement_request(fixture.admission)
                 candidate = local_candidate(fixture.admission)

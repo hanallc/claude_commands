@@ -182,8 +182,15 @@ class FirstRunTests(unittest.TestCase):
     def test_a_row_of_an_unknown_reason_has_no_kind(self) -> None:
         line = row("/build/a/target/debug/x", "a new class of row", 1)
         self.assertIsNone(sweep.row_kind(removal_guard.ListedEntry.parse(line)))
-        self.assertIs(sweep.row_kind(removal_guard.ListedEntry.parse(
-            row("/build/a/target", finished_output.FINISHED_REASON, 1))), RemovalKind.BUILD_OUTPUT)
+        for reason, kind in ((finished_output.FINISHED_REASON, RemovalKind.BUILD_OUTPUT),
+                             (finished_output.IDLE_WORKTREE_OUTPUT_REASON, RemovalKind.IDLE_WORKTREE_OUTPUT),
+                             (finished_output.FINISHED_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
+                             (finished_output.IDLE_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
+                             (sweep.BERTH_STAGE_REASON, RemovalKind.CARGO_BERTH_OUTPUT)):
+            with self.subTest(reason=reason), mock.patch.object(sys, "platform", "linux"):
+                self.assertIs(sweep.row_kind(removal_guard.ListedEntry.parse(row("/build/a/target", reason, 1))), kind)
+        # nate approved build-output for its reasons only.
+        self.assertNotIn(finished_output.IDLE_WORKTREE_OUTPUT_REASON, sweep.BUILD_OUTPUT_REASONS)
 
 
 class ApproveTests(unittest.TestCase):
@@ -246,10 +253,12 @@ class ApproveTests(unittest.TestCase):
         self.assertFalse(self.place.folder.exists())
 
     def test_build_output_without_a_proof_record_cannot_be_approved(self) -> None:
-        status, out = self.approve("build-output")
-        self.assertEqual(status, 1)
-        self.assertIn("build-output-removal-proof.json (missing)", out)
-        self.assertFalse(self.place.folder.exists())
+        for kind in ("build-output", "idle-worktree-output", "cargo-berth-output"):
+            with self.subTest(kind=kind):
+                status, out = self.approve(kind)
+                self.assertEqual(status, 1)
+                self.assertIn(f"/{kind}-removal-proof.json (missing)", out)
+                self.assertFalse(self.place.folder.exists())
 
     def test_without_sudo_nothing_is_asked_or_written(self) -> None:
         with mock.patch.object(os, "geteuid", return_value=1000):

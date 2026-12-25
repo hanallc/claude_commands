@@ -6994,6 +6994,40 @@ os._exit(0)
             _ = (path / "output").write_text("x")
         self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
 
+        open_lock, sleep, mark_lock = build_folder_lock.open_lock, time.sleep, build_folder_lock.mark_lock
+        probes: list[int] = []
+
+        def open_probed_stage(path: Path, directory: int, *, create: bool) -> int:
+            descriptor = open_lock(path, directory, create=create)
+            if create and path.name.startswith(".removing-"):
+                probes.append(open_lock(path, directory, create=False))
+                fcntl.flock(probes[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return descriptor
+
+        def end_probe(seconds: float) -> None:
+            while probes:
+                os.close(probes.pop())
+            sleep(seconds)
+
+        with (self.subTest(case="a probe holds the new stage lock"),
+              mock.patch.object(build_folder_lock, "open_lock", open_probed_stage),
+              mock.patch.object(time, "sleep", end_probe)):
+            with folders.tool_folder("fast-track"):
+                pass
+            self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
+        def fill_disk(descriptor: int) -> None:
+            if any(os.path.samestat(os.fstat(descriptor), lock.stat()) for lock in self.root.glob(".removing-*.lock")):
+                raise OSError(errno.ENOSPC, "no space left")
+            mark_lock(descriptor)
+
+        with (self.subTest(case="the disk has no space for the stage mark"),
+              mock.patch.object(build_folder_lock, "mark_lock", fill_disk)):
+            with self.assertRaisesRegex(OSError, "no space left"), folders.tool_folder("fast-track") as path:
+                pass
+            self.assertTrue(path.is_dir())
+            self.assertEqual(list(self.root.glob(".removing-*")), [])
+
     def detached_tool_folder(self, systemd_run: Callable[[list[str]], subprocess.CompletedProcess[str]]) -> Path:
         original = subprocess.run
 

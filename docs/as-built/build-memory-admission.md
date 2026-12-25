@@ -139,8 +139,12 @@ The Mac cargo gate checks the placement for that build.
 It accepts a current placement on `mac` or on another target with `platform.<target>=macos`.
 Only the installer that the service starts can pass the return hold.
 If the install fails, the service saves the failure text and shows it on the Builds page until the next try.
-The next scheduled probe that confirms the Mac answers starts one new install.
-The service applies the same rule after a restart.
+One alert goes to the `build-queue-alerts` duty holder for each failure text in one hold. A new hold alerts again.
+The hold file `admission/mac-berth-pending` keeps the reason, the start time of the hold, and if an alert of this hold was sent.
+The start time and the sent alert stay through new attempts, lost connections and service restarts, until an install ends the hold.
+The next install starts after a new cargo-liner main commit, a new `~/.claude` commit on the Mac, a Mac return or a service restart.
+An install that the queue refused sends no alert, and the next probe that confirms the Mac answers tries it again.
+While a hold with a sent alert stays, the Mac idle watch and the machine watch send no message about an idle Mac.
 When the install succeeds, the service releases the hold on new Mac work.
 natedev admission continues during the hold.
 
@@ -1262,6 +1266,7 @@ The Builds page uses the configured step name, including `test affected` for `te
 `step_promise` gives every admitted step a `LifetimePromise` until it ends.
 The run calculation uses the accepted need before tests start.
 For nextest, an observed test phase can select the frozen test-phase need instead.
+With a current swap-backed reading, a Hana test step that is not proved fresh keeps its accepted need while its counter shows a compile.
 
 Other programs retain `HistoryPeakSizing` and `program_peak_estimate`.
 Cargo estimates separate compile history from no-compile history.
@@ -1287,6 +1292,8 @@ The gate uses its own cap, so Cargo estimates do not use those peaks.
 Five keyed rows exclude the older unkeyed rows for the same repository.
 `scripts/buildlog/repository.py` owns the repository identity rule for the recorder and estimator.
 A Git tree keeps its normalized origin key or its first root commit key.
+A local clone has the folder of its source as origin. It uses the origin key of the source, so both have one history.
+The clone keeps the folder path as its key when the source is bare, is gone, or has no origin.
 A directory without Git uses `manifest-path:<real Cargo.toml path>`.
 The step's `--manifest-path` selects its manifest folder when present.
 Otherwise, the reader selects the nearest `Cargo.toml` in the current folder or its parents.
@@ -1314,6 +1321,7 @@ It then tries indexed peaks and the package's check and build peaks.
 Without a package estimate, filtered nextest uses the highest ranked workspace peak from check, build, or nextest.
 For each step, it uses indexed peaks times `ANON_SHARE` when anonymous peaks are unavailable.
 A full-suite estimate does not cap a filtered compile estimate.
+For Hana, the full-run estimate is a lower limit: see "Full-run need of a Hana test step".
 The workspace estimate has a 1 GiB floor.
 Fresh nextest estimates retain `fresh_test_peak` and its 1 GiB floor.
 Freshness still requires both Cargo output roots to survive.
@@ -1565,6 +1573,9 @@ The service keeps this charge on the reservation, and the history row carries it
 A matching `test:1` progress window with a current swap-backed reading replaces that need with `window peak × stored margin`.
 The test peak so far does not raise it: the window peak covers the tests that remain, the same rule as a check step.
 Without a stored need or observed test window, need remains the full step estimate.
+For a Hana test step that is not proved fresh, no progress window lowers that need while the counter is in a `build:` phase.
+A `test:` counter also proves the test start. The window then lowers the need, also without a stored test-phase need.
+`cargo test` gives no `test:` counter, so such a step keeps the full need until it ends.
 The existing keep-aside formula remains `max(0, need − swap-backed use)`.
 With no matching window, a 12 GiB step with 3 GiB test use and 3 GiB stored need uses 3.6 GiB at margin 1.2.
 That run keeps 0.6 GiB aside instead of 9 GiB.
@@ -2714,6 +2725,7 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   In a temp folder only a tempfile folder and a `lint/invoke.sh` log file (`INVOKE_TEMP_NAME`: `lint_invoke.*.log`, `buildlog.*.log`, `.peak` and `.peak.cgroup`; a killed run leaves them, and natedev /tmp held 1,308 and 1,438 on 2026-10-27) are judged. A tempfile folder (`TEMPFILE_NAME`) is `.tmp` and 6 letters or digits (Rust's tempfile crate), `tmp.` and 8 to 10 letters or digits (mktemp), or `tmp` and 8 lower-case letters, digits or `_` (Python's tempfile), the names test runs leave behind (natedev /tmp held 2,662 Rust ones on 2026-10-26 and the Mac's temp folder 273; the first folder audit that day found 3,917 mktemp and Python ones). In /tmp alone (the wide root; `$TMPDIR` and the Mac's temp folder hold app state, and macOS clears its own) every other empty folder this user owns is judged too, whatever its name, and uses `lint.conf` `folder_remove_after_seconds` with the same process-use check. A folder that holds only folders, however deep, counts as empty (`holds_no_file`; a tree of more than 1,000 folders does not), and its idle time is the newest mtime in the tree (2026-10-27: 155 nix-shell folders of empty `hana-runtime` folders stayed). A `direct/verify.sh` run folder (`VERIFY_TEMP_NAME`: `verify-hold.<pid>.XXXXXX`, with the run's `verify-copy.<pid>.XXXXXX` folders inside it) is judged in every temp folder. Its EXIT trap removes it, but a killed run leaves it (natedev /tmp held 47 hold and 6 copy folders on 2026-10-27). The sweep checks `/proc/<pid>/cmdline` or uses `ps` on the Mac to identify `verify.sh`. The folder stays while the named PID runs `verify.sh` and its process start time is at or before the folder's mtime. Otherwise, the sweep lists it for vetted manual removal at the next run if the other checks pass. An old name with no pid takes the 4-hour rule. A folder there that holds something can hold work, so the folder audit judges it, with a git check first (2026-10-27; until then the sweep took any idle folder, and on 2026-10-26 1,103 month-old ones went by hand, an rm the user had to approve). A folder a system tool owns stays (`SYSTEM_TEMP_NAMES`: `claude`, `.X11-unix` and the other X folders; `SYSTEM_TEMP_PREFIXES`: `systemd-private-`, `tmux-`, `nix-`, `ssh-`, `claude-`, `com.apple.`, `powerlog`), except an empty `nix-` one (`EMPTY_PREFIXES`: nix-shell and nix develop leave theirs, 1,321 in natedev /tmp on 2026-10-27), as do another root and a folder that holds one. The sweep does not judge or log other entries in a temp folder. An entry is one top-level file, folder or link under a root. If an entry is idle for 4 hours (`IDLE_SECONDS`) and passes the other checks, the sweep lists it for vetted manual removal. The sweep checks for a working directory, an open file, or a mapped file in the entry. It scans `/proc` once per run. Where `/proc` is absent, it runs `lsof -n -P -w -F pfn` once. A change is the newer of mtime and ctime, over everything inside the entry, except a folder's ctime in a temp folder or a session or run temp root (systemd-tmpfiles-clean moves it daily). The entry's own times count only for a file, a link or an empty folder. The roots stay. A staff row's `OpenRun` pointer keeps its run folder under `unit/` or `delegate/`. A staff worker also keeps the run when its pane state does not prove that it ended. A worktree in `progress_history_state.json` keeps the run when it belongs to a live or paused session. The shutdown mover records paused sessions. These runs and their temp entries stay when the director process stops. A running director recorded in `director` or the opening `run_started` history event also keeps the run. A kept run also keeps any folder that contains a `detached_runs/*.json` record's `cwd`, or is that working folder, only while that record has status `running`. Finished records do not keep worker folders. Only these records name worker folders; pending files are not read. An empty detached run file is not a record. Each current staff worker whose pane state does not prove it ended keeps its `/tmp/claude/session/<session_id>` parent; old entries inside that parent still take the 4-hour rule. An unreadable non-empty detached run record keeps scratch entries and top-level `/tmp/claude` entries and prints its path. It does not keep old temp entries in session roots. The sweep and manual cleanup check every folder level of idle entries for Git worktrees. The check does not follow links. Uncommitted changes, untracked files, a stash or commits absent from remote and local clone-source refs keep the entry. Git checks use `GIT_OPTIONAL_LOCKS=0`, a 10-second timeout per command, and never fetch. A failed check keeps the entry. The folder audit uses the same git check. The new reasons `a live worker uses it` and `it holds unsaved git work` include kept paths in the log. Unreadable staff, pane, session, shutdown, or ownership records keep the affected runs. The sweep keeps a running session's folder and checks entries of at least `tmp_sweep.session_entry_min_mib` MiB inside its scratchpad and tasks folders. The default is 1,024 MiB. The sweep also keeps entries when it cannot read their session record or the entries themselves. It keeps all entries when neither `/proc` nor `lsof` can show process use. The sweep does not follow links. `modules/linux/pushover-and-tmp.nix` in nixos excludes `/tmp/claude` and `/tmp/claude-*` from systemd-tmpfiles' age cleanup with `x` rules. Its `q /tmp 10d` rule deletes each file in /tmp older than 10 days, and then each empty folder. On 2026-10-26 that rule had removed an idle unit's run folder and its run marker, one file at a time. The sweep checks whole session scratch folders after `tmp_sweep.task_idle_seconds` without a change.
   A live session, any staff row with that current session, worker use or process use keeps the folder.
   A top-level `KEEP`, unsaved Git work or a separate bare repository also keeps it.
+  A path into the folder in an issue, a note or a List record also keeps it: see [build-folders.md](build-folders.md).
   The sweep checks again under the locks and records each removal as `ended session scratch`.
   It only lists idle entries in a live scratchpad. Their rows name the session and show tier B or clone for entries with Git.
   The sweep prints one line per entry and a summary. History: it replaced `remove_session_scratch` (2026-10-21: ended sessions only, 24 h idle) on 2026-10-25. That day /tmp/claude held 122 GiB and /tmp/claude-1000 held 86 GiB, and a one-time cleanup had deleted both `active/` folders. The first dry run used the 1 GiB limit and found 1,891 candidates (20.4 GiB) in about 4 s. The rest stayed because processes used the entries (a 70 GiB target) or because running sessions and unit runs held them.
@@ -3908,6 +3920,7 @@ The window crosses Cargo phase boundaries, including repeated build phases.
 The gate window stops at the end of `suites:1`, even when history contains rerun phases.
 Reruns without a measured window retain the full need. Each step has its own history key.
 Missing counters, profiles, or anonymous readings retain the full need.
+With a current swap-backed reading, a Hana test step that is not proved fresh retains the full need in each `build:` phase, also with a matching profile.
 Each saved record names its peak reading source with `ScopeReading` or `ProcessTreeReading`.
 `ScopeReading` stores the scope directory. `ProcessTreeReading` stores the process ids.
 At each new run peak, the service records the phase, bin, anonymous bytes, and source processes.
@@ -4076,6 +4089,22 @@ An index row without a key must match the legacy checkout name.
 The repository fallback ranks each step separately and uses indexed peaks when that step has no anonymous peaks.
 The workspace fallback uses `FILTERED_FLOOR` when its estimate is below 1 GiB or it has no estimate.
 A full-suite estimate does not cap this compile estimate.
+
+### Full-run need of a Hana test step
+
+A filtered Hana test run can compile the full test build. Its own history does not show this when earlier runs compiled little.
+`can_compile_hana_tests` in `admission_records.py` selects the `nextest`, `test` and `t` steps of the Hana repository that are not proved fresh.
+It reads the repository name of the step through `is_hana`. The memory traces of Hana tests use the same function. No key selects the repository.
+`expected_peak` then gives the larger of two needs: the own estimate and the estimate of a full nextest run.
+A full nextest run compiles all tests, so its estimate is also the limit for `cargo test`, with or without a filter.
+The full-run estimate uses the `nextest` rows with scope `full`, with or without a package. Without history, it is `program_first_peak_gib.cargo`.
+It is a lower limit, not a cap: a larger own estimate stays.
+A release run compares two release needs, and each need gets `release_headroom` at most one time.
+A step proved fresh keeps its own estimate, also when it has no fresh history.
+Other steps and other repositories do not change.
+
+### History of a test step
+
 The recorded package, filters, and scope take priority over values recovered from argv.
 
 A test row in `anon_peaks.jsonl` stores the Cargo build profile of its command in `cargo_profile`.

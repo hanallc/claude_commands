@@ -733,7 +733,7 @@ In loop and verbose, apply it at <PhaseEnd/>'s point. In `single`, use
 Read `~/.claude/commands/unit/add_ons.md` in full and apply it at
 <PhaseEnd/>'s point in loop or verbose; in `single`, use <ExecutionSteps/>
 step 9. The unit director performs the assessment without another agent.
-- After the move, ask about each candidate under “Found work” for either plan format.
+- After the move, handle each candidate under “Found work” for either plan format.
 - Before the move, assess phased plans only. Write `apply` corrections and collect each add-on in `${NEXT_ITEMS_PENDING}`.
   Ask nothing during this assessment. Follow the `Class` and single-line reporting rules on each read.
 </ConsiderNextItems>
