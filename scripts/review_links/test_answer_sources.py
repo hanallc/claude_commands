@@ -891,7 +891,7 @@ class AnswerSourceTests(unittest.TestCase):
         saved = list_records.load(KEEPER.id, item.id)
         self.assertIn("Image:", [question.words for question in saved.questions])
         names = staff_names.StaffNames(MEMBERS)
-        links = list_page.AnswerLinks(KEEPER.id, list_page.ListLinks.loaded(KEEPER.id))
+        links = list_page.AnswerLinks(KEEPER.id, list_page.ListLinks.loaded(KEEPER.id), item.number)
         cards = "".join(card.markup for card in list_page.filed_exchange_cards(saved, START, names, frozenset(), answer_links=links))
         cards += list_page.pending_followup_cards(saved, START, frozenset(), links)
         self.assertIn("Picture not found", cards)

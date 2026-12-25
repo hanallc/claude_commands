@@ -1365,6 +1365,8 @@ function showHiddenActionResults(items){
  };
  // The last action can also have a hidden message. Show each reason once.
  const messages=new Set();
+ // The page computes these reasons at each draw, so an item needs no loaded row and no text stays after the save.
+ for(const {key,message} of options.unsavedReasons?.() ?? []) if(hidden(key)) messages.add(message);
  for(const {key,questionKey,hiddenMessage} of actionNotices.values())
   if(hiddenMessage && hidden(key,questionKey)) messages.add(hiddenMessage);
  if(latestActionFailure && hidden(latestActionFailure.key,latestActionFailure.questionKey))
@@ -1645,14 +1647,16 @@ function writePlace(push=false,top){
  placeHash=location.hash;
  if(parent!==window) parent.postMessage('console-place',location.origin);
 }
-function restorePlace(event){
+function restorePlace(event,{keepOpen=false}={}){
  // A changed fragment sends hashchange after popstate.
  if(event?.type==='popstate' && location.hash!==placeHash) return;
  if(!options.mount) revealKey='';
+ const [openKey]=keepOpen ? opened : [];
  const top=place();
+ if(openKey) openCard(openKey);
  if(retryLinks()) return;
  const newPlace=!history.state?.recordTable;
- apply(Boolean(newPlace && options.stableItemLinks && hasFilterKeys()),{top,normalizeOwner:newPlace});
+ apply(Boolean(newPlace && options.stableItemLinks && hasFilterKeys()),{top,normalizeOwner:newPlace,dismissMissingItem:keepOpen});
  if(options.keepItemOnMissingLink && !history.state?.recordTable && linkedItem && !itemWithKey(linkedItem))
   history.replaceState(placeState(scrollY),'');
  if(Number.isFinite(top)) scrollTo({top,behavior:'instant'});

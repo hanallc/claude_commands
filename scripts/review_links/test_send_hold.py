@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import io
 import json
 import os
@@ -15,7 +16,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -24,10 +25,11 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 from scripts.review_links import (
-    accounts_page, alerts_page, go_ledger, page_frame, pause_actions, review_page, save_log, send_hold, serve, settings_page,
+    accounts_page, alerts_page, go_ledger, page_frame, pause_actions, review_page, save_fault, save_log, send_hold, serve, settings_page,
     studio_page,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.save_fault import SaveFault
 from scripts.review_links.send_hold import HeldResponse, Holds, HoldState, UndoResult
 
 OK = HeldResponse(200, "application/json; charset=utf-8", b'{"saved":true}')
@@ -830,21 +832,72 @@ holds.result("f"*24, wait=10)
                 if seconds:
                     scheduled.set()
 
-        # The second reply waits only for a delivery.
-        outcomes = iter((send_hold.failed("Unavailable"), HeldResponse(202, "application/json", b'{"pending":true}'), OK))
-        holds = RetryTimers(self.folder, lambda path, headers, body: next(outcomes),
+        # The first reply proves no save. After the fourth reply only a delivery waits, so the save stays applied.
+        outcomes = iter((HeldResponse(202, "application/json", b'{"outcome":"pending"}'), replace(send_hold.failed("Unavailable"), fault=SaveFault.DISK_FULL), OSError(errno.EROFS, "Read only"),
+                         HeldResponse(202, "application/json", b'{"pending":true}'), OSError(errno.ENOSPC, "Disk full"), OK))
+
+        def replay(_path: str, _headers: Mapping[str, str], _body: bytes) -> HeldResponse:
+            outcome = next(outcomes)
+            if isinstance(outcome, OSError):
+                raise outcome
+            return outcome
+
+        holds = RetryTimers(self.folder, replay,
                             check=lambda path, headers, body, key: send_hold.NotDone())
         self.addCleanup(holds.stop_if_idle)
         key = holds.hold("/review", {}, b"words", 0)["hold"]
-        for failed in (True, False):
-            with self.subTest(failed=failed):
+        for fault, applied in ((None, False), (SaveFault.DISK_FULL, False), (SaveFault.WRITE_FAILED, False), (None, True),
+                               (SaveFault.DISK_FULL, True)):
+            with self.subTest(fault=fault, applied=applied):
                 self.assertTrue(scheduled.wait(TEST_HANG_GUARD_SECS))
                 scheduled.clear()
                 self.assertIs(holds.result(key, wait=0), HoldState.PENDING)
-                self.assertIs(holds.save_failed(key), failed)
+                self.assertIs(holds.fault(key), fault)
+                self.assertIs(holds.save_applied(key), applied)
                 self.assertTrue(holds.send_now(key))
         self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
-        self.assertIs(holds.save_failed(key), False)
+        self.assertIsNone(holds.fault(key))
+        self.assertFalse(holds.save_applied(key))
+
+    def test_a_direct_save_is_applied_from_its_reply_until_its_delivery_ends(self) -> None:
+        holds = Holds(self.folder, Replays())
+        self.addCleanup(holds.stop_if_idle)
+        for reply, applied in ((OK, True), (HeldResponse(202, "application/json", b'{"pending":true}'), True),
+                               (HeldResponse(202, "application/json", b'{"outcome":"pending"}'), False),
+                               (send_hold.failed("Unavailable"), False), (HeldResponse(409, "application/json", b"{}"), False)):
+            key = send_hold.new_hold_id()
+            with self.subTest(reply=reply), holds.direct("/list", {}, key.encode(), key) as direct:
+                assert isinstance(direct, send_hold.DirectSave)
+                self.assertFalse(holds.save_applied(key))
+                direct.result = reply
+                # The handler sent its reply and still delivers the message.
+                self.assertIs(holds.result(key, wait=0), HoldState.PENDING)
+                self.assertIs(holds.save_applied(key), applied)
+
+    def test_a_failed_save_still_fails_after_a_restart(self) -> None:
+        holds = Holds(self.folder, Replays())
+        self.addCleanup(holds.stop_if_idle)
+        key = holds.hold("/review", {}, b"words", 600)["hold"]
+        self.assertTrue(holds.update_approval(key, {**holds.open_saves()[key], "failed_since": time.time()}))
+        after = Holds(self.folder, Replays())
+        self.addCleanup(after.stop_if_idle)
+        after.recover()
+        self.assertIs(after.fault(key), SaveFault.OTHER)
+
+    def test_each_error_has_one_name(self) -> None:
+        wrapped = send_hold.StoreError("The store is full.")
+        wrapped.__cause__ = OSError(errno.ENOSPC, "Full")
+        for error, name in ((OSError(errno.ENOSPC, "Full"), SaveFault.DISK_FULL), (OSError(errno.EDQUOT, "Quota"), SaveFault.DISK_FULL),
+                            (wrapped, SaveFault.DISK_FULL), (OSError(errno.EACCES, "Denied"), SaveFault.WRITE_FAILED),
+                            (OSError(errno.EROFS, "Read only"), SaveFault.WRITE_FAILED),
+                            (OSError(errno.EIO, "Damaged"), SaveFault.WRITE_FAILED),
+                            (send_hold.StoreError("No receipt."), SaveFault.OTHER), (ValueError("Bad"), SaveFault.OTHER),
+                            (None, SaveFault.OTHER)):
+            with self.subTest(error=error):
+                self.assertIs(save_fault.of(error), name)
+        for text, name in (("disk_full", SaveFault.DISK_FULL), ("a_later_name", SaveFault.OTHER), (None, SaveFault.OTHER)):
+            with self.subTest(text=text):
+                self.assertIs(save_fault.read(text), name)
 
     def test_changed_words_get_a_stable_id_and_confirmation_removes_only_one_result(self) -> None:
         replays = Replays()
