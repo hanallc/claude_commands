@@ -9,8 +9,7 @@ Kind 3 is each incremental crate folder and each build/<package>/<hash> unit who
 sweep cutoff (folders.unused_days). The newest crate folder of each crate name and the newest unit of each package stay.
 A crate name is the crate folder name without its last "-<hash>".
 Cargo does not change a unit that a build uses again, so an old unit can be a part of the last build (List 6129).
-A unit goes only when Cargo must build it again in any case: each of its fingerprint records names a dependency that
-no unit of the profile holds now. A unit with no record stays. A record that the rule cannot read keeps each unit.
+A unit goes only when Cargo must build it again in any case; target_units holds that rule.
 The unused-folder sweep lists each part through the removal guard. With removal.mode=remove it removes
 each listed kind 1 and kind 2 part under the lease and Cargo locks of its output. A kind 3 part goes only with its
 proof record (OLD_UNIT_RULE), under the Cargo locks of its profile.
@@ -18,7 +17,6 @@ proof record (OLD_UNIT_RULE), under the Cargo locks of its profile.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
@@ -26,18 +24,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
-from typing import cast
 
 from scripts.lib import finished_output, removal_guard, removal_proof
+from scripts.lib.target_units import (
+    FINGERPRINT_DIR, NEW_LAYOUT_DIR, UNIT_HASH, dependency_units, fingerprints, folders, must_build_again, new_layout_units,
+    old_members, older_than, package_units, present_hashes, profile_folders,
+)
 
 OLD_LAYOUT_DIRS = ("deps", ".fingerprint")
-NEW_LAYOUT_DIR = "build"
-UNIT_HASH = re.compile(r"[0-9a-f]{16}")
-FINGERPRINT_DIR = "fingerprint"
 SESSION_PREFIX = "s-"
 WORKING_SESSION_SUFFIX = "-working"
-PROFILE_DEPTH = 2
 
 
 class Kind(Enum):
@@ -79,14 +75,6 @@ class Judgment:
         self.waiting = newest if self.waiting is None else min(self.waiting, newest)
 
 
-@dataclass(frozen=True)
-class Fingerprint:
-    """One Cargo fingerprint record of a unit: its own hash and the hash of each dependency that it was built with."""
-
-    own: str
-    dependencies: frozenset[str]
-
-
 def leftovers(target: Path, cutoff: float) -> tuple[Leftover, ...] | str:
     """Give the parts of one target folder that no later build reads, or the reason that it gives none.
 
@@ -107,7 +95,7 @@ def judge(target: Path, cutoff: float) -> Judgment | str:
         judgment.parts.extend(unused)
         # A kind 3 crate folder goes whole, so its sessions get no row of their own.
         gone = {part.path for part in unused}
-        for crate in _folders(profile / finished_output.INCREMENTAL_DIR):
+        for crate in folders(profile / finished_output.INCREMENTAL_DIR):
             if crate not in gone:
                 judgment.parts.extend(older_sessions(crate, judgment))
     return judgment
@@ -220,16 +208,6 @@ def locked_leftover(path: Path, cutoff: float, found: removal_guard.Survey | Non
     return next((part for part in parts if part.path == path), "the newest build still reads this part")
 
 
-def profile_folders(target: Path) -> Iterator[Path]:
-    """Yield each folder that holds a Cargo lock, to the profile depth under target."""
-    level = [target]
-    for _ in range(PROFILE_DEPTH):
-        level = [child for folder in level for child in _folders(folder)]
-        for folder in level:
-            if any(_is_file(folder / name) for name in finished_output.LOCK_NAMES):
-                yield folder
-
-
 def busy_lock(profile: Path) -> str:
     """Give the busy Cargo lock of a profile folder, or an empty string."""
     locks = finished_output.lock_trees([str(profile)])
@@ -256,19 +234,13 @@ def old_layout(profile: Path, judgment: Judgment) -> tuple[Leftover, ...]:
     return tuple(Leftover(path, Kind.OLD_LAYOUT, found.size, found) for path, found in parts)
 
 
-def new_layout_units(profile: Path) -> Iterator[Path]:
-    """Yield each build/<package>/<hash> unit folder of a profile folder."""
-    for package in _folders(profile / NEW_LAYOUT_DIR):
-        yield from (unit for unit in _folders(package) if UNIT_HASH.fullmatch(unit.name))
-
-
 def older_sessions(crate: Path, judgment: Judgment, *, measured: bool = True) -> tuple[Leftover, ...]:
     """Give the finished sessions of a crate folder that are older than its newest finished session.
 
     With measured=False, no session is walked and each size is 0.
     """
     try:
-        finished = sorted(((folder.lstat().st_mtime_ns, folder) for folder in _folders(crate)
+        finished = sorted(((folder.lstat().st_mtime_ns, folder) for folder in folders(crate)
                            if folder.name.startswith(SESSION_PREFIX) and not folder.name.endswith(WORKING_SESSION_SUFFIX)))
     except OSError:
         # A session that goes during the read keeps each session.
@@ -303,84 +275,29 @@ def old_units(profile: Path, cutoff: float, judgment: Judgment) -> tuple[Leftove
     The newest of each name stays.
     """
     groups: dict[str, list[Path]] = {}
-    for crate in _folders(profile / finished_output.INCREMENTAL_DIR):
+    for crate in folders(profile / finished_output.INCREMENTAL_DIR):
         if name := crate_name(crate):
             groups.setdefault(name, []).append(crate)
     found = [part for members in groups.values() for part in unused_members(members, cutoff, judgment)]
-    units = [part for package in _folders(profile / NEW_LAYOUT_DIR) for part in unused_members(
-        [unit for unit in _folders(package) if UNIT_HASH.fullmatch(unit.name)], cutoff, judgment)]
+    units = [part for package in folders(profile / NEW_LAYOUT_DIR)
+             for part in unused_members(package_units(package), cutoff, judgment)]
     if units:
         try:
             present = present_hashes(profile)
-            found.extend(part for part in units if must_build_again(part.path, present))
+            found.extend(part for part in units if must_build_again(fingerprints(part.path), present))
         except (OSError, ValueError):
             # A record that changes during the read, or that the rule cannot read, keeps each unit.
             judgment.complete = False
     return tuple(found)
 
 
-def fingerprints(unit: Path) -> tuple[Fingerprint, ...]:
-    """Give the Cargo fingerprint records of a unit folder. A record in another form raises ValueError."""
-    folder = unit / FINGERPRINT_DIR
-    try:
-        names = os.listdir(folder)
-    except FileNotFoundError:
-        return ()
-    found: list[Fingerprint] = []
-    for name in sorted(name for name in names if name.endswith(".json")):
-        record = cast(object, json.loads((folder / name).read_bytes()))
-        dependencies = cast(dict[str, object], record).get("deps") if isinstance(record, dict) else None
-        if not isinstance(dependencies, list):
-            raise ValueError(f"no dependency list in {folder / name}")
-        hashes: set[str] = set()
-        for dependency in cast(list[object], dependencies):
-            fields = cast(list[object], dependency) if isinstance(dependency, list) else []
-            # A dependency is [package, crate name, public, hash].
-            if len(fields) != 4 or type(value := fields[3]) is not int:
-                raise ValueError(f"unknown dependency form in {folder / name}")
-            # Cargo writes the hash of a record as the hexadecimal digits of its little-endian bytes.
-            try:
-                hashes.add(value.to_bytes(8, "little").hex())
-            except OverflowError as error:
-                raise ValueError(f"unknown dependency hash in {folder / name}") from error
-        try:
-            own = (folder / name.removesuffix(".json")).read_text(encoding="ascii")
-        except FileNotFoundError:
-            own = ""
-        # Cargo empties this file while it builds the unit, so an empty one is no part that a build can use.
-        if own and not UNIT_HASH.fullmatch(own):
-            raise ValueError(f"unknown hash form in {folder / name}")
-        found.append(Fingerprint(own, frozenset(hashes)))
-    return tuple(found)
-
-
-def dependency_units(profile: Path) -> Iterator[Path]:
-    """Yield each unit that a build in a profile folder can use.
-
-    A build with --target writes <target>/<triple>/<profile>, and its host units are in <target>/<profile>.
-    """
-    for folder in (profile, profile.parent.parent / profile.name):
-        yield from new_layout_units(folder)
-
-
-def present_hashes(profile: Path) -> frozenset[str]:
-    """Give the fingerprint hash of each unit that a build in a profile folder can use."""
-    return frozenset(record.own for unit in dependency_units(profile) for record in fingerprints(unit) if record.own)
-
-
-def must_build_again(unit: Path, present: frozenset[str]) -> bool:
-    """Tell whether each fingerprint record of a unit names a dependency that is gone. A unit with no record stays."""
-    records = fingerprints(unit)
-    return bool(records) and all(record.dependencies - present for record in records)
-
-
 def same_name(path: Path) -> list[Path]:
     """Give the other kind 3 folders that share the crate name or the package of a kind 3 path."""
     if path.parent.name == finished_output.INCREMENTAL_DIR:
         name = crate_name(path)
-        siblings = [crate for crate in _folders(path.parent) if crate_name(crate) == name]
+        siblings = [crate for crate in folders(path.parent) if crate_name(crate) == name]
     else:
-        siblings = [unit for unit in _folders(path.parent) if UNIT_HASH.fullmatch(unit.name)]
+        siblings = package_units(path.parent)
     return [sibling for sibling in siblings if sibling != path]
 
 
@@ -389,18 +306,17 @@ def unused_members(members: list[Path], cutoff: float, judgment: Judgment) -> tu
     if len(members) < 2:
         return ()
     try:
-        measured = [(path, _survey(path)) for path in members]
+        measured = {path: _survey(path) for path in members}
     except OSError:
         # A member that changes during the walk keeps the whole group.
         judgment.complete = False
         return ()
-    old = int(cutoff * 1_000_000_000)
-    newest = max(found.newest for _, found in measured)
-    for _, found in measured:
-        if old <= found.newest < newest:
-            judgment.wait_for(found.newest)
-    limit = min(old, newest)
-    return tuple(Leftover(path, Kind.OLD_UNIT, found.size, found) for path, found in measured if found.newest < limit)
+    changed = {path: found.newest for path, found in measured.items()}
+    last = max(changed.values())
+    for newest in changed.values():
+        if newest < last and not older_than(newest, cutoff):
+            judgment.wait_for(newest)
+    return tuple(Leftover(path, Kind.OLD_UNIT, measured[path].size, measured[path]) for path in old_members(changed, cutoff))
 
 
 def unused_member(path: Path, cutoff: float, found: removal_guard.Survey | None = None) -> Leftover | str:
@@ -410,15 +326,16 @@ def unused_member(path: Path, cutoff: float, found: removal_guard.Survey | None 
     """
     try:
         walked = found if found is not None else _survey(path)
-        if walked.newest >= int(cutoff * 1_000_000_000):
+        if not older_than(walked.newest, cutoff):
             return "a build used this part within folders.unused_days"
         # The sibling with the newest folder mtime is most often the newest one, so it is read first.
         for sibling in sorted(same_name(path), key=lambda folder: folder.lstat().st_mtime_ns, reverse=True):
             if _sibling_newest(sibling) > walked.newest:
                 # The records are read again here: a build can restore a dependency after the list.
-                if (path.parent.parent.name == NEW_LAYOUT_DIR
-                        and not must_build_again(path, present_hashes(part_profile(path)))):
-                    return "a kept build can still use this part"
+                if path.parent.parent.name == NEW_LAYOUT_DIR:
+                    present = present_hashes(part_profile(path))
+                    if not must_build_again(fingerprints(path), present):
+                        return "a kept build can still use this part"
                 return Leftover(path, Kind.OLD_UNIT, walked.size, walked)
     except OSError as error:
         return f"cannot read the part or a sibling: {error.strerror or error}"
@@ -449,14 +366,6 @@ def _sibling_newest(sibling: Path) -> int:
         if (info.st_dev, info.st_ino) == (known.root[0], known.root[1]):
             return known.newest
     return _survey(sibling).newest
-
-
-def _folders(path: Path) -> list[Path]:
-    try:
-        with os.scandir(path) as entries:
-            return sorted(Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False))
-    except OSError:
-        return []
 
 
 def _present_folders(path: Path) -> list[Path]:
@@ -496,13 +405,6 @@ def _add_tree(times: list[object], path: Path) -> None:
 
 def _raise(error: OSError) -> None:
     raise error
-
-
-def _is_file(path: Path) -> bool:
-    try:
-        return path.is_file()
-    except OSError:
-        return False
 
 
 def _newest_entry(folder: Path) -> int:

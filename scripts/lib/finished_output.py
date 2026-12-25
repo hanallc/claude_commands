@@ -43,6 +43,7 @@ from scripts.lib.output_sweep_request import (
 )
 from scripts.lib.process_start import ProcessStart, proc_table_start
 from scripts.lib.sizes import gib
+from scripts.lib.target_units import LOCK_NAMES as LOCK_NAMES
 from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.worktree import worktree_records
 
@@ -65,7 +66,6 @@ MAC_BUILD_PS_TIMEOUT = 10
 MAC_TARGET_ARGUMENT = re.compile(r"(?:^|\s)--target-dir(?:=|\s+)(\S+)")
 DOC_DIR = "doc"
 DOC_LOCK_NAME = ".lock"
-LOCK_NAMES = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
 HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 INCREMENTAL_DIR = "incremental"
 DAY_SECONDS = 86_400
