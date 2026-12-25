@@ -37,7 +37,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.question_test_support import legacy_question_store
 from scripts.review_links.test_page_question import question_outcome
-from scripts.production import (change_review, delivery_state, investigation, list_exchange, list_settings, record_store,
+from scripts.production import (change_review, delivery_state, investigation, item_changes, list_exchange, list_settings, record_store,
                                 repeat_rule, staff, the_list, update_registration, workflow)
 from scripts.review_links import list_question_delivery
 from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
@@ -1768,6 +1768,13 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         self.assertNotIn("exceptionDetails", result, result)
         value = cast(dict[str, object], result["result"])
         self.assertEqual(value.get("value"), [])
+
+    @staticmethod
+    def clear_list_memory() -> None:
+        """Clear the List items, the rows and the changes that the process keeps, as a restart does."""
+        for module, name in ((the_list, "_after_indexes"), (the_list, "_decoded_projections"), (list_records, "_kept_items"),
+                             (list_records, "_decoded_items"), (item_changes, "_kept_changes")):
+            cast(dict[object, object], getattr(module, name)).clear()
 
     def linked_change_records(self, item: list_records.ListItem | None = None) -> tuple[
             list_records.ListItem, change_page.ReviewPage, change_page.DeliveryStatus]:

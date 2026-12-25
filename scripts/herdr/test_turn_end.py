@@ -46,6 +46,27 @@ REAL_SEND_ROUTE = send._send  # pyright: ignore[reportPrivateUsage]
 
 
 class NativeHookEntryTests(unittest.TestCase):
+    def test_program_starts_and_refuses_a_bad_payload(self) -> None:
+        """A failed import prints a traceback in place of the last message, also an import inside the Stop handler."""
+        scripts = Path(turn_end.__file__).resolve().parents[1]
+        with TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            job = home / "missing-job"
+            environment = {"HOME": str(home), "PATH": os.environ["PATH"], "CLAUDE_PYTHON": sys.executable,
+                           "STAFF_FILE": str(home / "staff.json"), "XDG_STATE_HOME": str(home / "state"),
+                           "PYTHONDONTWRITEBYTECODE": "1", "DOCUMENT_JOB": str(job)}
+            for options, payload, message in (
+                ([], "not JSON", "Expecting value: line 1 column 1 (char 0)"),
+                (["--handle-hook"], json.dumps({"hook_event_name": "Stop"}),
+                 f"[Errno 2] No such file or directory: '{job / 'document-job.lock'}'"),
+            ):
+                with self.subTest(options=options):
+                    result = subprocess.run([str(scripts / "lib/py"), str(scripts / "herdr/turn_end.py"), *options], cwd=home,
+                                            env=environment, input=payload, capture_output=True, text=True,
+                                            timeout=TEST_HANG_GUARD_SECS, check=False)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr.splitlines()[-1:]),
+                                     (1, "", [f"turn_end: {message}"]))
+
     def test_native_entry_starts_a_separate_handler_without_calling_handle(self) -> None:
         real_popen = subprocess.Popen
         for family, size in (("codex", 1), ("claude", 1), ("codex", 5_000)):
@@ -3714,7 +3735,8 @@ class TurnEndTests(unittest.TestCase):
                 closed = self.case.fixture.world.closed.copy()
                 self.case.agent.finish_after = 1
                 self.case.agent.notice_failures = int(recovery == "failed notice")
-                with redirect_stderr(io.StringIO()) as errors:
+                with (patch("scripts.agents.stop_resume.release_source", side_effect=self.case.fixture.release_source),
+                      redirect_stderr(io.StringIO()) as errors):
                     result = worker.dispatch(self.case.fixture.parent.id, staff.WorkerName.parse(name), role, self.case.prompt,
                         session_dir=next_run, slot=name, phase="8", kind=role, launcher_command=["next-assign"],
                         reply=next_run / "reply.md", completion_actions=actions)
@@ -3738,9 +3760,19 @@ class TurnEndTests(unittest.TestCase):
                 if recovery == "managed review":
                     self.assertIsNotNone(staff.by_id(row.id))
                     self.assertEqual(errors.getvalue(), "")
-                self.assertIn(pane, self.case.fixture.world.locations)
-                self.assertEqual(self.case.fixture.world.closed, closed)
-                self.assertEqual(worker_panes.worker_run(row), next_run)
+                current = self.case.agent.row(self.case.agent.submitted[-1][0])
+                self.assertEqual(current.id, row.id)
+                self.assertEqual(worker_panes.worker_run(current), next_run)
+                if recovery == "managed review":
+                    # A document reviewer keeps its conversation for the next run.
+                    self.assertIn(pane, self.case.fixture.world.locations)
+                    self.assertEqual(self.case.fixture.world.closed, closed)
+                    self.assertEqual(current.current_session, row.current_session)
+                else:
+                    # Another run is new work, so the old pane closes and the worker has a new session.
+                    self.assertNotIn(pane, self.case.fixture.world.locations)
+                    self.assertEqual(self.case.fixture.world.closed, [*closed, (pane, "terminal-" + pane)])
+                    self.assertNotEqual(current.current_session, row.current_session)
 
     def test_restored_stage_one_done_submits_stage_two(self) -> None:
         name = "review"

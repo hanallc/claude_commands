@@ -92,7 +92,7 @@ class AvailabilityRowTests(unittest.TestCase):
         self.assertEqual(targets.kept_claim_text(replace(kept, since=SINCE), "", UTC),
                          "kept for cleanup: cargo-liner doc workspace since 13:50 UTC")
         # The date form uses the zone it compares in, not the user zone setting.
-        self.assertEqual(targets.kept_since_text(kept.since, ZoneInfo("America/Los_Angeles")), "Nov 12, 2026, 05:50 PST")
+        self.assertEqual(targets.since_text(kept.since, ZoneInfo("America/Los_Angeles")), "Nov 12, 2026, 05:50 PST")
 
     def test_mac_block_and_two_natedev_holds_name_owner_reason_and_times(self) -> None:
         snapshots = (snapshot(MAC, MAC_BLOCK), snapshot(NATEDEV, *NATEDEV_HOLDS))

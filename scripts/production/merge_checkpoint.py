@@ -609,6 +609,31 @@ def require_merge_branch(production: ProductionDocument) -> None:
                       + f"expected {production.merge_branch}")
 
 
+def record_gate_checkout(checkout: Path, source: Path, layout: worktree_records.RecordedWorktreeOutput, base: str) -> None:
+    """Write the worktree record of the gate checkout when it has none. A problem here prints a line and stops no merge.
+
+    HEAD is detached, so the record names no branch. It names no merge branch, so no merge ends the checkout.
+    """
+    def kept(reason: object) -> None:
+        checkpoint_gate.report("gate checkout", "kept", " ".join(f"worktree record: {reason}".split()))
+
+    try:
+        record = replace(worktrees.new_record(checkout, "", worktree_records.main_checkout(source), base, layout.unit, ""),
+                         layout=layout)
+        try:
+            saved = worktree_records.checkout_record(checkout)
+        except ValueError as error:
+            # The target link cannot be made while the record is unreadable.
+            kept(f"{error}; the gate writes it again")
+            saved = None
+        if saved is None:
+            worktrees.write_record(record)
+        elif replace(saved, base=record.base, made_at=record.made_at) != record:
+            kept(f"{worktree_records.record_file(checkout)} does not match {checkout}; the gate does not change it")
+    except (OSError, worktree_records.Refused) as error:
+        kept(error)
+
+
 def open_gate_checkout(production: Production, record: staff.StaffSnapshot | None = None) -> GateProduction:
     """Open the retained gate without replacing a possible green tip."""
     require_merge_branch(production)
@@ -677,10 +702,11 @@ def open_gate_checkout(production: Production, record: staff.StaffSnapshot | Non
         _ = good(git(source, "worktree", "unlock", str(checkout)), "gate checkout")
     if reason:
         intent.unlink()
-    output = build_folders.output_path(build_folders.repo_word(source), owner_name, "gate")
+    layout = worktrees.output_record(build_folders.repo_word(source), owner_name, "gate")
+    record_gate_checkout(checkout, source, layout, start_tip)
     return GateProduction(production.doc, production.name, production.merge_branch, checkout,
                           production.log, production.zone, production.owner, production, start_tip, merge_unit is not None,
-                          output,
+                          layout.output,
                           enrolled_main=production.enrolled_main)
 
 

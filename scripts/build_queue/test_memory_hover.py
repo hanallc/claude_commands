@@ -1437,7 +1437,8 @@ const runningHeadings = bounds(document.querySelector('.walk-table thead'));
 const title = tip.querySelector('dt.title');
 const range = document.createRange();
 range.selectNodeContents(title);
-const lines = new Set([...range.getClientRects()].map(box => box.top));
+// The line clamp keeps the hidden lines in the range. Measure only the lines in the title box.
+const lines = [...range.getClientRects()].filter(box => box.bottom <= bounds(title).bottom);
 const heading = document.querySelector('.queue-title');
 const bar = heading.parentElement.querySelector('.roomb');
 const titleStatus = bounds(tip.querySelector('dd.title'));
@@ -1451,7 +1452,7 @@ const measured = {
   rowOverlap:overlaps(card, bounds(row)) || overlaps(card, bounds(neighbor)),
   columnHeadingOverlap:overlaps(card, runningHeadings),
   highlightOffset:Math.round(bounds(band).top - bounds(highlighted).top),
-  titleLines:lines.size, titleStatusOverlap:overlaps(range.getBoundingClientRect(), titleStatus),
+  titleLines:new Set(lines.map(box => box.top)).size, titleStatusOverlap:lines.some(box => overlaps(box, titleStatus)),
   headingOverlap:[...heading.children].some(text => overlaps(bounds(text), bounds(bar))),
   sameBand:getComputedStyle(heading.parentElement, '::before').backgroundColor
     === getComputedStyle(document.querySelector('.walk-head')).backgroundColor,
@@ -2152,13 +2153,14 @@ document.querySelector('#result').textContent = JSON.stringify([
                 self.assertEqual(hover[1], "\n".join(lines))
         for row, expected in (({"between_steps": True, "used": 1, "reserved": 2}, "between steps"),
                               ({"used": {"kind": "RunUseUnavailable", "reason": "private memory.stat is missing"}, "reserved": 2}, "running"),
+                              ({"between_steps": True, "used": 1, "reserved": 2, "started_at": 0}, "between steps"),
                               ({"used": 1, "reserved": 0, "started_at": 100}, "running 5m")):
             with self.subTest(row=row):
                 run_data = {"read_at": 400, "walk": [{
                     "name": "gate", "unit": "fixture", "queued": True, "keep_text": "", "counted": 1,
                     "need": 4.0, "need_part": False, **row}]}
                 hover = cast(list[str], self.page_expression("tipText('row:fixture-run-0', data)", run_data))
-                self.assertIn(expected, hover[0])
+                self.assertTrue(hover[0].endswith(f"  {expected}"), hover[0])
                 if "used" in row and isinstance(row["used"], dict):
                     # List 913: no unavailable words, in the title or in the lines.
                     self.assertEqual(hover[1], "Tokens  —")
@@ -2438,6 +2440,46 @@ document.querySelector('#result').textContent = JSON.stringify({
         self.assertEqual(result.returncode, 0, result.stderr)
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
         self.assertEqual(json.loads(output), {"wait": text, "memory": "no memory reading", "overlap": False, "fits": True})
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the hover width check.")
+    def test_a_long_title_ends_in_an_ellipsis_and_cuts_no_value(self) -> None:
+        fixture = test_memory_feed.MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        expression = """(() => {
+  const reading = __READING__;
+  const run = {key:'long-title', name:'long title', unit:'cargo-liner-style',
+    showrunner:'cargo-liner', caller:'cargo-liner-style', detail:'step 5 of 5', about:'Holds memory between build steps',
+    title:__TITLE__, between_steps:true, started_at:0, queued:true, keep_text:'',
+    used:0, reserved:4.5, counted:4.5, run_folder:{kind:'RunFolderNotReported'}};
+  render({...reading, walk:[run], waiters:[], held_places:[]});
+  showTip('row:long-title', innerWidth / 2, 420);
+  const card = document.querySelector('#tip > .tip'), box = card.getBoundingClientRect();
+  const edge = box.right - parseFloat(getComputedStyle(card).paddingRight);
+  const title = card.querySelector('dt.title'), style = getComputedStyle(title);
+  return {width:box.width, inside:box.left >= 0 && box.right <= innerWidth, status:card.querySelector('dd.title').textContent,
+    cut:[...card.querySelectorAll('dd')].filter(cell => cell.getBoundingClientRect().right > edge + 1
+      || cell.scrollWidth > cell.clientWidth + 1).map(cell => cell.textContent),
+    oneLine:title.clientHeight < 2 * parseFloat(style.lineHeight), shortened:title.scrollHeight > title.clientHeight};
+})()""".replace("__READING__", memory_feed.page_json(fixture.guest_gate_page()))
+        browser = shared_chrome(self)
+        with tempfile.TemporaryDirectory(prefix="long-title-") as folder:
+            page = Path(folder) / PAGE_NAME
+            _ = page.write_text(memory_feed.page_document(0), encoding="utf-8")
+            for width, title in ((width, title) for width in (1440, 390) for title in (
+                    {"unit": "cargo-liner-style", "step": "nextest cargo-mend"},
+                    {"unit": "", "step": "one_unbroken_test_name_that_is_wider_than_the_tooltip"})):
+                with self.subTest(width=width, title=title):
+                    _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                        {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
+                    browser.navigate(page.as_uri())
+                    reply = browser.command("Runtime.evaluate", {"expression": expression.replace("__TITLE__", json.dumps(title)),
+                                                                 "returnByValue": True}, browser.session)
+                    self.assertNotIn("exceptionDetails", reply, reply)
+                    shown = cast(dict[str, object], cast(dict[str, object], reply["result"])["value"])
+                    self.assertLessEqual(cast(float, shown.pop("width")), 376.5)
+                    self.assertEqual(shown, {"inside": True, "status": "between steps", "cut": [], "oneLine": True,
+                                             "shortened": True})
 
     def test_a_run_that_lost_machines_shows_the_time_on_each_machine_and_the_total(self) -> None:
         # The user, 11-30 (List 875): "we should show the runtime on each machine and the total".

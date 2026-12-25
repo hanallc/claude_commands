@@ -3513,20 +3513,76 @@ def _publish_delivery_generations(original: Sequence[StaffRow], proposed: list[S
             proposed[index] = replace(row, delivery_generation=generation)
 
 
-def _courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
-    """The members of this machine whose mail cargo-courier owns."""
+def _find_courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
+    """The members of this machine whose mail cargo-courier owns. A wrong machine setting raises `conf.Unusable`."""
     members = [row for row in rows if row.mailbox_owner is MailboxOwner.CARGO_COURIER]
     if not members:
         return []
     from scripts.agents import remote
+
+    return [row for row in members if same_worktree_host(member_machine(row), remote.local_machine())]
+
+
+def _courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
+    """The same members, or none and one line on stderr for a wrong machine setting."""
     from scripts.lib import conf
     from scripts.production import courier_index
 
     try:
-        return [row for row in members if same_worktree_host(member_machine(row), remote.local_machine())]
+        return _find_courier_members(rows)
     except conf.Unusable as error:
         courier_index.report_no_start(error)
         return []
+
+
+def check_courier_work() -> None:
+    """The cargo-courier work of the scan timer: build an index that a staff write left failed or old, and send owed notices.
+
+    It starts no wake and no restore. It reads only the record of this machine, and it waits for no staff write.
+    """
+    from scripts.agents import worker_lifecycle
+    from scripts.production import courier_index
+
+    if _file_override():
+        return
+    path, index_notice = _file(), None
+    if courier_index.needs_build(path):
+        # A staff writer that holds the lock builds the index itself.
+        with (suppress(BlockingIOError), _record_lock_path(path).open("a", encoding="utf-8") as lock,
+              _release_staff_lock_on_exit(lock)):
+            worker_lifecycle.acquire_flock(lock, mode=fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # A writer can build the index before this process has the lock.
+            if courier_index.needs_build(path):
+                index_notice = courier_index.refresh_with_notice(path)
+    deadline = time.monotonic() + courier_index.NOTICE_WAIT_SECONDS
+    try:
+        # A wrong machine setting must stop here: an empty list removes the due files.
+        members = _find_courier_members(local_snapshot().all_rows)
+        courier_index.send_due_notices(path, courier_mailboxes(*members), deadline)
+    finally:
+        # The index notice runs beside the others. A failed send is tried again after the notice pause.
+        _ = courier_index.ends_well(index_notice, deadline)
+
+
+def needs_courier_scan() -> bool:
+    """True when the scan timer must run for cargo-courier on this machine.
+
+    The machine that writes the staff record always needs it, because each later staff write can leave work.
+    Another machine needs it only for its own members.
+    """
+    from scripts.lib import conf
+    from scripts.production import courier_index
+
+    if _file_override():
+        return False
+    try:
+        return is_owner() or bool(_find_courier_members(local_snapshot().all_rows))
+    except conf.Unusable as error:
+        courier_index.report_no_start(error)
+        return False
+    except StaffUnreadable:
+        # The caller reads the record next and reports its fault.
+        return False
 
 
 def courier_mailboxes(*rows: StaffRow) -> list[str]:
@@ -3624,14 +3680,17 @@ def _staff_transaction(
                         if any(identity[14:15] == "5" for identity in (row.id, row.current_session)):
                             raise StaffRefused("fixture runtime id cannot enter the real staff record")
             proposed.sort(key=lambda row: row.id)
+            # Row equality ignores the unknown fields, and the mailbox owner is the one of them that a writer changes.
+            mailbox_owners_unchanged = ([row.mailbox_owner for row in proposed]
+                                        == [row.mailbox_owner for row in original.all_rows])
             mailboxes_to_wake: list[str] = []
             if (original.schema == 2 and original.current_sessions_recorded and proposed == list(original.all_rows)
-                    and pending == set(original.pending_retire) and cleanup == original.retirement_cleanup
+                    and mailbox_owners_unchanged and pending == set(original.pending_retire) and cleanup == original.retirement_cleanup
                     and proofs == original.priority_request_proofs and receipts == original.publication_receipts
                     and updated is original):
                 # A prior replace may have succeeded before its folder sync failed.
                 atomic_file.sync_folder(path.parent)
-                # Row equality ignores the unknown fields, and this branch does not store a change of them.
+                # This branch does not store a change of the other unknown fields.
                 proposed = list(original.all_rows)
                 if report_unchanged:
                     print("unchanged", file=sys.stderr)
@@ -4736,6 +4795,29 @@ def set_home(identity: StaffId, home: SessionHome, *, only_unknown: bool = False
         rows[rows.index(row)] = changed
         return changed
     return _transaction(edit)
+
+
+def set_mailbox_owner(checked: StaffRow, owner: MailboxOwner) -> StaffRow:
+    """Record the program that owns the mail of the checked member. Only the staff authority writes it."""
+    if not is_owner():
+        raise StaffRefused(f"{checked.id}: only the staff authority {OWNER_MACHINE} can write the mailbox owner")
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, checked.id)
+        if row.current_session != checked.current_session:
+            raise StaffRefused(f"{row.name} ({row.id}): the session changed during the check. Run the command again")
+        if row.mailbox_owner != checked.mailbox_owner:
+            raise StaffRefused(f"{row.name} ({row.id}): the mailbox owner changed during the check. Run the command again")
+        if row.mailbox_owner is owner:
+            return row
+        fields = {name: value for name, value in row.unknown_fields.items() if name != "mailbox"}
+        if owner is MailboxOwner.CARGO_COURIER:
+            fields["mailbox"] = owner.value
+        changed = replace(row, unknown_fields=fields)
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _record_transaction(lambda rows, _pending, _cleanup: edit(rows), report_unchanged=False)
 
 
 def set_run(identity: StaffId, run: OpenRun) -> StaffRow:

@@ -30,20 +30,15 @@ from scripts.style import mechanical_classes
 from scripts.style import style_plan
 from scripts.style import style_ledger
 from scripts.style import style_footprint
-from scripts.style.ledger_test_support import write_style_units
+from scripts.style.ledger_test_support import private_ticket_reader, write_style_units
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.style.style_plan_test_support import (configure_selector_fixture, private_class_catalog,
-                                                  require_installed_selector, run_style_command, unit_staff_id)
+                                                  run_style_command, unit_staff_id)
 from scripts.style import style_rules
 from scripts.production import unit_config
 from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_unit_location, isolated_staff_file, recorded_showrunner
 
-from scripts.style.style_reader_test_support import python_reader
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -118,6 +113,7 @@ class StandingCheckpointTests(unittest.TestCase):
             fake_fmt.STATE: str(self.root / "fmt"),
         }
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.env)))
+        _ = self.enterContext(private_ticket_reader())
         self.assertTrue(copies.gates_root().is_relative_to(self.root))
         self.doc = self.style / "docs/sample-style-production.md"
         self.plan = self.unit / "docs/style-production/units/names-unit.md"
@@ -221,7 +217,6 @@ class StandingCheckpointTests(unittest.TestCase):
         ])
 
     def refill(self) -> subprocess.CompletedProcess[str]:
-        require_installed_selector()
         return self.cli("style_plan.py", "next-phase", "--unit", "names", "--plan", str(self.plan), "--repo", str(self.unit))
 
     def open_ticket(self) -> style_ledger.TicketRecord:

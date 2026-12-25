@@ -9,13 +9,15 @@ import subprocess
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from threading import Event
 from typing import Never, cast, final, override
 from unittest import mock
 
-from scripts.accounts import accounts, next_moves, refusals, role_map
+from scripts.accounts import accounts, moves, next_moves, refusals, role_map
+from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
@@ -709,6 +711,70 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.check(self.now, left=1)
 
         self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
+
+    def test_a_running_queued_move_sends_no_quota_push_from_a_note_saved_before_the_move(self) -> None:
+        from scripts.accounts import refusal_watch
+
+        # The move compares the saved readings with the system clock.
+        self.now = datetime.now(timezone.utc)
+        self.resets = (self.now + timedelta(days=2)).isoformat()
+        self.configure_reminder_models()
+        self.save_reminder_target("claude2", 1, self.now)
+        self.save_reminder_target("claude6", 80, self.now)
+        write_claude_move_credentials(accounts.account_dir("claude6"))
+        _ = accounts.set_group_account("units", "claude2", why="fixture", now=self.now)
+        _ = next_moves.add_next_move("units", 1, "claude6")
+        member = accounts.LiveGroupMember("fixture-session", "unit", "units", accounts.account_dir("claude2"))
+
+        def start(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove,
+                  **_options: object) -> tuple[accounts.SessionMoveOutcome, ...]:
+            # The detached mover keeps this record open after the watcher releases its locks.
+            record = moves.read_tracked_move(intent.initial_batch)
+            row = moves.MoveMemberProgress(moves.MoveMember(member.session_id, member.name),
+                                           moves.MemberMoving(self.now, target), moves.MoveMemberKind.NATIVE)
+            moves.write_move_progress(replace(record, progress=replace(record.progress, members=(row,))))
+            return tuple(accounts.SessionMoveRefused(session, "fixture refusal") for session in ids)
+
+        with (mock.patch.object(accounts, "live_group_members", return_value={"units": [member]}),
+              mock.patch.object(accounts, "move_sessions", side_effect=start) as requested):
+            _ = refusal_watch.run_auto_moves(self.now)
+        requested.assert_called_once()
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(accounts.group_note_labels()["units"], "claude6")
+        self.assertIsNotNone(moves.running_group_batch("units", moves.AnyGroupSelection()))
+
+        # The saved note of claude2 keeps the unit role until the next notes pass.
+        self.check(self.now, left=1)
+
+        self.assertEqual([push.id for push in self.noted], [])
+
+    def test_the_expiry_push_names_only_the_groups_that_select_the_account(self) -> None:
+        self.configure_reminder_models()
+        self.save_reminder_target("claude2", 10, self.now)
+        self.save_reminder_target("claude3", 80, self.now)
+        _ = accounts.set_group_account("units", "claude3", why="fixture", now=self.now)
+        _ = accounts.set_group_account("showrunners", "claude2", why="fixture", now=self.now)
+        note = self.note("claude2.md", "active", "10", login="claude2@example.invalid")
+        _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: [units, showrunners]"))
+        note = note_file.read_note(note.path)
+        assert isinstance(note, note_file.Note)
+        self.save_rates(self.now, {"claude2": 1})
+
+        _ = self.alert([note])
+
+        push, = self.noted
+        self.assertEqual((push.id, push.values["roles"]), ("quota.claude_expiry", "showrunners"))
+
+    def test_an_unreadable_role_map_is_logged_and_sends_no_expiry_push(self) -> None:
+        role_map.groups_file().parent.mkdir(parents=True, exist_ok=True)
+        _ = role_map.groups_file().write_text("unreadable\n")
+        self.save_rates(self.now, {"claude2": 1})
+
+        lines = self.alert([self.note("claude2.md", "active", "10", login="claude2@example.invalid")])
+
+        self.assertEqual(len([line for line in lines
+                              if line.startswith("quota Claude expiry claude2: accounts: cannot verify the role map")]), 1)
+        self.assertEqual(self.noted, [])
 
     def test_silence_records_nothing_and_the_next_pass_uses_a_fresh_forecast(self) -> None:
         with redirect_stdout(StringIO()):

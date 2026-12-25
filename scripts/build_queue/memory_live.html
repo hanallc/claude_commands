@@ -219,7 +219,9 @@ __PAGE_FRAME_STYLE__
 #tip[data-running] > .tip:not(.call-tip) > dt { grid-column: 1; }
 #tip[data-running] > .tip:not(.call-tip) > dd { grid-column: 2 / -1; }
 #tip[data-running] > .tip:not(.call-tip) > dt.title {
-  grid-column: 1 / 3; max-width: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  grid-column: 1 / 3; max-width: none; overflow: hidden;
+  /* A long title ends in an ellipsis. With a folder or a chart, the title stays complete. */
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; word-break: break-all;
 }
 #tip[data-running] > .tip:not(.call-tip) > dd.title { grid-column: 3; white-space: nowrap; }
 #tip[data-running] > .tip:not(.call-tip) > :is(.caption, .long, .program-memory) { grid-column: 1 / -1; }
@@ -2753,7 +2755,8 @@ function machineRunRows(row, data) {
 }
 function tipDuration(key, row, data) {
   const since = key.startsWith('wait:') ? row.failed_run_since ?? row.since : row.started_at;
-  return recorded(since) ? ago(since, data.read_at) : '';
+  // A run between two steps has no start time: the feed sends 0.
+  return since ? ago(since, data.read_at) : '';
 }
 function tooltipRows(key, rawData) {
   const data = shownReading(rawData);

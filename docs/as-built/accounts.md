@@ -92,8 +92,10 @@ Both pushes stay silent when each Claude group on the account has a queued move 
 The capacity check applies to moves set at 0% and uses only target evidence.
 The check includes producers, showrunners, and units.
 The low quota push requires units or showrunners on the account.
-The low quota check reads the current role selections after it runs due moves.
-It excludes roles that now select a different account.
+Both checks read the current role selections after the due moves run.
+They exclude roles that now select a different account, so a group with a running move gets no push for the old account.
+A role with no selection keeps its push.
+If the role map is unreadable, the checks log the error and send no push.
 Role history removes consumed entries from coverage.
 Both pushes stay silent when the move queue is unreadable.
 The check reports unavailable role history and leaves recovery to the move runner.
@@ -1019,7 +1021,7 @@ Unavailable transcript evidence keeps the pane open and reports its reason.
 A later message removes that proof.
 Unknown process identity keeps its pane and reports its reason.
 Closing the idle pane writes no move journal row.
-The next assign resumes it on the group account.
+The next assign starts the worker on the group account. It resumes the conversation only for the same run and phase.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
 A closed worker has nothing to move if it has no active dispatch and no live detached run.
