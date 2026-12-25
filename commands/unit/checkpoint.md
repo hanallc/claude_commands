@@ -212,6 +212,7 @@ Loop/verbose only:
    1. Check out the new commit.
    2. Run `phase_reservation.py release` from step 7. Berth then holds the reservation at the new commit.
    3. Run `committed` again with the new commit. It exits `2` until Berth holds the reservation at that commit.
+   If `committed` says that the record names a later checkpoint, do no step.
    Never write the record by hand.
    If `committed` did not finish, use the checkpoint event for this open phase instance to recover the full ID.
    The unbound `release` writes Pending before calling Berth when the event names `HEAD` and `Active` names the requested reservation.
@@ -232,7 +233,8 @@ Loop/verbose only:
    phase_reservation.py release-checkpoint --phase <phase id> --commit <read-back checkpoint_commit>
    ```
 
-   On success, continue to step 8. On failure, apply <RetainPhaseReservation/>.
+   Exit `0` means that the reservation is released, now or before. Continue to step 8.
+   Any other exit gives the reason. Apply <RetainPhaseReservation/>.
    For a session without the binding, use the release below.
 
    ```sh

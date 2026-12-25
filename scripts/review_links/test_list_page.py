@@ -99,6 +99,36 @@ WORDS_MOVED = ("used() && used()!==field && used().value==='#2' && used().checkV
                + """ && used().closest('.sequence-step').querySelector('[data-sequence-number="2"]')"""
                + """ && used().closest('.sequence-step').querySelector('[data-sequence-add="related"][aria-expanded="true"]')""")
 
+# window.ask sends a question from a form of a row. window.line gives the reasons above the rows.
+# window.reply gives the reply to the next question with the words "Which totals?".
+ASK_FROM_A_ROW = r"""
+ window.questionCard='[data-studio-question-card] [data-review-form]';
+ window.itemForm='[data-feedback-form]';
+ window.line=()=>document.querySelector('[data-hidden-action-status]').textContent;
+ window.shown=number=>Boolean(row(number)?.getClientRects().length);
+ window.undoButton=()=>document.querySelector('[data-send-undo] button');
+ window.ask=async(number,selector,words,action='question')=>{
+  const form=()=>recordDetails(row(number))?.querySelector(selector);
+  await until(()=>{
+   if(!row(number)) return false;
+   if(!recordIsOpen(row(number))) row(number).querySelector('.list-toggle').click();
+   return form() && !form().dataset.sending && !recordDetails(row(number)).querySelector('[data-old-detail]');
+  });
+  const {elements}=form(),field=elements.feedback ?? elements.words;
+  field.value=words;field.dispatchEvent(new Event('input',{bubbles:true}));
+  form().querySelector('[value="'+action+'"]').click();
+ };
+ const send=window.fetch;
+ window.reply=null;
+ window.fetch=(url,options)=>{
+  const body=options?.method==='POST' && reply ? new URLSearchParams(options.body) : null;
+  if(!body || (body.get('feedback') || body.get('words'))!=='Which totals?') return send(url,options);
+  const answer=reply;
+  window.reply=null;
+  return answer;
+ };
+"""
+
 ADD_BOX_IS_CLOSED = ("used() && used().closest('[data-link-add]').hidden && !used().value"
                      + """ && !card().querySelector('[data-sequence-add][aria-expanded="true"]')""")
 
@@ -2986,6 +3016,136 @@ addEventListener('load',async()=>{
  check(performance.now()-lastLetter>=2000,'The response waits two seconds after the letter.');
  check(field.textContent==='a' && document.activeElement===field,'The refresh keeps the editable text and focus.');
 ''', reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_failed_question_keeps_its_reason_after_an_action_on_another_item(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        _ = self.studio_team_question()
+        for number, title in ((2, "Check the chart"), (3, "Check the report"), (4, "Check the label")):
+            _ = self.add(title, number=number)
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW)
+            for number, form, other in ((1, "questionCard", 3), (2, "itemForm", 4)):
+                with self.subTest(form=form):
+                    self.studio_review_check(r"""
+ window.reply=new Promise(resolve=>{window.refuse=()=>resolve(Response.json({reason:'Disk full.'},{status:400}));});
+ await ask(NUMBER,FORM,'Which totals?');
+ await ask(OTHER,itemForm,'Which date?');
+ refuse();
+""".replace("NUMBER", str(number)).replace("FORM", form).replace("OTHER", str(other)))
+                    self.studio_wait("line().includes('Disk full.') && !document.sendActive()")
+                    self.assertEqual(self.studio_evaluate("[line().startsWith('Item NUMBER: Disk full.'),line().split('Disk full.').length-1]"
+                                                          .replace("NUMBER", str(number))), [True, 1])
+                    # The last action of the page is now the failed question.
+                    self.studio_review_check(r"""
+ window.reply=Promise.resolve(Response.json({reason:'Disk full.'},{status:400}));
+ await ask(NUMBER,FORM,'Which totals?');
+ check(!line(),'A new question of the item ends its old reason.');
+""".replace("NUMBER", str(number)).replace("FORM", form))
+                    self.studio_wait("line().includes('Disk full.') && !document.sendActive()")
+                    self.assertEqual(self.studio_evaluate("line().split('Disk full.').length-1"), 1)
+                    self.studio_review_check("await ask(NUMBER,FORM,'Which totals?');"
+                                             .replace("NUMBER", str(number)).replace("FORM", form))
+                    self.studio_wait("!document.sendActive()")
+                    self.assertEqual(self.studio_evaluate("line()"), "")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_question_with_a_lost_reply_says_that_the_save_is_not_confirmed(self) -> None:
+        # Only the check of the save can refresh the page during this test.
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        _ = self.studio_team_question()
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ const request=window.fetch;
+ const outcome=new Promise(resolve=>{window.settle=()=>resolve(Response.json({outcome:'saved',words_saved:true}));});
+ window.fetch=async(url,options)=>{
+  if(String(url)===reviewSaveFailurePath) return outcome;
+  const response=await request(url,options);
+  if(options?.method!=='POST' && !String(url).includes('/send-hold/')) return response;
+  // The server saves the question, but its reply does not say so.
+  const result=await response.clone().json().catch(()=>null);
+  return result?.words_saved===true ? Response.json({}) : response;
+ };
+ await ask(1,questionCard,'Which totals?');
+""")
+            self.studio_wait("line()==='Item 1: The server did not confirm the save.'")
+            self.studio_wait("shown(1)")
+            self.studio_review_check("settle();")
+            self.studio_wait("!line()")
+            self.studio_wait("!shown(1)")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_answer_with_a_lost_reply_loses_its_reason_after_the_check(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        _ = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ const request=window.fetch;
+ const outcome=new Promise(resolve=>{window.settle=()=>resolve(Response.json({outcome:'saved',words_saved:true}));});
+ window.fetch=(url,options)=>String(url)===reviewSaveFailurePath ? outcome : request(url,options);
+ window.reason=()=>recordDetails(row(1))?.querySelector('[data-studio-question-card] [data-send-status]')?.textContent;
+ window.reply=Promise.resolve(Response.json({}));
+ await ask(1,questionCard,'Which totals?','answer');
+""")
+            self.studio_wait("reason()==='The server did not confirm the save.'")
+            self.studio_review_check("settle();")
+            self.studio_wait("reason()===''")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_action_in_the_linked_card_ends_the_reason_of_a_failed_question(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        target = self.add("Check the chart", number=1)
+        source = self.add("Check the report", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ window.refused=()=>Promise.resolve(Response.json({reason:'Disk full.'},{status:400}));
+ window.reply=refused();
+ await ask(1,itemForm,'Which totals?');
+""")
+            self.studio_wait("line().includes('Disk full.') && !document.sendActive()")
+            self.studio_review_check(r"""
+ (await openRow(row(2))).querySelector('[data-list-linked-card]').click();
+ const linked=()=>dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
+ const form=()=>linked() && recordDetails(linked())?.querySelector('[data-feedback-form]');
+ await until(()=>form() && !recordDetails(linked()).querySelector('[data-old-detail]'));
+ check(line().includes('Disk full.'),'The reason stays while the linked card opens.');
+ const words=form().elements.words;
+ words.value='Which totals?';words.dispatchEvent(new Event('input',{bubbles:true}));
+ window.reply=refused();
+ form().querySelector('[value="tell"]').click();
+ check(!line(),'The action in the linked card ends the old reason of its item.');
+""")
+            self.studio_wait("!document.sendActive()")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_question_from_its_card_keeps_the_row_in_all(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        item = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW)
+            for show, stays in (("all", True), ("question", False)):
+                with self.subTest(show=show):
+                    self.studio_review_check(r"""
+ document.querySelector('#filter-show-SHOW').click();
+ await until(()=>shown(1));
+ await ask(1,questionCard,'Which totals?');
+ check(!recordIsOpen(row(1)),'The press closes the item.');
+ check(shown(1)===STAYS,'The press keeps the row only in All.');
+ await until(undoButton);
+ await paint();
+ check(shown(1)===STAYS,'The row keeps its place during Undo.');
+ undoButton().click();
+""".replace("SHOW", show).replace("STAYS", json.dumps(stays)))
+                    self.studio_wait("shown(1) && !document.querySelector('[data-send-undo]')")
+            self.assertEqual(list_records.load(MORTY.id, item.id).questions, ())
 
     def test_studio_detail_lists_its_linked_items_with_titles(self) -> None:
         missing = self.add("Remove this fixture record", number=406)

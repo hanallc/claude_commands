@@ -27,7 +27,9 @@ from scripts.build_targets.exempt_test_support import EXEMPT_ROW
 from scripts.production import list_records
 from scripts.lib import code_pin, file_lock, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.test_hang_guard import LauncherHangGuard
+from scripts.lib.checkout_test_support import moving_checkout
+from scripts.lib.process_supervisor import run as managed_run
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import (
     gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, production_doc, staff, the_list,
@@ -2337,6 +2339,23 @@ class LandQueueTests(unittest.TestCase):
               patch.object(code_pin, "pin_code", side_effect=pin)):
             gate.pin_checkout_code()
         self.assertEqual(pins, ["pinned"])
+
+    def test_run_group_starts_again_when_its_checkout_moves_during_the_start(self) -> None:
+        installed = moving_checkout(self.root, "scripts/production/land_queue.py", "land_queue: {error}", "new code: {error}")
+        checkout = installed.program.parents[2]
+        for steps, starts, text in (((), 1, "land_queue: "), ((f"lock {installed.new}",), 2, "new code: "),
+                                    ((f"scripts.production.gate {installed.new}",), 2, "new code: "),
+                                    (("lock fail",), 1, "land_queue: fixture lock failure")):
+            with self.subTest(steps=steps):
+                installed.arrange(*steps)
+                result = managed_run([str(checkout / "scripts/lib/py"), *installed.arguments("run-group", "g-missing")],
+                                     cwd=checkout, env={**os.environ, "XDG_STATE_HOME": str(self.root / "state")},
+                                     timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(text, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                rows = installed.starts.read_text().splitlines()
+                self.assertEqual((len(rows), len(set(rows))), (starts, 1), rows)
 
     def test_run_group_releases_an_unstarted_claim_after_input_refusal(self) -> None:
         self._private_list()

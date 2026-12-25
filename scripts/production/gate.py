@@ -87,8 +87,9 @@ from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import caller_env
 from scripts.herdr import pane_env
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, file_lock, git_files, index_move, run_result, session_folder, waits
+from scripts.lib import build_folders, cancellation, code_pin, conf, file_lock, git_files, index_move, run_result, session_folder, waits
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.code_pin import hold_checkout_code as hold_checkout_code
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.copy_record import CopyError
 from scripts.lib.waiting_rows import SETTINGS_PATHS, matching_worktree_entries, replay_settings_json
@@ -3609,27 +3610,13 @@ def restore_rollback_files(repo: Path, merged: str, environment: dict[str, str] 
                         "--staged", "--worktree", "--", *tracked, environment=environment)
 
 
-@contextmanager
-def hold_checkout_code(mode: int) -> Generator[int]:
-    """Use the lock that protects live checkout moves."""
-    from scripts.lib import waiting_rows
-    lock_path = waiting_rows.journal_path().with_suffix(".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.open_lock_file(lock_path) as lock, file_lock.recorded(lock.fileno(), lock_path):
-        fcntl.flock(lock, mode)
-        yield lock.fileno()
-
-
 def pin_checkout_code() -> None:
-    """Read the code of a long run from one commit until the run ends or reloads.
+    """Read the code of a long run from one commit until the run ends, reloads or starts again.
 
     A merge or promotion by another run can move the installed checkout while this run waits on its tests
     (List 5884, List 6098).
     """
-    from scripts.lib import code_pin
-
-    with hold_checkout_code(fcntl.LOCK_SH):
-        _ = code_pin.pin_code()
+    code_pin.pin_run()
 
 
 def rollback_merge(repo: Path, baseline: str, *, checkpoint: str = "", recorded_merge: str = "",
