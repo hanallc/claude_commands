@@ -1,6 +1,7 @@
 """Check the names, report, comparison and clock of a List validation run."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -16,7 +17,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast, override
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 from scripts.lib import cancellation, conf
 from scripts.lib.atomic_file import write_text_atomic
@@ -30,6 +31,7 @@ from scripts.list_copy.validation_actions import (
     Refusal, RestoreFile, Together, Tool, WriteFile,
 )
 from scripts.list_copy.validation_list import BASE, PARTS
+from scripts.list_copy.validation_plans import Line, approve, stopped
 from scripts.list_copy.validation_result import (
     JoinedReport, Names, NotBuilt, OperationResult, PartResult, Report, read_report, write_joined_report,
     write_report,
@@ -842,6 +844,82 @@ class RunTests(unittest.TestCase):
                 _ = pages.open_item(item)
                 # The record did not change, so the same card is current.
                 _ = pages.open_item(item)
+
+    def test_the_driver_reads_an_item_after_studio_replaced_the_kept_copy(self) -> None:
+        item = Item(RUNNER.id, "L41")
+        document = Path(self.enterContext(tempfile.TemporaryDirectory())) / "item.html"
+        _ = document.write_text(f'<!doctype html><section data-list-item data-key="{item.key}"><div data-old-detail="copy">'
+                                + '<div data-list-item-content>The item</div><p data-log-index="0">'
+                                + f'<time datetime="{validation.START.isoformat()}"></time></p></div></section>', encoding="utf-8")
+        address = document.as_uri()
+        browser = shared_firefox()
+        with browser.page(address, 1024, 768):
+            browser.wait_for_load(address)
+            page = Page(browser, Mock(spec=inside.PageServer))
+            pages = validation.Pages(page.server)
+            pages.tab_page = page
+
+            def show_current(_seconds: float) -> None:
+                """Replace the copy when the driver waits, as Studio does. Only the current item has the button."""
+                _ = page.script("""const copy = document.querySelector('[data-old-detail]');
+                    copy.querySelector('[data-list-item-content]').innerHTML = '<button name="action">Add to queue</button>';
+                    delete copy.dataset.oldDetail;""")
+
+            record = PropertyMock(return_value=Mock(log=[Mock(time=validation.START)]))
+            with (patch.object(Item, "record", record), patch.object(validation, "last_shown_entry", return_value=0),
+                  patch.object(pages, "navigate"), patch.object(time, "sleep", show_current)):
+                self.assertEqual(pages.read(item)["buttons"], ["add_to_queue"])
+
+    def test_an_approval_presses_only_the_button_of_its_document(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        document = root / "item.html"
+        _ = document.write_text('<!doctype html><section id="item"><button name="action" value="approve-plan" '
+                                + 'data-choice="Add to queue" data-revision="old" '
+                                + 'onclick="document.title=this.dataset.revision">Add to queue</button></section>', encoding="utf-8")
+        address = document.as_uri()
+        approval = approve("approval", "plan", "Add to queue", Line("line"))
+        fault = stopped(approval, "{record:line}")
+        text = ("# The document of plan\n\n### Item 42 — Validate the line item\n\n"
+                + "**Owner:** plans-east\n**After:** none\n\nThe check passes.\n")
+        new = hashlib.sha256(text.encode()).hexdigest()
+        details = {"plan": {"document": str(root / "work/files/plan.md")}}
+        log = root / "server.log"
+        log.touch()
+        # Each read of the record gives a changed record.
+        records = PropertyMock(side_effect=lambda: Mock(record_details=details))
+        with temporary_run(root) as run, patch.object(Item, "record", records):
+            run.items.update(plan=Item(RUNNER.id, "L41"), line=Item(RUNNER.id, "L42"))
+            for name, operation, limit, saved, pressed, failure in (
+                ("press", approval, 60, new, new, ""),
+                ("press in a fault", fault, 60, new, new, ""),
+                ("wrong save", approval, 60, "old", new, "approved the wrong Plan document: old"),
+                ("wrong save in a fault", fault, 60, "old", new, "approved the wrong Plan document: old"),
+                ("no button", approval, 0, new, "", f"no button to press.*{new}"),
+            ):
+                browser = shared_firefox()
+                with self.subTest(name=name):
+                    with browser.page(address, 1024, 768):
+                        browser.wait_for_load(address)
+                        page = Page(browser, Mock(spec=inside.PageServer, log=log))
+                        run.pages = validation.Pages(page.server)
+                        run.pages.tab_page = page
+
+                        def show_document(_seconds: float, page: Page = page) -> None:
+                            """Show the new document when the driver waits. The page first shows the old one."""
+                            _ = page.script("document.querySelector('button').dataset.revision = arguments[0];", new)
+
+                        press = plan_press.CompletePress("c" * 32, "Add to queue", saved, (), (), (), {}, validation.START)
+                        with (patch.object(run.pages, "open_item", return_value="#item"),
+                              patch.object(run.pages, "fault_shown", return_value=True),
+                              patch.object(plan_press, "read", return_value=press), patch.object(time, "sleep", show_document),
+                              patch.object(manifest, "wait_seconds", return_value=limit)):
+                            try:
+                                problem = str(run.act(operation, validation.START, 0)[1].get("failure", ""))
+                            except Failed as error:
+                                problem = str(error)
+                        title = page.script("return document.title;")
+                    self.assertEqual(title, pressed)
+                    self.assertRegex(problem, failure or "^$")
 
     def test_a_late_step_names_an_old_working_count(self) -> None:
         fixture = test_the_list.TheListTests()

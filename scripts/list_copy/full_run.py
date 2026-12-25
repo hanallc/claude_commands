@@ -430,8 +430,8 @@ class Camera:
             if self.page is None:
                 browser = self.session.enter_context(box_browser(Path(tempfile.mkdtemp()) / "browser"))
                 self.page = Page(browser, self.server)
-            # Studio serves a kept render to a navigation. This request makes a current one.
-            _ = self.server.page("/console/studio.html")
+            # Studio serves a kept render to a navigation. This request makes a current one. It can be slow on a busy machine.
+            _ = self.server.page("/console/studio.html", manifest.wait_seconds())
             with view(self.page):
                 self.page.picture(name)
         except Exception:
