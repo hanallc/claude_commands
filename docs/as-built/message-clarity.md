@@ -173,12 +173,13 @@ A program can start `cargo-courier send` without `send.py`, when `session_send.s
 #### Words of the user from a page
 
 A page sends the words of the user with `--review-delivery`. It sends the same key again until it reads a proof of arrival. Only `SENT` with the state `confirmed` is a proof.
+The notice about a stopped run (`kill_action.py`) and the urgent notice of a List item (`the_list.py`) use the same option, but they end at `SENT` or `KEPT`. The rules for a repeat do not apply to them.
 
 - If `cargo-courier` accepts the words without a proof, the claim stays. Each repeat of the page starts only `cargo-courier status` with the saved ID. No repeat makes a second copy, also when the page has another text.
 - If `status` gives a proof, the key is accepted and the page closes the reply.
 - If `status` gives `FAILED`, the page gets `FAILED`. It shows the failure and warns the showrunner.
 - If there is no record, no usable result or no program, the page gets `PENDING` and asks again.
-- After `session_batch_minutes` without a proof, `send.py` prints `SEND_NOT_ARRIVED` before `SEND_ID`. The reader for failed messages gets one copy of the words, and the page keeps the reply open.
+- After `session_batch_minutes` without a proof, `send.py` prints `SEND_NOT_ARRIVED` before `SEND_ID`. The reader for failed messages gets one copy of the words, and the page keeps the reply open. If the page has another text now, the copy has the new text and says that this text was not sent.
 - If the first send gives `REFUSED` or `FAILED`, or the program is absent, the page gets a failure at once. The outbox has no copy, and the key is free.
 
 #### The outbox of a transferred member
