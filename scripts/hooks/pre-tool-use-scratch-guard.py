@@ -591,14 +591,6 @@ def nested_build_copy(path: Path) -> bool:
 
 
 @dataclass(frozen=True)
-class CreationTarget:
-    """A resolved creation path and its repository-copy rule."""
-
-    path: Path
-    repository_copy: bool
-
-
-@dataclass(frozen=True)
 class PlacedCommand:
     """A simple command without its environment words, and the folder in which it runs."""
 
@@ -645,22 +637,6 @@ def placed_commands(text: str, cwd: Path) -> Iterator[PlacedCommand]:
         yield PlacedCommand(Command(words, command.written), cwd)
 
 
-def creation_targets(text: str, cwd: Path) -> Iterator[CreationTarget]:
-    """Resolve the folders that the commands of `text` make."""
-    for placed in placed_commands(text, cwd):
-        yield from folder_targets(placed)
-
-
-def folder_targets(placed: PlacedCommand) -> Iterator[CreationTarget]:
-    words = placed.command.words
-    if not words:
-        return
-    copying = repository_copy(words, placed.cwd)
-    for path in targets(words, placed.cwd):
-        if path is not None:
-            yield CreationTarget(path, copying)
-
-
 @dataclass(frozen=True)
 class Refused:
     """The new entries that no cleanup knows, by the text that each one needs."""
@@ -701,16 +677,20 @@ def judged_commands(text: str, cwd: Path) -> Refused:
     """Judge each command, following `cd` between them."""
     refused = Refused()
     for placed in placed_commands(text, cwd):
-        for target in folder_targets(placed):
-            refused.add_folder(target.path, repository_copy=target.repository_copy)
-        words = placed.command.words
-        for path, is_folder in move_targets(words, placed.cwd) if words else ():
-            if is_folder:
-                refused.add_folder(path)
-            else:
-                refused.add_file(path)
-        for path in (*(expanded(word, placed.cwd) for word in placed.command.written),
-                     *(file_targets(words, placed.cwd) if words else ())):
+        words, cwd = placed.command.words, placed.cwd
+        files = [expanded(word, cwd) for word in placed.command.written]
+        if words:
+            copying = repository_copy(words, cwd)
+            for path in targets(words, cwd):
+                if path is not None:
+                    refused.add_folder(path, repository_copy=copying)
+            for path, is_folder in move_targets(words, cwd):
+                if is_folder:
+                    refused.add_folder(path)
+                else:
+                    refused.add_file(path)
+            files.extend(file_targets(words, cwd))
+        for path in files:
             if path is not None:
                 refused.add_file(path)
     return refused
