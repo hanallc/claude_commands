@@ -1,10 +1,14 @@
-"""Compare the Python and Rust ticket writers on one private database."""
+"""Compare the Python and Rust ticket writers on one private database.
+
+A second pair can follow. Its one pass must match the first pass of the first pair.
+Exit codes: 0 is equal, 3 is wait and try again, 9 is a different result of the second pair.
+"""
 from __future__ import annotations
 
 import argparse
 from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 import fcntl
 import gzip
@@ -22,6 +26,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from typing import cast
 from unittest.mock import patch
@@ -30,11 +35,22 @@ ROOT = Path(__file__).resolve().parents[1].parent
 CAPTURES = Path("/build/cargo-liner/style/captures")
 MEMORY = 16 << 30
 DISK = 30_000_000_000
+# The build disk must have this much free space before a copy starts. This limit is for one run.
+FREE = 250 << 30
 SECONDS = 1200
 BINARY = "cargo-style"
 LIBRARY = "libcargo_style_ticket.so"
 DATABASE = Path("state/cargo-liner/ledger.sqlite")
 REPOS = ("cargo-liner", "nate_style", "hanadocs")
+# Publication checks refuse a mount below a managed root, and cargo-style refuses a build folder below /tmp.
+INSIDE = Path("/var/trial")
+PUBLICATION = Path(".local/state/build-publication")
+# This folder holds the home, programs and fixture checkout of the new pair.
+NEW = Path("new")
+DIFFERENCES = Path("differences.txt")
+SKIPPED = Path("skipped.txt")
+DIFFERENT = 9
+TOOL = "ticket-live-trial"
 
 
 @dataclass(frozen=True)
@@ -44,14 +60,19 @@ class Pair:
     folder: Path
     binary: str
     library: str
+    new: Pair | None = None
 
     def key(self) -> str:
-        return hashlib.sha256((self.python + self.binary + self.library).encode()).hexdigest()
+        new = self.new.key() if self.new else ""
+        return hashlib.sha256((self.python + self.binary + self.library + new).encode()).hexdigest()
+
+    def arguments(self) -> list[str]:
+        new = ["--new-pair", *self.new.arguments()] if self.new else []
+        return [self.python, self.rust, str(self.folder), self.binary, self.library, *new]
 
 
 def worker_command(pair: Pair) -> list[str]:
-    return [sys.executable, "-m", "scripts.style.ticket_live_trial", "--live", "--admitted",
-            pair.python, pair.rust, str(pair.folder), pair.binary, pair.library]
+    return [sys.executable, "-m", "scripts.style.ticket_live_trial", "--live", "--admitted", *pair.arguments()]
 
 
 def admit(pair: Pair) -> int:
@@ -68,8 +89,8 @@ def admit(pair: Pair) -> int:
                          before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
                          trace_sampling=admission_wire.ProcessTreeTraceSampling()) as place:
             hold.wait_until_free()
-            with place.popen(worker_command(pair), cwd=ROOT, env=os.environ) as child:
-                return child.wait()
+            # The queue place stops the worker. A "with" block of Popen would first wait for its end.
+            return place.popen(worker_command(pair), cwd=ROOT, env=os.environ).wait()
     except QueuePlaceRefused as error:
         raise RuntimeError(f"Queue refused the trial. No copy started. {error}") from error
 
@@ -86,10 +107,13 @@ def pressure_ok(text: str) -> bool:
 
 
 @contextmanager
-def single_run(result: Path) -> Generator[None]:
-    result.parent.mkdir(parents=True, exist_ok=True)
-    with result.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+def single_run(lock_path: Path, result: Path) -> Generator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise BlockingIOError(f"Another live trial holds {lock_path}. No copy started") from error
         if result.exists():
             raise FileExistsError(f"Trial already finished. See {result}")
         yield
@@ -204,23 +228,30 @@ def wal(db: sqlite3.Connection) -> None:
     assert db.execute("pragma wal_checkpoint(truncate)").fetchone() == (0, 0, 0)
 
 
-def box(folder: Path, *, source: bool = False, objects: bool = False) -> list[str]:
+def box(folder: Path, *, source: bool = False, objects: bool = False, new: bool = False) -> list[str]:
     home = Path.home()
+    tree = folder / NEW if new else folder
     args = ["bwrap", "--die-with-parent", "--unshare-all", "--unshare-net", "--ro-bind", "/", "/"]
     for path in ("/home", "/session", "/build", "/tmp", "/var", "/run/user", "/run/dbus"):
         args.extend(["--tmpfs", path])
-    args.extend(["--dev", "/dev", "--proc", "/proc", "--bind", str(folder), str(folder),
-                 "--ro-bind", str(folder / "home"), str(home), "--chdir", str(folder),
+    args.extend(["--dev", "/dev", "--proc", "/proc", "--bind", str(folder), str(INSIDE),
+                 "--ro-bind", str(tree / "home"), str(home),
+                 "--bind", str(folder / "publication"), str(home / PUBLICATION), "--chdir", str(INSIDE),
                  "--ro-bind", str(Path(__file__).resolve()), "/tmp/trial.py", "--clearenv"])
+    if new:
+        # The new pair uses the same paths as the first pair. Its answers and rows then contain the same paths.
+        for name in ("bin", "checkout"):
+            if (tree / name).is_dir():
+                args.extend(["--ro-bind", str(tree / name), str(INSIDE / name)])
     if source:
         args.extend(["--ro-bind", str(home / ".local/state/style/cargo-liner"), "/tmp/source"])
     if objects:
         for repo in REPOS:
-            args.extend(["--ro-bind", str(home / "rust" / repo / ".git/objects"), str(folder / f"{repo}.git/objects")])
-    env = dict(HOME=str(home), TMPDIR=str(folder), LANG="C.UTF-8", PYTHONDONTWRITEBYTECODE="1",
-               PATH=f"{folder}/bin:/etc/profiles/per-user/{home.name}/bin:/run/current-system/sw/bin",
-               STYLE_READER_BINARY=str(folder / "bin" / BINARY), STYLE_LEDGER_STATE_DIR=str(folder / "state"),
-               STAFF_FILE=str(folder / "staff.json"), XDG_CACHE_HOME=str(folder / "cache"),
+            args.extend(["--ro-bind", str(home / "rust" / repo / ".git/objects"), str(INSIDE / f"{repo}.git/objects")])
+    env = dict(HOME=str(home), TMPDIR=str(INSIDE), LANG="C.UTF-8", PYTHONDONTWRITEBYTECODE="1",
+               PATH=f"{INSIDE}/bin:/etc/profiles/per-user/{home.name}/bin:/run/current-system/sw/bin",
+               STYLE_READER_BINARY=str(INSIDE / "bin" / BINARY), STYLE_LEDGER_STATE_DIR=str(INSIDE / "state"),
+               STAFF_FILE=str(INSIDE / "staff.json"), XDG_CACHE_HOME=str(INSIDE / "cache"),
                CLAUDE_PYTHON=shutil.which("python3") or "python3")
     for key, value in env.items():
         args.extend(["--setenv", key, value])
@@ -240,29 +271,36 @@ def isolation() -> None:
     print("Private home, repositories, board and network verified")
 
 
-def prepare(folder: Path, pair: Pair, live: bool) -> None:
+def prepare_pair(tree: Path, pair: Pair, live: bool) -> None:
     from scripts.production.gate import export_tree
 
-    home = folder / "home"
-    for name in ("home/.local/state", "home/.claude", "bin", "publication", "state/cargo-liner", "board"):
-        (folder / name).mkdir(parents=True)
-    (home / ".local/state/build-publication").symlink_to(folder / "publication")
-    checkout = home / ".claude" if live else folder / "checkout"
+    for name in (f"home/{PUBLICATION}", "home/.claude", "bin"):
+        (tree / name).mkdir(parents=True)
+    checkout = tree / "home/.claude" if live else tree / "checkout"
     checkout.mkdir(exist_ok=True)
     export_tree(ROOT, pair.python, checkout)
     for name, digest in ((BINARY, pair.binary), (LIBRARY, pair.library)):
-        target = shutil.copy(pair.folder / name, folder / "bin")
+        target = shutil.copy(pair.folder / name, tree / "bin")
         with Path(target).open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise ValueError(f"Wrong SHA-256 for {name}")
     if live:
-        from scripts.production import staff
-
-        # The pinned checkout predates the trial fixture.
+        # The pinned checkout can lack the trial fixture.
         support = ROOT / "scripts/production/ticket_trial_test_support.py"
         _ = shutil.copy(support, checkout / "scripts/production")
+        _ = shutil.copy(Path.home() / ".cargo/bin/cargo-berth", tree / "bin")
+
+
+def prepare(folder: Path, pair: Pair, live: bool) -> None:
+    prepare_pair(folder, pair, live)
+    if pair.new:
+        prepare_pair(folder / NEW, pair.new, live)
+    for name in ("publication", "state/cargo-liner", "board"):
+        (folder / name).mkdir(parents=True)
+    if live:
+        from scripts.production import staff
+
         real = Path.home()
-        _ = shutil.copy(real / ".cargo/bin/cargo-berth", folder / "bin")
         _ = (folder / "staff.original").write_text(staff.local_snapshot().encode())
         for file in (real / "rust/cargo-liner/.git/cargo-berth").iterdir():
             if file.is_file() and not file.is_symlink() and not file.name.endswith(".tmp"):
@@ -303,12 +341,39 @@ def write_fixture(writer: str, following: str, repo: Path) -> list[str]:
         _ = plan.write_text(header)
 
 
-@contextmanager
-def fixture() -> Generator[Path]:
-    from scripts.style.ledger_test_support import ticket_owner_id
-    from scripts.style.style_plan_test_support import StylePlanFixture as Case
+def stamp() -> str:
+    """Give all passes of both pairs one time."""
+    path = Path("stamp")
+    if not path.exists():
+        _ = path.write_text(time.strftime("%Y-%m-%dT%H:%M:%S.000000+00:00", time.gmtime()))
+    return path.read_text()
 
-    Case.setUpClass()
+
+@contextmanager
+def fixture(new: bool = False) -> Generator[Path]:
+    from scripts.lib.git_test_support import fixture_git_environment
+    from scripts.style import style_plan_test_support as support
+    from scripts.style.ledger_test_support import ticket_owner_id
+
+    Case = support.StylePlanFixture
+    make_folder = tempfile.mkdtemp
+
+    def folder(suffix: str | None = None, prefix: str | None = None, dir: str | None = None) -> str:
+        if prefix != "style-plan-fixture-":
+            return make_folder(suffix, prefix, dir)
+        path = Path("style-plan-fixture").resolve()
+        path.mkdir(mode=0o700)
+        return str(path)
+
+    def environment(directory: Path) -> dict[str, str]:
+        return {**fixture_git_environment(directory), "GIT_AUTHOR_DATE": stamp(), "GIT_COMMITTER_DATE": stamp()}
+
+    # Each pair makes this fixture. One folder name and one time give the same paths and commit IDs.
+    # The configuration check accepts this folder only below the temporary folder.
+    # Keep the temporary folder in the sandbox.
+    with (patch.object(tempfile, "mkdtemp", folder), patch.object(support, "fixture_git_environment", environment),
+          patch.object(support, "fast_fixture_storage", nullcontext)):
+        Case.setUpClass()
     case = Case("runTest")
     try:
         case.setUp()
@@ -318,16 +383,17 @@ def fixture() -> Generator[Path]:
         temporary.mkdir(exist_ok=True)
         os.environ["TMPDIR"] = str(temporary)
         rule = case.rule("claims")
-        case.sync()
-        with closing(case.ledger()) as seed:
-            for ticket, path in zip(TICKETS, (case.sources[0], case.sources[1], case.sources[0]), strict=True):
-                seed.ticket_add(ticket, ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
-        with closing(sqlite3.connect(seed.database)) as src, closing(sqlite3.connect(DATABASE)) as dst:
-            src.backup(dst)
-            wal(dst)
+        if not new:
+            case.sync()
+            with closing(case.ledger()) as seed:
+                for ticket, path in zip(TICKETS, (case.sources[0], case.sources[1], case.sources[0]), strict=True):
+                    seed.ticket_add(ticket, ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
+            with closing(sqlite3.connect(seed.database)) as src, closing(sqlite3.connect(DATABASE)) as dst:
+                src.backup(dst)
+                wal(dst)
+            (DATABASE.parent.parent / case.repo.name).symlink_to(DATABASE.parent.resolve())
         # Use the same pinned database for the planner and the direct writer calls.
         os.environ["STYLE_LEDGER_STATE_DIR"] = str(DATABASE.resolve().parent.parent)
-        (DATABASE.parent.parent / case.repo.name).symlink_to(DATABASE.parent.resolve())
         yield case.repo
     finally:
         case.tearDown()
@@ -530,6 +596,48 @@ def compare(expected: Path, actual: Path) -> None:
                                  + f"{a[offset:offset+80]!r} versus {b[offset:offset+80]!r}")
 
 
+def differences(expected: Path, actual: Path) -> int:
+    """Write each different line to a file, print the first lines, and return the count."""
+    with (subprocess.Popen(["gzip", "-dc", expected], stdout=subprocess.PIPE) as left,
+          subprocess.Popen(["gzip", "-dc", actual], stdout=subprocess.PIPE) as right, DIFFERENCES.open("xb") as report):
+        assert left.stdout and right.stdout
+        inputs = (left.stdout.fileno(), right.stdout.fileno())
+        # The fixture replaces subprocess.run. subprocess.call stays the real function.
+        code = subprocess.call(["diff", "--text", "--speed-large-files", *(f"/dev/fd/{item}" for item in inputs)],
+                               pass_fds=inputs, stdout=report)
+    if code not in (0, 1) or left.returncode or right.returncode:
+        raise RuntimeError(f"Cannot compare the answers: {code}, {left.returncode}, {right.returncode}")
+    count = 0
+    shown: list[str] = []
+    first: list[str] = []
+    second: list[str] = []
+
+    def show() -> None:
+        for a, b in zip_longest(first, second, fillvalue=""):
+            # A long row can differ after its first 400 characters. Show the row start and the different part.
+            offset = len(os.path.commonprefix((a, b))) - 60
+            for side, line in (("<", a), (">", b)):
+                if line:
+                    text = line if offset <= 80 else f"{line[:80]} [column {offset + 1}] {line[offset:]}"
+                    shown.append(f"{side} {text}"[:400])
+        first.clear()
+        second.clear()
+
+    with DIFFERENCES.open(newline="\n") as lines:
+        for line in lines:
+            side = {"<": first, ">": second}.get(line[0])
+            if side is not None:
+                count += 1
+                if len(side) < 40:
+                    side.append(line[2:].rstrip("\n"))
+            elif line[0] != "-" and len(shown) < 40:
+                show()
+    show()
+    if count:
+        print(f"Different lines {count}. '<' is the first pass. '>' is the new pair.", *shown[:40], sep="\n", flush=True)
+    return count
+
+
 def pin_wal() -> None:
     with closing(sqlite3.connect(DATABASE)) as db:
         assert db.execute("pragma journal_mode").fetchone() == ("wal",)
@@ -558,9 +666,11 @@ def live_pass(writer: str, following: str) -> None:
         staff = staff.replace(str(Path.home() / directory) + "/", str(Path.cwd() / directory) + "/")
     _ = Path("staff.json").write_text(staff)
     os.environ.update(GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
-                      GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+                      GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_EMAIL="fixture@example.invalid",
+                      # One time for all passes gives a source snapshot the same commit ID in each pass.
+                      GIT_AUTHOR_DATE=stamp(), GIT_COMMITTER_DATE=stamp())
     setup_claims()
-    with patch.object(style_ledger, "_now", return_value=Path("stamp").read_text()):
+    with patch.object(style_ledger, "_now", return_value=stamp()):
         records = release(writer, following) + selection(UNIT, TREE, PLAN, "crates/cargo-port/src/main.rs")
     _ = Path("answers").write_text(json.dumps(records))
 
@@ -568,11 +678,11 @@ def live_pass(writer: str, following: str) -> None:
 def answer(repo: Path | None, writer: str, following: str) -> Generator[str]:
     if repo is not None:
         from scripts.style import style_ledger
-        with patch.object(style_ledger, "_now", return_value=Path("stamp").read_text()):
-            yield json.dumps(write_fixture(writer, following, repo))
+        with patch.object(style_ledger, "_now", return_value=stamp()):
+            yield from map(json.dumps, write_fixture(writer, following, repo))
     else:
         _ = subprocess.run([sys.executable, "-I", __file__, "_pass", writer, following], check=True)
-        yield Path("answers").read_text()
+        yield from map(json.dumps, cast(list[str], json.loads(Path("answers").read_text())))
         with (REPO / ".git/cargo-berth/journal.ndjson").open() as log:
             for line in log:
                 event = cast(dict[str, object], json.loads(line))
@@ -590,26 +700,32 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def passes(repo: Path | None) -> None:
+def passes(repo: Path | None, new: bool = False) -> bool:
+    """Run the passes of one pair. Return False if the new pair gives a different result."""
     # The test fixture changes HOME, but the sandbox mounts publication under the account home.
-    published = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/build-publication"
-    assert published.resolve() == Path.cwd() / "publication"
-    _ = Path("stamp").write_text(time.strftime("%Y-%m-%dT%H:%M:%S.000000+00:00", time.gmtime()))
+    published = Path(pwd.getpwuid(os.getuid()).pw_dir) / PUBLICATION
+    assert published.resolve() == published and published.samefile("publication")
+    _ = stamp()
     original = baseline()
     initial_hash = digest(DATABASE) if repo else ""
     first = Path("baseline.gz")
     logs = [Path(str(DATABASE) + suffix) for suffix in ("-wal", "-shm")]
     start_bytes = sandbox_bytes()
-    for index, writer in enumerate(("python", "rust", "rust", "python"), 1):
+    equal = True
+    # The new pair has only the Rust writer. It ignores the writer setting.
+    for index, writer in ((5, "rust"),) if new else enumerate(("python", "rust", "rust", "python"), 1):
         before = sandbox_bytes()
         if index == 3:
             extra = sum(before) - sum(start_bytes) + 1_000_000_000
-            if extra >= 5_000_000_000 or extra + sum(before) >= DISK:
-                print("Skip the reverse pair to protect the disk budget")
+            # Keep traffic for the pass of the new pair.
+            reserve = extra // 2 if NEW.is_dir() else 0
+            if extra >= 5_000_000_000 or extra + reserve + sum(before) >= DISK:
+                _ = SKIPPED.write_text("Passes 3 and 4 were skipped to protect the disk budget.")
+                print(SKIPPED.read_text())
                 break
         following = "python" if index == 3 else writer
         started = time.monotonic()
-        print("Pass", index, writer, "then", following, flush=True)
+        print("Pass", index, *(("new",) if new else (writer, "then", following)), flush=True)
         for name in ("rust", "worktrees", "run", "cache", "publication"):
             Path(name).mkdir(exist_ok=True)
             assert not list(Path(name).iterdir())
@@ -633,21 +749,32 @@ def passes(repo: Path | None) -> None:
         assert baseline() == original
         if repo:
             assert digest(DATABASE) == initial_hash
-        if index > 1:
+        if new:
+            equal = not differences(first, current)
+        elif index > 1:
             compare(first, current)
-        for name in ("rust", "worktrees", "run", "cache", "publication"):
+        for name in ("rust", "worktrees", "run", "cache"):
             shutil.rmtree(name)
+        # The publication folder is a mount source. Remove only its contents.
+        for state in Path("publication").iterdir():
+            shutil.rmtree(state)
         read, written = sandbox_bytes()
-        print("Baseline" if index == 1 else "Equal", "seconds", time.monotonic() - started,
+        print("Baseline" if index == 1 else "Equal" if equal else "Different", "seconds", time.monotonic() - started,
               "read", read - before[0], "written", written - before[1], flush=True)
-    print("Equal. All completed passes match Python.", flush=True)
+    if new:
+        print("Equal. The new pair matches the first pass." if equal else "Different. A person must judge the new pair.",
+              flush=True)
+    else:
+        print("Equal only in the completed passes." if SKIPPED.exists() else "Equal. All completed passes match Python.",
+              flush=True)
+    return equal
 
 
 def sandbox_bytes() -> tuple[int, int]:
     return traffic(Path("/tmp/scope-io"), set(os.environ["TRIAL_DEVICES"].split()))
 
 
-def sandbox_main(action: str) -> None:
+def sandbox_main(action: str, new: bool = False) -> int:
     checkout = Path.cwd() / "checkout" if action == "_fixture" else Path.home() / ".claude"
     sys.path.insert(0, str(checkout))
     if action == "_pass":
@@ -658,20 +785,38 @@ def sandbox_main(action: str) -> None:
         snapshot(Path("/tmp/source/ledger.sqlite"), DATABASE)
     else:
         isolation()
+        equal = True
         if action == "_fixture":
-            with fixture() as repo:
-                passes(repo)
+            with fixture(new) as repo:
+                equal = passes(repo, new)
         elif action == "_compare":
             for name in ("rust", "worktrees"):
-                (Path("home") / name).symlink_to(Path.cwd() / name)
-            passes(None)
+                ((NEW if new else Path()) / "home" / name).symlink_to(Path.cwd() / name)
+            equal = passes(None, new)
+        return 0 if equal else DIFFERENT
+    return 0
 
 
 def capture_parent() -> Path:
+    # A cleanup can remove this folder when it is empty.
+    CAPTURES.mkdir(mode=0o700, exist_ok=True)
     device = CAPTURES.stat().st_dev
     if device != Path("/build").stat().st_dev or device == Path("/").stat().st_dev:
         raise RuntimeError("The capture parent must use the build disk")
     return CAPTURES
+
+
+class CaptureRefused(RuntimeError):
+    """The capture folder has no place for a safe new copy."""
+
+
+def remove_dead_copy(path: Path) -> bool:
+    """Remove a copy only if its lock is free and its lease names an ended run of this program."""
+    from scripts.lib import build_folders
+
+    return build_folders.remove_build_folder(path, wait=False, prepare_locked=lambda lease: (
+        lease.owner_state() is build_folders.LeaseOwnerState.ENDED
+        and build_folders.leftover_lease_fields(path).get("purpose") == TOOL))
 
 
 @contextmanager
@@ -679,9 +824,17 @@ def capture() -> Generator[Path]:
     from scripts.lib import build_folders
 
     parent = capture_parent()
+    for path in parent.glob(TOOL + "*"):
+        if path.is_dir() and not remove_dead_copy(path):
+            raise CaptureRefused(f"{path} is in use, or its lease does not prove a dead copy of this program. No copy started")
+    # The lease of an unfinished removal does not name its program. Do not remove such a folder here.
+    for path in parent.glob(".removing-*"):
+        if path.is_dir():
+            raise CaptureRefused(f"{path} is an unfinished removal and can hold a dead copy. "
+                                 + "No copy started. Check this folder if it stays")
     if sum(path.is_dir() for path in parent.iterdir()) >= 2:
-        raise RuntimeError("Two captures already exist")
-    with build_folders.tool_folder("ticket-live-trial", parent) as folder:
+        raise CaptureRefused(f"Two captures already exist in {parent}. No copy started")
+    with build_folders.tool_folder(TOOL, parent) as folder:
         yield folder
 
 
@@ -710,13 +863,14 @@ class Meter:
             _ = signal.setitimer(signal.ITIMER_REAL, 0)
             _ = signal.signal(signal.SIGALRM, previous)
 
-    def run(self, folder: Path, action: str) -> None:
+    def run(self, folder: Path, action: str, new: bool = False) -> bool:
+        """Run one action. Return False if the new pair gives a different result."""
         from scripts.lib.process_group import stop_process_group
 
         self.check()
-        command = box(folder, source=action == "_snapshot", objects=action == "_compare")
+        command = box(folder, source=action == "_snapshot", objects=action == "_compare", new=new)
         command.extend(["--ro-bind", str(self.path), "/tmp/scope-io", "--setenv", "TRIAL_DEVICES",
-                        " ".join(self.devices), "python3", "-I", "-B", "-u", "/tmp/trial.py", action])
+                        " ".join(self.devices), "python3", "-I", "-B", "-u", "/tmp/trial.py", action, *(["new"] if new else [])])
         with subprocess.Popen(command, start_new_session=True) as child:
             try:
                 descriptor = os.pidfd_open(child.pid)
@@ -726,8 +880,10 @@ class Meter:
                 finally:
                     os.close(descriptor)
                 self.check()
-                if child.wait():
-                    raise RuntimeError(f"Trial failed during {action}")
+                code = child.wait()
+                if code and not (new and code == DIFFERENT):
+                    raise RuntimeError(f"Trial failed during {action}{' of the new pair' if new else ''}")
+                return code == 0
             finally:
                 if child.returncode is None:
                     stop_process_group(child)
@@ -742,78 +898,124 @@ def check_scope(live: bool) -> Path:
         outer = admission_client.outer_reservation()
         if not isinstance(outer, admission_client.OuterReservation) or not admission_client.in_reservation(outer.reservation):
             raise PermissionError("A live trial requires a queue reservation")
-        _ = subprocess.run(["systemctl", "--user", "set-property", "--runtime", scope.name, "MemoryMax=16G"], check=True)
-        if int((scope / "memory.max").read_text()) != MEMORY:
-            raise RuntimeError("Cannot set the memory cap")
+        _ = subprocess.run(["systemctl", "--user", "set-property", "--runtime", scope.name,
+                            "MemoryMax=16G", "MemorySwapMax=0"], check=True)
+        if int((scope / "memory.max").read_text()) != MEMORY or int((scope / "memory.swap.max").read_text()):
+            raise RuntimeError("Cannot set the memory and swap caps")
     elif not scope.name.startswith("detached-python-tests-"):
         raise PermissionError("Start the fixture with detached_runs.py start --kind python-tests")
     return scope
 
 
-def execute(pair: Pair, live: bool, result: Path) -> int:
-    from scripts.buildlog.cgroup_capture import builds_path
-    from scripts.lib.atomic_file import write_text_atomic
-
-    scope = check_scope(live)
+def encrypted_devices() -> set[str]:
     devices = {path.parents[1].name for path in Path("/sys/dev/block").glob("*/dm/name")
                if path.read_text().strip() in ("cryptroot", "build")}
     if len(devices) != 2:
         raise RuntimeError("Cannot identify both encrypted devices")
-    if live:
-        try:
-            if not pressure_ok((builds_path() / "io.pressure").read_text()):
-                return 3
-        except OSError as error:
-            print("Cannot read pressure", error)
-            return 3
+    return devices
+
+
+def copy_allowed(folder: Path) -> bool:
+    """Check the pressure and the free space directly before the ledger copy."""
+    from scripts.buildlog.cgroup_capture import builds_path
+
+    try:
+        if not pressure_ok((builds_path() / "io.pressure").read_text()):
+            print("The pressure rule stopped the trial. No copy started. Wait and try again.", flush=True)
+            return False
+        free = shutil.disk_usage(folder).free
+    except OSError as error:
+        print("Cannot read the pressure or the free space. No copy started.", error, flush=True)
+        return False
+    if free < FREE:
+        print(f"The free space rule stopped the trial. {free} bytes are free and the rule needs {FREE}. "
+              + "No copy started. Wait and try again.", flush=True)
+        return False
+    return True
+
+
+def execute(pair: Pair, live: bool, result: Path) -> int:
+    from scripts.lib.atomic_file import write_text_atomic
+
+    scope = check_scope(live)
+    devices = encrypted_devices()
     start = time.monotonic()
     meter = Meter(scope / "io.stat", devices, start + SECONDS)
-    status = "Stopped"
+    status = "Not started"
+    started = False
+    skipped = ""
+    action = "_compare" if live else "_fixture"
     try:
         with capture() as folder:
             meter.stage(folder, pair, live)
+            if live and not copy_allowed(folder):
+                return 3
+            status, started = "Stopped", True
             if live:
-                meter.run(folder, "_snapshot")
-            meter.run(folder, "_compare" if live else "_fixture")
-        status = "Equal"
-        return 0
+                _ = meter.run(folder, "_snapshot")
+            _ = meter.run(folder, action)
+            if (folder / SKIPPED).exists():
+                skipped = " " + (folder / SKIPPED).read_text()
+            equal = pair.new is None or meter.run(folder, action, new=True)
+            if live and not equal:
+                # The private folder goes away. A person reads the full list after the run.
+                _ = shutil.copy(folder / DIFFERENCES, result.with_suffix(".differences.txt"))
+        status = "Different" if not equal else "Equal only in the completed passes" if skipped else "Equal"
+        return 0 if equal else DIFFERENT
+    except CaptureRefused as error:
+        print(error, flush=True)
+        return 3
     finally:
         read, written = traffic(meter.path, devices)
-        summary = f"{status}. Read {read} bytes. Wrote {written} bytes. Seconds {time.monotonic()-start:.3f}"
+        peak = int((scope / "memory.peak").read_text())
+        summary = (f"{status}.{skipped} Read {read} bytes. Wrote {written} bytes. "
+                   f"Peak memory {peak} bytes. Seconds {time.monotonic()-start:.3f}")
         print(summary, flush=True)
-        if live:
+        # A refusal before the ledger copy does not use up the pair.
+        if live and started:
             write_text_atomic(result, f"{pair}\n{summary}\n")
 
 
+def read_pair(parser: argparse.ArgumentParser, values: Sequence[str], new: Pair | None = None) -> Pair:
+    python, rust, folder, binary, library = values
+    for value, width in ((python, 40), (rust, 40), (binary, 64), (library, 64)):
+        if len(value) != width or not re.fullmatch("[a-f0-9]+", value):
+            parser.error("Use full lowercase commit IDs and SHA-256 values")
+    return Pair(python, rust, Path(folder).resolve(), binary, library, new)
+
+
 def main() -> int:
+    from scripts.lib.cancellation import exit_on_signal
+
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("python_commit", "rust_commit", "build_folder", "binary_sha256", "library_sha256"):
+    names = ("python_commit", "rust_commit", "build_folder", "binary_sha256", "library_sha256")
+    for name in names:
         _ = parser.add_argument(name)
+    _ = parser.add_argument("--new-pair", nargs=5, metavar=names, help="compare a second pair with the first pass")
     _ = parser.add_argument("--live", action="store_true")
     _ = parser.add_argument("--admitted", action="store_true", help=argparse.SUPPRESS)
     args = cast(dict[str, object], vars(parser.parse_args()))
-    pair = Pair(str(args["python_commit"]), str(args["rust_commit"]), Path(str(args["build_folder"])).resolve(),
-                str(args["binary_sha256"]), str(args["library_sha256"]))
-    for value, width in ((pair.python, 40), (pair.rust, 40), (pair.binary, 64), (pair.library, 64)):
-        if len(value) != width or not re.fullmatch("[a-f0-9]+", value):
-            parser.error("Use full lowercase commit IDs and SHA-256 values")
+    values = cast(list[str] | None, args["new_pair"])
+    pair = read_pair(parser, [str(args[name]) for name in names], read_pair(parser, values) if values else None)
     print(pair, flush=True)
-    result = Path.home() / ".local/state/ticket-live-trial" / (pair.key() + ".txt")
-    if not args["live"]:
-        return execute(pair, False, result)
-    if args["admitted"]:
-        with single_run(result):
-            return execute(pair, True, result)
-    with single_run(result.with_suffix(".request.txt")):
-        if result.exists():
-            raise FileExistsError(result)
-        return admit(pair)
+    state = Path.home() / ".local/state" / TOOL
+    result = state / (pair.key() + ".txt")
+    # A stop signal ends the block, so the run removes its copy.
+    with exit_on_signal():
+        if not args["live"]:
+            return execute(pair, False, result)
+        # All pairs share these locks. The request holds one while its worker holds the other.
+        if args["admitted"]:
+            with single_run(state / "live.lock", result):
+                return execute(pair, True, result)
+        with single_run(state / "request.lock", result):
+            return admit(pair)
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["_hold"]:
         hold(Path(sys.argv[2]), min(10.0, float(sys.argv[3])))
     elif __file__ == "/tmp/trial.py" and sys.argv[1].startswith("_"):
-        sandbox_main(sys.argv[1])
+        sys.exit(sandbox_main(sys.argv[1], sys.argv[2:] == ["new"]))
     else:
         sys.exit(main())

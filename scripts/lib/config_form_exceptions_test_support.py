@@ -302,6 +302,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/message/send.py", "CLAUDE_RELAY_MAX_BYTES",
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
     ),
+    InternalLiteral(
+        "scripts/message/send.py", "POSITION_TAIL_BYTES",
+        "Bound the end of a line that identifies a saved transcript position.",
+    ),
     ExternalLiteral(
         "scripts/message/send.py", "SEND_MESSAGE_SUMMARY_LIMIT",
         "Claude Code measures the SendMessage summary limit in UTF-16 code units.",
@@ -317,6 +321,14 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     ExternalLiteral(
         "scripts/prioritize/strip_generated.py", "PACKET_DATA_LIMIT",
         "Git pkt-line sets the payload limit after the four-byte header.",
+    ),
+    InternalLiteral(
+        "scripts/lint/scratch_references.py", "BLOCK_BYTES",
+        "Read notes in fixed blocks, so a large file does not fill the memory.",
+    ),
+    InternalLiteral(
+        "scripts/lint/scratch_references.py", "REACH_BYTES",
+        "The path pattern reads this many bytes before and after an id, and the overlap of two blocks follows it.",
     ),
     InternalLiteral(
         "scripts/production/hand_made_route.py", "CHUNK_BYTES",

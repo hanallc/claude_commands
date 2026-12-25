@@ -852,7 +852,8 @@ window.loadPage=()=>{
  document.querySelectorAll('.go-failure').forEach(line=>line.remove());
  unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();
 };
-window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
+window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;window.bindWords=bindActionWordsRetries;
+window.showNotice=answerNotice;
 })();"""
         with patch.object(list_page, "SCRIPT", script):
             self.browser_action_sequence(r"""
@@ -975,7 +976,7 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
  check(!kept() && !page().includes('Not sent: '),'Both texts end when the server has them: '+kept());
 
  // An item that waits for an answer can have no words field.
- goItemClosed=()=>false;
+ goItemClosed=()=>false;goItemField=()=>false;
  const waiting=document.querySelector('tbody[data-number="1"]');
  const composer=recordDetails(waiting).querySelector('[data-feedback-form] textarea[name="words"]');
  composer.replaceWith(Object.assign(document.createElement('input'),{type:'hidden',name:'words'}));
@@ -986,6 +987,46 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
  check(unsent().includes('Question words.'),'A card without a words field sends the words.');
  finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
  check(!kept(),'The server has the words of the card without a field.');
+
+ // The page can have an old card after the item gets a words field.
+ goItemField=()=>true;
+ keepWords(goWords(waiting,'Old card words.'));
+ states={'Old card words.':'unsaved'};
+ await load();
+ await read();
+ check(!unsent().includes('Old card words.') && kept()==='Old card words.','The words stay with nate: '+unsent());
+ check(page().includes('You wrote: “Old card words.”'),'The notice shows the words until the new card loads.');
+ const renewed=document.querySelector('tbody[data-number="1"]');
+ recordDetails(renewed).querySelector('[data-feedback-form] input[name="words"]').replaceWith(composer);
+ refreshMarkup=listSnapshot();
+ // The new card binds its field before the next read of the Go words.
+ bindWords(renewed);
+ check(composer.isConnected && composer.value==='Old card words.','The words return to the field of the new card.');
+ check(page().includes('Not sent: The Go could not be saved. Try again.') && !page().includes('You wrote: '),
+  'The notice keeps only the reason.');
+ await read();
+ check(!kept() && !unsent().includes('Old card words.'),'The page does not send words that the field has.');
+
+ // A later answer of the same ask can succeed before the field takes the words.
+ const first=()=>document.querySelector('tbody[data-number="1"]');
+ const wordsInput=()=>recordDetails(first()).querySelector('[data-feedback-form] [name="words"]');
+ const box=wordsInput();
+ box.value='';box.dispatchEvent(new Event('input'));
+ box.replaceWith(Object.assign(document.createElement('input'),{type:'hidden',name:'words'}));
+ // The page of the server has no notice line, so remove the old lines before the copy.
+ loadPage();
+ refreshMarkup=listSnapshot();
+ keepWords(goWords(first(),'Earlier words.'));
+ states={'Earlier words.':'unsaved'};
+ await load();
+ check(page().includes('You wrote: “Earlier words.”'),'The notice shows the earlier words.');
+ showNotice(first(),'You answered 800.',false,'A1');
+ wordsInput().replaceWith(box);
+ bindWords(first());
+ check(box.value==='Earlier words.' && !kept(),'The field takes the earlier words.');
+ const notices=()=>[...document.querySelectorAll('.go-failure,[data-answer-notice]')].map(line=>line.textContent).join(' | ');
+ check(page().includes('You answered 800.'),'The notice of the later answer stays: '+notices());
+ check(!page().includes('Not sent: '),'The older failure does not return: '+notices());
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the Go words of an open item.")
@@ -1260,6 +1301,11 @@ window.reloadRetries=async row=>{
  check(reads===1 && lostPosts().length===4,'Read the status again when the record is back.');
  check(recordDetails(current).querySelector('[data-action-words-retries] button')?.textContent==='Retry answer delivery',
   'Let nate send the answer again when the record is back.');
+ recordDetails(current).querySelector('[data-action-words-retries] button').click();
+ check(recordDetails(current).innerText.includes('Saved. Delivery is pending.') &&
+  !recordDetails(current).querySelector('[data-action-words-retries] button'),'Show the pending text after the refused send of the words.');
+ finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ check(recordDetails(current).innerText.includes('Sent the saved words.'),'Show the end of the Retry.');
  readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(current);
  const [keeper,id]=current.dataset.key.split('/');
@@ -1350,7 +1396,7 @@ window.reloadRetries=async row=>{
         names = staff_names.StaffNames(staff.snapshot())
         decision, = needs_me_items.decisions(MORTY.id, row.studio.display, names)
         self.assertIsInstance(decision, needs_me_items.MissingQuestionText)
-        _, markup = needs_me_items.render(MORTY.id, row.studio.display, names, NOW, approval=str,
+        _, markup, _asks = needs_me_items.render(MORTY.id, row.studio.display, names, NOW, approval=str,
             owner_name=str, text=list_page.item_text_html)
         words = " ".join(re.sub(r"<[^>]+>", " ", markup).split())
         self.assertIn("This item has no question text. Open it to read it. Open Ask a question", words)
@@ -1767,6 +1813,25 @@ window.reloadRetries=async row=>{
  await flush();await flush();
  check(!document.querySelector('tbody[data-number="2"]') &&
   failuresAbove().filter(line=>line.innerText.includes('(item 2)')).length===1,'Keep one failure after removal.');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the notice in the item dialog.")
+    def test_item_dialog_shows_only_the_last_refusal_of_an_open_card(self) -> None:
+        _ = self.add("Review totals", number=1)
+        _ = self.request(1)
+        self.mark(1)
+        self.browser_action_sequence(r"""
+ show('needs-me');
+ const refuse=async(detail,reason)=>{
+  detail.querySelector('[data-ask] [data-go-form] button').click();
+  finishPost({reason});await flush();
+  return [...detail.querySelectorAll('.go-failure,[data-answer-notice]')].map(line=>line.textContent).join(' | ');
+ };
+ const first=await refuse(recordDetails(row),'First refusal.');
+ check(recordIsOpen(row) && first==='Not sent: First refusal.','The open card does not show the first refusal. It shows: '+first);
+ row.querySelector('[data-wait-answer]').click();await flush();
+ const last=await refuse(document.querySelector('[data-list-linked-overlay]'),'Second refusal.');
+ check(last==='Not sent: Second refusal.','The dialog does not show only the second refusal. It shows: '+last);
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the order and the visible controls.")

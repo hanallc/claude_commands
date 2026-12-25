@@ -494,14 +494,24 @@ def fresh_alert(paths: WatchPaths, now: float) -> mac_idle_alert.SavedAlert | No
 
 def mac_reading(paths: WatchPaths, now: float) -> Reading:
     """Read the Mac idle watch result of this pass. It knows Mac claims, CI jobs and disk exclusions."""
+    from scripts.build_queue import mac_install_hold
+
     saved = fresh_alert(paths, now)
     if isinstance(saved, NoFreshAlert) or saved["state"] == "unreadable":
         return NO_CHANGE
     if saved["state"] == "unreachable":
         # The Mac reads unreachable only after a failed probe. While no step waits, its clear check ends the push.
         return Outage(UnreachableMacAlert(saved), saved["since"]) if saved["waiting"] else NO_CHANGE
-    if saved["state"] == "idle" and saved["cause"] in ("free", "claim_idle", "disk") and saved["waiting"]:
-        return Outage(StepsWait(saved["waiting"]), FIRST_SEEN)
+    if mac_install_hold.alerted_install_holds_mac(paths.mac.admission):
+        return NO_OUTAGE
+    if "continuing_outage" in saved:
+        return NO_CHANGE
+    if saved["state"] == "idle" and saved["cause"] in ("free", "claim_idle", "disk"):
+        if saved["waiting"]:
+            return Outage(StepsWait(saved["waiting"]), FIRST_SEEN)
+        # A younger step waits, so the outage continues.
+        if saved.get("all_waiting"):
+            return NO_CHANGE
     return NO_OUTAGE
 
 
@@ -771,7 +781,8 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
         return
     path = paths.state / f"{machine}-block.json"
     saved = fresh_alert(paths, now)
-    if isinstance(saved, NoFreshAlert) or (saved["state"], saved["cause"]) != ("idle", "blocked"):
+    if isinstance(saved, NoFreshAlert) or (
+            "continuing_outage" not in saved and (saved["state"], saved["cause"]) != ("idle", "blocked")):
         path.unlink(missing_ok=True)
         return
     try:
@@ -781,13 +792,22 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
     if isinstance(block, mac_test.NoMacBlock) or nate_ordered(block, machine):
         path.unlink(missing_ok=True)
         return
-    since = max(saved["since"], block.since.timestamp())
-    if now - since < notice:
-        return
     previous = read_block_notice(path)
-    notice_row: SavedBlockNotice = {"since": since, "sent": []}
-    if not isinstance(previous, NoSavedNotice) and int(previous["since"]) == int(since):
-        notice_row["sent"] = previous["sent"]
+    notice_row: SavedBlockNotice = {"since": max(saved["since"], block.since.timestamp()), "sent": []}
+    if "continuing_outage" in saved:
+        if saved["state"] == "busy":
+            # A GitHub job runs. Its time does not count, and this block keeps its sent messages.
+            notice_row["since"] = now
+            if not isinstance(previous, NoSavedNotice) and previous["since"] >= block.since.timestamp():
+                notice_row["sent"] = previous["sent"]
+            mac_idle.write_record(path, notice_row)
+        return
+    if not isinstance(previous, NoSavedNotice) and int(notice_row["since"]) <= previous["since"] <= now:
+        notice_row = previous
+    since = notice_row["since"]
+    # A failed install that holds the Mac has its own alert. The wait starts again when that hold ends.
+    if now - max(since, mac_idle_alert.message_wait_start(saved)) < notice:
+        return
     showrunner = holder_showrunner(block)
     holder = display_field(block.holder)
     text = (f"Machine watch: {holder} has blocked the Mac for {int((now - since) // 60)} min, and the Mac ran no "

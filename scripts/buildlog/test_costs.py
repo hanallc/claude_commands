@@ -83,6 +83,20 @@ class CostTests(unittest.TestCase):
             self.assertEqual(len(queries), 2)
             self.assertTrue(all(empty.path in query and source.path not in query for query in queries))
 
+    def test_monthly_sources_and_first_events_come_from_covering_indexes(self) -> None:
+        with closing(self.fixture.connection(fixtures.build("local", 10))) as connection:
+            source = costs.IndexedMonthlySource("natedev", 0, 1, True, "natedev/profiles.jsonl")
+            queries: list[str] = []
+            connection.set_trace_callback(queries.append)
+            _ = costs.indexed_monthly_sources(connection)
+            _ = costs.first_source_times(connection, [source], costs.FirstSourceTimes())
+            connection.set_trace_callback(None)
+            plan = [row[3] for query in queries for row in cast(
+                list[tuple[int, int, int, str]], connection.execute("EXPLAIN QUERY PLAN " + query).fetchall())]
+        self.assertIn("SCAN gate_runs USING COVERING INDEX gate_runs_cloud_files", plan)
+        for table in ("steps", "calls"):
+            self.assertIn(f"SEARCH {table} USING COVERING INDEX {table}_first_event (src=?)", plan)
+
     def test_empty_and_eventless_monthly_sources_never_activate_a_machine(self) -> None:
         path = self.fixture.fixture.root/"aws/2026-11.jsonl"
         path.parent.mkdir(parents=True)

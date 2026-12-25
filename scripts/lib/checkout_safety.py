@@ -213,6 +213,7 @@ class WorktreeKeepReason(Enum):
     RETIREMENT_CHANGED = "the retirement check failed"
     RESCUE_FAILED = "Git could not preserve the commits"
     HEAD_CHANGED = "the checkout HEAD changed after the save"
+    COMMIT_UNTOLD = "no message names its commit"
     ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
     DIRTY = "the worktree has tracked or untracked changes"
     IGNORED_FILES = "the worktree has ignored files that no build or tool makes again"

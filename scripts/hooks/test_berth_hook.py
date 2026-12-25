@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping
 from typing import TextIO, cast, override
 from unittest import mock
 
-from scripts.berth import work_name
+from scripts.berth import holders, work_name
 from scripts.direct import phase_reservation  # noqa: E402
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.production import staff  # noqa: E402
@@ -37,7 +37,7 @@ from scripts.hooks import berth_edit_check
 from scripts.lib import berth_board, berth_bound, copy_record, hook_limit
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib.test_berth_board import envelope as board_envelope
+from scripts.lib.test_berth_board import envelope as board_envelope, snapshot as board_snapshot
 
 HOOK = Path(__file__).with_name("pre-tool-use-berth.py")
 SHELL_HOOK = Path(__file__).with_name("post-tool-use-berth.py")
@@ -96,8 +96,10 @@ def wait_for_the_limit(*_arguments: object) -> None:
     time.sleep(600)
 
 
-def envelope(status: str, message: str = "", acquisition: dict[str, str] | None = None) -> dict[str, object]:
+def envelope(status: str, message: str = "", acquisition: dict[str, str] | None = None, *answered: str) -> dict[str, object]:
     data: dict[str, object] = {"acquisition": acquisition} if acquisition else {}
+    if answered:
+        data["answered"] = answered
     return {"verb": "check", "status": status, "message": message, "payload": {"kind": "check", "data": data}}
 
 
@@ -1069,6 +1071,25 @@ class BerthHookTests(unittest.TestCase):
         self.quiet_answer(new)
         self.assert_overlap_notice(f"{new}: held by /tmp/worker")
 
+    def test_a_write_after_the_release_of_a_reported_claim_is_checked(self) -> None:
+        lib = self.repo / "src" / "lib.rs"
+        self.environment["CARGO_BERTH_SESSION_ID"] = work_name.legacy_work_name(DIRECTOR, "15")
+        line = f"cargo-berth reserved src/lib.rs for this worktree (new reservation {RESERVATION})"
+        for held in ([], ["src/held.rs"]):
+            with self.subTest(held=held):
+                _ = lib.write_text("fn b() {}\n")
+                active = self.own_board({"stage": "active"}, "2026-12-22T09:14:06.582Z")
+                _ = (self.root / "answer.json.board").write_text(json.dumps(active))
+                self.hook_answer(line, stop=False, foreign_held_files=held)
+                self.assert_overlap_notice(line)
+                _ = (self.root / "answer.json.board").write_text(json.dumps(self.released_now()))
+                _ = lib.write_text("fn c() {}\n")
+                self.quiet_answer()
+                self.assertEqual(self.shell_hook().stdout, "")
+                self.assertEqual(self.berth_calls()[-1]["argv"], ["check", "src/lib.rs", "--json"])
+                self.forget_checked_files()
+                _ = self.state(AWAITING)
+
     def test_a_refusal_keeps_the_overlap_report_of_cargo_berth(self) -> None:
         # List 6006: the command also changed a file that no files list has.
         self.open_second_phase()
@@ -1265,6 +1286,294 @@ class BerthHookTests(unittest.TestCase):
                 self.assertEqual(self.checks()[before:], asked)
                 self.assertEqual(self.state()["kind"], "active")
 
+    DEFAULT_ORDER: str = "The default answer of this repository recorded that the first ready checkpoint merges first."
+
+    def test_the_order_of_a_default_answer_is_a_notice_one_time(self) -> None:
+        new = self.blocked_and_free_file()
+        del self.environment["FAKE_BERTH_BLOCKED"]
+        self.answer(envelope("clear", "", acquired(), "product-1"))
+        # The check has two files, and the holder has only one of them.
+        self.assert_overlap_notice(f"Another unit also holds these files. {new}: held by /tmp/worker (branch "
+                                   + f"product-worker, reservation product-1). {self.DEFAULT_ORDER} Continue your work. "
+                                   + "Tell your unit director.")
+        self.assertEqual(self.checks(), [["src/lib.rs", new]])
+        self.answer(envelope("clear", acquisition=acquired()))
+        self.assertEqual(self.shell_hook().stdout, "")
+        self.forget_checked_files()
+        self.assertEqual(self.shell_hook().stdout, "")
+        self.assertEqual(self.checks(), [["src/lib.rs", new]] * 2)
+
+    def test_the_order_of_a_default_answer_beside_an_overlap_keeps_both_texts(self) -> None:
+        new = self.blocked_and_free_file()
+        self.answer(envelope("clear", "", acquired(), "other-1"))
+        # The board does not have other-1, so the notice has its id.
+        self.assert_overlap_notice(f"src/lib.rs: held by reservation other-1. {self.DEFAULT_ORDER} Continue your work. Tell "
+                                   + "your unit director. Another unit holds files that this worktree changed. "
+                                   + f"{new}: held by reservation product-1. Continue your work.")
+        self.assertEqual(self.checks(), [["src/lib.rs", new], ["src/lib.rs"]])
+
+    def test_the_order_of_a_default_answer_keeps_the_report_of_cargo_berth(self) -> None:
+        new = self.blocked_and_free_file()
+        del self.environment["FAKE_BERTH_BLOCKED"]
+        self.answer(envelope("clear", "", acquired(), "product-1"))
+        self.hook_answer(incursion(new), stop=True)
+        answer = str(self.shell_hook_here()["systemMessage"])
+        self.assertIn(incursion(new), answer)
+        self.assertIn(self.DEFAULT_ORDER, answer)
+
+    def test_the_edit_hook_allows_the_edit_and_names_the_order_of_a_default_answer(self) -> None:
+        self.answer(envelope("clear", "", acquired(), "product-1"))
+        result = self.hook(patch_text("*** Update File: src/lib.rs"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notice = ("Another unit also holds these files. src/lib.rs: held by reservation product-1. "
+                  + f"{self.DEFAULT_ORDER} Continue your work. Tell your unit director.")
+        self.assertEqual(json.loads(result.stdout), {
+            "systemMessage": notice, "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": notice}})
+
+    def test_the_first_edit_of_a_phase_names_the_order_that_its_claim_recorded_one_time(self) -> None:
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(phase_reservation.commit_id(self.repo, "HEAD") + "\n")
+        decide = cast(Callable[[str], int], runpy.run_path(str(HOOK))["decide"])
+        payload = json.dumps({"tool_name": "apply_patch", "cwd": str(self.repo), "tool_input": {
+            "command": patch_text("*** Update File: src/lib.rs")}})
+        overlap = (phase_reservation.CheckAnswer("answered", "", None), {"blockers": [EARLIER]})
+        held = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", phase_reservation.Acquisition(RESERVATION, RUN, HEAD))
+        refused = phase_reservation.CheckAnswer("ordering_cycle", "A cycle", None)
+        notice = (f"Another unit also holds these files. src/lib.rs: held by reservation {EARLIER}. The claim recorded that this "
+                  + "work merges after these holders. Continue your work. Tell your unit director.")
+
+        def edit() -> str:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(decide(payload), 0)
+            return output.getvalue()
+
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=True),
+              mock.patch.object(phase_reservation, "_run_claim", side_effect=[overlap, (refused, {}), overlap, (held, {})])):
+            # The refused retry records no order.
+            refusal = edit()
+            self.assertIn("ordering_cycle", refusal)
+            self.assertNotIn("also holds these files", refusal)
+            self.assertEqual(json.loads(edit()), {"systemMessage": notice, "hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "additionalContext": notice}})
+            self.assertEqual(edit(), "")
+
+    def test_the_notice_groups_the_paths_by_their_holders(self) -> None:
+        def entry(name: str, *scopes: str) -> berth_board.Reservation:
+            return berth_board.Reservation(name, "main", Path("/tmp") / name, f"refs/heads/{name}", scopes, "active", "blocking",
+                                           merge_extent=berth_board.MergeProtected(scopes))
+
+        board = berth_board.Board((entry("h1", "file:a", "file:b"), entry("h2", "file:b", "file:c"), entry("h3", "file:c")))
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              mock.patch.object(berth_board, "read_board", return_value=board)):
+            orders = holders.default_orders(self.repo, ["a", "b", "c", "d"], answered=("h1", "h2", "gone"), after=("h3",))
+        first, second, third = (f"/tmp/{name} (branch {name}, reservation {name})" for name in ("h1", "h2", "h3"))
+        self.assertEqual(holders.default_order_notice(orders, ""), (
+            f"Another unit also holds these files. a: held by {first}. b: held by {first} and {second}. c: held by {second}. "
+            + f"a, b, c, d: held by reservation gone. {self.DEFAULT_ORDER} "
+            + f"Another unit also holds these files. c: held by {third}. The claim recorded that this work merges after these holders."))
+        # The short form does not count a holder that the board does not show for the file.
+        config = self.root / "notice-config"
+        config.mkdir()
+        size = len(holders.default_order_notice(orders, ""))
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            for limit, expected in ((1, "files: 4 files. "), (size, "files. a: held by"),
+                                    (size - 1, "files: a (1 holder), b (2 holders), c (1 holder), d. ")):
+                _ = (config / "production.conf").write_text(f"# whole: 1..\nberth_notice_max_chars={limit}\n")
+                with self.subTest(limit=limit):
+                    self.assertIn(expected, holders.default_order_notice(orders, ""))
+
+    # Four files and the numbers of the 25 reservations that hold each one.
+    MANY_HOLDERS: dict[str, tuple[int, ...]] = {
+        "crates/hana/src/tool/geometry.rs": tuple(range(20)), "docs/hana/hana-organon-design.md": tuple(range(15, 24)),
+        "crates/hana/src/tool/mod.rs": (3, 4, 24), "docs/hana/one.md": (24,)}
+    MANY_HELD: str = ("crates/hana/src/tool/geometry.rs (20 holders), docs/hana/hana-organon-design.md (9 holders), "
+                      + "crates/hana/src/tool/mod.rs (3 holders), docs/hana/one.md (1 holder)")
+
+    def many_holders(self) -> tuple[str, ...]:
+        """Write the four files and a board with their holders. Return the reservation ids."""
+        for path in self.MANY_HOLDERS:
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            _ = (self.repo / path).write_text("text\n")
+        entries: list[object] = []
+        names = tuple(f"01a25692-9bbe-7182-b112-{number:012d}" for number in range(25))
+        for number, name in enumerate(names):
+            scopes = [{"kind": "file", "path": path} for path, held in self.MANY_HOLDERS.items() if number in held]
+            entries.append({**board_snapshot(name), "scopes": scopes,
+                            "merge_extent": {"status": "not_derived", "protection": scopes}})
+        self.board_of(*entries)
+        return names
+
+    def board_of(self, *entries: object) -> None:
+        board = board_envelope(populated=False)
+        payload = cast(dict[str, object], board["payload"])
+        cast(dict[str, object], payload["data"])["targets"] = [{"reservations": list(entries)}]
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board))
+
+    def holders_command(self, command: str) -> tuple[int, str, str]:
+        """Run this command text in a shell whose ~/.claude is this checkout."""
+        home = self.root / "home"
+        home.mkdir(exist_ok=True)
+        if not (home / ".claude").is_symlink():
+            (home / ".claude").symlink_to(HOOK.parents[2])
+        environment = {**self.environment, "HOME": str(home), "CLAUDE_PYTHON": sys.executable}
+        result = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False, cwd=self.root,
+                                env=environment, timeout=TEST_HANG_GUARD_SECS)
+        return result.returncode, result.stdout, result.stderr
+
+    def test_the_edit_notice_of_many_holders_is_short_and_its_command_shows_them(self) -> None:
+        names = self.many_holders()
+        self.answer(envelope("clear", "", acquired(), *names))
+        result = self.hook(patch_text(*(f"*** Update File: {path}" for path in self.MANY_HOLDERS)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notice = str(cast(dict[str, object], json.loads(result.stdout))["systemMessage"])
+        command = holders.show_holders([self.repo])
+        self.assertEqual(notice, f"Another unit also holds these files: {self.MANY_HELD}. {self.DEFAULT_ORDER} "
+                         + f"Continue your work. Tell your unit director. {command}")
+        self.assertLessEqual(len(notice), holders.notice_limit())
+        code, output, errors = self.holders_command(notice.split("`")[1])
+        self.assertEqual(code, 0, errors)
+        lines = output.splitlines()
+        self.assertEqual([line for line in lines if not line.startswith("  ")], sorted(self.MANY_HELD.split(", ")))
+        self.assertEqual(len(lines), 4 + 20 + 9 + 3 + 1)
+        self.assertEqual(lines[-1], f"  /tmp/worker (branch product-worker, reservation {names[24]})")
+
+    def test_a_refusal_keeps_the_limit_for_the_order_of_many_holders(self) -> None:
+        self.open_second_phase()
+        names = self.many_holders()
+        _ = (phase_reservation.phase_directory(self.session_dir, "15") / phase_reservation.FILES_FILE).write_text(
+            "".join(f"{path}\n" for path in self.MANY_HOLDERS))
+        self.answer(envelope("clear", "", acquired(), *names))
+        self.environment["FAKE_BERTH_BLOCKED"] = "src/panels/a.rs"
+        result = self.hook(patch_text(*(f"*** Update File: {path}" for path in self.MANY_HOLDERS),
+                                      "*** Add File: src/panels/a.rs"))
+        output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
+        self.assertEqual(output["permissionDecision"], "deny")
+        added = output["permissionDecisionReason"].partition("reservation product-1. ")[2].partition(" Do not retry")[0]
+        self.assertEqual(added, f"Another unit also holds these files: {self.MANY_HELD}. {self.DEFAULT_ORDER} "
+                         + holders.show_holders([self.repo]))
+        self.assertLessEqual(len(added), holders.notice_limit())
+
+    def test_the_shell_notice_of_many_holders_is_short_beside_a_long_refusal(self) -> None:
+        blocked = self.blocked_and_free_file()
+        own = cast(object, json.loads(json.dumps(board_snapshot("own-1")).replace("/tmp/worker", str(self.repo))))
+        both = board_snapshot("product-1")
+        _ = self.many_holders()
+        board = cast(dict[str, object], json.loads((self.root / "answer.json.board").read_text()))
+        self.board_of(own, both, *self.board_targets(board))
+        self.answer(envelope("reservation_limit_reached", "The limit is 192. " * 200))
+        answer = cast(dict[str, object], json.loads(self.shell_hook().stdout))
+        notice = str(answer["systemMessage"])
+        self.assertLessEqual(len(notice), holders.notice_limit())
+        for text in ("Another unit holds files that this worktree changed: ", "crates/hana/src/tool/geometry.rs (20 holders)",
+                     "The check of src/lib.rs was not clear: reservation_limit_reached: The limit is 192. The limit",
+                     "... Continue your work. Both changes stay in the files. No claim and no order was recorded for these "
+                     + "files. Send your unit director these file names and the name of the other unit. The director decides "
+                     + "the order. The next shell command checks these files again. "
+                     + holders.show_holders([self.repo])):
+            self.assertIn(text, notice)
+        self.assertNotIn(f"{blocked} (", notice)
+
+    def board_targets(self, board: dict[str, object]) -> list[object]:
+        payload = cast(dict[str, object], board["payload"])
+        targets = cast(list[dict[str, list[object]]], cast(dict[str, object], payload["data"])["targets"])
+        return targets[0]["reservations"]
+
+    def order(self, recorded: holders.RecordedOrder, *held: tuple[str, int]) -> list[holders.DefaultOrder]:
+        return [holders.DefaultOrder(self.repo, (path,), holders.KnownHolders(tuple(
+            f"unit other-unit (branch b{number}, reservation 01a25692-9bbe-7182-b112-{number:012d})"
+            for number in range(count))), recorded) for path, count in held]
+
+    def test_a_notice_at_the_limit_is_complete_and_a_longer_one_is_short(self) -> None:
+        limit = holders.notice_limit()
+        first = holders.RecordedOrder.FIRST_READY
+        room = limit - len(holders.default_order_notice(self.order(first, ("a", 1)))) + 1
+        complete = holders.default_order_notice(self.order(first, ("a" * room, 1)))
+        self.assertEqual(len(complete), limit)
+        self.assertIn(f"these files. {'a' * room}: held by unit other-unit", complete)
+        short = holders.default_order_notice(self.order(first, ("a" * (room + 1), 1)))
+        self.assertLessEqual(len(short), limit)
+        self.assertIn("Another unit also holds these files: ", short)
+        prefixed = holders.default_order_notice(self.order(first, ("a" * room, 1)), prefix="phase reservation:")
+        self.assertTrue(prefixed.startswith("phase reservation: Another unit also holds these files: "))
+        self.assertLessEqual(len(prefixed), limit)
+
+    def test_a_short_notice_counts_the_files_that_do_not_fit(self) -> None:
+        first, after = holders.RecordedOrder
+        paths = [f"scripts/folder/file_{number:02d}.py" for number in range(60)]
+        many = self.order(first, *((path, 2) for path in paths))
+        notice = holders.default_order_notice(many)
+        shown = notice.count("(2 holders)")
+        self.assertGreater(shown, 3)
+        self.assertIn(f"{', '.join(f'{path} (2 holders)' for path in paths[:shown])} and {60 - shown} more files. "
+                      + self.DEFAULT_ORDER, notice)
+        long = "a" * 5000
+        for orders, expected in (
+                (self.order(first, (long, 1)), "these files: 1 file. "),
+                (self.order(first, (long, 1), ("b", 1)), "these files: b (1 holder) and 1 more file. "),
+                # Each order names its own files and its own count.
+                ([*many, *self.order(after, *((path, 1) for path in paths))],
+                 f"{self.DEFAULT_ORDER} Another unit also holds these files: {paths[0]} (1 holder), ")):
+            with self.subTest(expected=expected):
+                text = holders.default_order_notice(orders, prefix="phase reservation:")
+                self.assertIn(expected, text)
+                self.assertLessEqual(len(text), holders.notice_limit())
+                self.assertTrue(text.endswith(f"Continue your work. Tell your unit director. {holders.show_holders([self.repo])}"))
+
+    def test_the_command_shows_the_holders_of_the_files_and_the_folders_of_a_worktree(self) -> None:
+        def entry(name: str, root: Path, scope: str) -> dict[str, object]:
+            kind, path = scope.split(":")
+            scopes = [{"kind": kind, "path": path}]
+            return {**board_snapshot(name), "scopes": scopes, "merge_extent": {"status": "not_derived", "protection": scopes},
+                    "holder": {"worktree_root": str(root), "branch": {"kind": "attached", "reference": f"refs/heads/{name}"}}}
+
+        other = Path("/tmp/worker")
+        self.board_of(entry("own", self.repo, "tree:src"), entry("h1", other, "file:src/a.rs"), entry("h2", other, "tree:src/b"),
+                      entry("h3", other, "file:docs/c.md"), entry("h4", other, "file:src/a.rs"), entry("h5", other, "file:d"),
+                      entry("h6", other, "file:new/b/x.rs"))
+        (self.repo / "docs").mkdir()
+        (self.repo / "link").symlink_to("docs")
+        _ = (self.repo / "docs/c.md").write_text("text\n")
+
+        def held(path: str, *names: str) -> str:
+            return "\n".join([path, *(f"  /tmp/worker (branch {name}, reservation {name})" for name in names), ""])
+
+        command = holders.show_holders([self.repo]).split("`")[1]
+        for files, expected in (
+                ("", held("docs/c.md (1 holder)", "h3") + held("src/a.rs (2 holders)", "h1", "h4") + held("src/b/ (1 holder)", "h2")),
+                (" d free.rs", held("d (1 holder)", "h5")),
+                (" src/b/deep/", held("src/b/deep/ (1 holder)", "h2")),
+                (f" {shlex.quote(str(self.repo / 'docs/c.md'))}", held("docs/c.md (1 holder)", "h3")),
+                (" docs", held("docs/c.md (1 holder)", "h3")),
+                (" link/", held("docs/c.md (1 holder)", "h3")),
+                # This folder is not on disk here.
+                (" new/b", held("new/b/x.rs (1 holder)", "h6")),
+                (" src/b/deep.rs", held("src/b/deep.rs (1 holder)", "h2")),
+                (f" {shlex.quote(str(self.repo / 'docs'))}", held("docs/c.md (1 holder)", "h3")),
+                (" free.rs", "No other unit holds these files.\n")):
+            with self.subTest(files=files):
+                self.assertEqual(self.holders_command(command + files), (0, expected, ""))
+        self.assertEqual({str(call["argv"]) for call in self.berth_calls()}, {"['board', '--json']"})
+        for outside in ("/elsewhere/a.rs", "../a.rs"):
+            with self.subTest(outside=outside):
+                self.assertEqual(self.holders_command(f"{command} {outside}"),
+                                 (1, "", f"{outside}: not in the worktree {self.repo.resolve()}\n"))
+        _ = (self.root / "answer.json.board").write_text(json.dumps({"verb": "board", "status": "ledger_unreadable"}))
+        code, output, errors = self.holders_command(command)
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("the board is not readable", errors)
+
+    def test_a_refusal_after_the_order_of_a_default_answer_names_both(self) -> None:
+        self.open_second_phase()
+        self.answer(envelope("clear", "", acquired(), "product-1"))
+        self.environment["FAKE_BERTH_BLOCKED"] = "src/panels/a.rs"
+        result = self.hook(patch_text("*** Update File: src/lib.rs", "*** Add File: src/panels/a.rs"))
+        output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertIn("blocked_by_overlap: held by reservation product-1. Another unit also holds these files. "
+                      + f"src/lib.rs: held by reservation product-1. {self.DEFAULT_ORDER} Do not retry",
+                      output["permissionDecisionReason"])
+
     def test_a_free_file_that_gets_no_claim_beside_an_overlap_is_named(self) -> None:
         new = self.blocked_and_free_file()
         self.answer(envelope("reservation_limit_reached", "The limit is 192"))
@@ -1361,7 +1670,7 @@ class BerthHookTests(unittest.TestCase):
     def test_a_holder_with_a_staff_row_has_its_staff_name(self) -> None:
         board = berth_board.Reservation("r1", "main", self.repo / "src", "refs/heads/b1", (), "active", "blocking")
         with mock.patch.dict(os.environ, self.environment, clear=True):
-            name = berth_edit_check.holder_name(board)
+            name = holders.holder_name(board)
         self.assertEqual(name, "unit design-unit (branch b1, reservation r1)")
 
     def other_unit_holds(self, holder: Path) -> None:
@@ -2064,6 +2373,20 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual((code, self.state()), (1, ACTIVE_EARLIER))
         self.assertIn(f"reservation {EARLIER} is released on the board, and nothing of this phase changed",
                       errors.getvalue())
+
+    def test_the_backstop_names_the_order_of_a_default_answer_one_time(self) -> None:
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        self.answer(envelope("clear", "", acquired(), "product-1"))
+        code, output = self.backstop()
+        self.assertEqual(code, 0)
+        self.assertEqual(output.splitlines(), [
+            "phase reservation: Another unit also holds these files. src/lib.rs: held by reservation product-1. "
+            + f"{self.DEFAULT_ORDER} Continue your work. Decide the order if this is wrong. "
+            + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder.",
+            f"phase reservation: Active, reservation {RESERVATION}"])
+        _ = self.state(AWAITING)
+        self.answer(envelope("clear", acquisition=acquired()))
+        self.assertEqual(self.backstop(), (0, f"phase reservation: Active, reservation {RESERVATION}\n"))
 
     def test_the_backstop_fails_on_a_refused_check(self) -> None:
         self.answer(envelope("blocked_by_overlap", "held elsewhere"))

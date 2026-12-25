@@ -51,7 +51,7 @@ Older records have NULL module times because they did not record them.
 Results from older cloud boxes can omit these times.
 A cloud row with only one of the two times records neither.
 Jobs that never start also omit them.
-Index schema 40 rebuilds from the JSON lines without changing them.
+A new index schema rebuilds from the JSON lines without changing them.
 
 Order the latest run's module attempts with this query:
 
@@ -666,6 +666,19 @@ For AWS, the controller on natedev records the stop when it accepts the box resu
 A request that expires before launch uses the cloud request lifetime limit.
 The build queue client writes one line when its configured `unreachable_limit_seconds` stops or refuses work.
 
+### Indexes outside the schema hash
+
+`UNHASHED_INDEXES` in `scripts/buildlog/index.py` lists the indexes that are not in the schema hash.
+The next index update adds a missing one to the current file, so the file is not built again.
+That update holds the update lock until the index is complete. Other updates wait for the lock.
+A reader gives the same rows without these indexes, but it reads more data.
+
+- `gate_modules_passing_history` and `gate_runs_passing_history` serve the gate time limits.
+- `steps_cost_window` holds each field in `COST_STEP_COLUMNS`. The cost query selects the same list, so the search does not read the large step rows.
+- `tests_failed` holds only the failed and timed out tests.
+- `gate_runs_cloud_files` names the log files that hold cloud gate runs.
+- `steps_first_event` and `calls_first_event` give the first event of each monthly log.
+
 ### The gate script
 
 **Invocation.** `gate.py --merge-branch B --unit-branch U --checkpoint C --previous-checkpoint P --unit NAME --phase LABEL [--production <showrunner name>] [--change-review LIST] [--repo/--checkout DIR] [--body TEXT] [--promote] [--promote-only] [--main-repo ~/.claude] [--full]`.
@@ -1188,6 +1201,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   When a cleanup removed the output of a main checkout, the run makes the folder again.
   Numbered copies use their own `target` folder.
   A checkout without a model output uses `$TMPDIR/test-runs`. The run stops when that folder is in a session, unit or shared test root.
+  A style test with a repository or ledger fixture keeps the fixture in an `r*` folder in `/dev/shm/test-runs` when the machine has `/dev/shm`.
   A nested legacy run uses the parent of the current run folder.
   A gate job without `MERGE_GATE_MODULE_DIR` keeps the timed runner folders in its `TMPDIR`.
   A direct timed runner selects the output from the checkout that contains `start_dir`.
@@ -1840,11 +1854,11 @@ Quota reminders run in `scripts/whoami/test_quota_alert.py` and nine subject mod
 
 **`scripts/lib/release_waiter.py`**
 - `local_release_waiter(holders, release) -> LocalReleaseEvents | IntervalReleasePolling`. `LocalReleaseEvents` watches the directories and their existing parents through inotify via ctypes, re-arms replaced directories, and treats queue overflow as a change. `IntervalReleasePolling` sleeps the caller's interval; it is used where libc has no inotify (macOS) or the call returns ENOSYS/ENOTSUP.
-- `queue_place.py`, `gate.py`, `wait_for_test_state.py`, `copy_watch.py`, `build_targets.py` and `local_release_wait.py` import it.
+- `gate.py`, `wait_for_test_state.py`, `copy_watch.py`, `build_targets.py`, `scripts/build_queue/memory_feed.py` and `scripts/build_queue/memory_files.py` import it.
 
 **`scripts/direct/local_release_wait.py`**
-- `wait_for_local_release(seconds, call_id)` arms the watch before reading target state.
-  It returns when the hold ends or the deadline is reached.
+- `check_local_release(call_id, episode)` makes one check and does not wait. It returns None when the run must ask the queue again.
+  If not, it prints the paths to watch (the holder directory and its files, and queue files where the wait needs them), their stamps, and `refresh <seconds>`: half of `estimate_refresh_seconds`. The shell loop of `verify.sh` waits.
   `verify.sh` calls its script; `VERIFY_LOCAL_RELEASE_WAIT_SCRIPT` overrides the path.
 
 **`scripts/direct/wait_for_test_state.py`**
@@ -2233,15 +2247,26 @@ Memory-growth reproductions use a bounded scope, such as `MemoryMax=3G` with swa
 The gate owns each module folder through a `tool_folder` context.
 The gate passes the absolute path of the module folder in `MERGE_GATE_MODULE_DIR`.
 The runner puts its config-read log, scratch root, and review root inside that folder.
-Before test discovery, the runner guards the real home’s `.claude/config` against Python writes.
+Before test discovery, the runner guards the real home’s `.claude/config` against Python reads and writes.
 Python child processes inherit the guard through a temporary startup hook.
 The runner removes the hook at the end of the run. A child checks that the hook still exists before it records a violation.
 The guard records a violation in the module folder even when a test catches the error.
 The gate reads that record as a tripwire and fails the module without a rerun.
 For directory entry changes, the guard resolves symlinks in the parent path.
 For file content writes, it also resolves the final symlink.
+For a read, the guard checks only the open of a file. A list or a stat of the live folder passes.
+It compares the path as the program gives it, without extra slashes and dot parts, and resolves no symlink.
+The error for a read says to set `CONF_DIR` or to give the test its own settings.
+In a run of `module_run.py` by hand with no `CONF_DIR` or an empty one, the tests read the settings of the checkout that holds the runner.
+This is true for the launcher of the worktree and for the installed launcher in `~/.claude`.
+The startup hook of the installed launcher reads its own live settings, so the runner prepares the test process before it starts the guard.
+The runner removes `CONF_DIR` again after the tests, because the removal of its folders on the live build root fails while a test has `CONF_DIR` set.
+With a `CONF_DIR` from the caller, such a run ends with this removal error and exit 1, also when each test passes.
+If the checkout that holds the runner is the live folder, the guard refuses the read. Use the runner of a worktree.
+On an AWS test machine, the live folder is a link to the settings of the tested checkout, so a resolved path cannot show a live read.
 
-The guard covers Python file operations that emit audit events. Non-Python programs run outside the guard.
+The guard covers the opens and the changes of files that Python reports as audit events. Non-Python programs, such as shell scripts, run outside the guard.
+All modules of one run share the settings folder of the tested checkout. The guard does not protect that folder.
 Python children can bypass the hook by replacing `PYTHONPATH` or disabling Python startup hooks.
 Writes through an already open file descriptor also fall outside the guard.
 The Python open audit event omits the directory descriptor. The guard skips relative paths in this event.

@@ -470,7 +470,7 @@ function openRecordOverlay(item,close){
 function recordDetails(item){return item?.openDetails ?? item?.querySelector('[data-detail]>td');}
 function actionNoticeStatus(item,questionKey){
  const selector=questionKey===undefined ? '[data-send-status]:not([data-studio-question-card] *)' :
-  '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]';
+  '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status],[data-agent-reply="'+CSS.escape(questionKey)+'"] [role=alert]';
  return recordDetails(item)?.querySelector(selector);
 }
 function recordIsOpen(item){return item?.querySelector('.list-toggle')?.getAttribute('aria-expanded')==='true';}
@@ -1094,8 +1094,12 @@ function presentNewDetail(item,children,wasMissing){
  presentItemRevision(item,options.itemRevision(item),(row,detail)=>{
   const slot=options.retainedDetailSlot;
   const retained=slot && detail.querySelector(slot);
+  const previous=document.createElement('div');
+  previous.append(...detail.childNodes);
   detail.replaceChildren(...children);
   if(retained) detail.querySelector(slot)?.replaceWith(retained.cloneNode(true));
+  // An upload stops when its picture leaves the page. Move it before the form reads its draft.
+  document.restorePastedImagePreviews?.(detail,previous);
   options.detailInstalled?.(row);
  },{force:wasMissing});
 }
