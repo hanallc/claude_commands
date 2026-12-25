@@ -145,7 +145,7 @@ Without a compare, the page names the compare as a missing result and is not rea
 There is no compare without `--approved`, with `--cutover-only`, or if part (a) gives no operation.
 An absent approved report stops the command with an error before it removes a file.
 A damaged approved report gives no compare. The error goes to stderr and stops no part.
-`report.json` holds the result of the compare in `differences`. An empty list means that the reports are equal.
+`report.json` holds the result of the compare in `differences`. An empty list means that the reports are equal. The notes of the compare go only to the output of the run.
 `--changes <file>` names the JSON result of the check of the changes. The command `scripts/production/check_changes_view.py` writes it. That command compares the shown state of each change with the view before the changes moved to the new store.
 Run `~/.claude/scripts/lib/py -B ~/.claude/scripts/production/check_changes_view.py --backup <backup of the stop> --tables <saved tables> --moved-at <ISO time with zone> --json <file>`.
 `--moved-at` must not be earlier than the last log event that the move wrote. A later time is safe.
@@ -216,6 +216,14 @@ A missing result does not change the exit code. Read the page to see if the run 
 1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py validate --report <folder>`.
 2. Read `<folder>/report.json`.
 3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>`.
+
+The output of `compare` has one line `<operation>: <part>` for each difference. Exit 1 means that there is a difference.
+The error stream has the notes. A note does not change the exit code:
+
+- Each real producer that gets a late notice in only one report.
+- The distance of the item numbers in each part.
+
+Read the notes, because `compare` cannot tell if a notice is lost or if all numbers have the same error.
 
 Validation removes the previous `report.json` before it starts. It keeps other files in the report folder.
 It makes a fresh sealed copy. It then gives each part its own copy with the same start.

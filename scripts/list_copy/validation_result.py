@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+import sys
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import NamedTuple, TypedDict, cast
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
+from scripts.list_copy.compare_rules import RunValues, comparable, late_notes
 from scripts.production import list_records
 
 
@@ -395,33 +397,59 @@ def write_joined_report(folder: Path, revision: str, parts: Sequence[PartResult]
     _save_report(folder, joined)
 
 
-def _read(folder: Path) -> dict[tuple[str, int], dict[str, object]]:
+def _read(folder: Path) -> dict[tuple[str, int], tuple[str, dict[str, object]]]:
+    """Give each operation with the name of its part. A report with no parts is one part."""
     report = cast(dict[str, object], json.loads((folder / "report.json").read_text(encoding="utf-8")))
     rows = cast(list[dict[str, object]], report["operations"])
+    parts = cast(list[PartRow], report.get("parts", []))
+    names = [part["name"] for part in parts for _ in range(part["count"])] or ["all"] * len(rows)
     counts: Counter[str] = Counter()
-    operations: dict[tuple[str, int], dict[str, object]] = {}
-    for row in rows:
+    operations: dict[tuple[str, int], tuple[str, dict[str, object]]] = {}
+    for part_name, row in zip(names, rows, strict=True):
         name = str(row["name"])
         counts[name] += 1
-        operations[name, counts[name]] = row
+        operations[name, counts[name]] = part_name, row
     return operations
 
 
-def compare(approved: Path, new: Path) -> int:
+class Comparison(NamedTuple):
+    differences: list[str]  # "operation: part"
+    notes: list[str]        # for the reader; a note is not a difference
+
+
+def compare_reports(approved: Path, new: Path) -> Comparison:
     """Compare the results in run order. A revision change alone has no effect."""
     before, after = _read(approved), _read(new)
+    # Each part makes its own copy of the List, so its run values have their own partners.
+    run_values: defaultdict[tuple[str, str], RunValues] = defaultdict(RunValues)
     common = [key for key in before if key in after]
     ordered = [key for key in after if key in before]
     changes: list[tuple[str, str]] = []
+    # More than one operation of a part can name the same producer.
+    late: dict[str, None] = {}
     for index, key in enumerate(common):
         name = key[0]
         if ordered[index] != key:
             changes.append((name, "order"))
+        (approved_part, approved_row), (new_part, new_row) = before[key], after[key]
+        partners = run_values[approved_part, new_part]
+        late.update(dict.fromkeys(late_notes(approved_part, approved_row, new_row)))
+        approved_fields, new_fields = comparable(approved_row), comparable(new_row)
         for part in ("records", "outbox", "work", "pages", "failures", "refusal"):
-            if before[key].get(part, "") != after[key].get(part, ""):
+            if not partners.same(approved_fields.get(part, ""), new_fields.get(part, "")):
                 changes.append((name, part))
     changes.extend((key[0], "removed") for key in before if key not in after)
     changes.extend((key[0], "added") for key in after if key not in before)
-    for name, part in changes:
-        print(f"{name}: {part}")
-    return int(bool(changes))
+    distances = [values.distance_note(part) for (part, _), values in run_values.items()]
+    return Comparison([f"{name}: {part}" for name, part in changes],
+                      [*(late or ["Late notices: no such producer."]), *distances])
+
+
+def compare(approved: Path, new: Path) -> int:
+    """Print the differences. The notes go to the error stream, so the output holds only differences."""
+    differences, notes = compare_reports(approved, new)
+    for line in differences:
+        print(line)
+    for line in notes:
+        print(line, file=sys.stderr)
+    return int(bool(differences))

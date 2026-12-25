@@ -194,12 +194,11 @@ def compare_operations(approved: str | None, folder: Path) -> bool:
     report = read_list_report(path)
     if approved is None or report is None or not report["operations"]:
         return True
-    printed = io.StringIO()
     with continue_after("The run did not compare the List operations with the approved report"):
-        with tempfile.TemporaryDirectory() as name, redirect_stdout(printed):
+        with tempfile.TemporaryDirectory() as name:
             _ = (Path(name) / "report.json").write_text(approved, encoding="utf-8")
-            _ = validation_result.compare(Path(name), folder)
-        report["differences"] = printed.getvalue().splitlines()
+            report["differences"], notes = validation_result.compare_reports(Path(name), folder)
+        print(*notes, sep="\n")
         write_text_atomic(path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     return not report.get("differences")
 

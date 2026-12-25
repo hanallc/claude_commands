@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager, nullcontext, redirect_stderr
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -284,6 +284,16 @@ class FullRunTests(unittest.TestCase):
                 self.assertNotIn("The compare of the List operations", page)
                 self.assertEqual("3 List operations are different from the approved report." in page, bool(differences))
                 self.assertEqual(compare(folder, folder), 0)
+
+    def test_the_notes_of_a_compare_are_not_differences(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_report(folder, "abc", [operation("rules.1")], expected=1)
+        approved = (folder / "report.json").read_text(encoding="utf-8")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertTrue(full_run.compare_operations(approved, folder))
+        self.assertIn("Late notices: no such producer.\n", output.getvalue())
+        report = full_run.read_list_report(folder / "report.json") or EMPTY_LIST_REPORT
+        self.assertEqual(report.get("differences"), [])
 
     def test_a_time_limit_keeps_the_files_and_the_page(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
