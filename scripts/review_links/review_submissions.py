@@ -2080,13 +2080,18 @@ def _file_question_in_owner_store(recipient: staff.StaffRow, title: str, members
             record, outgoing.before_write, reply_proof=outgoing.details.reply_proof)
 
 
+def answer_reason(name: str) -> str:
+    """Return the waiting reason that New item saves for what nate sent."""
+    return f"{name} answers this"
+
+
 def _file(kind: SubmissionKind, recipient: staff.StaffRow, words: str, details: ReviewSubmission,
           members: staff.StaffSnapshot, folder: Path | NoNativeFolder,
           before_write: Callable[[str, Path], None],
           route: ListFilingRoute | NoListFiling,
           *, moved_question: bool = False) -> NativeSubmittedRecord:
     title = title_for_kind(kind, words)
-    why = f"{recipient.name} answers this"
+    why = answer_reason(recipient.name)
     match kind:
         case SubmissionKind.QUESTION:
             outgoing = update_registration.QuestionFromReview(words, why, details, before_write)
@@ -3173,8 +3178,10 @@ class SentItem:
 
     Nate opens the first wait with the New item. Each follow-up of nate on its card opens the next wait.
     A Proposal has only the day when nate sent it.
+    The asked agent is the assignee that nate chose, or else the owner.
     """
     owner: staff.StaffId
+    asked: staff.StaffId
     filed: str
     filed_day: str
     awaiting_reply: bool
@@ -3202,7 +3209,8 @@ def sent_item(key: str) -> SentItem:
     if answer is None and isinstance(record, investigation.Investigation) and record.answered:
         answer = SavedAnswer(owner, record.answer)
     follow_ups = sum(event.who == "nate" and event.words.startswith("question: ") for event in log)
-    return SentItem(owner, filed, filed_day, _awaiting_reply(record), answer, record_key, 1 + follow_ups, located.details.reply_token_sha256)
+    asked = new_item_dialog.asked_agent(located.details.assignment, owner)
+    return SentItem(owner, asked, filed, filed_day, _awaiting_reply(record), answer, record_key, 1 + follow_ups, located.details.reply_token_sha256)
 
 
 def list_place(key: str) -> tuple[staff.StaffId, str] | None:

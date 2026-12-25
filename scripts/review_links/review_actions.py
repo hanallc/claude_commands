@@ -1528,7 +1528,7 @@ def save_submission_assignee_copy(saved: review_submissions.SavedSubmission,
     author = new_item_dialog.filing_author(new_item_dialog.command_filing(saved.details.notice))
     source = submission_delivery_path(saved, status, saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX)
     reply = review_submissions.list_reply(saved.key)
-    command = reply.command if reply is not None and reply.receiver == assignment.id else ""
+    command = reply.command if reply is not None and assignment.id in reply.route else ""
     return save_assignee_copy(source, saved.details.request_id, assignment.id, message, saved.words, status,
                               author=author, command=command)
 

@@ -84,9 +84,11 @@ def check_row(keeper: staff.StaffId, original: list_records.ListItem, conversati
         expected = "question" if conversation.origin is list_exchange.ConversationOrigin.TO_NATE else "answered"
     else:
         expected = "answering"
-        owner = staff.StaffId(conversation.turn)
-        label = names.html(owner, list_page.owner_name(members, owner))
-        assert f"{label} answering" in note, item.id
+        first = the_list.new_item_question_agent(item, keeper, members)
+        owners = ((staff.StaffId(conversation.turn),) if first is None
+                  else dict.fromkeys((first, *list_page.open_question_recipients(entry))))
+        labels = ", ".join(names.html(owner, list_page.owner_name(members, owner)) for owner in owners)
+        assert note == f'<small data-open-question-note>{labels} answering</small>', item.id
     assert bool(note) == (expected == "answering"), item.id
     unread = bool(list_records.unread_answer_ids(item))
     reply = list_page.item_reply(item, parked=False, unread_reply=unread,

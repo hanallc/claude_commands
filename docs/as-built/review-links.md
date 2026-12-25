@@ -3362,6 +3362,10 @@ Focus stays on the user's selection if they move it during the request, includin
 On refresh, the List restores focus to an available action button with the same item key and action.
 Column sort buttons keep focus through refresh.
 A waiting row shows `<recipient> will answer.` for each saved recipient with an open question.
+For an open question from New item, the row note and the card note name the agent that has the order to answer now.
+This is the assignee of the item first, then each next agent of the route. The row version changes with this agent.
+If this agent leaves the route, the notes name the agent that gets the next order.
+With an open follow-up, the notes also name its recipient. Each agent shows one time.
 If Ask chose the record keeper because the producer was unavailable, the row shows `<producer> is not live, so <keeper> will answer.`
 The panel shows each open question with its asked time.
 The panel also shows item links and linked Review cards.
@@ -4371,6 +4375,9 @@ An inline Question read also supplies the key of its List item.
 The shared card save checks the token and revision before it writes the native record.
 Studio shows the saved replies in the exchange.
 Studio and Review use the same Waiting reason label and style.
+New item saves the reason `<producer> answers this`.
+A card of a Question, a Bug, an Investigation or a Proposal hides this reason while it shows the line `<name> will answer.`
+Each other reason stays. The List row and the Needs me row show no Waiting reason.
 Staff commands still read and write the native records.
 
 The Studio dialog and the New item command use `/console/studio/new-item`.
