@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -37,7 +38,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send as message_send, send_budget, sessions
 from scripts.production import (
-    change_review, demote_showrunner, production_admission, production_doc, producer_map, record_store, retired_units, showrunners, staff,
+    change_review, courier_index, demote_showrunner, production_admission, production_doc, producer_map, record_store, retired_units, showrunners, staff,
     the_list, unit_move, unit_queue, worker,
 )
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
@@ -88,6 +89,56 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
         journal.touch()
         _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_retry-director-groups"])
+
+    def test_scan_starts_only_for_courier_work_that_waits(self) -> None:
+        command = [self.recovery_command()[0], "--retry"]
+        calls, now = self.root / "calls", time.time()
+        record = self.root / ".local/state/staff/staff.json"
+        due = record.with_name(courier_index.COURIER_DUE) / "staff-member"
+        index, fault = record.with_name(courier_index.COURIER_INDEX), record.with_name(courier_index.FAULT_STATE)
+        due.parent.mkdir(parents=True)
+        (due.parent / ".staff-member.temporary").touch()
+        for name, path, text, changed_at, is_work in (
+            ("new record", record, "{}", now, False),
+            ("equal index", index, "{}", now, False),
+            ("old index", index, "{}", now - 1, True),
+            ("failed build", fault, "{}", now, True),
+            ("new reason", due, f"{now} word", 0.0, False),
+            ("owed notice", due, f"{now - 601} word", 0.0, True),
+            ("recent start before the notice time", due, f"{now - 601} word", now - 5, True),
+            ("start after the notice time", due, f"{now - 700} word", now - 5, False),
+            ("sent notice", due, f"{now - 601} word", courier_index.NOTICE_SENT, False),
+            ("try in the last period", due, f"{now - 1300} word", now - 200, True),
+            ("damaged file", due, "other", now, True),
+        ):
+            with self.subTest(name):
+                _ = path.write_text(text)
+                os.utime(path, (changed_at, changed_at))
+                _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(calls.exists(), is_work)
+                calls.unlink(missing_ok=True)
+            if path != record:
+                path.unlink()
+
+    def test_a_courier_fault_and_a_group_fault_do_not_stop_each_other(self) -> None:
+        for courier, groups, code in ((None, 0, 0), (RuntimeError("no record"), 0, 1), (None, 1, 1)):
+            steps: list[str] = []
+
+            def courier_work(fault: RuntimeError | None = courier, steps: list[str] = steps) -> None:
+                steps.append("courier")
+                if fault is not None:
+                    raise fault
+
+            def group_scan(result: int = groups, steps: list[str] = steps) -> int:
+                steps.append("groups")
+                return result
+
+            with (self.subTest(courier=courier, groups=groups), redirect_stderr(io.StringIO()) as errors,
+                  patch.object(staff, "check_courier_work", courier_work),
+                  patch.object(shutdown, "scan_director_group_recovery", group_scan)):
+                self.assertEqual(shutdown.main(["_retry-director-groups"]), code)
+                self.assertEqual(steps, ["courier", "groups"])
+                self.assertEqual(errors.getvalue(), f"cargo-courier scan: {courier}\n" if courier else "")
 
     def test_empty_legacy_timer_still_hands_off_to_the_scan(self) -> None:
         result = subprocess.run(self.recovery_command(), capture_output=True, text=True,

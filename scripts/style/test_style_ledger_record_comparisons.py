@@ -5,9 +5,12 @@ from __future__ import annotations
 import io
 import json
 import sqlite3
+import unittest
+from collections import Counter
 from collections.abc import Callable
 from contextlib import AbstractContextManager, closing, redirect_stdout
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import cast, final
 from unittest import mock
 
@@ -15,8 +18,28 @@ from scripts.style.style_reader_test_support import listed_sites, latest_held
 from scripts.production import style_units
 from scripts.style import (_rule_request, coverage_report, rules, style_ledger, style_plan, style_proposals,
                            style_reader, unit_plans)
+from scripts.style import ledger_test_support
 from scripts.style.ledger_test_support import LedgerTestCase, TicketResultCase, ticket_owner_id
+from scripts.style.style_next_adapter import PresentLedgerRevision
 from scripts.style.style_plan_test_support import StylePlanFixture
+
+
+@final
+class TicketReplyTests(unittest.TestCase):
+    def check_reply(self, reply: object, expected: str) -> None:
+        """Check the stored text of a reply from a ledger at revision 15."""
+        ticket_result = cast(Callable[..., object], getattr(ledger_test_support, "_TicketResult"))
+        ticket_changes = cast(Callable[..., list[str]], getattr(ledger_test_support, "_ticket_changes"))
+        result = ticket_result(reply, (), Counter[str](), 15, 15)
+        self.assertEqual(ticket_changes(Path("/fixture"), Counter[str](), [result])[0], "reply " + expected)
+
+    def test_only_the_revision_gets_the_revision_name(self) -> None:
+        self.check_reply("1234567 at 15:15 +07", "'<printed1>'")
+        self.check_reply((15, "15 files"), "(15, '15 files')")
+        self.check_reply((PresentLedgerRevision(15), 'INSERT INTO "ledger_revision" VALUES(1,15);'),
+                         "(<revision>, 'INSERT INTO \"ledger_revision\" VALUES(1,<revision>);')")
+        self.check_reply((PresentLedgerRevision(16), 'INSERT INTO "ledger_revision" VALUES(1,16);'),
+                         "(PresentLedgerRevision(value=16), 'INSERT INTO \"ledger_revision\" VALUES(1,16);')")
 
 
 @final
@@ -109,7 +132,7 @@ class RecordComparisons(LedgerTestCase):
                 copy.ticket_drop_batch("1", style_ledger.BatchOwner("other"))
             self.assertEqual(copy.revision(), before)
             copy.ticket_drop_batch("1", owner)
-            return before, str(mismatch.exception), copy.ticket_get("1"), copy.revision() != before
+            return PresentLedgerRevision(before), str(mismatch.exception), copy.ticket_get("1"), copy.revision() != before
 
         def compare() -> None:
             self.check_recorded_tickets(seed, ("recover",), recover, proves=("decide-revision", "recover"))

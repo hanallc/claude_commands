@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 from scripts.berth import work_name
-from scripts.style.fixture_storage_test_support import fast_fixture_storage
+from scripts.lib.fsync_test_support import disk_syncs_skipped
 
 import io
 import json
@@ -28,6 +28,7 @@ from scripts.style import _rule_request, rules
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.style import style_config, style_ledger, style_reader
 from scripts.style import style_rules
+from scripts.style.style_next_adapter import PresentLedgerRevision
 from scripts.style.ledger_migrations_test_support import MIGRATIONS
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
@@ -473,30 +474,35 @@ def _masked(text: str) -> str:
     return _variable.sub(lambda match: f"<{match.lastgroup}>", text)
 
 
-def _reply(value: object) -> str:
-    """Sort mappings and sets, including those inside a decision."""
+def _reply(value: object, revision: int) -> str:
+    """Sort mappings and sets, including those inside a decision. Name the revision only where its type or row holds it."""
+    if isinstance(value, PresentLedgerRevision) and value.value == revision:
+        return "<revision>"
+    if isinstance(value, str):
+        return repr(value).replace(f'INSERT INTO "ledger_revision" VALUES(1,{revision});',
+                                   'INSERT INTO "ledger_revision" VALUES(1,<revision>);')
     if isinstance(value, datetime):
         return f"datetime({value.isoformat(timespec='microseconds')})"
     if is_dataclass(value) and not isinstance(value, type):
-        parts = [f"{field.name}={_reply(cast(object, getattr(value, field.name)))}"
+        parts = [f"{field.name}={_reply(cast(object, getattr(value, field.name)), revision)}"
                  for field in fields(value) if field.compare or field.repr]
         # Include the public properties in the stored answer.
         if isinstance(value, style_ledger.TicketReservation):
-            parts.append(f"editable_paths={_reply(value.editable_paths)}")
+            parts.append(f"editable_paths={_reply(value.editable_paths, revision)}")
         if isinstance(value, style_ledger.RuleCounts):
             parts.append(f"complete={value.complete}")
         return type(value).__name__ + "(" + ", ".join(parts) + ")"
     if isinstance(value, dict):
-        pairs = [f"{_reply(k)}: {_reply(v)}" for k, v in cast(dict[object, object], value).items()]
+        pairs = [f"{_reply(k, revision)}: {_reply(v, revision)}" for k, v in cast(dict[object, object], value).items()]
         return "{" + ", ".join(sorted(pairs, key=_masked)) + "}"
     if isinstance(value, (frozenset, set)):
-        items = sorted(map(_reply, cast(set[object] | frozenset[object], value)), key=_masked)
+        items = sorted((_reply(item, revision) for item in cast(set[object] | frozenset[object], value)), key=_masked)
         if not items:
             return "frozenset()" if isinstance(value, frozenset) else "set()"
         group = "{" + ", ".join(items) + "}"
         return f"frozenset({group})" if isinstance(value, frozenset) else group
     if isinstance(value, (tuple, list)):
-        parts = list(map(_reply, cast(tuple[object, ...] | list[object], value)))
+        parts = [_reply(item, revision) for item in cast(tuple[object, ...] | list[object], value)]
         if isinstance(value, list):
             return "[" + ", ".join(parts) + "]"
         return "(" + ", ".join(parts) + (",)" if len(parts) == 1 else ")")
@@ -526,9 +532,7 @@ def _ticket_changes(root: Path, seed: Counter[str], results: list[_TicketResult]
         lines.append(_variable.sub(name, line.replace(str(root), "<root>").replace(_checkout, "<checkout>")))
 
     for result in results:
-        reply = _reply(result.reply)
-        reply = re.sub(rf"\b{result.before}\b", "<revision>", reply)
-        add("reply " + reply)
+        add("reply " + _reply(result.reply, result.before))
         add(" ".join(("writes", *result.writes)))
         add("revision " + ("same" if result.before == result.after else "changed"))
         for sign, rows in (("-", seed - result.rows), ("+", result.rows - seed)):
@@ -670,7 +674,7 @@ class LedgerTestCase(TicketResultCase):
     def setUpClass(cls) -> None:
         super().setUpClass()
         # A busy disk can hold each sync for seconds, and no fixture must survive a power failure.
-        _ = cls.enterClassContext(fast_fixture_storage())
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         config = cls.template_repo.parent / "config"
         _ = write_config_fixture(config / "style_ledger.conf", "# whole: 1..\nwrite.lock_attempts=3\n")
