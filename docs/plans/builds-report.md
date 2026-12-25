@@ -188,8 +188,8 @@ The build report is too long for the user and is not used for analysis. Retire i
 
 **Files:** `scripts/buildlog/moments.py`, `scripts/buildlog/report.py`, `scripts/buildlog/test_moments.py`.
 
-### Phase 6 — Dylib A/B timing for hana  · status: todo
-**Depends on:** the user lifts the hana pause (paused 2026-11-04).
+### Phase 6 — Dylib A/B timing for hana  · status: moved to a builds item
+**Moved:** nate, Dec 2 19:2x: natedev is never quiet. builds files this timing as an item for when hana builds run cheaply on AWS. This plan does not run it.
 **Workers:** 1 writer (the benchmark runner).
 
 2026-11-03 (the user approved, through the builds showrunner): real-use data cannot isolate the Bevy dylib's effect. Time the same hana commit on the same machine with the dylib on and off. Run each side through verify.sh:
