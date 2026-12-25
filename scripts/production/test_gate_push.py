@@ -15,7 +15,7 @@ from scripts.production import change_review, gate, staff
 from scripts.production.checkpoint_run_test_support import MergeGateCheckpointFixture
 from scripts.production.gate_test_support import FIXTURE_FOLDERS, SUITE_MODULE, gate_suites
 from scripts.production.staff_test_support import isolated_source_readers, source_environment
-from scripts.production.test_change_review import ProducerFixture
+from scripts.production.test_change_review import ADD_TIME, ProducerFixture
 
 
 @final
@@ -256,6 +256,7 @@ class MergeGateProducerTests(ProducerFixture):
         _ = self.enterContext(isolated_source_readers())
 
     def test_record_changes_writes_the_checkpoint_units_staff_id(self) -> None:
+        _ = self.enterContext(mock.patch.object(change_review, "now", return_value=ADD_TIME))
         merged = self.merge()
         gate.record_changes(self.repo, self.listing, self.doc, "main")
         self.assertEqual(change_review.pending(self.listing)[0]["Producer"], self.unit.id)

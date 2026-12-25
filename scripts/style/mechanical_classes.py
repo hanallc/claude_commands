@@ -3,43 +3,15 @@
 from __future__ import annotations
 
 import tomllib
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from types import MappingProxyType
 from typing import Literal, TypedDict, cast
 
 from scripts.style import rules
-from scripts.style.approved_renames import AppliedInCode, BindingRename, binding_rename_check
-from scripts.style.style_footprint import FileChange, FileStatus, RevisionTree, lint_removal_files, moved_files
 
 CLASSES = Path(__file__).with_name("mechanical_classes.toml")
-NO_BINDING_RENAMES: Mapping[str, tuple[BindingRename, ...]] = MappingProxyType({})
 ProofKind = Literal["item_move", "lint_removal", "binding_rename"]
-Proof = Callable[[tuple[FileChange, ...], RevisionTree, Mapping[str, tuple[BindingRename, ...]]], frozenset[str]]
-
-
-def binding_rename_files(changes: tuple[FileChange, ...], _before: RevisionTree,
-                         renames: Mapping[str, tuple[BindingRename, ...]]) -> frozenset[str]:
-    """Files whose entire token change is explained by at least one approved binding rename."""
-    explained: set[str] = set()
-    for change in changes:
-        pairs = renames.get(change.path, ())
-        if not pairs or change.status != FileStatus.MODIFIED or not change.path.endswith(".rs"):
-            continue
-        proof = binding_rename_check(change.path, change.before, change.after, pairs)
-        if proof.explained and any(isinstance(check, AppliedInCode) for check in proof.checks.values()):
-            explained.add(change.path)
-    return frozenset(explained)
-
-
-# Each proof returns only files whose edits it fully accounts for.
-PROOFS: Mapping[ProofKind, Proof] = {
-    "item_move": lambda changes, before, _renames: moved_files(changes, before),
-    "lint_removal": lambda changes, before, _renames: lint_removal_files(changes, before),
-    "binding_rename": binding_rename_files,
-}
 
 
 class ClassRow(TypedDict):
@@ -80,12 +52,12 @@ def _row(path: Path, index: int, value: object) -> ClassRow:
 
 
 def _proof_kind(proof: str) -> ProofKind | None:
-    kinds: tuple[ProofKind, ...] = tuple(PROOFS)
+    kinds: tuple[ProofKind, ...] = ("item_move", "lint_removal", "binding_rename")
     return next((kind for kind in kinds if kind == proof), None)
 
 
 def load(path: Path, catalog: frozenset[str]) -> tuple[MechanicalClass, ...]:
-    """The classes of the list at path. Refuse an entry that is malformed, names a proof that is not in `PROOFS` or
+    """The classes of the list at path. Refuse an entry that is malformed, names an unknown proof or
     names a rule that is not in the catalog, and a list with no entry or with a name twice."""
     try:
         data: dict[str, object] = tomllib.loads(path.read_text())
@@ -113,13 +85,3 @@ def load(path: Path, catalog: frozenset[str]) -> tuple[MechanicalClass, ...]:
 def classes() -> tuple[MechanicalClass, ...]:
     """The classes of `mechanical_classes.toml`, read once and checked against the global rule catalog."""
     return load(CLASSES, frozenset(path.stem for path in rules.global_rule_paths()))
-
-
-def explained_files(changes: tuple[FileChange, ...], before: RevisionTree,
-                    ticket_rules: frozenset[str],
-                    renames: Mapping[str, tuple[BindingRename, ...]] = NO_BINDING_RENAMES) -> frozenset[str]:
-    """The files of the change that the proof of a listed class explains, for a ticket whose findings name the rules
-    ticket_rules (catalog rule names). Only a class with one of those rules counts. Each returned file's entire edit
-    must pass its class's proof; binding proofs also require approved pairs for that path."""
-    kinds: dict[ProofKind, None] = dict.fromkeys(entry.proof for entry in classes() if ticket_rules & set(entry.rules))
-    return frozenset(path for kind in kinds for path in PROOFS[kind](changes, before, renames))

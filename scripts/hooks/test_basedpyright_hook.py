@@ -6,6 +6,8 @@ import io
 import json
 import os
 import runpy
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,10 +18,16 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.build_hold.shared_state_defaults import target_directory
+from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib import process_group
+from scripts.lib.sigint_test_support import with_default_sigint
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_process_group import process_ended
 
 
 HOOK = Path(__file__).with_name("post-tool-use-basedpyright.py")
 SILENT = {"continue": True}
+LEADER_WAIT = process_group.wait_for_group_leader_exit
 
 
 def diagnostic(severity: str, message: str) -> dict[str, object]:
@@ -64,10 +72,13 @@ class HookFixture(unittest.TestCase):
         self.install(f"import sys\nprint({stdout!r}, end='')\nprint({stderr!r}, end='', file=sys.stderr)\n"
                      + f"raise SystemExit({exit_code})")
 
+    def edit_payload(self) -> str:
+        return json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(self.edited)}})
+
     def run_hook(self, payload: str | None = None, *, time_limit: float = 600) -> dict[str, object]:
         """Run the hook file. The test folder is below a temp root, so the hook gets no temp roots."""
         if payload is None:
-            payload = json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(self.edited)}})
+            payload = self.edit_payload()
         main = cast(FunctionType, runpy.run_path(str(HOOK))["main"])
         output = io.StringIO()
         with (patch.dict(os.environ, self.environment, clear=True),
@@ -176,9 +187,86 @@ class NotCheckedTests(HookFixture):
         self.install("", interpreter="/missing/interpreter")
         self.assert_not_checked(f"basedpyright did not start ([Errno 2] No such file or directory: '{self.program}')")
 
+    def test_folder_is_gone(self) -> None:
+        self.install_output(report())
+        self.edited = self.root / "missing/edited.py"
+        self.assert_not_checked(f"basedpyright did not start ([Errno 2] No such file or directory: '{self.edited.parent}')")
+
     def test_other_error(self) -> None:
         self.install_output(report({"file": "edited.py", "severity": "error"}), 1)
         self.assert_not_checked("the hook had an error (KeyError: 'message')")
+
+
+class StopTests(HookFixture):
+    """The hook leaves no program when it ends the check early."""
+    programs: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.programs = self.root / "programs"
+        lifeline = self.root / "lifeline"
+        self.enterContext(process_group.fixture_process_lifeline(lifeline))
+        written = self.root / "programs.new"
+        # The program and its child read the lifeline until the test ends.
+        self.install("import os\nchild = os.fork()\nif child:\n"
+                     + f"    with open({str(written)!r}, 'w') as record:\n"
+                     + "        print(os.getpid(), child, file=record)\n"
+                     + f"    os.rename({str(written)!r}, {str(self.programs)!r})\n"
+                     + f"open({str(lifeline)!r}, 'rb').read()")
+
+    def assert_programs_ended(self) -> None:
+        for pid in map(int, self.programs.read_text().split()):
+            self.assertTrue(process_ended(pid), f"process {pid} did not end")
+
+    def wait_for_leader(self, process: subprocess.Popen[str] | subprocess.Popen[bytes], timeout: float) -> None:
+        """Start the time limit after the child of the program runs."""
+        wait_until(self.programs.exists, self.root)
+        LEADER_WAIT(process, timeout)
+
+    def test_time_limit_stops_the_child_of_the_program(self) -> None:
+        with patch.object(process_group, "wait_for_group_leader_exit", self.wait_for_leader):
+            response = self.run_hook(time_limit=0.1)
+        self.assertEqual(response["systemMessage"], "🐍 not checked: basedpyright did not end in 0.1 seconds")
+        self.assert_programs_ended()
+
+    def assert_signal_stops_the_programs(self, signum: signal.Signals) -> None:
+        driver = ("import runpy, sys\nmain = runpy.run_path(sys.argv[1])['main']\n"
+                  + f"main.__globals__.update(TEMP_ROOTS=(), CHECK_TIME_LIMIT_SECONDS={TEST_HANG_GUARD_SECS})\nmain()")
+        with subprocess.Popen(with_default_sigint([sys.executable, "-c", driver, str(HOOK)]), env=self.environment,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as hook:
+            try:
+                assert hook.stdin is not None
+                _ = hook.stdin.write(self.edit_payload())
+                hook.stdin.close()
+                wait_until(self.programs.exists, self.root, processes=(hook,))
+                hook.send_signal(signum)
+                exit_code = hook.wait(timeout=TEST_HANG_GUARD_SECS)
+            finally:
+                hook.kill()
+        self.assert_programs_ended()
+        self.assertEqual(exit_code, 128 + signum)
+
+    def test_sigterm_stops_the_programs(self) -> None:
+        self.assert_signal_stops_the_programs(signal.SIGTERM)
+
+    def test_sigint_stops_the_programs(self) -> None:
+        self.assert_signal_stops_the_programs(signal.SIGINT)
+
+    def test_signals_during_the_stop_do_not_interrupt_it(self) -> None:
+        stop = process_group.stop_process_group
+
+        def stop_after_signals(process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                os.kill(os.getpid(), signum)
+            stop(process)
+
+        with (patch.object(process_group, "wait_for_group_leader_exit", self.wait_for_leader),
+              patch.object(process_group, "stop_process_group", stop_after_signals),
+              self.assertRaises(SystemExit) as stopped):
+            _ = self.run_hook(time_limit=0.1)
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assert_programs_ended()
 
 
 class CheckedTests(HookFixture):
