@@ -203,7 +203,7 @@ The first match must meet all three conditions.
 
 A match sets `mapping` to `mapped`. Otherwise, the collector stores `unmapped` with NULL machine, run ID and phase instance ID.
 
-**Readings.** Each number is stored with its state: `not_reported` (key absent or null), `read` (finite, in range: `remaining` 0 to 100, `credits` 0 or more), `unreadable`; the number column is NULL unless `read`. In Python: `AmountNotReported | AmountRead | AmountUnreadable`. A live reading replaces a baseline reading with the same machine, account and time in either read order; a baseline reading never replaces a stored row.
+**Readings.** Each number is stored with its state: `not_reported` (key absent or null), `read` (finite, in range: `remaining` 0 to 100, `credits` 0 or more), `unreadable`; the number column is NULL unless `read`. In Python: `AmountNotReported | AmountRead | AmountUnreadable`. A live reading replaces a baseline reading with the same machine, account and time in either read order; a baseline reading never replaces a stored row. The import skips the usage refusal records in `readings.jsonl`.
 
 ### Role attribution
 

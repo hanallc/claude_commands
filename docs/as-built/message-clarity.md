@@ -148,8 +148,8 @@ The message stays saved for delivery if the recipient returns.
 If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
 If no single member holds `MESSAGE_OWNER_NOTICES`, the holder of `UNROUTED_ALERTS` gets the notice.
 This rule applies to each notice that `send.py` gives to the holder of `MESSAGE_OWNER_NOTICES`.
-If a staff row names an unknown mailbox owner, `session_send.py` refuses the send and gives that holder one notice for each wrong value.
-If cargo-courier owns the mailbox and its program is absent, `session_send.py` refuses the send and gives that holder one notice each day (UTC) for each machine and program name.
+If a staff row names an unknown mailbox owner, `refused_send.py` refuses the send and gives that holder one notice for each wrong value.
+If cargo-courier owns the mailbox and its program is absent, `refused_send.py` refuses the send and gives that holder one notice each day (UTC) for each machine and program name.
 If the late group belongs to that holder, the holder of `UNROUTED_ALERTS` gets the late notice.
 If no other single member holds `UNROUTED_ALERTS`, the worker checks again on the next retry.
 If a reader refuses a saved notice, the notice goes one time to the holder of the other duty.
@@ -1062,6 +1062,7 @@ New escalate holds retain their registered template and values.
   The command uses the full name when it is unique.
   The command uses the session ID when the name is missing or shared.
   The push has no body.
+  Only a failure without a known account move uses this push and `accounts.restart_waits_for_quota`. After a move, alert 82 goes to the `move-faults` duty holder.
 - `accounts.restart_waits_for_quota` uses the title `{session} did not start: account used up`.
   The body names the account and the reset time. The action names a move to another account or a resume after the reset.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.

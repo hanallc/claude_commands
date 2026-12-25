@@ -45,7 +45,7 @@ class NoSendState:
 
 # A result with another pair of header and state is not consistent.
 OUTCOME_STATES: dict[Outcome, tuple[SendState, ...]] = {
-    "sent": (SendState.CONFIRMED,),
+    "sent": (SendState.SUBMITTED, SendState.CONFIRMED),
     "kept": (SendState.SAVED, SendState.SUBMITTED),
     "pending": (SendState.UNCERTAIN, SendState.UNKNOWN),
     "failed": (SendState.FAILED,),
@@ -108,9 +108,8 @@ def handoff_wait(header: OutcomeHeader) -> HandoffWait | None:
     """Name the wait when the sender has the words."""
     match header.outcome:
         case "kept":
-            if header.state is SendState.SUBMITTED:
-                return None  # The recipient's program has the message. Nothing holds it back.
-            return header.wait or HandoffWait.HELD
+            # cargo-courier names each hold. send.py prints no state, so its KEPT result without a wait is a hold.
+            return header.wait or (HandoffWait.HELD if isinstance(header.state, NoSendState) else None)
         case "skipped":
             if header.wait in (HandoffWait.RESUME, HandoffWait.BATCH, HandoffWait.QUEUED):
                 return header.wait
@@ -119,6 +118,11 @@ def handoff_wait(header: OutcomeHeader) -> HandoffWait | None:
         case _:
             pass
     return None
+
+
+def accepted_without_proof(header: OutcomeHeader) -> bool:
+    """cargo-courier saved or submitted the message, and no record proves that it arrived. Do not send it again."""
+    return header.state in (SendState.SAVED, SendState.SUBMITTED)
 
 
 def repeat_guard_held(header: OutcomeHeader) -> bool:

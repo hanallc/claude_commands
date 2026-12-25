@@ -44,6 +44,7 @@ from scripts.lib import atomic_file, conf, file_lock, operation_deadline, ssh_co
 from scripts.lib.garbage_test_support import loop_objects
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
+from scripts.message.courier_result_test_support import SAVED, SUBMITTED
 from scripts.notify import review
 from scripts.production import list_records, list_settings, plan_state, producer_map, readiness, unrouted_alert
 from scripts.production.list_records import ItemState, ItemType, NoStep, StepStarted, WorkStep, shown_step
@@ -86,12 +87,13 @@ def fixed_scheduled_clock() -> Generator[None]:
 
 
 @contextmanager
-def accept_scheduled_sends(record: Callable[[str, list_records.RunNotice], None]) -> Generator[None]:
+def accept_scheduled_sends(record: Callable[[str, list_records.RunNotice], None], *,
+                           reply: str = "SENT: delivered\n") -> Generator[None]:
     def launch(command: list[str], *, stdout: IO[bytes], pass_fds: tuple[int, ...],
                **_options: object) -> MagicMock:
         _, identity, _, kind = command[command.index("--key") + 1].split(":")
         record(identity, list_records.RunNotice[kind.upper()])
-        output_size = stdout.write(b"SENT: delivered\n")
+        output_size = stdout.write(reply.encode())
         _ = os.write(pass_fds[0], f"0 {output_size} 0\n".encode())
         return MagicMock(returncode=0)
 
@@ -562,8 +564,9 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (12, "copy", 0), (12, "same", 0), (12, "title", 1),
-            (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 0), (11, "parked", 0),
+            (13, "copy", 0), (13, "same", 0), (13, "title", 1),
+            (12, "copy", 0), (12, "same", 0), (12, "feedback", 1), (12, "keyless", 0), (12, "title", 1),
+            (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 1), (11, "parked", 0),
             (11, "title", 1),
             (10, "copy", 0), (10, "same", 0), (10, "step", 0), (10, "part_of", 0), (10, "not_before", 0), (10, "keyless", 0),
             (10, "feedback", 1), (10, "legacy", 1), (10, "parked", 1), (10, "old alert", 1), (10, "title", 1),
@@ -628,7 +631,7 @@ class TheListTests(unittest.TestCase):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 12:
+                if version < 13:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
                     if version < 11 and change in ("feedback", "legacy"):
@@ -679,7 +682,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 12)
+                self.assertEqual(repaired["version"], 13)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":
@@ -2862,6 +2865,26 @@ else:
                 list_records.ScheduledNotice(owner, list_records.NoticeState.ACCEPTED),
                 list_records.ScheduledNotice(producer, list_records.NoticeState.ACCEPTED),
             ))
+
+    def test_an_owner_start_without_proof_of_arrival_stays_uncertain_and_gets_no_second_send(self) -> None:
+        schedule = list_records.ScheduledRun(START, "Check the figures.")
+        owner, producer = list_records.RunNotice.OWNER_START, list_records.RunNotice.PRODUCER_START
+        for result in (SAVED, SUBMITTED):
+            with self.subTest(text=result.text):
+                item = self.add(result.text.partition("\n")[0], changes={"state": list_records.ItemState.SCHEDULED, "schedule": schedule})
+                sends: list[list_records.RunNotice] = []
+
+                def record(_identity: str, notice: list_records.RunNotice, sends: list[list_records.RunNotice] = sends) -> None:
+                    sends.append(notice)
+
+                with (fixed_scheduled_clock(), patch.object(remote, "local_machine", return_value="natedev"),
+                      accept_scheduled_sends(record, reply=result.text)):
+                    for _ in range(3):
+                        the_list.fire_scheduled(UPKEEP_INTERVAL)
+                self.assertEqual(sends, [owner, producer])
+                self.assertEqual(list_records.load(MORTY.id, item.id).run_deliveries[0].notices, (
+                    list_records.ScheduledNotice(owner, list_records.NoticeState.UNCERTAIN),
+                    list_records.ScheduledNotice(producer, list_records.NoticeState.ACCEPTED)))
 
     def test_short_upkeep_budget_sends_one_notice_per_item_on_each_pass(self) -> None:
         schedule = list_records.ScheduledRun(START, "Check the figures.")

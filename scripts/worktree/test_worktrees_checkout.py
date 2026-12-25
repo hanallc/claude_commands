@@ -22,7 +22,7 @@ from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.in_process_test_support import call_main
 from scripts.buildlog.store import host_name
 from scripts.lib import (
-    build_folder_lock, build_folders, build_copies, cargo_output, git_files, removal_guard, scratch,
+    build_folder_lock, build_folders, build_copies, cargo_output, copy_record, git_files, removal_guard, scratch,
 )
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lint import folder_audit, sweep, tmp_sweep
@@ -344,6 +344,19 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
             self.assertFalse(checkout.exists())
             self.assertFalse(layout.output.exists())
             self.assertFalse(worktrees.has_branch(self.repository, branch.name))
+
+    def test_allocator_refuses_the_name_of_a_task_clone(self) -> None:
+        self.layout_fixture(source=self.repository)
+        with patch.dict(os.environ, self.environment, clear=True):
+            checkout = build_folders.worktree_path("origin", "fixture-unit", "probe")
+            layout = worktrees.output_record("origin", "fixture-unit", "probe")
+            layout.output.mkdir(parents=True)
+            _ = (layout.output / copy_record.RECORD).write_text(json.dumps(
+                {"task": "gate:probe", "test_hana_clone": True, "clone_path": str(layout.output)}))
+            with self.assertRaisesRegex(FileExistsError, "a task clone has this name"):
+                _ = worktrees.create_checkout(checkout, self.repository,
+                                              build_folders.NewWorktreeBranch("fixture-unit-probe", "HEAD"), layout)
+            self.assertFalse(checkout.exists())
 
     def test_make_leaves_the_build_root_absent_when_the_move_lock_is_held(self) -> None:
         self.layout_fixture()
@@ -1029,6 +1042,26 @@ raise SystemExit(2)
         self.assertFalse(os.path.lexists(move.old_build))
         self.assertTrue((move.destination / "probe/.git").is_file())
         self.assertTrue((move.new_build / "probe").is_dir())
+
+    def test_rename_leaves_a_task_clone_at_its_recorded_path(self) -> None:
+        move = self.rename_fixture()
+        clone = move.old_build / "camera-abc123"
+        clone.mkdir()
+        _ = (clone / copy_record.RECORD).write_text(json.dumps(
+            {"task": "gate:camera", "test_hana_clone": True, "clone_path": str(clone)}))
+        side_files = [clone.with_name(clone.name + suffix) for suffix in (".lock", ".lease.json")]
+        for file in side_files:
+            file.touch()
+        # The record of this clone is gone. Its name is also a part of the output name "probe".
+        unrecorded = move.old_build / "prob"
+        (unrecorded / ".git").mkdir(parents=True)
+        printed = self.run_rename(move)
+        self.assertTrue(copy_record.is_build_clone(clone))
+        self.assertTrue((unrecorded / ".git").is_dir())
+        self.assertIn(f"kept for a manual removal list: {unrecorded} (worktrees, the unit name changed)", printed)
+        self.assertTrue(all(file.is_file() for file in side_files))
+        self.assertIn(f"kept for a manual removal list: {clone} (worktrees, the unit name changed)", printed)
+        self.assertEqual([entry.name for entry in move.new_build.iterdir() if entry.is_dir()], ["probe"])
 
     def test_rename_keeps_old_folders_with_one_file(self) -> None:
         move = self.rename_fixture()

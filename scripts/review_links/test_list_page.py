@@ -12,7 +12,8 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -41,7 +42,7 @@ from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
     console, form_nonce, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
-    change_browser, change_page, new_item_dialog, page_version, review_events, review_items, review_link,
+    change_browser, change_page, new_item_dialog, page_version, reply_proofs, review_events, review_items, review_link,
     review_page, review_submissions,
 )
 from scripts.review_links.browser_test_support import Chrome, firefox_probe_results, outage_view_script
@@ -1373,6 +1374,29 @@ class ListPageTests(ListPageFixture):
  await waitForAction(()=>pageReads>reads).catch(()=>check(false,'A refused answer must request a refresh.'));
 """)
 
+    def test_browser_failed_answer_returns_an_answered_row_with_its_words(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.answered_item("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.browser_action_sequence(r"""
+ const reply=()=>recordDetails(row).querySelector('[data-agent-reply]');
+ show('answered');
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ await waitForAction(()=>reply()?.getClientRects().length);
+ check(row.getClientRects().length && row.dataset.replyChip==='answered','The row with the question starts in Answered.');
+ reply().elements.words.value='Use blue.';
+ reply().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply());
+ check(!row.getClientRects().length,'The answer takes the row out at the press.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>row.getClientRects().length);
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ await waitForAction(()=>reply()?.getClientRects().length);
+ check(reply().elements.words.value==='Use blue.' && !reply().elements.words.readOnly,'The words return.');
+ const alert=reply().querySelector('[role=alert]');
+ check(!alert.hidden && alert.textContent==='Disk full.','The row shows the reason: '+alert.textContent);
+""", add_item=False, open_number=item.number)
+
     def test_browser_refused_answer_with_saved_words_shows_its_reason(self) -> None:
         self.browser_answer_sequence(r"""
  const reason='The owner changed. Open the item again.';
@@ -1847,6 +1871,64 @@ class ListPageTests(ListPageFixture):
         assert saved is not None
         self.assertEqual(saved["item_state"], "Closed")
         self.assertEqual(update_registration.read_question_record(record.path, record.owner).status, "closed")
+
+    def test_a_refusal_close_and_an_action_of_the_same_owner_both_end(self) -> None:
+        record, closing_item = self.refusal_question_fixture()
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        parts = update_registration.QuestionParts(ask="Which date?", context="", items=[], recommend="", choices=[])
+        asked = update_registration.ask(
+            update_registration.ProducerQuestions(MORTY), "Choose a date", parts, "", update_registration.Ranking(),
+            identities=update_registration.QuestionStaff.for_record(staff.snapshot()),
+            outgoing=update_registration.KeyedStaffQuestion(reply_proofs.StaffQuestionRequestKey("choose-date")))
+        shown = the_list.make_work_item(MORTY.id, list_records.load_question_item(asked.path).id, the_list.WorkItemKind.BUG,
+                                        source=list_records.PAGE_SOURCE)
+        self.assertEqual(update_registration.read_question_metadata(shown.id, shown.question_registration).owner, record.owner)
+        _, page, status = self.linked_change_records(closing_item)
+        _ = the_list.unlink(MORTY.id, closing_item.id, ("sdlc/C5",), source="test")
+        _ = the_list.link(MORTY.id, shown.id, ("sdlc/C5",), source="test")
+        listed = page.review_list.read_text()
+        _ = page.review_list.write_text(re.sub(r"(?m)^(\| C5 .*\| )L\d+ \|$", rf"\g<1>{shown.id} |", listed))
+        change_review.record_review_log(page.review_list, "C5", "Answer: The window stays open.", page.production, OWNER.id,
+                                        event_time=NOW + timedelta(minutes=1))
+        signed = list_page.signed_tag_request(status.root, MORTY.id, shown.id)
+        self.assertTrue(signed["change_read"])
+        delivery_lock = status.root.resolve() / ".review-link-delivery.lock"
+        owner_locked, action_waits = threading.Event(), threading.Event()
+        record_verdicts, read_lock = change_review.record_close_verdicts, change_review.linked_answer_read_lock
+        closes: list[Future[list_records.ListItem]] = []
+
+        def record_after_the_action_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
+            owner_locked.set()
+            self.assertTrue(action_waits.wait(TEST_HANG_GUARD_SECS))
+            record_verdicts(keeper, identity, reviews)
+
+        @contextmanager
+        def lock_for_the_action(root: Path) -> Generator[None]:
+            # The action saved its tag. Now the close takes the owner lock.
+            closes.append(worker.submit(close))
+            self.assertTrue(owner_locked.wait(TEST_HANG_GUARD_SECS))
+            if file_lock.probe_existing_exclusive(delivery_lock) is file_lock.LockAvailability.HELD:
+                action_waits.set()
+            with read_lock(root):
+                action_waits.set()
+                yield
+
+        def close() -> list_records.ListItem:
+            # The limit ends the wait for the delivery lock when the action holds it and waits for the owner lock.
+            with file_lock.wait_limit(2):
+                return the_list.close(MORTY.id, closing_item.id, "Stopped in Studio.", source=list_records.PAGE_SOURCE)
+
+        with (patch.object(change_review, "_commit"), patch.object(change_review, "record_close_verdicts", record_after_the_action_waits),
+              patch.object(change_review, "linked_answer_read_lock", lock_for_the_action), ThreadPoolExecutor(1) as worker):
+            _ = list_page.save_action(status.root, urlencode({**signed, "keeper": MORTY.id, "id": shown.id, "action": "add-tag",
+                                                             "words": "menu", "until": ""}), status)
+            closed, = closes
+            self.assertIs(closed.result(TEST_HANG_GUARD_SECS).state, list_records.ItemState.CLOSED)
+        rows = {row["#"]: row for row in change_review.review_rows(page.review_list)}
+        self.assertEqual({number: change_review.current_verdict(row).kind for number, row in rows.items()},
+                         {"C5": change_review.ChangeVerdictKind.NONE}
+                         | {f"C{number}": change_review.ChangeVerdictKind.WORKS for number in range(1, 5)})
+        self.assertFalse(list_page.signed_tag_request(status.root, MORTY.id, shown.id)["change_read"])
 
     def test_studio_can_end_a_refusal_when_its_source_is_missing_or_moved(self) -> None:
         for action, missing in product(("close", "turn into"), (True, False)):
@@ -5884,8 +5966,10 @@ addEventListener('load',async()=>{
 """), ["list-tag-notices", "fixed", True, "0"])
                     saved = list_records.load(MORTY.id, item.id)
                     self.assertEqual(saved.title, revised)
-                    self.assertEqual(saved.log[-1].source, "nate")
-                    self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", {"title": revised}))
+                    edited = [change for change in saved.log
+                              if not isinstance(change.what, list_records.MarkedRead)][-1]
+                    self.assertEqual(edited.source, "nate")
+                    self.assertEqual(edited.what, list_records.FieldChange("Updated", {"title": revised}))
                     if submit == "Enter":
                         self.assertEqual(self.title_eval(browser, f"""
 (async () => {{
