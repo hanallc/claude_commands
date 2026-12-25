@@ -688,6 +688,7 @@ For each distinct user-visible result:
    several results, pass `--separate-result` for every row. A row on hana's
    list uses the bare `C<n>` as its feature-log ID.
    Other feature-log IDs retain the list name, such as `<list>/C3`.
+   A name that starts with `change/` is the full feature-log ID.
    The displayed review ID names the responsible showrunner and can differ from the feature-log ID.
 
 Several results get several rows. Internal-only work gets none; write

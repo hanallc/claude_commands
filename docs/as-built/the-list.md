@@ -1629,6 +1629,10 @@ If release fails after `mark_seen`, the new keys stay. Each key includes the del
 Run `scripts/production/family_move_proof.py changes` only inside a fresh sealed copy.
 The copy needs the change tables. For each merge that proves a destination, include the commit objects for the merge and its second parent.
 
+`scripts/production/check_changes_view.py` compares each change on its live List item with the backup of the stop and the saved change tables.
+It writes no List item and no change table. It writes the files of `--rows` and `--json`, and it can fill the cache of Git ranges in the state folder.
+Its `--help` text gives the options, the permitted classes and the exit codes.
+
 ## Move old questions to List items
 
 Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts five commands for questions.

@@ -8,20 +8,67 @@ import shutil
 import tempfile
 import unittest
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
-from scripts.production import list_records, list_settings
+from scripts.production import list_destination, list_exchange, list_records, list_settings
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import repeat_rule, staff, the_list
 from scripts.review_links import list_page
 from scripts.review_links import change_page, image_store, images
-from scripts.review_links import review_page
+from scripts.review_links import pasted_image, review_page, review_submissions, sequence_unlinks
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, OWNER, NOW, complete_studio_detail, load_tests as load_tests,
 )
 
 
 class ListPageFirefoxTests(ListPageFixture):
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_a_question_from_a_picture_shows_its_pasted_picture_and_not_the_path(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+        saved = review_submissions.pasted_image_folder() / ("ab12" * 5 + ".png")
+        saved.parent.mkdir(parents=True)
+        _ = saved.write_bytes(base64.b64decode(PNG))
+        item = self.add("Shade the changed part", number=2207)
+        key = "image/be91af11ca6a"
+        asked = list_exchange.Exchange(
+            list_exchange.Source.PICTURE, key, "Q1", list_exchange.Direction.ANSWER_TO_NATE,
+            f"Image: {saved}\n\nThis whole area is shaded.\n\nWhy is that?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("The shade marks the changed part.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as locked:
+            _ = the_list.file_exchanges(locked, (asked,), asked.question, owner=OWNER.id, members=staff.snapshot(),
+                                        linked=list_destination.ListDestination(MORTY.id, item.number))
+        # The browser sends the picture of a box without words after the marker.
+        question = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER, words="Image:", request="picture",
+                                         action=list_exchange.ConversationAction.ASK, recipient=OWNER.id)
+        assert question is not None
+        label = the_list.question_picture_label(item.id, question.message.local_question)
+        _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
+            "picture-1", f"{label}\nPicture 1 (shot.png) {saved}", action="action-words", recipient=OWNER.id))
+        # The server adds the shared picture style to each console page that it sends.
+        render = list_page.render
+
+        def served(root: Path, *, include_counts: bool, held_unlinks: sequence_unlinks.HeldSequenceUnlinks | None) -> bytes:
+            return pasted_image.with_assets(render(root, include_counts=include_counts, held_unlinks=held_unlinks))
+
+        _ = self.enterContext(patch.object(list_page, "render", side_effect=served))
+        self.check_list_browser_actions(r"""
+ const question=[...recordDetails(row()).querySelectorAll('.page-question')]
+  .find(box=>box.innerText.includes('This whole area is shaded.'));
+ const text=question.innerText;
+ check(text.includes('Why is that?'),'The question keeps its words.');
+ for(const box of [question,recordDetails(row()).querySelector('.page-question[data-question]')]){
+  check(!box.innerText.includes('Image:') && !box.innerText.includes('/pasted/'),'The question must not show the path of its picture.');
+  const picture=box.querySelector('a[data-image-zoom] img');
+  check(picture?.checkVisibility() && picture.getBoundingClientRect().height===58,'The question must show its picture.');
+  if(picture){
+   picture.loading='eager';
+   await picture.decode();
+   check(picture.naturalWidth===16,'The page must load the saved picture.');
+  }
+ }
+""", open_number=2207)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_after_line_clears_on_unlink_and_start(self) -> None:
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)

@@ -458,7 +458,7 @@ def _list_action(root: Path, fields: dict[str, str], request_id: str) -> Receipt
         former = the_list.feedback_requests(item).get(request + "-former")
         if former is not None and former.state != "sent":
             return Partly("owner-message")
-    elif notice is not None and notice.action != ("tell" if action == "queue-start" else action):
+    elif action != "queue-start" and notice is not None and notice.action != action:
         return NotDone()
     if action == "queue-start" and notice is None:
         if item.state != list_records.ItemState.WORKING:

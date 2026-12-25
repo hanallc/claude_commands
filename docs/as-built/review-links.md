@@ -3799,7 +3799,7 @@ Closing the item removes a start notice but keeps pending user words.
 A List stop lets the current item finish. The next run resumes with pending items.
 A refusal before transport is a failure on every path.
 Tell keeps the parking time.
-Tell clears Needs me in the same write that saves the feedback. Tell moves a Delivered item to Working.
+Tell clears Needs me in the same write that saves the feedback. **Start now** in the owner queue also clears Needs me. Tell moves a Delivered item to Working.
 Close hides the item at once and closes it when the save succeeds.
 Park moves an item to the parked group at once.
 The item stays visible in All if it matches the other filters.
@@ -3869,7 +3869,7 @@ The browser removes each request after confirmed delivery or a final refusal.
 Each retry button shows the saved words and the recipients for that delivery.
 The retry leaves the current priority and any newer draft edits in place.
 At startup and each minute, the server retries pending notices and words that need confirmation.
-It also retries an alerted notice that saved its missing recipients, has `typed_words` set to true, or is a Studio save notice.
+It also retries an alerted notice that saved its missing recipients, has `typed_words` set to true, is a Studio save notice, or is the start message of **Start now**.
 An older alerted record without these fields requires an explicit retry.
 The timer starts a new run only after the previous run ends.
 Only startup recovery prepares priority words and restores saved questions.
@@ -4548,6 +4548,8 @@ It leaves out Plans and Questions, because they have no place in the queue.
 This keeps the order that the page shows until the move.
 **Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
+The item log shows this message as **Start message for**, **Start message sent to** or **Start message could not reach** the owner.
+The message does not count as words of nate.
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
 Each action moves its row at the press: Top and Bottom of queue into Queued, Start now into Working.
 A failed save puts the row back, shows its reason in the queue head and reads the queue again.
@@ -4735,6 +4737,8 @@ The question card shows the question, so the body omits a description with the s
 A latest status that is empty or repeats the question shows `Answered by <name>.` or nothing.
 When the lead question card shows an answer, the item omits a written Latest status that only repeats it (List 1678).
 A status repeats the answer when each word it adds, except words such as "answer" or "specifies", is in the question or the answer.
+A sentence start that only says who answered and when, such as "`<name>` gave the answer on Nov 29 at 16:40 EST", adds no word.
+The rule matches the form of the sentence and has no list of names.
 A status with new facts stays.
 The log omits each field whose value is the question or its start.
 The open item uses the row for the State box (List 1030).
@@ -5124,6 +5128,8 @@ The Links box shows a video link without a thumbnail.
 The Links box shows one thumbnail for a picture or two side by side for a pair.
 The Links box and change cards use the same 280-pixel thumbnails and click-to-zoom viewer.
 The Links box shows one row per picture. The first link to that picture supplies the row.
+The picture record also links a picture to its item with `list_item`. A picture without a link in the item text gets its row from that record.
+These rows follow the other links, oldest picture first. Each Studio render reads the images folder one time for them.
 Relative Mockups links and absolute links to the configured console host and port can show pictures.
 The host match ignores letter case.
 Links to other servers stay plain links.
@@ -5938,10 +5944,53 @@ List 707. nate can paste an image into a words box. The image goes with the word
   It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
 - The producer receives the picture number, file name and path or the reason for a failure.
+  The person who got a question also receives the pictures of that question.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
 - The × button removes the picture. Undo or a refusal restores the submitted pictures in the open page.
 - A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
-- The browser does not upload a picture that nate removes before Send.
+- A paste starts an upload to `/console/pasted-image`. The saved path goes into the draft as an `Image:` line.
+- The value of `data-paste-image` is the draft key. All boxes of one draft have the same key.
+- `pasted_image.py` keeps one record for the unsaved pictures of each draft key. One box on the page shows them.
+- If that box leaves the page, the upload continues. The next box with the same key takes the pictures.
+- Other boxes of the draft show only its saved pictures. A paste in one of them moves all unsaved pictures to that box.
+- A send from any box of the draft takes all its unsaved pictures.
+- If a question leaves an open item, its words go to the item message. Its unsaved pictures go with them and upload again.
+- If the upload ends while no box is on the page, the path goes to the old box. Its form saves the draft, and the next box shows the picture.
+- A refusal can return words to the draft while no box is on the page. The old form reads the draft before it saves the path.
+- Returned words do not add the `Image:` marker of a picture alone to other words.
+- A refused file without a box on the page does not hold a page reload.
+- An upload stops when nate removes the picture, sends it, clears the words or leaves the page. A late answer does not put the picture back.
+- **Close item** sends the unsaved pictures of the item message with its words, also from the dialog and with a repeat scope.
+- **Schedule** sends the pictures of the instruction. **Start now**, **Unpark** on a schedule and each other action with a repeat scope end them at the press.
+- The ended pictures return to the draft after Undo, a failed save or an action that the server did not apply.
+- After a server fault, the browser tries again each 5 seconds. Without a box on the page, the next try waits until the same box or a new box is there.
+- The box marks such a picture and shows "The picture is not saved yet. The page tries again."
+- After a refusal by the server, the box shows "The picture is not saved. Send tries again." The outbox then sends the picture.
+- A box without a draft key keeps its own pictures. Their uploads stop when the box leaves the page.
+- A reload keeps the saved pictures of the draft and loses a running upload.
+
+Saved words keep the line `Image: <path>`, so the recipient gets the path. The pages show the picture in its place.
+- `pasted_image.render_words` shows saved words on each page. It removes each image line and puts a small preview below the words.
+  `render_joined_words` does the same for words that follow a label or stay on one line. `without_images` gives only the text.
+- It reads two forms: `Image: <path>` and `Picture <number> (<name>) <path>`. The path must end with `pasted/<file>`.
+- A closed code block stays as written. Another address or path stays as text.
+- A box with pictures and no words saves the marker `Image:` as a full line. `review_submissions.PICTURE_MARKER` finds it.
+  The marker never shows. While it has no picture line, the page shows "Picture". The word `Image:` in a sentence stays.
+- A filed question without words has the title "Question about a picture". A New item without words has the title "Picture",
+  after its type if the title has one, for example "Enhancement: Picture".
+- The Log line of a later picture names its question, for example `L5/Q2`. `the_list.shown_questions` adds the picture lines to the words
+  for display on Studio and Review. Mockups reads them from `question_pictures` in the picture record.
+  Studio reads the same record for a filed Mockups question. The saved words, the filed exchange and the signed revision
+  of a change card do not contain these lines. The Log shows such a line with its question, not a second time.
+- A Review question without a List item does not show a picture that arrives after its words. The owner gets the picture path.
+- When the server does not have the file of a picture line, the page shows "Picture not found".
+- "Needs me" and "For you" use it for the words of a question.
+- Mockups uses it for questions, answers and unconfirmed feedback. Studio uses it for item text, the latest status, questions, answers,
+  the Log and the notes of an action that was not applied. A Studio row of unsent words shows "Picture" in place of the image lines.
+- Review uses it for questions, answers, follow-ups and the Log.
+- A Waiting reason, a Review log line and an older follow-up can keep the image path in the middle of a line.
+  `render_joined_words` shows these.
+- The Waiting reason in a Review row and in the heading of its card shows only the words. The Log of the card shows the picture.
 
 ### Ten rules for Studio saves
 
@@ -6085,12 +6134,10 @@ Review and Studio keep a card with unsent words visible through refreshes, searc
 If another session closes the item, its row stays until the user sends or deletes the words.
 An open row then says who closed the item and when. **Tell** can send the words. **Ask question** is disabled.
 If the page cannot show the closed card yet, the old card stays and says only "This item is closed."
-The old card also stays while it has a picture that is not saved.
-An open card does not stay if its closed item has an unread reply and the row order is the same. The page then stops the upload.
+The closed card shows at once and takes each picture that is not saved.
 An open card of an open item shows a new detail at once and keeps the words, the caret and each picture in its message box that is not saved.
-A new row for a collapsed open item keeps the old detail while a picture is not saved.
-When the user opens the card, the page reads the current detail. It replaces the old detail after the picture is saved, sent or removed.
-A card and its dialog show the same draft. The dialog shows only the saved pictures of the card.
+A collapsed card also shows its new detail at once. The upload continues, and the card takes the picture when it has a message box again.
+A card and its dialog show the same draft. The dialog shows only the saved pictures of the card. **Tell** in the dialog also takes the pictures that the card uploads.
 The user can collapse the row and open it again to edit the words.
 After a reload, the form follows the original request ID until the outbox receives the result.
 A confirmed save clears only the submitted draft. A refusal keeps the words and shows the reason.

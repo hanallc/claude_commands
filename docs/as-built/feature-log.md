@@ -226,6 +226,7 @@ Release refusals, each checked before any write:
 
 A feature-log review ID uses `A<n>` or `C<n>` on hana's list.
 Other lists use `<list>/C<n>`, where `<list>` comes from `change-review - <list>.md`.
+A change that the List made uses its full name, such as `change/<staff id>/L<n>/<merge>`. Its proposal is in the folders of that name.
 Each list numbers its rows from 1.
 The qualifier separates equal row numbers in different lists.
 The proposal path is `proposals/<list>/<ROW>.json`.
