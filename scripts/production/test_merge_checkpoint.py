@@ -455,13 +455,14 @@ class MergeCheckpointTests(CheckpointMergeFixture):
         _ = self.git("commit", "--allow-empty", "-m", "Publish the tested checkpoint",
                      "-m", "Change-Review: none — fixture publication", cwd=self.promote)
         tip = self.git("rev-parse", "HEAD", cwd=self.promote)
+        old_main = self.git("rev-parse", "main", cwd=self.origin)
         production = production_doc.ProductionDocument(
             self.doc, "example", "main", self.promote, self.doc, ZoneInfo("UTC"))
         with (mock.patch.dict(os.environ, self.env, clear=True),
-              mock.patch.object(output_sweep_request, "submit_unused_folder_sweep") as submit):
+              mock.patch.object(output_sweep_request, "submit_merged_worktree_sweep") as submit):
             self.assertEqual(merge_checkpoint.push_git(production, tip), tip)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
-        submit.assert_called_once_with(self.promote)
+        submit.assert_called_once_with(self.promote, output_sweep_request.MergedCommits(old_main, tip))
 
     def test_a_queued_row_must_name_its_list_item_before_the_claim(self) -> None:
         fixture_list_items(self.env, 2467)

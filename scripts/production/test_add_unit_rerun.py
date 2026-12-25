@@ -463,7 +463,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         head = self.git("rev-parse", "main")
         words = "Keep the committed brief in the unit worktree."
         with (saved_fixture(self.root) as restore, saved_fixture(self.staff.root) as restore_staff,
-              patch.object(output_sweep_request, "submit_unused_folder_sweep")):
+              patch.object(output_sweep_request, "submit_merged_worktree_sweep")):
             for case in ("current", "behind", "settings", "push failure", "lost reply",
                          "interrupted", "plan transition", "attach"):
                 with self.subTest(case=case):

@@ -24,8 +24,8 @@ A record in the Git folder tracks the return.
 3. The record changes to state commit.
 4. The renames and removals run, then the record is deleted.
 
-If the record remains, the next verify.sh run calls `fix_return.py finish`
-before its first step. A staging record removes its siblings, so the tree is
+If the record remains, the next verify.sh run calls `fix_return.py finish`.
+Lint does this after it reads its start commit. A staging record removes its siblings, so the tree is
 unchanged. A commit record finishes pending renames and removals only
 when the destination still matches its original content.
 

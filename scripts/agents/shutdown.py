@@ -1170,7 +1170,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     # A self-rename continues in a detached process, which writes its output to --log.
     _ = command.add_argument("--log", type=Path, help=argparse.SUPPRESS)
     _ = command.add_argument("--requester", default="", help=argparse.SUPPRESS)
-    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>.",
+    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>, or a Codex worker to <codexN>.",
                                   epilog="Use agents move ROLE ROLE to swap the accounts of two Claude roles.")
     _ = command.add_argument("session", metavar="SESSION_OR_GROUP")
     _ = command.add_argument("target", metavar="ACCOUNT")
