@@ -471,10 +471,12 @@ It ignores legacy page context and reads the current owner and production docume
 Recovery skips records that a live request owns.
 It ignores legacy failed records and preserves validation ownership and open questions.
 The console server logs each unrouted row and sends no alert.
-A command outside the server alerts `unrouted_alert_recipient` once for each unrouted row and reason.
+A command outside the server alerts once for each unrouted row and reason.
+If the producer has no current session, the alert goes to the holder of `missing-agent-questions`.
+For all other reasons, it goes to the holder of the duty in `unrouted_alert_recipient`.
 It alerts only for a list in the real change-review folder; a list elsewhere never alerts.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
-This config key starts at `natedev`.
+`unrouted_alert_recipient` starts at `unrouted-alerts`.
 `unrouted_alert_retry_seconds` starts at 60 seconds and accepts 5 through 3600 seconds.
 Both keys are in `config/review_links.conf` and are read when used.
 Failed alerts remain pending until the configured pause ends.
@@ -517,7 +519,7 @@ A try folder with uncommitted changes, or with commits that are on no remote, st
 The verdict or withdraw then prints one line with the path, the reason and the command the team runs after it saves the work.
 A Git, file or removal error prints `<path> not removed: <first line of the error>`.
 Any other error prints `try folder not checked: <first line of the error>`, and the row's verdict stays.
-A verdict from the review page keeps its retry record after a `try folder not checked:` line.
+A verdict from the Studio keeps its retry record after a `try folder not checked:` line.
 Cargo stores final binaries in `target_directory` and intermediates in `build_directory`.
 Check both output filesystems with `df -h` before a large build.
 
@@ -529,7 +531,7 @@ other start returns it to its unit. In a Hana or `~/.claude` production, the sho
 feature-log step of `/showrunner:produce` → `<CloseChangeReview/>`; a failure
 there leaves the row open.
 Different review rows can land feature-log notes on one merge link without `--separate-result`.
-The review page sends one failure alert per list, row, and error text.
+The Studio sends one feature-log failure alert per list, row, and error text.
 Then:
 
 ```sh

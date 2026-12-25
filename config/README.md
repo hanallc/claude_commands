@@ -200,6 +200,7 @@ Each `store.<name>` row selects a file or folder at the same path in the box.
 `shared_copy.max_age_minutes` limits the age of a base when a run selects it.
 The run records, Git data and pictures can be older than the List by up to this limit.
 Use `--new-base` only for the last sealed proof before a live stop.
+`cutover_start_seconds` limits how long the cutover waits for the servers and both pages after each restart.
 A store with no row is missing in the box. Add the row in the change that adds the store.
 `leave_out.<name>` lists the patterns that the copy of a store leaves out.
 Each `checkout.<name>` row names a main Git checkout. Local production documents select its worktrees.
@@ -1211,3 +1212,8 @@ It runs the affected modules in that copy.
 `build_steps.conf` defines `names.gate`, `names.test-affected`, and `prose.gate`.
 `build_admission.conf` defines `program_first_peak_gib.gate` and `program_first_peak_gib.test-affected`.
 It also defines `peak_hold_seconds.gate` and `peak_hold_seconds.test-affected`.
+
+## AWS Python gates
+
+`style_reader.cargo_style_commit` names the full cargo-liner commit for cargo-style and its ticket extension.
+The style unit changes the key in the same commit as its Python part.

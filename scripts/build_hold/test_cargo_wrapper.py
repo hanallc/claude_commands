@@ -23,6 +23,7 @@ from scripts.lib import build_folder_lock, build_folders, test_hang_guard
 from scripts.lib.build_copies_test_support import record_legacy_worktree
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
+from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.worktree import worktree_records, worktrees
@@ -639,7 +640,7 @@ os.execv({flock!r}, sys.argv)
         stamp = output / build_folders.COPY_USE_STAMP
         self.env["FOLDER_EXIT"] = "1"
         workspace = self.cwd.parents[2]
-        for evidence in (None, f"{workspace}/other\n", f"{self.cwd}\nextra\n",
+        for evidence in (None, "", f"{workspace}/other\n", f"{self.cwd}\nextra\n",
                          f"{self.cwd}\0\n", f"{self.cwd}\n\0", str(self.cwd)):
             with self.subTest(evidence=evidence):
                 if evidence is not None:
@@ -676,34 +677,89 @@ os.execv({flock!r}, sys.argv)
     def test_build_scope_refreshes_the_stamp_and_keeps_the_output_lock(self) -> None:
         output, git_config = self.seed_fast_path_checkout()
         stamp = output / build_folders.COPY_USE_STAMP
-        assignment = f"{self.cwd}\n"
-        _ = stamp.write_text(assignment)
-        for path in (self.cwd / ".git", git_config, git_config.parent / "worktrees/director/commondir", stamp):
-            os.utime(path, (1, 1))
         self.env.update({"CHECK_CARGO_OUTPUT_LOCK": str(output.with_suffix(".lock")),
                          "CARGO_TARGET_DIR": str(output), "CARGO_BUILD_BUILD_DIR": str(output)})
         _ = self.cgroup.write_text("0::/user.slice/builds.slice/run-42.scope\n")
+        proof = f"{self.cwd}\n"
+        # A Git config that is newer than the stamp makes the proof old. The build is a use, but it proves nothing.
+        for assignment, config_time, kept in ((proof, 1, proof), ("", 1, ""), (proof, 2, "")):
+            with self.subTest(assignment=assignment, config_time=config_time):
+                _ = stamp.write_text(assignment)
+                for path in (self.cwd / ".git", git_config.parent / "worktrees/director/commondir", stamp):
+                    os.utime(path, (1, 1))
+                os.utime(git_config, (config_time, config_time))
 
-        result = self.invoke("build")
+                result = self.invoke("build")
 
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_cargo(["build"])
-        self.assertFalse(self.python_log.exists())
-        self.assertFalse(self.queue_log.exists())
-        self.assertGreater(stamp.stat().st_mtime, 1)
-        self.assertEqual(stamp.read_text(), assignment)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_cargo(["build"])
+                self.assertFalse(self.python_log.exists())
+                self.assertFalse(self.queue_log.exists())
+                self.assertGreater(stamp.stat().st_mtime, 2)
+                self.assertEqual(stamp.read_text(), kept)
 
-    def test_build_scope_fast_path_miss_execs_cargo_without_a_stamp(self) -> None:
+    def test_a_proof_that_another_call_empties_during_the_check_counts_only_as_a_use(self) -> None:
+        checkout = self.root / "checkout"
+        config = checkout / ".git/config"
+        config.parent.mkdir(parents=True)
+        config.touch()
+        stamp = self.root / "stamp"
+        # Another call, in a build scope, looks at the same stamp just before the Git config check of this call.
+        script = shell_functions(SCRIPTS / "cargo", "cargo_git_config_current", "cargo_stamp_accepted") + r'''
+eval "real_$(declare -f cargo_git_config_current)"
+cargo_git_config_current() {
+    (( other_call )) || ( other_call=1 in_build_scope=1; cargo_stamp_accepted "$@" ) || exit 9
+    real_cargo_git_config_current "$@"
+}
+other_call=0 in_build_scope=$3
+cargo_stamp_accepted "$1" "$2"
+'''
+        proof = f"{checkout}\n"
+        # Without proof, a call outside a scope needs the folder check. A call in a scope keeps its folder lock.
+        for name, config_time, scoped, status, kept in (("current proof", 1, 0, 0, proof), ("old proof", 3, 0, 1, ""),
+                                                        ("old proof in a scope", 3, 1, 0, "")):
+            with self.subTest(name=name):
+                _ = stamp.write_text(proof)
+                os.utime(stamp, (2, 2))
+                os.utime(config, (config_time, config_time))
+                result = subprocess.run(["bash", "-c", script, "stamp-test", checkout, stamp, str(scoped)],
+                                        capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                self.assertEqual((result.returncode, stamp.read_text()), (status, kept), result.stderr)
+
+    def test_build_scope_makes_a_missing_stamp_only_for_the_assigned_output(self) -> None:
         output, _ = self.seed_fast_path_checkout()
+        other = output.with_name("other")
+        other.mkdir()
+        other.with_suffix(".lock").touch()
+        target = self.cwd / "target"
         _ = self.cgroup.write_text("0::/user.slice/builds.slice/run-42.scope\n")
+        # The assigned output comes last: its stamp stays.
+        for case, link, selected, source, stamped in (
+                ("target link to another output", other, None, None, False),
+                ("another CARGO_TARGET_DIR", output, other, None, False),
+                ("output is a source checkout", output, None, output, False),
+                ("output in a source checkout", output, None, output.parent, False),
+                ("assigned output", output, None, None, True)):
+            with self.subTest(case=case):
+                if source is not None:
+                    (source / ".git").mkdir()
+                target.unlink()
+                target.symlink_to(link, target_is_directory=True)
+                _ = self.env.pop("CARGO_TARGET_DIR", None)
+                if selected is not None:
+                    self.env["CARGO_TARGET_DIR"] = str(selected)
 
-        result = self.invoke("build")
+                result = self.invoke("build")
 
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_cargo(["build"])
-        self.assertFalse(self.python_log.exists())
-        self.assertFalse(self.queue_log.exists())
-        self.assertFalse((output / build_folders.COPY_USE_STAMP).exists())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_cargo(["build"])
+                self.assertFalse(self.python_log.exists())
+                self.assertFalse(self.queue_log.exists())
+                self.assertFalse((other / build_folders.COPY_USE_STAMP).exists())
+                self.assertEqual((output / build_folders.COPY_USE_STAMP).exists(), stamped)
+                if source is not None:
+                    (source / ".git").rmdir()
+        self.assertEqual((output / build_folders.COPY_USE_STAMP).read_text(), "")
 
     def test_fast_path_finds_the_claude_commands_build_folder(self) -> None:
         self.seed_fast_path_tools()

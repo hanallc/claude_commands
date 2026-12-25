@@ -247,6 +247,9 @@ class CopyGateRetryTests(unittest.TestCase):
             return command_wait(process, timeout=timeout)
 
         def interrupt_wait(process: subprocess.Popen[str], timeout: float | None = None) -> int:
+            # close() waits for the guardian. Ignore waits for Git during the pin check.
+            if not launched or process.pid != launched[0].session_id:
+                return wait(process, timeout=timeout)
             interrupt_cleanup("wait")
             status = wait(process, timeout=timeout)
             cleanup_steps.append("wait")

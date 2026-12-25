@@ -17,7 +17,7 @@ from typing import cast
 from scripts.lib import atomic_file, conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_destination, list_records, record_store, staff, the_list
-from scripts.review_links import change_page, go_ledger, review_actions, review_items, review_link
+from scripts.review_links import change_page, go_ledger, pasted_image, review_actions, review_items, review_link
 
 FOLDER = ".review-link-unapplied"
 LOST_GO_REASON = "The server lost its record."
@@ -211,7 +211,7 @@ def _not_applied(action: str, time: datetime) -> str:
 
 
 def _box(title: str, reason: str, words: str = "") -> str:
-    text = f'\nYou wrote: “{html.escape(words)}”' if words else ""
+    text = f'\nYou wrote: “{pasted_image.render_words(words, html.escape)}”' if words else ""
     return ('<div class="unapplied-save" style="border-left:3px solid var(--warning);padding:4px 10px;'
             'margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere">'
             f'<strong style="color:var(--warning)">{title}</strong> {reason}{text}</div>')

@@ -137,9 +137,17 @@ def lock_message_state(directory: Path, *, timeout: float | None = None) -> Gene
         wait = remaining if wait is None else min(wait, remaining)
     if timeout is not None:
         wait = timeout if wait is None else min(timeout, wait)
-    if (wait is not None or _producer_release.get()) and _pause_locks.get():
+    producer_wait = _producer_release_wait.get()
+    due_release = _director_message_lock_wait.get() is not None or producer_wait is not None
+    if (wait is not None or due_release) and _pause_locks.get():
         operation_deadline.check()
-        with file_lock.exclusive(path, wait=False) as acquired:
+        # Only a due release waits under a conversation lock. Other callers try one time.
+        limits = [limit for limit in (wait, producer_wait) if limit is not None]
+        seconds = min(limits) if due_release else 0.0
+        if seconds > 0:
+            seconds = operation_deadline.remaining(min(seconds, release_state_wait_seconds()))
+        with (file_lock.exclusive_within(path, seconds) if seconds > 0
+              else file_lock.exclusive(path, wait=False)) as acquired:
             if acquired is file_lock.LockResult.BUSY:
                 raise MessageStateBusy(f"the lock {path.name} is busy")
             yield
@@ -985,17 +993,21 @@ def limit_message_wait(deadline: float) -> Generator[None]:
         _message_deadline.reset(token)
 
 
-_producer_release: ContextVar[bool] = ContextVar("producer_release", default=False)
+_producer_release_wait: ContextVar[float | None] = ContextVar("producer_release_wait", default=None)
 
 
 @contextmanager
-def producer_release() -> Generator[None]:
-    """Try shared state without a wait. Keep the normal producer file locks."""
-    token = _producer_release.set(True)
+def producer_release(*, wait_for_message_state: bool = False) -> Generator[None]:
+    """Limit the wait for shared state under a conversation lock. Keep the normal producer file locks."""
+    wait = batch_retry_seconds() if wait_for_message_state else 0.0
+    outer = _producer_release_wait.get()
+    if outer is not None:
+        wait = min(outer, wait)
+    token = _producer_release_wait.set(wait)
     try:
         yield
     finally:
-        _producer_release.reset(token)
+        _producer_release_wait.reset(token)
 
 
 _director_message_lock_wait: ContextVar[float | None] = ContextVar("director_message_lock_wait", default=None)
@@ -1967,6 +1979,10 @@ def _timer_prefix(key: BatchRecipientKey) -> str:
 
 def batch_retry_seconds() -> int:
     return conf.read("send").whole("director_batch_retry_seconds")
+
+
+def release_state_wait_seconds() -> float:
+    return conf.read("send").number("release_state_wait_seconds")
 
 
 def _timer_invocation(invocation: list[str]) -> tuple[list[str], list[str]]:
