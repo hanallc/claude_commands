@@ -2659,10 +2659,15 @@ def relocate_linked_checkout(old: Path, new: Path, identity: FolderIdentity, *, 
     try:
         _rename_copy_directory(old, new, identity)
         _repair_linked_checkout(git_entry, new, timeout=timeout)
-    except BaseException:
+    except BaseException as error:
         if identity.matches(new):
-            _rename_copy_directory(new, old, identity)
-            _repair_linked_checkout(git_entry, old, timeout=timeout)
+            try:
+                _rename_copy_directory(new, old, identity)
+                _repair_linked_checkout(git_entry, old, timeout=timeout)
+            except Exception as failure:
+                folder = old if identity.matches(old) else new
+                raise Refused(1, f"{error}; the checkout is at {folder}, but its Git registration is wrong. "
+                              + f"Run the same move again to repair it: {failure}") from error
         raise
 
 
@@ -2671,14 +2676,13 @@ def repair_interrupted_move(old: Path, new: Path, lock_reason: str, *, timeout: 
 
     The Git lock proves that a checkout at the new path belongs to the caller's move.
     """
-    git_entry = git_files.moved_registration(old, new)
-    if git_entry is None:
+    moved = git_files.moved_checkout(old, new)
+    if moved is None:
         return
-    checkout = new if os.path.lexists(new) else old
-    lock = git_entry / "locked"
-    if checkout == new and (not lock.is_file() or lock.read_text().strip() != lock_reason):
+    lock = moved.registration / "locked"
+    if moved.folder == new.resolve() and (not lock.is_file() or lock.read_text().strip() != lock_reason):
         return
-    _repair_linked_checkout(git_entry, checkout, timeout=timeout)
+    _repair_linked_checkout(moved.registration, moved.folder, timeout=timeout)
 
 
 def _worktree_copy_required(source: Path, destination: Path) -> bool:
@@ -2957,14 +2961,10 @@ def _publish_move_source(journal: MoveJournal, protect: RenameGuard, source_leas
         if journal.git_entry != Path(".git"):
             _repair_linked_checkout(journal.git_entry, new)
         else:
-            _ = git(new, "worktree", "repair", *map(str, members), check=False)
-        checkout = git_files.at(new)
-        if checkout.git_dir != (new / ".git" if journal.git_entry == Path(".git") else journal.git_entry):
-            raise ValueError(f"{new}: the move changed the Git worktree entry")
-        for member in members:
-            linked = git_files.at(member)
-            if linked.common_dir != checkout.common_dir or not git_files.registration_names(linked.git_dir, member):
-                raise ValueError(f"{member}: Git still points to the old clone store")
+            result = git(new, "worktree", "repair", *map(str, members), check=False)
+            for member in members:
+                if not any(_linked_checkout_complete(entry, member) for entry in (new / ".git/worktrees").iterdir()):
+                    raise ValueError(f"{member}: Git still points to the old clone store: {failure_detail(result)}")
         _check_former_worktree_path(old, new)
         cleanup_names(journal)
     return journal

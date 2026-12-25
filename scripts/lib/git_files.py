@@ -17,11 +17,11 @@ import sys
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Literal, overload
+from typing import Literal, NamedTuple, overload
 
 _BRANCH_PREFIX = "ref: refs/heads/"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -335,33 +335,47 @@ def worktree_back_pointer(registration: Path, *, parent: int) -> Path:
     return (registration / target).resolve()
 
 
+def _registered_git_file(registration: Path) -> Path:
+    parent = os.open(registration.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return worktree_back_pointer(registration, parent=parent)
+    finally:
+        os.close(parent)
+
+
 def registration_names(registration: Path, checkout: Path) -> bool:
     """Check that a worktree registration names the checkout."""
     try:
-        parent = os.open(registration.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            return worktree_back_pointer(registration, parent=parent) == (checkout / ".git").resolve()
-        finally:
-            os.close(parent)
+        return _registered_git_file(registration) == (checkout / ".git").resolve()
     except (OSError, ValueError):
         return False
 
 
-def moved_registration(old: Path, new: Path) -> Path | None:
-    """Find the registration of a linked checkout that is at one of two paths, also after a stopped move.
+class MovedCheckout(NamedTuple):
+    """The present folder of a linked checkout, and its registration."""
+    folder: Path
+    registration: Path
 
+
+def moved_checkout(old: Path, new: Path) -> MovedCheckout | None:
+    """Find the linked checkout that is at only one of two paths, also after a stopped move.
+
+    The paths can be equal, or one can be a link. The registration can name a path that is now absent.
     A relative pointer can still start from the path that the checkout left.
     """
-    present = [folder for folder in (old, new) if os.path.lexists(folder)]
+    paths = dict.fromkeys((old.resolve(), new.resolve()))
+    present = [folder for folder in paths if folder.exists()]
     if len(present) != 1:
         return None
-    try:
-        entry = _read_entry(present[0] / ".git")
-        registrations = [linked_registration_path(folder, entry) for folder in (old, new)]
-    except (FileNotFoundError, GitFilesError):
-        return None
-    return next((registration.resolve() for registration in registrations
-                 if registration_names(registration, old) or registration_names(registration, new)), None)
+    folder = present[0]
+    with suppress(FileNotFoundError, GitFilesError):
+        entry = _read_entry(folder / ".git")
+        for registration in (linked_registration_path(path, entry) for path in paths):
+            with suppress(OSError, GitFilesError):
+                registered = _registered_git_file(registration)
+                if registered == (folder / ".git").resolve() or not os.path.lexists(registered):
+                    return MovedCheckout(folder, registration.resolve())
+    return None
 
 
 def at(toplevel: Path, *, on_link: Callable[[Path], None] | None = None) -> Checkout:

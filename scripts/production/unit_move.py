@@ -823,6 +823,15 @@ def _unlock_move(folder: Path, unit: staff.StaffId) -> bool:
     return True
 
 
+def _unlock_ended_move(folder: Path, unit: staff.StaffId) -> None:
+    """Release the lock without hiding the error that ended the move. The next run accepts a lock that stays."""
+    try:
+        _ = _unlock_move(folder, unit)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"unit_move: anomaly: {folder}: the Git lock stays. Run the same move again to remove it: {error}",
+              file=sys.stderr)
+
+
 def move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBranch = KeepBranch.CURRENT) -> bool:
     """Move a unit through the existing command API."""
     return _move_folder(unit, destination, branch=branch)
@@ -1082,8 +1091,8 @@ def _renames_unit_folder(source: Path, destination: Path) -> bool:
 
 def folder_publication_names(source: Path, destination: Path) -> tuple[build_folders.PublicationName, ...]:
     registrations: list[Path] = []
-    if (registration := git_files.moved_registration(source, destination)) is not None:
-        registrations.append(registration)
+    if (moved := git_files.moved_checkout(source, destination)) is not None:
+        registrations.append(moved.registration)
     else:
         for path in (source, destination):
             if path.is_dir():
@@ -1366,6 +1375,22 @@ def showrunner_timer_folders(row: staff.StaffRow) -> Generator[Path]:
         content = config.read_text(encoding="utf-8")
         if config.parent.name in names or _timer_fields(content).get("TARGET") in targets:
             yield config.parent
+
+
+def _report_interrupted_showrunner_move(row: staff.StaffRow) -> None:
+    """Give the commands for a session and timers that an earlier move could leave stopped."""
+    message = (f"unit_move: anomaly: {row.name}: an earlier move stopped before its end. "
+               + f"If the session is stopped, run agents restart --only {row.id}.")
+    disabled: list[str] = []
+    for folder in showrunner_timer_folders(row):
+        state = folder / "state"
+        fields = _timer_fields(state.read_text(encoding="utf-8")) if state.is_file() else {}
+        if fields.get("ENABLED") == "0" and fields.get("PAUSED") != "1":
+            disabled.append(folder.name)
+    if disabled:
+        message += " The move can have disabled these timers. To enable them, run " + "; ".join(
+            f"~/.claude/scripts/message/notifier.sh resume {name}" for name in disabled)
+    print(message, file=sys.stderr)
 
 
 def stop_showrunner_timer(folder: Path, locks: ExitStack) -> Generator[ShowrunnerTimerStop]:
@@ -1685,6 +1710,8 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         if move_complete:
             if isinstance(branch, str):
                 _sync_and_push_moved_branch(folder, branch)
+            if showrunner is not None:
+                _report_interrupted_showrunner_move(row)
             _ = _unlock_move(folder, unit)
             return True
         changed = False
@@ -1812,8 +1839,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                 _ = _unlock_move(folder, unit)
                 showrunner_finished = True
                 if not move_source:
-                    print(f"unit_move: anomaly: {row.name}: an earlier move stopped before its end. "
-                          + "Check that its session and its timers run", file=sys.stderr)
+                    _report_interrupted_showrunner_move(row)
                 return True
             if isinstance(branch, str) and checked_out_branch(folder) != branch:
                 _ = git(folder, "branch", "-m", branch)
@@ -1835,7 +1861,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                         finally:
                             showrunner_changes.transcripts.restore()
                         if move_lock_created:
-                            _ = _unlock_move(old, unit)
+                            _unlock_ended_move(old, unit)
                         try:
                             resume_rows(staff.snapshot(), strict=True)
                             if row.id in live:
@@ -1851,7 +1877,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
             if showrunner_changes is not None:
                 if not showrunner_finished:
                     if move_lock_created:
-                        _ = _unlock_move(old, unit)
+                        _unlock_ended_move(old, unit)
                     try:
                         resume_rows(staff.snapshot(), strict=True)
                     finally:
@@ -1863,7 +1889,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                 current = record
                 try:
                     if folder == old and move_lock_created and folder.exists() and folder.resolve() == folder:
-                        _ = _unlock_move(folder, unit)
+                        _unlock_ended_move(folder, unit)
                     _check_move_deadline()
                     current = staff.snapshot()
                     _check_move_deadline()
@@ -1884,7 +1910,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                     if moved_source and folder == destination:
                         if pending is not None:
                             save_rename(unit, pending._replace(source=destination, destination=destination))
-                        _ = _unlock_move(folder, unit)
+                        _unlock_ended_move(folder, unit)
                 finally:
                     try:
                         resume_rows(current)
