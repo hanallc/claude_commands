@@ -2180,6 +2180,8 @@ It publishes the hold with the first keep list and records a boot-relative start
 A second scan adds only identities that started before that bound.
 The command merges those identities under the release lock before starting the enforcer.
 If release removes the holder file during discovery, the command ends without restoring the file.
+A drain by a holder that already has a hold on the target, also a clear hold, is a renewal. It does no scan.
+It keeps only the runs that the hold already keeps and each `--keep`, so a run that started during the hold waits for the release.
 Each keep entry has a PID and a start time.
 The enforcer and the admission service use this same keep list for descendants.
 The lineage reader uses process identity files without reading private environments or command lines.

@@ -40,7 +40,10 @@ A failed check leaves the worktree edits in place and publishes nothing.
 The nightly run checks types.
 The command pushes main fast-forward only and installs that commit through the production's promotion targets. A moved
 main causes a new apply and check before another push attempt. The command keeps
-the code that it started with, also when another merge installs new code during the wait. A fetch of
+the code that it started with, also when another merge installs new code during the wait.
+Each check is a new process, so a second check uses the code that is installed at that time.
+When a merge moves the installed code during the start of the command, the command starts again with the new code.
+After three new starts it stops with exit 2 and pushes nothing. An error during the start does the same. A fetch of
 origin main that fails with `cannot lock ref`, for example during a checkpoint
 merge, waits `fetch_lock_wait_seconds` and fetches again.
 
