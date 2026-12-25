@@ -1700,7 +1700,36 @@ scripts/lib/py -m scripts.review_links.review_submissions move-reply-proofs --ro
 Add `--dry-run` to preview the move without writing files or creating folders.
 The move skips source notes that vanish during discovery or a read.
 The move requests remote staff records only to resolve an unknown legacy Question owner.
-The server moves legacy proofs under the record writers' locks before it binds its socket.
+The server moves legacy proofs under the record writers' locks.
+The first start of the live server on natedev does the move before it binds its socket.
+A complete move saves the fact that no legacy proof is left to move in `review-reply-proofs-moved.json` in the showrunner state folder.
+The fact names the version of the move, the scanned vaults and the start time of the scan.
+The saved time is one second before the scan, because the kernel can set the change time of a file some milliseconds late.
+A move that skips a production backup saves no fact. The command above also saves no fact.
+A start with a fact for the same version and vaults reads no note before it binds its socket.
+A missing, damaged or different fact, or a saved time in the future, makes the start do the move first.
+After a start with a fact, the `Reply proof check` thread looks at the notes without the transfer lock (`ReviewLinksServer.check_reply_proofs`).
+It opens only the notes whose change time (`st_ctime`) is not older than the saved time.
+A note that a copy, `rsync` or `git checkout` brings back gets a new change time, also when it keeps its old modification time.
+A complete check that finds no legacy proof saves its own start time, so the next check opens few notes.
+A folder that moves into a store on the same disk keeps the change times of its notes, so the check does not open them.
+The same applies to a folder with old notes that becomes a store, and to a note that changed while the system clock was wrong.
+To move the proofs of such notes, run the command above.
+If the check finds a legacy proof, for example in a note from a backup, it removes the fact and does the move.
+In a List stop, it removes the fact and leaves the move for the next start.
+The move of a moved record family keeps the old note intact, so the proof fields can stay in that note.
+The next check does not open the note again, because its change time is older than the saved time.
+During this move, each other user of the transfer lock waits:
+- a wrap;
+- a save of a Later time;
+- a clear of a Later time when `review-later.json` exists, for example with a verdict;
+- a join of change review lists.
+
+If the check or its move fails, the server prints one `review-links reply proof check:` line and continues without the fact.
+A production backup that Git does not recognize also fails the check.
+The next start then does the move before it binds its socket.
+A server close ends the check at the next note and keeps the fact with its earlier time.
+The close waits for the search for the stores and for a move that started, up to the shutdown time limit.
 Before rewriting a note, the move saves the entire original note under `review-reply-proof-backups` in the showrunner state folder.
 Each run uses a time-stamped folder with mode `0700` outside the vault and Git.
 The backup mirrors the note's absolute path inside that folder.
@@ -1726,7 +1755,7 @@ Before scanning notes, the move discards an incomplete last line from the journa
 The move syncs the journal and its folder before it uses existing entries.
 A restart reuses entries for notes that still need the rewrite.
 The proof store keeps a verifier for each legacy raw token.
-A failed move stops the server before it can serve requests.
+A failed move before the socket stops the server before it can serve requests.
 Run the move before serving notes that still hold proof fields.
 Each server that handles scoped replies needs the proof store for the records it serves.
 
@@ -2527,7 +2556,8 @@ A page load does not wait for a render that only brings news from the files.
   The first render of the new server replaces the page.
   The old server passes on no page if a save runs or if a save is newer than the page.
 - With this start page, the start jobs of the new server let the item reads of the user run first (`start_order.py`, List 5924).
-  - The jobs are the first Review build, the first Studio render and the check of the List index. They run in this order, one at a time.
+  - The jobs are the first Review build, the first Studio render, the check of the List index, the first snapshot sweep and the reply proof check. They run in this order, one at a time.
+    The reply proof check runs only after a start that used the saved fact of an earlier proof move.
   - They wait until no item read runs and 2 seconds passed without one. They run 15 seconds after the start at the latest.
   - A Review visit starts the Review build at once. A save starts the Review build and the Studio render at once.
     A Studio load that needs a new page starts the Studio render at once.
@@ -5804,7 +5834,7 @@ After restart, the server restores saved results and resumes pending actions.
 The server retries pending actions in its existing maintenance cycle.
 The Builds page reads these results at `page_refresh_seconds` intervals through its existing refresh cycle.
 
-- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index; after a code restart it runs last of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
+- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index; after a code restart it is one of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
@@ -6380,14 +6410,34 @@ An undo needs the console host and origin, as other POST requests do.
 
 ### Sweep
 
-`sweep_snapshots(root: Path, now: float) -> int` deletes expired snapshot folders and returns the number deleted.
-The server runs it before the bind and after each `snapshot_sweep_seconds` interval.
+`sweep_snapshots(root: Path, now: float, *, stopping) -> int` deletes expired snapshot folders and returns the number deleted.
+`ReviewLinksServer.start_snapshot_sweep` runs it in the `Snapshot sweep` thread, so the page answers during a sweep.
+The first sweep starts after the port is open. After a code restart it is the start job after the check of the List index (`start_order.py`).
+It waits at most 15 seconds for its turn. A server close during this wait runs no sweep.
+A later sweep does not wait. The next one starts after each `snapshot_sweep_seconds` interval.
 That interval starts at one hour.
+One sweep runs at a time. If a sweep still runs when the next one is due, the server waits for the next interval.
+After a server close, the sweep stops at the next List item, or before the next delete. No sweep starts after the close.
+The close waits for the sweep, and for all other workers together, at most `page_request_timeout_seconds`.
+The sweep does not check for a close while it waits for the image lock or reads the review lists.
+A code restart ends the sweep with the process image. A folder that is only partly deleted expires again after its retention time.
+The accept loop still expires Review receipts, page captures and send holds itself.
 
 On both routes, `sweep_change_images` keeps pictures from pending rows and reviewed rows with an Item.
 It also keeps each picture that a List item names in `record_details[key]["image"]`.
-If the sweep cannot read the List root or any item, it logs the error and deletes no change picture.
+If the sweep cannot read the List root, any item or a review list, it logs one line and deletes no change picture.
+It still deletes the expired snapshots.
 It removes other change pictures after `change_image_unclaimed_days`.
+
+1. The sweep lists the old pictures. If there are none, it does not read the List.
+2. It reads the names in use without the image lock.
+   A full List read in the server at that time waits for this read and then uses its items.
+3. If an old picture has no name in use, it takes `change_review.image_reference_lock`, reads the names again and deletes.
+
+A save of a change row checks its picture and writes the row under the same lock.
+So a picture that a save links during the first read stays, and a save after the delete reports that the picture is unavailable.
+The server keeps the decoded List items (`read_kept_items`), so the second read decodes only the items that changed.
+A save of a change row can wait for this second read and the delete.
 
 - `snapshot_retention_seconds` sets the expiration age and starts at seven days.
   Each publish resets the folder modification time.
@@ -6397,7 +6447,7 @@ It removes other change pictures after `change_image_unclaimed_days`.
 - At the root, the sweep checks `is_symlink()` before `is_dir()`, so it never follows a symlink. It skips symlinks and entries that are not folders, for example `.index.json`, `.index.lock` and temporary files.
 - A root folder is a flat snapshot when its name is six lowercase letters or digits and it holds no subfolder and no symlink. The sweep deletes a flat snapshot as one folder.
 - Any other root folder is a session folder of the older `<session>/<UTC stamp>-<label>-<unique suffix>/` layout. The sweep checks each child folder on its own, skips child symlinks and never deletes the session folder.
-- An `OSError` on the root listing, on an entry check or on a delete prints `review-links sweep: <path>: <error>` to stderr, and the sweep goes on to the next entry. A folder that is gone before its delete is skipped with no line. The hourly call has one more `OSError` catch around the whole sweep.
+- An `OSError` on the root listing, on an entry check or on a delete prints `review-links sweep: <path>: <error>` to stderr, and the sweep goes on to the next entry. A folder that is gone before its delete is skipped with no line. Any other fault ends that sweep with one `review-links sweep:` line, and the next sweep runs at its time.
 - The sweep does not take the index lock and does not change the index. The next publish drops the entries of deleted folders.
 
 ### Services
@@ -6418,7 +6468,7 @@ Both machines import `/etc/nixos/modules/common/review-links.nix`. It defines th
 - `atomic_file` names temporary files `.<target>.<pid>.<random>.tmp`. Its `temporary_target` function identifies these names. The server hides every atomic temporary file, including temporary files for public outputs. The publisher refuses snapshot inputs with these names, index names, or the `.review-link-` prefix. For example, `.draft.txt.123.456.tmp` is a reserved snapshot input name.
 - The server binds only the IPv4 address from `tailscale ip -4`. `--port` changes only the port. The server exits 1 when that address is gone or changes, and it never serves on an old address.
 - The server serves regular files under the resolved root and the selected rows of published change pages, and never lists a folder. It never serves index files, page manifests or unfinished writes, including names in a different letter case.
-- One failed sweep entry never stops the bind, the server or the sweep of other entries. The sweep never follows a symlink.
+- One failed sweep entry never stops the server or the sweep of other entries. The sweep never follows a symlink.
 - The configured sweep deletes expired snapshots.
   A session end deletes nothing.
 - The skill gives a link only after `curl` on the same machine returns `200`, and only for the review-links service, never for a hand-run server.
@@ -6442,7 +6492,7 @@ Both machines import `/etc/nixos/modules/common/review-links.nix`. It defines th
 - **Code changes restart the server.** The next scheduled code check detects changes to loaded modules under the checkout and replaces the server process.
   Other publisher changes take effect at the next publisher run.
   These changes need no rebuild.
-- **Sweep and refresh at the same moment.** The sweep takes no lock. A refresh of the folder that the sweep deletes at that moment can fail, or can print a link that returns 404. The `curl` check finds this, and a second run gets a new ID.
+- **Sweep and refresh at the same moment.** The sweep of snapshot folders takes no lock. A refresh of the folder that the sweep deletes at that moment can fail, or can print a link that returns 404. The `curl` check finds this, and a second run gets a new ID.
 
 ## Why
 
