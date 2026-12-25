@@ -5297,7 +5297,8 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
         if record.status == "closed" and item.state is not ItemState.CLOSED:
             with _question_locks(record.path, open_question_ids(item), wait=False):
                 closed = _move_question(_close_conversation(item), QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
-                closed = _close_answered_changes(store, item, closed)
+                closed = (_close_changes(store, item, closed, list_exchange.Nate.USER.value)
+                          if record.closing_action == "answer" else _close_answered_changes(store, item, closed))
                 _save(store, replace(closed, question_registration=update_registration.question_metadata(record)))
             return
         elif pending is not None and item.conversation is not None and (record.supersedes or not any(

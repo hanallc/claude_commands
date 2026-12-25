@@ -9,7 +9,7 @@ import weakref
 import zlib
 from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import replace
 from datetime import datetime
@@ -1381,15 +1381,25 @@ class ItemWrites(ListPageFixture):
                                       request="answer")
         self.assert_works_at_close(native, delivery)
 
-    def test_only_an_answer_in_a_closed_registration_gives_works(self) -> None:
+    def test_answer_words_in_a_closed_registration_give_works(self) -> None:
         record, native, delivery = self.open_staff_question()
         with self.cleanup_without_locks():
             the_list.save_question_registration(replace(record, status="closed", answer_words="The blue switch."))
         self.assert_works_at_close(native, delivery)
-        record, native, delivery = self.open_staff_question()
-        record.item["closed_by"] = OWNER.name
-        the_list.save_question_registration(replace(record, status="closed"))
-        self.assert_no_verdict_at_close(native, delivery)
+
+    def test_an_answer_in_a_session_gives_works_and_a_withdrawal_gives_no_verdict(self) -> None:
+        scope = update_registration.ProducerQuestions(MORTY)
+        actions: tuple[update_registration.QuestionAction, ...] = ("answer", "withdraw")
+        for action in actions:
+            with self.subTest(action=action):
+                record, native, delivery = self.open_staff_question()
+                with self.cleanup_without_locks() if action == "answer" else nullcontext():
+                    _ = update_registration.write_selected_item(record, scope, action, lambda item, moment: None,
+                                                                close=True, closed_by=OWNER.name, protect_followup=True)
+                if action == "answer":
+                    self.assert_works_at_close(native, delivery)
+                else:
+                    self.assert_no_verdict_at_close(native, delivery)
 
     def test_a_filed_question_that_ended_with_no_answer_gives_no_verdict(self) -> None:
         linked, _ = self.answered_staff_question()

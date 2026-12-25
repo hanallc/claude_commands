@@ -1207,6 +1207,8 @@ class QuestionRecord:
     answer_words: str = field(default="", compare=False)
     check_owner: Callable[[list_records.ItemOwner], None] | None = field(default=None, compare=False)
     guard_action: QuestionAction | None = field(default=None, compare=False)
+    # An answer that nate gave in a session closes the question with no saved words.
+    closing_action: QuestionAction | None = field(default=None, compare=False)
 
     @property
     def assigned_id(self) -> QuestionId:
@@ -3510,7 +3512,7 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
                 save_history = None if history is None else lambda: history(path, current.item, now)
                 saved = replace(current, status="closed" if close else current.status,
                                 guard_action=action if protect_followup else None, answer_words=answer_words,
-                                delivery_id=selected.delivery_id)
+                                closing_action=action if close else None, delivery_id=selected.delivery_id)
                 # TEMPORARY: removed in List 2973 phase 2
                 _ = _publish_question(saved, record_history=save_history)
             if action in ("answer", "withdraw"):
