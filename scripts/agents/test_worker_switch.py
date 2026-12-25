@@ -1532,19 +1532,20 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertIn("1 worker needs attention", self.moves_window())
 
     def test_a_move_of_all_workers_saves_the_account_of_a_held_worker_without_work_and_pane(self) -> None:
-        for hold in HOLDS:
-            with self.subTest(hold=hold), ExitStack() as scope:
+        for family, hold in HELD_WORKERS:
+            with self.subTest(family=family, hold=hold), ExitStack() as scope:
                 case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
-                source = case.worker("claude", open_task=False)
+                source = case.worker(family, open_task=False)
                 with case.connected(source):
                     case.stop_and_hold(source, hold)
                     _ = case.fixture.world.locations.pop(case.pane(source))
                     old = case.save_older_failure(source)
-                    result = case.fixture.move("claude2")
+                    result = case.fixture.move(f"{family}2")
                 self.assertEqual((result.returncode, case.fixture.world.requests), (0, []), result.stderr)
+                # A Codex worker uses the account of the workers role, so the move saves no account of its own.
                 self.assertEqual(moves.member_pin(source.id, moves.member_group(source), test_member=False),
-                                 note_file.NumberedAccountLabel("claude", 2))
-                case.check_settled(old, "claude2")
+                                 moves.FollowMemberGroup() if family == "codex" else note_file.NumberedAccountLabel("claude", 2))
+                case.check_settled(old, f"{family}2")
 
     def test_a_move_that_closes_an_idle_pane_keeps_the_older_failure(self) -> None:
         source = self.worker("claude", open_task=False)

@@ -1761,12 +1761,19 @@ def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
         entry, str(row.current_session), row.name, settings, configuration=configuration, mode=mode)
 
 
+class NoConversationToResume(OSError):
+    """The session has no launch record and no transcript that a launch can resume."""
+
+
 def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
+    missing: type[OSError] = NoConversationToResume
     try:
         entry = pane_record.launch_for_session(identity)
     except (OSError, ValueError) as error:
         print(f"{identity}: launch record anomaly: {str(error).splitlines()[0]}", file=sys.stderr)
         entry = None
+        # The unreadable record can name a conversation.
+        missing = OSError
     if entry is not None:
         return _saved_launch(entry, identity, name)
     for directory in sessions.config_dirs():
@@ -1779,7 +1786,7 @@ def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"]
         if transcript_paths(directory / "sessions", f"**/rollout-*{identity}.jsonl"):
             command = member_launch.codex_command(operation="resume", identity=identity, codex_home=directory)
             return "codex", command.environment, command.arguments
-    raise OSError(f"no transcript for {identity}")
+    raise missing(f"no transcript for {identity}")
 
 
 @dataclass(frozen=True)

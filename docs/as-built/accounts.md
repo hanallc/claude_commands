@@ -1023,7 +1023,7 @@ Closing the idle pane writes no move journal row.
 The next assign resumes it on the group account.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
-A closed worker has nothing to move if it has no active dispatch and no live detached run. A paused or exited worker is an exception: the move saves its account.
+A closed worker has nothing to move if it has no active dispatch and no live detached run. A paused or exited worker is an exception: the move saves its account. If that worker has no launch record and no transcript to resume, it has nothing to move.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.

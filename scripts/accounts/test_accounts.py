@@ -10958,9 +10958,12 @@ class PaneWorkerMoveTests(unittest.TestCase):
             from scripts.production import worker_admission
 
             backend = staff.backend(row)
-            assert isinstance(backend, staff.ClaudeBackend)
-            atomic_file.write_text_atomic(worker_admission.transcript_source(row, backend), json.dumps({
-                "type": "assistant", "message": {"content": [{"type": "text", "text": "DONE dispatch-" + row.name}]}}) + "\n")
+            assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend))
+            reply = "DONE dispatch-" + row.name
+            entry = ({"type": "event_msg", "payload": {"type": "agent_message", "message": reply}}
+                     if isinstance(backend, staff.CodexBackend) else
+                     {"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}})
+            atomic_file.write_text_atomic(worker_admission.transcript_source(row, backend), json.dumps(entry) + "\n")
 
     def test_busy_move_keeps_the_pane_and_conversation_and_rerun_changes_nothing(self) -> None:
         row = self.worker()
@@ -11296,6 +11299,44 @@ class PaneWorkerMoveTests(unittest.TestCase):
         append.assert_not_called()
         self.assertEqual(self.world.launches, [])
         self.stop.assert_not_called()
+
+    def test_group_move_passes_a_held_worker_that_has_no_launch_record_and_no_transcript_to_resume(self) -> None:
+        from scripts.agents import restart
+        from scripts.production import worker_admission
+
+        row = self.worker(family="codex")
+        self.dispatch(row)
+        backend = staff.CodexBackend(self.root / ".codex1")
+        held = fixture_worker("held", self.owner.id, backend=backend)
+        # Group selection finds the program in the archive. A launch reads only the sessions folder.
+        source = worker_admission.transcript_source(held, backend)
+        archive = backend.codex_home / "archived_sessions"
+        archive.mkdir(exist_ok=True)
+        _ = source.rename(archive / source.name)
+        _ = staff.set_hold(held.id, staff.Paused("now", "user", "Fixture pause."))
+        with patch.object(restart, "session_launch", self.saved_session_launch):
+            result = self.move("codex2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(accounts.SessionMoveRefused(held.id, "nothing to move", 0), result.outcomes)
+        self.assertIsInstance(next(item for item in result.outcomes if item.session_id == row.id), stop_results.ClaudeUp)
+        progress, = moves.read_move_progress()
+        self.assertEqual([(item.member.reference, type(item.state)) for item in progress.members], [(row.id, moves.MemberMoved)])
+
+    def test_hand_move_of_a_held_worker_without_a_transcript_reports_an_unreadable_launch_record(self) -> None:
+        from scripts.agents import pane_record, restart
+        from scripts.production import worker_admission
+
+        held = fixture_worker("held", self.owner.id, backend=staff.ClaudeBackend())
+        worker_admission.transcript_source(held, staff.ClaudeBackend()).unlink()
+        _ = staff.set_hold(held.id, staff.Paused("now", "user", "Fixture pause."))
+        with patch.object(restart, "session_launch", self.saved_session_launch):
+            result = accounts.move(held.id, "claude2")
+            assert isinstance(result, accounts.MoveStarted), result
+            self.assertIn("nothing to move", result.stderr)
+            with patch.object(pane_record, "launch_for_session", side_effect=ValueError("Fixture record.")):
+                result = accounts.move(held.id, "claude2")
+        assert isinstance(result, accounts.MoveStartFailed), result
+        self.assertIn("no transcript for", result.stderr)
 
     def test_worker_selection_reads_panes_and_runs_once_for_three_tasks_among_303_workers(self) -> None:
         from scripts.accounts import pane_moves

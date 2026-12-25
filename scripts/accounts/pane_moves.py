@@ -436,9 +436,11 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
         return accounts.SessionMoveRefused(move.row.id, f"anomaly: {' '.join(active.reason.splitlines())}")
     detached = detached_runs.resume_context(move.run / detached_runs.DETACHED_RUNS_DIR, move.row.name)
     held = staff.is_paused_or_exited(move.row)
-    idle = not held and _is_idle(state, (active,), detached=bool(detached))
+    without_work = _is_idle(state, (active,), detached=bool(detached))
+    idle = without_work and not held
+    nothing_to_move = accounts.SessionMoveRefused(move.row.id, "nothing to move", 0)
     if idle and isinstance(state, worker_panes.ClosedWorker):
-        return accounts.SessionMoveRefused(move.row.id, "nothing to move", 0)
+        return nothing_to_move
     if isinstance(state, worker_panes.OpenWorker):
         running = stop_resume.running_on_account(str(move.row.current_session), state.pane, kind=move.family)
         if not isinstance(running, stop_results.ClaudeUp):
@@ -448,7 +450,12 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
         if source == move.target and (not move.restart or _restarted(move)):
             return replace(running, session_id=move.row.id)
     else:
-        source = _source_account(move.row)
+        try:
+            source = _source_account(move.row)
+        except restart.NoConversationToResume:
+            if without_work and isinstance(state, worker_panes.ClosedWorker):
+                return nothing_to_move
+            raise
         if idle and source == move.target:
             return accounts.SessionMoveRefused(move.row.id, f"already on {move.target}", 0)
     if held:
