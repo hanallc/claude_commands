@@ -768,7 +768,12 @@ The worker and the director have separate delivery states.
 The sender saves the need for a director copy before a read or a release can remove an expired result.
 An unreadable staff record, a failed resume or an exhausted worker budget also requires a director copy.
 The sender keeps the full result until the director accepts it.
-There is one exception. After the worker and the director both left the staff, a delivered notice can end the result.
+There are three exceptions:
+
+- After the worker and the director both left the staff, a delivered notice can end the result.
+- A proved delivery to a unit director that runs the command itself ends the result.
+- The result of a stopped or replaced run needs no director.
+
 The director accepts a result on delivery or when the pause file or batch saves it.
 The pause file or batch then owns delivery.
 A queue entry, a worker read or a duty notice cannot confirm director delivery.
@@ -777,7 +782,23 @@ A consumed result cannot open a pane or extend an interrupted reply.
 Before a retry, the sender checks the director transcript for the previous delivery ID and message body.
 If the relay stops before it saves the receipt, Send rebuilds the receipt from the claim and the saved result.
 It checks even when the key records queue acceptance or the old repeat guard held the result.
-Only the director queue retries a copy that it holds. A crash can cause a duplicate.
+A submitted copy blocks a new copy while its arrival is unknown.
+These conditions leave the arrival unknown:
+
+- The transcript check is unfinished.
+- The director has no conversation file, or the check skips a compressed file.
+- The copy waits in the input of the director session.
+
+A copy that the director session takes during a turn is an arrival. A copy that leaves the input in another way is not.
+The result stays pending, and the next try continues the check.
+Send makes a new copy only if a complete check finds no copy, or if the director queue lost the copy without a proof.
+The first proof of arrival or transport acceptance goes to the key record of the handoff as `director_proof`.
+For each transport, Send saves this proof in the same write as the acceptance. A later try reads the proof and sends no copy.
+Only the director queue retries a copy that it holds.
+If a unit director runs the command itself, a proved delivery to that unit closes the result.
+This also applies to a queue read, and to a delivery that is proved after the deadline but before the director copy goes out.
+Before the result leaves the unit queue, Send saves a closed proof on the key of the handoff.
+Send then removes a copy that waits in the director queue on the same machine, and does not send it.
 The sender matches the source ID and the director staff ID, even for an older Codex queue.
 The sender removes final newlines before it sends the handoff or checks the body hash.
 Each process uses `Sender native id: unavailable` for the handoff from `send.py`.
@@ -806,7 +827,19 @@ The notifier checks the queue on each tick. It requests delivery for unfinished 
 It requests no delivery for a result with stopped tries.
 For an active pass, the duty reader receives the full message if the director cannot receive it.
 Director acceptance cancels a pending duty request. A duty error cannot stop a director retry.
-A result after a stop goes only to the director.
+A result after a stop of the pass goes only to the director, if the run itself was not stopped.
+The queue row of a run that was itself stopped or replaced has `run_stopped`.
+A signal to the waiter, for example from a reboot, is no stop of the run. The run record then has `waiter_signaled`.
+The director gets nothing for a row with `run_stopped`, also no resume failure.
+The reader still gets the result with the usual tries.
+If such a result leaves the queue without delivery, the message-owner duty gets it. This rule is the same for a unit and a worker.
+A worker result can stay parked after the last try. It leaves the queue when its pass ends or changes, or when the worker leaves the staff.
+Send tells the duty before it removes the row. If the notice fails, the row stays. Send tries again at one of these events:
+
+- The worker starts its next pass.
+- The worker resumes.
+- Another linked result of the worker becomes parked.
+- The result timer runs after the worker leaves the staff.
 
 You can install the new code while hooks, finishers, timers and release workers run.
 An old program preserves each `run_result_v1` row byte for byte.
@@ -816,8 +849,12 @@ The result stays available until delivery.
 After an interruption, repeat the scan with the new code.
 The scan preserves converted rows, claims and unknown records.
 
-Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
-After a worker leaves the staff, the result timer also removes each parked result that the director accepted.
+Completion, cancellation or replacement of a pass removes a parked result only in these cases:
+
+- The director accepted a copy.
+- The run was stopped or replaced, and the message-owner duty got the notice of an unread result.
+
+After a worker leaves the staff, the result timer also removes each parked result that the director accepted or does not need.
 If the worker and the director both left the staff, the timer also removes a result that no director accepted.
 First, the next try requests a notice for the holder of the message notices.
 The notice has the full text. If that text omits the exit status or the log path, the notice also has them.
@@ -960,9 +997,10 @@ If the worker starts a run before it accepts another assignment, the run record 
 At finish, the recorder checks the saved stop for the worker ID and the original pass ID.
 If the recorder canceled that pass, the recorder also sets `after_stop`.
 An active pass keeps the usual worker delivery route.
-The queue keeps each `after_stop` result for the director. Neither the worker nor the `pending` command receives it.
+If the run was not stopped, the queue keeps each `after_stop` result for the director. Neither the worker nor the `pending` command receives it.
+An `after_stop` result with `run_stopped` goes to no reader. Its row stays in the queue until the worker leaves the staff.
 The recorder keeps the stop across phase changes and failed launches until the worker accepts another assignment.
-The sender sends the result to the director immediately, even if another pass has started.
+If the run was not stopped, the sender sends the result to the director immediately, even if another pass has started.
 If the director cannot accept the result, the sender retries on the usual schedule.
 If the director has not accepted the result by `kept_notice_at`, the message-owner duty receives one short notice.
 The notice identifies the run, worker, director, reason and log path. It omits the result body.

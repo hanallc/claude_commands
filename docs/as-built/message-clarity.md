@@ -387,6 +387,7 @@ The scan reads each resolved file once and uses its suffix to select the decoder
 The scan of a plain file starts at the saved byte offset.
 Without a usable offset, the scan starts near the start time of the relay attempt.
 A binary search of the record times finds this place. A margin of five minutes allows for records that are out of order.
+A record with a much older time can cause the search to miss an arrival. Send can then send a second copy.
 The scan starts at the first byte if the attempt time or the record times are not available.
 The scan of a compressed file also starts at the first byte. The deadline of the scan also limits the search.
 The scan skips damaged transcript lines.
