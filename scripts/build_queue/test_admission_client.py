@@ -1001,6 +1001,7 @@ print("placement image", flush=True)
             self.assertEqual(len(transport.requests), 1)
 
         from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import write_mac_block
 
         hold_seconds = 30
         for execution_target, elapsed_seconds in (
@@ -1231,7 +1232,8 @@ print("placement image", flush=True)
         for selection, exclusion, expected in cases:
             with self.subTest(selection=selection, reason=exclusion.reason), \
                  mock.patch("scripts.build_queue.admission_client.socket.socket", real_socket), \
-                 AdmissionFixture() as fixture, mock.patch.object(client, "CLOCK", fixture.clock):
+                 AdmissionFixture() as fixture, mock.patch.object(client, "CLOCK", fixture.clock), \
+                 mock.patch.dict(os.environ, {"MAC_TEST_STATE_DIR": str(fixture.root / "mac-test")}):
                 _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
                 _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
                 _ = write_config_fixture(fixture.root / "mac_test.conf",
@@ -1263,6 +1265,8 @@ print("placement image", flush=True)
                          request.profile, step_estimator.ReusableEstimate())), \
                      redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(client.main(arguments), 78, errors.getvalue())
+                    if exclusion.reason == "blocked":
+                        write_mac_block("holder-session")
                     with fixture.loop_turn():
                         submitted = fixture.server.placement_requests[request.episode]
                         destination = next(candidate.destination for candidate in submitted.constraints.candidates
@@ -1633,7 +1637,7 @@ print("placement image", flush=True)
             with mock.patch.object(mac_queue_run, "admission_command", return_value=["true"]), \
                  mock.patch.object(mac_queue_run, "capture_command", side_effect=queue), \
                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
-                result = mac_queue_run.run_attempt(args, time.time(), NoOwningSession(), NoOwningSession())
+                result = mac_queue_run.run_attempt(args, "what-text", time.time(), NoOwningSession(), NoOwningSession())
                 self.assertEqual(result, 78, errors.getvalue())
 
         real_socket = socket.socket

@@ -3460,7 +3460,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             request_id = request_ids[0] if request_ids else ""
             settings = conf.read("review_links")
             seconds = 0 if picture_delete else settings_page.undo_seconds(server.store_folder, settings)
-            existing = bool(request_id and server.send_holds.has_hold(request_id))
+            try:
+                existing = bool(request_id and server.send_holds.has_hold(request_id))
+            except send_hold.StoreError as error:
+                print(f"review-links send hold {request_id}: {error}", file=sys.stderr)
+                self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
+                return
             if picture_delete or seconds or existing or stopped or route.path in LIST_ACTION_PATHS:
                 allow_direct = route.path in LIST_ACTION_PATHS and not (picture_delete or seconds or existing or stopped)
                 if allow_direct:
@@ -7386,7 +7391,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(404, {"reason": "No such send."})
             return
         expected = self.headers.get(send_hold.REQUEST_HEADER) == hold_id
-        hold_id = server.send_holds.canonical_hold_id(hold_id)
+        try:
+            hold_id = server.send_holds.canonical_hold_id(hold_id)
+        except send_hold.StoreError as error:
+            self.browser_failure(503, "The server could not read the hold.", error)
+            return
         if action == "confirm":
             try:
                 with server.list_store_access(wait=True):

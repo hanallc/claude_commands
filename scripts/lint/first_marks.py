@@ -18,12 +18,16 @@ DATED_PATHS = ("", finished_output.RUSTC_INFO, "debug", "release")
 
 
 def unmarked_outputs(root: Path) -> tuple[Path, ...]:
-    """List each worktree output and main output with no use mark."""
+    """List each worktree output and main output with no use mark.
+
+    A Verify output gets its mark only from Verify. Without the mark it stays.
+    """
     # A folder in a per-repository folder is a part of that folder, not an output.
     fixed = frozenset(finished_output.fixed_build_folders(root))
     return tuple(path for path, form in build_folders.form_folders(root, removal_guard.PROTECTED_TOP)
                  if isinstance(form, (build_folders.WorktreeOutput, build_folders.MainOutput))
-                 and path.parent not in fixed and not copy_record.in_build_clone(path)
+                 and path.parent not in fixed and path.parent.name != build_folder_lock.VERIFY_UNIT
+                 and not copy_record.in_build_clone(path)
                  and not build_folders.in_source_checkout(path)
                  and not os.path.lexists(path / build_folders.COPY_USE_STAMP))
 

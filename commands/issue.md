@@ -126,12 +126,12 @@ Read the canonical project from `~/rust/hanadocs/home-base/issues - <short>.base
     f="$HOME/rust/hanadocs/issues/<derived-filename>.md"
     until grep -q "backlog_rank" "$f"; do sleep 2; done
     grep -E "backlog_score|backlog_rank" "$f"
-    cat /tmp/hanadocs-prioritize/last-status
+    cat ~/.local/state/hanadocs-prioritize/last-status
     ```
 
     Run it with `run_in_background: true` and a `timeout` of 60000. Report `backlog_rank` (and `backlog_score`) to the user, so they see where the new issue landed in the global ordering.
 
-    **Concurrent edits abort the apply.** If the user (or Obsidian) saves any issue file while the apply is in flight, `renumber.py` raises `file changed after discovery`, rolls the whole batch back, and `last-status` goes to `pending ... result=rerun detail=concurrent-change-during-apply`. That is self-healing — the daemon coalesces and retries within a few seconds, and the wait loop above rides through it. Only report a problem if `last-status` is still not `ok ... result=updated` after the timeout; then check `/tmp/hanadocs-prioritize/events.log` for the failure and whether `run_watcher.sh --daemon` is alive.
+    **Concurrent edits abort the apply.** If the user (or Obsidian) saves any issue file while the apply is in flight, `renumber.py` raises `file changed after discovery`, rolls the whole batch back, and `last-status` goes to `pending ... result=rerun detail=concurrent-change-during-apply`. That is self-healing — the daemon coalesces and retries within a few seconds, and the wait loop above rides through it. Only report a problem if `last-status` is still not `ok ... result=updated` after the timeout; then check `~/.local/state/hanadocs-prioritize/events.log` for the failure and whether `run_watcher.sh --daemon` is alive.
 
     If a re-rank ever takes tens of seconds again, check `ProcessType` in `~/.claude/scripts/prioritize/com.natemccoy.hanadocs-prioritize.plist`. `Background` puts the daemon in the DARWIN_BG band, which adds a per-write I/O throttle delay — that alone turned a 0.5s 338-file apply into 38-47s. It must stay `Standard`.
 

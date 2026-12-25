@@ -1,9 +1,11 @@
-"""Check numbered copy removal in bubblewrap."""
+"""Check the removal of numbered copies and task clones in bubblewrap."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sys
 import tempfile
+from typing import cast
 import unittest
 
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox, inventory
@@ -141,6 +143,77 @@ class NumberedCopyRemovalProofTests(unittest.TestCase):
                 changes = {root / path for path in entries.keys() | after.keys() if entries.get(path) != after.get(path)}
                 self.assertEqual({path for path in changes if not any(path.is_relative_to(p) for p in permitted)}, set())
         self.assertEqual(sandbox.outside.read_bytes(), outside)
+
+
+CLONES = """
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.copies import copies
+from scripts.direct import verify_target
+from scripts.lib import copy_record
+
+home = Path.home()
+(home / "worktrees").mkdir()
+source, origin = home / "rust/proof", home / "origin/proof.git"
+os.environ.update({"GIT_AUTHOR_NAME": "Proof", "GIT_COMMITTER_NAME": "Proof",
+                   "GIT_AUTHOR_EMAIL": "proof@example.invalid", "GIT_COMMITTER_EMAIL": "proof@example.invalid"})
+for command in (("init", "-q", "--bare", "--initial-branch=main", str(origin)),
+                ("-C", str(source), "remote", "set-url", "origin", str(origin)),
+                ("-C", str(source), "commit", "--allow-empty", "-qm", "Create the fixture"),
+                ("-C", str(source), "push", "-q", "origin", "main")):
+    subprocess.run(["git", *command], check=True)
+clones = []
+for word in ("first", "second"):
+    clone = copies.clone(source, "gate:proof", word, owner="unit" if word == "first" else "",
+                         repository="proof", session="fixture")
+    assert copy_record.is_build_clone(clone), clone
+    os.chdir(clone)
+    assert verify_target.main([str(clone), str(os.getpid())]) == 0
+    (clone / "target/debug").mkdir()
+    (clone / "target/debug/output").write_text(word)
+    clones.append(str(clone))
+(home / "clones.json").write_text(json.dumps(clones))
+"""
+
+
+REMOVE_CLONE = """
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from scripts.copies import copies
+from scripts.mac_test import floor_claims
+
+with patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(frozenset())):
+    copies.remove_trees("unit")
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class TaskCloneRemovalProofTests(unittest.TestCase):
+    def test_owner_removal_takes_the_clone_with_its_output(self) -> None:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="clone-removal-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        result = sandbox.python("-c", CLONES, str(LINUX_CHECKOUT))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        paths = cast(list[str], json.loads((sandbox.host_path(sandbox.home) / "clones.json").read_text()))
+        first, second = map(Path, paths)
+        self.assertEqual([first.parent, second.parent], [sandbox.build / "proof/unit", sandbox.build / "proof/.clone"])
+        self.assertTrue((sandbox.host_path(first) / "target/debug/output").is_file())
+        before = inventory(sandbox.host_path(second))
+
+        result = sandbox.python("-c", REMOVE_CLONE, str(LINUX_CHECKOUT))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(sandbox.host_path(first).exists())
+        self.assertEqual(inventory(sandbox.host_path(second)), before)
+        self.assertEqual((sandbox.host_path(second) / "target/debug/output").read_text(), "second")
+        self.assertEqual(list(sandbox.host_path(sandbox.build).rglob(".verify")), [])
 
 
 if __name__ == "__main__":

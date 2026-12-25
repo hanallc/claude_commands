@@ -14,12 +14,14 @@ from typing import cast, override
 from scripts.build_queue import admission_protocol as wire, admission_service as service
 from scripts.build_queue.admission_jobs import VerifyCall
 from scripts.build_queue.admission_test_support import caller_admission
+from scripts.build_queue.queue_view_test_support import publish_queue_view
 from scripts.build_queue.test_place_take import UNIT, REPLACED, run_since, unit_request
+from scripts.copies import copies
 from scripts.direct.verify_doc_test_support import VERIFY, PrivateVerifyDocFixture
-from scripts.lib import build_folders
+from scripts.lib import build_folders, build_folders_test_support, copy_record
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.testing_marker import TEST_RUN_FOLDER_ENV
-from scripts.lint.memory_test_support import write_pressure_reading, write_private_build_roots
+from scripts.lint.memory_test_support import write_config_fixture, write_pressure_reading, write_private_build_roots
 
 
 CARGO = """
@@ -46,6 +48,20 @@ elif sys.argv[1] == "build":
     binary.chmod(0o755)
 elif sys.argv[1] != "check":
     raise SystemExit("unexpected Cargo command: " + repr(sys.argv[1:]))
+"""
+# The removal guard accepts only /build, so this sweep gives it the private build root.
+SWEEP = """
+from functools import partial
+from pathlib import Path
+import sys
+
+from scripts.lib import removal_guard
+from scripts.lint import sweep
+
+build = Path(sys.argv[1])
+removal_guard.read = partial(removal_guard.read, build_top=build, mount_reader=lambda: (Path("/"), build),
+                             names=removal_guard.KnownNames(frozenset({"workspace"}), frozenset()))
+raise SystemExit(sweep.main(["--unused-folders", "--dry-run"]))
 """
 
 
@@ -139,12 +155,47 @@ class VerifyBuildPlacementTests(PrivateVerifyDocFixture):
         self.assertGreater(cast(int, lease["pid"]), 0)
         (self.root / "workspaces/workspace").mkdir(parents=True)
         os.utime(target / build_folders.COPY_USE_STAMP, (0, 0))
-        scripts = VERIFY.parent.parent
-        sweep = subprocess.run([scripts / "lib/py", scripts / "lint/sweep.py", "--unused-folders", "--dry-run"],
-                               cwd=checkout, env=self.environment, capture_output=True, text=True, check=False,
-                               timeout=TEST_HANG_GUARD_SECS)
+        build = self.root / "build"
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 build_folders_test_support.worktree_build_root_settings(build))
+        publish_queue_view(Path(self.environment["BUILDLOG_DIR"]))
+        sweep = subprocess.run([VERIFY.parents[1] / "lib/py", "-c", SWEEP, build], cwd=checkout,
+                               env={**self.environment, "PYTHONPATH": str(VERIFY.parents[2])},
+                               capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(sweep.returncode, 0, sweep.stdout + sweep.stderr)
-        self.assertIn(f"kept for a manual removal list: {target} (sweep, expired build folder)", sweep.stdout)
+        self.assertIn(f"would remove {target}: ", sweep.stdout, sweep.stdout + sweep.stderr)
+
+    def task_clone(self, owner: str = "") -> Path:
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            clone = copies.clone(self.repo, "gate:placement", "clone", owner=owner)
+            self.assertTrue(copy_record.is_build_clone(clone))
+        return clone
+
+    def assert_output_in_clone(self, clone: Path, parent: str) -> None:
+        self.assertEqual(clone.parent, self.root / "build" / parent)
+        result = self.verify_cargo(clone)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        target = clone / "target"
+        self.assertEqual(self.cargo_events(), [("metadata", target, target), ("build", target, target)])
+        self.assertTrue((target / "debug/alpha").is_file())
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(list((self.root / "build").rglob(".verify")), [])
+
+    def test_clone_in_a_unit_folder_holds_its_output(self) -> None:
+        self.assert_output_in_clone(self.task_clone("unit"), "workspace/unit")
+
+    def test_clone_without_an_owner_holds_its_output(self) -> None:
+        self.assert_output_in_clone(self.task_clone(), "workspace/.clone")
+
+    def test_clone_of_a_source_without_an_origin_holds_its_output(self) -> None:
+        _ = self.git("remote", "remove", "origin")
+        self.assert_output_in_clone(self.task_clone(), "clones/.clone")
+
+    def test_old_clone_in_the_build_root_holds_its_output(self) -> None:
+        with mock.patch.object(copies, "clone_unit_folder", return_value=self.root / "build"):
+            clone = self.task_clone()
+        self.assertRegex(clone.name, r"^clone-")
+        self.assert_output_in_clone(clone, "")
 
     def test_unsafe_target_parent_refuses_before_any_cargo_call(self) -> None:
         checkout = self.detached_checkout(self.root / "session/warm/hana")

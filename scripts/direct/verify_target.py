@@ -16,7 +16,7 @@ try:
 except FileNotFoundError:
     pass
 
-from scripts.lib import build_folder_lock, build_folders, cargo_target_config, conf, folder_publication
+from scripts.lib import build_folder_lock, build_folders, cargo_target_config, conf, copy_record, folder_publication
 
 
 def prepare_folder(root: Path, path: Path) -> None:
@@ -51,6 +51,9 @@ def placement_root(path: Path, root: Path, fixture: Path | None) -> Path | None:
                 if isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy,
                                      build_folders.MainOutput, build_folders.CiOutput)):
                     return root
+            # The path of an old clone directly in the build root has no form. Its task record is the proof.
+            if copy_record.in_build_clone(path):
+                return root
         return None
     if fixture is not None and fixture in path.parents:
         return fixture
@@ -62,12 +65,12 @@ def allocate_output(checkout: Path, root: Path, owner: int) -> Path:
     try:
         repo = build_folders.repo_word(checkout)
     except build_folders.InvalidFolderForm:
-        repo = "verify"
+        repo = build_folder_lock.VERIFY_REPO
     if build_folders.excluded_build_root_child(repo):
-        repo = "verify"
+        repo = build_folder_lock.VERIFY_REPO
     # Dot units use the expiry rule for output without a managed worktree.
-    unit = build_folders.unit_folder(repo, ".verify", root=root)
-    name = "w-" + sha256(os.fsencode(checkout)).hexdigest()
+    unit = build_folders.unit_folder(repo, build_folder_lock.VERIFY_UNIT, root=root)
+    name = build_folder_lock.VERIFY_PREFIX + sha256(os.fsencode(checkout)).hexdigest()
     request = build_folders.BuildFolderSpec(kind="target", parent=unit, purpose=name, suffix_length=0, owner_pid=owner)
     if build_folders.build_folder_path(request) != unit / name:
         raise ValueError("the Cargo target name does not match the worktree output layout")

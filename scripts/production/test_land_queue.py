@@ -44,7 +44,7 @@ from zoneinfo import ZoneInfo
 
 
 BAD_TRIAL = "review trial: none (docs only, director-written)"
-TRIAL_REFUSAL = ("--review-trial must read: review trial: ux <N> findings, code <N> findings, "
+TRIAL_REFUSAL = ("--review-trial must read: review trial: ux <N or unknown> findings, code <N or unknown> findings, "
                  "review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>")
 
 
