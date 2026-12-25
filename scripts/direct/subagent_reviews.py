@@ -38,9 +38,11 @@ _STATEMENTS = (
     (re.compile(rf"clean|(?:style )?pass|approved?|accepted|ready|closed|fixed|(?:0|no) open(?: {_NOUN})?"
                 + rf"|all(?: {_NUMBER})?(?: {_NOUN})? (?:closed|fixed)|(?P<settled>{_NUMBER}) of (?P=settled)(?: {_NOUN})? {_SETTLED}"),
      Statement.NO_FINDING),
-    (re.compile(rf"both(?: {_NOUN})? (?:closed|fixed)|{_NUMBER}(?: {_SEVERITY})?(?: {_NOUN})? (?:{_SETTLED}|stays?)"),
+    (re.compile(rf"both(?: {_NOUN})? (?:closed|fixed)|{_NUMBER}(?: {_SEVERITY})?(?: {_NOUN})? (?:closed|fixed|stays?)"
+                + rf"|{_NUMBER} (?:repaired|accepted)"),
      Statement.OLD_FINDINGS_CLOSED),
-    (re.compile("approved? with fixes|request changes|changes(?: requested)?|reject(?:ed)?"
+    # "2 findings repaired" can name new findings.
+    (re.compile(rf"approved? with fixes|request changes|changes(?: requested)?|reject(?:ed)?|{_NUMBER} {_NOUN} (?:repaired|accepted)"
                 + "|(?:all|both) (?:repaired|accepted)|(?:all )?(?:routed|moved)(?: to .+)?"),
      Statement.FINDINGS_RAISED),
 )
@@ -49,7 +51,7 @@ _STATEMENTS = (
 def named_findings(result: str) -> int | NoReadableCount:
     """Count the new findings that a review result names. Each clause must have a known form."""
     totals: list[int] = []
-    severities: list[int] = []
+    severities: dict[str, int] = {}
     statements: set[Statement] = set()
     total_has_breakdown = False
     parts = _SEPARATOR.split(" ".join(result.casefold().split()))
@@ -61,7 +63,11 @@ def named_findings(result: str) -> int | NoReadableCount:
             word = count["number"]
             number = NUMBERS[word] if word in NUMBERS else int(word)
             if count["severity"]:
-                severities.append(number)
+                severity = count["severity"].removesuffix("s")
+                if severity in severities:
+                    # The second count can repeat findings of the first one.
+                    return NoReadableCount()
+                severities[severity] = number
             else:
                 totals.append(number)
                 total_has_breakdown = separator == ":" and not severities
@@ -72,13 +78,13 @@ def named_findings(result: str) -> int | NoReadableCount:
         statements.update(meanings)
     if len(totals) > 1:
         return NoReadableCount()
-    if not any((*totals, *severities)):
+    if not any((*totals, *severities.values())):
         # "No blocker" alone does not exclude a minor finding.
         says_none = Statement.NO_FINDING in statements or bool(totals) or len(severities) > 1
         return 0 if says_none and Statement.FINDINGS_RAISED not in statements else NoReadableCount()
-    if totals and severities and not (total_has_breakdown and totals[0] == sum(severities)):
+    if totals and severities and not (total_has_breakdown and totals[0] == sum(severities.values())):
         return NoReadableCount()
-    return totals[0] if totals else sum(severities)
+    return totals[0] if totals else sum(severities.values())
 
 
 @dataclass(frozen=True)

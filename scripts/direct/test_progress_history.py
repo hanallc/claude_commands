@@ -7343,14 +7343,22 @@ with patch.object(fcntl, "flock", admission):
         self.assertEqual(trial(300), "review trial: ux 5 findings, code 0 findings, review-worker minutes 2, "
                          + "ux check minutes 2, ux repair minutes 0")
         self.assertEqual(self.last_recorder_stderr, "")
+        review(210, "pass")
+        self.assertIn("ux 5 findings,", trial(300))
         review(300, "1 defect, not this phase")
         self.assertIn("ux unknown findings, code 0 findings,", trial(400))
         warning, known = self.last_recorder_stderr.splitlines()
         self.assertIn("--caught-by worker --lens ux", warning)
         self.assertEqual(known, "The readable part has 5 UX findings.")
+        # The second review that names findings can repeat the rows of the first one.
+        review(400, "1 defect")
+        self.assertIn("ux unknown findings, code 0 findings,", trial(500))
+        warning, = self.last_recorder_stderr.splitlines()
+        self.assertIn("can repeat the same rows", warning)
+        self.assertEqual(warning.count("--caught-by worker --lens ux"), 1)
         # One UX finding in the ledger settles each UX review of the phase.
-        self.open_subagent_finding(session, base + 410, "--lens", "ux")
-        self.assertIn("ux 1 findings, code 0 findings,", trial(420))
+        self.open_subagent_finding(session, base + 510, "--lens", "ux")
+        self.assertIn("ux 1 findings, code 0 findings,", trial(520))
         self.assertEqual(self.last_recorder_stderr, "")
 
     def test_a_finding_comes_from_the_last_ended_review_and_its_overlaps(self) -> None:
@@ -7389,7 +7397,7 @@ with patch.object(fcntl, "flock", admission):
             ("closed, 1 new minor", 1), ("6 closed, 1 new minor", 1), ("5 accepted, 2 new nits", 2),
             ("4 of 4 accepted; 1 nit", 1), ("8 findings closed; 1 new finding", 1),
             ("5 closed, 3 new: 1 medium, 2 low", 3), ("reject: 1 blocker, 5 minor", 6), ("changes: 1 minor, 2 nits", 3),
-            ("1 minor, 4 nits; style pass", 5), ("4 defects", 4), ("5 defects, moved to Phase 31", 5),
+            ("1 minor, 4 nits; style pass", 5), ("2 findings repaired, 1 new nit", 1), ("4 defects", 4), ("5 defects, moved to Phase 31", 5),
             ("4 defects, all moved", 4), ("4 defects, routed", 4),
             *((text, 0) for text in ("0 findings: 0 medium, 0 low", "no findings, no blockers", "0 blockers, 0 minor", "style pass")),
             *((text, 0) for text in ("closed", "fixed", "all fixed", "both fixed, no new finding", "4 of 4 fixed", "approve, 4 of 4 closed")),
@@ -7401,6 +7409,7 @@ with patch.object(fcntl, "flock", admission):
                 "no blocker", "7 closed", "5 accepted", "2 repaired", "3 of 4 fixed", "all repaired", "5 findings: 2 medium", "approve with fixes, no findings",
                 "approve (with fixes)", "1 minor (and two nits)", "5", "1 low stays", "2 medium closed",
                 "2 findings, 2 findings", "3 findings; 1 medium, 2 low", "1 medium, 2 low: 3 findings", "5 findings: 2 medium, 4 low",
+                "approve, 2 findings repaired", "approve, 2 findings accepted", "5 low; 3 low repaired",
                 "changes requested", "rejected", "changes: 0 blockers, 0 minor", "all moved", "1 defect, not this phase")),
         )
         for text, expected in cases:

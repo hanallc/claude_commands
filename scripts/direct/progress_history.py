@@ -8957,7 +8957,8 @@ def _review_trial(args: argparse.Namespace) -> None:
     Only the selected instance contributes to the line.
     Its ledger supplies the findings and dispatched rounds, including routed and closed findings.
     A completed `Subagent review` activity without a ledger entry adds the findings that its result names to the code count.
-    Without a UX finding in the ledger, each completed `UX review` activity adds its findings to the UX count.
+    Without a UX finding in the ledger, the one completed `UX review` activity that names findings gives the UX count.
+    If two or more name findings, they can repeat the same rows, and the UX count is `unknown`.
     If such a result has no readable count, that count is `unknown`. Stderr names the review and the known part of the count.
     Review-worker minutes count finished review passes, `UX review` activities and
     `Subagent review` activities.
@@ -9056,10 +9057,18 @@ def _review_trial(args: argparse.Namespace) -> None:
         for review in subagent_reviews.outside_ledger(code_reviews, code_entries) if review.started_at >= started
     ], phase_id)
     # A UX review after a repair judges the old rows again, so one UX finding in the ledger settles all UX reviews.
-    ux_reviews = [] if ux_finding_ids else subagent_reviews.completed_reviews(events, instance_id, UX_REVIEW_ACTIVITY_LABEL)
-    ux_findings = _trial_findings("UX", len(ux_finding_ids), [
-        (review, "--caught-by worker --lens ux") for review in ux_reviews if review.started_at >= started
-    ], phase_id)
+    ux_reviews = [] if ux_finding_ids else [
+        review for review in subagent_reviews.completed_reviews(events, instance_id, UX_REVIEW_ACTIVITY_LABEL)
+        if review.started_at >= started
+    ]
+    ux_options = "--caught-by worker --lens ux"
+    counts = [subagent_reviews.named_findings(review.result) for review in ux_reviews]
+    if sum(isinstance(count, int) and count > 0 for count in counts) > 1:
+        print("Warning: two or more UX reviews name findings, and they can repeat the same rows. "
+              + f"Enter each different finding one time with findings.py open --phase {phase_id} {ux_options} ...", file=sys.stderr)
+        ux_findings = "unknown"
+    else:
+        ux_findings = _trial_findings("UX", len(ux_finding_ids), [(review, ux_options) for review in ux_reviews], phase_id)
     # A fix pass carries the round the ledger dispatched (`fix_pass`), and the
     # dispatch names the findings that round covers.
     rounds = ledger.get("rounds")

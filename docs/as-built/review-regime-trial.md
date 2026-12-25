@@ -38,19 +38,22 @@ An interrupted or canceled review gives no result. It adds only its minutes.
 
 The command adds the findings that the result text of each review without a ledger finding names to the code count.
 One UX finding in the ledger settles all UX reviews, because a UX review after a repair judges the old rows again.
-Without a UX finding, the command adds the findings that the result text of each UX review names to the UX count.
+Without a UX finding, the UX count is the number of findings that one UX review names. Other UX reviews can name 0.
+If two or more UX reviews name findings, they can repeat the same rows, and the UX count is `unknown`.
+One warning on stderr then gives the `findings.py open` options one time and no known number.
 
 The command reads the result text clause by clause.
 It accepts counts by severity, one total, a verdict, closed old findings, and a statement of no findings.
 A breakdown follows its total after a colon and has the same sum.
 A count with a severity can end in `accepted`, `repaired` or `open`. With `closed`, `fixed` or `stays`, it names old findings.
+A text that counts the same severity two times has no readable count.
 Examples are `2 blockers, 5 minor, 1 nit`, `5 findings: 2 medium, 3 low`, `7 closed, 2 new minor`, `4 defects, all moved` and `clean`.
 If one clause has a different form, or the text gives no count, the review has no readable count.
 
-If such a review has no readable count, the line gives `unknown` for that count.
+If a review without a ledger finding has no readable count, the line gives `unknown` for that count.
 One warning on stderr for each such review gives its activity text, start time and result text.
 The warning also gives the `findings.py open` options that enter each finding of that review.
-One more line for each `unknown` count gives the number of findings that the command can read.
+For each count that such a review makes `unknown`, one more line gives the number of findings that the command can read.
 
 If the ledger has no entry in the window, the command checks completed reviews of the same instance that started in the window.
 If any have numbered points, one warning on stderr gives the number of those reviews and the total number of points.
@@ -60,7 +63,7 @@ The command still prints the trial line on stdout and exits with status 0.
 
 | Field | Source |
 | --- | --- |
-| UX findings | Ledger entries whose lens names `ux`. Without such an entry, the findings named by `UX review` activities. `unknown` when such a review has no readable count. |
+| UX findings | Ledger entries whose lens names `ux`. Without such an entry, the findings named by one `UX review` activity. `unknown` when two or more name findings, or when one has no readable count. |
 | Code findings | Ledger entries with no lens or any lens other than `ux`, plus the findings named by subagent reviews that are not in the ledger. `unknown` when such a review has no readable count. |
 | Review-worker minutes | Finished review passes, `UX review` activities and `Subagent review` activities. |
 | UX check minutes | Finished `UX review` activities. |
