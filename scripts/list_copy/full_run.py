@@ -152,23 +152,46 @@ def copy_owner_reviews(copy: SealedCopy) -> list[str]:
     return failures
 
 
-def add_list_failures(folder: Path, failures: Sequence[str]) -> None:
-    """Add the errors of part (a) itself to its report. The page shows them with the failed operations."""
+def read_list_report(path: Path) -> ListReport | None:
+    """Read the report of part (a). A damaged report gives None."""
+    try:
+        saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except ValueError:
+        return None
+    if isinstance(saved, dict) and cast(dict[str, object], saved).keys() >= EMPTY_LIST_REPORT.keys():
+        return cast(ListReport, cast(object, saved))
+    return None
+
+
+def add_list_failures(folder: Path, failures: Sequence[str]) -> bool:
+    """Add the errors of part (a) itself to its report. An absent or damaged report is also an error.
+
+    A new report expects no operations, so the page does not count the absent results as one more failure.
+    Give True if there is no error.
+    """
     path = folder / "report.json"
-    report = cast(ListReport, json.loads(path.read_text(encoding="utf-8"))) if path.exists() else deepcopy(EMPTY_LIST_REPORT)
-    report["failures"].extend({"operation": "list_operations", "detail": words} for words in failures)
-    write_text_atomic(path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    errors = list(failures)
+    report = read_list_report(path) if path.exists() else None
+    if report is None:
+        if path.exists():
+            errors.append("The file report.json of the List operations is damaged.")
+        elif not errors:
+            errors.append("The List operations ended before the first result.")
+        report = deepcopy(EMPTY_LIST_REPORT)
+        report["expected_count"] = 0
+    if errors:
+        report["failures"].extend({"operation": "list_operations", "detail": words} for words in errors)
+        write_text_atomic(path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    return not errors
 
 
 def list_operations(copy: SealedCopy, folder: Path) -> bool:
     """Run part (a) in its own copy with the validation clock. A failure does not stop the other parts."""
-    passed = False
+    code = 1
     failures: list[str] = []
     with continue_after("The List operations did not end correctly", failures), box.same_start(copy) as other:
-        passed = validation.validate(other, folder) == 0
-    if failures:
-        add_list_failures(folder, failures)
-    return passed and not failures
+        code = validation.validate(other, folder)
+    return add_list_failures(folder, failures) and code == 0
 
 
 def cutover_parts(copy: SealedCopy, folder: Path, revision: str, owner_failures: Sequence[str],

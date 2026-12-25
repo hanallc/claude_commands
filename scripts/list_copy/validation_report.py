@@ -7,7 +7,7 @@ import math
 import re
 import shlex
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +18,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import shown_time
 from scripts.list_copy.validation_list import OPERATIONS
 from scripts.list_copy.validation_result import NotBuilt
-from scripts.list_copy.validation_words import failure_sentence, operation_sentence
+from scripts.list_copy.validation_words import NAMED, failure_sentence, must_refuse, operation_sentence
 from scripts.production.footer_counts import plural
 from scripts.review_links import console_theme, page_frame
 
@@ -120,6 +120,8 @@ class MissingPart(TypedDict):
 class ListPart(TypedDict):
     """One of the processes that run the List operations at the same time. Its end is in the failures of the report."""
     name: str
+    count: int
+    expected_count: int
     seconds: float
 
 
@@ -163,6 +165,8 @@ CHANGES = {
     "QUESTION_WORKING": "Questions to you that become Working",
 }
 CHECK_PART = re.compile(r"(?:pages(?:\.[\w.-]+)?|records|items|outbox|action|work|words): ")
+# The first line after the last indented lines of a Python traceback.
+CRASH = re.compile(r'^  File ".*\n(?: .*\n)*(\S.*)', re.MULTILINE)
 TOOL_PART = re.compile(r"(?:[\w.-]+: )?(\S+)\.py \S+ ended with -?\d+: (?=stderr: |stdout: )")
 MESSAGES = {"send": "Messages to agents", "pushover": "Phone alerts"}
 EMPTY_LIST_REPORT = ListReport(revision="", count=0, operations=[], failures=[], not_built=[], background=[])
@@ -213,8 +217,20 @@ figcaption{margin-top:8px;color:var(--ink-2);font-size:14px}
 """
 
 
-def _load[Saved](path: Path, empty: Saved) -> Saved:
-    return cast(Saved, json.loads(path.read_text(encoding="utf-8"))) if path.is_file() else empty
+def _load[Saved](path: Path, empty: Saved, show: Callable[[Saved], str]) -> Saved:
+    """Give the empty value for a file that is absent or damaged. The page cannot show a damaged file."""
+    if not path.is_file():
+        return empty
+    try:
+        saved = cast(Saved, json.loads(path.read_text(encoding="utf-8")))
+        _ = show(saved)
+    except (LookupError, TypeError, ValueError, AttributeError):
+        return empty
+    return saved
+
+
+def _lost_file(path: Path, words: str) -> str:
+    return f"The file {path.name}{' is damaged' if path.is_file() else ''}. {words}"
 
 
 def _section(title: str, *content: str) -> str:
@@ -230,16 +246,19 @@ def _text(words: str, style: str = "") -> str:
 
 
 def _plain(words: str) -> str:
-    """Remove the name of the check. Of the text of a tool, keep its last error, or its other text without an error."""
+    """Remove the name of the check. Of the text of a tool, keep its last error. Without an error, keep its other text."""
     if check := CHECK_PART.match(words):
         words = words[check.end():]
     tool = TOOL_PART.match(words)
     if not tool:
         return words
     output = words[tool.end():].removeprefix("stderr: ")
+    parts = re.split(r"(?m)^stdout: ", output, maxsplit=1)
+    if crashes := cast(list[str], CRASH.findall(parts[0])):
+        return crashes[-1]
     name = f"{tool[1]}: "
     errors = [line for line in output.splitlines() if line.startswith(name)]
-    return errors[-1].removeprefix(name) if errors else re.split(r"(?m)^stdout: ", output)[-1]
+    return errors[-1].removeprefix(name) if errors else parts[-1]
 
 
 def _named(sentence: str, name: str) -> str:
@@ -317,8 +336,9 @@ def _progress(report: ListReport) -> tuple[int, int]:
 
 
 def _list_problems(report: ListReport) -> list[Problem]:
-    problems = [Problem(failure["detail"], failure_sentence(failure["operation"]), failure["operation"])
-                for failure in report["failures"]]
+    early = {part["name"] for part in report.get("parts", []) if part["count"] < part["expected_count"]}
+    problems = [Problem(failure["detail"], failure_sentence(failure["operation"], early=failure["operation"] in early),
+                        failure["operation"]) for failure in report["failures"]]
     completed, total = _progress(report)
     # A report with parts has a failure for each part that ended early.
     if not report.get("parts") and completed + _timed_out(report) < total:
@@ -346,10 +366,8 @@ def _recording_exists(folder: Path, full: FullRun) -> bool:
 
 
 def _missing_files(folder: Path, full: FullRun) -> list[str]:
-    files = {"report.json": "The file report.json. It has the results of part 1.",
-             "full.json": "The file full.json. It has the results of parts 2 to 6."}
-    files.update((picture["file"], f"The picture {picture['file']}: {picture['caption']}") for picture in full["pictures"])
-    missing = [words for name, words in files.items() if not (folder / name).is_file()]
+    missing = [f"The picture {picture['file']}: {picture['caption']}" for picture in full["pictures"]
+               if not (folder / picture["file"]).is_file()]
     if not full["pictures"]:
         missing.append("The pictures. They show the pages after the move.")
     if not _recording_exists(folder, full):
@@ -447,7 +465,7 @@ def _stays(full: FullRun) -> str:
 
 def _parts(report: ListReport, full: FullRun) -> str:
     completed, total = _progress(report)
-    state = ("not run" if not report["operations"] and not report.get("parts") else
+    state = ("not run" if not report["operations"] and not report["failures"] and not report.get("parts") else
              "failed" if _list_problems(report) else
              "not complete" if report["not_built"] else "passed")
     styles = {"passed": "good", "failed": "bad", "not run": "warn", "not complete": "warn"}
@@ -467,8 +485,14 @@ def _parts(report: ListReport, full: FullRun) -> str:
         _table({"Part": 10, "Name": 46, "Result": 22, "Time": 22}, rows)))
 
 
+def _refused(operation: ListOperation) -> bool:
+    """Tell if the run got a refusal that the List must give. Other operations can also have an answer."""
+    listed = NAMED.get(operation["name"])
+    return bool(operation["refusal"]) and listed is not None and must_refuse(listed.action)
+
+
 def _refusals(report: ListReport) -> str:
-    refused = [operation for operation in report["operations"] if operation["refusal"]]
+    refused = [operation for operation in report["operations"] if _refused(operation)]
     content = _table({"Operation": 40, "Reason": 60}, (
         (_named(operation_sentence(operation["name"]), operation["name"]), html.escape(_plain(operation["refusal"])))
         for operation in refused))
@@ -542,11 +566,13 @@ def _value(value: object) -> str:
 
 
 def _operation(operation: ListOperation) -> str:
+    refused = _refused(operation)
     result = (' <span class="bad">failed</span>' if operation["failures"] else
-              ' <span class="warn">refused as expected</span>' if operation["refusal"] else "")
+              ' <span class="warn">refused as expected</span>' if refused else "")
+    answer = _text(f"Answer: {_plain(operation['refusal'])}") if operation["refusal"] and not refused else ""
     parts = {"Records": operation["records"], "Pages": operation["pages"], "Work": operation["work"],
              "Outbox": operation["outbox"]}
-    return _fold(_named(operation_sentence(operation["name"]), operation["name"]) + result, _value(parts))
+    return _fold(_named(operation_sentence(operation["name"]), operation["name"]) + result, answer + _value(parts))
 
 
 def _operations(report: ListReport) -> str:
@@ -642,18 +668,29 @@ def _background(report: ListReport) -> str:
         _fold(plural(len(alerts), "alert"), _messages(alerts)) if alerts else _text("There are no old alerts.")))
 
 
-def write_page(folder: Path) -> Path:
-    """Write report.html from the files in the folder. Show each missing result on the page."""
-    report = _load(folder / "report.json", EMPTY_LIST_REPORT)
-    full = _load(folder / "full.json", EMPTY_FULL_RUN)
+def _content(folder: Path, report: ListReport, full: FullRun, lost: Sequence[str] = ()) -> str:
     problems = _problems(report, full)
     sent, missing_outbox = _read_outbox(folder / full["outbox"])
-    missing = [*_missing_files(folder, full), *missing_outbox, *_missing_results(report, full), *_missing_measurements(full)]
-    content = "".join((
+    missing = [*lost, *_missing_files(folder, full), *missing_outbox, *_missing_results(report, full),
+               *_missing_measurements(full)]
+    return "".join((
         _heading(report, full, problems, missing), _failures(problems, missing), _decision(full), _stays(full),
         _parts(report, full), _refusals(report), _changes(full), _lost_blocked(full), _watched(full), _owner_moves(full),
         _operations(report), _pictures(folder, full), _outbox(report, sent, missing_outbox), _background(report),
     ))
+
+
+def write_page(folder: Path) -> Path:
+    """Write report.html from the files in the folder. Show each missing result on the page."""
+    lists, others = folder / "report.json", folder / "full.json"
+    report = _load(lists, EMPTY_LIST_REPORT, lambda saved: _content(folder, saved, EMPTY_FULL_RUN))
+    full = _load(others, EMPTY_FULL_RUN, lambda saved: _content(folder, EMPTY_LIST_REPORT, saved))
+    lost: list[str] = []
+    if report is EMPTY_LIST_REPORT:
+        lost.append(_lost_file(lists, "It has the results of part 1."))
+    if full is EMPTY_FULL_RUN:
+        lost.append(_lost_file(others, "It has the results of parts 2 to 6."))
+    content = _content(folder, report, full, lost)
     page = folder / "report.html"
     write_text_atomic(page, '<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8">'
                       + '<meta name="viewport" content="width=device-width"><title>The move to the new work queue</title>'

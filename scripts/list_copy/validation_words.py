@@ -81,9 +81,10 @@ def _changes(arguments: tuple[str, ...], item: str, flags: tuple[str, ...]) -> s
 def _tool_words(tool: Tool, items: tuple[str, ...]) -> str:
     item = _item(items[0]) if items else "each item"
     match PurePath(tool.program).stem, tool.arguments:
-        case "item_steps", (_, step, _, time, *_):
+        case "item_steps", (_, step, event, time, *_):
             early = " with a time in the past" if time.startswith("{at:-") else ""
-            return f"Record the step {step.capitalize()} for {item}{early}."
+            again = " This sends the same event again." if event.startswith("{run:") else ""
+            return f"Record the step {step.capitalize()} for {item}{early}.{again}"
         case "staff", ("set-hold", *_):
             return ("Pause the owner of {item}." if _value(tool.arguments, "--state") == "paused"
                     else "Let the owner of {item} work again.").format(item=item)
@@ -115,24 +116,27 @@ def _file_words(path: str) -> str:
     return "a Plan document" if path.startswith("{file:") else f"the file {PurePath(path).name}"
 
 
+def must_refuse(action: object) -> bool:
+    """Tell if the List or its page must refuse the action, or one of two starts at the same moment."""
+    return isinstance(action, (Refusal, Together)) or isinstance(action, Press) and bool(action.refusal)
+
+
 def _action_words(action: object, items: tuple[str, ...]) -> str:
     """Give an empty text for an action that has no sentence."""
-    extra = ""
+    extra = f"The {'page' if isinstance(action, Press) else 'List'} must refuse this." if must_refuse(action) else ""
     match action:
-        case Refusal():
-            words, extra = _tool_words(action, items), "The List must refuse this."
         case AnswerQuestion():
             words = f"Answer {_item(items[0])}, which is a question from you." if items else "Answer a question from you."
         case Tool():
             words = _tool_words(action, items)
         case Press():
-            words, extra = _press_words(action, items), "The page must refuse this." if action.refusal else ""
+            words = _press_words(action, items)
         case FileQuestion():
             words = "Send a question from you in Studio." + (f" This makes {_item(items[0])}." if items else "")
         case MoveUp():
             words = f"Move {_item(items[0]) if items else 'an item'} up in the queue."
         case Together():
-            words, extra = _action_words(action.tool, items), "Do this two times at the same moment."
+            words, extra = _action_words(action.tool, items), "Do this two times at the same moment. The List must refuse one of them."
         case FailedSend():
             words, extra = _action_words(action.action, items), "No message can go out during this."
         case BrokenWrite():
@@ -161,6 +165,8 @@ def operation_sentence(name: str) -> str:
     return (_action_words(operation.action, operation.items) if operation else "") or readable_name(name)
 
 
-def failure_sentence(name: str) -> str:
-    """Say what failed. A failure can have the name of a part."""
-    return f"The List operations, part {name}, ended early." if name in PART_NAMES else f"{operation_sentence(name)} This failed."
+def failure_sentence(name: str, *, early: bool = False) -> str:
+    """Say what failed. The name can be that of a part, which can end early, or of the run of all List operations."""
+    if name in PART_NAMES:
+        return f"The List operations, part {name}, ended {'early' if early else 'with a fault'}."
+    return f"{'Run the List operations.' if name == 'list_operations' else operation_sentence(name)} This failed."

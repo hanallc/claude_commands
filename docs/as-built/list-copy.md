@@ -136,7 +136,7 @@ It makes one fresh copy. Before a program runs on it, `box.same_start` gives a s
 The run removes the second copy after part (a).
 `--cutover-only` skips part (a) and makes no second copy. The page then shows part (a) as not run.
 `--stays <item number>` names an item for a known fault that the move does not repair. Use it one time for each item.
-Leave it out if there is no such fault.
+Give it for each known fault. Without it, the page names the list of the faults as a missing result and is not ready for Go.
 The page shows the title and the ETA of each such item from the copy. It names a missing title or ETA as a missing result.
 The code is in `full_run.py`. The file `validation_report.py` writes the page.
 
@@ -171,6 +171,7 @@ The limit of step 2, "End the actions that run now", is `drain_limit_seconds`. N
 The folder also gets `report.json`, the cutover `report.md` and `plan.json`, the outbox, the pictures and the recording.
 The recording shows the item page of part (d) at each step. A failed picture or recording does not stop a part.
 An error that ends part (a) is a failure row in `report.json` with the operation name `list_operations`, so the page shows it.
+An absent or damaged `report.json` is also such an error. The run then writes a new empty report with the row.
 `validation.limit_seconds` limits part (a) and, separately, parts (b) to (e).
 After a failure or the time limit, the run exports its files and writes the page.
 Exit 0 means that each operation and each part passed.

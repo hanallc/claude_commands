@@ -128,7 +128,9 @@ class FullRunTests(unittest.TestCase):
             self.assertEqual(full_run.full(SealedCopy(folder / "copy"), folder / "report", cutover_only=False, stays=[7]), 1)
         self.assertEqual(started, ["abc", "The marks are missing.", "7"])
         self.assertEqual(list_failures(folder / "report"), ["The List operations did not end correctly: Git failed."])
-        self.assertIn("Git failed.", (folder / "report/report.html").read_text(encoding="utf-8"))
+        page = (folder / "report/report.html").read_text(encoding="utf-8")
+        self.assertIn("Git failed.", page)
+        self.assertNotIn("Some List operations have no result.", page)
 
     def test_a_failed_removal_of_the_second_copy_adds_to_the_complete_report(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -149,6 +151,18 @@ class FullRunTests(unittest.TestCase):
         self.assertEqual(list_failures(folder), ["The List operations did not end correctly: The folder is not empty."])
         saved = cast(ListReport, json.loads((folder / "report.json").read_text(encoding="utf-8")))
         self.assertEqual(saved["count"], 5)
+
+    def test_an_absent_or_damaged_report_gives_a_new_report_with_the_error(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = folder / "report.json"
+        damaged = "The file report.json of the List operations is damaged."
+        self.assertFalse(full_run.add_list_failures(folder, []))
+        self.assertEqual(list_failures(folder), ["The List operations ended before the first result."])
+        for text in ('{"count": ', '{"count": 5}', "[]"):
+            with self.subTest(text=text):
+                _ = path.write_text(text, encoding="utf-8")
+                self.assertFalse(full_run.add_list_failures(folder, ["Git failed."]))
+                self.assertEqual(list_failures(folder), ["Git failed.", damaged])
 
     def test_a_time_limit_keeps_the_files_and_the_page(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
