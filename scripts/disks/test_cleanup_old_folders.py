@@ -240,6 +240,21 @@ with patch.object(cleanup, "local_machine", return_value=cleanup.Machine.NATEDEV
         self.assertEqual((status, output.getvalue()), (1, ""))
         self.assertIn("the masked cleanup worker failed", errors.getvalue())
 
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup parent")
+    def test_the_worker_imports_no_module_of_the_start_folder(self) -> None:
+        start = self.home / "start"
+        (start / "scripts/lib").mkdir(parents=True)
+        _ = (start / "scripts/lib/__init__.py").write_text('raise SystemExit("a module of the start folder")\n')
+        with (mock.patch.object(cleanup_old_folders, "protected_mounts", return_value=()),
+              mock.patch.object(cleanup_old_folders, "masked_cleanup_command") as mask,
+              mock.patch.object(cleanup_old_folders, "run_masked_cleanup", return_value=0)):
+            self.assertEqual(cleanup_old_folders.run_cli(("--host-list",)), 0)
+        command = cast(tuple[str, ...], mask.call_args.args[1])
+        # Without the build folder argument, the worker ends after its imports.
+        worker = command[:command.index(str(cleanup_old_folders.LINUX_BUILD_ROOT))]
+        result = subprocess.run(worker, cwd=start, capture_output=True, text=True, check=False)
+        self.assertIn("IndexError", result.stderr)
+
     @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
     def test_invalid_mask_entries_stop_before_bubblewrap(self) -> None:
         destination = self.candidate("sccache", home=self.build)

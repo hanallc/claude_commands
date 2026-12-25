@@ -705,6 +705,26 @@ class ApprovedCleanup:
 
 
 @dataclass(frozen=True)
+class HeldEntry:
+    """One entry below its open parent folder."""
+
+    path: Path
+    parent: int
+    info: os.stat_result
+    parent_identity: Identity
+    mount: str
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+    def recheck(self) -> None:
+        if identity(self.path.parent.stat()) != self.parent_identity:
+            raise ChangedEntry("the parent folder changed")
+        require_identity(self.parent, self.name, identity(self.info))
+
+
+@dataclass(frozen=True)
 class CleanupTarget:
     checked: CheckedCleanupPath
     approval: ApprovedCleanup
@@ -1065,12 +1085,22 @@ def refuse_near_git(checked: CheckedEntry) -> None:
 BARE_REPOSITORY_NAMES = frozenset({"HEAD", "objects", "refs"})
 
 
-def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool = False) -> Survey:
+@dataclass(frozen=True)
+class SurveyedEntry:
+    """One entry of a walk, as ApprovedCleanup needs it."""
+
+    stamp: tuple[int, ...]
+    children: tuple[str, ...]
+
+
+def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool = False,
+           entries: dict[Path, SurveyedEntry] | None = None) -> Survey:
     """Record the identity, size and newest change of each entry without following links.
 
     With refuse_bare, a folder that has the names of a bare Git repository also counts as Git data.
     When the entry allows Git data in TEST_REPOSITORIES and has some, a bare repository at another place keeps it, also
     without refuse_bare.
+    entries gets each entry of the walk, for a removal that takes only these entries.
     """
     digest = hashlib.sha256()
     size = 0
@@ -1097,6 +1127,7 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
         elif (inode := (info.st_dev, info.st_ino)) not in linked:
             linked.add(inode)
             size += info.st_blocks * 512
+        names: list[str] = []
         if stat.S_ISDIR(info.st_mode):
             descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             try:
@@ -1106,8 +1137,8 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
                     raise Refused(RefusalReason.MOUNT, str(path / relative))
                 if _stamp(os.fstat(descriptor)) != _stamp(info):
                     raise ChangedEntry("folder changed during assessment")
-                with os.scandir(descriptor) as entries:
-                    names = sorted(entry.name for entry in entries)
+                with os.scandir(descriptor) as found:
+                    names = sorted(entry.name for entry in found)
                 git = any(child.casefold() == ".git" for child in names)
                 bare = BARE_REPOSITORY_NAMES.issubset(names)
                 if git or bare:
@@ -1126,6 +1157,8 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
                 os.close(descriptor)
         if _stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != _stamp(info):
             raise ChangedEntry("entry changed during assessment")
+        if entries is not None:
+            entries[path / relative] = SurveyedEntry(_stamp(info), tuple(names))
 
     if checked is not None:
         if checked.path != path:

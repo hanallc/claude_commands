@@ -1,12 +1,15 @@
-"""Test the checks of the outside sweep. test_outside_sweep_bwrap.py proves the list."""
+"""Test the checks of the outside sweep. test_outside_sweep_bwrap.py proves the list and the removal."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Generator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -193,6 +196,101 @@ class OutsideSweepTests(unittest.TestCase):
                     program.listen()
                 self.assertEqual(self.reason(folder, time.time_ns()), outside_sweep.OPEN_SOCKET)
             self.assertEqual(self.reason(folder, time.time_ns()), "")
+
+    def row(self, path: Path) -> removal_guard.ListedEntry:
+        found = outside_sweep.judge(path, time.time_ns(), {}, {})
+        assert isinstance(found, outside_sweep.Going)
+        listed = removal_guard.RemovalList(removal_guard.Tool.OUTSIDE)
+        _ = listed.add_reviewed(path, found.size, outside_sweep.REASON, found.fingerprint)
+        return listed.rows[path]
+
+    @contextmanager
+    def approved(self, *rows: removal_guard.ListedEntry) -> Generator[mock.Mock]:
+        """Let a run in this process remove the rows. The mock reads the files in use."""
+        numbers = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        handlers = {number: signal.getsignal(number) for number in numbers}
+        try:
+            with (mock.patch.object(outside_sweep, "approved_rows", return_value=rows),
+                  mock.patch.object(outside_sweep, "protected_folders", return_value={}),
+                  mock.patch.object(outside_sweep, "used_files", return_value={}) as used):
+                yield used
+        finally:
+            for number, handler in handlers.items():
+                _ = signal.signal(number, handler)
+
+    def run_remove(self) -> tuple[int, list[str]]:
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(output):
+            status = outside_sweep.main(["remove"])
+        return status, output.getvalue().splitlines()
+
+    def test_a_locked_file_stays_until_its_lock_ends(self) -> None:
+        """The scan of the processes can miss a program that has the lock."""
+        path = self.root / "gate.lock"
+        _ = path.write_text("")
+        with self.approved(self.row(path)):
+            with path.open("rb") as holder:
+                fcntl.flock(holder, fcntl.LOCK_SH)
+                self.assertEqual(self.run_remove(), (0, [f"stays {str(path)!r}: {outside_sweep.LOCKED}",
+                                                         "0 removed, 0.00 GiB; 0 were gone; 1 stay"]))
+            self.assertTrue(path.exists())
+            self.assertEqual(self.run_remove()[1][0], f"removed {str(path)!r}")
+        self.assertFalse(path.exists())
+
+    def test_the_reads_are_made_again_after_a_long_check(self) -> None:
+        """A program starts to use the folder, or the folder changes, while the program checks it."""
+        folder = self.folder("folder")
+        judge = outside_sweep.judge
+        for name, reason in (("used", "works in it"), ("written", "changed before")):
+            with self.subTest(name), self.approved(self.row(folder)) as used:
+                def slow(*arguments: object, start: str = name, uses: mock.Mock = used) -> object:
+                    found = judge(*arguments)  # pyright: ignore[reportArgumentType]
+                    if start == "used":
+                        uses.return_value = {outside_sweep.file_id(folder): "works in it"}
+                    else:
+                        _ = (folder / "new").write_text("new work")
+                    time.sleep(0.05)
+                    return found
+
+                with mock.patch.object(outside_sweep, "judge", side_effect=slow):
+                    status, lines = self.run_remove()
+                self.assertEqual((status, lines[-1]), (0, "0 removed, 0.00 GiB; 0 were gone; 1 stay"))
+                self.assertIn(reason, lines[0])
+                self.assertEqual((folder / "file").read_text(), "folder")
+        self.assertEqual((folder / "new").read_text(), "new work")
+
+    def test_a_run_stops_before_the_next_removal(self) -> None:
+        """A signal, a changed permission and a failed scan each end the run. The later paths have no check."""
+        def stop_signal(_used: mock.Mock) -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        def failed_scan(used: mock.Mock) -> None:
+            used.side_effect = OSError("the scan failed")
+
+        for name, stop, reason in (("signal", stop_signal, "a stop signal"), ("scan", failed_scan, "the scan failed")):
+            first, second = self.folder(f"{name}/first"), self.folder(f"{name}/second")
+            remove = outside_sweep.remove_path
+            with self.subTest(name), self.approved(self.row(first), self.row(second)) as used:
+                def then_stop(row: removal_guard.ListedEntry, reads: outside_sweep.NewestReads,
+                              uses: mock.Mock = used) -> str:
+                    result = remove(row, reads)
+                    stop(uses)
+                    reads.good_until = 0.0
+                    return result
+
+                with mock.patch.object(outside_sweep, "remove_path", side_effect=then_stop):
+                    status, lines = self.run_remove()
+                self.assertEqual((status, lines), (1, [
+                    f"removed {str(first)!r}", f"outside sweep: stopped: {reason}; 1 paths have no check",
+                    "1 removed, 0.00 GiB; 0 were gone; 0 stay"]))
+                self.assertTrue(second.is_dir())
+
+    def test_a_changed_yes_record_ends_the_run(self) -> None:
+        path = self.folder("folder")
+        row = self.row(path)
+        with self.approved(row), mock.patch.object(outside_sweep, "approved_rows", side_effect=[(row,), ()]):
+            status, lines = self.run_remove()
+        self.assertEqual((status, lines[0]), (1, "outside sweep: stopped: the yes record changed; 1 paths have no check"))
+        self.assertTrue(path.is_dir())
 
 
 if __name__ == "__main__":

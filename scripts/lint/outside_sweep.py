@@ -1,8 +1,8 @@
-"""List the reviewed folders outside the folder model for one cleanup (List 969). This program removes nothing.
+"""List and remove the reviewed folders outside the folder model, for one cleanup (List 969).
 
 A review gives each path to one group. `outside_sweep.py list --review <file>` checks each path again and writes one
 removal list, `outside-<hex>.jsonl`. It prints a summary of each group and each path that stays, with the reason.
-The program never adds a path of its own.
+The program never adds a path of its own, and `list` removes nothing.
 
 The review file is JSON:
 
@@ -25,6 +25,15 @@ Checks 2, 3 and 6 compare files, not names, because one folder can have two name
 
 `sweep.py first-run outside` shows the list, and `sweep.py approve` records nate's yes for its code. The yes covers
 exactly the paths of that list. A new list has a new code and needs a new yes.
+
+`outside_sweep.py remove` removes the paths of the list in the yes record, and no other path. It needs removal.mode=remove
+and the proof record. Each path gets the checks again immediately before its removal, and these checks:
+
+1. Its fingerprint is the one in the list, so no entry in it changed.
+2. No program holds a lock on it, when it is a file.
+
+The removal takes only the entries of the last check. An entry that is new or changed stops the removal of that path.
+`sweep.py stop outside` ends a run at its next read of the permission. A run after a stopped run continues the list.
 """
 from __future__ import annotations
 try:
@@ -33,23 +42,28 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import stat
 import subprocess
 import sys
+import time
 from typing import cast
 
 from scripts.agents import remote
-from scripts.lib import folder_publication, removal_guard, removal_proof, session_folder
+from scripts.lib import build_folder_lock, conf, folder_publication, removal_approval, removal_guard, removal_proof, session_folder
 from scripts.lib.removal_approval import RemovalKind
 from scripts.lint import tmp_sweep
-from scripts.production import staff
+from scripts.production import removal_yes, staff
+from scripts.review_links.public_yes import YesRefused
 
 REASON = "outside the folder model, no work of a person"
 RULE = removal_proof.RemovalProof(
@@ -63,6 +77,9 @@ OPEN_SOCKET = "a program can have a socket in it open"
 # A repository in another folder can read its objects here.
 OBJECT_FOLDERS = frozenset({"info", "pack"})
 MUST_STAY = "it is, or it holds, a folder that must stay"
+CHANGED = "it changed after the review"
+ABSENT = "it does not exist"
+LOCKED = "a program holds a lock on it"
 EXAMPLES = 3
 
 type FileId = tuple[int, int]
@@ -231,7 +248,7 @@ def entry_fault(path: Path, reviewed_ns: int) -> str:
         if info.st_uid != os.getuid():
             return "another user owns an entry in it"
         if info.st_ctime_ns > reviewed_ns:
-            return "it changed after the review"
+            return CHANGED
         if stat.S_ISSOCK(info.st_mode) and socket_is_open(entry):
             return OPEN_SOCKET
         if not stat.S_ISDIR(info.st_mode):
@@ -247,12 +264,13 @@ def entry_fault(path: Path, reviewed_ns: int) -> str:
     return ""
 
 
-def judge(path: Path, reviewed_ns: int, protected: Mapping[FileId, str], reviewed: Mapping[FileId, Path]) -> Going | Staying:
-    """Run each check of one path, except the check of its use."""
+def judge(path: Path, reviewed_ns: int, protected: Mapping[FileId, str], reviewed: Mapping[FileId, Path],
+          entries: dict[Path, removal_guard.SurveyedEntry] | None = None) -> Going | Staying:
+    """Run each check of one path, except the check of its use. entries gets each entry of the path."""
     if not path.is_absolute() or os.path.normpath(path) != str(path):
         return Staying(path, "the path is not absolute and plain")
     if not os.path.lexists(path):
-        return Staying(path, "it does not exist")
+        return Staying(path, ABSENT)
     if os.path.realpath(path) != str(path):
         return Staying(path, "the path has a link")
     try:
@@ -268,7 +286,7 @@ def judge(path: Path, reviewed_ns: int, protected: Mapping[FileId, str], reviewe
             return Staying(path, f"it is in {above}, which is in the review")
         if in_repository(path):
             return Staying(path, "it is in a Git repository")
-        found = removal_guard.survey(path)
+        found = removal_guard.survey(path, entries=entries)
         # This check comes after the survey, so the fingerprint is of a state that the review saw.
         if fault := entry_fault(path, reviewed_ns):
             return Staying(path, fault)
@@ -276,6 +294,14 @@ def judge(path: Path, reviewed_ns: int, protected: Mapping[FileId, str], reviewe
         return Staying(path, f"{tmp_sweep.UNREADABLE}: {removal_guard.single_line(error)}")
     # The survey does not count the blocks of the entry itself.
     return Going(path, found.size + info.st_blocks * 512, found.fingerprint, file)
+
+
+def used_files() -> dict[FileId, str]:
+    """The files and folders that a process of this user uses, with each folder above them."""
+    scan = tmp_sweep.process_uses_with_lsof(tmp_sweep.PROC_DIR, "/")
+    if not isinstance(scan, tmp_sweep.ProcessUsesKnown) or tmp_sweep.process_scan_failure(scan):
+        raise OSError(tmp_sweep.process_scan_failure(scan))
+    return reasons_by_file((Path(name), f"pid {pid} {how}") for name, pid, how in scan.paths)
 
 
 def judge_review(review: Review) -> list[JudgedGroup]:
@@ -289,10 +315,7 @@ def judge_review(review: Review) -> list[JudgedGroup]:
     reviewed_ns = int(review.reviewed_at.timestamp() * 1_000_000_000)
     checked = [(group, [judge(path, reviewed_ns, protected, reviewed) for path in group.paths])
                for group in review.groups]
-    scan = tmp_sweep.process_uses_with_lsof(tmp_sweep.PROC_DIR, "/")
-    if not isinstance(scan, tmp_sweep.ProcessUsesKnown) or tmp_sweep.process_scan_failure(scan):
-        raise OSError(tmp_sweep.process_scan_failure(scan))
-    uses = reasons_by_file((Path(name), f"pid {pid} {how}") for name, pid, how in scan.paths)
+    uses = used_files()
     judged: list[JudgedGroup] = []
     for group, results in checked:
         part = JudgedGroup(group)
@@ -341,22 +364,167 @@ def list_main(review: Path) -> int:
     return 0
 
 
+class RunStopped(Exception):
+    """The run ends before its next removal."""
+
+
+def approved_rows() -> tuple[removal_guard.ListedEntry, ...]:
+    """The rows of the one list that nate's yes names. Without each permission, the run stops."""
+    kind = RemovalKind.OUTSIDE
+    if conf.read_or_repository("build_folders").text("removal.mode") != "remove":
+        raise RunStopped("removal.mode is not remove")
+    if not RULE.proved():
+        raise RunStopped(f"it needs the proof record {RULE.path()}")
+    if fault := removal_approval.approval_fault(kind):
+        raise RunStopped(fault)
+    # An approval of root names no list, so the typed yes must also count.
+    try:
+        record = removal_yes.read_record(kind)
+        if fault := removal_yes.yes_fault(kind):
+            raise RunStopped(fault)
+        if record.time <= removal_approval.stopped_at(kind):
+            raise RunStopped(f"the yes for {record.shown.mark} is older than the stop")
+        rows = tuple(removal_guard.ListedEntry.parse(line) for line in record.shown.rows)
+    except (OSError, ValueError, YesRefused) as error:
+        raise RunStopped(removal_guard.single_line(error)) from error
+    if any(row.tool is not removal_guard.Tool.OUTSIDE or row.reason != REASON or not row.fingerprint for row in rows):
+        raise RunStopped("the list of the yes has a row of another form")
+    return rows
+
+
+@dataclass
+class NewestReads:
+    """The permission, the folders that must stay and the files in use.
+
+    They are read again before a removal when they are older than the time that the read took. So a read is some seconds
+    old at most, and a list with many small paths uses about half of its time for the reads.
+    """
+
+    rows: tuple[removal_guard.ListedEntry, ...]
+    protected: dict[FileId, str] = field(default_factory=dict)
+    uses: dict[FileId, str] = field(default_factory=dict)
+    good_until: float = 0.0
+    signalled: bool = False
+
+    def refresh(self) -> None:
+        if self.signalled:
+            raise RunStopped("a stop signal")
+        started = time.monotonic()
+        if started < self.good_until:
+            return
+        if approved_rows() != self.rows:
+            raise RunStopped("the yes record changed")
+        try:
+            self.protected = protected_folders()
+            self.uses = used_files()
+        except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+            raise RunStopped(removal_guard.single_line(error)) from error
+        ended = time.monotonic()
+        self.good_until = ended + (ended - started)
+
+    def signal(self, _number: int, _frame: object) -> None:
+        self.signalled = True
+
+
+@contextmanager
+def free_file(checked: removal_guard.HeldEntry) -> Generator[None]:
+    """Hold the lock of a file, so that no program can hold it at the removal."""
+    descriptor = os.open(checked.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=checked.parent)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    except BlockingIOError as error:
+        raise removal_guard.ChangedEntry(LOCKED) from error
+    finally:
+        os.close(descriptor)
+
+
+def remove_path(row: removal_guard.ListedEntry, reads: NewestReads) -> str:
+    """Check one path again and remove it. Give the reason when it stays."""
+    reads.refresh()
+    entries: dict[Path, removal_guard.SurveyedEntry] = {}
+    found = judge(row.path, row.assessed_ns, reads.protected, {}, entries)
+    if isinstance(found, Staying):
+        return found.reason
+    if found.fingerprint != row.fingerprint:
+        return CHANGED
+
+    def check_use() -> None:
+        # The checks of a large folder take time, so this check comes last.
+        reads.refresh()
+        if reason := reads.protected.get(found.file) or reads.uses.get(found.file):
+            raise removal_guard.ChangedEntry(reason)
+
+    try:
+        with build_folder_lock.folder_parent(row.path, Path("/"), create=False) as parent, ExitStack() as held:
+            checked = removal_guard.HeldEntry(
+                row.path, parent, os.stat(row.path.name, dir_fd=parent, follow_symlinks=False),
+                removal_guard.identity(os.fstat(parent)), removal_guard.mount_id(parent))
+
+            def last_check() -> None:
+                check_use()
+                if stat.S_ISREG(checked.info.st_mode):
+                    held.enter_context(free_file(checked))
+
+            removal_guard.remove_cleanup(
+                checked, removal_guard.ApprovedCleanup(entries, removal_guard.CleanupRemoval.PLAIN), before_delete=last_check)
+    except removal_guard.PartialCleanup as error:
+        return f"{len(error.deleted)} of its {len(entries)} entries are removed: {removal_guard.single_line(error)}"
+    except (OSError, removal_guard.Refused, RecursionError) as error:
+        return removal_guard.single_line(error)
+    return ""
+
+
+def remove_main() -> int:
+    """Remove the paths of the approved list that pass each check. Print one line for each path."""
+    rows = approved_rows()
+    reads = NewestReads(rows)
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        _ = signal.signal(number, reads.signal)
+    removed: list[int] = []
+    gone = stay = 0
+    stopped = ""
+    for row in rows:
+        try:
+            reason = remove_path(row, reads)
+        except RunStopped as error:
+            stopped = str(error)
+            break
+        if not reason:
+            removed.append(row.size)
+            print(f"removed {str(row.path)!r}", flush=True)
+        elif reason == ABSENT:
+            gone += 1
+        else:
+            stay += 1
+            print(f"stays {str(row.path)!r}: {reason}", flush=True)
+    if stopped:
+        print(f"outside sweep: stopped: {stopped}; {len(rows) - len(removed) - gone - stay} paths have no check", file=sys.stderr)
+    print(f"{len(removed)} removed, {gib(sum(removed))}; {gone} were gone; {stay} stay")
+    return 1 if stopped else 0
+
+
 class Arguments(argparse.Namespace):
+    command: str = ""
     review: Path = Path()
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="List reviewed folders outside the folder model. Remove nothing.",
+    parser = argparse.ArgumentParser(description="List and remove the reviewed folders outside the folder model.",
                                      allow_abbrev=False)
-    commands = parser.add_subparsers(required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list", help="check each path of a review and write one removal list")
     _ = listing.add_argument("--review", type=Path, required=True, help="the review file (JSON)")
+    _ = commands.add_parser("remove", help="remove the paths of the list that nate's yes names")
     arguments = parser.parse_args(argv, namespace=Arguments())
     if sys.platform != "linux":
         print("outside sweep: it runs only on Linux", file=sys.stderr)
         return 1
     try:
-        return list_main(arguments.review)
+        return remove_main() if arguments.command == "remove" else list_main(arguments.review)
+    except RunStopped as error:
+        print(f"outside sweep: nothing is removed: {error}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
         print(f"outside sweep: {removal_guard.single_line(error)}", file=sys.stderr)
         return 1
