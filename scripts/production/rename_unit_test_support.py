@@ -398,10 +398,10 @@ class FolderRenameFixture(StaffTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
-    def command(self, *, new: str = "") -> subprocess.CompletedProcess[str]:
+    def command(self, *options: str, new: str = "") -> subprocess.CompletedProcess[str]:
         from scripts.agents import shutdown as folder_rename
 
-        arguments = ["rename", f"folder-production/{self.old_name}", new or self.new_name]
+        arguments = ["rename", f"folder-production/{self.old_name}", new or self.new_name, *options]
         return invoke_cli(folder_rename, lambda: folder_rename.main(arguments), arguments,
                           dict(os.environ), self.checkout)
 

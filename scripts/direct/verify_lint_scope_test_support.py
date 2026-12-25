@@ -471,7 +471,7 @@ raise SystemExit(128 + signal if signal else result.returncode)
         return subprocess.run(
             ["bash", "-c", 'set -euo pipefail\nrun() { "$@"; }\n' + formatter
              + 'workspace_taplo "$@"', "taplo-fixture", *arguments],
-            cwd=cwd, env={**self.environment, "WORKSPACE_ROOT": str(self.root)},
+            cwd=cwd, env={**self.environment, "WORKSPACE_ROOT": str(self.root), "HOLD_WAIT_DIR": str(self.root)},
             capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
         )
 
