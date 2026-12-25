@@ -358,6 +358,10 @@ If the folder is gone, the same lock and lease checks protect removal of its met
 The sweep never creates a missing lease for these stages.
 An empty stage lease protects that stage only.
 The sweep records the folder size when it removes the folder.
+A remover deletes the lease and then the lock of its own stage after the stage folder is gone. It holds the lock for both deletes.
+A stage that stays keeps both files, so a later removal can use them.
+If the disk has no space for the lock mark, the remover deletes the empty lock and keeps the folder at its own name.
+If the remover stops before it marks the lock, or gets a refusal for the lock, the empty lock stays. Recovery refuses an empty lock.
 If metadata cleanup fails, the sweep reports the reason and returns an error.
 A later sweep can remove the metadata without a second removal record.
 
@@ -647,6 +651,11 @@ If a process takes that lock after the check, the sweep keeps the worktree.
 A checkout with no lock file gets one, so a process that opens the lock later waits for the removal.
 `worktrees.py finish` uses the same gate checkout and lock checks, and it holds the lock through its removal.
 Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
+After the checkout is gone, the sweep deletes `<worktree>.lease.json` and then `<worktree>.lock` while it holds the lock.
+`worktrees.py finish` deletes these two files directly after it removes the checkout, also when the build output or a branch then stays.
+If the checkout is already gone or the files stayed, `finish` tries the same deletion again just before it deletes the worktree record.
+If the checkout stays, or if another process holds the lock, both files stay.
+A process that waited for a deleted lock file gets a refusal or takes the lock of the new file.
 The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.
 
 Task and expired folder checks ignore tracking branches from file remotes that depend on storage inside the folder.

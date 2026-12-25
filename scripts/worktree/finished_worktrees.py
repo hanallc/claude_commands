@@ -433,6 +433,7 @@ def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, *,
         if result.returncode:
             return worktrees.Kept(path, "git worktree remove: " + removal_guard.single_line(
                 result.stderr or result.stdout or f"exit {result.returncode}"))
+        worktrees.release_worktree_pair(path)
     return None
 
 

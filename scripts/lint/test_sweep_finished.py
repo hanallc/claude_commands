@@ -1291,13 +1291,18 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.git(tree, "rev-parse", "--verify", "HEAD")
 
     def test_remove_mode_removes_only_the_finished_worktree_and_records_it(self) -> None:
-        printed = self.sweep("remove")
         units = self.workspace / "proof/unit"
+        for name in (*FINISHED, *KEPT):
+            with build_folders.folder_removal_lease(units / name, create=True):
+                _ = build_folders.lease_path(units / name).write_text('{"released": true}\n')
+        printed = self.sweep("remove")
         for name in FINISHED:
             self.assertIn(f"removed worktree {str(units / name)!r}", printed)
-            self.assertFalse((units / name).exists(), name)
+            self.assertEqual(list(units.glob(f"{name}*")), [])
         for name in KEPT:
             self.assertTrue((units / name / ".git").exists(), name)
+            self.assertTrue(units.joinpath(f"{name}.lock").is_file(), name)
+            self.assertTrue(build_folders.lease_path(units / name).is_file(), name)
         self.assertEqual((units / "changed/new.txt").read_text(), CANARY)
         records = "".join(path.read_text() for path in (self.base / "buildlog").rglob("*.jsonl"))
         self.assertIn('"finished worktree"', records)

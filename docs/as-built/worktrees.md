@@ -115,6 +115,7 @@ When both conditions apply, `finish` reports the first refusal that it finds.
 In each case, `finish` exits with code 1 and keeps the checkout and its output.
 
 After the checks pass, `finish` runs `git worktree remove` under the checkout publication names and the move lock.
+It then deletes `<checkout>.lease.json` and `<checkout>.lock`, before it removes the build output.
 `finished_output.remove_finished_output` removes the build output.
 `finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
 A rerun after a stop continues from the first part that is still present.

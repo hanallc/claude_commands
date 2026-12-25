@@ -6606,6 +6606,7 @@ def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.Sta
         detail = removal_guard.single_line(error)
     else:
         if not result.returncode:
+            worktrees.release_worktree_pair(row.path)
             print(f"removed worktree {str(row.path)!r}")
             return 0 if record_sweep_removal(str(row.path), "finished worktree", size, "whole", time.time()) else 1
         detail = removal_guard.single_line(result.stderr or result.stdout or f"exit {result.returncode}")
