@@ -516,6 +516,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/message/refused_send.py` | read | snapshot finds the reader of the notice about an unknown mailbox owner or an absent cargo-courier. |
 | `scripts/message/review_hold.py` | read | StaffRow, StaffId; director_pause reads the pause and resume fields of a row |
 | `scripts/message/list_keeper_identity.py` | read | snapshot; holder returns the current_session of the List producer row (`staff.list_keeper_id()`) |
+| `scripts/message/mailbox_guard.py` | read | StaffRow.mailbox_owner, local_recipient, local_snapshot, record_path, session_member |
 | `scripts/message/postmaster.py` | read | snapshot, StaffSnapshot, by_id |
 | `scripts/message/rca.py` | read | active, snapshot |
 | `scripts/message/recipient_test_support.py` | read | staff.json path |
