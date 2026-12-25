@@ -46,8 +46,7 @@ from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.agents import remote  # noqa: E402
 from scripts.whoami import agent_accounts
 from scripts.worktree import worktree_links
-
-BERTH_KEY = "cargoBerthTarget"
+from scripts.worktree.worktree_records import FolderIdentity
 
 
 class RenameRefused(ValueError):
@@ -80,13 +79,10 @@ def production_lock() -> Generator[None]:
 
 
 def git(checkout: Path, *arguments: str) -> str:
-    changes_lock = arguments[:2] in (("worktree", "lock"), ("worktree", "unlock"))
-    writes_checkout = (changes_lock or arguments[:2] in (("worktree", "move"), ("worktree", "repair"))
-                       or arguments[:1] == ("switch",))
     command = ["git", "-C", str(checkout), *arguments]
     timeout = _move_timeout("rename_command_timeout_seconds")
-    if writes_checkout:
-        result = _write_git(checkout, command, timeout, changes_lock=changes_lock)
+    if arguments[:2] in (("worktree", "lock"), ("worktree", "unlock")):
+        result = _write_git(checkout, command, timeout)
     else:
         result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
     _check_move_deadline()
@@ -95,16 +91,12 @@ def git(checkout: Path, *arguments: str) -> str:
     return result.stdout.rstrip("\n")
 
 
-def _write_git(checkout: Path, command: list[str], timeout: float, *,
-               changes_lock: bool) -> subprocess.CompletedProcess[str]:
+def _write_git(checkout: Path, command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
     from scripts.lib import process_supervisor
 
-    stores = (git_files.locate(checkout).git_dir,) if changes_lock else ()
+    stores = (git_files.locate(checkout).git_dir,)
     with build_folders.child_publication_descriptors((), repository=checkout, git_changes=stores) as descriptors:
-        if changes_lock:
-            return process_supervisor.run(command, timeout=timeout, pass_fds=descriptors)
-        return subprocess.run(command, capture_output=True, text=True, check=False,
-                              timeout=timeout, pass_fds=descriptors)
+        return process_supervisor.run(command, timeout=timeout, pass_fds=descriptors)
 
 
 def checkout_folders(folder: Path) -> git_files.Checkout:
@@ -140,58 +132,6 @@ def branch_tip(checkout: Path, branch: str) -> str:
 def remote_tip(checkout: Path, branch: str) -> str:
     listed = git(checkout, "ls-remote", "--heads", "origin", f"refs/heads/{branch}")
     return listed.split("\t", 1)[0] if listed else ""
-
-
-def check_tip(checkout: Path, branch: str, tip: str) -> None:
-    current = branch_tip(checkout, branch)
-    if current and current != tip:
-        raise RenameRefused(f"branch {branch} moved during the rename")
-
-
-def push_branch(checkout: Path, old_branch: str, new_branch: str, tip: str,
-                retarget: tuple[str, str] = ("", "")) -> None:
-    """Create the new branch at the old tip, carry its cargo-berth target, and push it.
-
-    A production rename passes (old merge branch, new merge branch) as `retarget`, so a target
-    on the production's merge branch follows it; a target set to any other branch is kept.
-    """
-    check_tip(checkout, old_branch, tip)
-    local, remote = branch_tip(checkout, new_branch), remote_tip(checkout, new_branch)
-    if (local and local != tip) or (remote and remote != tip):
-        raise RenameRefused(f"branch {new_branch} moved during the rename")
-    if not local:
-        _ = git(checkout, "branch", new_branch, tip)
-    berth = subprocess.run(["git", "-C", str(checkout), "config", "--get", f"branch.{old_branch}.{BERTH_KEY}"],
-                           capture_output=True, text=True, check=False).stdout.strip()
-    if berth:
-        target = retarget[1] if retarget[0] and berth == retarget[0] else berth
-        _ = git(checkout, "config", f"branch.{new_branch}.{BERTH_KEY}", target)
-    _ = git(checkout, "push", "--set-upstream", "origin", f"{new_branch}:refs/heads/{new_branch}")
-
-
-def move_worktree(checkout: Path, old_branch: str, new_branch: str, old: Path, new: Path, tip: str) -> None:
-    check_tip(checkout, old_branch, tip)
-    destination = worktree_destination(old, new)
-    if isinstance(destination, ManagedWorktreeDestination):
-        if old != new:
-            folder = old if old.exists() else new
-            if build_folders.repo_word(folder) != destination.repo:
-                raise RenameRefused(f"{new}: the repository folder differs from the origin")
-            _ = move_managed_checkout(managed_move_api(), old, folder, destination)
-    elif old.exists():
-        with build_folders.hold_checkout_publication(old, new):
-            if exists(new):
-                raise RenameRefused(f"destination already exists: {new}")
-            _ = git(checkout, "worktree", "move", str(old), str(new))
-    with build_folders.hold_checkout_publication(new):
-        if not (new / ".git").is_file():
-            raise RenameRefused(f"unit worktree missing: {new}")
-        _ = git(checkout, "worktree", "repair", str(new))
-        current = checked_out_branch(new)
-        if current not in (old_branch, new_branch):
-            raise RenameRefused(f"{new} switched to {current}")
-        check_tip(checkout, old_branch, tip)
-        _ = git(new, "switch", new_branch)
 
 
 def _events(path: Path) -> list[dict[str, object]]:
@@ -818,14 +758,32 @@ def prepare_checkout_move(source: Path, checkout: Path, destination: Path,
         move_worktree = managed_move_api()
         return lambda: move_managed_checkout(move_worktree, source, checkout, layout)
 
-    return lambda: relocate_linked_checkout(checkout, destination)
+    identity = FolderIdentity.read(checkout)
+    return lambda: relocate_linked_checkout(checkout, destination, identity)
 
 
-def relocate_linked_checkout(checkout: Path, destination: Path) -> Path:
+def relocate_linked_checkout(checkout: Path, destination: Path, identity: FolderIdentity) -> Path:
+    """Move the checked folder only."""
+    from scripts.worktree import worktrees
+
     with build_folders.hold_checkout_publication(checkout, destination):
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        _ = git(checkout, "worktree", "move", "--force", "--force", str(checkout), str(destination))
+        try:
+            worktrees.relocate_linked_checkout(checkout, destination, identity,
+                                               timeout=_move_timeout("rename_command_timeout_seconds"))
+        except worktrees.Refused as error:
+            raise RenameRefused(str(error)) from error
     return destination
+
+
+def repair_interrupted_move(unit: staff.StaffId, source: Path, destination: Path) -> None:
+    """Repair Git after a stopped move, so that the rerun can read the checkout. The caller holds both names."""
+    from scripts.worktree import worktrees
+
+    try:
+        worktrees.repair_interrupted_move(source, destination, f"staff:{unit}",
+                                          timeout=_move_timeout("rename_command_timeout_seconds"))
+    except worktrees.Refused as error:
+        raise RenameRefused(str(error)) from error
 
 
 def require_move_destination(record: staff.StaffSnapshot, row: staff.StaffRow, destination: Path) -> None:
@@ -863,6 +821,15 @@ def _unlock_move(folder: Path, unit: staff.StaffId) -> bool:
         return False
     _ = git(folder, "worktree", "unlock", str(folder))
     return True
+
+
+def _unlock_ended_move(folder: Path, unit: staff.StaffId) -> None:
+    """Release the lock without hiding the error that ended the move. The next run accepts a lock that stays."""
+    try:
+        _ = _unlock_move(folder, unit)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"unit_move: anomaly: {folder}: the Git lock stays. Run the same move again to remove it: {error}",
+              file=sys.stderr)
 
 
 def move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBranch = KeepBranch.CURRENT) -> bool:
@@ -1124,10 +1091,13 @@ def _renames_unit_folder(source: Path, destination: Path) -> bool:
 
 def folder_publication_names(source: Path, destination: Path) -> tuple[build_folders.PublicationName, ...]:
     registrations: list[Path] = []
-    for path in (source, destination):
-        if path.is_dir():
-            with suppress(git_files.NotACheckout):
-                registrations.append(git_files.locate(path).git_dir)
+    if (moved := git_files.moved_checkout(source, destination)) is not None:
+        registrations.append(moved.registration)
+    else:
+        for path in (source, destination):
+            if path.is_dir():
+                with suppress(git_files.NotACheckout):
+                    registrations.append(git_files.locate(path).git_dir)
     names = (*build_folders.checkout_publication_names(source), *build_folders.checkout_publication_names(destination),
              *build_folders.path_change_names((source, destination)))
     stores = build_folders.path_change_names(registrations)
@@ -1144,6 +1114,10 @@ def _showrunner_move_source(row: staff.StaffRow) -> Path:
         raise RenameRefused(f"{row.name}: move-folder requires a live production document")
     if doc.machine != remote.local_machine():
         raise RenameRefused(f"{row.name}: run move-folder on {doc.machine}")
+    absent = next((folder for folder in reversed(doc.path.parents) if not folder.exists()), None)
+    if absent is not None:
+        # A stopped move took the checkout away. The highest absent folder is its former path.
+        return absent
     try:
         return session_staff.showrunner_folder(doc.path)
     except production_doc.Refusal as error:
@@ -1195,6 +1169,7 @@ def move_idle_folder(
                 raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
         source = pending.source if pending is not None else location.path.expanduser().absolute()
         old = source.resolve()
+        repair_interrupted_move(unit, old, destination)
         folder = rename_observation(record, row, pending)[0] if pending is not None else old if old.exists() else destination
         require_move_destination(record, row, destination)
         managed = worktree_destination(old, destination)
@@ -1402,6 +1377,22 @@ def showrunner_timer_folders(row: staff.StaffRow) -> Generator[Path]:
             yield config.parent
 
 
+def _report_interrupted_showrunner_move(row: staff.StaffRow) -> None:
+    """Give the commands for a session and timers that an earlier move could leave stopped."""
+    message = (f"unit_move: anomaly: {row.name}: an earlier move stopped before its end. "
+               + f"If the session is stopped, run agents restart --only {row.id}.")
+    disabled: list[str] = []
+    for folder in showrunner_timer_folders(row):
+        state = folder / "state"
+        fields = _timer_fields(state.read_text(encoding="utf-8")) if state.is_file() else {}
+        if fields.get("ENABLED") == "0" and fields.get("PAUSED") != "1":
+            disabled.append(folder.name)
+    if disabled:
+        message += " The move can have disabled these timers. To enable them, run " + "; ".join(
+            f"~/.claude/scripts/message/notifier.sh resume {name}" for name in disabled)
+    print(message, file=sys.stderr)
+
+
 def stop_showrunner_timer(folder: Path, locks: ExitStack) -> Generator[ShowrunnerTimerStop]:
     """Hold the notifier's lock until the session resumes."""
     _check_move_deadline()
@@ -1438,16 +1429,21 @@ class ShowrunnerFolderMove:
             raise RenameRefused(f"{row.name}: move-folder requires a live production document")
         if doc.machine != remote.local_machine():
             raise RenameRefused(f"{row.name}: run move-folder on {doc.machine}")
-        lines = doc.path.read_text(encoding="utf-8").splitlines()
+        interrupted = not exists(old) and exists(destination) and move_locked(row.id, destination)
+        if not interrupted and not exists(old):
+            raise RenameRefused(f"{doc.path}: absent, and {destination} holds no stopped move of {row.name}")
+        folder = destination if interrupted else old
+        document = CheckoutPathRewrite(old, folder).rebase(doc.path)
+        lines = document.read_text(encoding="utf-8").splitlines()
         if isinstance(production_doc.optional_field(lines, MERGE_CHECKOUT_FIELD), production_doc.FieldPresent):
             raise RenameRefused(f"{row.name}: move-folder cannot move an enrolled showrunner's main checkout")
-        if doc.path.resolve(strict=True) != doc.path:
-            raise RenameRefused(f"{doc.path}: use the production document's real path")
-        checkout = checkout_folders(old)
+        if document.resolve(strict=True) != document:
+            raise RenameRefused(f"{document}: use the production document's real path")
+        checkout = checkout_folders(folder)
         if checkout.git_dir == checkout.common_dir:
             raise RenameRefused(f"{row.name}: move-folder requires a linked showrunner checkout")
         paths = CheckoutPathRewrite(old, destination)
-        if paths.old != destination and exists(destination):
+        if folder != destination and exists(destination):
             raise RenameRefused(f"destination already exists: {destination}")
         return cls(doc, replace(doc, path=paths.rebase(doc.path)), paths)
 
@@ -1475,6 +1471,7 @@ class ShowrunnerMoveChanges:
     plan: ShowrunnerFolderMove
     row: staff.StaffRow
     git_dir: Path
+    identity: FolderIdentity
     transcripts: worktree_links.TranscriptMoves
     timer_states: list[ShowrunnerTimerStop] = field(default_factory=list)
     receipt: ShowrunnerAdmissionReceipt | NoShowrunnerAdmissionReceipt = NoShowrunnerAdmissionReceipt.ABSENT
@@ -1505,7 +1502,7 @@ class ShowrunnerMoveChanges:
         if not paths.old.exists():
             if checkout_folders(paths.new).git_dir != self.git_dir:
                 raise RenameRefused(f"{paths.new}: the Git worktree entry changed during rollback")
-            _ = relocate_linked_checkout(paths.new, paths.old)
+            _ = relocate_linked_checkout(paths.new, paths.old, self.identity)
             print(f"restored checkout {paths.old}")
         if checkout_folders(paths.old).git_dir != self.git_dir:
             raise RenameRefused(f"{paths.old}: the restored Git worktree entry differs")
@@ -1607,6 +1604,8 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         if pending is not None and (base_kind(row.kind) != "unit" or row.name != pending.name):
             raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
         location = row.worktree
+        if current_source is not None:
+            repair_interrupted_move(unit, current_source, destination)
         showrunner = None
         if base_kind(row.kind) == "showrunner":
             assert current_source is not None
@@ -1636,11 +1635,11 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         managed = worktree_destination(old, destination)
         if isinstance(managed, ManagedWorktreeDestination) and managed.unit != row.name:
             raise RenameRefused(f"{destination}: the unit folder must be {row.name}")
+        folder = old if old.exists() else destination
         if showrunner is not None:
-            expected = build_folders.worktree_path(build_folders.repo_word(old), row.name, "worktree").resolve()
+            expected = build_folders.worktree_path(build_folders.repo_word(folder), row.name, "worktree").resolve()
             if destination != expected:
                 raise RenameRefused(f"{row.name}: move-folder requires {expected}")
-        folder = old if old.exists() else destination
         runs = folder_move_runs(row, record)
         require_outside_run_paths(runs, old)
         if folder != old:
@@ -1662,7 +1661,9 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
             print(f"anomaly: folder is absent: {missing}", file=sys.stderr)
             return False
         current_branch = checked_out_branch(folder)
-        move_source = source != destination if isinstance(managed, ManagedWorktreeDestination) else folder != destination
+        # Only a managed unit move has a journal that a rerun must finish from the former path.
+        journaled = showrunner is None and isinstance(managed, ManagedWorktreeDestination)
+        move_source = (source if journaled else folder) != destination
         move_complete = not move_source and old == destination and (isinstance(branch, KeepBranch) or current_branch == branch)
         if isinstance(managed, ManagedWorktreeDestination) and not current_branch and not move_complete:
             raise RenameRefused(f"{folder}: the checkout has no branch (detached HEAD)")
@@ -1670,7 +1671,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         if not move_source:
             apply_move = NoCheckoutMove.STAYS
         elif showrunner is not None:
-            apply_move = partial(relocate_linked_checkout, folder, destination)
+            apply_move = partial(relocate_linked_checkout, folder, destination, FolderIdentity.read(folder))
         else:
             apply_move = prepare_checkout_move(source, folder, destination, managed)
         if move_complete:
@@ -1706,6 +1707,9 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
             print(f"{row.name}: folder move deferred while {', '.join(workers)} runs; rerun when idle")
             return False
         _report_stopped_members(members, live)
+        if showrunner is not None and not move_source:
+            # A failed report must not start the rollback below.
+            _report_interrupted_showrunner_move(row)
         if move_complete:
             if isinstance(branch, str):
                 _sync_and_push_moved_branch(folder, branch)
@@ -1770,7 +1774,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                         if member.id in expected - observed_live:
                             restart_notice(member, "restart is incomplete")
 
-        showrunner_changes = (ShowrunnerMoveChanges(showrunner, row, checkout_folders(folder).git_dir,
+        showrunner_changes = (ShowrunnerMoveChanges(showrunner, row, checkout_folders(folder).git_dir, FolderIdentity.read(folder),
                                                    worktree_links.transcript_moves(
                                                        old, destination, session=str(row.current_session)))
                               if showrunner is not None else None)
@@ -1856,7 +1860,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                         finally:
                             showrunner_changes.transcripts.restore()
                         if move_lock_created:
-                            _ = _unlock_move(old, unit)
+                            _unlock_ended_move(old, unit)
                         try:
                             resume_rows(staff.snapshot(), strict=True)
                             if row.id in live:
@@ -1872,7 +1876,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
             if showrunner_changes is not None:
                 if not showrunner_finished:
                     if move_lock_created:
-                        _ = _unlock_move(old, unit)
+                        _unlock_ended_move(old, unit)
                     try:
                         resume_rows(staff.snapshot(), strict=True)
                     finally:
@@ -1884,7 +1888,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                 current = record
                 try:
                     if folder == old and move_lock_created and folder.exists() and folder.resolve() == folder:
-                        _ = _unlock_move(folder, unit)
+                        _unlock_ended_move(folder, unit)
                     _check_move_deadline()
                     current = staff.snapshot()
                     _check_move_deadline()
@@ -1905,7 +1909,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                     if moved_source and folder == destination:
                         if pending is not None:
                             save_rename(unit, pending._replace(source=destination, destination=destination))
-                        _ = _unlock_move(folder, unit)
+                        _unlock_ended_move(folder, unit)
                 finally:
                     try:
                         resume_rows(current)

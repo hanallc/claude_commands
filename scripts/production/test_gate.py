@@ -754,8 +754,9 @@ class GateFolderGuardTests(unittest.TestCase):
             if dir_fd is not None and removes_files:
                 record_deletion()
 
-        def record_git(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-            result = git(repo, *arguments, check=check)
+        def record_git(repo: Path, *arguments: str, check: bool = True,
+                       timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+            result = git(repo, *arguments, check=check, timeout=timeout)
             if len(arguments) == 3 and arguments[:2] == ("worktree", "remove") and result.returncode == 0:
                 self.assertFalse(os.path.lexists(arguments[2]))
                 record_deletion()
