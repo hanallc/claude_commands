@@ -287,14 +287,12 @@ class FinishedFolderTests(unittest.TestCase):
     def test_a_sweep_that_starts_in_a_build_hold_prints_one_line_and_reads_no_folder(self) -> None:
         (checkout, folder), _ = self.repositories_for_removal()
         _ = self.start_build_hold()
-        # Another sweep runs, so a sweep that takes the lock before it reads the hold waits or prints another line.
-        _ = self.hold_sweep_lock()
         for arguments in ((), ("--repo", str(checkout))):
             with (self.subTest(arguments=arguments),
-                  mock.patch.object(time, "sleep", side_effect=AssertionError("the sweep waits for the lock")) as sleep,
+                  mock.patch.object(sweep, "take_unused_folder_lock") as take_lock,
                   mock.patch.object(sweep, "assess_unused_folders", wraps=sweep.assess_unused_folders) as assess):
                 self.assertEqual(self.run_unused_folders(*arguments), HOLD_LINE)
-                sleep.assert_not_called()
+                take_lock.assert_not_called()
                 assess.assert_not_called()
                 self.assertTrue(folder.is_dir())
 
