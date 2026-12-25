@@ -5997,20 +5997,22 @@ addEventListener('load',async()=>{
             _ = path.write_bytes(zlib.compress(json.dumps(row | {"version": 15}).encode()))
         the_list._decoded_projections.clear()  # pyright: ignore[reportPrivateUsage]
 
-        def versions() -> dict[str, str]:
+        def versions() -> dict[str, dict[str, str]]:
             root = self.root / "reviews"
             page = (list_page.render(root, include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
                     + list_page.render_closed_rows(root)).decode()
-            return {found[1]: found[2] for found in re.finditer(
-                r'data-key="[^"]+/(L\d+)"[^>]* data-list-prose-version="([^"]*)"', page)}
+            return {found[1]: {"card": found[2], "prose": found[3]} for found in re.finditer(
+                r'data-key="[^"]+/(L\d+)"[^>]* data-list-card-version="([^"]+)"[^>]* data-list-prose-version="([^"]*)"', page)}
 
         before = versions()
         _ = the_list.remove_tag(MORTY.id, named.id, tag, source="morty")
         _ = the_list.refresh_list_projections()
         after = versions()
         for item in (source, closed):
-            with self.subTest(item=item.id):
-                self.assertNotEqual(before[item.id], after[item.id])
+            # The page reads the detail again for a new card version, and it shows the detail for a new prose version.
+            for version in ("card", "prose"):
+                with self.subTest(item=item.id, version=version):
+                    self.assertNotEqual(before[item.id][version], after[item.id][version])
 
     def test_item_links_in_the_rows_add_no_store_read(self) -> None:
         target = self.add("The named item", number=62)
