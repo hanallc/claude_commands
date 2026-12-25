@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.showrunner_state import STATE_ROOT_ENV
-from scripts.list_copy import inside, list_copy, validation
+from scripts.list_copy import inside, list_copy, manifest, validation
 from scripts.list_copy.box import INSTALLED, REAL_CODE, SealedCopy
 from scripts.list_copy.inside import ScriptedRole
 from scripts.list_copy.proof import Item, Page
@@ -34,10 +34,10 @@ from scripts.list_copy.validation_result import (
     JoinedReport, Names, NotBuilt, OperationResult, PartResult, read_report, write_joined_report,
     write_report,
 )
-from scripts.list_copy.wait import Failed
+from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import list_records, list_settings, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
-from scripts.review_links import item_links
+from scripts.review_links import image_store, item_links, list_page, review_link, staff_names
 from scripts.review_links.browser_test_support import shared_firefox
 
 
@@ -265,9 +265,14 @@ class ResultTests(unittest.TestCase):
                     "words": f"items {number} and {number + 1}",
                     "wake": f"not-before:{number}:2030-01-01T13:00:00+00:00",
                     "at": later.isoformat(),
+                    # The labels come in the order of their hashes. Only the item number is different.
+                    "exchanges": {label * 64: {"item": f"L{item}", "number": str(item)}
+                                  for label, item in zip("ab", (number, number + 1) if won == "first" else (number + 1, number))},
                 })
                 self.assertEqual(actual, {"runs": "run-take run-take-lost", "event": "id:take", "error": "/list/.task.md.tmp",
-                                          "words": "items task and bug", "wake": "not-before:task:+3600s", "at": "take+1h"})
+                                          "words": "items task and bug", "wake": "not-before:task:+3600s", "at": "take+1h",
+                                          "exchanges": {"id:take.2": {"item": "bug", "number": "bug"},
+                                                        "id:take.3": {"item": "task", "number": "task"}}})
 
     def test_outbox_preserves_the_request_without_the_session_or_style_text(self) -> None:
         names = Names({}, {}, validation.START)
@@ -400,6 +405,13 @@ def save_item(number: int, title: str, owner: str) -> None:
     list_records.item_store(RUNNER.id).write(identity, fields, body)
 
 
+def add_outbox_line(root: Path, arguments: Sequence[str], answer: str) -> None:
+    """Add one send to the outbox of `temporary_run`."""
+    line: inside.OutboxLine = {"time": 0.0, "program": "send", "arguments": list(arguments), "text": "", "answer": answer}
+    with (root / "work/outbox.jsonl").open("a", encoding="utf-8") as stream:
+        _ = stream.write(json.dumps(line) + "\n")
+
+
 class WorkReadTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -450,8 +462,8 @@ class RunTests(unittest.TestCase):
                 '{"at": "2030-01-01T11:00:00+00:00"}', "2030-01-03T12:00:00+00:00", "run-take.2 run-take.1-second",
                 str(root / "work/files/plan.md")))
             self.assertEqual(values.arguments(Tool(OTHER.name, ("{item:task}", "Writing"))), ("L41", "Writing"))
-            self.assertEqual(values.press(Press("#L{number:task}", refusal="{item:task}", page="#show/{item:task}")),
-                             Press("#L41", refusal="L41", page="#show/L41"))
+            self.assertEqual(values.press(Press("#L{number:task}", page="#show/{item:task}")),
+                             Press("#L41", page="#show/L41"))
             for text in ("{item:other}", "{other:task}", "{run:take.9}", "{at:3h}", "{file:}", "{", '{"a": 1}'):
                 with self.subTest(text=text), self.assertRaises(Failed):
                     _ = values.text(text)
@@ -488,22 +500,28 @@ class RunTests(unittest.TestCase):
 
     def test_exactly_one_of_two_starts_does_the_work(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        started = "L41 is started run-take-second"
-        for first, second, failure in (("not taken: " + started, "L41 Working", ""),
-                                       ("", "L41 Working", ""),
-                                       ("L41 Working", "L41 Working", "2 starts did the work."),
-                                       ("not taken: Working", "unchanged: Working", "0 starts did the work.")):
+        started = "{item:task} is started {run}"
+        lost = "L41 is started run-take-second"
+        for first, second, reason, failure in (
+            ("not taken: " + lost, "L41 Working", "not taken: " + started, ""),
+            ("", "L41 Working", started, ""),
+            ("", "L41 Working", "not taken: " + started, "Expected refusal"),
+            ("not taken: L41 Working", "L41 Working", "not taken: " + started, "Expected refusal"),
+            ("L41 Working", "L41 Working", started, "2 starts did the work."),
+            ("not taken: Working", "unchanged: Working", started, "0 starts did the work."),
+        ):
             def tool(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
                 words = first if arguments[-1].endswith("-first") else second
                 if not words:
-                    raise RuntimeError(started)
+                    raise RuntimeError(f"the_list.py take ended with 1: stderr: {lost}")
                 return subprocess.CompletedProcess([role.row.name, str(program), *arguments], 0, stdout=words)
 
             folder = Path(tempfile.mkdtemp(dir=root))
-            with (self.subTest(first=first, second=second), temporary_run(folder) as run,
+            with (self.subTest(first=first, second=second, reason=reason), temporary_run(folder) as run,
                   patch.object(ScriptedRole, "tool", tool), patch.object(validation, "work_read", return_value={})):
+                run.items["task"] = Item(RUNNER.id, "L41")
                 run.names.items[41] = "task"
-                action = Together(Tool(OTHER.name, ("take", "--run", "{run}")))
+                action = Together(Refusal(OTHER.name, ("take", "--run", "{run}"), reason))
                 result = run.run(Operation("take", (), action), validation.START)
                 if failure:
                     self.assertIn(failure, str(result.failures))
@@ -519,7 +537,10 @@ class RunTests(unittest.TestCase):
 
         def tool(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
             del role, program
+            if arguments[0] == "quiet":
+                return subprocess.CompletedProcess(arguments, 0, stdout="saved")
             if arguments[0] == "send":
+                add_outbox_line(root, arguments, "FAILED: outbox of the sealed copy")
                 raise RuntimeError(outcome.read_text(encoding="utf-8"))
             before = record.read_text(encoding="utf-8") if record.is_file() else "no file"
             try:
@@ -543,7 +564,45 @@ class RunTests(unittest.TestCase):
                     self.assertFalse(outcome.exists())
                     self.assertEqual(record.read_text(encoding="utf-8") if record.exists() else "",
                                      "original" if name == "saved record" else "")
+            quiet = Tool(OTHER.name, ("quiet",))
+            for name, action in (("no send", FailedSend(quiet)), ("no write", BrokenWrite(quiet, str(record)))):
+                with self.subTest(name=name):
+                    result = run.run(Operation(name, (), action), validation.START)
+                    self.assertEqual(result.failures, ("action: The fault had no effect on the action.",))
             write_text_atomic(record, "after the fault")
+
+    def test_a_tool_that_does_nothing_needs_the_exact_expected_words(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        waits = "not taken: Queued nothing"
+        with temporary_run(root) as run, patch.object(validation, "work_read", return_value={}):
+            for output, reason, failed in ((waits, "", True), ("unchanged: ready", "", True), ("L41 Working", "", False),
+                                           (waits, waits, False), ("not taken: Working continue", waits, True)):
+                action = Refusal(OTHER.name, ("take",), reason) if reason else Tool(OTHER.name, ("take",))
+                done = subprocess.CompletedProcess[str]([], 0, stdout=output + "\n")
+                with self.subTest(output=output, reason=reason), patch.object(ScriptedRole, "tool", return_value=done):
+                    result = run.run(Operation("take", (), action), validation.START)
+                    self.assertEqual(bool(result.failures), failed, result.failures)
+                    self.assertEqual(result.refusal, reason if not failed else "")
+
+    def test_a_change_between_two_operations_is_a_failure_of_the_next_one(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        done = subprocess.CompletedProcess[str]([], 0, stdout="ok")
+        with (temporary_run(root) as run, patch.object(ScriptedRole, "tool", return_value=done),
+              patch.object(validation, "work_read", return_value={})):
+            list_records.item_store(RUNNER.id).folder().mkdir(parents=True)
+            save_item(41, "Original", OTHER.id)
+            run.names.items[41] = "task"
+            # These lines are older than the first operation.
+            add_outbox_line(root, ("--to", "nate"), "SENT")
+            first, second, third = (Operation(name, (), Tool(OTHER.name, ("read",))) for name in ("first", "second", "third"))
+            self.assertEqual(run.run(first, validation.START).failures, ())
+            save_item(41, "Late title", OTHER.id)
+            add_outbox_line(root, ("--to", "nate"), "SENT")
+            late = run.run(second, validation.START)
+            self.assertEqual(late.failures, ("Before this operation: task changed: title.",
+                                             "Before this operation: send --to nate"))
+            self.assertEqual((late.records, late.outbox), ({}, []))
+            self.assertEqual(run.run(third, validation.START).failures, ())
 
     def test_a_failed_notice_goes_out_before_the_operation_ends(self) -> None:
         fixture = test_the_list.TheListTests()
@@ -552,21 +611,129 @@ class RunTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         pending = list_records.PageFeedback("start", "Start the item.", action="follower-start")
         sent = replace(pending, state="sent")
-        done = subprocess.CompletedProcess[str]([], 0, stdout="ok")
-        for name, saved, expected in (("server repeats", [pending, pending, sent], {"notices": "sent"}),
-                                      ("no notice", [sent], {}),
-                                      ("only a start of the server repeats", [replace(pending, action="owner-assignment")], {})):
-            with (self.subTest(name=name), temporary_run(Path(tempfile.mkdtemp(dir=root))) as run,
+        folder = root
+
+        def fail_send(*arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+            del program
+            add_outbox_line(folder, arguments, "FAILED: outbox of the sealed copy")
+            return subprocess.CompletedProcess(arguments, 0, stdout="ok")
+
+        late = "The page server did not send the saved notice again."
+        for name, saved, failures in (("server repeats", [pending, pending, sent], ()),
+                                      ("no notice", [sent], ()),
+                                      ("only a start of the server repeats", [replace(pending, action="owner-assignment")], ()),
+                                      ("server stays silent", [pending], (f"action: {late}",))):
+            folder = Path(tempfile.mkdtemp(dir=root))
+            with (self.subTest(name=name), temporary_run(folder) as run,
                   patch.object(staff, "list_keeper_id", return_value=test_the_list.MORTY.id),
-                  patch.object(ScriptedRole, "tool", return_value=done),
+                  patch.object(ScriptedRole, "tool", side_effect=fail_send),
+                  patch.object(validation, "wait_for", side_effect=Failed(late) if failures else wait_for),
                   patch.object(validation, "work_read", return_value={})):
                 item = fixture.add("Task", changes={"item_type": list_records.ItemType.TASK})
                 run.items["task"] = Item(test_the_list.MORTY.id, item.id)
                 run.names.items[item.number] = "task"
                 with patch.object(the_list, "feedback_requests", side_effect=[{"start": notice} for notice in saved]):
                     result = run.run(Operation("fire", ("task",), FailedSend(Tool(OTHER.name, ("fire",)))), validation.START)
-                self.assertEqual(result.failures, ())
-                self.assertEqual(cast(dict[str, object], result.pages).get("action", {}), expected)
+                self.assertEqual(result.failures, failures)
+                self.assertEqual(cast(dict[str, object], result.pages).get("action", {}), {})
+
+    def test_a_late_page_message_goes_out_before_the_operation_ends(self) -> None:
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pending = list_records.PageFeedback("press", "Make it blue.", action="action-words")
+        picture, attempt = "0123456789ab", "answer"
+        command = "change_page.py answer-question --item L41 --question Q1 --text 'Write the answer.'"
+        applied = {"immediate": "applied", "later": "applied"}
+        not_sent = "action: The page server did not send its message."
+        for action, sends, failure in (
+            (Press("button"), 1, not_sent),
+            (MoveUp(OTHER.name), 1, not_sent),
+            (Press("button", page="/console/images.html"), 2, not_sent),
+            (FileQuestion(OTHER.name, "Which color?"), 1, "action: Studio sent no reply command for the Question."),
+        ):
+            for late in (True, False):
+                folder = Path(tempfile.mkdtemp(dir=root))
+                review = folder / "review"
+                notices: dict[str, list_records.PageFeedback] = {}
+
+                def answer(confirmed: Sequence[str]) -> None:
+                    """Save the picture answer. It goes to the owner and to the producer."""
+                    pictures = image_store.images_root(review)
+                    pictures.mkdir(parents=True, exist_ok=True)
+                    image_store.write_answers(pictures, {
+                        "id": picture, "owner": OTHER.id, "registered_at": "2030-01-01T12:00:00+00:00",
+                        "attempts": {attempt: {"message": "Make it blue.", "answered": [], "confirmed": list(confirmed),
+                                               "recipients": [OTHER.id, RUNNER.id]}}})
+
+                def saved_notices(_item: list_records.ListItem) -> dict[str, list_records.PageFeedback]:
+                    return dict(notices)
+
+                def page_action(*_arguments: object) -> dict[str, object]:
+                    """Reply before the message goes out, as the page server does."""
+                    if isinstance(action, Press) and action.page:
+                        answer([])
+                    elif not isinstance(action, FileQuestion):
+                        notices["press"] = pending
+                    return dict(applied)
+
+                def send(_seconds: float) -> None:
+                    """Send one message each time that the driver waits."""
+                    add_outbox_line(folder, ("--to", OTHER.id, command), "SENT")
+                    if notices:
+                        notices["press"] = replace(pending, state="sent")
+                    if isinstance(action, Press) and action.page:
+                        answer([OTHER.id, RUNNER.id][:len(validation.read_outbox(0, validation.outbox_end()))])
+
+                with (self.subTest(action=action, late=late), temporary_run(folder) as run,
+                      patch.object(staff, "list_keeper_id", return_value=test_the_list.MORTY.id),
+                      patch.object(review_link, "review_root", return_value=review),
+                      patch.object(the_list, "feedback_requests", side_effect=saved_notices),
+                      patch.object(time, "sleep", send),
+                      patch.object(manifest, "wait_seconds", return_value=60 if late else 0),
+                      patch.object(validation, "work_read", return_value={})):
+                    item = fixture.add("Task", changes={"item_type": list_records.ItemType.TASK})
+                    run.items["task"] = Item(test_the_list.MORTY.id, item.id)
+                    run.names.items[item.number] = "task"
+                    run.pages = Mock(spec=validation.Pages, press=page_action, move_up=page_action,
+                                     file_question=page_action, read=Mock(return_value={}))
+                    items = () if isinstance(action, FileQuestion) else ("task",)
+                    result = run.run(Operation("press", items, action), validation.START)
+                    self.assertEqual(result.failures, () if late else (failure,))
+                    self.assertEqual(len(cast(list[object], result.outbox)), sends if late else 0)
+
+    def test_an_item_page_is_current_when_its_last_log_entry_has_no_row(self) -> None:
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        keeper = test_the_list.MORTY.id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        saved = fixture.add("Working", changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.WORKING})
+        item = Item(keeper, saved.id)
+        log = list_page.item_log(list_page.ListRecord(keeper, saved), validation.START, staff_names.read(), frozenset())
+        document = Path(self.enterContext(tempfile.TemporaryDirectory())) / "item.html"
+        _ = document.write_text(f'<!doctype html><section data-list-item data-key="{item.key}" data-list-card-version="first">'
+                                + f'<div data-list-item-content>{log.markup}</div></section>', encoding="utf-8")
+        address = document.as_uri()
+        browser = shared_firefox()
+        with browser.page(address, 1024, 768):
+            browser.wait_for_load(address)
+            page = Page(browser, Mock(spec=inside.PageServer))
+            pages = validation.Pages(page.server)
+            pages.tab_page = page
+            with patch.object(pages, "navigate"), patch.object(manifest, "wait_seconds", return_value=0):
+                _ = pages.open_item(item)
+                step = list_records.StepStarted("test", saved.working_count, "checkpoint", "director",
+                                                list_records.WorkStep.TESTING, validation.START)
+                changed = the_list.record_step(keeper, saved.id, step, source="checkpoint")
+                self.assertEqual(changed.log[-1].what, step)
+                with self.assertRaisesRegex(Failed, "saved item revision"):
+                    _ = pages.open_item(item)
+                _ = page.script("document.querySelector('[data-list-item]').dataset.listCardVersion = 'second';")
+                _ = pages.open_item(item)
+                # The record did not change, so the same card is current.
+                _ = pages.open_item(item)
 
     def test_a_late_step_names_an_old_working_count(self) -> None:
         fixture = test_the_list.TheListTests()
@@ -604,7 +771,7 @@ class RunTests(unittest.TestCase):
                 return subprocess.CompletedProcess(arguments, 0, stdout=f"unchanged {plan.read_text(encoding='utf-8')}")
 
             with patch.object(ScriptedRole, "tool", tool):
-                result = run.run(Operation("save", (), Tool(OTHER.name, ("save",)), files=(
+                result = run.run(Operation("save", (), Refusal(OTHER.name, ("save",), "unchanged {run}"), files=(
                     WriteFile(str(picture), b"{{\x00}}"), WriteFile(str(plan), "{run}"))), validation.START)
         self.assertIn("No operation replaced", str(again.failures))
         self.assertEqual((picture.read_bytes(), result.refusal), (b"{{\x00}}", "unchanged run-save"))
@@ -672,7 +839,8 @@ class RunTests(unittest.TestCase):
         with browser.page(address, 1024, 768), temporary_run(root) as run:
             # Firefox opens the page after the call returns. The elements exist when its load ends.
             browser.wait_for_load(address)
-            server = Mock(spec=inside.PageServer)
+            server = Mock(spec=inside.PageServer, log=root / "server.log")
+            _ = (root / "server.log").write_text("", encoding="utf-8")
             page = Page(browser, server)
 
             def notice(words: str) -> None:
@@ -714,6 +882,12 @@ class RunTests(unittest.TestCase):
                         action = cast(dict[str, dict[str, str]], result.pages)["action"]
                         self.assertEqual((action["immediate"], action["later"]), ("waits", later))
                         self.assertTrue(result.failures)
+
+                        notice(pending)
+                        broken = replace(operation, action=BrokenWrite(Press("button"), str(root / "obstacle")))
+                        with patch.object(page, "wait", side_effect=finish_delivery), patch.object(validation, "wait_for"):
+                            result = run.run(broken, validation.START)
+                        self.assertEqual(bool(result.failures), later != "applied", result.failures)
 
     def test_report_counts_a_missing_row_once_and_keeps_only_the_expected_refusal_as_a_result(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

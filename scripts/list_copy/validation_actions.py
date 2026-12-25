@@ -28,7 +28,7 @@ class Tool:
 
 @dataclass(frozen=True)
 class Refusal(Tool):
-    """The tool must refuse with exactly this error text."""
+    """The tool must refuse with exactly this text: the error text, or the words that it prints when it ends with 0."""
     reason: str
 
 
@@ -61,7 +61,7 @@ class Type:
 
 @dataclass(frozen=True)
 class Press:
-    """Do the page steps, then press the last control. `refusal` holds the exact page words of a refusal.
+    """Do the page steps, then press the last control.
 
     `page` is the page that holds the control: an address that starts with "/", or a fragment of Studio.
     The selectors then count from the document.
@@ -69,25 +69,27 @@ class Press:
     """
     selector: str
     before: tuple[Click | Type, ...] = ()
-    refusal: str = ""
     page: str = ""
 
 
 @dataclass(frozen=True)
 class Together:
-    """Start the same tool two times at one time. Exactly one start does the work."""
-    tool: Tool
+    """Start the same tool two times at one time. Exactly one start does the work. The other start gives the refusal.
+
+    The word `{run}` is a different run ID in each start. In the reason it is the run that won.
+    """
+    tool: Refusal
 
 
 @dataclass(frozen=True)
 class FailedSend:
-    """Run the action while each send fails. Then let the sends succeed again."""
-    action: Tool | Press
+    """Run the tool while each send fails. Then let the sends succeed again. The tool must try to send."""
+    action: Tool
 
 
 @dataclass(frozen=True)
 class BrokenWrite:
-    """Run the action while the file at `path` cannot be written. A file that exists stays readable.
+    """Run the action while the file at `path` cannot be written. The action must fail. A file that exists stays readable.
 
     The obstacle goes away after the action. A press then waits for the result of the page action.
     """
@@ -188,3 +190,11 @@ def close(row: str, item: str) -> Operation:
 
 def press(button: str, item: str, value: str) -> Operation:
     return Operation(f"buttons.{button}", (item,), Press(f'button[name="action"][value="{value}"]'))
+
+
+def turn_into(row: str, item: str, target: ItemType) -> Operation:
+    """Open the menu of the item and press the type. A Task asks for one more choice."""
+    menu = Click("[data-work-item-toggle]")
+    before = (menu, Click("[data-task-choice]")) if target is ItemType.TASK else (menu,)
+    return Operation(row, (item,), Press(
+        f'button[name="action"][value="turn-into"][data-target="{target.value}"]', before=before))

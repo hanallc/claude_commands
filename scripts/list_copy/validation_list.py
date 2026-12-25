@@ -77,4 +77,3 @@ BASE = Part("base", (FIRST, SECOND), (
 
 # The report has this order of parts: base, work, plans, flow.
 PARTS = (BASE, work.PART, plans.PART, flow.PART)
-OPERATIONS = tuple(operation for part in PARTS for operation in part.operations)

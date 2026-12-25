@@ -3,8 +3,8 @@ from datetime import timedelta
 
 from scripts.lib import conf
 from scripts.list_copy.validation_actions import (
-    KEEPER, PRODUCER, AnswerQuestion, Click, FileQuestion, OldStep, Operation, Part, Press, RestartPages, RestoreFile, Tool, Type,
-    WriteFile, add, close, deliver, press, start, update,
+    KEEPER, PRODUCER, AnswerQuestion, FileQuestion, OldStep, Operation, Part, Press, Refusal, RestartPages,
+    RestoreFile, Tool, Type, WriteFile, add, close, deliver, press, start, turn_into, update,
 )
 from scripts.production.list_records import FoundWorkAnswer, ItemType, WorkStep
 
@@ -16,7 +16,6 @@ REPORT = "~/.claude/docs/as-built/list-copy.md"
 PLAN_FILE = "{file:flow-plan}"
 WORKFLOW_FILE = str(conf.directory() / "workflow.conf")
 WORK_ON_NOW = 'button[name="action"][value="work-on-now"]'
-MENU = Click("[data-work-item-toggle]")
 
 
 def step(row: str, item: str, owner: str, name: WorkStep, tool: str, event: str = "{run}",
@@ -44,12 +43,6 @@ def answered_question(row: str, item: str) -> tuple[Operation, ...]:
         Operation(f"{row}_file", (item,), FileQuestion(PRODUCER, f"Which color does {item} use?")),
         Operation(f"{row}_answer", (item,), AnswerQuestion(PRODUCER, ("answer-question", "--text", "It uses blue."))),
     )
-
-
-def turn_into(row: str, item: str, target: ItemType) -> Operation:
-    before = (MENU, Click("[data-task-choice]")) if target is ItemType.TASK else (MENU,)
-    return Operation(row, (item,), Press(
-        f'button[name="action"][value="turn-into"][data-target="{target.value}"]', before=before))
 
 
 PART = Part("flow", (EAST, WEST), (
@@ -119,8 +112,9 @@ PART = Part("flow", (EAST, WEST), (
     add("rules.4.add", ItemType.BUG, WEST, item="flow.next"),
     Operation("rules.4.queue", ("flow.next",), Tool(WEST, ("queue", "flow.next"))),
     add("rules.4.follow", ItemType.TASK, WEST, "--blocked-by", "flow.top:Delivered", item="flow.after"),
-    # The tool ends with 0 and prints "not taken". The item stays Queued.
-    Operation("rules.4.second", ("flow.next", "flow.top"), Tool(WEST, ("take", "flow.next"))),
+    # The tool ends with 0. The item stays Queued.
+    Operation("rules.4.second", ("flow.next", "flow.top"),
+              Refusal(WEST, ("take", "flow.next"), "not taken: Queued nothing")),
     Operation("rules.4", ("flow.top", "flow.next"), Tool(WEST, ("take", "flow.top"))),
     deliver("rules.4.task", "flow.top"),
 

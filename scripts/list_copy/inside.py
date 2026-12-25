@@ -90,6 +90,13 @@ class ToolStart:
     refusal: str
 
 
+def start_tool(role: ScriptedRole, arguments: Sequence[str], *, program: Path) -> ToolStart:
+    try:
+        return ToolStart(role.tool(*arguments, program=program).stdout.strip(), "")
+    except RuntimeError as error:
+        return ToolStart("", str(error))
+
+
 def start_together(role: ScriptedRole, starts: Sequence[Sequence[str]], *, program: Path = LIST_TOOL
                    ) -> tuple[ToolStart, ...]:
     """Start each command at one time and wait for all of them."""
@@ -97,10 +104,7 @@ def start_together(role: ScriptedRole, starts: Sequence[Sequence[str]], *, progr
 
     def run(arguments: Sequence[str]) -> ToolStart:
         _ = ready.wait()
-        try:
-            return ToolStart(role.tool(*arguments, program=program).stdout.strip(), "")
-        except RuntimeError as error:
-            return ToolStart("", str(error))
+        return start_tool(role, arguments, program=program)
 
     with ThreadPoolExecutor(len(starts)) as workers:
         return tuple(workers.map(run, starts))
