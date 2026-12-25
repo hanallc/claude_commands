@@ -12751,41 +12751,44 @@ def feedback_recipient(item: ListItem) -> staff.StaffId:
 
 def _is_page_change(change: ItemChange) -> bool:
     """Tell if nate made the change on the page. A title or description save keeps the source `nate`."""
-    return is_page_source(change.source) or (change.source == "nate" and isinstance(change.what, FieldChange)
-                                             and change.what.fields.keys() <= {"title", "description"})
+    return (is_page_source(change.source) or change.source == CHANGE_VERDICT_SOURCE
+            or change.source == "nate" and isinstance(change.what, FieldChange)
+            and change.what.fields.keys() <= {"title", "description"})
 
 
-def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem,
+def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem | None,
                            prepare_reply_read: Callable[[ListItem], PreparedReplyRead] | None = None) -> ListItem | None:
     """Mark the answers and changes that the page showed as read after an action of nate.
 
-    `shown` is the item as the page showed it. The question state does not move.
-    An answer or change that the page did not show keeps the item unread.
+    `shown` is the item as the page showed it, or None when the item changed after that. The question state does not move.
+    An answer that the page did not show stays unread. A different change that it did not show stays unread too,
+    but it does not keep the shown answers unread.
     `prepare_reply_read` gives the receipts of the linked Changes. They are saved with the List write lock held.
     """
     def unread(item: ListItem) -> bool:
         return isinstance(item.unread_at, datetime) or bool(unread_reply_times(item)) or ItemMark.NEW_ANSWER in item.marks
 
-    if prepare_reply_read is None and not unread(list_records.load(keeper, identity)):
+    if prepare_reply_read is None and (shown is None or not unread(list_records.load(keeper, identity))):
         return None
-    seen = max((change.time for change in shown.log), default=NoTimestamp.UNSET)
+    seen = max((change.time for change in shown.log), default=NoTimestamp.UNSET) if shown is not None else NoTimestamp.UNSET
     cutoff: Timestamp = NoTimestamp.UNSET
 
     def edit(item: ListItem, _moment: datetime) -> ListItem:
         nonlocal cutoff
+        later = True
         if prepare_reply_read is not None:
             prepared = prepare_reply_read(item)
             prepared.save_changes()
-            edited = prepared.with_receipts(item)
-            if edited != item:
-                # The receipts are in the item. This write reads only the replies that the page showed.
+            item = prepared.with_receipts(item)
+            later = prepared.later
+            if prepared.shown:
+                # This write reads only the replies that the page showed.
                 cutoff = prepared.cutoff
-                item = edited
         if not unread(item):
             return item
-        if set(unread_reply_times(item)) - set(unread_reply_times(shown)) or any(
+        if shown is None or set(unread_reply_times(item)) - set(unread_reply_times(shown)) or any(
                 change not in shown.log and not _is_page_change(change) for change in unread_changes(item)):
-            return item
+            return item if later else with_marks(item, item.marks - {ItemMark.NEW_ANSWER})
         cutoff = seen
         return with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
 

@@ -5160,7 +5160,7 @@ async function saveReviewAction(data,{
    else await failed(error.message);
   }
  }finally{
-  await finished(conflict);
+  await finished(conflict,result);
  }
 }
 '''
@@ -5378,13 +5378,15 @@ function bindCard(row,zone,settings){
   let saved=false;
   const hold=holdCard(row,undefined,{undoPressed(){
    if(!boxFrame) return;
+   answer?.undo();
    boxFrame.dispatchEvent(new Event('review-card-undo'));
-   return hideForSend;
+   return ()=>{answer?.repeat();hideForSend();};
   }});
   const hideForSend=()=>{
    if(boxFrame) boxFrame.dispatchEvent(new Event('review-card-sending'));
    else hold.hide();
   };
+  const answer=boxFrame?.startAnswerRead?.(data);
   const finishSave=(message='')=>{
    if(reviewDraftWords(key)){
     hold.restore();
@@ -5406,8 +5408,15 @@ function bindCard(row,zone,settings){
    saveOnly:new URLSearchParams(location.search).get('view')==='studio-question',
    receiver:sendActionReceiver(form,data,button),button,
    sending:stored=>{if(stored) hideForSend();},
-   confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
-   kept:result=>{if(result.words_saved) finishSave();},
+   confirmedSave:result=>{
+    // The Studio can remove this window at the end of the save.
+    answer?.finish(result,true);
+    confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form);
+   },
+   kept:result=>{
+    answer?.finish(result,result.words_saved===true);
+    if(result.words_saved) finishSave();
+   },
    saved:result=>{
     if(result.studio_url && !frame){saved=true;hold.restore();return;}
     finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : '');
@@ -5423,7 +5432,10 @@ function bindCard(row,zone,settings){
    },
    displayFailed:()=>finishSave('Saved; the item could not refresh.'),
    recover,
-   finished:()=>{if(!saved) busy(false);}
+   finished:(_conflict,result)=>{
+    answer?.finish(result,false);
+    if(!saved) busy(false);
+   }
   });
  };
  bindReviewForm(form,{zone:()=>zone,settings:()=>settings,send});
