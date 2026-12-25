@@ -94,7 +94,8 @@ class Form(Enum):
     MAIN = ("<repo>", "main")
     # A per-repository build folder (forms.build.<machine>=per-repository). It stays whole; only its parts go.
     FIXED = ("<repo>", "<fixed>")
-    # The output of a checkout with no output link that is no task clone. It goes whole or stays whole; check_part refuses it.
+    # The output of a checkout with no output link that is no task clone. It goes whole or stays whole.
+    # check_part refuses it.
     VERIFY = ("<repo>", VERIFY_UNIT, f"{VERIFY_PREFIX}<hash>")
 
     @property
