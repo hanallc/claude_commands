@@ -462,9 +462,9 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
 
    For retained work after two completed failed fixes, record the failure, approaches tried, cause diagnosis and next distinguishing test before another approach. Interrupted workers and account moves remain continuations, not completed rejected patches. (the user, 2026-10-28)
 
-   At each fix limit, try something different. When a phase reaches repair round 4 with a finding still open, or a kept finding has failed two fixes, the director writes a short note: the finding, the tries so far and why each failed. It runs `/astra_review` on the note. Astra's approach goes into the next try, or into the follow-up Work Order when the finding moves out (the user, 2026-10-28).
+   At each fix limit, try something different. When a phase reaches repair round 4 with a finding still open, or a kept finding has failed two fixes, the director writes a short note: the finding, the tries so far and why each failed. It runs `/reviewer` on the note. The reviewer's approach goes into the next try, or into the follow-up Work Order when the finding moves out (the user, 2026-10-28).
 
-   Use `findings.py route` to move a finding out of the batch and `dispatch --keep F003=<regression|broken|gate|ruling>:<evidence>` for each kept finding from repair round 4. Record Astra's result with `findings.py astra`; it is due at round 4 or two failed fixes, again at each new fix-attempt count. Record `--unavailable` if Astra reports busy or unavailable (the user, 2026-10-28).
+   Use `findings.py route` to move a finding out of the batch and `dispatch --keep F003=<regression|broken|gate|ruling>:<evidence>` for each kept finding from repair round 4. Record the reviewer's result with `findings.py astra`; it is due at round 4 or two failed fixes, again at each new fix-attempt count. Record `--unavailable` if the reviewer reports busy or unavailable (the user, 2026-10-28).
 
    - **One batch per check** (2026-10-01, measured: late repair rounds came
      mostly from one visual defect found live after each fix). Every live
@@ -476,7 +476,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
      is still open after two fixes, send no third worker pass with the same
      approach. First find why the fixes did not hold, write it in the List
      item, then dispatch once with an approach that addresses that
-     cause. Apply the Astra step above before that next approach (the user, 2026-10-28).
+     cause. Apply the review step above before that next approach (the user, 2026-10-28).
 
    Before the hard landing, everything else is fixed before the checkpoint. This is packaging under
    `<DecisionEconomy/>`, so it never goes to the user as a question. State it

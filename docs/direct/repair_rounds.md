@@ -16,7 +16,7 @@ launcher's own `landed` and `abandon` reach that phase's ledger.
 | `status` | read the ledger for closure review |
 | `gate` | get `converged` or `dispatch`, plus batch and any advisory |
 | `dispatch --covers F001,F002,... --accepted-checks "<checks or none: reason>" [--keep F001=<regression\|broken\|gate\|ruling>:<evidence>]` | record the complete kept batch; repeat `--keep` per id from repair round 4 (the user, 2026-10-28) |
-| `route --id F003 --reason <spec-gap\|outside-kept> --owner <unit> --work-order "<plan path> — Phase <N> — <title>" --due "<checkpoint>" [--evidence <why>]` | leave work open in an owned follow-up; refuses in-flight, pending or accepted findings and a missing due Astra record (the user, 2026-10-28) |
+| `route --id F003 --reason <spec-gap\|outside-kept> --owner <unit> --work-order "<plan path> — Phase <N> — <title>" --due "<checkpoint>" [--evidence <why>]` | leave work open in an owned follow-up; refuses in-flight, pending or accepted findings and a missing due review record (the user, 2026-10-28) |
 | `close-route --from <run id>:<phase instance id>:<finding id> --evidence "<commit, test result, review>"` | the receiving director records closure at its checkpoint (the user, 2026-10-28) |
 | `astra --id F003 --note <path> --approach "<one line>"` or `--unavailable "<reason>"` | record the approach or busy/unavailable result at the current fix-attempt count; note must exist (the user, 2026-10-28) |
 | `exposure --proposal <P1\|P2> --basis "<text>" [--decision "<text>"]` | record trial exposure before the decision (the user, 2026-10-28) |
@@ -127,7 +127,7 @@ or rule or acceptance criteria (the user, 2026-10-28).
 5. Open every confirmed remaining issue that has no ledger id yet, then obey
    `findings.py gate`. Use its `repair_round` for the round-4 routing and kept
    evidence checks; use `round` for the ledger batch. For each `astra_review_due`
-   id, run and record the Astra step in <FixDispatch/> before dispatch or routing.
+   id, run and record the review step in <FixDispatch/> before dispatch or routing.
    The gate records P3 exposure when a round-4-or-later decision has a gating
    open finding with a previous repair (the user, 2026-10-28):
    - `converged`: retain nits for retrospective; continue to smoke, then
@@ -212,13 +212,13 @@ Use `history.py rounds` for repair counts. Relaunches of one ledger batch count 
 
 For retained work after two completed failed fixes, record the failure, approaches tried, cause diagnosis and next distinguishing test before another approach. Interrupted workers and account moves remain continuations, not completed rejected patches. (the user, 2026-10-28)
 
-At each fix limit, try something different. When a phase reaches repair round 4 with a finding still open, or a kept finding has failed two fixes, the director writes a short note: the finding, the tries so far and why each failed. It runs `/astra_review` on the note. Astra's approach goes into the next try, or into the follow-up Work Order when the finding moves out (the user, 2026-10-28).
+At each fix limit, try something different. When a phase reaches repair round 4 with a finding still open, or a kept finding has failed two fixes, the director writes a short note: the finding, the tries so far and why each failed. It runs `/reviewer` on the note. The reviewer's approach goes into the next try, or into the follow-up Work Order when the finding moves out (the user, 2026-10-28).
 
 Before forming the batch, use the gate's `repair_round`, which counts
 `history.py rounds` repair groups, for the round-4 checks; keep `round` for
 `${FIX_ROUND}` and ledger dispatches. P2 is a 30-exposed-phase trial from
 round 4; P3 is a 30-phase trial. For every `astra_review_due` id, write the note
-and run `/astra_review --run-directory "${SESSION_DIR}" --phase <id> <note>`.
+and run `~/.claude/scripts/direct/assign.sh --role reviewer --document <note> --session-dir "${SESSION_DIR}" --phase <id>`.
 Record `findings.py astra --id <id> --note <note> --approach "<one line>"`,
 or `--unavailable "<reason>"` when the review reports busy or unavailable.
 Put its approach into the next prompt or receiving Work Order. A new failed
@@ -228,7 +228,7 @@ Route each outgoing id with `findings.py route`, naming its owner, receiving
 Work Order and due checkpoint, before dispatch. Routing is allowed in any
 round, including item 7's landing rule. From repair round 4, give one
 `--keep F003=<regression|broken|gate|ruling>:<evidence>` per covered id.
-The tools refuse a missing due Astra record, kept evidence or accepted checks.
+The tools refuse a missing due review record, kept evidence or accepted checks.
 Every gating open id still belongs in `--covers`; a routed id leaves that
 batch but stays unresolved until its receiving checkpoint records `close-route`
 (the user, 2026-10-28).

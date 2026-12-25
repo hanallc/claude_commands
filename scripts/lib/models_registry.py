@@ -1017,7 +1017,7 @@ def resolve_profile_owner(role: str, selector: str,
             raise ValueError(f"worker {owner.id} has no known pass")
         actual_task = _WORKER_TASKS.get(owner.role.value, "")
         if not actual_task or (task and task != actual_task):
-            raise ValueError(f"worker {owner.id} does not own pass {task or owner.role.value}")
+            raise ValueError(f"worker {owner.id} does not own pass {task or owner.role.shown}")
         task = actual_task
     elif kind != "unit" and not unique_name:
         raise ValueError(f"{kind} name {owner.name!r} has multiple owners")

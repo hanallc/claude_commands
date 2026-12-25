@@ -62,12 +62,15 @@ class AssignmentFormsTests(AssignLauncherFixture):
 
 
 
-    def test_managed_astra_review_requires_a_name_a_review_role_and_a_run(self) -> None:
-        required = ["--role", "review", "--operation", "astra-review", "--new-worker", "astra-reviewer",
-                    "--session-dir", str(self.session_dir), "--prompt", str(self.prompt)]
+    def test_behavior_review_requires_its_pane_name_role_and_reply_file(self) -> None:
+        required = ["--role", "review", "--operation", "astra-review", "--target", "consultation-pane",
+                    "--new-worker", "behavior-reviewer", "--prompt", str(self.prompt),
+                    "--reply-file", str(self.session_dir / "review.md")]
+        together = "--target consultation-pane and --operation astra-review are valid only together"
         for option, reason in (("--new-worker", "astra-review requires --new-worker"),
                                ("--role", "astra-review requires --role review"),
-                               ("--session-dir", "astra-review requires --session-dir")):
+                               ("--reply-file", "astra-review requires --reply-file"),
+                               ("--target", together), ("--operation", together)):
             with self.subTest(option=option):
                 arguments = required.copy()
                 index = arguments.index(option)

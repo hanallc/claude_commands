@@ -92,7 +92,7 @@ Run them from `${WORKING_DIR}` with the normal phase ID and paths.
 
    Use `dispatch` only for the gate's repair batch.
    This command records the batch without launching a worker.
-   Keep its existing routing, Astra, and accepted-check requirements.
+   Keep its existing routing, review, and accepted-check requirements.
    Give the batch to a subagent for repair, then record `findings.py landed --session-dir "${SESSION_DIR}" --phase "<id>"`.
    In this mode, a fresh subagent does the closure review of each repair before `findings.py verdict --session-dir "${SESSION_DIR}" --phase "<id>" --id "<finding>" --state accepted --evidence "<repair and checks>"`.
    Repeat the gate until it reports `converged`.

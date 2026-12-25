@@ -357,7 +357,7 @@ class ProgressHistoryTests(unittest.TestCase):
     def write_interval(self, seconds: object) -> None:
         _ = write_config_fixture(
             self.config_file,
-            f"unit_progress_interval_seconds={seconds}\nrouting_from_round=4\nastra_after_failed_fixes=2\n"
+            f"unit_progress_interval_seconds={seconds}\nrouting_from_round=4\nreview_after_failed_fixes=2\n"
             + DIRECT_DISPLAY_SETTINGS,
         )
 
@@ -6350,7 +6350,7 @@ with patch.object(fcntl, "flock", admission):
                     "# whole: 1..", "max_consecutive_same_kind_passes=3",
                     "# whole: 0..", "max_review_cancellations=1",
                     "# whole: 1..", "routing_from_round=4",
-                    "# whole: 1..", "astra_after_failed_fixes=2",
+                    "# whole: 1..", "review_after_failed_fixes=2",
                     "",
                 )
             ) + DIRECT_DISPLAY_SETTINGS,

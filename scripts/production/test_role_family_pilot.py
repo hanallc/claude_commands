@@ -575,7 +575,7 @@ status.accounts.age_limit_seconds=45
             result = invoke_cli(assign, assign.main, args, env, checkout)
             self.assertEqual(result.returncode, 0, result.stderr)
             job = astra_work.read_document_job(folder)
-            assert isinstance(job.launch, astra_work.JobLaunchProved), job
+            assert isinstance(job.launch, astra_work.JobLaunchProved), f"{type(job.launch).__name__}: {result.stderr}"
             native = staff.native_id(foreground[-1].process.current_identity)
             self.assertEqual((job.profile.family, job.profile.model, job.profile.effort, job.brief.profile_name),
                              (family, "opus" if family == "claude" else "gpt-6.2-astra",

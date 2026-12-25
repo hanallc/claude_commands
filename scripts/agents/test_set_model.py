@@ -729,7 +729,7 @@ unit.director=flex
         record = staff.StaffSnapshot((row,))
         before = self.registry.read_bytes()
         with patch.object(staff, "initial_snapshot", return_value=record):
-            with self.assertRaisesRegex(ValueError, "/set_model astra-reviewer MODEL EFFORT"):
+            with self.assertRaisesRegex(ValueError, "/set_model reviewer MODEL EFFORT"):
                 _ = set_model.preview_move(set_model.ProfileMoveScope("workers", row.name),
                                            set_model.ProfileMoveTarget("sol", "high", "", False), "live-job-model-change")
         self.assertEqual(self.registry.read_bytes(), before)
@@ -1833,10 +1833,10 @@ unit.director=flex
         head = self.profile_fixture_git("rev-parse", "HEAD")
         self.write_cache("gpt-6.3-astra")
         for role, key, publish in (
-            ("astra-designer", "designer", ""),
-            ("astra-reviewer", "design_reviewer", ""),
             ("designer", "designer", ""),
-            ("astra-designer", "designer", "later"),
+            ("reviewer", "design_reviewer", ""),
+            ("designers", "designer", ""),
+            ("designer", "designer", "later"),
             ("workers", "designer", ""),
         ):
             shared = patch.object(models_registry, "DEFAULT_PATH", self.registry) if publish else nullcontext()
@@ -1867,6 +1867,17 @@ unit.director=flex
                 self.assertEqual(FakeHerdr.calls, [(name, member.current_session, "/model gpt-6.3-astra --reasoning=xhigh")])
                 self.assertEqual(self.profile_fixture_git("rev-parse", "HEAD"), head)
 
+    def test_design_roles_have_the_names_designer_and_reviewer(self) -> None:
+        self.assertEqual(set_model.select_role("designer"), set_model.Role("worker", ("astra-designer",)))
+        self.assertEqual(set_model.select_role("reviewers"), set_model.Role("worker", ("astra-reviewer",)))
+        for word in ("astra-designer", "astra-reviewer"):
+            with self.subTest(word=word), self.assertRaises(ValueError) as refused:
+                _ = set_model.preview_move(set_model.ProfileMoveScope(word, ""),
+                                           set_model.ProfileMoveTarget("sol", "high", "", False), "old-name")
+            names = str(refused.exception).partition("Valid roles: ")[2].split(", ")
+            self.assertEqual(names[-2:], ["designer", "reviewer"])
+            self.assertNotIn(word, names)
+
     def test_ad_hoc_preview_keeps_account_selection_for_the_job_start(self) -> None:
         role_first = REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES.replace(":xhigh", ":high")
         name = "preview-test-designer"
@@ -1874,7 +1885,7 @@ unit.director=flex
         named_key = f"designer.{name}"
         for before, role, member, section, key in (
             (role_first, "designer", name, "roles", named_key),
-            (role_first, "astra-designer", "", "roles", "designer"),
+            (role_first, "designers", "", "roles", "designer"),
         ):
             with (self.subTest(section=section, key=key), patch.dict(os.environ, {"HOME": str(self.root)}),
                   patch.object(role_map, "is_role_map_host", return_value=False),

@@ -197,7 +197,7 @@ A paused member stays stopped. `agents resume NAME` starts it with the new progr
 If a member pauses during the move, `agents resume NAME` finishes the move.
 A unit or showrunner then stays paused. Run `agents resume NAME` again to end the pause.
 
-`astra-designer` and `astra-reviewer` save the role default.
+`designer` and `reviewer` save the role default.
 The next designer or reviewer job uses the selected profile. An active job keeps its launch profile.
 The command reports each session that it cannot update.
 Without `--member`, `--account ACCOUNT` saves the role default, selects the account for the role and restarts each live session that uses the default.

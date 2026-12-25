@@ -119,7 +119,7 @@ reason = "Legacy SQL migration input value removed after copying rows."
 name = "reviewer"
 kind = "role"
 defined_in = "docs/production_format.md#Words"
-other_names = []
+other_names = ["chief reviewer"]
 
 [[terms]]
 name = "merge branch"
@@ -226,16 +226,10 @@ other_names = ["/unit:delegate"]
 kept = ["docs/delegate/", "docs/direct/", "scripts/direct/", "scripts/delegate/"]
 
 [[terms]]
-name = "astra-designer"
+name = "designer"
 kind = "role"
 defined_in = "docs/direct/ad_hoc_design_roles.md#Fresh designer and reviewer jobs"
 other_names = ["chief designer"]
-
-[[terms]]
-name = "astra-reviewer"
-kind = "role"
-defined_in = "docs/direct/ad_hoc_design_roles.md#Fresh designer and reviewer jobs"
-other_names = ["chief reviewer"]
 
 [[terms]]
 name = "small-fix helper"

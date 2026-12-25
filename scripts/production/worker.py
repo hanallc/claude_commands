@@ -2670,17 +2670,6 @@ def _free_name(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot) -
     return WorkerName.parse(name)
 
 
-def launch(target: worker_panes.StaffWorker,
-           policy: worker_panes.LaunchPolicy, *,
-           lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
-           phase: str | None = None,
-           ) -> worker_panes.WorkerStart:
-    """Start an explicit staff target with the supplied policy."""
-    with staff.row_operation(target.parent):
-        return worker_panes.start_or_resume(target.parent, target.name, target.role, policy=policy, lock=lock,
-                                            dispatch_run=target.dispatch_run, phase=phase)
-
-
 def add(parent: StaffId, role: WorkerRole, *, name: str = "",
         configuration: models_registry.LaunchModelConfiguration | None = None) -> worker_panes.WorkerStart:
     with staff.row_operation(parent):
@@ -4753,7 +4742,7 @@ def _print_workers(listing: list[dict[str, object]], as_json: bool, record: staf
         rows = [["#", "Name", "Account", "Activity", "Pane", "State", "Waiting on"]]
         for number, fields in enumerate(listing, 1):
             activity = fields.get("list_activity", fields.get("role"))
-            activity = activity if isinstance(activity, str) and activity else "activity unknown"
+            activity = staff.shown_worker_role(activity) if isinstance(activity, str) and activity else "activity unknown"
             account = fields.get("account")
             account = account if isinstance(account, str) else "account unknown"
             pane = fields.get("pane", "-")

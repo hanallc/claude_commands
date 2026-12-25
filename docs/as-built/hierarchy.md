@@ -101,7 +101,7 @@ A pending command result keeps the assignment active.
 Normal DONE closure retains the staff row and native conversation.
 The next assignment resumes that conversation in a new pane.
 An explicit worker end can retire the row.
-Document job cleanup saves the result and retires the temporary worker.
+Document job cleanup saves the result and retires the temporary worker, if the job has one.
 Closure uses pane and terminal identity. It does not wait for foreground process cleanup.
 Unknown pane ownership produces a retained-pane diagnostic.
 
