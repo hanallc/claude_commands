@@ -1469,6 +1469,87 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertIn(" 1 running ", rows[0])
             self.assertNotIn("stopping", rows[0])
 
+    def save_older_failure(self, source: staff.StaffRow) -> moves.TrackedMove:
+        """Save an ended move to another account that failed for this worker and moved another worker."""
+        at = datetime.now(timezone.utc) - timedelta(seconds=10)
+        states: tuple[tuple[str, moves.MoveMemberState], ...] = (
+            (source.id, moves.MemberRetainedOnAccount(at, timedelta(seconds=1), "Fixture refusal.", "claude3", account="claude1")),
+            ("other", moves.MemberMoved(at, timedelta(seconds=1), target="claude3")))
+        rows = tuple(moves.MoveMemberProgress(moves.MoveMember(reference, "fixture"), state, moves.MoveMemberKind.STAFF)
+                     for reference, state in states)
+        record = moves.TrackedMove(moves.MoveProgress("a" * 32, "workers", "claude3", "", moves.MoveInitiator.HAND, at, rows),
+                                   moves.own_claim_owner(), at, ended=at)
+        moves.write_move_progress(record)
+        self.assertIn("1 worker needs attention", self.moves_window())
+        return record
+
+    def check_settled(self, failed: moves.TrackedMove, account: str) -> None:
+        """Prove that the failed first row of a move shows as moved, and that the record stays the same."""
+        row, *others = failed.progress.members
+        state = row.state
+        assert isinstance(state, moves.MemberMoveFailed), state
+        moved = replace(row, state=moves.MemberMoved(state.ended, state.elapsed, target=account, later=True))
+        self.assertNotIn("attention", self.moves_window())
+        self.assertEqual(moves.read_tracked_move(failed.progress.batch_id),
+                         replace(failed, progress=replace(failed.progress, members=(moved, *others))))
+
+    def test_a_good_move_of_a_held_worker_ends_its_older_failure(self) -> None:
+        for way in ("hand move", "session move", "move of all workers"):
+            with self.subTest(way), self.held_worker("claude", HOLDS[0]) as (case, source, account):
+                old = case.save_older_failure(source)
+                if way == "session move":
+                    case.fixture.world.end_agent(case.pane(source))
+                    with case.paused_before_its_row_lock(source, pane_moves.move_worker):
+                        self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStarted)
+                else:
+                    case.stop_and_hold(source, HOLDS[0])
+                    if way == "hand move":
+                        self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStarted)
+                    else:
+                        self.assertEqual(case.fixture.move(account).returncode, 0)
+                self.assertEqual(len(moves.read_move_progress()), 1)
+                case.check_settled(old, account)
+
+    def test_a_failed_move_of_a_held_worker_keeps_its_older_failure_until_a_good_move(self) -> None:
+        with self.held_worker("claude", HOLDS[0]) as (case, source, account):
+            old = case.save_older_failure(source)
+            case.stop_and_hold(source, HOLDS[0])
+            with patch.object(pane_moves, "move_worker", return_value=accounts.SessionMoveRefused(source.id, "Fixture refusal.")):
+                self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStartFailed)
+            self.assertEqual(moves.read_tracked_move(old.progress.batch_id), old)
+            new, _ = moves.read_move_progress()
+            self.assertEqual([type(row.state) for row in new.members], [moves.MemberMoveFailed])
+            failed = moves.read_tracked_move(new.batch_id)
+            self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStarted)
+            for record in (old, failed):
+                case.check_settled(record, account)
+
+    def test_a_running_session_move_keeps_the_result_of_a_later_hand_move(self) -> None:
+        with self.held_worker("claude", HOLDS[0]) as (case, source, account):
+            other = case.fixture.worker("tester")
+            for row in (source, other):
+                case.stop_and_hold(row, HOLDS[0])
+            run = cast(Callable[..., object], vars(stop_resume)["_run_pane_move"])
+            refused = accounts.SessionMoveRefused(source.id, "Fixture refusal.")
+
+            def run_pane_move(batch: object, session: str, member: staff.StaffId, why: str) -> object:
+                if member == source.id:
+                    with patch.object(pane_moves, "move_worker", return_value=refused):
+                        return run(batch, session, member, why)
+                # The batch has the failed row of the first worker. A hand move of that worker passes now.
+                self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStarted)
+                with patch.object(pane_moves, "move_worker", return_value=replace(refused, session_id=other.id)):
+                    return run(batch, session, member, why)
+
+            with patch.object(stop_resume, "_run_pane_move", side_effect=run_pane_move):
+                _ = stop_resume.move_sessions([source.id, other.id], account, why="", user_command=True,
+                                              staff_members=(source.id, other.id))
+            move, = moves.read_move_progress()
+            first, second = (row.state for row in move.members)
+            assert isinstance(first, moves.MemberMoved), first
+            self.assertTrue(first.later)
+            self.assertIsInstance(second, moves.MemberMoveFailed)
+
     def test_a_hand_move_with_an_old_staff_copy_ends_and_asks_for_a_new_move(self) -> None:
         batch = stop_resume.move_sessions
         for hold in HOLDS:

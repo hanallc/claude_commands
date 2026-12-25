@@ -6398,6 +6398,7 @@ def _update_move_progress(batch: MoveBatch, session: str,
         members = tuple(item for item in progress.members if item is not row)
         writer.record = replace(writer.record, progress=replace(progress, members=members), updated=datetime.now(timezone.utc))
         _publish_batch_progress(batch)
+        moves.settle_failed_rows(row.member.reference, batch.destinations.get(session, batch.target), writer.record.updated)
         return
     if isinstance(row.state, moves.MemberWaiting) and isinstance(result, moves.MemberWaiting):
         if row.state.holder == result.holder and row.state.target == result.target:

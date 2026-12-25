@@ -581,6 +581,48 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn(f'aria-label="{count}"', card)
             self.assertNotIn("mv-attention", card)
 
+    def test_a_later_good_move_settles_a_failed_move_and_its_retries_on_one_card(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        _ = self.enterContext(patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())))
+        _ = self.enterContext(patch.object(shutdown_record, "active", return_value=False))
+        move = move_progress_fixture()
+        parent = replace(move, group="workers", members=(replace(move.members[1], kind=moves.MoveMemberKind.STAFF),))
+        retries = tuple(replace(parent, batch_id=batch * 32, retry_of=parent.batch_id, initiator=moves.MoveInitiator.CONSOLE,
+                                started=AT + timedelta(minutes=minute)) for batch, minute in (("a", 2), ("b", 3)))
+        at = AT + timedelta(minutes=4)
+        for attempts in (0, 1, 2):
+            with self.subTest(attempts=attempts):
+                for saved in (parent, *retries[:attempts]):
+                    moves.finish_move_progress(moves.TrackedMove(saved, moves.own_claim_owner(), at))
+                boards: list[str] = []
+                for _ in range(2):
+                    history, actions = accounts_page.checked_move_history(moves.read_move_progress(), sort_reading())
+                    self.assertEqual([item.batch_id for item in history], [parent.batch_id])
+                    boards.append(accounts_page.moves_board(history, at, timezone.utc, actions))
+                    # The good move goes to another account than the failed moves.
+                    moves.settle_failed_rows("member-2", "claude2", at)
+                self.assertEqual([board.count('class="mv-current"') for board in boards], [1, 1])
+                self.assertEqual(["mv-attention" in board for board in boards], [True, False])
+                self.assertEqual(len(moves.read_move_progress()), attempts + 1)
+                _ = moves.clear_moves(None)
+
+    def test_a_good_move_keeps_a_running_retry_in_its_first_move(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        move = move_progress_fixture()
+        parent = replace(move, group="workers", members=(replace(move.members[1], kind=moves.MoveMemberKind.STAFF),))
+        at = AT + timedelta(minutes=2)
+        retry = replace(parent, batch_id="a" * 32, retry_of=parent.batch_id, initiator=moves.MoveInitiator.CONSOLE, started=at,
+                        members=(replace(parent.members[0], state=moves.MemberMoving(at, "claude1")),))
+        moves.finish_move_progress(moves.TrackedMove(parent, moves.own_claim_owner(), at))
+        moves.write_move_progress(moves.TrackedMove(retry, moves.own_claim_owner(), at))
+        before = moves.read_move_progress()
+        moves.settle_failed_rows("member-2", "claude2", at)
+        self.assertEqual(moves.read_move_progress(), before)
+        shown, = accounts_page.join_move_retries(before)
+        self.assertTrue(shown.active)
+
     def test_current_move_shows_origin_counts_and_only_stopped_failures(self) -> None:
         move = move_progress_fixture()
         board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), ZoneInfo("America/Los_Angeles"),

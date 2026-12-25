@@ -3037,15 +3037,27 @@ def write_move_progress(record: TrackedMove) -> None:
         with time_step(MoveStep.PROGRESS_FILE_LOCK_WAIT):
             _ = locks.enter_context(file_lock.exclusive(path.parent / ".lock"))
         # The receiver can confirm delivery while the batch still writes other members.
+        # A later move can also settle a failed row in that time.
         progress = record.progress
-        if any(row.resume_command for row in progress.members) and path.exists():
-            saved = read_tracked_move(progress.batch_id).progress
-            delivered = {row.member.reference for row in saved.members if row.resume_message is MoveResumeMessage.DELIVERED}
-            if delivered:
-                members = tuple(replace(row, resume_message=MoveResumeMessage.DELIVERED, resume_command="")
-                                if row.member.reference in delivered else row for row in progress.members)
-                record = replace(record, progress=replace(progress, members=members))
+        confirms = any(row.resume_command for row in progress.members)
+        if (confirms or any(isinstance(row.state, MemberMoveFailed) for row in progress.members)) and path.exists():
+            saved = {row.member.reference: row for row in read_tracked_move(progress.batch_id).progress.members}
+            members: list[MoveMemberProgress] = []
+            for row in progress.members:
+                kept = saved.get(row.member.reference)
+                if kept is not None and _settled_failure(kept, row):
+                    row = kept
+                elif confirms and kept is not None and kept.resume_message is MoveResumeMessage.DELIVERED:
+                    row = replace(row, resume_message=MoveResumeMessage.DELIVERED, resume_command="")
+                members.append(row)
+            record = replace(record, progress=replace(progress, members=tuple(members)))
         _write_move_progress(record, path)
+
+
+def _settled_failure(saved: MoveMemberProgress, row: MoveMemberProgress) -> bool:
+    """The saved row is this same failure, and a later move settled it."""
+    return (isinstance(row.state, MemberMoveFailed) and isinstance(saved.state, MemberMoved)
+            and saved.state.later and saved.state.ended == row.state.ended)
 
 
 def finish_move_progress(record: TrackedMove) -> None:
@@ -3527,6 +3539,71 @@ def _save_recovered_members(original: TrackedMove, recovered: MoveProgress) -> N
         print(f"moves: {path.stem}: could not save live move results ({type(error).__name__})", file=sys.stderr)
 
 
+def _shown_progress(record: TrackedMove) -> MoveProgress:
+    """Add the end time and an open stop request to the visible progress."""
+    progress = visible_move_progress(record)
+    if isinstance(record.ended, datetime):
+        progress = replace(progress, ended_at=record.ended)
+    group = claude_move_group(progress.group)
+    if (group is not None and progress.stop_allowed and isinstance(record.ended, MoveNotEnded)
+            and group_stop_request(group, progress.batch_id, progress.selection_id) is not None):
+        progress = replace(progress, stop_requested=True)
+    return progress
+
+
+def settle_failed_rows(reference: str, target: str, moved_at: datetime) -> None:
+    """Show the older failed rows of a worker as moved, after a good move that keeps no row of its own.
+
+    An error here must not change the result of that move.
+    """
+    directory = _progress_folder()
+    try:
+        with file_lock.exclusive(directory / ".lock"):
+            records: dict[str, TrackedMove] = {}
+            for path in directory.glob("*.json"):
+                with suppress(OSError, ValueError, RecursionError):
+                    record = read_tracked_move(path.stem)
+                    if any(row.kind is MoveMemberKind.STAFF and row.member.reference == reference
+                           for row in record.progress.members):
+                        records[path.stem] = record
+            # The page shows only the newest attempt of a retried move. A change of an older attempt splits them.
+            newest: dict[str, TrackedMove] = {}
+            for record in sorted(records.values(), key=lambda item: (bool(item.progress.retry_of), item.progress.started)):
+                progress = record.progress
+                newest[progress.retry_of if progress.retry_of in records else progress.batch_id] = record
+            for record in newest.values():
+                try:
+                    _settle_failed_row(record, reference, target, moved_at)
+                except (OSError, ValueError, RecursionError) as error:
+                    _report_unsettled(record.progress.batch_id, error)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as error:
+        _report_unsettled(reference, error)
+
+
+def _report_unsettled(name: str, error: Exception) -> None:
+    print(f"moves: {name}: could not settle a failed move ({type(error).__name__})", file=sys.stderr)
+
+
+def _settle_failed_row(record: TrackedMove, reference: str, target: str, moved_at: datetime) -> None:
+    """Change one saved row. The caller holds the progress lock."""
+    shown = _shown_progress(record)
+    if shown.stopped is not None or shown.stop_requested:
+        return
+    members = list(record.progress.members)
+    for index, row in enumerate(shown.members):
+        state = row.state
+        if (row.kind is MoveMemberKind.STAFF and row.member.reference == reference
+                and isinstance(state, MemberMoveFailed) and state.ended <= moved_at):
+            # The worker stays stopped, so no message of the failed move must reach it later.
+            members[index] = replace(row, state=MemberMoved(state.ended, state.elapsed, target=move_destination(target), later=True),
+                                     resume_message=None, resume_command="", late_resume=None)
+    if tuple(members) != record.progress.members:
+        _write_move_progress(replace(record, progress=replace(record.progress, members=tuple(members))),
+                             _progress_path(record.progress.batch_id))
+
+
 class LocalMoveRoute:
     """This machine ran the batch."""
 
@@ -3607,14 +3684,7 @@ def _recover_moves(deliver: Callable[[str, str], MoveResumeMessage] | None) -> t
             record = read_tracked_move(path.stem)
             if deliver is not None and not any(row.late_resume for row in record.progress.members):
                 continue
-            progress = visible_move_progress(record)
-            if isinstance(record.ended, datetime):
-                progress = replace(progress, ended_at=record.ended)
-            group = claude_move_group(progress.group)
-            if group is not None and progress.stop_allowed and isinstance(record.ended, MoveNotEnded):
-                stopped = group_stop_request(group, progress.batch_id, progress.selection_id)
-                if stopped is not None:
-                    progress = replace(progress, stop_requested=True)
+            progress = _shown_progress(record)
         except (OSError, ValueError):
             continue
         tracked.append(record)
