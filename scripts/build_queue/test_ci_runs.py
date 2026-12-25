@@ -56,6 +56,7 @@ class CiRunsTests(unittest.TestCase):
         requests: list[str] = []
 
         def github(path: str, _fields: dict[str, str]) -> object:
+            # The run is in both lists, as when its status changes between the two requests.
             requests.append(path)
             if path.endswith("/jobs"):
                 return {"total_count": 6, "jobs": [
@@ -65,21 +66,34 @@ class CiRunsTests(unittest.TestCase):
             return {"total_count": 1, "workflow_runs": [{"id": RUN.run_id, "run_attempt": RUN.attempt}]}
 
         self.assertEqual(ci_runs.saved_answer(), ci_runs.RunnerJobs())
-        with (patch.object(ci, "warm", return_value=True), patch.object(ci, "gh_get", new=github),
+        with (patch.object(ci, "check_sign_in"), patch.object(ci, "gh_get", new=github),
               patch.object(time, "time", return_value=ROW_START)):
             ci_runs.refresh()
-        self.assertEqual(requests, ["repos/hanallc/hana/actions/runs", "repos/hanallc/hana/actions/runs/4242/attempts/2/jobs"])
+        self.assertEqual(requests, ["repos/hanallc/hana/actions/runs", "repos/hanallc/hana/actions/runs",
+                                    "repos/hanallc/hana/actions/runs/4242/attempts/2/jobs"])
         self.assertEqual(ci_runs.saved_answer(), ci_runs.RunnerJobs(ROW_START, (LINUX, MAC)))
-        with (patch.object(ci, "warm", return_value=False),
-              patch.object(ci, "gh_get", side_effect=AssertionError("asked GitHub with no sign-in"))):
+        with (patch.object(ci, "check_sign_in", side_effect=ci.GhError("cold")),
+              patch.object(ci, "gh_get", side_effect=AssertionError("asked GitHub with no sign-in")),
+              self.assertRaisesRegex(ci.GhError, "cold")):
             ci_runs.refresh()
-        with (patch.object(ci, "warm", return_value=True), patch.object(ci, "gh_get", side_effect=ci.GhError("no answer")),
+        with (patch.object(ci, "check_sign_in"), patch.object(ci, "gh_get", side_effect=ci.GhError("no answer")),
               self.assertRaises(ci.GhError)):
             ci_runs.refresh()
         self.assertEqual(ci_runs.saved_answer().jobs, (LINUX, MAC))
         _ = self.path.write_text("damaged")
         with redirect_stderr(StringIO()):
             self.assertEqual(ci_runs.saved_answer(), ci_runs.RunnerJobs())
+
+    def test_a_queued_run_gives_its_running_job(self) -> None:
+        def github(path: str, fields: dict[str, str]) -> object:
+            if path.endswith("/jobs"):
+                return {"total_count": 2, "jobs": [job("hana-linux-2", "hana-linux"),
+                                                   job(None, "hana-macos", status="queued", started=None)]}
+            runs = [{"id": RUN.run_id, "run_attempt": RUN.attempt}] if fields["status"] == "queued" else []
+            return {"total_count": len(runs), "workflow_runs": runs}
+
+        with patch.object(ci, "gh_get", new=github):
+            self.assertEqual(ci_runs.read_github().jobs, (LINUX,))
 
     def test_github_is_not_asked_again_before_the_wait_ends(self) -> None:
         reads: list[Future[None]] = []
@@ -99,6 +113,31 @@ class CiRunsTests(unittest.TestCase):
             self.assertEqual(len(reads), 1)
             refresh.update(130)
             self.assertEqual(len(reads), 2)
+
+    def test_the_feed_reports_a_cause_again_only_after_a_change(self) -> None:
+        reads: list[Future[None]] = []
+
+        def start(_read: object, _name: str) -> Future[None]:
+            reads.append(Future())
+            return reads[-1]
+
+        answers: tuple[tuple[ci.GhError | None, bool], ...] = (
+            (ci.GhError("not installed"), True), (ci.GhError("not installed"), False), (ci.GhError("cold"), True),
+            (ci.GhError("run 1: refused", "HTTP 403"), True), (ci.GhError("run 2: refused", "HTTP 403"), False),
+            (None, False), (ci.GhError("run 3: refused", "HTTP 403"), True))
+        refresh = ci_runs.RunnerJobsRefresh()
+        with (patch.object(background_read, "start", new=start),
+              patch.object(queue_view, "mac_activity_refresh_seconds", return_value=30)):
+            refresh.update(0)
+            for number, (error, reported) in enumerate(answers, 1):
+                if error is None:
+                    reads[-1].set_result(None)
+                else:
+                    reads[-1].set_exception(error)
+                with self.subTest(number=number), redirect_stderr(StringIO()) as output:
+                    refresh.update(number * 30)
+                    self.assertEqual(output.getvalue(),
+                                     f"Builds: cannot read the GitHub jobs: {error}\n" if reported else "")
 
 
 if __name__ == "__main__":
