@@ -283,6 +283,36 @@ class StallWatchTests(StallWatchFixture):
         other = stall_watch.PendingTool("toolu_1", "WebFetch", {"url": "https://example.com"}, START)
         self.assertEqual(stall_watch.prompt_request(EDIT_PROMPT, other), "edit panes.py")
 
+    def test_a_code_mode_call_names_the_command_on_screen_or_its_description(self) -> None:
+        path = self.projects / "project" / "code-mode.jsonl"
+        script = tool_call("REPL", {"code": "x", "description": "Read a message."}, START)
+        bash = stall_watch.PendingTool("x", "Bash", {"command": "API_TOKEN=made-up cat /tmp/saved.txt"}, START)
+        self.assertEqual(stall_watch.prompt_request("", bash), "run API_TOKEN=[redacted]")
+        plain = " Bash command\n\n   {}\n   Run shell command\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        ruled = CLAUDE_PROMPT_50.replace("Push the branch", "run shell command.").replace("│ git push", "│ {}")
+        for entries in (script, script + tool_result() + tool_call("Poll", {}, START + 1, "toolu_2")):
+            _ = path.write_text(entries)
+            call = stall_watch.transcript_pending(path)
+            self.assertEqual(stall_watch.prompt_request("", call), "run a script: Read a message")
+            for pane, pending, command, request in (
+                *((pane, pending, command, request) for pane in (plain, ruled) for pending in (call, None) for command, request in (
+                    ("git log --oneline |\n │ cat - /tmp/saved.txt", "run git log --oneline | cat - saved.txt"),
+                    ("cargo run --release -- --job nightly API_TOK\n │ EN=made-up go",
+                     "run cargo run --release -- --job nightly API_TOK EN=[redacted]"),
+                    ("cargo run --release -- --job nightly -H \"Coo\n │ kie: session=made-up; csrf_token=made-up\" go",
+                     "run cargo run --release -- --job nightly -H \"Coo kie: [redacted]"),
+                    ("echo 日本語日本語日本語日本語 gh\n │ p_made-up go", "run echo 日本語日本語日本語日本語 gh p_[redacted]"),
+                    ("PASSWORD='it'\\''s made-\\\n │ up' go", "run PASSWORD=[redacted]"),
+                    ("TOKEN=abc\"made-up\n │ go\" url", "run TOKEN=[redacted]"),
+                    ("curl -s https://example.com -H 'Authorization:\n │ Basic bWFkZQ==' url",
+                     "run curl -s https:example.com -H 'Authorization: [redacted]"))),
+                (plain.replace("Run shell command", ""), call, "Push the branch\n   git push", "run git push"),
+                (plain.replace("Bash command", "Bash command (unsandboxed)"), None, "git push", "run git push"),
+                (" Run command\n   {}\n   Run shell command\n ❯ 1. Yes\n   2. No\n", None, "git push", "run git push"),
+            ):
+                with self.subTest(pane=pane, pending=pending, command=command):
+                    self.assertEqual(stall_watch.prompt_request(pane.format(command), pending), request)
+
     def test_a_wrapped_prompt_with_the_outside_warning_reads_as_a_whole_sentence(self) -> None:
         from scripts.production import stall_watch
         self.assertEqual(stall_watch.prompt_request(OUTSIDE_PROMPT),
@@ -741,6 +771,141 @@ class StallWatchTests(StallWatchFixture):
         _ = fixture_member("worker", name="worker-one", parent=parent.id, runtime_id=unit_session("worker-one"))
         self.check_permission_refusal("worker-one")
 
+    def stage_unrefused_question(self, name: str, *, at: float = START, tool: str = "toolu_question") -> float:
+        """Show a question that the watcher cannot read, and return the time of its first failed refusal."""
+        self.states["unit-one"] = "run-finished"
+        _ = self.stage_priority_prompt(name, command="git push", at=at, tool=tool)
+        self.panes[name]["pane"] = CLAUDE_PROMPT_160.replace(CLAUDE_FOOTER, "git push --force shows here")
+        return at + self.priority_delay()
+
+    def question_producer(self, name: str, *, holder: bool = False) -> staff.StaffRow:
+        _ = self.unit(name)
+        row = fixture_member("producer", name=name, runtime_id=unit_session(name))
+        if holder:
+            _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, row.id)
+        return row
+
+    def failure_text(self, name: str) -> str:
+        return (f"{name} on {stall_watch.machine_name()} waits at a permission prompt since 12:00 PDT. "
+                + "stall-watch could not refuse the prompt. Reason: the last line of the prompt is unknown.")
+
+    def test_a_failed_producer_refusal_tells_the_duty_holder_one_time(self) -> None:
+        holder = self.question_producer("holder-producer", holder=True)
+        _ = self.question_producer("producer-one")
+        failed = self.stage_unrefused_question("producer-one")
+        for at in (failed, failed + 59):
+            self.assertEqual(self.tick(at).returncode, 0)
+            self.assertEqual(self.prompt_notices(), [])
+        # Each tick starts from the saved state, as a restarted watcher does.
+        for at in (failed + 60, failed + 120, failed + 3600):
+            self.assertEqual(self.tick(at).returncode, 0)
+        notice, = self.prompt_notices()
+        self.assertEqual((notice["to"], notice["text"]), (f"staff:{holder.id}", self.failure_text("producer-one")))
+        self.assertNotIn("git push", notice["text"])
+        self.assertEqual([item for item in self.sent() if item["to"] == "user"], [])
+        self.assertEqual(self.owner_messages(), [])
+
+    def test_a_failed_refusal_of_the_duty_holder_tells_the_default_owner(self) -> None:
+        owner = showrunner_relationship("showrunner")
+        _ = (self.root / "console.conf").write_text(f"owner.default={owner.id}\n")
+        _ = self.question_producer("holder-producer", holder=True)
+        failed = self.stage_unrefused_question("holder-producer")
+        for at in (failed, failed + 60):
+            self.assertEqual(self.tick(at).returncode, 0)
+        notice, = self.prompt_notices()
+        self.assertEqual((notice["to"], notice["text"]), (f"staff:{owner.id}", self.failure_text("holder-producer")))
+
+    def test_a_failed_producer_refusal_without_a_recipient_logs_a_line(self) -> None:
+        holder = self.question_producer("holder-producer", holder=True)
+        failed = self.stage_unrefused_question("holder-producer")
+        self.assertEqual(self.tick(failed).returncode, 0)
+        for index, owner in enumerate(("no-such-member", holder.id)):
+            with self.subTest(owner=owner):
+                _ = (self.root / "console.conf").write_text(f"owner.default={owner}\n")
+                result = self.tick(failed + 60 + index)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.count("stall-watch: holder-producer: no recipient for the failed refusal: "), 1)
+                self.assertEqual(self.prompt_notices(), [])
+
+    def test_a_failed_refusal_of_a_test_agent_sends_no_notice(self) -> None:
+        _ = self.question_producer("holder-producer", holder=True)
+        _ = self.unit("test-agent")
+        _ = fixture_member("test_producer", name="test-agent", runtime_id=unit_session("test-agent"))
+        failed = self.stage_unrefused_question("test-agent")
+        for at in (failed, failed + 60):
+            result = self.tick(at)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("stall-watch: test-agent: permission refusal: the last line of the prompt is unknown", result.stderr)
+        self.assertEqual(self.prompt_notices(), [])
+
+    def test_a_failed_worker_refusal_tells_its_staff_parent(self) -> None:
+        for name, parent in (("unit-worker", unit_membership("showrunner", "unit-one")),
+                             ("showrunner-worker", showrunner_relationship("showrunner"))):
+            with self.subTest(name=name):
+                before = len(self.prompt_notices())
+                _ = self.unit(name)
+                _ = fixture_member("worker", name=name, parent=parent.id, runtime_id=unit_session(name))
+                failed = self.stage_unrefused_question(name)
+                for at in (failed, failed + 60, failed + 120):
+                    self.assertEqual(self.tick(at).returncode, 0)
+                notice, = self.prompt_notices()[before:]
+                self.assertEqual((notice["to"], notice["text"]), (f"staff:{parent.id}", self.failure_text(name)))
+                self.panes[name].update(pane=PANE, agent_status="idle")
+
+    def test_a_failed_refusal_notice_is_sent_again_and_a_new_question_gets_its_own(self) -> None:
+        holder = self.question_producer("holder-producer", holder=True)
+        _ = self.question_producer("producer-one")
+        failed = self.stage_unrefused_question("producer-one")
+        _ = self.fail_file.write_text(json.dumps([f"staff:{holder.id}"]))
+        for at in (failed, failed + 60):
+            self.assertEqual(self.tick(at).returncode, 0)
+        _ = self.fail_file.write_text("[]")
+        for at in (failed + 120, failed + 180):
+            self.assertEqual(self.tick(at).returncode, 0)
+        first, retry = self.prompt_notices()
+        self.assertEqual(first, retry)
+        second = self.stage_unrefused_question("producer-one", at=failed + 200, tool="toolu_second")
+        for at in (second, second + 59):
+            self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual(len(self.prompt_notices()), 2)
+        for at in (second + 60, second + 120):
+            self.assertEqual(self.tick(at).returncode, 0)
+        *_, new = self.prompt_notices()
+        self.assertEqual(len(self.prompt_notices()), 3)
+        self.assertNotEqual(new["key"], first["key"])
+
+    def test_a_question_that_ends_before_the_failure_wait_sends_no_notice(self) -> None:
+        _ = self.question_producer("holder-producer", holder=True)
+        _ = self.question_producer("producer-one")
+        for refused in (True, False):
+            with self.subTest(refused=refused):
+                tool = f"toolu_{refused}"
+                failed = self.stage_unrefused_question("producer-one", at=START + (0 if refused else 1000), tool=tool)
+                self.assertEqual(self.tick(failed).returncode, 0)
+                if refused:
+                    self.panes["producer-one"]["pane"] = CLAUDE_PROMPT_160
+                    self.assertEqual(self.tick(failed + 60).returncode, 0)
+                self.assertEqual(len(self.priority_escapes()), 1)
+                self.panes["producer-one"].update(pane=PANE, agent_status="idle")
+                rejected_tool(self.projects / "project" / f"{unit_session('producer-one')}.jsonl", tool)
+                for at in (failed + 61, failed + 180):
+                    self.assertEqual(self.tick(at).returncode, 0)
+                self.assertEqual(self.prompt_notices(), [])
+
+    def test_a_question_that_stays_after_escape_tells_the_duty_holder(self) -> None:
+        _ = self.question_producer("holder-producer", holder=True)
+        _ = self.question_producer("producer-one")
+        failed = self.stage_unrefused_question("producer-one")
+        self.assertEqual(self.tick(failed).returncode, 0)
+        # The Escape starts a new wait, so the earlier failure causes no notice.
+        self.panes["producer-one"]["pane"] = CLAUDE_PROMPT_160
+        for at in (failed + 59, failed + 60, failed + 119):
+            self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual((len(self.priority_escapes()), self.prompt_notices()), (1, []))
+        self.assertEqual(self.tick(failed + 120).returncode, 0)
+        notice, = self.prompt_notices()
+        self.assertTrue(notice["text"].endswith("Reason: Escape already sent."))
+
     def decisions(self, stderr: str) -> list[str]:
         return [line.removeprefix(stall_watch.FIRE_LOG_MARK) for line in stderr.splitlines()
                 if line.startswith(stall_watch.FIRE_LOG_MARK)]
@@ -758,6 +923,31 @@ class StallWatchTests(StallWatchFixture):
         for footer in ("tab to amend", "The dialog closes · esc to cancel", "Press esc to cancel the turn"):
             with self.subTest(footer=footer):
                 self.assertFalse(stall_watch.permission_screen(CLAUDE_PROMPT_160.replace(CLAUDE_FOOTER, footer), claude=True))
+
+    def test_a_border_with_a_session_name_is_no_text_below_the_prompt(self) -> None:
+        # A border closes the pane. It can hold the name of the session.
+        two_options = CLAUDE_CREATE_PROMPT.replace("Yes, and switch to accept edits (auto-approve file edits and common"
+                                                   + " file commands) for this session (shift+tab)\n   3. ", "")
+        wrapped = two_options.replace(CLAUDE_FOOTER, "tab to amend · ctrl+x r to report\n unwanted prompt · esc to cancel")
+        for border in ("─" * 80, "─" * 65 + " producer-one ─", "─── unit one ─"):
+            for screen in (two_options, wrapped, CLAUDE_PROMPT_160):
+                with self.subTest(border=border, screen=screen):
+                    self.assertTrue(stall_watch.permission_screen(screen + border, claude=True))
+                    self.assertEqual(stall_watch.read_permission(f"{screen}{border}\n Real text.\n", claude=True),
+                                     stall_watch.PermissionRead((), "unknown text stands below the prompt"))
+        name = "─" * 20 + " Password ─"
+        for text in ("producer-one", "─ producer-one", "─── producer-one", "producer-one ───", "─── Press y to delete ───",
+                     f"{name}\n │          │\n{'─' * 30}", f"{name}\n{name}"):
+            with self.subTest(text=text):
+                self.assertFalse(stall_watch.permission_screen(two_options + text, claude=True))
+        self.assertFalse(stall_watch.permission_screen(two_options.replace(CLAUDE_FOOTER, f"{name}\n {CLAUDE_FOOTER}"), claude=True))
+        codex = "Would you like to run the following command?\n  ls\n› 1. Yes, just this once\n  2. No, continue without running it"
+        self.assertTrue(stall_watch.permission_screen(codex, claude=False))
+        self.assertFalse(stall_watch.permission_screen(f"{codex}\n\n{name}", claude=False))
+        _ = self.stage_priority_prompt(command="git push")
+        self.panes["unit-one"].update(pane=two_options + "─" * 68 + " unit-one ─")
+        logged = self.decisions(self.tick(START + self.priority_delay()).stderr)
+        self.assertEqual(logged, ["unit-one: permission prompt: Escape sent"])
 
     def test_a_current_claude_prompt_is_refused_and_each_decision_is_logged_once(self) -> None:
         path = self.stage_priority_prompt(command="git push")
@@ -1039,6 +1229,18 @@ class StallWatchTests(StallWatchFixture):
                 self.assertEqual(self.priority_escapes(), [])
                 self.assertEqual(self.permission_refusals(), [])
 
+    def test_a_credential_prompt_after_escape_logs_no_new_decision(self) -> None:
+        for index, (command, subject) in enumerate((("git push", "permission"), (TOP_PRIORITY_COMMAND, "top priority"))):
+            with self.subTest(command=command):
+                at = START + index * (self.priority_delay() + 2)
+                _ = self.stage_priority_prompt(command=command, at=at, tool=f"toolu_escaped_{index}")
+                at += self.priority_delay()
+                self.assertEqual(self.decisions(self.tick(at).stderr), [f"unit-one: {subject} prompt: Escape sent"])
+                self.panes["unit-one"]["pane"] = "Paste your token:\n[Esc] Cancel"
+                result = self.tick(at + 1)
+                self.assertIn("pane shows a credential prompt", result.stderr)
+                self.assertEqual(self.decisions(result.stderr), [])
+
     def test_permission_refusal_rechecks_for_a_credential_prompt(self) -> None:
         _ = self.stage_priority_prompt(command="git push")
         dialog = str(self.panes["unit-one"]["pane"])
@@ -1102,6 +1304,8 @@ class StallWatchTests(StallWatchFixture):
         result = self.tick(at)
         self.assertEqual(result.returncode, 0)
         self.assertIn("Bash prompt layout missing", result.stderr)
+        self.assertEqual(self.decisions(result.stderr),
+                         [f"{name}: top priority prompt: not refused: Bash prompt layout missing"])
         path, = (self.state / "top-priority").glob("*.json")
         saved = stall_watch.read_top_priority_attempt(path)
         self.assertEqual(saved.get("last_skip", ""), "Bash prompt layout missing")
@@ -1111,16 +1315,20 @@ class StallWatchTests(StallWatchFixture):
         self.panes[name].update(pane=PANE, agent_status="working")
         result = self.tick(at + 1)
         self.assertIn("producer pane is not blocked", result.stderr)
+        self.assertEqual(self.decisions(result.stderr), [])
         saved = stall_watch.read_top_priority_attempt(path)
         self.assertEqual((saved.get("last_skip", ""), saved.get("last_skip_at")), ("producer pane is not blocked", at + 1))
 
+        self.panes[name].update(pane=wrong, agent_status="blocked")
+        self.assertEqual(self.decisions(self.tick(at + 2).stderr), [])
+
         self.panes[name].update(pane=valid, agent_status="blocked")
         with mock.patch.object(herdr, "check_target", return_value=False):
-            result = self.tick(at + 2)
+            result = self.tick(at + 3)
         self.assertIn("would send keys to an unproved target", result.stderr)
         saved = stall_watch.read_top_priority_attempt(path)
         self.assertIn("would send keys to an unproved target", saved.get("last_skip", ""))
-        self.assertEqual(saved.get("last_skip_at"), at + 2)
+        self.assertEqual(saved.get("last_skip_at"), at + 3)
         self.assertEqual(self.priority_escapes(), [])
 
     def test_top_priority_refusal_rechecks_the_prompt_before_pressing_escape(self) -> None:

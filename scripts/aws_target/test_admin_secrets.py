@@ -214,6 +214,21 @@ class AdminSecretTests(unittest.TestCase):
                 self.assertEqual(redacted, 'AccessDenied: ' + field + '[redacted]')
                 self.assertEqual(session.redact(redacted), redacted)
 
+    def test_redaction_hides_the_value_of_a_secret(self) -> None:
+        plain = ("'X-Trace: Bearer {}' url", 'MY_TOKEN={}; run', '--password {} run', '--api-key={} run',
+                 'sk-{} run', 'ghp_{} run', 'gho_{} run', 'github_pat_{} run', 'xoxb-{} run', "'X-Api-Key:\n{}' url",
+                 "'Api-Key: {}' url", '-H api-key:{} url', '--header api-key:{} url', 'Cookie: {}\nnext',
+                 'token count is 5', 'grep password= file', 'curl -b jar.txt url', 'rg "Set-Cookie:" src', 'a basic test',
+                 'git commit -m "Add basic HTTP server"', 'rg "token:" src; echo "ok"',
+                 'ExpiredToken: The security token is old', '(InvalidClientTokenId) when calling')
+        for text, value in (*((text, 'made-up') for text in plain), ('Bearer {} url', 'token-1'), ('Basic {} url', 'bWFkZQ=='),
+                            ('--token {} run', '123456 789012'), ('xoxb-{} run', '123456789012-123456789013-abcdEFGHmade-up'),
+                            ('"Set-Cookie: {}\nnext', 'a=\'1\'; b=2" url'), ('Cookie:{}', '"a=1" url'), ('curl -b {} url', "'a=1; b=2'")):
+            with self.subTest(text=text):
+                hidden = text.format('[redacted]')
+                self.assertEqual(admin_secrets.redact(text.format(value)), hidden)
+                self.assertEqual(admin_secrets.redact(hidden), hidden)
+
     def test_repeated_redaction_preserves_reports_after_credential_markers(self) -> None:
         session = admin_secrets.AdminSecretSession(self.settings)
         for field in ('AWS_SESSION_TOKEN=', 'AWS_SESSION_TOKEN= ', 'X-Amz-Security-Token: '):

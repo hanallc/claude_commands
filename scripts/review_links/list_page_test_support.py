@@ -41,7 +41,7 @@ from scripts.review_links import list_question_delivery
 from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
-from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
+from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold, waiting_presses
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
@@ -571,14 +571,15 @@ class ListPageFixture(unittest.TestCase):
         class Handler(serve.ReviewLinksHandler):
             @override
             def studio_response(self, shown: studio_cache.StudioPage | studio_cache.OldStudioPage, delivery: bool,
-                                request_started: float, *, conditional: bool, seen: str) -> None:
+                                request_started: float, *, conditional: bool, seen: str,
+                                waiting: tuple[waiting_presses.WaitingPress, ...]) -> None:
                 page = shown.page if isinstance(shown, studio_cache.OldStudioPage) else shown
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(shown, delivery, request_started, conditional=conditional, seen=seen)
+                super().studio_response(shown, delivery, request_started, conditional=conditional, seen=seen, waiting=waiting)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
@@ -3012,6 +3013,8 @@ window.fixtureRefreshList=async()=>{
  const loseHoldResult=LOSE_HOLD_RESULT,tellAfterFailure=TELL_AFTER_FAILURE,holdReads=[];
  const expectedDraft=tellAfterFailure ? '' : 'A separate edit for later.';
  const check=(ok,message)=>{if(!ok) failures.push(message);};
+ // The click below reads each reply of the page. A request of this test is not a reply of the page.
+ const testFetch=window.fetch.bind(window);
  const until=async(test,message)=>{
   const end=performance.now()+10000;
   while(!test()){
@@ -3088,7 +3091,7 @@ window.fixtureRefreshList=async()=>{
   check(words().value===expectedDraft,'Reload restores only unsent draft words.');
   const beforeRefresh=win().document.querySelector('[data-list]');
   const resuming=click();
-  if(saveFails) await fetch('/let-saves-work',{method:'POST'});
+  if(saveFails) await testFetch('/let-saves-work',{method:'POST'});
   const resumed=await resuming;
   check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
    'The original request confirms delivery after reload.');
@@ -3248,7 +3251,7 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
         markup = re.sub(r'data-park-retry-seconds="[^"]+"', 'data-park-retry-seconds="0"', markup, count=1)
         setup = '<script>' + DELIVERED_SEEN_FETCH_STUB + '''
 const requests=[],wordsStatusRequests=[],goWordsReads=[],itemSnapshots=new Map();
-let goWordsState=()=>undefined,goItemClosed=()=>false;
+let goWordsState=()=>undefined,goItemClosed=()=>false,goItemField=()=>true;
 const initialCards=new Map();
 let replies=0,results=0;
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
@@ -3298,7 +3301,8 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
  if(path===''' + json.dumps(go_ledger.GO_WORDS_PATH) + '''){
   const asked=options.body.getAll('go-words').map(text=>new URLSearchParams(text));
   goWordsReads.push(asked);
-  return {ok:true,status:200,json:async()=>({go_words:asked.map(goWordsState),closed:asked.map(goItemClosed)})};
+  return {ok:true,status:200,json:async()=>({go_words:asked.map(goWordsState),closed:asked.map(goItemClosed),
+   words_field:asked.map(goItemField)})};
  }
  const hold=new Headers(options.headers).get('X-Undo-Request');
  if(lostHold && hold===lostHold && !options.keepalive){

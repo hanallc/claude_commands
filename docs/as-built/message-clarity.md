@@ -149,6 +149,7 @@ If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the n
 If no single member holds `MESSAGE_OWNER_NOTICES`, the holder of `UNROUTED_ALERTS` gets the notice.
 This rule applies to each notice that `send.py` gives to the holder of `MESSAGE_OWNER_NOTICES`.
 If a staff row names an unknown mailbox owner, `session_send.py` refuses the send and gives that holder one notice for each wrong value.
+If cargo-courier owns the mailbox and its program is absent, `session_send.py` refuses the send and gives that holder one notice each day (UTC) for each machine and program name.
 If the late group belongs to that holder, the holder of `UNROUTED_ALERTS` gets the late notice.
 If no other single member holds `UNROUTED_ALERTS`, the worker checks again on the next retry.
 If a reader refuses a saved notice, the notice goes one time to the holder of the other duty.
@@ -206,9 +207,20 @@ The worker reads the transcript once and ignores each message that arrived after
 The new process holds those messages in its own queue.
 The worker then saves the restart time in `queue/<mailbox>.recovered`.
 A later recovery of that session skips the messages and the damage from before this time.
+The same file holds a start position for each transcript file of that session: a byte offset, a line number and a mark.
+The mark is the length and the hash of the last bytes, at most 4096, of the line directly before the position.
+The position is the start of the first message record from the restart time or later. Without such a record, it is the end of the read.
+If the last record has no line end, the position is the start of that record.
+A later recovery of that session starts its read there, so it reads only the new part of the transcript.
+The path, the device and the inode identify the transcript file.
+A replaced file or a missing or damaged position causes a full read.
+Before a scan of a plain file continues at a position, the worker compares the mark with the bytes in the file.
+This check applies to a start position and to the saved position of a scan that timed out. A difference causes a full read.
+After such a difference, the full read keeps the messages that an earlier try found.
+The check does not find a rewrite that has the same bytes directly before the position.
+The worker does not compare a compressed transcript, because nothing rewrites it.
 Without a saved time, the worker searches the full transcript. A repeated message is possible, but no message is lost.
 Each resume starts this recovery, also after an account move. One worker reads the transcripts in sequence.
-A restart of all staff sessions together takes about 90 seconds of reading.
 A Codex restart uses the program change below.
 
 If a later session also does not read the message, the first line stays the same.
@@ -230,8 +242,11 @@ The worker processes notices before scans. Each notice has its own time limit wi
 The worker removes the notice only after it saves the message and the delivery request for the pending reader.
 A refusal can still stop delivery after this transfer.
 The worker checks its deadline during directory searches and between transcript records.
-After a timeout, it saves the byte position and peer records for each transcript.
-The next worker resumes the scan. A compressed transcript requires decoding from the start.
+After a timeout, it saves the position with its mark and the peer records for each transcript.
+It also saves the start of the first message record from the restart time or later, if there is one.
+The next worker resumes the scan. A timeout does not count as a failure if the scan advanced and the worker saved its position.
+When the request is older than `session_batch_minutes`, each timeout counts.
+Thus a scan that does not finish still gives a notice. A compressed transcript requires decoding from the start.
 An incomplete account search requires a retry even when another account has a transcript.
 A missing folder does not make the search incomplete.
 After all processes exit, a complete search without a transcript counts as a failed attempt.
@@ -1058,6 +1073,8 @@ New escalate holds retain their registered template and values.
 - `scripts/notify/push_texts_reviewed.json` has the form `{text_id: {example_name: {sha256, time, reviewer, objections?}}}`:
   - It is read only through `review.text_approvals()`.
   - `texts --approve` writes approvals for examples that pass review or have a current user approval.
+    After the reviews, it reads the file again under `text-approvals.lock` and changes only the entries of this run.
+    Thus two runs at the same time keep the approvals of both.
   - `texts --ask --id X` saves one request per pane under `text-asks` in the notify state folder.
     The command saves the request before it shows the examples. If the save fails, the command clears the request for the pane.
   - `text_asks.answer()` accepts a typed approval from the focused pane and session that made the request.
@@ -1271,6 +1288,7 @@ If the operating system kills the owner, the file can remain until the next owne
 | `pushover.jsonl` (fixed path) | Each post or refusal: time, source, priority, title, posted message, outcome and detail |
 | `review.jsonl` | Each review verdict |
 | `review.lock` | Hold state lock |
+| `text-approvals.lock` | Lock for writes to `push_texts_reviewed.json` |
 | `review_off` | The user's switch |
 | `held/` (`.json`, `.sending`, `.cancel`, `.held`, `bad/`, `delivered/`) | Legacy holds |
 | `failed/<session_id>.json`, `failed/.lock` | Fallback markers |

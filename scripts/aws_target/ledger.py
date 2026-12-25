@@ -17,7 +17,7 @@ import fcntl
 from functools import lru_cache, partial
 from hashlib import blake2b, sha256
 import json
-from itertools import batched
+from itertools import batched, chain
 from math import ceil, inf, isfinite, isnan
 import os
 from pathlib import Path
@@ -3993,6 +3993,18 @@ PACKED_ACCOUNT_SCHEMA = (
 )
 
 
+# Each change of a booking row removes the save. A program that does not know the save also removes it.
+_ENDED_BOOKING_TRIGGERS = {f'ended_booking_{change.lower()}': change for change in ('INSERT', 'UPDATE', 'DELETE')}
+_ENDED_BOOKING_SUMMARY_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS ended_booking_summary (
+        epoch TEXT PRIMARY KEY NOT NULL, bookings INTEGER NOT NULL, last_number INTEGER NOT NULL,
+        longest_seconds INTEGER NOT NULL, checksum TEXT NOT NULL)""",
+    *(f"""CREATE TRIGGER IF NOT EXISTS {name} AFTER {change} ON bookings BEGIN
+        DELETE FROM ended_booking_summary;
+    END""" for name, change in _ENDED_BOOKING_TRIGGERS.items()),
+)
+
+
 _BOOKING_GROUP_SIZE = 1024
 
 
@@ -4042,6 +4054,10 @@ class _GateBookingHistory:
                     (epoch, json_extract(reservation, '$.trial.trial_id'), booking_number)''').close()
                 db.execute('''CREATE INDEX IF NOT EXISTS booking_mode ON bookings
                     (epoch, coalesce(json_extract(reservation, '$.mode'), ''), booking_number)''').close()
+                db.execute('BEGIN IMMEDIATE').close()
+                # A trigger from an earlier write needs the summary table before a booking row changes.
+                for statement in _ENDED_BOOKING_SUMMARY_SCHEMA:
+                    db.execute(statement).close()
                 db.executemany('''INSERT INTO bookings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(booking_id) DO UPDATE SET usage_start = excluded.usage_start,
                         usage_end = excluded.usage_end, seconds = excluded.seconds,
@@ -4051,6 +4067,7 @@ class _GateBookingHistory:
                         < json_extract(excluded.reservation, '$.close_revision')
                     AND json_extract(bookings.reservation, '$.close_identity')
                         IS NOT json_extract(excluded.reservation, '$.close_identity')''', values).close()
+                self._save_summary(db, epoch)
                 if account is not None:
                     db.execute('''CREATE TABLE IF NOT EXISTS account_evidence (
                         epoch TEXT PRIMARY KEY NOT NULL, evidence TEXT NOT NULL
@@ -4060,6 +4077,16 @@ class _GateBookingHistory:
             sync_folder(self.path.parent)
         except (OSError, sqlite3.Error) as error:
             raise LedgerUnavailable(f'ended booking history is unavailable: {error}') from error
+
+    @staticmethod
+    def _save_summary(db: sqlite3.Connection, epoch: str) -> None:
+        """Save the count and the longest box time in the transaction that changes the bookings."""
+        with closing(db.execute('''SELECT count(DISTINCT booking_number), coalesce(max(booking_number), 0),
+                coalesce(max(usage_end - usage_start) FILTER (WHERE outcome = 'terminated'), 0)
+                FROM bookings WHERE epoch = ? AND booking_number >= 1''', (epoch,))) as cursor:
+            summary = cast(tuple[int, int, int], cursor.fetchone())
+        db.execute('INSERT OR REPLACE INTO ended_booking_summary VALUES (?, ?, ?, ?, ?)',
+                   (epoch, *summary, _report_digest(epoch, *summary))).close()
 
     @contextmanager
     def _reader(self) -> Generator[sqlite3.Connection]:
@@ -4071,7 +4098,39 @@ class _GateBookingHistory:
             raise LedgerUnavailable(f'ended booking history is unavailable: {error}') from error
 
     @staticmethod
-    def _require_coverage(db: sqlite3.Connection, record: _GateStartRecord, open_numbers: frozenset[int]) -> None:
+    def _saved_longest_seconds(db: sqlite3.Connection, record: _GateStartRecord,
+                               open_numbers: frozenset[int]) -> int | None:
+        """Return the saved longest box time, or None if the save does not prove that history is complete."""
+        # If a trigger is absent, a booking row can change and the save can stay.
+        try:
+            with closing(db.execute('SELECT bookings, last_number, longest_seconds, checksum FROM ended_booking_summary'
+                                    + ' WHERE epoch = ? AND (SELECT count(*) FROM sqlite_schema'
+                                    + " WHERE type = 'trigger' AND tbl_name = 'bookings'"
+                                    + ' AND name IN (SELECT value FROM json_each(?))) = ?',
+                                    (record.epoch, json.dumps(list(_ENDED_BOOKING_TRIGGERS)),
+                                     len(_ENDED_BOOKING_TRIGGERS)))) as cursor:
+                saved = cast(tuple[object, object, object, object] | None, cursor.fetchone())
+        except sqlite3.DatabaseError:
+            return None
+        match saved:
+            case (int(bookings), int(last_number), int(longest_seconds), str(checksum)):
+                if (checksum != _report_digest(record.epoch, bookings, last_number, longest_seconds)
+                        or last_number > record.last_booking_number):
+                    return None
+            case _:
+                return None
+        with closing(db.execute('SELECT count(*) FROM bookings WHERE booking_id IN (SELECT value FROM json_each(?))',
+                                (json.dumps([f'{record.epoch}:{number}' for number in open_numbers]),))) as cursor:
+            open_in_history, = cast(tuple[int], cursor.fetchone())
+        complete = bookings - open_in_history + len(open_numbers) == record.last_booking_number
+        return longest_seconds if complete else None
+
+    def _require_coverage(self, db: sqlite3.Connection, record: _GateStartRecord,
+                          open_numbers: frozenset[int]) -> int | None:
+        """Refuse missing ended bookings. Return the longest box time, or None after a full count."""
+        longest_seconds = self._saved_longest_seconds(db, record, open_numbers)
+        if longest_seconds is not None:
+            return longest_seconds
         # A close can commit history before it removes the open booking from JSON.
         parameters = record.epoch, record.last_booking_number, json.dumps(sorted(open_numbers))
         visible = 'epoch = ? AND booking_number BETWEEN 1 AND ? AND booking_number NOT IN (SELECT value FROM json_each(?))'
@@ -4080,6 +4139,13 @@ class _GateBookingHistory:
             count, = cast(tuple[int], cursor.fetchone())
         if count + len(open_numbers) != record.last_booking_number:
             raise LedgerUnavailable('the gate start record has missing ended bookings')
+        return None
+
+    def require_ended_bookings(self, record: _GateStartRecord) -> None:
+        """Refuse a start record with missing ended bookings, without a read of their contents."""
+        with self._reader() as db:
+            db.execute('BEGIN').close()
+            _ = self._require_coverage(db, record, frozenset(row.number for row in record.bookings))
 
     def report_bookings(self, record: _GateStartRecord, since: int,
                         attempts: Sequence[str], *, include_absent: bool) -> tuple[_ReportBooking, ...]:
@@ -4088,7 +4154,7 @@ class _GateBookingHistory:
             db.execute('BEGIN').close()
             eligible = 'epoch = ? AND booking_number BETWEEN 1 AND ?'
             params = (record.epoch, record.last_booking_number)
-            self._require_coverage(db, record, open_numbers)
+            _ = self._require_coverage(db, record, open_numbers)
             fields = 'booking_number, attempt, usage_start, usage_end, region, outcome, reservation'
             base = f'SELECT {fields} FROM bookings WHERE ' + eligible
             if include_absent:
@@ -4262,12 +4328,15 @@ class _GateBookingHistory:
         with self._reader() as db:
             db.execute('BEGIN').close()
             allowances = self._archive_allowances(db, record)
-            self._require_coverage(db, record, open_numbers)
+            longest_seconds = self._require_coverage(db, record, open_numbers)
             selected = self._spending_bookings(db, record, open_numbers, 'outcome = ? AND usage_end >= ?',
                                                ('terminated', start))
             for left, right in floor_periods:
-                selected.update(self._spending_bookings(db, record, open_numbers,
-                    'outcome = ? AND usage_end >= ? AND usage_start < ?', ('terminated', left, right)))
+                condition, values = 'outcome = ? AND usage_end >= ? AND usage_start < ?', ('terminated', left, right)
+                if longest_seconds is not None:
+                    # A box that starts before the period end cannot end later than this limit.
+                    condition, values = condition + ' AND usage_end < ?', (*values, right + longest_seconds)
+                selected.update(self._spending_bookings(db, record, open_numbers, condition, values))
             for trial in trials:
                 selected.update(self._spending_bookings(db, record, open_numbers,
                     "json_extract(reservation, '$.trial.trial_id') = ?", (trial,)))
@@ -4340,7 +4409,7 @@ class _GateBookingHistory:
         with self._reader() as db:
             db.execute('BEGIN').close()
             allowances = self._archive_allowances(db, record)
-            self._require_coverage(db, record, open_numbers)
+            _ = self._require_coverage(db, record, open_numbers)
             if isinstance(selection, CpuTrialScope):
                 selected = self._spending_bookings(db, record, open_numbers,
                     "coalesce(json_extract(reservation, '$.mode'), '') = ?", (selection.mode,))
@@ -4369,9 +4438,11 @@ class _GateBookingHistory:
         open_numbers = frozenset(row.number for row in record.bookings)
         with self._reader() as db:
             allowances = self._archive_allowances(db, record)
-            with closing(db.execute('SELECT booking_number, attempt, reservation FROM bookings WHERE epoch = ?'
-                                    + ' AND booking_number <= ? AND (attempt = ? OR placement_claim = ?)',
-                                    (record.epoch, record.last_booking_number, claim, claim))) as cursor:
+            # SQLite reads each booking of the epoch if one SELECT has both conditions.
+            base = 'SELECT booking_number, attempt, reservation FROM bookings WHERE epoch = ? AND booking_number <= ? AND '
+            params = (record.epoch, record.last_booking_number, claim)
+            with closing(db.execute(base + 'attempt = ? UNION ' + base + 'placement_claim = ? ORDER BY booking_number',
+                                    (*params, *params))) as cursor:
                 values = cast(list[tuple[int, str, str]], cursor.fetchall())
         return tuple(self._booking(number, attempt, body, allowances.get(number)) for number, attempt, body in values
                      if number not in open_numbers)
@@ -4928,9 +4999,8 @@ class CostLedger:
                 if scope == 'account_summary':
                     return state
                 if scope == 'bills':
-                    # Bill recovery changes only the account. Validate closed rows without keeping them.
-                    for _ in history.ended_bookings(record):
-                        pass
+                    # Bill recovery changes only the account. It needs no ended booking.
+                    history.require_ended_bookings(record)
                     ended = ()
                 elif box_hours is not None:
                     ended = history.for_box_hours(record, *box_hours, page=page)
@@ -5851,43 +5921,30 @@ class CostLedger:
             return tuple(_journal_row(line) for line in stream)
 
     def report_launch_rows(self, since: float) -> tuple[dict[str, object], ...]:
-        """Read each journal once and keep only the fields that the cost report uses.
+        """Read each journal and keep only the fields that the cost report uses.
 
-        Keep the first timed launch and the last timed finish for each attempt.
-        Also keep the last timed fallback with a unit name for each attempt.
-        Keep each gate reason newer than since. An unreadable row stops the read, as in launches().
+        The launch index supplies the saved rows, so a read decodes only the new journal rows.
+        If the index cannot supply the rows, read the full journal.
+        An unreadable row stops the read, as in launches().
         """
-        def events() -> Iterator[tuple[bool, dict[str, object]]]:
-            for path, gate_history in ((self.launch_history_path, True), (self.directory / CPU_JOURNAL, False)):
-                try:
-                    stream = path.open('rb')
-                except FileNotFoundError:
-                    continue
-                with stream:
-                    for line in stream:
-                        yield gate_history, _journal_row(line)
+        def journal_rows(path: Path) -> Iterator[Mapping[str, object]]:
+            try:
+                stream = path.open('rb')
+            except FileNotFoundError:
+                return
+            with stream:
+                for line in stream:
+                    yield _journal_row(line)
 
-        launched: dict[str, dict[str, object]] = {}
-        finished: dict[str, dict[str, object]] = {}
-        fallbacks: dict[str, dict[str, object]] = {}
-        reasons: list[dict[str, object]] = []
-        for gate_history, row in events():
-            at = _report_row_time(row)
-            if at is None:
-                continue
-            attempt, result = row.get('attempt'), row.get('result')
-            if isinstance(attempt, str) and isfinite(at) and int(at) >= 0:
-                if result == 'launched' and attempt not in launched:
-                    launched[attempt] = {key: row[key] for key in _REPORT_RUN_FIELDS if key in row}
-                elif result == 'finished':
-                    finished[attempt] = {'attempt': attempt, 'result': result, 'time': row['time']}
-                elif result == 'fallback' and isinstance(job := row.get('gate_job'), dict):
-                    unit = cast(dict[str, object], job).get('unit')
-                    if isinstance(unit, str) and unit:
-                        fallbacks[attempt] = {key: row[key] for key in ('attempt', 'result', 'time', 'gate_job')}
-            if gate_history and 'reason' in row and at > since:
-                reasons.append({'time': row['time'], 'reason': row['reason']})
-        return (*launched.values(), *finished.values(), *fallbacks.values(), *reasons)
+        def gate_rows() -> Iterator[Mapping[str, object]]:
+            try:
+                bodies = GateSpendingReader(self.directory)._read_report_bodies()  # pyright: ignore[reportPrivateUsage]
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError, sqlite3.Error):
+                return journal_rows(self.launch_history_path)
+            return (mapping(cast(object, json.loads(body))) for body in bodies)
+
+        return _select_report_rows(chain(((True, row) for row in gate_rows()),
+                                         ((False, row) for row in journal_rows(self.directory / CPU_JOURNAL))), since)
 
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
                     *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None,
@@ -6456,7 +6513,7 @@ class CostLedger:
         projection = reader.project_start_reservation(snapshot, settings_path, request)
         if projection.reason:
             if projection.breach is not None and projection.inputs is not None:
-                self._record_gate_limit(self._read(), settings_path, record, projection.inputs, projection.breach,
+                self._record_gate_limit(self._read('bills'), settings_path, record, projection.inputs, projection.breach,
                                         request.at)
             return GateCapReached(projection.reason)
         if projection.record is None or projection.inputs is None:
@@ -6516,7 +6573,7 @@ class CostLedger:
                         raise _GateBookingExpired('The gate booking cannot launch a box')
                     check = reader.recheck_start_record(snapshot, settings_path, booking, now)
                     if check.breach is not None and check.inputs is not None:
-                        self._record_gate_limit(self._read(), settings_path, record, check.inputs, check.breach,
+                        self._record_gate_limit(self._read('bills'), settings_path, record, check.inputs, check.breach,
                                                 now)
                         locks.close()
                         self.start_limit_notice_delivery(settings_path, now, daemon=False)
@@ -8041,6 +8098,52 @@ def _report_row_time(row: Mapping[str, object]) -> float | None:
         return None
 
 
+# The fields that _select_report_rows reads from a row, by result. A row with another result supplies only its reason.
+_REPORT_ROW_FIELDS: Mapping[str, tuple[str, ...]] = {
+    'launched': _REPORT_RUN_FIELDS, 'finished': ('attempt', 'result', 'time'),
+    'fallback': ('attempt', 'result', 'time', 'gate_job')}
+_REPORT_ROW_FIELDS_TEXT = str(_REPORT_ROW_FIELDS)
+
+
+def _report_projection(row: Mapping[str, object]) -> str:
+    """Keep the fields that _select_report_rows reads. The function skips a row with no readable time."""
+    if _report_row_time(row) is None:
+        return '{}'
+    result = row.get('result')
+    fields = _REPORT_ROW_FIELDS.get(result, ('time',)) if isinstance(result, str) else ('time',)
+    return json.dumps({key: row[key] for key in (*fields, 'reason') if key in row}, separators=(',', ':'))
+
+
+def _select_report_rows(rows: Iterable[tuple[bool, Mapping[str, object]]], since: float) -> tuple[dict[str, object], ...]:
+    """Select the cost report rows from pairs of a gate history mark and a journal row.
+
+    Keep the first timed launch and the last timed finish for each attempt.
+    Also keep the last timed fallback with a unit name for each attempt.
+    Keep each gate reason newer than since.
+    """
+    launched: dict[str, dict[str, object]] = {}
+    finished: dict[str, dict[str, object]] = {}
+    fallbacks: dict[str, dict[str, object]] = {}
+    reasons: list[dict[str, object]] = []
+    for gate_history, row in rows:
+        at = _report_row_time(row)
+        if at is None:
+            continue
+        attempt, result = row.get('attempt'), row.get('result')
+        if isinstance(attempt, str) and isfinite(at) and int(at) >= 0:
+            if result == 'launched' and attempt not in launched:
+                launched[attempt] = {key: row[key] for key in _REPORT_RUN_FIELDS if key in row}
+            elif result == 'finished':
+                finished[attempt] = {'attempt': attempt, 'result': result, 'time': row['time']}
+            elif result == 'fallback' and isinstance(job := row.get('gate_job'), dict):
+                unit = cast(dict[str, object], job).get('unit')
+                if isinstance(unit, str) and unit:
+                    fallbacks[attempt] = {key: row[key] for key in ('attempt', 'result', 'time', 'gate_job')}
+        if gate_history and 'reason' in row and at > since:
+            reasons.append({'time': row['time'], 'reason': row['reason']})
+    return (*launched.values(), *finished.values(), *fallbacks.values(), *reasons)
+
+
 def _journal_row(line: bytes) -> dict[str, object]:
     return _strip_gate_timings(mapping(cast(object, json.loads(line))))
 
@@ -8131,6 +8234,11 @@ def _outcome_projection(row: Mapping[str, object]) -> str:
 
 def _outcome_seal(position: int, stop: int, body: str) -> int:
     return _line_digest(repr((position, stop, body)).encode())
+
+
+def _report_row_seal(position: int, stop: int, body: str) -> int:
+    """Seal the body with the field list. A change of the list makes each saved row invalid."""
+    return _outcome_seal(position, stop, _REPORT_ROW_FIELDS_TEXT + body)
 
 
 @dataclass(frozen=True, slots=True)
@@ -8251,6 +8359,17 @@ class _LaunchStore:
             raise SpendingInputsChanged('The launch outcome index changed after the read')
         return rows
 
+    def report_rows(self) -> dict[int, str]:
+        """Read the saved report rows by position. Omit a damaged row. An older program can leave no table."""
+        if self.base is None:
+            return {}
+        try:
+            found = cast(list[tuple[int, int, str, int]], self.rows(
+                'SELECT position, stop, body, seal FROM base.report_rows WHERE position < :base_count'))
+        except SpendingInputsChanged:
+            return {}
+        return {position: body for position, stop, body, seal in found if seal == _report_row_seal(position, stop, body)}
+
     def entries(self, first: int) -> Iterator[tuple[_LaunchEntry, int]]:
         """Read the index rows from a position with their saved seals."""
         position = first
@@ -8319,6 +8438,10 @@ class _JournalRows(Sequence[Mapping[str, object]]):
 
     def rows_at(self, positions: Iterable[int]) -> Generator[Mapping[str, object]]:
         """Read the rows at the positions, in the given order."""
+        yield from (row for _, _, row in self.spans_at(positions))
+
+    def spans_at(self, positions: Iterable[int]) -> Iterator[tuple[int, int, Mapping[str, object]]]:
+        """Read the rows at the positions with their byte bounds, in the given order."""
         wanted = tuple(positions)
         if not wanted:
             return
@@ -8328,7 +8451,7 @@ class _JournalRows(Sequence[Mapping[str, object]]):
             {'positions': _json_list(unique)})}
         if len(spans) != len(unique):
             raise SpendingInputsChanged(f'{self.path.name} index rows are missing')
-        yield from (row for _, _, row in self._read(spans[position] for position in wanted))
+        yield from self._read(spans[position] for position in wanted)
 
     def _read(self, spans: Iterable[tuple[object, ...]]) -> Iterator[tuple[int, int, Mapping[str, object]]]:
         tail = len(self) - 1 if self.tail is not None else -1
@@ -8537,6 +8660,16 @@ class GateLaunchHistory:
             return
         launches = self._latest_launch_positions(attempt for _, attempt in found)
         pairs = [(position, launches.get(attempt)) for position, attempt in found]
+        if self.records.store.has_outcomes():
+            try:
+                saved = self._saved_outcomes({*launches.values(), *(position for position, _ in found)})
+            except SpendingInputsChanged:
+                # The journal still has the rows that the outcome table lost.
+                pass
+            else:
+                for position, launch in pairs:
+                    yield saved[position], saved[launch] if launch is not None else {}
+                return
         with closing(self.records.rows_at(position for pair in pairs for position in pair if position is not None)) as rows:
             for _, launch in pairs:
                 yield next(rows), next(rows) if launch is not None else {}
@@ -8547,6 +8680,14 @@ class GateLaunchHistory:
             + "AND result = 'launched' AND slim IS NOT NULL GROUP BY attempt",
             {'attempts': _json_list(set(attempts))})))
 
+    def _saved_outcomes(self, positions: set[int]) -> dict[int, Mapping[str, object]]:
+        """Read the rows at the positions from the outcome table. Refuse a missing or damaged row."""
+        saved = {position: _slim_mapping(body) for position, _, body, _ in self.records.store.outcomes(
+            'position IN (SELECT value FROM json_each(:positions))', {'positions': _json_list(positions)})}
+        if len(saved) != len(positions):
+            raise SpendingInputsChanged('The launch outcome index has missing rows')
+        return saved
+
     def page_run_rows(self, since: float, end: float) -> tuple[list[tuple[float, Mapping[str, object]]],
                                                                dict[str, Mapping[str, object]]]:
         """Read the page window and the last launches of its outcomes from the index."""
@@ -8556,10 +8697,7 @@ class GateLaunchHistory:
         completed = [(position, attempt) for _, position, _, result, attempt in found if result in ('finished', 'expired')]
         launches = self._latest_launch_positions(attempt for _, attempt in completed) if completed else {}
         positions = {*launches.values(), *(position for position, _ in completed)}
-        saved = {position: _slim_mapping(body) for position, _, body, _ in self.records.store.outcomes(
-            'position IN (SELECT value FROM json_each(:positions))', {'positions': _json_list(positions)})} if positions else {}
-        if len(saved) != len(positions):
-            raise SpendingInputsChanged('The launch outcome index has missing rows')
+        saved = self._saved_outcomes(positions) if positions else {}
         rows = [(at, saved[position] if position in saved else _slim_mapping(slim)) for at, position, slim, _, _ in found]
         return rows, {attempt: saved[position] for attempt, position in launches.items()}
 
@@ -8628,9 +8766,10 @@ class GateLaunchHistory:
         """Return the first and last positions that bound the time window in time order."""
         store = self.records.store
         bounds = {'since': since, 'before': before}
-        first = store.rows('SELECT position FROM {rows} WHERE at >= :since AND at < :before '
+        # Select at too. Without it, SQLite sorts the whole window and does not merge the two parts by rows_at.
+        first = store.rows('SELECT position, at FROM {rows} WHERE at >= :since AND at < :before '
                            + 'ORDER BY at, position LIMIT 1', bounds)
-        last = store.rows('SELECT position FROM {rows} WHERE at >= :since AND at < :before '
+        last = store.rows('SELECT position, at FROM {rows} WHERE at >= :since AND at < :before '
                           + 'ORDER BY at DESC, position DESC LIMIT 1', bounds)
         return (cast(int, first[0][0]), cast(int, last[0][0])) if first and last else (-1, -1)
 
@@ -8805,14 +8944,16 @@ class _GateJournalIndex:
             raise ValueError('Incomplete launch index')
         return self._read_history(mark, count, path, database, immutable=True)
 
-    def report_history(self, mark: _GateJournalMark, count: int, path: Path, database: Path, *, immutable: bool,
-                       outcomes: bool = False) -> GateLaunchHistory:
+    def report_history(self, mark: _GateJournalMark, count: int, path: Path, database: Path, *, immutable: bool
+                       ) -> GateLaunchHistory:
         """Check the end of the index and leave row selection to the report queries."""
         last = cast(tuple[object, ...] | None, self.connection.execute(
             f'SELECT {_LAUNCH_SELECT}, seal FROM rows WHERE position = ?', (count - 1,)).fetchone())
         if count and (last is None or last[2] != mark.version.size or _entry_seal(last[:-1]) != last[-1]):
             raise ValueError('Invalid launch index end')
-        return self._read_history(mark, count, path, database, immutable=immutable, outcomes=outcomes)
+        # A publisher must know if the outcome table is current, so that its update keeps the table current.
+        return self._read_history(mark, count, path, database, immutable=immutable,
+                                  outcomes=False if immutable else None)
 
     def _read_history(self, mark: _GateJournalMark, count: int, path: Path, database: Path, *, immutable: bool,
                       outcomes: bool | None = None
@@ -8852,6 +8993,15 @@ class _GateJournalIndex:
                 body = f'{_OUTCOME_FORMAT}:{mark.digest(count).hex()}'
                 _ = self.connection.executemany('INSERT OR REPLACE INTO report_outcomes VALUES (?, ?, ?, ?)',
                     (*projections, (-1, version.size, body, _outcome_seal(-1, version.size, body))))
+
+    def save_report_rows(self, rows: Iterable[tuple[int, int, str]]) -> None:
+        """Save the positions, line ends and bodies of report rows. Older programs do not create or fill this table."""
+        with self.connection:
+            _ = self.connection.execute('CREATE TABLE IF NOT EXISTS report_rows (position INTEGER PRIMARY KEY, '
+                                        + 'stop INTEGER NOT NULL, body TEXT NOT NULL, seal INTEGER NOT NULL) STRICT')
+            _ = self.connection.executemany(
+                'INSERT OR REPLACE INTO report_rows (position, stop, body, seal) VALUES (?, ?, ?, ?)', (
+                (position, stop, body, _report_row_seal(position, stop, body)) for position, stop, body in rows))
 
 
 def _gate_index_needs_rebuild(error: sqlite3.DatabaseError) -> bool:
@@ -8914,6 +9064,28 @@ def _publish_gate_journal(path: Path, index_path: Path, current: _CachedGateJour
     except (OSError, sqlite3.DatabaseError, ValueError, TypeError, SpendingInputsChanged):
         # Keep the journal result if publication fails.
         return False
+
+
+def _save_report_rows(path: Path, current: _CachedGateJournal, rows: Sequence[tuple[int, int, str]]) -> None:
+    """Save new report rows if the index and the journal still match the read. A later call can save them too.
+
+    If damage to the table prevents the save, rebuild the index without the table. The next call fills it."""
+    if _locked_gate_index_updates.get() is not None:
+        return
+    index_path = path.with_suffix('.index.sqlite')
+    with (suppress(OSError, sqlite3.DatabaseError, ValueError, TypeError),
+          exclusive(path.with_suffix('.index.lock'), wait=False) as lock):
+        if lock is LockResult.BUSY or _spending_file_version(path) != current.mark.version:
+            return
+        with closing(sqlite3.connect(index_path.resolve().as_uri() + '?mode=rw', uri=True, timeout=0)) as connection:
+            index = _GateJournalIndex(connection)
+            if index.source() != (current.mark, len(current.history.value.records)):
+                return
+            try:
+                index.save_report_rows(rows)
+            except sqlite3.DatabaseError as error:
+                if _gate_index_needs_rebuild(error):
+                    _rebuild_gate_journal(index_path, current)
 
 
 class _GateSpendingCache(local):
@@ -9209,6 +9381,28 @@ class GateSpendingReader:
             else:
                 return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
+    def _read_report_bodies(self) -> list[str]:
+        """Read the report projection of each journal row, in journal order.
+
+        Read from the journal only the rows that the index does not supply, and save them in the index."""
+        path = self._book.launch_history_path.absolute()
+        version = _spending_file_version(path)
+        if isinstance(version, _SpendingFileMissing):
+            return []
+        current = self._refresh_launch_history(path, version, None, keep_snapshot_on_append=False, for_ranking=False,
+                                               publish_index=True, index_check='end')
+        records = current.history.value.records
+        bodies = records.store.report_rows()
+        added: list[tuple[int, int, str]] = []
+        missing = [position for position in range(len(records)) if position not in bodies]
+        for positions in batched(missing, _SPAN_ROWS_PER_QUERY):
+            for position, (_, stop, row) in zip(positions, records.spans_at(positions), strict=True):
+                bodies[position] = _report_projection(row)
+                added.append((position, stop, bodies[position]))
+        if added:
+            _save_report_rows(path, current, added)
+        return [bodies[position] for position in range(len(records))]
+
     def startup_launches(self, since: float, through: float) -> Iterator[tuple[float, str]]:
         """Read launch times and attempts in reverse journal order."""
         try:
@@ -9283,8 +9477,7 @@ class GateSpendingReader:
                         elif index_check == 'recent':
                             history = index.recent_history(mark, count, path, database)
                         elif index_check == 'end':
-                            history = index.report_history(mark, count, path, database, immutable=not publish_index,
-                                                           outcomes=page)
+                            history = index.report_history(mark, count, path, database, immutable=not publish_index)
                         else:
                             history = index.history(mark, count, path, database, immutable=not publish_index)
                         # Immutable reads use the checkpoint without creating WAL files. Discard a concurrent checkpoint.

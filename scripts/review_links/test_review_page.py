@@ -2467,14 +2467,31 @@ function installCardTransport(view){
 
     def test_each_worker_build_writes_one_report_line_with_its_count_seconds_and_cause(self) -> None:
         lines: list[str] = []
+        pack = review_page.pack_complete_snapshot
+
+        def slow_pack(snapshot: review_page.ReviewSnapshot, started: float) -> review_page.ReviewSnapshot:
+            time.sleep(0.3)
+            return pack(snapshot, started)
+
+        _ = self.enterContext(patch.object(review_page, 'pack_complete_snapshot', slow_pack))
         cache = review_page.ReviewSnapshotCache(self.root, report=lines.append)
         self.addCleanup(cache.close)
         _ = cache.get()
-        built = len(lines)
-        cache.invalidate()
-        cache.synchronize()
-        self.assertEqual(len(lines), built + 1)
-        self.assertRegex(lines[built], rf'^Review build {built + 1}: \d+\.\d\d s, CPU \d+\.\d\d s \(asked\)$')
+        while len(lines) < 2:
+            built = len(lines)
+            cache.invalidate()
+            cache.synchronize()
+            self.assertEqual(len(lines), built + 1)
+        first = re.fullmatch(r'Review build 1: (\d+\.\d\d) s, CPU \d+\.\d\d s \(asked\): (.+)', lines[0])
+        assert first is not None, lines[0]
+        steps = [part.rpartition(' ') for part in first[2].split(', ')]
+        self.assertEqual([name for name, _, _ in steps], [
+            'actions', 'questions', 'ranges and ledgers', 'documents', 'changes', 'List publication', 'investigations',
+            'proposals', 'efficiencies', 'order', 'handoffs', 'cards', 'List records', 'page', 'clean-up'])
+        self.assertGreaterEqual(float(steps[-2][2]), 0.3)
+        # Each shown number is rounded. A pause outside the steps can only make their sum smaller than the total.
+        self.assertLessEqual(sum(float(seconds) for _, _, seconds in steps), float(first[1]) + 0.1)
+        self.assertRegex(lines[1], r'^Review build 2: \d+\.\d\d s, CPU \d+\.\d\d s \(asked\)$')
 
     def test_send_rejects_a_snapshot_built_before_publication(self) -> None:
         owner = self.ready_submission_recipient()

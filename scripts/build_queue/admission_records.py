@@ -515,6 +515,8 @@ class Reservation(TypedDict):
     package: NotRequired[str]
     filters: NotRequired[list[str]]
     shape: NotRequired[str]
+    # The Cargo build profile of a test step.
+    cargo_profile: NotRequired[str]
     reservation_id: NotRequired[str]
     scoped: NotRequired[bool]
     finalization: NotRequired[FinalizationIntent]
@@ -1283,6 +1285,10 @@ class HeadAdmissionStatus:
 WaitReason = (StartSpacingWait | PressureUnavailable | EstimateExpired | NeedsMemory | BehindHead | GpuSlotWait
               | RunLimitWait | HeadAdmissionStatus | ReadyForAdmission | ReadingUnavailable | MemoryPressure | TokenWaitingWaiter
               | HomeHeld | BuildSpaceHold | placement.CargoFolderWait)
+
+
+# These causes end after some seconds and name no kind of wait. Another cause or a grant follows.
+PASSING_CAUSES = (StartSpacingWait, ReadyForAdmission)
 
 
 class MachineChoiceWait(_FieldlessTag):

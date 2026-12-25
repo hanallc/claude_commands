@@ -131,6 +131,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(code, 200, reply)
             answer = cast(dict[str, list[object]], json.loads(reply))
             self.assertEqual(answer["closed"], [False] * len(forms))
+            self.assertEqual(answer["words_field"], [True] * len(forms))
             return cast(list[str], answer["go_words"])
 
         def states(*forms: str) -> list[str]:
@@ -2249,7 +2250,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertIn("frame-src 'self'", headers["content-security-policy"])
         self.assertNotEqual(headers.get("x-frame-options"), "DENY")
         self.assertIn(b"<h1>Hana console</h1>", body)
-        self.assertIn(b'data-url="/console/review.html" data-title="Review"', body)
+        self.assertNotIn(b'data-page="review"', body)
         self.assertIn(b'href="?page=rebuilds" data-page="rebuilds"\ndata-url="/console/rebuilds.html"', body)
         self.assertTrue((self.root / change_page.CONSOLE_FOLDER / change_page.BROWSER_MANIFEST).is_file())
         for path in ("/console", "/console?page=questions"):
@@ -2693,7 +2694,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 (async()=>{
  await until(()=>stops().querySelector('[data-for-you-cards]').dataset.count==='0');
  check(stops().hidden && badge.hidden,'Zero actions give no group and no count.');
- check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
+ check(!document.querySelector('[data-page=review]'),'The navigation has no Review entry.');
 })();
 """)
             action = add_action("Restore GitHub access")
@@ -3440,6 +3441,31 @@ const until=async(test,message)=>{
             self.assertTrue(cache.readers.review.active())
             self.assertFalse(cache.readers.studio.active())
 
+    def test_news_says_that_review_is_not_read_until_its_first_build(self) -> None:
+        case = self.review_fixture()
+        # With this file, the cache builds its first snapshot before the test can ask.
+        (case.root / change_page.CONSOLE_FOLDER / change_page.BROWSER_MANIFEST).unlink()
+        cache = self.accounts_news_cache(case.root)
+        _ = case.question()
+        console.update_seen_items(case.root, "review", lambda _: frozenset({"old question"}))
+        seen = case.root / change_page.CONSOLE_FOLDER / console.SEEN_NAME
+        before = seen.read_bytes()
+        # The clock stands still, so only an incomplete collection makes the server collect again.
+        with patch.object(console, "monotonic", return_value=100.0):
+            for opened in ("accounts", "review"):
+                with self.subTest(opened=opened):
+                    self.assertEqual(self.post("/console/news", "open=" + opened),
+                                     (200, b'{"new": [], "menu": "menu", "not_read": ["review"]}'))
+                    self.assertEqual(seen.read_bytes(), before)
+            published = threading.Event()
+            cache.on_review_publication = published.set
+            cache.start()
+            cache.invalidate()
+            self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+            self.assertEqual(self.post("/console/news", "open=accounts"), (200, b'{"new": ["review"], "menu": "menu"}'))
+            self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": [], "menu": "menu"}'))
+            self.assertEqual(self.accounts_news(), [])
+
     @contextmanager
     def hold_review_check(self) -> Generator[threading.Event]:
         held, release = threading.Event(), threading.Event()
@@ -3542,7 +3568,12 @@ const until=async(test,message)=>{
 
     def test_console_news_records_the_open_page_and_names_pages_with_new_items(self) -> None:
         configuration = conf.path("console")
-        _ = configuration.write_text(re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M))
+        source = re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M)
+        # The test needs a second page with an items function.
+        _ = configuration.write_text(source
+            + "\npage.review.label=Review\npage.review.icon=inbox\npage.review.title=Review\n"
+            + "page.review.url=python:scripts.review_links.review_page:page_url\n"
+            + "page.review.items=python:scripts.review_links.review_page:waiting_items\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
             "STAFF_FILE": str(self.root.parent / "staff.json")})))
@@ -3609,7 +3640,7 @@ const until=async(test,message)=>{
 
         def report_together(pages: tuple[console.ConsolePage, ...], opened: str, *,
                             read_items: Callable[[tuple[console.ConsolePage, ...]], console.NewsItemSets]
-                            ) -> tuple[str, ...]:
+                            ) -> console.NewsAnswer:
             _ = tabs.wait(timeout=TEST_HANG_GUARD_SECS)
             return report(pages, opened, read_items=read_items)
 
@@ -3628,6 +3659,11 @@ const until=async(test,message)=>{
             patch.object(list_page, "waiting_updates", side_effect=hold_items) as read,
             ThreadPoolExecutor(max_workers=4) as workers,
         ):
+            # The server does not share a collection from before the first Review build.
+            published = threading.Event()
+            with patch.object(self.server.review_cache, "on_review_publication", published.set):
+                self.server.review_cache.invalidate()
+                self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
             requests = [workers.submit(self.post, "/console/news", f"open={page}")
                         for page in ("studio", "review", "settings", "images")]
             try:

@@ -338,12 +338,12 @@ It can retire a prompt observed before the stop and preserves a prompt first obs
 Stall-watch retries a failed retirement.
 A move reuses the prepared launch and pane when they identify the same live unit.
 Before launch, Herdr checks that the selected pane contains its empty shell.
-Herdr resets the keyboard mode on the shell terminal before each Ctrl-G.
-It writes the reset and a random title together.
+Before each Ctrl-G, Herdr turns off both extended key modes on the shell terminal: the Kitty keyboard protocol and xterm `modifyOtherKeys`.
+It writes both resets and a random title together.
 It waits for the pane to report that title, then restores the printable characters of the previous title.
 If the terminal lookup or write fails, Herdr prints a warning and sends Ctrl-G.
 Ctrl-G clears unfinished shell input.
-If the last line ends in `3;5u`, Herdr repeats the reset and Ctrl-G.
+If the last line ends in `3;5u` or `103~`, Herdr repeats the reset and Ctrl-G.
 For a continuation prompt, Herdr reads the screen again without another Ctrl-G.
 If the title or a clean prompt does not appear before the deadline, Herdr sends no command.
 The error names the missing step.
@@ -656,6 +656,7 @@ Without `--duty-to`, retirement names the duties, lists eligible staff, and give
 Retirement moves all duties to `STAFF` before it continues. A retry after all moves can omit `--duty-to`.
 Use `--duty-to DUTY=STAFF` for one duty, and give the option again for each other duty. `DUTY=STAFF` wins over `STAFF`.
 Retirement checks each recipient before the first move. If one recipient is refused, no duty moves.
+A change of the staff between this check and a later move can still refuse that move. The earlier duties then stay with their new holders.
 If no member can hold all duties, the text lists the eligible staff for each duty.
 For producer retirement, `--to PRODUCER` selects the recipient of open List items.
 
@@ -734,7 +735,7 @@ Live units keep their build and workspace folders.
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
 Removal of an old staff record preserves files and Git refs.
-Before removal, the command saves the retired unit's current and former names in its retirement record.
+Before removal, the command saves the retired unit's current and former names and the staff ID of its showrunner in its retirement record.
 The staff row and the copy cleanup receipt protect the names during removal.
 An old journal alone contains no unit names. If no proof exists, the command reports this and keeps the build folders.
 If a replacement terminal uses the saved pane address, the command reports an anomaly and keeps that terminal open.

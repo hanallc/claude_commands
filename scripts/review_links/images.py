@@ -2598,7 +2598,7 @@ async function submit(event) {
       readEdit(form, state);
       saveDrafts();
     }
-    if (!completed) throw new PageSaveRefusal('The server did not confirm the save.');
+    if (!completed) throw new PageSaveRefusal(""" + json.dumps(page_frame.UNCONFIRMED_SAVE) + r""");
     noteSaveSuccess('Images');
     const draftConfirmed = state.revision === revision;
     if (draftConfirmed) clearDraft(state, form);

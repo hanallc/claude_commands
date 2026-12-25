@@ -4194,6 +4194,11 @@ class ImagesServerTests(ImagesFixture):
         finally:
             connection.close()
 
+    def check_saved_hold(self, path: str) -> None:
+        """Accept the saved result, or its confirmation. The page can confirm the result before this read."""
+        status, _, reply = self.http("GET", path)
+        self.assertTrue(status == 200 or (status == 404 and json.loads(reply) == {"hold_state": "confirmed"}), (status, reply))
+
     def legacy_answer_post(self, body: str) -> tuple[int, str, bytes]:
         """Create a delivery state from before the server stored the request and replied after the save."""
         submit = images.submit
@@ -5163,9 +5168,7 @@ async function pasteImage(id, png, scenario) {
             finally:
                 finish.set()
             for hold in (first_hold, second_hold):
-                # The page confirms a result that it read, and the server then answers without that result.
-                status, _, reply = self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")
-                self.assertTrue(status == 200 or json.loads(reply) == {"hold_state": "confirmed"}, reply)
+                self.check_saved_hold(f"{send_hold.HOLD_PATH}/{hold}")
 
         self.assertEqual(run("refreshImages()"), [])
         self.assertTrue(run(f"imageCard({json.dumps(first)}) === null"))
@@ -5279,7 +5282,10 @@ async function pasteImage(id, png, scenario) {
         while not browser.loaded:
             _ = browser.read(deadline)
         self.assertEqual(run("document.querySelectorAll('[data-images] form').length"), 0)
-        self.assertEqual(self.http("GET", path)[0], 404 if expire else 200)
+        if expire:
+            self.assertEqual(self.http("GET", path)[0], 404)
+        else:
+            self.check_saved_hold(path)
         self.assertEqual(run(r"""(async()=>{
  const stored=()=>JSON.parse(sessionStorage.getItem('images.answer-drafts:'+location.pathname) || '[]');
  if(stored().length){

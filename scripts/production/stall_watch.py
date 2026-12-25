@@ -23,7 +23,7 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as clock
@@ -54,7 +54,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
 from scripts.lib.user_zone import user_zone
 
-from scripts.production import showrunners, staff, session_staff
+from scripts.production import duty_alert, showrunners, staff, session_staff
 from scripts.production import checkpoint_store, stranded_checkpoints, unit_lookup
 from scripts.production.delegate import DELEGATE_ASK_RULES, DELEGATE_PREFIXES, ask_prefixes, ask_rules
 from scripts.production.development_roles import is_test_kind
@@ -180,9 +180,12 @@ COMMAND_LENGTH = 90
 UNREAD_LINE_LENGTH = 120
 # notifier.sh copies each output line with this mark to the instance's fire.log.
 FIRE_LOG_MARK = "fire-log: "
+UNREAD_LAST_LINE = "the last line of the prompt is unknown"
 ESCAPE_ALREADY_SENT = "Escape already sent"
 REFUSAL_ALREADY_RECORDED = "refusal already recorded"
 FRAME = " \t│┃|╭╮╰╯─"
+# The last line of a Claude pane can be a border that holds the name of the session: "──────── unit-one ─".
+NAMED_BORDER = re.compile(r"\s*─{3,} [^─]*[^─\s] ─\s*")
 # Claude Code's warning under a command that reaches a path outside the session's folders:
 # "<path>, which is outside the allowed working directories".
 OUTSIDE_WARNING = ", which is outside the allowed working directories"
@@ -191,6 +194,8 @@ OUTSIDE_TARGET = re.compile(r"(\S+)" + re.escape(OUTSIDE_WARNING))
 LONG_PATH = re.compile(r"(?<![\w.~/])(?:~|\.{1,2})?/[^\s,;:'\"()]*")
 # The first line of a Bash prompt's description is a sentence: "Read lines 5 to the end of a saved output".
 SENTENCE_START = re.compile(r"[A-Z][a-z]+ ")
+# Claude Code describes a command that has no description with this text.
+DEFAULT_DESCRIPTION = re.compile(r"run shell command\.?", re.IGNORECASE)
 # A wrapped description goes on in lowercase words, with none of a command's shell characters.
 SENTENCE_REST = re.compile(r"[a-z0-9][^|;&<>$'\"=/`]*")
 COMMAND_BREAK = re.compile(r"\n|;|&&|\|\||\|")
@@ -276,6 +281,8 @@ class PromptWait(TypedDict):
     last_skip: NotRequired[str]
     last_skip_at: NotRequired[float]
     last_screen: NotRequired[str]
+    # The first failed refusal of a producer or worker question.
+    refusal_failed_at: NotRequired[float]
     # Successful owner delivery stops repeats; escalation uses the prompt start.
     told: NotRequired[float]
     # Delivered alert whose case must still open, even after the prompt and alert are gone.
@@ -375,6 +382,8 @@ class TopPriorityAttempt(TypedDict):
     escaped: bool
     dialog: NotRequired[DialogProof]
     unanswered: NotRequired[bool]
+    # The last reason in fire.log. A reason that is not logged changes only last_skip.
+    last_logged: NotRequired[str]
     last_skip: NotRequired[str]
     last_skip_at: NotRequired[float]
     last_screen: NotRequired[str]
@@ -1165,6 +1174,8 @@ def prompt_record(path: Path) -> CurrentPrompt | LegacyPrompt | InvalidPrompt | 
                             alerted=old["alerted"] is True, tool=tool, retiring=old.get("retiring") is True)
         if "told" in old:
             prompt["told"] = finite_timestamp(old["told"])
+        if "refusal_failed_at" in old:
+            prompt["refusal_failed_at"] = finite_timestamp(old["refusal_failed_at"])
         if isinstance(screen := old.get("screen"), str):
             prompt["screen"] = screen
         if prompt["retiring"] and isinstance(next_dialog := old.get("next_dialog"), dict):
@@ -1371,7 +1382,7 @@ def unread_choices(lines: list[str], *, below_options: bool) -> str:
     The line itself is named only when it ends the pane below the options: an option can hold command text.
     """
     if below_options and not any(lines[1:]):
-        return f"the last line of the prompt is unknown: {lines[0][:UNREAD_LINE_LENGTH]}"
+        return f"{UNREAD_LAST_LINE}: {lines[0][:UNREAD_LINE_LENGTH]}"
     return "unknown text stands below the prompt" if below_options else "the options of the prompt are unknown"
 
 
@@ -1392,6 +1403,9 @@ def read_permission(pane: str, *, claude: bool) -> PermissionRead:
                    and yes.search(lines[i])), -1)
     if choice < 0:
         return PermissionRead(())
+    last = max(index for index, raw in enumerate(physical) if raw.strip())
+    if claude and NAMED_BORDER.fullmatch(physical[last]):
+        lines[last] = ""
     options: list[str] = []
     indent: int | None = None
     footer = False
@@ -1464,6 +1478,30 @@ def described(description: str) -> str:
     return f"run a shell command to {text}"
 
 
+def until_secret(rows: list[str]) -> str:
+    """The rows of a command on one line, up to the first value that redact() hides."""
+    from scripts.aws_target.admin_secrets import redact
+    rows = [" ".join(row.split()) for row in rows]
+    text = " ".join(rows)
+    # A row can end inside a word or between two words, so find the first secret in both texts.
+    befores = [before for joined in (text, "".join(rows))
+               for before, hidden, _ in (redact(joined).partition("[redacted]"),) if hidden]
+    if not befores:
+        return text
+    count = min(len(before.replace(" ", "")) for before in befores)
+    return re.sub(rf"((?: *[^ ]){{{count}}} *).*", r"\1[redacted]", text, count=1)
+
+
+def has_secret(rows: list[str]) -> bool:
+    return until_secret(rows).endswith("[redacted]")
+
+
+def command_request(rows: list[str]) -> str:
+    """The rows of a shell command worded to follow "asks to", up to the first secret and cut at COMMAND_LENGTH."""
+    shown = short_paths(until_secret(rows))
+    return "run " + (shown if len(shown) <= COMMAND_LENGTH else shown[:COMMAND_LENGTH - 1] + "…")
+
+
 def program_words(segment: str) -> list[str]:
     """A command segment's words from its program on, past any leading variable settings."""
     words = segment.split()
@@ -1478,13 +1516,24 @@ def tool_request(pending: PendingTool) -> str | None:
         command = arguments.get("command")
         if not isinstance(command, str) or not command.strip():
             return "run a shell command"
-        shown = short_paths(" ".join(command.split()))
-        return "run " + (shown if len(shown) <= COMMAND_LENGTH else shown[:COMMAND_LENGTH - 1] + "…")
+        return command_request(command.split("\n"))
     if pending.name not in FILE_TOOLS:
         return None
     verb, key = FILE_TOOLS[pending.name]
     path = arguments.get(key)
     return f"{verb} {' '.join(file_name(path).split())}" if isinstance(path, str) else None
+
+
+def script_description(pending: PendingTool) -> str:
+    """The description of a code mode script. A Poll call waits for the newest REPL call before it."""
+    arguments = pending.input
+    nothing: dict[str, object] = {}
+    if pending.name == "Poll" and pending.transcript is not None:
+        with suppress(OSError):
+            arguments = next((block.get("input", nothing) for line in lines_from_end(pending.transcript) if b'"REPL"' in line
+                              for block in reversed(blocks_of(transcript_entry(line))) if block.get("name") == "REPL"), nothing)
+    description = arguments.get("description")
+    return " ".join(description.split()).rstrip(".") if isinstance(description, str) else ""
 
 
 def bash_paragraphs(above: list[str]) -> list[list[str]] | None:
@@ -1542,25 +1591,53 @@ def outside_request(above: list[str], command: str) -> str | None:
     return f"{verb} {kind}{name}, which is outside its allowed folders"
 
 
+def screen_command(pane: str) -> list[str]:
+    """The command rows of the Bash prompt on screen; none when it shows no command."""
+    lines = herdr.plain_screen(pane).splitlines()[-PROMPT_LINES:]
+    layout = bash_permission_layout([line.strip(FRAME) for line in lines])
+    if layout is None:
+        return []
+    body = lines[layout[0]:layout[1]]
+    if (ruled := ruled_command(body)) is not None:
+        return [] if "\0" in ruled else [row for row in ruled.split("\n") if row.strip()]
+    rows = list(takewhile(bool, "\n".join(line.strip(" \t│┃") for line in body).strip().split("\n")))
+    if rows and DEFAULT_DESCRIPTION.fullmatch(rows[0]):
+        rows = rows[1:]
+    # A row with a part of a secret can look like a description, so all rows stay.
+    if has_secret(rows):
+        return rows
+    if rows and SENTENCE_START.match(rows[0]):
+        rows = rows[1 + len(list(takewhile(SENTENCE_REST.fullmatch, rows[1:]))):] or rows[1:]
+    return list(takewhile(lambda row: not (
+        SENTENCE_START.match(row) or DEFAULT_DESCRIPTION.fullmatch(row) or AUTO_DENY_BANNER.match(row)), rows))
+
+
 def prompt_request(pane: str, pending: PendingTool | None = None) -> str:
     """What the permission prompt asks to do, worded to follow "asks to".
 
     The pending tool call in the transcript names the request best; the prompt at the pane's bottom is
-    read when there is none. A long path shows as its file name, and a Bash command is cut at COMMAND_LENGTH.
+    read when there is none, and for a REPL or Poll call. A long path shows as its file name. A command shows up to
+    its first secret and is cut at COMMAND_LENGTH.
     """
     lines = [line.strip(FRAME) for line in pane.splitlines()[-PROMPT_LINES:]]
     asked = [(index, found) for index, line in enumerate(lines) if (found := PROMPT_QUESTION.search(line))]
     above = lines[:asked[-1][0]] if asked else []
     paragraphs = bash_paragraphs(above)
-    if pending is None and paragraphs is not None:
+    hidden = paragraphs is not None and has_secret([line for paragraph in paragraphs for line in paragraph])
+    if pending is None and paragraphs is not None and not hidden:
         outside = outside_request(above, " ".join(line for paragraph in paragraphs for line in paragraph))
     else:
         outside = None
-    request = outside or (tool_request(pending) if pending is not None else None)
+    request = until_secret([outside]) if outside else (tool_request(pending) if pending is not None else None)
     if request is None:
-        if not asked:
-            return UNKNOWN_REQUEST
-        request = screen_request(above, asked[-1][1]["ask"].strip())
+        ask = asked[-1][1]["ask"].strip() if asked else "proceed"
+        request = "run a shell command" if hidden and ask == "proceed" else screen_request(above, until_secret([ask]))
+        script = pending if pending is not None and pending.name in ("REPL", "Poll") and ask == "proceed" else None
+        unnamed = request in ("run a shell command", UNKNOWN_REQUEST) or DEFAULT_DESCRIPTION.match(request.removeprefix("run a shell command to "))
+        if (script or unnamed) and (command := screen_command(pane)):
+            request = command_request(command)
+        elif script and (description := script_description(script)):
+            request = f"run a script: {until_secret([description])}"
     return short_paths(request)
 
 
@@ -1669,7 +1746,7 @@ def delegate_command(call: PendingTool | None) -> tuple[str, str] | None:
 
 
 def ruled_command(lines: list[str]) -> str | None:
-    """The command that stands between two dotted rules, without its spaces; None for another layout.
+    """The rows of the command that stands between two dotted rules; None for another layout.
 
     Claude Code breaks a long command at the pane's width, so the line breaks and the spaces there prove nothing.
     """
@@ -1677,7 +1754,7 @@ def ruled_command(lines: list[str]) -> str | None:
     if len(rules) < 2:
         return None
     rows = [COMMAND_ROW.fullmatch(line) for line in lines[rules[0] + 1:rules[-1]]]
-    return "".join("".join((row["text"] or "").split()) if row is not None else "\0" for row in rows)
+    return "\n".join(row["text"] or "" if row is not None else "\0" for row in rows)
 
 
 def top_priority_screen(pane: str, command: str, *, has_description: bool) -> bool:
@@ -1692,7 +1769,7 @@ def top_priority_screen(pane: str, command: str, *, has_description: bool) -> bo
         return False
     start, end, anchor = layout
     if (shown := ruled_command(lines[start:end])) is not None:
-        return shown == "".join(command.split())
+        return "".join(shown.split()) == "".join(command.split())
     for i in reversed(range(start, end)):
         if banner := AUTO_DENY_BANNER.match(labels[i]):
             tail = " ".join([labels[i][banner.end():], *labels[i + 1:end]]).strip()
@@ -1752,18 +1829,20 @@ def log_decision(agent: str, subject: str, decision: str) -> None:
 
 
 def log_skip(agent: str, subject: str, reason: str, last: str) -> None:
-    """Log each new reason that keeps a prompt open. A sent Escape has its own line, so its later checks add none."""
-    if reason not in (last, ESCAPE_ALREADY_SENT, REFUSAL_ALREADY_RECORDED):
+    """Log each new reason that keeps a prompt open."""
+    if reason != last:
         log_decision(agent, subject, f"not refused: {reason}")
 
 
 def save_top_priority_skip(path: Path, attempt: TopPriorityAttempt, reason: str, now: float,
-                           *, screen: tuple[str, ...] = (), waiting: bool = False) -> None:
+                           *, screen: tuple[str, ...] = (), logged: bool = True) -> None:
     reason = " ".join(reason.splitlines())
     subject = "delegate" if attempt.get("delegate_to") else "top priority"
     print(f"stall-watch: {attempt['agent']}: {subject} prompt: {reason}", file=sys.stderr)
-    if not waiting:
-        log_skip(attempt["agent"], f"{subject} prompt", reason, attempt.get("last_skip", ""))
+    # A sent Escape and a refusal have their own lines, so later checks add none.
+    if logged and not (attempt["escaped"] or attempt["refused"]):
+        log_skip(attempt["agent"], f"{subject} prompt", reason, attempt.get("last_logged", ""))
+        attempt["last_logged"] = reason
     attempt["last_skip"] = reason
     attempt["last_skip_at"] = now
     if screen:
@@ -1776,7 +1855,10 @@ def save_top_priority_skip(path: Path, attempt: TopPriorityAttempt, reason: str,
 def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, session: str, pid: int,
                               call: PendingTool, command: str, now: float, delay: float, deadline: float,
                               *, blocked: bool = True, inspection_error: str = "", delegate_to: str = "") -> None:
-    """Save the call, then refuse it only while the named pane still shows its prompt."""
+    """Save the call, then refuse it only while the named pane still shows its prompt.
+
+    When blocked is false, the watcher found no prompt or could not look, so fire.log gets no reason.
+    """
     if not call.id or call.transcript is None or pid <= 0:
         return
     identity = hashlib.sha256(f"{session}\0{call.id}".encode()).hexdigest()
@@ -1797,23 +1879,23 @@ def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, s
         save_top_priority_skip(path, attempt, "pane shows a credential prompt", now)
         return
     if started is not None and call.started < started:
-        save_top_priority_skip(path, attempt, "call started before the current Claude process", now)
+        save_top_priority_skip(path, attempt, "call started before the current Claude process", now, logged=blocked)
         return
     if attempt["refused"] or attempt["escaped"]:
         save_top_priority_skip(path, attempt, REFUSAL_ALREADY_RECORDED if attempt["refused"] else ESCAPE_ALREADY_SENT, now)
         return
     if inspection_error:
-        save_top_priority_skip(path, attempt, inspection_error, now)
+        save_top_priority_skip(path, attempt, inspection_error, now, logged=blocked)
         return
     if time.monotonic() >= deadline:
-        save_top_priority_skip(path, attempt, "pane inspection deadline exhausted", now)
+        save_top_priority_skip(path, attempt, "pane inspection deadline exhausted", now, logged=blocked)
         return
     if not blocked:
-        save_top_priority_skip(path, attempt, "producer pane is not blocked", now)
+        save_top_priority_skip(path, attempt, "producer pane is not blocked", now, logged=False)
         return
     if now - call.started < delay:
         save_top_priority_skip(path, attempt, "stall delay has not elapsed", now,
-                               screen=permission_screen(pane, claude=True), waiting=True)
+                               screen=permission_screen(pane, claude=True), logged=False)
         return
     labels = [line.strip(FRAME) for line in pane.splitlines()[-PROMPT_LINES:]]
     layout = bash_permission_layout(labels)
@@ -2040,7 +2122,9 @@ def save_prompt_skip(watch: WatchedUnit | WatchedShowrunner, prompt: PromptWait,
                      *, screen: tuple[str, ...] = ()) -> None:
     reason = " ".join(reason.splitlines())
     print(f"stall-watch: {watch.name}: permission refusal: {reason}", file=sys.stderr)
-    log_skip(watch.name, "permission prompt", reason, prompt.get("last_skip", ""))
+    # A sent Escape has its own line, so later checks add none.
+    if not prompt.get("escaped"):
+        log_skip(watch.name, "permission prompt", reason, prompt.get("last_skip", ""))
     prompt["last_skip"] = reason
     prompt["last_skip_at"] = now
     if screen:
@@ -2140,6 +2224,8 @@ def refuse_permission_prompt(watch: WatchedUnit | WatchedShowrunner, prompt: Pro
         save_prompt_skip(watch, prompt, f"{error}: {failure}" if failure else str(error), now)
         return False
     prompt["escaped"] = True
+    # A dialog that stays after Escape waits a new prompt_alert_seconds.
+    _ = prompt.pop("refusal_failed_at", None)
     save_prompt(watch.prompt_path, prompt)
     log_decision(watch.name, "permission prompt", "Escape sent")
     if call is not None and call.id and call.transcript is not None:
@@ -2447,6 +2533,50 @@ def registered_prompt_work(record: staff.StaffSnapshot, observed: session_staff.
     return work
 
 
+def refusal_failure_recipient(row: staff.StaffRow, record: staff.StaffSnapshot) -> duty_alert.Recipient:
+    """Choose who hears that the watcher cannot refuse the question of this producer or worker."""
+    if row.kind == "worker":
+        if (parent := record.parent_of(row)) is None:
+            raise tunables.Unusable("the worker has no staff parent")
+        return duty_alert.Recipient(parent.id)
+    duty = staff.Duty.MISSING_AGENT_QUESTIONS
+    recipient = duty_alert.recipient(duty, record)
+    # An agent that waits at its own prompt cannot answer.
+    if recipient.staff_id == row.id:
+        recipient = duty_alert.Recipient(duty_alert.default_owner(duty, record))
+    if recipient.staff_id == row.id:
+        raise tunables.Unusable("the default owner is the producer that waits")
+    return recipient
+
+
+def queue_refusal_failure(row: staff.StaffRow, watch: WatchedUnit | WatchedShowrunner, record: staff.StaffSnapshot,
+                          now: float, zone: ZoneInfo, alert_seconds: float, pending: list[Delivery]) -> None:
+    """Send one notice when the refusal of a question still fails alert_seconds after its first failure."""
+    prompt = saved_prompt(watch.prompt_path)
+    # A skip saved in this pass means that the refusal failed in this pass.
+    if prompt is None or prompt.get("last_skip_at") != now or "told" in prompt:
+        return
+    if "refusal_failed_at" not in prompt:
+        prompt["refusal_failed_at"] = now
+        save_prompt(watch.prompt_path, prompt)
+    if now - prompt["refusal_failed_at"] < alert_seconds or not switch.allowed(PROMPT_ALERT):
+        return
+    try:
+        recipient = refusal_failure_recipient(row, record)
+    except (OSError, ValueError) as error:
+        print(f"stall-watch: {watch.name}: no recipient for the failed refusal: {error}", file=sys.stderr)
+        return
+    reason = prompt.get("last_skip", "")
+    # The unknown line itself can hold command text.
+    reason = UNREAD_LAST_LINE if reason.startswith(UNREAD_LAST_LINE) else reason
+    since = datetime.fromtimestamp(prompt["since"], zone).strftime("%H:%M %Z")
+    text = recipient.message(f"{watch.name} on {machine_name()} waits at a permission prompt since {since}. "
+                             + f"stall-watch could not refuse the prompt. Reason: {reason}.")
+    pending.append(Delivery(watch.prompt_path, "prompt-owner", session_send.send_argv(
+        "--to", recipient.address, "--from", SENDER, "--key", f"{watch.prompt_key}:owner:{prompt['created']}",
+        "--once-per-key", "--text", text, send_script=SEND, urgent=False)))
+
+
 def watch_registered_prompt(inspection: PromptInspection, watch: WatchedUnit | WatchedShowrunner,
                             record: staff.StaffSnapshot, now: float, deadline: float,
                             alert_seconds: float, grace: float, pending: list[Delivery]) -> None:
@@ -2494,7 +2624,7 @@ def watch_registered_prompt(inspection: PromptInspection, watch: WatchedUnit | W
     print(f"inspected {row.kind.removeprefix('test_')} {row.name}: permission prompt")
     alerts = row.kind in ("showrunner", "test_showrunner")
     try:
-        zone = user_zone() if alerts else ZoneInfo("UTC")
+        zone = user_zone()
     except (OSError, ValueError) as error:
         print(f"stall-watch: {row.name}: {error}", file=sys.stderr)
         zone = ZoneInfo("UTC")
@@ -2508,6 +2638,8 @@ def watch_registered_prompt(inspection: PromptInspection, watch: WatchedUnit | W
     queue_prompt(watch, recipient, pane, row.current_session, observed_at, now, zone, alert_seconds, grace,
                  pending, claude=inspection.claude, place=inspection.place, pid=inspection.pid, deadline=deadline,
                  alerts=alerts, producer=producer)
+    if row.kind in ("producer", "worker"):
+        queue_refusal_failure(row, watch, record, now, zone, alert_seconds, pending)
 
 
 class CheckpointRecipient(NamedTuple):

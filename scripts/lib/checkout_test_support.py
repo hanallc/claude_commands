@@ -11,8 +11,10 @@ import shlex
 import subprocess
 import sys
 
+from scripts.lib.git_test_support import commit_repository
 from scripts.lib.helper_tree_test_support import runtime_files as runtime_files
 from scripts.lib.python_startup.sitecustomize import TEST_STARTUP_FILES, TEST_RUNNER_FILES, startup_pythonpath
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 SOURCE = Path(__file__).resolve().parents[2]
@@ -224,3 +226,86 @@ def run_gate_test_fixture(case: Path, arguments: list[str], environment: dict[st
         gate.kill_job_group(job)
         job.output.close()
     return subprocess.CompletedProcess(arguments, status, log.read_text(), "")
+
+
+# Run an installed program. Each start uses one step: "<point> <action>". The point is "lock" (a take of the code lock)
+# or the name of a module (its import). The action is a commit that the checkout moves to, or "fail".
+_MOVING_LAUNCHER = """import fcntl, os, runpy, subprocess, sys
+from pathlib import Path
+program, steps, starts = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+sys.argv = [str(program), *sys.argv[4:]]
+with starts.open("a") as output:
+    output.write(f"{os.getpid()} {sys.argv[1:]}\\n")
+step, _, rest = steps.read_text().partition("\\n")
+steps.write_text(rest)
+point, _, action = step.partition(" ")
+lock = fcntl.flock
+
+def reach(name, failure):
+    global action
+    if name != point or not action:
+        return
+    if action == "fail":
+        raise failure
+    commit, action = action, ""
+    subprocess.run(["git", "-C", str(program.parent), "reset", "-q", "--hard", commit], check=True)
+
+def flock(target, mode):
+    if str(getattr(target, "name", "")).endswith("live-settings/waiting.lock"):
+        reach("lock", OSError("fixture lock failure"))
+    lock(target, mode)
+
+class Imports:
+    def find_spec(self, name, path, target=None):
+        reach(name, ImportError("fixture import failure"))
+
+fcntl.flock = flock
+sys.meta_path.insert(0, Imports())
+runpy.run_path(str(program), run_name="__main__")
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class MovingCheckout:
+    """An installed checkout with an old and a new commit of one program. It moves during the start of the program."""
+
+    program: Path
+    old: str
+    new: str
+    steps: Path
+    starts: Path
+
+    def arrange(self, *steps: str) -> None:
+        """Go back to the old commit, and give one step to each start."""
+        _ = subprocess.run(["git", "-C", str(self.program.parent), "reset", "-q", "--hard", self.old], check=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        _ = self.steps.write_text("".join(f"{step}\n" for step in steps))
+        _ = self.starts.write_text("")
+
+    def arguments(self, *arguments: str) -> list[str]:
+        """Give the Python arguments that run the program."""
+        return ["-c", _MOVING_LAUNCHER, str(self.program), str(self.steps), str(self.starts), *arguments]
+
+
+def moving_checkout(folder: Path, program: str, old_text: str, new_text: str) -> MovingCheckout:
+    """Install the runtime files in a new repository. Its new commit replaces old_text in the program.
+
+    In the new commit, staff.py and gate.py also import a name that the old atomic_file.py does not have.
+    """
+    checkout = folder / "moving-checkout"
+    checkout.mkdir()
+    copy_runtime(checkout)
+    _ = (checkout / ".gitignore").write_text("__pycache__/\n")
+    _ = subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True, timeout=TEST_HANG_GUARD_SECS)
+    old = commit_repository(checkout, "old code")
+    path = checkout / program
+    source = path.read_text()
+    if old_text not in source:
+        raise ValueError(f"{program} does not contain {old_text!r}")
+    _ = path.write_text(source.replace(old_text, new_text))
+    for module, line in (("lib/atomic_file.py", "NEW_NAME = 1"),
+                         ("production/staff.py", "from scripts.lib.atomic_file import NEW_NAME"),
+                         ("production/gate.py", "from scripts.lib.atomic_file import NEW_NAME")):
+        with (checkout / "scripts" / module).open("a") as output:
+            _ = output.write(line + "\n")
+    return MovingCheckout(path, old, commit_repository(checkout, "new code"), folder / "moves", folder / "starts")

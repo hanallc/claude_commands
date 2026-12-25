@@ -1,21 +1,25 @@
 """Test that the item reads of the user run before the start jobs of a restarted server."""
 from __future__ import annotations
 
+import math
 import os
 import queue
 import sys
+import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from typing import override
 from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import list_records, staff
-from scripts.review_links import review_page, serve, start_order, studio_page
+from scripts.review_links import review_page, review_submissions, serve, start_order, studio_page
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.server_test_support import ReviewLinksTestServer
 from scripts.review_links.start_order import StartJob, StartOrder
@@ -56,6 +60,37 @@ class Turns:
 
         with patch.object(StartOrder, "wait_turn", record):
             yield
+
+
+class NewsWaits(threading.Condition):
+    """Count the waits. Only an event ends a wait."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.count: int = 0
+        self.started: threading.Event = threading.Event()
+
+    @override
+    def wait_for[T](self, predicate: Callable[[], T], timeout: float | None = None) -> T:
+        self.count += 1
+        self.started.set()
+        return super().wait_for(predicate, TEST_HANG_GUARD_SECS)
+
+
+class NewsReviewCache(review_page.ReviewSnapshotCache):
+    @override
+    def __post_init__(self) -> None:
+        self._condition: threading.Condition = NewsWaits()
+        super().__post_init__()
+
+    @property
+    def news_waits(self) -> NewsWaits:
+        assert isinstance(self._condition, NewsWaits)
+        return self._condition
+
+    @override
+    def _build_from_stores(self) -> review_page.ReviewSnapshot:
+        raise OSError("The fixture build fails.")
 
 
 class StartOrderTests(unittest.TestCase):
@@ -99,6 +134,34 @@ class StartOrderTests(unittest.TestCase):
                 self.assertEqual({turns.next() for _ in StartJob}, {(job, True) for job in StartJob})
             self.assertGreaterEqual(time.monotonic(), opened + 0.1)
 
+    def test_no_job_waits_after_the_hard_end(self) -> None:
+        with limits(NEVER, 0.0):
+            order = StartOrder()
+            order.hold()
+            with order.item_read():
+                self.assertTrue(order.wait_turn(StartJob.SWEEP))
+
+    def test_only_one_news_request_waits_for_the_first_review_build(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cache = NewsReviewCache(root, start_worker=False)
+        with limits(NEVER, NEVER), ThreadPoolExecutor(max_workers=1) as worker:
+            cache.readers.start_order.hold()
+            cache.start()
+            first = worker.submit(cache.read_news)
+            try:
+                self.assertTrue(cache.news_waits.started.wait(TEST_HANG_GUARD_SECS))
+                cache.read_news()
+                self.assertEqual(cache.news_waits.count, 1)
+                # The build fails, so a request after the next quiet period waits again.
+                cache.readers.start_order.need(StartJob.REVIEW)
+                first.result(timeout=TEST_HANG_GUARD_SECS)
+                cache.readers.review.last_read = -math.inf
+                cache.read_news()
+                self.assertEqual(cache.news_waits.count, 2)
+            finally:
+                cache.readers.start_order.stop()
+                cache.close()
+
 
 @unittest.skipUnless(sys.platform == "linux", "The memory file needs Linux.")
 class RestartedServerTests(ReviewLinksServerFixture):
@@ -120,6 +183,8 @@ class RestartedServerTests(ReviewLinksServerFixture):
     def restarted(self, *, passed_page: bool = True) -> Generator[ReviewLinksTestServer]:
         """Start the next server. Only an event starts a job when the last server passed its page."""
         _ = self.server.studio_cache.read("")
+        # The start of a live server saves this fact. With it, the next server checks the reply proofs in a start job.
+        _ = review_submissions.move_reply_proofs(review_submissions.LocalProofMove(self.root), dry_run=False)
         with limits(NEVER, NEVER), self.server.studio_cache.page_for_restart() as page:
             assert page is not None
             passed = {serve.STUDIO_PAGE_FD: str(os.dup(page))} if passed_page else {}
@@ -172,7 +237,9 @@ class RestartedServerTests(ReviewLinksServerFixture):
     def test_a_review_visit_starts_the_review_build_at_once(self) -> None:
         with self.restarted():
             self.wait_for_all_jobs()
-            self.assertEqual(self.request(review_page.PAGE_PATH + "?index=1").status, 200)
+            # The server holds a browser visit until the first build ends.
+            visit = self.request(review_page.PAGE_PATH + "?index=1", headers={"Accept": "text/html"})
+            self.assertEqual(visit.status, 200)
             self.assertEqual(self.turns.next(), (StartJob.REVIEW, True))
             self.assertTrue(self.turns.ended.empty())
 
@@ -184,6 +251,33 @@ class RestartedServerTests(ReviewLinksServerFixture):
             self.assertEqual({self.turns.next(), self.turns.next()}, {(StartJob.REVIEW, True), (StartJob.STUDIO, True)})
             self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
             self.assertTrue(self.turns.ended.empty())
+
+    def test_the_snapshot_sweep_waits_for_its_turn(self) -> None:
+        # The last server can still sweep, and only the sweep of the next server counts.
+        assert self.server.snapshot_sweep is not None
+        self.server.snapshot_sweep.join(TEST_HANG_GUARD_SECS)
+        with patch.object(serve, "sweep_snapshots", return_value=0) as sweep, self.restarted() as server:
+            self.wait_for_all_jobs()
+            waiting = server.snapshot_sweep
+            assert waiting is not None
+            # An hourly sweep that is due during the wait does not start a second one.
+            server.start_snapshot_sweep()
+            self.assertIs(server.snapshot_sweep, waiting)
+            sweep.assert_not_called()
+            server.studio_cache.readers.start_order.need(StartJob.SWEEP)
+            self.assertEqual(self.turns.next(), (StartJob.SWEEP, True))
+            waiting.join(TEST_HANG_GUARD_SECS)
+            sweep.assert_called_once()
+
+    def test_a_server_stop_during_the_wait_runs_no_sweep(self) -> None:
+        assert self.server.snapshot_sweep is not None
+        self.server.snapshot_sweep.join(TEST_HANG_GUARD_SECS)
+        with patch.object(serve, "sweep_snapshots", return_value=0) as sweep:
+            with self.restarted() as server:
+                self.wait_for_all_jobs()
+            assert server.snapshot_sweep is not None
+            self.assertFalse(server.snapshot_sweep.is_alive())
+            sweep.assert_not_called()
 
     def test_no_job_waits_without_a_passed_page(self) -> None:
         with self.restarted(passed_page=False):
