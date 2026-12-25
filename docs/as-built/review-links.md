@@ -3807,7 +3807,7 @@ Closing the item removes a start notice but keeps pending user words.
 A List stop lets the current item finish. The next run resumes with pending items.
 A refusal before transport is a failure on every path.
 Tell keeps the parking time.
-Tell clears Needs me in the same write that saves the feedback. Tell moves a Delivered item to Working.
+Tell clears Needs me in the same write that saves the feedback. **Start now** in the owner queue also clears Needs me. Tell moves a Delivered item to Working.
 Close hides the item at once and closes it when the save succeeds.
 Park moves an item to the parked group at once.
 The item stays visible in All if it matches the other filters.
@@ -3877,7 +3877,7 @@ The browser removes each request after confirmed delivery or a final refusal.
 Each retry button shows the saved words and the recipients for that delivery.
 The retry leaves the current priority and any newer draft edits in place.
 At startup and each minute, the server retries pending notices and words that need confirmation.
-It also retries an alerted notice that saved its missing recipients, has `typed_words` set to true, or is a Studio save notice.
+It also retries an alerted notice that saved its missing recipients, has `typed_words` set to true, is a Studio save notice, or is the start message of **Start now**.
 An older alerted record without these fields requires an explicit retry.
 The timer starts a new run only after the previous run ends.
 Only startup recovery prepares priority words and restores saved questions.
@@ -4556,6 +4556,8 @@ It leaves out Plans and Questions, because they have no place in the queue.
 This keeps the order that the page shows until the move.
 **Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
+The item log shows this message as **Start message for**, **Start message sent to** or **Start message could not reach** the owner.
+The message does not count as words of nate.
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
 Each action moves its row at the press: Top and Bottom of queue into Queued, Start now into Working.
 A failed save puts the row back, shows its reason in the queue head and reads the queue again.

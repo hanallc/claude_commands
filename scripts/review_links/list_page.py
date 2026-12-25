@@ -970,12 +970,13 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                 or (content.action == "follower-start" and content.state == "sent")):
             return ""
         label = ("Words for" if content.studio_save_notice else
-                 {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state])
+                 ("Start message" if content.start_message else "Feedback")
+                 + {"pending": " for", "sent": " sent to", "alerted": " could not reach"}[content.state])
         if content.action_words_unconfirmed:
             label = "Feedback delivery unconfirmed to"
         recipients = " and ".join(names.html(identity, owner_name(names.members, identity))
                                   for identity in (content.failed_recipients or content.recipient_ids(keeper)))
-        body = label + " " + recipients + by
+        body = label + " " + recipients + ("" if content.start_message else by)
         body += item_text_html(content.words, paragraphs=True)
     elif isinstance(content, list_records.QuestionAnswered):
         question = "Answer"
@@ -1486,7 +1487,7 @@ def unconfirmed_list_words(item: list_records.ListItem) -> Iterable[tuple[str, l
     for notice in the_list.feedback_requests(item).values():
         if isinstance(notice.priority, list_records.PriorityWordsRequest) and notice.priority.save is list_records.PriorityWordsSave.NOT_SAVED:
             continue
-        if notice.state == "sent" and not notice.action_words_unconfirmed:
+        if notice.start_message or notice.state == "sent" and not notice.action_words_unconfirmed:
             continue
         if notice.carries_action_words or notice.typed_words and notice.action != "action-words":
             yield notice.request, notice
@@ -5211,7 +5212,7 @@ def start(address: ListActionRequest, *, work_on_now: bool
             if isinstance(started.owner, list_records.UnassignedOwner):
                 return change_page.NoMessageDelivery()
             feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
-                address.request, the_list.start_words(keeper, started), recipient=started.owner,
+                address.request, the_list.start_words(keeper, started), action="action-words", recipient=started.owner,
                 origin=list_records.PageNoticeOrigin.STUDIO))
     if not isinstance(feedback, list_records.PageFeedback) or feedback.state != "pending":
         return change_page.NoMessageDelivery()
