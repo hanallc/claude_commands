@@ -17,6 +17,7 @@ from scripts.lib.process_group import send_process_group
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.prioritize.tests.test_renumber import GOALS, issue_text
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 PRIORITIZE_DIR = Path(__file__).parents[1]
 RUN_WATCHER = PRIORITIZE_DIR / "run_watcher.sh"
@@ -31,7 +32,7 @@ PY_SHIM = PRIORITIZE_DIR.parent / "lib" / "py"
 
 @final
 class WatcherFixture:
-    def __init__(self) -> None:
+    def __init__(self, home: Path) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
         self.issues = self.root / "issues"
@@ -39,13 +40,14 @@ class WatcherFixture:
         self.goals = self.root / "prioritization goals.md"
         _ = self.goals.write_text("# Goals\n", encoding="utf-8")
         self.cache = self.root / "cache"
-        self.state = self.root / "state"
+        self.state = home / ".local/state/hanadocs-prioritize"
         self.snapshot = self.root / "snapshot.py"
         self.renumber = self.root / "renumber.py"
         self.signature = self.root / "watch_signature.py"
         self.watcher = self.root / "run_watcher.sh"
         self.owner_release = self.root / "release-owner"
         self.failing_owner = self.root / "failing_owner.py"
+        self.trim_log = PRIORITIZE_DIR.parent / "lib/trim_log.py"
 
         _ = self.snapshot.write_text(
             """#!/usr/bin/env python3
@@ -114,7 +116,7 @@ raise SystemExit(2)
             'CACHE_DIR="${XDG_CACHE_HOME:-$HOME/$([ "$(uname -s)" = Darwin ] && echo Library/Caches || echo .cache)}/hanadocs-prioritize"': (
                 f'CACHE_DIR="{self.cache}"'
             ),
-            'STATE_DIR="/tmp/hanadocs-prioritize"': f'STATE_DIR="{self.state}"',
+            'TRIM_LOG_TOOL="$HOME/.claude/scripts/lib/trim_log.py"': f'TRIM_LOG_TOOL="{self.trim_log}"',
             'DEBOUNCE_SECONDS="0.25"': 'DEBOUNCE_SECONDS="0.01"',
             'POLL_SECONDS="0.5"': 'POLL_SECONDS="0.02"',
             'ERROR_RETRY_SECONDS="5"': 'ERROR_RETRY_SECONDS="0.05"',
@@ -181,7 +183,7 @@ class RunWatcherTests(ScriptRepositoryTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        self.fixture = WatcherFixture()
+        self.fixture = WatcherFixture(self.home)
 
     @override
     def tearDown(self) -> None:
@@ -208,12 +210,7 @@ class RunWatcherTests(ScriptRepositoryTestCase):
             [sys.executable, str(self.fixture.failing_owner), str(self.fixture.owner_release)]
         )
         try:
-            result = subprocess.run(
-                ["bash", str(self.fixture.watcher)],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            result = self.run_in_repo("bash", str(self.fixture.watcher))
             self.assertEqual(result.returncode, BUSY_EXIT)
             self.assertTrue((self.fixture.state / "pending").exists())
         finally:
@@ -230,6 +227,7 @@ class RunWatcherTests(ScriptRepositoryTestCase):
         )
         daemon = self.enterContext(launch_process(
             ["bash", str(self.fixture.watcher), "--daemon"],
+            env=self.environment,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         ))
@@ -311,6 +309,7 @@ raise SystemExit(0)
 
         daemon = self.enterContext(launch_process(
             ["bash", str(self.fixture.watcher), "--daemon"],
+            env=self.environment,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         ))
@@ -334,6 +333,49 @@ raise SystemExit(0)
             if daemon.poll() is None:
                 send_process_group(daemon.pid, signal.SIGTERM)
                 _ = daemon.wait(timeout=TEST_HANG_GUARD_SECS)
+
+    def _limit_event_log(self) -> None:
+        config = self.root / "config"
+        _ = write_config_fixture(config / "watcher_logs.conf", "events_log_max_mib=1\n")
+        self.environment["CONF_DIR"] = str(config)
+
+    def test_a_run_in_a_plain_home_keeps_its_state_in_the_state_folder(self) -> None:
+        del self.environment["XDG_STATE_HOME"]
+        for name in ("launchctl", "systemctl"):
+            _ = self.stub(name, "raise SystemExit(1)\n")
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({path.name for path in self.fixture.state.iterdir()},
+                         {"events.log", "last-status", "runner.lock"})
+        status = self.script("prioritize/status_watcher.sh")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("last status: ok ", status.stdout)
+        self.assertIn("renumber completed, validated", status.stdout)
+
+    def test_a_run_trims_a_large_event_log_before_its_first_line(self) -> None:
+        self._limit_event_log()
+        self.fixture.state.mkdir(parents=True)
+        _ = self.fixture.event_log.write_text("old line\n" * 200_000, encoding="utf-8")
+        self.fixture.event_log.chmod(0o600)
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.fixture.event_log.read_text(encoding="utf-8")
+        self.assertLess(len(log), 600_000)
+        self.assertTrue(log.startswith("old line\n"))
+        self.assertIn("renumber completed, validated", log)
+        self.assertNotIn("trim failed", log)
+        self.assertEqual(self.fixture.event_log.stat().st_mode & 0o777, 0o600)
+
+    def test_a_failed_trim_writes_one_warning_and_the_ranking_completes(self) -> None:
+        broken = self.write(self.root / "broken_trim.py", 'raise SystemExit("first line\\nno limit")\n')
+        content = self.fixture.watcher.read_text(encoding="utf-8")
+        _ = self.fixture.watcher.write_text(content.replace(str(self.fixture.trim_log), str(broken)), encoding="utf-8")
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.fixture.event_log.read_text(encoding="utf-8")
+        self.assertEqual(log.count("warning: event log trim failed: no limit\n"), 1)
+        self.assertNotIn("first line", log)
+        self.assertIn("renumber completed, validated", log)
 
     def _make_filtered_git_vault(self, issue_name: str = "issue.md") -> Path:
         """Turn the fixture root into a vault wired exactly like the real one.
@@ -448,12 +490,7 @@ raise SystemExit(0)
         self.assertEqual(self._vault_status(), "")
         self._install_ranking_stubs(issue, rank="900001")
 
-        result = subprocess.run(
-            ["bash", str(self.fixture.watcher)],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
         # The write really happened, so the note on disk no longer matches its
@@ -525,12 +562,7 @@ raise SystemExit(renumber.main())
             issue.read_text(encoding="utf-8") + "a real edit\n", encoding="utf-8"
         )
 
-        result = subprocess.run(
-            ["bash", str(self.fixture.watcher)],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
         self.assertIn(" M issues/issue.md", self._vault_status())
@@ -693,12 +725,7 @@ os.execv(os.environ["TEST_REAL_GIT"], ["git", *args])
         )
         self._install_ranking_stubs(issue, rank="900003")
 
-        result = subprocess.run(
-            ["bash", str(self.fixture.watcher)],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
         log = self.fixture.event_log.read_text(encoding="utf-8")
@@ -722,6 +749,7 @@ raise SystemExit(0)
 
         daemon = self.enterContext(launch_process(
             ["bash", str(self.fixture.watcher), "--daemon"],
+            env=self.environment,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         ))

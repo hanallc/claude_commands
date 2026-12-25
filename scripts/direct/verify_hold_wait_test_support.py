@@ -10,8 +10,10 @@ from scripts.lib.checkout_test_support import fixture_shim_source
 
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
 
-from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
-from scripts.build_queue import placement
+from scripts.build_queue.admission_test_support import (
+    AdmissionFixture, caller_admission, caller_provider_controls, private_caller_provider,
+)
+from scripts.build_queue import admission_protocol as wire, placement
 
 import json
 import os
@@ -88,6 +90,41 @@ def wait_for_verify_state(ready: Callable[[], bool], directory: Path, process: M
     wait_until(lambda: ready() or process.poll() is not None, directory, processes=(process,))
     if not ready():
         raise AssertionError(f"verify exited {process.returncode} before {what}")
+
+
+def install_release_check(environment: dict[str, str], check: Path, state: Path, source: str) -> None:
+    """Replace the check that runs in each wait between two requests. Call this before verify.sh starts."""
+    _ = check.write_text(source)
+    environment.update(VERIFY_LOCAL_RELEASE_WAIT_SCRIPT=str(check),
+                       TEST_WAIT_EPISODE=str(state / "hold-episode"),
+                       TEST_WAIT_READY=str(state / "hold-ready"))
+
+
+def wait_for_hold(admission: AdmissionFixture, environment: Mapping[str, str], process: ManagedProcess[str],
+                  shell: int) -> None:
+    """Keep Verify in wait.sh with its traps set until a signal comes. Call this after the wait starts.
+
+    Verify and wait.sh replace each other with exec. Bash has no traps for about 5 ms during each exec, so a
+    stop signal in that gap ends Verify with no cleanup. The product still has this gap.
+
+    wait.sh sets its traps before it opens the start gate of its child, and it waits for the end of that child.
+    The hold runs in the child. Thus the ready file proves that the exec is complete and that no other can start.
+    """
+    episode, ready = Path(environment["TEST_WAIT_EPISODE"]), Path(environment["TEST_WAIT_READY"])
+
+    def name_waiting_episode(reply: wire.Reply) -> wire.Reply:
+        if isinstance(reply, wire.PlacementWait):
+            _ = episode.write_text(reply.episode)
+        return reply
+
+    admission.server.reply_filter = name_waiting_episode
+    try:
+        wait_for_verify_state(ready.exists, ready.parent, process, "the hold started")
+    except TimeoutError:
+        write_process_tree("verify signal hold")
+        raise AssertionError(f"The hold did not start for the verify.sh shell {shell}. " + (
+            f"The service told episode {episode.read_text()} to wait, but no program held it." if episode.exists()
+            else "The service sent no wait reply after the wait started.")) from None
 
 
 @contextmanager

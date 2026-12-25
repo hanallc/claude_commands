@@ -12,7 +12,7 @@ class Failed(Exception):
 
 
 def wait_for(reason: str, condition: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + manifest.read_proof().wait_seconds
+    deadline = time.monotonic() + manifest.wait_seconds()
     while not condition():
         if time.monotonic() >= deadline:
             raise Failed(reason)
