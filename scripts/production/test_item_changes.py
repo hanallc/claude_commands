@@ -1025,6 +1025,17 @@ class ItemWrites(ListPageFixture):
         self.assertIs(closed.state, records.ItemState.CLOSED)
         self.assertEqual(item_changes.cells(self.saved(), native).get("Verdict"), "works")
 
+    def test_answer_read_takes_the_image_lock_without_a_lists_folder(self) -> None:
+        root = self.root.resolve() / "reviews"
+        locks = (root / ".review-link-delivery.lock", root / ".change-image-references.lock")
+        for folder in (self.path.parent, self.root / "missing"):
+            with self.subTest(folder=folder.name), patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(folder)}):
+                with review.linked_answer_read_lock(root):
+                    self.assertEqual([file_lock.probe_existing_exclusive(lock) for lock in locks],
+                                     [file_lock.LockAvailability.HELD] * 2)
+                self.assertEqual([file_lock.probe_existing_exclusive(lock) for lock in locks],
+                                 [file_lock.LockAvailability.AVAILABLE] * 2)
+
     def test_close_hidden(self) -> None:
         native = self.native()
         reason = "Only the test changes."
