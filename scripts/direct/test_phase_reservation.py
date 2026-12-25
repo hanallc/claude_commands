@@ -159,6 +159,7 @@ def make_fixture_worktree(source: Path, unit: str, short_name: str) -> Path:
 
 RETIRED_ORPHAN: dict[str, object] = {"reservation_id": "r2", "lifecycle": {
     "status": "released_without_checkpoint", "disposition": {"kind": "retired_orphan"}}}
+UNKNOWN_RESERVATION: dict[str, object] = {"reservation_id": "r2", "status": "unknown_reservation"}
 
 
 @final
@@ -232,18 +233,35 @@ class WorktreeAttributionTests(unittest.TestCase):
             code = phase_reservation.main(args)
         return code, errors.getvalue()
 
-    def test_a_phase_worktree_keeps_the_work_name_of_its_first_reservation(self) -> None:
-        # List 3085: a second name for the same worktree made a second reservation, and berth refused the release.
-        from scripts.lib import berth_board
-
-        phases = {phase.phase: phase for phase in self.phases({"2": self.second})}
-        directory = phases["2"].directory
+    def worktree_with_a_mapped_name(self) -> tuple[phase_reservation.OpenPhase, str]:
+        """Phase 2 has its own worktree and no work name. Berth maps an earlier name to reservation r1."""
+        phase = next(each for each in self.phases({"2": self.second}) if each.phase == "2")
         first = "reservation.2026-12-14.21:40:49"
         ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
         ledger.mkdir(exist_ok=True)
         _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
             "fixture-session": {"reservation_id": "r1", "coordination_run_id": "c1"},
             first: {"reservation_id": "r1", "coordination_run_id": "c1"}}}))
+        (phase.directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
+        shutil.rmtree(phase.directory / phase_reservation.INSTANCE_NAMES_DIR, ignore_errors=True)
+        return phase, first
+
+    def test_a_worktree_gets_no_second_work_name_while_the_board_is_unavailable(self) -> None:
+        # List 6219: the old code read an unavailable board as no reservation, and saved a new name.
+        from scripts.lib import berth_board
+
+        phase, _ = self.worktree_with_a_mapped_name()
+        with (mock.patch.object(berth_board, "read_board", return_value=berth_board.BoardUnavailable("timed out")),
+              self.assertRaisesRegex(phase_reservation.StateRefused, r"board unavailable \(timed out\)")):
+            _ = phase_reservation._start_work_name(phase, session_id="fixture-session")  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(work_name.read_work_name(phase.directory), "")
+
+    def test_a_phase_worktree_keeps_the_work_name_of_its_first_reservation(self) -> None:
+        # List 3085: a second name for the same worktree made a second reservation, and berth refused the release.
+        from scripts.lib import berth_board
+
+        phase, first = self.worktree_with_a_mapped_name()
+        directory = phase.directory
         for holder, kept in ((self.second, True), (self.first, False)):
             with self.subTest(holder=holder.name):
                 (directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
@@ -251,7 +269,7 @@ class WorktreeAttributionTests(unittest.TestCase):
                 board = berth_board.Board((berth_board.Reservation("r1", "refs/heads/main", holder, "fixture", (),
                                                                  "active", "blocking"),))
                 with mock.patch.object(berth_board, "read_board", return_value=board):
-                    name = phase_reservation._start_work_name(phases["2"], session_id="fixture-session")  # pyright: ignore[reportPrivateUsage]
+                    name = phase_reservation._start_work_name(phase, session_id="fixture-session")  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(name == first, kept, name)
                 self.assertEqual(work_name.read_work_name(directory), name)
 
@@ -303,8 +321,11 @@ class WorktreeAttributionTests(unittest.TestCase):
         _ = (phase.directory.parent / "2" / phase_reservation.FILES_FILE).write_text("sibling.txt\n")
         return phase
 
-    def record_again(self, *, target: str = "refs/heads/main", refuse: str = "") -> tuple[int, str, list[list[str]]]:
-        """Run record-active with a berth that has its real request limit; return the paths of each check."""
+    def record_again(self, *, target: str = "refs/heads/main", refuse: str = "",
+                     sibling_checks: int = 0, board_answers: bool = True) -> tuple[int, str, list[list[str]]]:
+        """Run record-active with a berth that has its real request limit; return the paths of each check.
+
+        A sibling phase holds every path of the first `sibling_checks` checks."""
         from scripts.lib import berth_board
 
         checks: list[list[str]] = []
@@ -318,7 +339,7 @@ class WorktreeAttributionTests(unittest.TestCase):
                 self.assertEqual(arguments[1], "new")
                 arguments = arguments[2:]
             else:
-                self.assertEqual(checks, [], "a later check must name the reservation of the first one")
+                self.assertLessEqual(len(checks), sibling_checks, "a later check must name the reservation of the phase")
             checks.append(arguments)
             request = json.dumps([{"kind": "file", "path": path} for path in arguments], separators=(",", ":"))
             if len(request) > 16 * 1024:
@@ -327,15 +348,19 @@ class WorktreeAttributionTests(unittest.TestCase):
             if refuse in arguments:
                 return subprocess.CompletedProcess(command, 1, json.dumps(
                     {"status": "blocked_by_overlap", "message": f"{refuse} is held"}), "")
+            holder, mapping = (("sibling", phase_reservation.LEFT_UNMAPPED) if len(checks) <= sibling_checks
+                               else ("new", "published"))
             return subprocess.CompletedProcess(command, 0, json.dumps({
                 "status": phase_reservation.CLEAR, "payload": {"data": {"acquisition": {
-                    "reservation_id": "new", "coordination_run_id": "c2", "phase_start_head": "head"}}}}), "")
+                    "reservation_id": holder, "coordination_run_id": "c2", "phase_start_head": "head",
+                    "session_mapping_publication": {"status": mapping}}}}}), "")
 
         board = berth_board.Board((berth_board.Reservation("old", target, self.first, "refs/heads/reservation-home",
                                                          ("own.txt",), "released", "clear"),))
         errors = io.StringIO()
         with (mock.patch.object(phase_reservation, "lifecycle", return_value="released"),
-              mock.patch.object(berth_board, "read_board", return_value=board),
+              mock.patch.object(berth_board, "read_board",
+                                return_value=board if board_answers else berth_board.BoardUnavailable("timed out")),
               mock.patch.object(subprocess, "run", side_effect=berth),
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors)):
             code = phase_reservation.main(["record-active", "--session-dir", str(self.session),
@@ -378,6 +403,42 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertGreater(len(checks), 1)
         self.assertIn(f"{last} is held", errors)
         self.assertEqual(self.recorded(phase), "old")
+
+    def test_a_check_after_the_paths_of_a_sibling_does_not_continue_its_reservation(self) -> None:
+        # List 6215: the old code sent the next part with `--reservation sibling`, so the sibling got those paths.
+        phase = self.reopened_phase(300, on_main=False)
+        code, errors, checks = self.record_again(sibling_checks=1)
+        self.assertEqual(code, 0, errors)
+        self.assertGreater(len(checks), 2)
+        self.assertEqual(self.recorded(phase), "new")
+
+    def test_a_refusal_of_a_later_check_names_the_reservation_that_stays(self) -> None:
+        # List 6215: the old refusal gave only the message of berth, so nobody knew which reservation held paths.
+        _ = self.reopened_phase(300, on_main=False)
+        last = "scripts/a_long_folder_name_that_fills_the_request/a_file_with_a_long_name_0299.txt"
+        code, errors, _ = self.record_again(refuse=last)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{last} is held (reservation new stays with the paths of the earlier checks)", errors)
+
+    def test_a_phase_whose_commits_the_target_has_says_so(self) -> None:
+        # List 6215: the old code said that nothing of the phase changed since its baseline.
+        phase = self.reopened_phase(1, on_main=False)
+        _ = self.git(self.main, "merge", "-q", "--ff-only", self.git(self.first, "rev-parse", "HEAD"))
+        code, errors, checks = self.record_again()
+        self.assertEqual((code, checks), (1, []), errors)
+        self.assertIn("the merge target already has every change of this phase to its paths since its baseline", errors)
+        self.assertNotIn("nothing of this phase changed", errors)
+        self.assertEqual(self.recorded(phase), "old")
+
+    def test_a_phase_checks_every_path_while_the_board_is_unavailable(self) -> None:
+        # List 6219: the old code took the production branch, and left out paths that the real target can lack.
+        phase = self.reopened_phase(1, on_main=True)
+        with mock.patch.object(phase_reservation, "_claim_target", return_value=["--target", "main"]):
+            code, errors, checks = self.record_again(board_answers=False)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual({path for paths in checks for path in paths}, {
+            "own.txt", "scripts/a_long_folder_name_that_fills_the_request/a_file_with_a_long_name_0000.txt"})
+        self.assertEqual(self.recorded(phase), "new")
 
     def test_the_target_of_a_phase_with_no_reservation_is_the_production_merge_branch(self) -> None:
         from scripts.lib import berth_board
@@ -1833,6 +1894,134 @@ echo "$*" >> {shlex.quote(str(calls))}
             self.check_record_stays(directory, f"{checkpoint} is not on refs/remotes/origin/main")
             self.merge(checkpoint)
             self.check_record_closes(directory, checkpoint)
+
+    def open_phase_with_a_merged_checkpoint(self) -> tuple[Path, str]:
+        """Phase 2 is open with an Active record of r2, and main has the checkpoint of its history."""
+        directory, checkpoint = self.recorded_checkpoint(self.second)
+        phase_reservation._write_state(directory, {  # pyright: ignore[reportPrivateUsage]
+            "kind": phase_reservation.ACTIVE, "active_phase_reservation": {
+                "reservation_id": "r2", "coordination_run_id": "c2", "phase": "2", "phase_start_head": checkpoint}})
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object], mock.patch.dict(
+            os.environ, {"UNIT_HISTORY_DIR": str(self.session / "history")})))
+        fields = {"phase_id": "2", "phase_instance_id": "2"}
+        events = [{"event_type": "run_started"}, {"event_type": "phase_started", **fields},
+                  {"event_type": "checkpoint", "checkpoint_commit": checkpoint, **fields}]
+        path = plan_history.run_events_path(self.session)
+        path.parent.mkdir(parents=True)
+        _ = path.write_text("".join(json.dumps(event) + "\n" for event in events))
+        self.merge(checkpoint)
+        return directory, checkpoint
+
+    def check_open_phase_closes_only_at_its_checkpoint(self, data: dict[str, object]) -> None:
+        directory, checkpoint = self.open_phase_with_a_merged_checkpoint()
+        with self.berth_reports(data):
+            _ = (self.second / "later.txt").write_text("later\n")
+            self.check_record_stays(directory, "has uncommitted changes")
+            _ = self.git(self.second, "add", "later.txt")
+            _ = self.git(self.second, "commit", "-q", "-m", "later work")
+            self.check_record_stays(directory, f"is not its checkpoint {checkpoint}")
+            _ = self.git(self.second, "reset", "-q", "--hard", checkpoint)
+            self.check_record_closes(directory, checkpoint)
+
+    def test_clear_keeps_an_open_phase_that_edits_again_after_its_checkpoint(self) -> None:
+        # List 6219: the old code read only the merged checkpoint and closed the live record of the new edits.
+        self.check_open_phase_closes_only_at_its_checkpoint(UNKNOWN_RESERVATION)
+
+    def test_clear_closes_an_open_phase_whose_reservation_was_released(self) -> None:
+        # List 6219: the old code refused each open phase here, because no history proved its closure.
+        self.check_open_phase_closes_only_at_its_checkpoint({"reservation_id": "r2", "lifecycle": {
+            "status": "released_after_checkpoint", "disposition": {"kind": "kept_on_branch"}}})
+
+    def test_clear_keeps_a_released_open_phase_whose_checkpoint_is_not_on_the_target(self) -> None:
+        directory, checkpoint = self.open_phase_with_a_merged_checkpoint()
+        _ = self.git(self.main, "update-ref", "refs/remotes/origin/main", f"{checkpoint}^")
+        with self.berth_reports({"reservation_id": "r2", "lifecycle": {"status": "released_after_checkpoint"}}):
+            self.check_record_stays(directory, f"{checkpoint} is not on refs/remotes/origin/main")
+
+    def test_checkout_removal_keeps_an_open_phase_that_edits_again_after_its_checkpoint(self) -> None:
+        # List 6219: the old removal closed the live record of the new edits, also when Berth released the checkpoint.
+        directory, checkpoint = self.open_phase_with_a_merged_checkpoint()
+        released: dict[str, object] = {"reservation_id": "r2", "lifecycle": {
+            "status": "released_after_checkpoint", "protected_tip": checkpoint, "disposition": {"kind": "kept_on_branch"}}}
+        _ = (self.second / "later.txt").write_text("later\n")
+        for data in (UNKNOWN_RESERVATION, released):
+            with self.subTest(change="uncommitted", data=data), self.berth_reports(data):
+                self.check_removal_refuses(directory, "has uncommitted changes")
+        _ = self.git(self.second, "add", "later.txt")
+        _ = self.git(self.second, "commit", "-q", "-m", "later work")
+        for data in (UNKNOWN_RESERVATION, released):
+            with self.subTest(change="committed", data=data), self.berth_reports(data):
+                self.check_removal_refuses(directory, f"is not its checkpoint {checkpoint}")
+        _ = self.git(self.second, "reset", "-q", "--hard", checkpoint)
+        with self.berth_reports(released):
+            phase_reservation.release_checkout(self.open_run_owner(), self.second, self.main, confirm_removal=True)
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), checkpoint)
+
+    def open_run_owner(self) -> staff.StaffRow:
+        return replace(next(row for row in staff.snapshot().rows if row.kind == "unit"), run=staff.OpenRun(self.session))
+
+    def check_removal_refuses(self, directory: Path, reason: str) -> None:
+        before = phase_reservation.read_state(directory)
+        with self.assertRaisesRegex(phase_reservation.StateRefused, reason):
+            phase_reservation.release_checkout(self.open_run_owner(), self.second, self.main, confirm_removal=True)
+        self.assertEqual(phase_reservation.read_state(directory), before)
+
+    def test_an_open_phase_with_a_missing_checkout_says_to_finish_the_phase(self) -> None:
+        # List 6219: the old clear closed the record, and the old removal closed it too.
+        directory, checkpoint = self.open_phase_with_a_merged_checkpoint()
+        _ = self.second.rename(self.case / "moved")
+        # The recorder can keep a character that the folder name of the phase drops.
+        state = self.session / plan_history.STATE_FILENAME
+        _ = state.write_text(json.dumps({"open_phases": [{"id": "2!", "instance_id": "2", "status": "active"}]}))
+        reason = (f"Phase 2! is open, and its checkout {self.second} is missing. Finish the phase with "
+                  + f".*finish-phase --session-dir {self.session} --phase-id '2!' --status completed`, then repeat")
+        with self.berth_reports(UNKNOWN_RESERVATION):
+            self.check_record_stays(directory, reason)
+            self.check_removal_refuses(directory, reason)
+            _ = state.write_text(json.dumps({"open_phases": []}))
+            self.check_record_closes(directory, checkpoint)
+
+    def test_checkout_removal_keeps_an_open_phase_with_edits_and_no_checkpoint(self) -> None:
+        # List 6219: without a checkpoint in the history, the old removal read only the release of Berth.
+        directory, tip = self.open_phase_with_a_merged_checkpoint()
+        history = plan_history.run_events_path(self.session)
+        _ = history.write_text("".join(line for line in history.read_text().splitlines(keepends=True)
+                                       if '"checkpoint"' not in line))
+        released: dict[str, object] = {"reservation_id": "r2", "lifecycle": {
+            "status": "released_after_checkpoint", "protected_tip": tip, "disposition": {"kind": "kept_on_branch"}}}
+        before = phase_reservation.read_state(directory)
+        _ = (self.second / "later.txt").write_text("later\n")
+        for data in (released, RETIRED_ORPHAN):
+            with self.subTest(data=data), self.berth_reports(data):
+                self.check_removal_refuses(directory, "has uncommitted changes. Finish the phase with .*, then repeat")
+        _ = self.git(self.second, "add", "later.txt")
+        _ = self.git(self.second, "commit", "-q", "-m", "later work")
+        with self.berth_reports(released):
+            self.check_removal_refuses(directory, f"is not its checkpoint {tip}")
+        # A release without a protected tip needs only a clean checkout.
+        with self.berth_reports(RETIRED_ORPHAN):
+            phase_reservation.release_checkout(self.open_run_owner(), self.second, self.main, confirm_removal=True)
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        # A discard that abandoned the reservation can run again with uncommitted changes.
+        phase_reservation._write_state(directory, before)  # pyright: ignore[reportPrivateUsage]
+        _ = (self.second / "later.txt").write_text("edited\n")
+        abandoned: dict[str, object] = {"reservation_id": "r2", "lifecycle": {
+            "status": "released_after_checkpoint", "protected_tip": tip, "disposition": {"kind": "abandoned"}}}
+        with self.berth_reports(abandoned):
+            phase_reservation.release_checkout(self.open_run_owner(), self.second, self.main, confirm_removal=True)
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_clear_keeps_a_record_whose_target_the_board_cannot_name(self) -> None:
+        # List 6219: the old code took the production branch, and the reservation can name another target.
+        from scripts.lib import berth_board
+
+        directory, checkpoint = self.recorded_checkpoint(self.second)
+        self.merge(checkpoint)
+        with (self.berth_reports(RETIRED_ORPHAN),
+              mock.patch.object(berth_board, "read_board", return_value=berth_board.BoardUnavailable("timed out")),
+              mock.patch.object(phase_reservation, "_claim_target", return_value=["--target", "main"])):
+            self.check_record_stays(directory, r"is not available \(timed out\). Try again")
 
     def test_checkout_removal_accepts_another_protected_tip_when_main_has_the_commit(self) -> None:
         # List 6219: Berth protected one commit, the record named another, and neither contained the other.
