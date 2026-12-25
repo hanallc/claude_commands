@@ -53,7 +53,7 @@
 9. **Tests.** Set `CONF_DIR` and write fixtures with `write_config_fixture`.
    Use `CONF_DIR` as the only config path variable in tests.
    The gate uses the confsweep audit hook in `scripts/test_times/module_run.py` on main.
-   This hook alone fails tests that write to the live config folder.
+   This hook alone fails tests that write to the live config folder or read a file through its path.
 10. **Data files.** Keep the formats of lists, tables, and documents that people do not tune.
     Examples include `config/names.toml`, `config/cargo-fmt-allowlist.json`, `config/aws-build-tailscale.json`, and the `.md` prompts.
     Keep runtime state outside `config/`.
@@ -200,6 +200,7 @@ Each `store.<name>` row selects a file or folder at the same path in the box.
 `shared_copy.max_age_minutes` limits the age of a base when a run selects it.
 The run records, Git data and pictures can be older than the List by up to this limit.
 Use `--new-base` only for the last sealed proof before a live stop.
+`cutover_start_seconds` limits how long the cutover waits for the servers and both pages after each restart.
 A store with no row is missing in the box. Add the row in the change that adds the store.
 `leave_out.<name>` lists the patterns that the copy of a store leaves out.
 Each `checkout.<name>` row names a main Git checkout. Local production documents select its worktrees.
