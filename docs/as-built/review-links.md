@@ -195,7 +195,7 @@ It uses the same end as `github-warm-status`. The end is unknown for a warm cach
 The `github-relock` job reads the new setting at its next five-minute check.
 A locked machine stays locked until `github-warmup` runs on it.
 The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Feature, Task, and Scheduled.
-Enhancement changes an existing thing. Feature adds a new thing.
+For the meaning of each type, see "Type" in `commands/new_item.md`.
 A Task files a List item of type Task, and the chosen assignee owns it (List 1114). It asks for no mockup.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.

@@ -2108,7 +2108,7 @@ def prose_markups(entry: ListRecord) -> Iterator[str]:
         texts.append((question.words, False))
         if question.answer is not None:
             texts.append((question.answer.text, False))
-    for exchange in item.filed_exchanges:
+    for exchange in the_list.displayed_exchanges(item):
         if exchange.source is list_exchange.Source.LIST:
             continue
         texts.extend(((exchange.question, False), (exchange.question, True)))
@@ -9749,6 +9749,11 @@ function syncPriorityButton(item,form){
   closingListForms.has(form) || prioritySaves.has(item.dataset.producer) ||
   (top && (!signedClearButtons.has(button) || Boolean(form.dataset.sending)));
 }
+function setClosedFormButtons(form,controls=form){
+ delete form.dataset.sending;
+ // A Closed answered question keeps its work item menu (List 1677).
+ controls.querySelectorAll('button').forEach(button=>button.disabled=!button.closest('[data-work-item-menu]'));
+}
 function priorityBand(producer){
  return content.querySelector('[data-top-band='+CSS.escape('staff:'+producer)+']');
 }
@@ -12329,8 +12334,8 @@ function bindFeedbackForm(form,view=tableView){
   bindActionWordsRetries(item,view);
   form.syncRepair=syncTell;
   form.applySavedState=applySavedState;
-  if((closedKeys.has(key) && !itemHasWords(key) && item.dataset.replyChip!=='answered') ||
-     clearsAwaitingSnapshot.has(key)) setCardSubmitting(form,true);
+  if(clearsAwaitingSnapshot.has(key)) setCardSubmitting(form,true);
+  else if(closedKeys.has(key) && !itemHasWords(key) && item.dataset.replyChip!=='answered') setClosedFormButtons(form);
   syncPriorityButton(item,form);
   retain();
   const persistDraft=()=>{
@@ -13214,11 +13219,8 @@ function bindFeedbackForm(form,view=tableView){
       const closed=closedKeys.has(key) && item.dataset.replyChip!=='answered';
       const active=view.openItem?.dataset.key===key ? view.openItem : item;
       const controls=stale && !closed ? form : (recordDetails(active) ?? form);
-      if(closed && !hasText(drafts.get(key))){
-       delete form.dataset.sending;
-       // A closed answered question keeps its "Make it a work item" menu (List 1677).
-       controls.querySelectorAll('button').forEach(button=>button.disabled=!button.closest('[data-work-item-menu]'));
-      }else setCardSubmitting(form,false,controls);
+      if(closed && !hasText(drafts.get(key))) setClosedFormButtons(form,controls);
+      else setCardSubmitting(form,false,controls);
 ''', WorkPreview(r'''      showRunningPlan(controls);
 '''), r'''      syncPriorityButton(active,controls.querySelector('[data-feedback-form]') ?? form);
       (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();

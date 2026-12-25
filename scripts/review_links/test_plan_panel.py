@@ -654,7 +654,7 @@ class PlanPanelTests(ListPageFixture):
  await until(()=>recordDetails(row(1)).querySelectorAll('[value="approve-plan"]:enabled').length===2);
  check(recordIsOpen(row(1)),'A document change must restore both buttons in the open Plan.');
  const item=row(1),cell=item.querySelector('.list-row [data-label="State"]');
- check(cell.textContent.includes('0 of 2 closed'),'The Plan must show its count before Close item.');
+ check(cell.textContent.includes('0 of 3 closed'),'The Plan must show its count before Close item.');
  const send=window.fetch.bind(window);
  let release,received;
  const hold=new Promise(resolve=>{release=resolve;});
@@ -672,7 +672,7 @@ class PlanPanelTests(ListPageFixture):
   recordDetails(item).querySelector('[value="remove"]').click();
   check((await saved).item_state==='Closed','Close item must save the Closed state.');
   // The page reads the reply after this script does. The held reads prove that no refresh clears the count.
-  await until(()=>!cell.textContent.includes('0 of 2 closed'),
+  await until(()=>!cell.textContent.includes('0 of 3 closed'),
    new Promise(resolve=>setTimeout(resolve,10000,'Close item must clear the count before a refresh.')));
  }finally{release();}
 """)

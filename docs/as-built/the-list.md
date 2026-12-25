@@ -773,7 +773,8 @@ No command changes these settings in this release.
 - On `source`, a new proposal file gets a P number. An improvement uses its ledger line.
 - On `moved`, a draft, a form proposal, a style decision or an improvement gets only an L number.
   The List stores a new proposal under `proposal/<owner>/L<n>`. A moved file keeps its original key.
-  With the new model, an agent requests an Enhancement. A form from nate requests a Proposal.
+  With the new model, a draft from an agent and a form from nate make a Proposal.
+  A style decision and an improvement make an Enhancement. The agent is the requester of its own record.
   An approved style decision starts in Working at Writing.
   Both paths reach the item. The report holds the text. The keyed `record_details` entry holds ranking, approval, style and submission fields.
   The List supplies the state and closing words. Review messages go to `filed_exchanges`.
@@ -807,7 +808,7 @@ Each row holds the row ID, words, item number or “not moved”, and the made a
 A moved row stays open until its item has a Queue done entry for that row ID.
 
 When `/unit:queue` creates an item, the unit requests the work.
-The title determines the type. A Proposal title gives an Enhancement because only nate can request a Proposal.
+The title determines the type. A Proposal title gives a Queued Proposal.
 For `--after`, the queue ignores work on main and items in Delivered or Closed.
 If all referenced items have finished, the queue adds no link, mark or next step.
 If the queue finds no item for unfinished work, it records the reference as words.
@@ -877,7 +878,8 @@ Neither action changes the design.
 
 ## Studies and Tasks in the new model
 
-Investigations and Proposals start in New. Only nate can request a Proposal.
+Investigations and Proposals start in New. An entry of a unit queue starts in Queued.
+nate or an agent can request a Proposal.
 Each study delivery needs a report URL or file path in its own proof.
 The page links a web address and shows a file path as plain text.
 Use `deliver` for studies, Tasks and Scheduled items. An update cannot set Delivered.
@@ -992,7 +994,10 @@ The List accepts an answer to an existing question even after a switch to the ol
 
 ### Found work
 
-The owner, producer or a worker of the owner can report work with this command.
+While the plan is written, found work is a question to nate. After development starts, the agent files a New item and asks no question.
+The item is a Proposal for work that is not minor, an Enhancement for an improvement of a thing that exists, or a Bug for a broken thing.
+“Found work” in `docs/direct_plan_format.md` has the full rule. The command does not check the time.
+The owner, producer or a worker of the owner can ask the question with this command.
 
 ```
 the_list.py found-work L42 --title "Repair the link" --words "The link opens Help." --done-when "The link opens Studio." --item-type Bug --recommend "add: The page needs the link." --request r2
@@ -1028,6 +1033,7 @@ The List removes the reservation after it saves the answer on L42.
 **Turn into** keeps the item number, tags and open questions.
 Start a Scheduled Question before you change its type.
 An answered Question can become a Bug, Enhancement, Investigation, Proposal, Task or Plan.
+This includes an old Closed Question that has only a filed answer.
 The **Turn into ▾** menu for a Delivered Investigation or Proposal offers Bug, Enhancement and Plan.
 An open Investigation, Proposal or Enhancement offers only Plan.
 A Task starts in Working with the selected assignee. Other targets start in New.
@@ -1097,7 +1103,14 @@ The SHA-256 of the document text identifies the revision.
 2. Save the open press before the first item changes.
 3. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
    An item with After entries also gets the Blocked mark and the After words in its next step.
+   Each present item also becomes part of the Plan, whatever its state.
+   If the item waits for the Plan, the write removes that link and gives the reason in the log.
+   This write starts no work. A Task that waited only for the Plan stays Queued without the Blocked mark, and the button starts it.
+   A Task whose other After items are done is ready, so the scheduled job can start it with its start notice.
+   An item that is part of a different Plan stays there, and the producer gets one line.
+   A line that names the Plan itself gets no link. That line ends as a fault, and the producer gets one line.
 4. Write the missing After links of each line whose item is New, Queued or Scheduled, no matter who made the item.
+   An After entry that names the Plan itself gives no link and no Blocked mark, and the producer gets one line.
    The other links, the next step and the marks of the item stay.
    For an item that this Plan made, the write also removes the After words of step 3 and their Blocked mark.
    That mark stays when the item also waits for a different condition.
@@ -1321,6 +1334,7 @@ Each holder corrects its Owner and State cells. The producer of each item settle
 - It checks every row first. One bad owner or state refuses the write, and no record changes.
 - Before the first change, it saves the owner, state and work group of each row, and the queue order of each owner, to the new backup file. A file that exists refuses the write.
 - `owner_move.py --restore <file>` puts back each owner and queue order. It puts back a state only when the item is still Queued; the result names each other row.
+  A row that does not load or that the List refuses stays as it is. The result gives the reason, the queues still go back, and the exit code is 1.
 - A row can only keep its state or move New or Working to Queued. It skips a Closed item.
 - A state that changed after the dry run (the Now cell) stays as it is. The row sets only the owner, and the result names it.
 - In item number order, it sets each new owner and puts each Queued item at the bottom of its owner's queue.

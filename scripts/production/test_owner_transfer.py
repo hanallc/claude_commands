@@ -146,7 +146,8 @@ class OwnerTransferTests(unittest.TestCase):
         after = f"{self.unit.name}/3"
         _ = self.queue.write_text(json.dumps([{"text": named, "after": "old/release"},
                                               {"text": "Notify readers", "after": after}, "Old task",
-                                              {"text": task.id, "after": phase.id}, "Should we publish?"]))
+                                              {"text": task.id, "after": phase.id}, "Should we publish?",
+                                              "Design the page"]))
         plan = self.plans / "mail.md"
         _ = plan.write_text("# Mail\n\nSend the report.\n\n### Phase 1 — Draft  · status: done\nOld text.\n\n"
                             + "### Phase 2 — Prepare mail  · status: todo\n**Goal:** Check the address.\n\n"
@@ -180,9 +181,8 @@ class OwnerTransferTests(unittest.TestCase):
         for row in report.entries:
             if row.made:
                 made.extend(row.items)
-                if not isinstance(row.result, owner_mapping.NewProposal):
-                    for number in row.items:
-                        self.assertEqual(self.item(number).requested_by, self.unit.id)
+                for number in row.items:
+                    self.assertEqual(self.item(number).requested_by, self.unit.id)
         for saved in (phase, proof, task, unplaced):
             self.assertEqual(self.item(saved.number).requested_by, saved.requested_by)
         self.assertCountEqual(made, [item.number for item in the_list.records(self.keeper)
@@ -203,6 +203,8 @@ class OwnerTransferTests(unittest.TestCase):
         self.assertIn("Add a date", line.description)
         self.assertEqual(rows["Add a date"].items, (line.number,))
         self.assertEqual((proposal.item_type, proposal.state, proposal.owner), (ItemType.PROPOSAL, ItemState.NEW, self.unit.id))
+        titled = self.item(rows["Design the page"].items[0])
+        self.assertEqual((titled.item_type, titled.state), (ItemType.PROPOSAL, ItemState.QUEUED))
         self.assertEqual(the_list.after_numbers(queued), (line.number,))
         self.assertIn(ItemMark.NEEDS_ME, queued.marks)
         self.assertEqual(queued.needs_me_sentence, approval)
@@ -229,7 +231,7 @@ class OwnerTransferTests(unittest.TestCase):
         self.assertEqual(the_list.after_numbers(waiting), ())
         publish = self.item(rows["Should we publish?"].items[0])
         self.assertIs(publish.item_type, ItemType.ENHANCEMENT)
-        order = (phase.id, unplaced.id, line.id, queued.id, publish.id)
+        order = (phase.id, unplaced.id, line.id, queued.id, publish.id, titled.id)
         self.assertEqual(queue_order.read(self.unit.id), order)
         self.assertEqual(tuple(row.item.id for row in owner_work.read(self.unit.id) if isinstance(row.place, int)), order)
         self.assertEqual(unit_queue_map.read(self.unit.id), (
@@ -237,7 +239,8 @@ class OwnerTransferTests(unittest.TestCase):
             QueueRow(2, "Notify readers", after, MadeItem(queued.number)),
             QueueRow(3, "Old task", "", NotMoved.DROPPED),
             QueueRow(4, task.id, phase.id, NamedItem(task.number)),
-            QueueRow(5, publish.title, "", MadeItem(publish.number))))
+            QueueRow(5, publish.title, "", MadeItem(publish.number)),
+            QueueRow(6, titled.title, "", MadeItem(titled.number))))
         document = self.plans / "mail-list.md"
         self.assertEqual(report.documents, (document,))
         self.assertEqual(plan_document.document(container), document)
@@ -285,10 +288,10 @@ class OwnerTransferTests(unittest.TestCase):
         self.assertEqual((converted.item_type, converted.state), (ItemType.PLAN, ItemState.QUEUED))
         self.assertIs(self.item(second.number).state, ItemState.WORKING)
         working = self.item(rows["Design labels"].items[0])
-        self.assertEqual((working.part_of, working.state, working.eta),
-                         (second.number, ItemState.WORKING, list_records.EtaStatus.NO_ETA_YET))
+        self.assertEqual((working.item_type, working.part_of, working.state, working.eta),
+                         (ItemType.ENHANCEMENT, second.number, ItemState.WORKING, list_records.EtaStatus.NO_ETA_YET))
         added = self.item(rows[words].items[0])
-        self.assertEqual(added.part_of, first.number)
+        self.assertEqual((added.item_type, added.part_of), (ItemType.ENHANCEMENT, first.number))
         line, = plan_sequence.read((self.plans / "letters-list.md").read_text()).lines
         self.assertEqual(line.title, added.title)
         self.assertIn(words, line.body)
