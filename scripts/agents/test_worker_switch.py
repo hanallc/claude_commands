@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import time
 import unittest
 from collections.abc import Callable, Generator
@@ -23,7 +24,7 @@ from scripts.agents import detached_runs, member_launch, restart, set_model, shu
 from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
 from scripts.herdr import herdr, herdr_types, pane_launch, pane_reader, pass_notices, turn_end, worker_panes
-from scripts.lib import models_registry
+from scripts.lib import models_registry, unit_runs
 from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -31,6 +32,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, send, switch_queue
 from scripts.production import hold_registry, staff, worker, worker_admission
+from scripts.production.staff_test_support import fixture_member
 from scripts.production.worker_codes import ExitCode
 from scripts.review_links import accounts_page, serve
 from scripts.whoami import note_file, quota_state
@@ -302,7 +304,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.stop_switch(source, "codex", "_reserve_profile_destination")
             with patch.object(stop_resume, "_reserve_profile_destination", side_effect=OSError("Fixture stop.")):
                 result = self.fixture.move("codex2")
-            command = f"To finish it, run `agents move {source.name} codex2`."
+            command = f"To finish it, run `agents move {source.id} codex2`."
             self.assertIn(command, result.stderr)
             self.assertIn(command, str(self.move(source, "codex", "stopped").report))
             _ = self.check_group_move(source, "codex2", 1)
@@ -626,7 +628,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             result = self.fixture.move("codex2")
             self.assertEqual(result.returncode, 1)
             self.assertIn(f"{source.name}: the move to codex1 is still open, and the worker {state}. To finish it, run "
-                          + f"`agents resume {source.name}`. The account move could not finish it: the worker {state}", result.stderr)
+                          + f"`agents resume {source.id}`. The account move could not finish it: the worker {state}", result.stderr)
             self.assertEqual(self.fixture.world.requests, [])
             self.check_resume_changes_the_program(source, "codex")
 
@@ -635,6 +637,66 @@ class WorkerSwitchCommandTests(unittest.TestCase):
 
     def test_a_move_of_an_exited_worker_names_the_resume_that_finishes_its_switch(self) -> None:
         self.check_a_move_names_the_resume_that_finishes_the_switch(staff.Exited("now", "user", "Fixture exit."), "exited")
+
+    def same_name_workers(self) -> tuple[staff.StaffRow, staff.StaffRow]:
+        """Give each of two directors one live Claude worker with the same name and an open task."""
+        first = self.fixture.owner
+        other_run = self.fixture.root / "other-run"
+        other_run.mkdir()
+        second = fixture_member("unit", name="other-director", parent=first.parent,
+                                worktree=staff.PresentWorktree("natedev", other_run))
+        _ = (other_run / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: second.id}))
+        with patch.object(self.fixture, "owner_id", second.id), patch.object(self.fixture, "run_dir", other_run):
+            other = self.worker("claude")
+        source = self.worker("claude")
+        _ = write_registry(self.registry, {"roles": {f"worker.{other.id}": "claude:opus:high"}}, update=True)
+        self.assertEqual(source.name, other.name)
+        self.assertNotEqual(source.parent, other.parent)
+        return source, other
+
+    def test_a_refusal_names_a_resume_of_only_its_worker_when_two_workers_have_the_same_name(self) -> None:
+        source, other = self.same_name_workers()
+        with self.connected(source):
+            for row in (source, other):
+                self.stop_switch(row, "codex", "_reserve_profile_destination", f"stopped-{row.id}")
+                _ = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+            before = self.current(other)
+            code, _, errors = self.resume(source.name)
+            self.assertNotEqual(code, 0)
+            self.assertIn("ambiguous name", errors)
+            refusals = {row.id: stop_resume.open_move_refusal(self.current(row), self.open_request(row)) for row in (source, other)}
+            for identity, refusal in refusals.items():
+                self.assertIn(f"To finish it, run `agents resume {identity}`.", refusal)
+            command = shlex.split(refusals[source.id].split("`")[1])
+            self.assertEqual(command[:2], ["agents", "resume"])
+            self.check_resume_changes_the_program(source, "codex", command[2])
+        self.assertEqual(self.current(other), before)
+        self.assertTrue(moves.has_open_family_switch(other.id))
+
+    def test_a_refusal_names_a_move_of_only_its_worker_when_two_workers_have_the_same_name(self) -> None:
+        source, other = self.same_name_workers()
+        with self.connected(source):
+            for row in (source, other):
+                self.stop_switch(row, "codex", "_reserve_profile_destination", f"stopped-{row.id}")
+            with patch.object(stop_resume, "_reserve_profile_destination", side_effect=OSError("Fixture stop.")):
+                _ = self.fixture.move("codex2")
+            before = self.current(other)
+            code, output, errors = self.agents("move", source.name, "codex2")
+            self.assertNotEqual(code, 0)
+            self.assertIn("names multiple members", output + errors)
+            refusal = str(self.move(source, "codex", f"stopped-{source.id}").report)
+            self.assertIn(f"To finish it, run `agents move {source.id} codex2`.", refusal)
+            code, _, errors = self.agents(*shlex.split(refusal.split("`")[1])[1:])
+            self.assertEqual(code, 0, errors)
+        self.assertFalse(moves.has_open_family_switch(source.id))
+        self.assertEqual(self.current(source).home, staff.SessionHome(self.fixture.account_home("codex2")))
+        self.assertEqual(self.current(other), before)
+        self.assertTrue(moves.has_open_family_switch(other.id))
+
+    def open_request(self, row: staff.StaffRow) -> moves.MemberMoveRequest:
+        claim = moves.read_member_move_claims(row.id).admitted
+        assert isinstance(claim, moves.MemberMoveClaim)
+        return claim.request
 
     def test_an_account_move_clears_a_switch_that_did_not_change_the_worker(self) -> None:
         source = self.worker("codex")
@@ -680,7 +742,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             paused = self.fixture.move("codex2")
         self.assertIn("<strong>Not moved.</strong> The worker is paused.", self.moves_window())
         for result, command, reason in ((running, "set-model worker", "the profile move request is in progress"),
-                                        (paused, f"resume {source.name}`", "the worker is paused")):
+                                        (paused, f"resume {source.id}`", "the worker is paused")):
             self.assertEqual(result.returncode, 1)
             self.assertIn(f"To finish it, run `agents {command}", result.stderr)
             self.assertIn(f"The account move could not finish it: {reason}", result.stderr)
@@ -688,10 +750,14 @@ class WorkerSwitchCommandTests(unittest.TestCase):
 
     def resume(self, name: str) -> tuple[int, str, str]:
         """Run `agents resume NAME`."""
+        return self.agents("resume", name)
+
+    def agents(self, *words: str) -> tuple[int, str, str]:
+        """Run one command of `agents`."""
         _ = (self.fixture.root / "conf/machines.conf").write_text(TEST_CONFIG_DEFAULTS["machines.conf"])
         output, errors = StringIO(), StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
-            code = shutdown.main(["resume", name])
+            code = shutdown.main(list(words))
         return code, output.getvalue(), errors.getvalue()
 
     def check_resume(self, family: staff.NativeFamily, at: str, *,
@@ -704,9 +770,9 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 _ = staff.set_hold(source.id, hold)
             self.check_resume_changes_the_program(source, family)
 
-    def check_resume_changes_the_program(self, source: staff.StaffRow, family: staff.NativeFamily) -> None:
+    def check_resume_changes_the_program(self, source: staff.StaffRow, family: staff.NativeFamily, reference: str = "") -> None:
         line = progress_history.dispatch_delivery(worker_panes.worker_pass(self.current(source), self.fixture.run_dir)).line
-        code, output, errors = self.resume(source.name)
+        code, output, errors = self.resume(reference or source.name)
         current = self.current(source)
         self.assertEqual(code, 0, errors)
         self.assertNotIn(source.name, errors)
@@ -758,7 +824,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertEqual((held, paused, exited), (ExitCode.OK, ExitCode.REFUSED, ExitCode.REFUSED), errors.getvalue())
         self.assertIn(f"{source.name}: not resumed: no-worker mode", output.getvalue())
         for state in ("is paused", "exited"):
-            self.assertIn(f"{source.name}: The worker {state}. Run `agents resume {source.name}`", errors.getvalue())
+            self.assertIn(f"{source.name}: The worker {state}. Run `agents resume {source.id}`", errors.getvalue())
         self.assertTrue(moves.has_open_family_switch(source.id))
         self.assertEqual((len(self.fixture.world.requests), self.prompts), (launches, []))
 
@@ -853,7 +919,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                     with redirect_stdout(StringIO()), redirect_stderr(errors):
                         code = worker.restore(source.parent.id, only=frozenset({source.id}))
                     self.assertIs(code, ExitCode.REFUSED, errors.getvalue())
-                    self.assertIn(f"{source.name}: The worker {state}. Run `agents resume {source.name}`", errors.getvalue())
+                    self.assertIn(f"{source.name}: The worker {state}. Run `agents resume {source.id}`", errors.getvalue())
                     self.assertEqual(self.current(source), before)
         self.assertEqual((self.fixture.world.requests, self.prompts), ([], []))
 
@@ -869,7 +935,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 assert isinstance(hold, worker_panes.WorkerLockHold)
                 reason = detached_runs.resume_result_worker(self.current(source), hold, run,
                                                             detached_runs.ResultSubmissionPass(instance, instance))
-            self.assertEqual(reason, f"the worker has a program change that is not finished. Run `agents resume {source.name}`")
+            self.assertEqual(reason, f"the worker has a program change that is not finished. Run `agents resume {source.id}`")
             # The park marker stays, so the next restore still finds the parked pass.
             self.assertTrue(progress_history.parked_worker_pass(self.task(source)))
             self.assertEqual(self.fixture.world.requests, [])
@@ -906,7 +972,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             with worker_panes.worker_lock(source.parent.id, staff.WorkerName.parse(source.name)) as hold:
                 assert isinstance(hold, worker_panes.WorkerLockHold)
                 reason = worker.restore_parked_worker(self.current(source), source.parent.id, hold)
-            self.assertEqual(reason, f"the worker has a program change that is not finished. Run `agents resume {source.name}`")
+            self.assertEqual(reason, f"the worker has a program change that is not finished. Run `agents resume {source.id}`")
             self.assertEqual(self.fixture.world.requests, [])
             delivery.assert_not_called()
             self.check_resume_changes_the_program(source, "codex")
@@ -1045,7 +1111,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.stop_switch(source, "codex", "_reserve_profile_destination")
             code, errors = self.restore_during_move()
         self.assertIs(code, ExitCode.UNCERTAIN)
-        self.assertIn(f"the profile move request is in progress. Run `agents resume {source.name}` after it ends", errors)
+        self.assertIn(f"the profile move request is in progress. Run `agents resume {source.id}` after it ends", errors)
         self.assertTrue(moves.has_open_family_switch(source.id))
 
     def test_the_done_of_the_new_session_counts_once(self) -> None:

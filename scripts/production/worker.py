@@ -3847,7 +3847,7 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
         return start.reason
     if not isinstance(start, Enum):
         # The restore of this worker finishes the change, and then the worker gets its queued result.
-        return f"the worker has a program change that is not finished. Run `agents resume {row.name}`"
+        return f"the worker has a program change that is not finished. Run `agents resume {staff.command_reference(row)}`"
     run = worker_panes.worker_run(row, record=record)
     passed = worker_panes.worker_pass(row, run, record=record)
     policy = worker_panes.parked_launch_policy(row, passed)
@@ -4075,7 +4075,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         family, account = start.family, worker_panes.DestinationWorkerAccount(start.account)
         paused = isinstance(row.paused, staff.Paused)
         if worker_hold is WorkerHold.KEEP and (paused or isinstance(row.exited, staff.Exited)):
-            failed(row, f"The worker {'is paused' if paused else 'exited'}. Run `agents resume {row.name}`", ExitCode.REFUSED)
+            failed(row, f"The worker {'is paused' if paused else 'exited'}. "
+                   + f"Run `agents resume {staff.command_reference(row)}`", ExitCode.REFUSED)
             return True
         if workers_held and family == "codex":
             keep_stopped(row)

@@ -891,10 +891,10 @@ The result of a detached run does not start the old session of a worker with an 
 The result stays in the queue, and the worker gets it after the change.
 These cases keep the change open:
 
-- The worker is paused or exited. A restore that is not `agents resume <worker>` refuses and names that command.
+- The worker is paused or exited. A restore that is not `agents resume <worker>` refuses and names that command with the staff ID of the worker.
 - No-worker mode is on and the change starts Codex.
 - A hold on worker starts applies to the program or the account that the change starts.
-- The process of the Move still runs. The restore changes nothing, exits 8 and names `agents resume <worker>` for a later time.
+- The process of the Move still runs. The restore changes nothing, exits 8 and names `agents resume <staff ID>` for a later time.
 
 A group move keeps the claim of each finished worker until the group ends. In that time, a restore handles this worker as a worker with no open change, also if its pane stopped.
 

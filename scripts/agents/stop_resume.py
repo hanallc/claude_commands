@@ -1768,24 +1768,26 @@ def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
     if held_worker:
         is_open += ", and the worker exited" if isinstance(row.exited, staff.Exited) else ", and the worker is paused"
     switch = request.driver is moves.ProfileFamilyMove.SWITCH
-    command = ["move", row.name, request.account]
-    can_finish = not worker or not (held_worker or switch)
+    reference = staff.command_reference(row)
+    command = ["move", reference, request.account]
+    can_finish = not worker if switch else not held_worker
     if switch:
         if not worker or held_worker:
-            command = ["resume", row.name]
+            command = ["resume", reference]
+        # Only a resume continues the switch of a paused member or an exited worker.
+        only_resume = held_worker or isinstance(row.paused, staff.Paused)
         for saved in moves.profile_submissions():
             member = _move_member(saved, row.id)
             operation = "" if isinstance(member, NoOpenProfileMove) else member["operation_id"]
             if (operation or saved.operation_id) != request.operation:
                 continue
             can_finish = True
-            # A paused move has a result. Only a resume of the member continues it.
-            if saved.result or held_worker or isinstance(row.paused, staff.Paused):
+            if saved.result or only_resume:
                 continue
             scope, target = saved.request_target()
             if not isinstance(member, NoOpenProfileMove) and member["account"] != request.account:
                 # An account move gave the switch another account, so only a move to that account finishes it.
-                command = ["move", row.name, request.account]
+                command = ["move", reference, request.account]
                 continue
             command = ["set-model", scope.role, *(word for word in (target.model, target.effort) if word)]
             for option, value in (("--member", scope.member), ("--account", target.account),
@@ -4059,7 +4061,8 @@ def worker_change_start(row: StaffRow) -> ProgramChangeStart | ResumeFailed | No
     if isinstance(move.submission, moves.ProfileSubmission) and moves.profile_submission_is_running(move.submission):
         # A group move keeps the claim of a finished worker until the group ends.
         return NoOpenProfileMove.CURRENT if journal.terminal else ResumeFailed(
-            str(row.current_session), f"the profile move request is in progress. Run `agents resume {row.name}` after it ends")
+            str(row.current_session), "the profile move request is in progress. "
+            + f"Run `agents resume {staff.command_reference(row)}` after it ends")
     home = journal.source.home
     if (journal.step in (ProfileSwitchStep.ROLLBACK_RESERVED, ProfileSwitchStep.ROLLED_BACK)
             and isinstance(home, staff.SessionHome)):
