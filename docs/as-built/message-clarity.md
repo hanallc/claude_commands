@@ -196,7 +196,7 @@ An announcement of the user and the pause notice of `agents pause` go to `cargo-
 - If `cargo-courier` refuses or fails an announcement, the outbox keeps it. The report of the announcement lists the session as not reached, and the text arrives later.
 - If `cargo-courier` refuses or fails a pause notice, the outbox does not keep it, because a late notice could stop a member after its pause. The reader for failed messages gets it.
 - `agents pause` prints one line with the result for each pause notice without a proof of arrival, also when `cargo-courier` saved it.
-- If `cargo-courier` saves a pause notice and delivers it after the resume, the member can stop at its prompt. A new message starts it again.
+- `cargo-courier` can save a pause notice and deliver it after the resume. So the notice has one more sentence: if a message with a later time told the member to continue, the member does not stop.
 
 A resume message with a key is refused, because `cargo-courier` cannot keep its rules. `agents resume` sends a transferred member the text as urgent mail without a key.
 A program can start `cargo-courier send` without `send.py`, when `session_send.send_argv` selects it. The outbox then has no copy, and the program must use the exit code.
