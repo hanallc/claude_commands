@@ -5229,7 +5229,7 @@ class ListPageTests(ListPageFixture):
         self.assertLess(panel.index('class="item-links"'), panel.index('<form>'))
         self.assertIn(f'<a class="item-url" href="{html.escape(external)}"', panel)
         questions = list_page.panel_questions(entry, entry.item.questions, NOW, frozenset({"Q1"}), names,
-                                              answer_links=list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS))
+                                              answer_links=list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0))
         self.assertIn(f'<a class="item-url" href="{review}" target="_blank" rel="noopener">', questions)
         empty = the_list.add(MORTY.id, "No addresses", owner=OWNER.id, source="nate", changes={})
         empty_panel = self.render_item_links_panel(
@@ -5748,7 +5748,7 @@ class ListPageTests(ListPageFixture):
             list_records.QuestionItemKind.FROM_NATE, "submission/question/item-numbers"))
         self.assertEqual(list_page.linked_review_keys(question), ())
         self.assertEqual(list_page.review_summary(question, {}, NOW), "")
-        self.assertEqual(list_page.review_links(question, {}, NOW, list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS)),
+        self.assertEqual(list_page.review_links(question, {}, NOW, list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0)),
                          "<div data-list-review-links></div>")
         log = list_page.item_log(list_page.ListRecord(MORTY.id, question), NOW, staff_names.read(), frozenset()).markup
         self.assertNotIn("Linked reviews", log)

@@ -9197,14 +9197,24 @@ def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
 
 
 class _FolderReferences(Mapping[int, ListItem | ListSummary]):
-    """Read an item of the folder only when a link shows it."""
+    """Read an item of the folder only when a link shows it, and read it one time.
+
+    A change in the folder makes new references, so a kept item agrees with its index.
+    """
 
     def __init__(self, keeper: staff.StaffId, numbers: Iterable[int]) -> None:
         self._store: record_store.NumberedRecords = item_store(keeper)
         self._numbers: dict[int, None] = dict.fromkeys(numbers)
+        self._cache_limit: int = _projection_cache_limit()
+        self._found: dict[int, ListItem | ListSummary] = {}
 
     @override
     def __getitem__(self, number: int) -> ListItem | ListSummary:
+        if (found := self._found.get(number)) is None:
+            found = self._found[number] = self._read(number)
+        return found
+
+    def _read(self, number: int) -> ListItem | ListSummary:
         if number not in self._numbers:
             raise KeyError(number)
         path = record_store.folder_identity(self._store.folder()) / f"{self._store.prefix}{number}.md"
@@ -9212,11 +9222,11 @@ class _FolderReferences(Mapping[int, ListItem | ListSummary]):
         try:
             if zone is not None:
                 row, _ = _read_list_projection(self._store, path, _projection_allowance_stamp(), zone.key,
-                                               _projection_cache_limit(), None)
+                                               self._cache_limit, None)
                 if isinstance(row, ListProjection):
                     return row.summary
             return _load(self._store, path.stem, zone, retain=False)
-        except (OSError, ListError, UnicodeError) as error:
+        except (OSError, ListError, RecursionError, UnicodeError) as error:
             raise KeyError(number) from error
 
     @override
@@ -9226,6 +9236,16 @@ class _FolderReferences(Mapping[int, ListItem | ListSummary]):
     @override
     def __len__(self) -> int:
         return len(self._numbers)
+
+
+def display_list_references(numbers: Collection[int], *, aliases: dict[Path, list[staff.StaffId]]
+                            ) -> list[tuple[staff.StaffId, ListItem | ListSummary]]:
+    """Find the named items in all the List folders. An unchanged item needs no record read."""
+    def read(keeper: staff.StaffId) -> list[tuple[staff.StaffId, ListItem | ListSummary]]:
+        references = _FolderReferences(keeper, numbers)
+        return [(keeper, item) for number in numbers if (item := references.get(number)) is not None]
+
+    return _display_list_folders(read, aliases=aliases)
 
 
 def folder_projection_links(keeper: staff.StaffId) -> tuple[ListProjectionLinks, ListLinkVersion | None]:
