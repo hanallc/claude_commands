@@ -2366,7 +2366,7 @@ def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.C
 
 def release_verify_pair(path: Path, parent: build_folders.AuthorizedRemovalParent,
                         removed: removal_guard.Removed) -> removal_guard.Removed:
-    """Remove the lock and lease of a removed Verify output. No later worktree uses its name again."""
+    """Remove the lock and lease of a removed Verify output. A later checkout at the same path makes them again."""
     try:
         release = build_folders.release_removed_folder(path, parent=parent)
     except (OSError, RuntimeError, ValueError) as error:

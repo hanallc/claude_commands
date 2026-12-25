@@ -9,7 +9,7 @@ Verify keeps an existing target under the configured build root, including workt
 For other checkouts, Verify allocates `<build root>/<repo>/.verify/w-<checkout-path hash>` through `build_folders.py`.
 Verify uses the repository name `verify` when it cannot use the Git origin name.
 The allocation records the Verify process and updates the use stamp.
-The sweep lists the whole output after `folders.unused_days` without use.
+On natedev, the sweep lists the whole output after `folders.unused_days` without use.
 It removes the output only with the approval and the proof record of `idle-worktree-output` ("Unused Verify output" below).
 Verify sets both the target directory and Cargo's intermediate build directory to paths under the configured build root.
 If it cannot prepare the output, it prints the checkout and reason on stderr and exits 2.
@@ -554,6 +554,7 @@ Unused Verify output:
 - `removal.path_templates.natedev` in `config/build_folders.conf` must name the form. Without that entry, the folder stays on the manual list.
 - A folder with no use for `folders.unused_days` is a row of the removal kind `idle-worktree-output` (unused build output of open worktrees). It has the same checks as an idle build folder.
 - A folder with no `.lint-sweep-used` mark stays. The time of the folder does not replace the mark.
+- A folder stays while the process that its lease names is alive, or when the sweep cannot read that owner (`finished_output.verify_owner_use`). The sweep checks this under the folder lock, before it lists the folder and before it removes the folder. A folder with no lease file has no owner check.
 - The sweep removes it only with nate's approval of `idle-worktree-output` and the proof record `idle-worktree-output-removal-proof.json` (`sweep.IDLE_WORKTREE_OUTPUT_RULE`).
 - With the approval but without the proof record, the row stays with `unused output of an open worktree waits for the idle-worktree-output proof record`.
 - A row with this form and another reason stays with `the folder form does not fit the reason of the row`.
@@ -561,7 +562,8 @@ Unused Verify output:
 - The sweep lists no part of a Verify output, so the kinds `build-output` and `old-unit` remove nothing in `.verify`. The guard refuses each such part.
 - The empty `.verify` folder stays.
 - On the Mac, a Verify output is one of the repository build outputs of the Mac sweep, of the kind `mac`.
-- `VerifyOutputProofTests` proves these rules for natedev in bubblewrap.
+- `VerifyOutputProofTests` proves in bubblewrap the age, the use mark, the owner, the approval, the proof record, the removal of the side files, and that no part goes.
+- `FinishedFolderTests` proves the config entry, the reason of the row, and the checks under the folder lock.
 
 A kind 3 row removes only when its proof record `old-unit-removal-proof.json` exists (`target_leftovers.OLD_UNIT_RULE`, the session proof idiom below).
 Until then the line of the output ends with `kept n: kind 3 rows wait for the old-unit proof record`.

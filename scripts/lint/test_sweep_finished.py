@@ -33,6 +33,7 @@ from scripts.agents.remote import local_machine
 from scripts.alerts import switch
 from scripts.build_hold import build_hold, cargo_folder
 from scripts.build_hold.shared_state_defaults import ssh_hold_target
+from scripts.direct import verify_target
 from scripts.lib import checkout_safety, folder_publication, output_sweep_request
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
 from scripts.lib import judged_outputs, removal_approval, session_folder, target_leftovers
@@ -923,6 +924,104 @@ class FinishedFolderTests(unittest.TestCase):
                 self.assertEqual(result, removal_guard.Kept(expected))
                 self.assertEqual((path / "debug" / "output").read_text(), CANARY)
                 self.assertEqual(deleted, [])
+
+    def verify_output(self) -> Path:
+        """Make an old, marked Verify output. Its owner ended."""
+        checkout = self.base / "checkout"
+        checkout.mkdir()
+        self.build.mkdir(parents=True, exist_ok=True)
+        path = verify_target.allocate_output(checkout, self.build, FIRST_FIXTURE_PID)
+        for used in (path / build_folders.COPY_USE_STAMP, path):
+            os.utime(used, (OLD, OLD))
+        return path
+
+    def assess_verify_output(self, form: removal_guard.Form, before_check: Callable[[], None] = lambda: None,
+                             ) -> tuple[removal_guard.RemovalGuard, removal_guard.RemovalList,
+                                        finished_output.FinishedBuildFolders]:
+        """Assess the build root. The call runs after the age selection and before the folder lock."""
+        host = conf.local_host_key_name()
+        _ = write_config_fixture(conf.path("build_folders"),
+                                 f"removal.path_templates.{host}={self.build.joinpath(*form.value)}\n")
+        names = removal_guard.KnownNames(frozenset({"proof"}), frozenset({"unit"}))
+        guard = removal_guard.read(build_top=self.build, names=names, mount_reader=lambda: (Path("/"), self.build))
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+
+        def read_guard() -> removal_guard.RemovalGuard:
+            before_check()
+            return guard
+
+        with (mock.patch.object(removal_guard, "read", side_effect=read_guard),
+              mock.patch.object(finished_output, "form_folder_use", return_value=""),
+              redirect_stdout(io.StringIO())):
+            found = finished_output.finished_build_folders(self.build, plan, time.time() - 86400)
+        return guard, plan, found
+
+    def test_a_verify_output_stays_at_assessment_while_its_owner_is_not_ended(self) -> None:
+        path = self.verify_output()
+        lease = build_folders.lease_path(path)
+        ended = lease.read_text()
+        for text, listed in ((ended, True), (json.dumps({"pid": os.getpid()}), False), ("{", False), ("{}", False)):
+            with self.subTest(text=text):
+                _ = lease.write_text(text)
+                _, plan, _ = self.assess_verify_output(removal_guard.Form.VERIFY)
+                self.assertEqual(list(plan.rows), [path] if listed else [])
+        lease.unlink()
+        _, plan, _ = self.assess_verify_output(removal_guard.Form.VERIFY)
+        self.assertEqual(list(plan.rows), [path], "without a lease file there is no owner to check")
+        _ = lease.write_text(ended)
+        path.with_name(path.name + ".lock").unlink()
+        _, plan, _ = self.assess_verify_output(removal_guard.Form.VERIFY)
+        self.assertEqual(list(plan.rows), [], "a lease without its lock proves no ended owner")
+
+    def test_a_verify_output_stays_at_removal_while_its_owner_is_not_ended(self) -> None:
+        path = self.verify_output()
+        lease = build_folders.lease_path(path)
+        ended = lease.read_text()
+        guard, plan, _ = self.assess_verify_output(removal_guard.Form.VERIFY)
+        rule = sweep.IDLE_WORKTREE_OUTPUT_RULE
+        proved = ProvedRule(rule.rule, rule.record, rule.reasons)
+        with (mock.patch.object(sweep, "IDLE_WORKTREE_OUTPUT_RULE", proved),
+              mock.patch.object(sweep, "form_folder_use", return_value=""),
+              mock.patch.object(sweep, "record_target_deletes"),
+              mock.patch.object(finished_output, "record_sweep_removal", return_value=True)):
+            for text in (json.dumps({"pid": os.getpid()}), "{"):
+                with self.subTest(text=text):
+                    _ = lease.write_text(text)
+                    self.assertIsInstance(sweep.remove_listed_output(plan.rows[path], guard), removal_guard.Kept)
+                    self.assertTrue(path.is_dir())
+            _ = lease.write_text(ended)
+            self.assertEqual(sweep.remove_listed_output(plan.rows[path], guard), removal_guard.Removed())
+        self.assertEqual(list(path.parent.iterdir()), [])
+
+    def test_a_verify_output_stays_when_its_mark_goes_away_after_the_age_selection(self) -> None:
+        path = self.verify_output()
+
+        def lose_mark() -> None:
+            (path / build_folders.COPY_USE_STAMP).unlink()
+            os.utime(path, (OLD, OLD))
+
+        _, plan, found = self.assess_verify_output(removal_guard.Form.VERIFY, lose_mark)
+        self.assertEqual(found.verify_outputs, (path,), "the age selection must take the folder")
+        self.assertEqual(plan.rows, {})
+        self.assertTrue(path.is_dir())
+
+    def test_a_verify_output_stays_when_it_is_used_after_the_age_selection(self) -> None:
+        path = self.verify_output()
+        _, plan, found = self.assess_verify_output(
+            removal_guard.Form.VERIFY, lambda: os.utime(path / build_folders.COPY_USE_STAMP))
+        self.assertEqual(found.verify_outputs, (path,), "the age selection must take the folder")
+        self.assertEqual(plan.rows, {})
+        self.assertTrue(path.is_dir())
+
+    def test_a_verify_output_gets_only_a_manual_row_without_its_config_entry(self) -> None:
+        path = self.verify_output()
+        _, plan, found = self.assess_verify_output(removal_guard.Form.SHORT)
+        self.assertEqual(found.verify_outputs, ())
+        self.assertEqual(list(plan.rows), [path])
+        row = plan.rows[path]
+        # A row with no fingerprint is for review only.
+        self.assertEqual((row.reason, row.fingerprint), ("expired build folder", ""))
+        self.assertTrue(path.is_dir())
 
     def test_the_folder_form_must_fit_the_reason_of_the_row(self) -> None:
         host = conf.local_host_key_name()
@@ -3100,7 +3199,6 @@ class OldUnitProofTests(unittest.TestCase):
 
 # Verify allocates each folder. A checkout below rust/proof has a repository name. A checkout below plain has none.
 VERIFY_ALLOCATE = """
-import os
 from pathlib import Path
 import sys
 
@@ -3110,7 +3208,9 @@ from scripts.direct import verify_target
 for name in sys.argv[2:]:
     checkout = Path.home() / name
     checkout.mkdir(parents=True)
-    print(verify_target.allocate_output(checkout, Path("/build"), os.getpid()))
+    # Process 1 is alive in each sandbox. No sandbox can have a process with the other number.
+    owner = 1 if checkout.name == "owner" else 2**22
+    print(verify_target.allocate_output(checkout, Path("/build"), owner))
 """
 VERIFY_PROOF = """
 from pathlib import Path
@@ -3138,6 +3238,7 @@ class VerifyOutputProofTests(unittest.TestCase):
     CHECKOUTS: ClassVar[dict[str, str]] = {
         "free": "rust/proof/free", "plain": "plain/free", "recent": "rust/proof/recent", "lease": "rust/proof/lease",
         "cargo": "rust/proof/cargo", "process": "rust/proof/process", "unmarked": "rust/proof/unmarked",
+        "owner": "rust/proof/owner",
     }
     FREE: ClassVar[frozenset[str]] = frozenset({"free", "plain"})
 
@@ -3195,6 +3296,7 @@ class VerifyOutputProofTests(unittest.TestCase):
         for name in self.FREE:
             self.assertIn(f"would remove {places[name]}: ", printed)
         self.assertIn(f"kept {str(places['process'])!r}: pid ", printed)
+        self.assertIn(f"kept {str(places['owner'])!r}: ", printed)
         self.assertNotIn("sweep parts of ", printed)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
         self.assertEqual(inventory(sandbox.host_path(target)), linked, printed)

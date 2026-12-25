@@ -875,6 +875,21 @@ def form_last_used(path: Path, mtime: float) -> float:
         return mtime
 
 
+def verify_owner_use(checked: removal_guard.CheckedEntry, lease: build_folders.FreeFolderRemovalLease) -> str:
+    """Give the reason that a Verify output stays: the owner in its lease is not proved ended.
+
+    The caller holds the folder lock. The owner has no lock while it waits to start Cargo.
+    An output with no lease file has no owner to check.
+    """
+    if checked.form is not removal_guard.Form.VERIFY or not os.path.lexists(build_folders.lease_path(checked.path)):
+        return ""
+    held = lease.reservation if isinstance(lease, build_folders.AuthorizedFolderRemovalLease) else lease
+    if not isinstance(held, build_folders.HeldFolderRemovalLease):
+        return "the folder has a lease but no lock"
+    owner = held.owner_state()
+    return "" if owner is build_folders.LeaseOwnerState.ENDED else f"the owner in the folder lease is {owner.value}"
+
+
 def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
                        *,
@@ -885,7 +900,7 @@ def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
         removal_guard.refuse_near_git(checked)
         with form_folder_locks(path) as lease:
             checked.recheck()
-            kept = lease if isinstance(lease, str) else check_use(path, guard)
+            kept = lease if isinstance(lease, str) else verify_owner_use(checked, lease) or check_use(path, guard)
             if kept:
                 return removal_guard.Kept(kept)
             size = _folder_file_bytes(str(path))
@@ -978,7 +993,7 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             return removal_guard.Kept("the folder lease does not permit removal")
         if reason := staff_home_output_use(row.path, guard.root):
             return removal_guard.Kept(reason)
-        if reason := check_use(row.path, guard):
+        if reason := verify_owner_use(checked, lease) or check_use(row.path, guard):
             return removal_guard.Kept(reason)
         if form_last_used(row.path, checked.info.st_mtime) > row.assessed_ns / 1_000_000_000:
             return removal_guard.Kept("the build folder was used after assessment")
