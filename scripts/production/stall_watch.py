@@ -184,7 +184,7 @@ UNREAD_LAST_LINE = "the last line of the prompt is unknown"
 ESCAPE_ALREADY_SENT = "Escape already sent"
 REFUSAL_ALREADY_RECORDED = "refusal already recorded"
 FRAME = " \t│┃|╭╮╰╯─"
-# The last line of a Claude pane can be a border that holds the name of the session: "──────── dwight ─".
+# The last line of a Claude pane can be a border that holds the name of the session: "──────── unit-one ─".
 NAMED_BORDER = re.compile(r"\s*─{3,} [^─]*[^─\s] ─\s*")
 # Claude Code's warning under a command that reaches a path outside the session's folders:
 # "<path>, which is outside the allowed working directories".
