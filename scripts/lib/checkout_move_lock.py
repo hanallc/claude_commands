@@ -8,9 +8,13 @@ import os
 from pathlib import Path
 
 
-def _path() -> Path:
+def journal_path() -> Path:
     state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
-    return Path(state) / "live-settings" / "checkout-move.lock"
+    return Path(state) / "live-settings" / "waiting.json"
+
+
+def _path() -> Path:
+    return journal_path().with_name("checkout-move.lock")
 
 
 @contextmanager
