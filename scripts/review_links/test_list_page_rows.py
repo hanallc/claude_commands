@@ -1650,6 +1650,63 @@ class ListPageTests(ListPageFixture):
 """, reduced_motion=True, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_open_card_keeps_an_upload_when_a_refresh_brings_a_new_detail(self) -> None:
+        item = self.add("Keep the picture", number=2)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const limit=message=>new Promise(done=>setTimeout(done,4500)).then(message);
+ const original=window.fetch;
+ // The test ends the upload with savePicture. The attribute lets until see the start.
+ window.fetch=(path,options)=>path!=='/console/pasted-image' ? original(path,options) : new Promise(done=>{
+  window.uploadSignal=options.signal;
+  window.savePicture=()=>done({ok:true,json:async()=>({path:'/pictures/0123456789abcdef0123.png'})});
+  document.body.dataset.uploadStarted='';
+ });
+ const field=(await openRow(row(2))).querySelector('textarea[name=words]');
+ field.focus();
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const clipboardData=new DataTransfer();
+ clipboardData.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
+ field.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+ field.setSelectionRange(4,4);
+ await until(()=>window.savePicture,limit(()=>'The upload does not start.'));
+ window.picture=recordDetails(row(2)).querySelector('[data-upload=pending]');
+ check(picture?.isConnected && !uploadSignal.aborted,'The open card does not show the upload.');
+""")
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": "Another session changed the status."}, source="morty")
+            self.studio_review_check(r"""
+ const limit=message=>new Promise(done=>setTimeout(done,4500)).then(message);
+ const detail=()=>recordDetails(row(2)),box=()=>detail()?.querySelector('textarea[name=words]');
+ const newDetail=()=>Boolean(detail()?.textContent.includes('Another session changed the status.'));
+ const caret=()=>document.activeElement===box() ? box().selectionStart : 'not in the box';
+ const saw=()=>' The page shows '+JSON.stringify({open:recordIsOpen(row(2)),newDetail:newDetail(),
+  uploadStopped:uploadSignal.aborted,pendingPictures:detail()?.querySelectorAll('[data-upload=pending]').length,
+  words:box()?.value,caret:caret()})+'.';
+ window.postMessage('console-shown',location.origin);
+ await until(newDetail,limit(()=>'The open card does not show the new detail during the upload.'+saw()));
+ check(recordIsOpen(row(2)),'The refresh closed the card.'+saw());
+ check(!uploadSignal.aborted && detail().contains(picture),'The new detail stopped the upload.'+saw());
+ check(box()?.value==='Keep the delivery note.','The new detail lost the words.'+saw());
+ check(caret()===4,'The new detail moved the caret.'+saw());
+ savePicture();
+ await until(()=>detail().querySelector('[data-paste-image-name="0123456789abcdef0123.png"]'),
+  limit(()=>'The open card lost the picture.'+saw()));
+ const words='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n';
+ check(box().value===words,'The box lost the picture or the words.'+saw());
+ check(!detail().querySelector('[data-upload]'),'The saved picture still shows as an upload.'+saw());
+ check(newDetail(),'The save removed the new detail.'+saw());
+ check(caret()===4,'The save moved the caret.'+saw());
+ // A card that opens again takes its words from the draft.
+ row(2).querySelector('.list-toggle').click();
+ await until(()=>!recordIsOpen(row(2)),limit(()=>'The card does not close.'+saw()));
+ row(2).querySelector('.list-toggle').click();
+ await until(()=>recordIsOpen(row(2)) && box(),limit(()=>'The card does not open again.'+saw()));
+ check(box().value===words,'The draft lost the picture or the words.'+saw());
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_restores_the_selected_action_on_another_item_after_refresh(self) -> None:
         _ = self.add_item_with_failed_question()
         _ = self.add("The next open item", number=2)
@@ -1870,9 +1927,29 @@ class ListPageTests(ListPageFixture):
  document.querySelector('#filter-show-needs-me').click();
  // The fixture has no action list. Keep the read failure out, so only the notice can show the section.
  Object.defineProperty(section.querySelector('[data-for-you-unavailable]'),'hidden',{get:()=>true,set(){}});
- for(const [answer,unconfirmed] of [['go',true],['no',false]]){
+ const until=async ready=>{
+  const deadline=performance.now()+8000;
+  while(!ready()){
+   if(performance.now()>=deadline) throw new Error('The rows did not refresh.');
+   await turn();
+  }
+ };
+ // Count the refreshes of the rows and the replies that the page read. The save outbox has no part in a status read.
+ let refreshes=0,reads=0;
+ const send=window.fetch,json=Response.prototype.json;
+ window.fetch=(path,options)=>{
+  if(path===section.dataset.stopsPath && options?.method!=='POST') refreshes++;
+  return send(path,options);
+ };
+ Response.prototype.json=function(){
+  const value=json.call(this),read=()=>{reads++;};
+  value.then(read,read);
+  return value;
+ };
+ const refresh=()=>dispatchEvent(new MessageEvent('message',{origin:location.origin,data:'for-you-completed'}));
+ for(const [answer,unconfirmed,end] of [['go',true,'other message'],['no',false,'delivered'],['no',false,'refused']]){
   const next=card.cloneNode(true);
-  next.dataset.action+='/'+answer;
+  next.dataset.action+='/'+answer+'/'+end;
   cards.replaceChildren(next);
   notice.hidden=true;
   next.querySelector('[data-go-box-form="'+answer+'"] button').click();
@@ -1889,6 +1966,43 @@ class ListPageTests(ListPageFixture):
   check(notice.checkVisibility() && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
   check(notice.textContent.includes('The server sends it again until it arrives.')===!unconfirmed,
    answer+' explains retries only for a failed send');
+  const failure=notice.textContent;
+  // A refresh reads the result again, because the server can deliver the answer later.
+  const press=JSON.stringify(saveOutbox.lastPress());
+  const readAgain=async result=>{
+   const count=requests.length;
+   await until(()=>{refresh();return requests.length>count;});
+   check(requests.length===count+1 && requests.at(-1).get('delivery-mode')==='status',answer+' only reads the result again');
+   check(JSON.stringify(saveOutbox.lastPress())===press,answer+' makes no press from a status read');
+   if(end==='other message' && result.words_delivery==='delivered') notice.textContent=other;
+   const before=reads;
+   finishPost(result);
+   await until(()=>reads>before);
+   await turn();
+   replies=results=0;
+  };
+  const other='Could not clear the request. Try again.';
+  await readAgain({words_delivery:'failed',send_failure:'The team did not receive No.'});
+  check(notice.checkVisibility() && notice.textContent===failure,answer+' keeps the failure before the delivery');
+  await readAgain(end==='refused' ? {status:400,reason:'This item is gone.'} : {words_delivery:'delivered'});
+  if(end==='delivered') check(notice.hidden && section.hidden,'A later delivery removes the failure');
+  else check(notice.checkVisibility() && notice.textContent===(end==='refused' ? failure : other),end+' keeps the text');
+  const count=requests.length,before=refreshes;
+  await until(()=>{refresh();return refreshes>before;});
+  check(requests.length===count,end+' ends the status reads');
+ }
+ for(const answer of ['go','no']){
+  const next=card.cloneNode(true);
+  next.dataset.action+='/'+answer+'/refused status';
+  cards.replaceChildren(next);
+  notice.hidden=true;
+  next.querySelector('[data-go-box-form="'+answer+'"] button').click();
+  finishPost({delivery:'check'});
+  await flush();
+  finishPost({status:400,reason:'The List token does not match this page.'});
+  await flush();
+  check(notice.checkVisibility() && notice.textContent.startsWith('The sender has not confirmed delivery.'),
+   answer+' reports a refused read of its result');
  }
 """.replace("ROW_MARKUP", json.dumps(row)), add_item=False)
 
