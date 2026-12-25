@@ -280,10 +280,12 @@ def _overlap_notice(root: str, overlaps: tuple[Overlap, ...]) -> Answer:
         FileSentence(f"{intro}:", held_files((overlap.paths, overlap.holders) for overlap in overlaps))]
     if unclaimed := [overlap.unclaimed for overlap in overlaps if overlap.unclaimed.paths]:
         free = dict.fromkeys(path for each in unclaimed for path in each.paths)
-        short.append(FileSentence("The check of", tuple(free), " was not clear:"))
+        refusals = list(dict.fromkeys(each.refusal for each in unclaimed))
         # The refusal of an unread worktree tells what to do, so the short form keeps all of it.
-        short += [refusal if refusal.startswith(f"{HOLDER_UNREAD}: ") else Refusal(refusal)
-                  for refusal in dict.fromkeys(each.refusal for each in unclaimed)]
+        unread = [refusal for refusal in refusals if refusal.startswith(f"{HOLDER_UNREAD}: ")]
+        short += [FileSentence("The check of", tuple(free), " was not clear:"), *unread]
+        if others := [refusal for refusal in refusals if refusal not in unread]:
+            short.append(Refusal(" ".join(others)))
     text = notice_in_limit(f"{intro}. {' '.join(map(named, overlaps))} {next_step}",
                            [*short, next_step, show_holders([Path(root)])])
     return _notice(text, text)

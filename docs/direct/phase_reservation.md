@@ -249,7 +249,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    A holder that the board does not show for the file is not in this number. A file with no other holder has no number.
    A file also has no number when only a message of cargo-berth names its holders.
    The short form keeps the fixed sentences and the start of a refusal for the free paths. A report of cargo-berth itself has no limit.
-   One exception: a very long worktree path, or an edit in many worktrees, can make the short form longer, because its command is never cut.
+   Two exceptions can make the short form longer. A very long worktree path, or an edit in many worktrees: its command is never cut.
+   A `holder_unread` refusal: it is never cut, because it tells what to do.
    This command of the short form shows all holders of the files that the worktree reserves or changed:
    `~/.claude/scripts/lib/py ~/.claude/scripts/berth/holders.py --repo <worktree root>`.
    Add file names to see only their holders. The command only reads.
