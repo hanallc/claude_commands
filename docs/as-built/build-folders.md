@@ -632,18 +632,30 @@ In `remove` mode, the sweep ends each one with `finished_worktrees.finish`, the 
 Four parts go, in this order: the checkout, the build folder, the branch on origin and the local branch. The worktree record goes last.
 All checks of [Finish](worktrees.md#finish) apply, for example a free build folder and each branch tip on `origin/main`. A failed check before the checkout removal keeps all four parts.
 A worktree without a record from `worktrees.py make` stays, and the sweep prints the reason.
+The sweep ends only the branch that the record names. A worktree with a detached HEAD, or with HEAD on another branch, stays with the reason.
+`worktrees.py finish` by hand can end a clean checkout on another branch when the tips of that branch are on main. It refuses a detached HEAD.
+A worktree outside the publication roots stays.
+Each Git command that reads origin for the sweep has the time limit `git_timeout_seconds` in `copies.conf`. The deletion on origin has a limit of 30 seconds.
+A read that reaches the limit is an origin that gives no answer. The sweep then prints one line for each other finished worktree of that repository, and leaves it for the next sweep.
+This rule also covers the marked ends. Another failed read stops only its own worktree.
+The check of another machine reads only the home worktree of a unit. A second worktree on that machine does not keep the branch on origin. Its pushed commits are on main, so no pushed commit is lost.
 Both modes print `kept <worktree>: <reason>` for each worktree that stays, for example a merge checkpoint's gate checkout.
 On Linux, a sweep that a land starts runs as a transient user unit. Its lines go to the user journal with the identifier `python3`.
 The sweep checks the rule above again before `finish` reads origin, and again under the publication names of the checkout (`sweep.WorktreeEndCheck`).
 Under the `<worktree>.lock` file it checks the open work again and requests normal release of the checkout's Berth reservations.
-A refusal keeps the worktree and prints the reason. The sweep holds the lock through `git worktree remove`, which refuses a changed worktree.
+A refusal keeps the worktree and prints the reason. After the release, it takes the move lock for `git worktree remove`, which refuses a changed worktree. It does not wait for the move lock.
+If another worktree command holds the move lock, the checkout stays until the next sweep, without its reservations.
+The sweep holds the worktree lock through the removal.
 If a process takes that lock after the check, the sweep keeps the worktree.
 A checkout with no lock file gets one, so a process that opens the lock later waits for the removal.
 `worktrees.py finish` uses the same gate checkout and lock checks, and it holds the lock through its removal.
 Before the checkout goes, the sweep writes a marker with its path in `worktree-ends` in the lint sweep state folder.
 If a stop or a failure leaves the build folder or a branch, the next sweep reads the marker and ends the parts that are left.
 When all parts are gone, the sweep removes the marker. An absent checkout without a marker does not continue by the sweep.
-The build log records the checkout with its size and the cause `finished worktree`. The build folder gets its own row with its size.
+A sweep removes the marker of a checkout that Git still registers. A `--dry-run` keeps each marker.
+If Git removed only a part of a checkout, the marker stays. Each sweep prints the reason and records a failure, so the second one sends a notice. A person removes the rest, and the next sweep ends the other parts.
+A marked worktree with an unreadable record also records a failure at each sweep.
+Directly after the checkout removal, the build log records the checkout with its size and the cause `finished worktree`. The build folder gets its own row with its size.
 `FinishedWorktreePartsProofTests` proves in bubblewrap that all four parts go, that each kept case keeps all four, and that a sweep continues after a stop.
 
 Task and expired folder checks ignore tracking branches from file remotes that depend on storage inside the folder.

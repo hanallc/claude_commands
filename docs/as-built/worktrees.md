@@ -84,6 +84,7 @@ The command removes the pending file after all required steps succeed.
 
 `worktrees.py finish <path>` ends a phase worktree after its merge reaches main.
 The unused-folder sweep ends each finished worktree with the same function. [Build folders](build-folders.md) gives the rule and the approval.
+The sweep keeps a checkout whose HEAD is detached or on another branch than the record names.
 Before it removes the checkout, it checks these conditions.
 
 - the checkout has no uncommitted or untracked file;
@@ -115,7 +116,9 @@ If a process holds a lease lock, `finish` reports `the folder or a child holds a
 When both conditions apply, `finish` reports the first refusal that it finds.
 In each case, `finish` exits with code 1 and keeps the checkout and its output.
 
-After the checks pass, `finish` runs `git worktree remove` under the checkout publication names and the move lock.
+After the checks pass, `finish` takes the checkout publication names and the checkout lock, and releases the reservations.
+Then it takes the move lock and runs `git worktree remove` under all three. It waits for none of these locks while it holds another one.
+If it keeps the checkout or an error stops it, the record names its first branch again.
 `finished_output.remove_finished_output` removes the build output.
 `finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
 A rerun after a stop continues from the first part that is still present.

@@ -6096,6 +6096,8 @@ def worktree_parts_line(path: Path) -> str:
         record = worktree_records.checkout_record(path)
         if record is None:
             return "\tstays: the worktree has no record from worktrees.py make"
+        if os.path.lexists(path) and (reason := worktrees.head_branch_change(path, record.branch)):
+            return f"\tstays: {removal_guard.single_line(reason)}"
         output = worktrees.output_folder(record)
         folder = f"{output}\t{directory_blocks(str(output)) / 2**30:.2f} GiB" if output is not None else "none"
     except (OSError, ValueError, KeyError, TypeError, worktree_records.Refused) as error:
@@ -6552,23 +6554,54 @@ def worktree_end_marker(path: Path) -> Path:
     return cargo_output.sweep_state_dir() / "worktree-ends" / worktree_records.record_file(path).name
 
 
+def registered_worktree(source: Path, path: Path) -> bool:
+    """Tell if the path is a checkout that the repository registers. The rest of a broken removal is not."""
+    try:
+        return (finished_worktrees.matches_repository(path, git_files.at(source).common_dir)
+                and any(tree.path == path for tree in worktrees.linked_trees(source)))
+    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused):
+        return False
+
+
 def unfinished_worktree_ends(plan: removal_guard.RemovalList | removal_guard.ListMode, *,
                              scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> list[FinishedWorktree]:
     """List each worktree whose checkout a sweep removed and whose build folder or branches are still there."""
     rows: list[FinishedWorktree] = []
+    listing = isinstance(plan, removal_guard.RemovalList)
+    notices = SWEEP_NOTICES.get()
+
+    def failed(path: Path, reason: str) -> None:
+        notices.record_failure(path, finished_output.SweepFailure(
+            finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, reason))
+
     for marker in sorted((cargo_output.sweep_state_dir() / "worktree-ends").glob("*.json")):
+        path = None
         try:
             path = Path(marker.read_text(encoding="utf-8"))
             record = worktree_records.read_record(worktree_records.record_file(path))
         except FileNotFoundError:
             # The end deletes the record last, so no part is left.
-            marker.unlink(missing_ok=True)
+            if listing:
+                marker.unlink(missing_ok=True)
             continue
         except (OSError, ValueError, KeyError, TypeError, worktree_records.Refused) as error:
-            print(f"cannot read the worktree end of {marker}: {removal_guard.single_line(error)}")
+            reason = f"cannot read the worktree end of {marker}: {removal_guard.single_line(error)}"
+            print(reason)
+            if path is not None:
+                failed(path, reason)
             continue
         source = Path(record.repo)
-        if os.path.lexists(path) or (isinstance(scope, finished_output.RepositorySweep) and source.resolve() != scope.checkout):
+        if isinstance(scope, finished_output.RepositorySweep) and source.resolve() != scope.checkout:
+            continue
+        if os.path.lexists(path):
+            if registered_worktree(source, path):
+                # The end did not remove this checkout. A later removal by hand must not end its branches.
+                if listing:
+                    marker.unlink(missing_ok=True)
+            else:
+                reason = "Git removed only a part of the checkout; remove the rest by hand"
+                print(f"kept {path}: {reason}")
+                failed(path, reason)
             continue
         rows.append(FinishedWorktree(source, path.parent, path))
         print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON}, the checkout is removed)")
@@ -6579,27 +6612,33 @@ def unfinished_worktree_ends(plan: removal_guard.RemovalList | removal_guard.Lis
 
 @dataclass
 class WorktreeEndCheck:
-    """The sweep checks that finish repeats inside its locks. The size is measured only for a checkout that goes."""
+    """The sweep steps that finish runs inside its locks. The size is measured only when the removal is near."""
 
     row: FinishedWorktree
     size: int = 0
-    started: bool = False
+    unrecorded: bool = False
 
     def before_lock(self) -> str:
+        """Measure the checkout, then check it. The measurement can take long, so it comes first."""
+        self.size = directory_blocks(str(self.row.path))
+        return self.keep_reason()
+
+    def keep_reason(self) -> str:
         """Check that the worktree is still finished, with a complete staff record."""
         row = self.row
+        if not build_folders.publication_names((row.path,)):
+            raise ValueError("the worktree is outside the publication roots")
         snapshot = staff.authority_snapshot()
         if snapshot.completeness is staff.StaffCompleteness.INCOMPLETE:
             raise ValueError("the staff authority snapshot is incomplete")
         work = finished_worktrees.open_work(snapshot)
         still = finished_worktrees.finished_unit_worktrees(
-            row.source, row.unit_folder, row.unit_folder.name, snapshot,
+            row.source, row.unit_folder, row.unit_folder.name, snapshot, paths=(row.path,),
             keep_unfinished_work=work)
         if row.path not in still:
             reason = finished_worktrees.open_work_keep_reason(row.path, work)
             detail = f" ({reason.value})" if reason is not None else ""
             return f"it is no longer a finished worktree{detail}"
-        self.size = directory_blocks(str(row.path))
         return ""
 
     def under_lock(self) -> staff.StaffSnapshot | str:
@@ -6609,12 +6648,20 @@ class WorktreeEndCheck:
         if reason is not None:
             return reason.value
         write_text_atomic(worktree_end_marker(self.row.path), str(self.row.path), new_file_mode=0o600)
-        self.started = True
         return current
 
+    def removed(self) -> None:
+        """Write the build-log row at once, so a stop after the removal does not lose it."""
+        path = str(self.row.path)
+        print(f"removed worktree {path!r}")
+        self.unrecorded = not record_sweep_removal(path, "finished worktree", self.size, "whole", time.time())
 
-def remove_finished_worktree(row: FinishedWorktree) -> int:
-    """End a finished worktree: its checkout, its build folder, its local branch and its branch on origin."""
+
+def remove_finished_worktree(row: FinishedWorktree, hung: set[Path] | None = None) -> int:
+    """End a finished worktree: its checkout, its build folder, its local branch and its branch on origin.
+
+    A repository whose origin reaches the time limit goes into hung.
+    """
     if not FINISHED_WORKTREE_RULE.proved():
         print(f"kept {str(row.path)!r}: finished worktrees wait for the finished-worktree proof record")
         return 0
@@ -6623,7 +6670,7 @@ def remove_finished_worktree(row: FinishedWorktree) -> int:
     status = 0
     try:
         # finish reads origin before it takes a lock. A worktree in use again stops here, without that read.
-        reason = check.before_lock() if present else ""
+        reason = check.keep_reason() if present else ""
         result = (worktrees.Kept(row.path, reason) if reason
                   else finished_worktrees.finish(row.path, recheck=check))
     except worktrees.WorktreeMoveLockHeld as error:
@@ -6633,10 +6680,8 @@ def remove_finished_worktree(row: FinishedWorktree) -> int:
         result = worktrees.Kept(row.path, removal_guard.single_line(error))
         status = 1
     gone = not os.path.lexists(row.path)
-    if present and gone and check.started:
-        print(f"removed worktree {str(row.path)!r}")
-        if not record_sweep_removal(str(row.path), "finished worktree", check.size, "whole", time.time()):
-            status = 1
+    if check.unrecorded:
+        status = 1
     notices = SWEEP_NOTICES.get()
     if isinstance(notices, SweepNotices):
         notices.observed.add(row.path)
@@ -6647,7 +6692,9 @@ def remove_finished_worktree(row: FinishedWorktree) -> int:
     if isinstance(result, finished_worktrees.RemovedOutput):
         return status
     print(f"kept {str(result.path)!r}: {removal_guard.single_line(result.reason)}")
-    if not gone:
+    if hung is not None and isinstance(result, worktrees.OriginTimedOut):
+        hung.add(row.source)
+    if not gone and registered_worktree(row.source, row.path):
         worktree_end_marker(row.path).unlink(missing_ok=True)
     failed = isinstance(result, finished_worktrees.CheckoutRemovalFailed)
     if (gone or isinstance(result, (worktrees.NotOnMain, worktrees.CleanupTipsUnread))
@@ -6669,10 +6716,15 @@ def end_finished_worktrees(plan: removal_guard.RemovalList | removal_guard.ListM
             print(f"finished worktree sweep: report only. {fault}.")
             return status
         _ = plan.publish()
+        hung: set[Path] = set()
         for row in rows:
             if stop_requested():
                 break
-            status |= remove_finished_worktree(row)
+            if row.source in hung:
+                # Each more read could wait for the full limit while this sweep holds its lock.
+                print(f"kept {str(row.path)!r}: a read of the origin of {row.source} reached the time limit in this sweep")
+                continue
+            status |= remove_finished_worktree(row, hung)
     return status
 
 

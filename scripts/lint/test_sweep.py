@@ -780,6 +780,7 @@ class SweepTests(SweepCase):
               mock.patch.object(finished_worktrees, "finished_unit_worktrees", return_value=(path,)),
               mock.patch.object(finished_worktrees, "check_finish",
                                 return_value=finished_worktrees.CheckedFinish(staff.StaffSnapshot(()))),
+              mock.patch.object(worktrees, "head_branch_change", return_value=""),
               mock.patch.object(worktrees, "git", return_value=subprocess.CompletedProcess([], 1, "", failure)),
               mock.patch.object(sweep, "send_sweep_keep") as send):
             for expected in (0, 1):
