@@ -13,10 +13,11 @@ from datetime import date
 from pathlib import Path
 from typing import cast
 
+from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, list_exchange, list_records, list_settings, record_store, staff, the_list
 from scripts.production import list_destination, update_registration
-from scripts.review_links import change_browser, image_store, images, serve
+from scripts.review_links import answer_sources, change_browser, image_store, images, serve
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, browser_markup
@@ -674,14 +675,17 @@ const BUTTON=['backgroundColor','color','fontSize','fontWeight','height','minHei
         path = record_store.default_question_folder(MORTY.id) / f"question-{DWIGHT.id}-color.md"
         record = update_registration.QuestionRecord(path, MORTY.id, DWIGHT.id, question, "open")
         update_registration.write_question_record(record)
-        # The last question has no saved record, so its card gets no box.
-        for key, words in ((update_registration.staff_question_source_key(record), parts["ask"]),
-                           (f"staff/{DWIGHT.id}/other", "Which size?")):
-            exchange = list_exchange.Exchange(
-                list_exchange.Source.STAFF_QUESTION, key, "question", list_exchange.Direction.QUESTION_TO_NATE,
-                words, NOW, DWIGHT.id, list_exchange.Nate.USER, list_exchange.QuestionWithoutAnswer.OPEN)
-            with the_list.lock_exchange_source(key) as source:
-                _ = the_list.file_exchanges(source, (exchange,), item.title, owner=DWIGHT.id, members=staff.snapshot(),
+        members = staff.snapshot()
+        saved, = answer_sources.ExchangeVerifier(record, user_zone(), members).resolve(
+            update_registration.staff_question_source_key(record), ())
+        # This question has no saved record, so its card gets no box.
+        unsaved = list_exchange.Exchange(
+            list_exchange.Source.STAFF_QUESTION, f"staff/{DWIGHT.id}/other", "question",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which size?", NOW, DWIGHT.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        for exchange in (saved, unsaved):
+            with the_list.lock_exchange_source(exchange.source_key) as source:
+                _ = the_list.file_exchanges(source, (exchange,), item.title, owner=DWIGHT.id, members=members,
                                             linked=list_destination.ListDestination(MORTY.id, item.number))
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=question")

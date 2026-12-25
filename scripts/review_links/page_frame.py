@@ -1557,7 +1557,7 @@ let opener='', shown='', position=[0,0], bounds={left:16,width:480,top:16}, at=0
 const live=href=>[...document.querySelectorAll('a[data-image-zoom]')]
  .find(link=>!dialog.contains(link) && link.getAttribute('href')===href);
 // The feedback box of the shown image on the page, and its second box in the pane.
-let feedback=null, field=null, paneWanted=false;
+let feedback=null, feedbackRoot=document, field=null, paneWanted=false;
 // The crop in natural pixels of the image, and the pointer that changes it.
 let selection=null, grip=null;
 const clamp=(value,low,high)=>Math.min(high,Math.max(low,value));
@@ -1578,10 +1578,12 @@ function holdPane(wanted){
  else{document.feedbackPane?.resolve();delete document.feedbackPane;}
 }
 // The page can replace a card. Its new box has the same draft key, and so has the box of the pane.
-// Without a new box on the page, the old box still writes to the draft.
-function liveBox(box){
- return box.isConnected ? box : document.querySelector(
-  'textarea[data-paste-image="'+CSS.escape(box.dataset.pasteImage)+'"]:not([data-image-zoom-dialog] *)') ?? box;
+// The dialog of a List item can show a copy of a card that is also on the page. The new box is in the root of the old box.
+// Without a new box there, the old box still writes to the draft.
+const rootOf=box=>box?.closest('dialog') ?? document;
+function liveBox(box,root=feedbackRoot){
+ return box.isConnected ? box : [...document.querySelectorAll(
+  'textarea[data-paste-image="'+CSS.escape(box.dataset.pasteImage)+'"]')].find(found=>rootOf(found)===root) ?? box;
 }
 // The buttons that send the words of the box.
 const SENDS='.review-actions button:not(.later-menu *),[data-refusal-editor] button,.answer-actions [name=outcome],'
@@ -1619,6 +1621,7 @@ feedbackPane.addEventListener('click',event=>{
 function openPane(){
  const label=make('label');
  let box=feedback;
+ const root=feedbackRoot;
  field=box.cloneNode(false);
  field.id=label.htmlFor='image-zoom-feedback';field.removeAttribute('name');
  label.textContent=box.labels[0]?.textContent || box.getAttribute('aria-label');
@@ -1627,7 +1630,7 @@ function openPane(){
  field.value=box.value;
  const own=field;
  own.addEventListener('input',()=>{
-  box=liveBox(box);box.value=own.value;box.dispatchEvent(new Event('input',{bubbles:true}));
+  box=liveBox(box,root);box.value=own.value;box.dispatchEvent(new Event('input',{bubbles:true}));
  });
  document.pastedPictures.add(field,[]);
  syncPane();
@@ -1812,7 +1815,7 @@ function syncSteps(){
 }
 function show(link){
  const thumbnail=link.querySelector('img');
- leaveCrop();holdPane(false);feedback=feedbackFor(link);cropper.hidden=!feedback;
+ leaveCrop();holdPane(false);feedback=feedbackFor(link);feedbackRoot=rootOf(feedback);cropper.hidden=!feedback;
  shown=link.getAttribute('href');at=0;image.style.width=image.style.maxWidth='';
  image.alt=thumbnail.alt;image.src=link.href;newTab.href=link.href;
  badge.textContent=link.dataset.imageZoomLabel || '';badge.hidden=!badge.textContent;

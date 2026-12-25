@@ -5067,7 +5067,8 @@ The buttons have the look of the page. Close item, Park and Mark read are not in
 The pane stays after Use crop. It has a second box with the draft key of the page box, so both have the same words and pictures.
 From the press on Crop until the pane closes, a page refresh waits. The rule is in `pageTypingPause` of `page_frame.py`.
 An answer that is on its way at the press can still replace the card. The pane then uses the new box with the same draft key.
-If the page has no such box, the pane shows no send button, and its words stay in the draft.
+A dialog can show a copy of the row of a List item. The pane uses only a box from the dialog or the page that had its first box.
+If there is no such box, the pane shows no send button, and its words stay in the draft.
 When the pane closes, the page applies the waiting refresh. If that refresh removes the card, its words and its crop stay as a draft.
 A window without room for the pane has the same rule until the zoom closes.
 A button in the pane closes the zoom and presses the same button of the page.
