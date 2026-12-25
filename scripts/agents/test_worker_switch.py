@@ -229,8 +229,8 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         failure = herdr_types.HerdrFailure("fixture", "Fixture stop.")
         fence = staff.fence_switch_owner
 
-        def fence_and_stop(expected: staff.StaffRow) -> staff.StaffRow:
-            _ = fence(expected)
+        def fence_and_stop(expected: staff.StaffRow, *, new_family: str = "") -> staff.StaffRow:
+            _ = fence(expected, new_family=new_family)
             raise failure
 
         name = "fence_switch_owner" if at == "after the fence" else at
