@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping
 from typing import TextIO, cast, override
 from unittest import mock
 
-from scripts.berth import work_name
+from scripts.berth import holders, work_name
 from scripts.direct import phase_reservation  # noqa: E402
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.production import staff  # noqa: E402
@@ -96,8 +96,10 @@ def wait_for_the_limit(*_arguments: object) -> None:
     time.sleep(600)
 
 
-def envelope(status: str, message: str = "", acquisition: dict[str, str] | None = None) -> dict[str, object]:
+def envelope(status: str, message: str = "", acquisition: dict[str, str] | None = None, *answered: str) -> dict[str, object]:
     data: dict[str, object] = {"acquisition": acquisition} if acquisition else {}
+    if answered:
+        data["answered"] = answered
     return {"verb": "check", "status": status, "message": message, "payload": {"kind": "check", "data": data}}
 
 
@@ -1265,6 +1267,104 @@ class BerthHookTests(unittest.TestCase):
                 self.assertEqual(self.checks()[before:], asked)
                 self.assertEqual(self.state()["kind"], "active")
 
+    DEFAULT_ORDER: str = "The default answer of this repository recorded that the first ready checkpoint merges first."
+
+    def test_the_order_of_a_default_answer_is_a_notice_one_time(self) -> None:
+        new = self.blocked_and_free_file()
+        del self.environment["FAKE_BERTH_BLOCKED"]
+        self.answer(envelope("clear", "", acquired(), "product-1"))
+        # The check has two files, and the holder has only one of them.
+        self.assert_overlap_notice(f"Another unit also holds these files. {new}: held by /tmp/worker (branch "
+                                   + f"product-worker, reservation product-1). {self.DEFAULT_ORDER} Continue your work. "
+                                   + "Tell your unit director.")
+        self.assertEqual(self.checks(), [["src/lib.rs", new]])
+        self.answer(envelope("clear", acquisition=acquired()))
+        self.assertEqual(self.shell_hook().stdout, "")
+        self.forget_checked_files()
+        self.assertEqual(self.shell_hook().stdout, "")
+        self.assertEqual(self.checks(), [["src/lib.rs", new]] * 2)
+
+    def test_the_order_of_a_default_answer_beside_an_overlap_keeps_both_texts(self) -> None:
+        new = self.blocked_and_free_file()
+        self.answer(envelope("clear", "", acquired(), "other-1"))
+        # The board does not have other-1, so the notice has its id.
+        self.assert_overlap_notice(f"src/lib.rs: held by reservation other-1. {self.DEFAULT_ORDER} Continue your work. Tell "
+                                   + "your unit director. Another unit holds files that this worktree changed. "
+                                   + f"{new}: held by reservation product-1. Continue your work.")
+        self.assertEqual(self.checks(), [["src/lib.rs", new], ["src/lib.rs"]])
+
+    def test_the_order_of_a_default_answer_keeps_the_report_of_cargo_berth(self) -> None:
+        new = self.blocked_and_free_file()
+        del self.environment["FAKE_BERTH_BLOCKED"]
+        self.answer(envelope("clear", "", acquired(), "product-1"))
+        self.hook_answer(incursion(new), stop=True)
+        answer = str(self.shell_hook_here()["systemMessage"])
+        self.assertIn(incursion(new), answer)
+        self.assertIn(self.DEFAULT_ORDER, answer)
+
+    def test_the_edit_hook_allows_the_edit_and_names_the_order_of_a_default_answer(self) -> None:
+        self.answer(envelope("clear", "", acquired(), "product-1"))
+        result = self.hook(patch_text("*** Update File: src/lib.rs"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notice = ("Another unit also holds these files. src/lib.rs: held by reservation product-1. "
+                  + f"{self.DEFAULT_ORDER} Continue your work. Tell your unit director.")
+        self.assertEqual(json.loads(result.stdout), {
+            "systemMessage": notice, "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": notice}})
+
+    def test_the_first_edit_of_a_phase_names_the_order_that_its_claim_recorded_one_time(self) -> None:
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(phase_reservation.commit_id(self.repo, "HEAD") + "\n")
+        decide = cast(Callable[[str], int], runpy.run_path(str(HOOK))["decide"])
+        payload = json.dumps({"tool_name": "apply_patch", "cwd": str(self.repo), "tool_input": {
+            "command": patch_text("*** Update File: src/lib.rs")}})
+        overlap = (phase_reservation.CheckAnswer("answered", "", None), {"blockers": [EARLIER]})
+        held = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", phase_reservation.Acquisition(RESERVATION, RUN, HEAD))
+        refused = phase_reservation.CheckAnswer("ordering_cycle", "A cycle", None)
+        notice = (f"Another unit also holds these files. src/lib.rs: held by reservation {EARLIER}. The claim recorded that this "
+                  + "work merges after these holders. Continue your work. Tell your unit director.")
+
+        def edit() -> str:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(decide(payload), 0)
+            return output.getvalue()
+
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=True),
+              mock.patch.object(phase_reservation, "_run_claim", side_effect=[overlap, (refused, {}), overlap, (held, {})])):
+            # The refused retry records no order.
+            refusal = edit()
+            self.assertIn("ordering_cycle", refusal)
+            self.assertNotIn("also holds these files", refusal)
+            self.assertEqual(json.loads(edit()), {"systemMessage": notice, "hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "additionalContext": notice}})
+            self.assertEqual(edit(), "")
+
+    def test_the_notice_groups_the_paths_by_their_holders(self) -> None:
+        def entry(name: str, *scopes: str) -> berth_board.Reservation:
+            return berth_board.Reservation(name, "main", Path("/tmp") / name, f"refs/heads/{name}", scopes, "active", "blocking",
+                                           merge_extent=berth_board.MergeProtected(scopes))
+
+        board = berth_board.Board((entry("h1", "file:a", "file:b"), entry("h2", "file:b", "file:c"), entry("h3", "file:c")))
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              mock.patch.object(berth_board, "read_board", return_value=board)):
+            orders = holders.default_orders(self.repo, ["a", "b", "c", "d"], answered=("h1", "h2", "gone"), after=("h3",))
+        first, second, third = (f"/tmp/{name} (branch {name}, reservation {name})" for name in ("h1", "h2", "h3"))
+        self.assertEqual(holders.default_order_notice(orders, ""), (
+            f"Another unit also holds these files. a: held by {first}. b: held by {first} and {second}. c: held by {second}. "
+            + f"a, b, c, d: held by reservation gone. {self.DEFAULT_ORDER} "
+            + f"Another unit also holds these files. c: held by {third}. The claim recorded that this work merges after these holders."))
+
+    def test_a_refusal_after_the_order_of_a_default_answer_names_both(self) -> None:
+        self.open_second_phase()
+        self.answer(envelope("clear", "", acquired(), "product-1"))
+        self.environment["FAKE_BERTH_BLOCKED"] = "src/panels/a.rs"
+        result = self.hook(patch_text("*** Update File: src/lib.rs", "*** Add File: src/panels/a.rs"))
+        output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertIn("blocked_by_overlap: held by reservation product-1. Another unit also holds these files. "
+                      + f"src/lib.rs: held by reservation product-1. {self.DEFAULT_ORDER} Do not retry",
+                      output["permissionDecisionReason"])
+
     def test_a_free_file_that_gets_no_claim_beside_an_overlap_is_named(self) -> None:
         new = self.blocked_and_free_file()
         self.answer(envelope("reservation_limit_reached", "The limit is 192"))
@@ -1361,7 +1461,7 @@ class BerthHookTests(unittest.TestCase):
     def test_a_holder_with_a_staff_row_has_its_staff_name(self) -> None:
         board = berth_board.Reservation("r1", "main", self.repo / "src", "refs/heads/b1", (), "active", "blocking")
         with mock.patch.dict(os.environ, self.environment, clear=True):
-            name = berth_edit_check.holder_name(board)
+            name = holders.holder_name(board)
         self.assertEqual(name, "unit design-unit (branch b1, reservation r1)")
 
     def other_unit_holds(self, holder: Path) -> None:
@@ -2064,6 +2164,20 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual((code, self.state()), (1, ACTIVE_EARLIER))
         self.assertIn(f"reservation {EARLIER} is released on the board, and nothing of this phase changed",
                       errors.getvalue())
+
+    def test_the_backstop_names_the_order_of_a_default_answer_one_time(self) -> None:
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        self.answer(envelope("clear", "", acquired(), "product-1"))
+        code, output = self.backstop()
+        self.assertEqual(code, 0)
+        self.assertEqual(output.splitlines(), [
+            "phase reservation: Another unit also holds these files. src/lib.rs: held by reservation product-1. "
+            + f"{self.DEFAULT_ORDER} Continue your work. Decide the order if this is wrong. "
+            + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder.",
+            f"phase reservation: Active, reservation {RESERVATION}"])
+        _ = self.state(AWAITING)
+        self.answer(envelope("clear", acquisition=acquired()))
+        self.assertEqual(self.backstop(), (0, f"phase reservation: Active, reservation {RESERVATION}\n"))
 
     def test_the_backstop_fails_on_a_refused_check(self) -> None:
         self.answer(envelope("blocked_by_overlap", "held elsewhere"))
