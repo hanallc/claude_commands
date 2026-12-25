@@ -1188,6 +1188,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   When a cleanup removed the output of a main checkout, the run makes the folder again.
   Numbered copies use their own `target` folder.
   A checkout without a model output uses `$TMPDIR/test-runs`. The run stops when that folder is in a session, unit or shared test root.
+  A style test with a repository or ledger fixture keeps the fixture in an `r*` folder in `/dev/shm/test-runs` when the machine has `/dev/shm`.
   A nested legacy run uses the parent of the current run folder.
   A gate job without `MERGE_GATE_MODULE_DIR` keeps the timed runner folders in its `TMPDIR`.
   A direct timed runner selects the output from the checkout that contains `start_dir`.

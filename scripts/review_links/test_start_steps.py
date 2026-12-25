@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import os
 import socket
+import tempfile
 import time
 import unittest
 from collections.abc import Mapping
 from contextlib import nullcontext, redirect_stderr
 from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from scripts.production import delivery_store, list_records, staff, the_list
 from scripts.review_links import serve
 from scripts.review_links.start_steps import EXEC_NS, StartSteps
 
@@ -26,6 +29,44 @@ def line_after_two_steps(steps: StartSteps) -> str:
     return steps.line()
 
 
+def exec_environments(case: unittest.TestCase, listener: socket.socket) -> tuple[list[Mapping[str, str]], str]:
+    """Restart a server whose new program cannot start. Give the environment of each exec and the journal."""
+    environments: list[Mapping[str, str]] = []
+
+    def refuse(_program: str, _arguments: list[str], environment: Mapping[str, str]) -> None:
+        environments.append(environment)
+        raise OSError("The new program cannot start.")
+
+    server = MagicMock(spec=serve.ReviewLinksServer)
+    server.socket = listener
+    server.studio_cache = SimpleNamespace(page_for_restart=nullcontext)
+    with (patch.object(os, "execve", side_effect=refuse), redirect_stderr(StringIO()) as journal,
+          case.assertRaisesRegex(OSError, "cannot start")):
+        serve.restart(server)
+    return environments, journal.getvalue()
+
+
+class SavedRowsTests(unittest.TestCase):
+    def test_a_restart_saves_the_rows_and_continues_when_a_write_fails(self) -> None:
+        for fault in (False, True):
+            with (self.subTest(fault=fault), tempfile.TemporaryDirectory() as root, socket.socket() as listener,
+                  patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": f"{root}/state", "UNIT_HISTORY_DIR": f"{root}/history"})):
+                keeper = staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22")
+                list_records.folder(keeper).mkdir(parents=True)
+                delivery_store.folder().mkdir(parents=True)
+                self.assertEqual((the_list.after_links(keeper), delivery_store.records()), ({}, []))
+                files = (Path(root, "state/counts/list-links.json"), Path(root, "history/delivery_records.json"))
+                if fault:
+                    for path in files:
+                        path.mkdir(parents=True)
+                environments, journal = exec_environments(self, listener)
+                self.assertEqual(len(environments), 1)
+                self.assertEqual([path.is_file() for path in files], [not fault] * 2)
+                lines = [line for line in journal.splitlines() if "not saved" in line]
+                self.assertEqual(len(lines), 2 if fault else 0, journal)
+                self.assertNotIn("Traceback", journal)
+
+
 class StartStepsTests(unittest.TestCase):
     def test_a_first_start_begins_at_the_start_time(self) -> None:
         with patch.dict(os.environ):
@@ -34,20 +75,8 @@ class StartStepsTests(unittest.TestCase):
         self.assertEqual(line_after_two_steps(steps), "start: 2.75 s: imports 2.50, socket 0.25")
 
     def test_a_restart_begins_at_its_exec(self) -> None:
-        environments: list[Mapping[str, str]] = []
-
-        def refuse(_program: str, _arguments: list[str], environment: Mapping[str, str]) -> None:
-            environments.append(environment)
-            raise OSError("The new program cannot start.")
-
-        with socket.socket() as listener:
-            server = MagicMock(spec=serve.ReviewLinksServer)
-            server.socket = listener
-            server.studio_cache = SimpleNamespace(page_for_restart=nullcontext)
-            with (patch.object(os, "execve", side_effect=refuse),
-                  patch.object(time, "time_ns", return_value=STARTED - SECOND // 2),
-                  redirect_stderr(StringIO()), self.assertRaisesRegex(OSError, "cannot start")):
-                serve.restart(server)
+        with socket.socket() as listener, patch.object(time, "time_ns", return_value=STARTED - SECOND // 2):
+            environments, _ = exec_environments(self, listener)
         with patch.dict(os.environ, {EXEC_NS: environments[0][EXEC_NS]}):
             steps = StartSteps.begin(STARTED)
             self.assertNotIn(EXEC_NS, os.environ)
