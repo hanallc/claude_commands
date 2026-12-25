@@ -112,12 +112,11 @@ The check covers the staff ID, the queue key, and the session or socket address 
 
 `mailbox_transfer.py rollback MEMBER --take-mail` does these steps. `courier_move.py` runs the commands of cargo-courier and reads their lists.
 
-1. It saves a mark for each mailbox of the member that exists: the file `staff.courier.stopped/<name>` beside the staff record, with the word `stopping` and the staff ID of the member. If a stop did not end and the member then got a new conversation, the next run finds the former mailbox by this ID.
-2. It runs `cargo-courier move stop --mailbox <name>` for each one. The mailbox then refuses each new message, and the command prints its messages. The program runs the command again after exit 5 (a delivery is open) and after a list whose lines do not agree with the counts in its first line. It stops after 120 seconds.
+1. It saves a mark for each mailbox of the member: the file `staff.courier.stopped/<name>` beside the staff record, with the word `stopping` and the staff ID of the member. If a stop did not end and the member then got a new conversation, the next run finds the former mailbox by this ID. If that mailbox does not exist, it has no mail, and its stop is complete.
+2. It runs `cargo-courier move stop --mailbox <name>` for each one. The mailbox then refuses each new message, also if it did not exist before, and the command prints its messages. The program runs the command again after exit 5 (a delivery is open) and after a list whose lines do not agree with the counts in its first line. It stops after 120 seconds.
 3. The sender of each uncertain message gets one notice. The member can have such a message, so no program sends it again. If the sender is no staff member or is retired, the reader for failed messages gets the notice.
-4. Under the pause lock and the message lock, it saves all waiting messages in one write in the staff queue of the member. Then it writes `taken` in the mark of each mailbox that it read, and only then it removes the field.
-5. A send that began before the change can make the first message of a mailbox. So it does steps 1 to 4 again for a mailbox that has no `taken` mark and that cargo-courier can stop.
-6. `send.py` delivers the saved messages with their first sender. The command prints the number of messages in each state, and the ID and the sender of each failed message. No program sends a failed message again.
+4. Under the pause lock and the message lock, it saves all waiting messages in one write in the staff queue of the member. Then it writes `taken` in the mark of each mailbox that it read, and only then it removes the field. If the member got a new conversation during the stop, the command changes no owner and asks for a second run, because nothing stopped the mailbox of that conversation.
+5. `send.py` delivers the saved messages with their first sender. The command prints the number of messages in each state, and the ID and the sender of each failed message. If cargo-courier cannot read the file of a message, the sender is the address in its list, or "an unknown sender" if the list has only a checksum. No program sends a failed message again.
 
 If cargo-courier cannot stop one of the mailboxes, the command changes no owner and names the mailbox. Run `mailbox_transfer.py rollback MEMBER` to give the mailbox to `send.py` without that mail. It takes the mail of each mailbox that stops, removes the field, and prints the name of each mailbox whose mail stays in cargo-courier. That mark stays `stopping`, so a later `--take-mail` can take the mail.
 
@@ -197,7 +196,7 @@ An announcement of the user and the pause notice of `agents pause` go to `cargo-
 - If `cargo-courier` refuses or fails an announcement, the outbox keeps it. The report of the announcement lists the session as not reached, and the text arrives later.
 - If `cargo-courier` refuses or fails a pause notice, the outbox does not keep it, because a late notice could stop a member after its pause. The reader for failed messages gets it.
 - `agents pause` prints one line with the result for each pause notice without a proof of arrival, also when `cargo-courier` saved it.
-- If `cargo-courier` saves a pause notice and delivers it after the resume, the member can stop at its prompt. A new message starts it again.
+- `cargo-courier` can save a pause notice and deliver it after the resume. So the notice has one more sentence: if a message or a start after the time of the notice told the member to continue, the member does not stop.
 
 A resume message with a key is refused, because `cargo-courier` cannot keep its rules. `agents resume` sends a transferred member the text as urgent mail without a key.
 A program can start `cargo-courier send` without `send.py`, when `session_send.send_argv` selects it. The outbox then has no copy, and the program must use the exit code.

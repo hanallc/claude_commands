@@ -11858,6 +11858,10 @@ def _receiving_director(route: DeliveryRoute, recipient: ClaudeRecipientIdentity
     return director_recipient(member if isinstance(member, staff.StaffRow) else None)
 
 
+# cargo-courier can save a pause notice and deliver it after the resume. No program sees that the member then stops.
+LATE_PAUSE_RULE = "If a message or a start after the time of this notice told you to continue, do not stop."
+
+
 class PauseDelivery(Enum):
     ORDINARY = "ordinary message"
     NOTICE = "pause notice"
@@ -16402,6 +16406,7 @@ def _ask_courier(options: Options, message: Message, handoff: courier_send.Couri
                  status: bool) -> courier_send.CourierAnswer:
     """Start cargo-courier one time, to send the message or to read its record."""
     words = ["--id", handoff["id"]]
+    is_pause = _pause_delivery(message) is PauseDelivery.NOTICE
     if options.sender:
         words += ["--from", options.sender]
     if not status:
@@ -16409,7 +16414,7 @@ def _ask_courier(options: Options, message: Message, handoff: courier_send.Couri
         if handoff["urgent"]:
             words.append("--urgent")
         # send.py never holds a pause notice as a repeat. cargo-courier must also accept a third pause in a short time.
-        if repeat_guard_protected(message) or _pause_delivery(message) is PauseDelivery.NOTICE:
+        if repeat_guard_protected(message) or is_pause:
             words.append("--human")
     command = session_send.courier_command(courier_index.find_courier(), "status" if status else "send",
                                            handoff["staff_id"], *words)
@@ -16417,7 +16422,8 @@ def _ask_courier(options: Options, message: Message, handoff: courier_send.Couri
     environment = ({name: value for name, value in os.environ.items() if name != "CODEX_THREAD_ID"}
                    if options.kept_handoff else None)
     try:
-        returncode, stdout, stderr = run(command, "" if status else handoff["heading"] + message.text,
+        text = handoff["heading"] + message.text + (f" {LATE_PAUSE_RULE}" if is_pause else "")
+        returncode, stdout, stderr = run(command, "" if status else text,
                                          courier_send.time_limit(options.timeout), env=environment)
         courier_alarm.clear(STATE)
     except UnicodeDecodeError:

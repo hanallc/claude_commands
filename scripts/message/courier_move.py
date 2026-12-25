@@ -61,12 +61,9 @@ class _WaitingLine(TypedDict):
     message: _Message
 
 
-class _OpenLine(TypedDict):
-    kind: Literal["uncertain", "failed"]
-    id: str
-    sender: _Sender
-    priority: str
-    sent_at: str
+# `from` is null if cargo-courier cannot read the file of the message. The key of the sender is always there.
+_OpenLine = TypedDict("_OpenLine", {"kind": Literal["uncertain", "failed"], "id": str, "from": _Sender | None, "sender_key": str,
+                                    "priority": str, "sent_at": str})
 
 
 @dataclass(frozen=True)
@@ -95,7 +92,10 @@ def start_mailbox(mailbox: str) -> None:
 
 
 def stop_mailbox(mailbox: str) -> list[CourierMessage]:
-    """Stop the mailbox and return its messages in the order of the list. A repeat returns the same list."""
+    """Stop the mailbox and return its messages in the order of the list. A repeat returns the same list.
+
+    A mailbox that did not exist is then stopped too, so no send can make it.
+    """
     limit = time.monotonic() + STOP_SECONDS
     while True:
         code, output, errors = _run("stop", mailbox)
@@ -138,13 +138,25 @@ def _read_list(mailbox: str, output: str) -> list[CourierMessage]:
     return messages
 
 
+def _read_sender_key(key: str) -> _Sender:
+    """The sender of a message without a readable file. The key of an unknown sender has only a checksum of its name."""
+    kind, _, identity = key.partition(":")
+    match kind:
+        case "staff":
+            return {"name": key, "identity": {"kind": "staff", "staff_id": identity}}
+        case "session" | "codex":
+            return {"name": key, "identity": {"kind": "session", "native_id": key}}
+        case _:
+            return {"name": "an unknown sender", "identity": {"kind": "unavailable"}}
+
+
 def _read_line(line: _WaitingLine | _OpenLine) -> CourierMessage:
     if line["kind"] == "waiting":
         fields = line["message"]
         identity, sender, text = fields["id"], fields["from"], fields["body"]
     else:
         fields = line
-        identity, sender, text = line["id"], line["sender"], ""
+        identity, sender, text = line["id"], line["from"] or _read_sender_key(line["sender_key"]), ""
     return CourierMessage(MessageState(line["kind"]), uuid.UUID(identity).hex, sender["name"],
                           sender["identity"].get("staff_id", ""), sender["identity"].get("native_id", ""),
                           datetime.fromisoformat(fields["sent_at"]).astimezone(), fields["priority"] == "urgent", text)
