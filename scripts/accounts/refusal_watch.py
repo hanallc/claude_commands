@@ -32,11 +32,12 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[2]
-from scripts.lib import conf, file_lock, registry_rows
+from scripts.lib import conf, file_lock, models_registry, registry_rows
 from scripts.lib.transcripts import open_transcript, transcript_fields, transcript_paths, uncompressed_path
 from scripts.lib.user_zone import user_zone
 from scripts.accounts import accounts, move_faults, moves, next_moves, refusals, role_map
 from scripts.agents import stop_results
+from scripts.agents.remote import local_machine
 from scripts.production import showrunners, staff
 from scripts.whoami import account, quota_alert
 from scripts.whoami import agent_accounts
@@ -1132,6 +1133,60 @@ def send_waiting_move_faults(notes: Iterable[quota_alert.AgentNote], now: dateti
                 lines.append(f"quota move fault {note.label}: {move.problem}: {'sent' if sent else 'not delivered'}")
         except (OSError, RuntimeError, ValueError) as error:
             lines.append(f"quota move fault {note.label}: {' '.join(str(error).splitlines())}")
+    return lines
+
+
+def _down_after_move(row: moves.MoveMemberProgress, batch_id: str, record: staff.StaffSnapshot) -> bool:
+    """Tell if this session does not run because the program of its move ended first.
+
+    The saved move request of the session proves that this move took it. A later move saves its own request.
+    """
+    if not isinstance(row.state, moves.MemberMoveFailed) or row.state.failure_kind is not moves.MoveFailureKind.MOVE_ENDED:
+        return False
+    identity, family = row.member.reference, "claude"
+    if row.kind is moves.MoveMemberKind.STAFF:
+        member = record.by_id(staff.StaffId(identity))
+        if member is None or is_test_kind(member.kind) or not isinstance(member.paused, staff.Active):
+            return False
+        identity, family = str(member.current_session), models_registry.conversation_family(member)
+    request = moves.read_latest_request(identity)
+    if not isinstance(request, moves.LatestMoveRequest) or request.request_id != batch_id:
+        return False
+    if family == "codex":
+        from scripts.herdr import herdr
+
+        return isinstance(herdr.read_conversation(identity, "codex"), herdr.StoppedConversation)
+    from scripts.message import sessions
+
+    return isinstance(sessions.session_liveness(identity), sessions.SessionNotLive)
+
+
+def send_ended_move_faults() -> list[str]:
+    """Send alert 82 for the sessions that stay down because the program of their move ended.
+
+    That program sends its own alert at its end, so only a later pass can report that it died.
+    """
+    lines: list[str] = []
+    ended = [progress for progress in moves.read_move_progress()
+             if not progress.machine and not progress.stop_requested and progress.stopped is None
+             and any(isinstance(row.state, moves.MemberMoveFailed)
+                     and row.state.failure_kind is moves.MoveFailureKind.MOVE_ENDED for row in progress.members)]
+    if not ended:
+        return lines
+    record = staff.initial_snapshot()
+    for progress in ended:
+        down = [row for row in progress.members if _down_after_move(row, progress.batch_id, record)]
+        if not down:
+            continue
+        names = tuple(sorted(row.member.name or "unnamed session" for row in down))
+        sent = move_faults.send(move_faults.MoveFault(
+            "the move program ended, and these sessions do not run.", moves.MOVE_ENDED_REASON,
+            f"Retry pending moves on {local_machine()} with `{moves.RETRY_COMMAND}`.", group=progress.group,
+            accounts_to_leave=tuple(sorted({row.source_account for row in down if row.source_account})),
+            next_account=progress.target if isinstance(progress.target, str) else "", sessions=names),
+            f"ended-move:{progress.batch_id}")
+        lines.append(f"{progress.group}: the move program ended; {', '.join(names)}: "
+                     + ("alert 82 sent" if sent else "alert 82 not delivered"))
     return lines
 
 
@@ -2443,6 +2498,11 @@ def run(now: datetime | None = None, *, dry_run: bool = False, proof_group: froz
             at = max(at, datetime.now(timezone.utc))
             lines = [*renewed, *_run(at, False, proof_group, refresh_usage=refresh_usage, account_config=account_config),
                      *(unit_watchdog.run(at, dry_run=False) if not proof_group and recover_units else [])]
+            if not proof_group:
+                try:
+                    lines.extend(send_ended_move_faults())
+                except (OSError, RuntimeError, ValueError) as error:
+                    lines.append(f"ended moves: {' '.join(str(error).splitlines())}")
     if not proof_group and socket.gethostname().split(".", 1)[0] == role_map.ROLE_MAP_HOST:
         try:
             lines.extend(accounts.run_queued_profile_moves(at, dry_run=dry_run, detached=True,

@@ -287,6 +287,17 @@ class MoveWorld(ExitStack):
                 record.update(updatedAt=stamp, statusUpdatedAt=stamp)
                 _ = path.write_text(json.dumps(record))
 
+    def read_processes(self, target: str) -> None:
+        """Take the processes from the registry records, after another process moved sessions to this account."""
+        live = {cast(str, record["sessionId"]): cast(int, record["pid"]) for record in (
+            cast(dict[str, object], json.loads(path.read_text())) for path in (self.home / "sessions").glob("*.json"))}
+        for session in self.sessions.values():
+            pid = live.get(session.session_id, 0)
+            if pid and pid != session.pid:
+                session.account, session.launched = target, WorldTime.at
+                self._next_pid = max(self._next_pid, pid)
+            session.pid = pid
+
     def advance(self, seconds: float) -> None:
         WorldTime.at += timedelta(seconds=seconds)
 

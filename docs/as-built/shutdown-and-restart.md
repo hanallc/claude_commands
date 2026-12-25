@@ -616,6 +616,8 @@ Alert 82 is one urgent message to the holder of the `move-faults` duty. The phon
 The message shows the group, the account to leave, the next account, the qualified names, the cause and the command to retry pending moves.
 A scheduled move can send an alert during a wait. It retries unconfirmed alerts at the end.
 An alert error does not stop the move.
+If the move program dies, it sends no alert. The next refusal watch pass then sends alert 82 for each session of that move that does not run.
+A paused or exited row, a move that the user stopped and a session with a newer move request get no such alert.
 The group, the target, the pending sessions and their causes identify the message for repeat suppression.
 The batch ID is not in the key, because each automatic retry makes a new batch.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
