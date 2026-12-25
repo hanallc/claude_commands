@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -24,6 +26,20 @@ LINUX_CHECKOUT = Path("/home/removal-source")
 MAC_BACKEND = Path("/usr/bin/sandbox-exec")
 CONFIG_ROOT_KEYS = frozenset(("sweep_floor_roots", "sweep_ci_targets", "folder_state_dir", "holds_file"))
 ROOT_CONFIGS = ("build_folders.conf", "lint.conf", "mac_test.conf", "scratch.conf")
+# This program works in a folder, or holds a file open, until its input ends.
+HOLD = """
+import os
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+if path.is_dir():
+    os.chdir(path)
+else:
+    held = path.open("rb")
+print("ready", flush=True)
+_ = sys.stdin.read()
+"""
 
 
 class ProvedRule(removal_proof.RemovalProof):
@@ -54,6 +70,40 @@ def inventory(root: Path) -> dict[Path, tuple[int, bytes | str]]:
             payload = path.read_bytes()
         entries[path.relative_to(root)] = (mode, payload)
     return entries
+
+
+def set_removal_mode(settings: Path, mode: str) -> None:
+    """Set the removal mode in a sandbox copy of the settings, whatever the live value is."""
+    text, count = re.subn(r"(?m)^removal\.mode=.*$", f"removal.mode={mode}", settings.read_text())
+    if count != 1:
+        raise AssertionError(f"{settings} has {count} removal.mode lines, not one")
+    _ = settings.write_text(text)
+
+
+def approval_fault_line(kind: removal_approval.RemovalKind, home: Path) -> str:
+    """The text that the sweep prints in the sandbox when the approval record of the kind is absent."""
+    record = home / removal_approval.SANDBOX_APPROVALS / f"{kind.value}.json"
+    return f"{kind.value} ({kind.words}) waits for nate's approval: {record} is missing or not valid"
+
+
+def check_kept_without_approval(kind: removal_approval.RemovalKind, sweep: Callable[[], subprocess.CompletedProcess[str]],
+                                *roots: Path) -> None:
+    """Run one sweep in the sandbox while the approval record is away. Each entry stays and the output names the record."""
+    record = removal_approval.record_path(kind)
+    approval = record.read_bytes()
+    record.unlink()
+    before = {root: inventory(root) for root in roots}
+    result = sweep()
+    printed = result.stdout + result.stderr
+    if result.returncode:
+        raise AssertionError(printed)
+    for root, entries in before.items():
+        after = inventory(root)
+        if changed := [str(root / path) for path, entry in entries.items() if after.get(path) != entry]:
+            raise AssertionError(f"the sweep changed {changed} without the {kind.value} approval:\n{printed}")
+    if approval_fault_line(kind, Path.home()) not in printed:
+        raise AssertionError(f"the sweep does not name the missing {kind.value} approval:\n{printed}")
+    _ = record.write_bytes(approval)
 
 
 def run_mac_fixture_command(command: list[str], *, timeout: int, cwd: Path | None = None,

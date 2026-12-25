@@ -143,8 +143,11 @@ It removes the checkout with `git worktree remove --force`, then the build outpu
 All other checks stay: staff use, processes, output locks and other worktrees on the branch.
 Only the producer and the showrunner decide to drop work.
 `finish --discard` first requests a normal release.
-Berth must report pending paths for that outstanding reservation before `finish` requests abandonment.
-An uncovered target keeps the checkout.
+Berth must report the reservation open, with pending paths or with the evidence `not_integrated`, before `finish` requests abandonment.
+If the first release only saves the commit and names no pending path, or cannot list them, `finish` requests one more release to get that evidence.
+If the branch does not contain the protected commit of the reservation, for example after a rebase, `finish` saves that commit as [Saved commits](#saved-commits) describes and prints its name before it requests abandonment.
+If the commit cannot be saved, the reservation stays open, the checkout stays and the message names the commit.
+An uncovered target, an unread target, a rewritten target and an unknown Git object keep the checkout.
 Berth records the same line as `discarded.log` for its reason. Other release errors keep the checkout.
 
 A clean checkout can be on a branch other than its recorded branch.

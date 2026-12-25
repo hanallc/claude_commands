@@ -5462,6 +5462,11 @@ def submit_direct_placement(request: OffloadRequest, since: float,
         since, local.profile, constraints, run=local.run, prerequisite=placement.TokenNotRequired(), plan=local.plan,
         # A direct call runs on the Mac: it sends the macos fact, and the queue proves it or refuses (L2602 part a).
         identity=replace(local.identity, facts=(target_config.StepFact.MACOS.value,)))
+    if local.identity.replaces:
+        from scripts.build_queue import queue_place
+
+        # The service gives a run its place in the line from the local part. The macos fact keeps the run off this machine.
+        submitted = replace(submitted, local=queue_place.local_context(local))
     while True:
         reply = admission_client.request_placement(submitted)
         if isinstance(reply, wire.Assignment):
@@ -5667,15 +5672,24 @@ def main() -> int:
         else:
             result = LostMacRun(elapsed_seconds(started), f"interrupted by signal {interrupted.signal_number}")
             status = 128 + interrupted.signal_number
-    except Exception:
+    except Exception as error:
+        from scripts.build_queue import admission_client
+
+        # The client printed the service's refusal of the --replace run ids, but not the line of a replaced run.
+        left_line = isinstance(error, (admission_client.RunReplaced, admission_client.ReplacementRefused))
         if sys.stderr is not None:
-            traceback.print_exc()
+            # A broken stderr does not change the status or the records.
+            with suppress(OSError):
+                if isinstance(error, admission_client.RunReplaced):
+                    print(error.reason, file=sys.stderr)
+                elif not left_line:
+                    traceback.print_exc()
         if isinstance(request.result, ResultFile):
             try:
                 request.result.path.unlink(missing_ok=True)
             except OSError:
                 pass
-        status = 75
+        status = 2 if left_line else 75
     else:
         published = True
     report_offload_completion(controller, request, result, started, direct=direct, published=published)

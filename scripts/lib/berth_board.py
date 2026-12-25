@@ -98,21 +98,24 @@ class Reservation:
     def blocks(self, path: str | Path) -> bool:
         return self.edit_blocking_status == "blocking" and _blocks(self.scopes, path)
 
-    def blocks_foreign(self, path: str | Path) -> bool:
-        """Use cargo-berth's Reservation::protection_in_worktree for a foreign holder."""
+    def foreign_scopes(self) -> tuple[str, ...]:
+        """The scopes that this holder blocks in another worktree, as cargo-berth's Reservation::protection_in_worktree."""
         if self.edit_blocking_status != "blocking":
-            return False
+            return ()
         if self.source_kind == "plan_shrink" and self.lifecycle == "active":
-            return _blocks(self.scopes, path)
+            return self.scopes
         extent = self.merge_extent
         # MergeExtent::protection uses the last evidence when observation fails.
         if isinstance(extent, MergeUnavailable):
             extent = extent.retained_evidence
         if isinstance(extent, MergeProtected):
-            return _blocks(extent.scopes, path)
+            return extent.scopes
         if isinstance(extent, MergeNotDerived):
-            return _blocks(extent.protection, path)
-        return False
+            return extent.protection
+        return ()
+
+    def blocks_foreign(self, path: str | Path) -> bool:
+        return _blocks(self.foreign_scopes(), path)
 
     def names_file(self, path: str | Path) -> bool:
         """Whether a blocking file scope names this exact path; a tree scope does not."""

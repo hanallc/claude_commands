@@ -258,7 +258,7 @@ class DeliveryDutyTests(StaffTestCase):
                 self.assertIn("timed out", rename("slow"))
             state.unlink()
         with patch.object(shutil, "which", return_value=None):
-            self.assertEqual(rename("lost"), f"{fault}cargo-courier is not found\n")
+            self.assertEqual(rename("lost"), f"{fault}cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin\n")
 
 
 class CourierProgramTests(StaffTestCase):
@@ -273,8 +273,13 @@ class CourierProgramTests(StaffTestCase):
             program.touch(0o700)
 
         with patch.dict(os.environ, {"PATH": str(self.root / "bin")}):
-            with self.assertRaisesRegex(courier_index.CourierAbsent, "^cargo-courier is not found$"):
+            with self.assertRaises(courier_index.CourierAbsent) as absent:
                 _ = courier_index.find_courier()
+            self.assertEqual(str(absent.exception), "cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin")
+            with (patch.object(courier_index, "courier_program", return_value=str(elsewhere)),
+                  self.assertRaises(courier_index.CourierAbsent) as absent):
+                _ = courier_index.find_courier()
+            self.assertEqual(str(absent.exception), f"{elsewhere} is not found")
             # Each new program is in a folder that comes earlier in the search.
             for program in (in_cargo, in_local, in_path):
                 install(program)
@@ -411,7 +416,7 @@ class CourierIndexNoticeTests(StaffTestCase):
             self.assertEqual(self.refresh(), "")
             _ = self.record.with_name(courier_index.COURIER_INDEX).write_text("{}")
             self.assertEqual(self.refresh(), "staff: no new cargo-courier index: "
-                             + "cargo-courier is not found\n")
+                             + "cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin\n")
 
     def test_a_private_record_starts_nothing(self) -> None:
         self.build_error = "bad record"

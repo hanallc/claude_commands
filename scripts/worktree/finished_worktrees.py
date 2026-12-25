@@ -456,14 +456,21 @@ def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, checked
         snapshot = checked.snapshot if recheck is None else recheck.under_lock()
         if isinstance(snapshot, str):
             return worktrees.Kept(path, snapshot)
+        repository, branch = Path(record.repo), record.branch
+
+        def save_commit(commit: str) -> str:
+            worktrees.save_discard_tips(repository, branch, (commit,), "")
+            return worktrees.restore_line(branch, commit)
+
+        dropped = phase_reservation.Discard(checked.discard_line, save_commit) if checked.discard_line else None
         try:
-            _ = phase_reservation.release_before_removal(path, Path(record.repo), snapshot, discard=checked.discard_line)
+            _ = phase_reservation.release_before_removal(path, repository, snapshot, discard=dropped)
         except phase_reservation.StateRefused as error:
             return worktrees.Kept(path, removal_guard.single_line(error))
         with worktrees.move_lock():
             if reason := build_folders.publication_removal_use(names):
                 return worktrees.Kept(path, reason)
-            failed = git_remove_checkout(path, Path(record.repo), discard=discard)
+            failed = git_remove_checkout(path, repository, discard=discard)
             if recheck is not None and not os.path.lexists(path):
                 recheck.removed()
             return failed
