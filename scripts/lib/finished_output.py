@@ -2396,25 +2396,40 @@ PERSON_KEEP_REASONS = frozenset({
     checkout_safety.WorktreeKeepReason.DIRTY,
     checkout_safety.WorktreeKeepReason.AWAITING_MAIN,
     checkout_safety.WorktreeKeepReason.IGNORED_FILES,
+    checkout_safety.WorktreeKeepReason.OWN_COMMITS,
 })
 
 
 def check_numbered_checkout(path: Path, location: Path,
                             on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None], *, delete_started: bool,
                             read_directories: checkout_safety.ProcessDirectoryScan | None = None,
-                            retired: bool = False) -> checkout_safety.CheckedRetiredHead | None:
+                            retired: bool = False, not_needed: Collection[str] = (),
+                            on_commit: Callable[[checkout_safety.OwnCommit], None] | None = None,
+                            ) -> checkout_safety.CheckedRetiredHead | None:
     """Keep a copy checkout that holds a lint copy, or that Git or the process scan cannot prove safe to remove.
 
     A started delete renamed the checkout to its stage and can have deleted files in it.
     So a staged checkout gets only the process check. A saved removal with no started delete gets every check,
     because the checkout can have changed since.
+    A copy stays when only its own reflog names a commit that was made in it. on_commit gets each such commit.
+    The owner names the commits in not_needed as waste.
     """
     read = read_directories or (checkout_safety.process_directories if retired else _numbered_copy_directories)
     if delete_started:
         reason = checkout_safety.checkout_use_reason(location, read_directories=read)
     else:
         reason = checkout_safety.inspect_checkout(
-            location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP), retired=retired)
+            location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP), retired=retired,
+            reflog=checkout_safety.ReflogCheck(frozenset(not_needed)))
+        if isinstance(reason, checkout_safety.OwnCommits):
+            kept = checkout_safety.WorktreeKeepReason.OWN_COMMITS
+            on_kept(path, kept)
+            for commit in reason.commits:
+                if on_commit is not None:
+                    on_commit(commit)
+            hashes = ", ".join(commit.commit[:12] for commit in reason.commits)
+            raise CopyCheckoutKept(f"{kept.value}: {hashes}; owner: {path.parent.name}; put each commit on a branch, "
+                                   + "or name its full hash with copies.py remove --copy PATH --not-needed")
         if not isinstance(reason, checkout_safety.WorktreeKeepReason) and (copy := checkout_lint_copy_keep(location)):
             raise CopyCheckoutKept(copy)
         if isinstance(reason, checkout_safety.CheckedRetiredHead):

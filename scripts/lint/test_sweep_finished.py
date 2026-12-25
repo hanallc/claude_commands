@@ -3354,6 +3354,21 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
         self.assertNotIn('"copy release"', self.records())
 
+    def test_expired_copy_whose_reflog_alone_names_a_commit_stays(self) -> None:
+        path, commit = self.unpublished_copy(1)
+        self.assertEqual(worktrees.git(path, "checkout", "--detach", self.commit).returncode, 0)
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        reason = finished_worktrees.WorktreeKeepReason.OWN_COMMITS.value
+        self.assertIn(f"kept {str(path)!r}: {reason}: {commit[:12]}; owner: unit; ", printed)
+        send.assert_called_once_with(((path, reason),), mock.ANY)
+        self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+        _ = worktrees.git(self.source, "branch", "saved", commit)
+        _, printed = self.run_sweep("remove")
+        self.assertNotIn(f"kept {str(path)!r}", printed)
+
     def test_expired_copy_with_equal_changes_on_main_stays(self) -> None:
         path, head = self.unpublished_copy(1)
         _ = (self.source / "other.txt").write_text("other work")

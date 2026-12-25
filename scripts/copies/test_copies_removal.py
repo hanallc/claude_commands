@@ -161,6 +161,88 @@ class StandingTests(StandingCopyFixture):
         self.publish_head()
         self.check_kept_copy("ignored.txt", "the worktree has ignored files that no build or tool makes again")
 
+    def copy_with_own_commits(self, *, amend: bool = False) -> tuple[Path, list[str]]:
+        """Commit in an idle copy, then check the published commit out again."""
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+            pass
+        _ = (tree / "tracked.txt").write_text("own work\n")
+        _ = self.git(tree, "commit", "-qam", "Own work")
+        commits = [self.git(tree, "rev-parse", "HEAD")]
+        if amend:
+            _ = self.git(tree, "commit", "-q", "--amend", "-m", "Own work again")
+            commits.append(self.git(tree, "rev-parse", "HEAD"))
+        _ = self.git(tree, "checkout", "-q", "--detach", self.head)
+        return tree, commits
+
+    def test_both_remove_commands_keep_a_copy_whose_reflog_alone_names_its_commits(self) -> None:
+        self.publish_head()
+        tree, commits = self.copy_with_own_commits(amend=True)
+        for arguments, status in ((("remove",), 0), (("remove", "--copy", str(tree)), 2)):
+            with self.subTest(arguments=arguments):
+                result = self.cli(*arguments)
+                self.assertEqual(result.returncode, status, result.stderr)
+                for commit, subject in zip(commits, ("Own work", "Own work again"), strict=True):
+                    date = self.git(tree, "show", "-s", "--format=%cI", commit)
+                    self.assertIn(f"only in {tree}: {commit} {date} {subject}\n", result.stdout)
+                self.assertRegex(result.stdout + result.stderr,
+                                 f"kept {tree}: the reflog of the copy names commits made in the copy that no ref holds: "
+                                 + rf"\w{{12}}, \w{{12}}; owner: {tree.parent.name}; put each commit on a branch")
+                self.assertEqual(self.git(tree, "rev-parse", "HEAD"), self.head)
+
+    def test_a_branch_or_the_exact_hash_lets_a_copy_with_own_commits_go(self) -> None:
+        self.publish_head()
+        for way in ("branch", "not needed"):
+            with self.subTest(way=way):
+                tree, (commit,) = self.copy_with_own_commits()
+                if way == "branch":
+                    _ = self.git(self.source, "branch", "saved", commit)
+                    arguments: tuple[str, ...] = ()
+                else:
+                    arguments = ("--not-needed", commit)
+                    refused = self.cli("remove", "--copy", str(tree), "--not-needed", commit[:12])
+                    self.assertIn("is not a full commit hash", refused.stderr)
+                    refused = self.cli("remove", *arguments)
+                    self.assertIn("--not-needed applies to one copy", refused.stderr)
+                    self.assertTrue(tree.is_dir())
+                    _ = self.git(self.source, "branch", "-D", "saved")
+                result = self.cli("remove", "--copy", str(tree), *arguments)
+                self.assertEqual((result.returncode, result.stdout), (0, f"removed {tree}: numbered copy\n"), result.stderr)
+                self.assertFalse(tree.exists())
+
+    def test_a_commit_that_a_checkout_put_in_the_copy_does_not_keep_it(self) -> None:
+        self.publish_head()
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+            pass
+        commit = self.git(self.source, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Made in another place")
+        for checkout in (commit, self.head):
+            _ = self.git(tree, "checkout", "-q", "--detach", checkout)
+        result = self.cli("remove", "--copy", str(tree))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertFalse(tree.exists())
+
+    def test_a_reflog_that_cannot_prove_the_commits_keeps_the_copy(self) -> None:
+        self.publish_head()
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+            pass
+        reflog = Path(self.git(tree, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"))
+        entries = reflog.read_text()
+        commit = self.git(self.source, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "No message in the reflog")
+        entry = f"{self.head} {commit} Name <name@example.invalid> 1 +0000"
+        for case, text, reason in (("absent", None, "Git could not check the reflog of the copy"),
+                                   ("cut", entries + entry, "Git could not check the reflog of the copy"),
+                                   ("damaged", entries + "damaged\n", "Git could not check the reflog of the copy"),
+                                   ("lost commit", f"{entries}{self.head} {'1' * 40} Name <n@example.invalid> 1 +0000\tcommit: x\n",
+                                    "Git could not check the reflog of the copy"),
+                                   ("no message", f"{entries}{entry}\n", f"no ref holds: {commit[:12]}; ")):
+            with self.subTest(case=case):
+                reflog.unlink(missing_ok=True)
+                if text is not None:
+                    _ = reflog.write_text(text)
+                result = self.cli("remove", "--copy", str(tree))
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn(reason, result.stderr)
+                self.assertTrue((tree / "tracked.txt").is_file())
+
     def test_both_remove_commands_remove_a_clean_copy(self) -> None:
         self.publish_head()
         for arguments, printed in ((("remove",), "selected {tree}\nremoved {tree}\n"),

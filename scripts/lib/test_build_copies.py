@@ -1176,9 +1176,9 @@ class BuildCopiesTests(unittest.TestCase):
         present = self.leftover(build / "hana/queue/present", lease={"unit": "", "pid": os.getpid()}, folder=True)
         other = self.leftover(build / "hana/other/runfix", lease=None)
         named = self.leftover(build / "hana/queue/named", lease={"unit": "spare", "pid": os.getpid()})
-        for path, reason in ((held, "kept: .*lock is held"),
-                             (live, "kept: .*does not prove that the test run process has ended"),
-                             (present, "kept: .*the folder exists"),
+        for path, reason in ((held, "kept .*lock is held"),
+                             (live, "kept .*does not prove that the test run process has ended"),
+                             (present, "kept .*the folder exists"),
                              (other, "belongs to unit 'other'"),
                              (named, "the lease names unit 'spare', but the path names 'queue'"),
                              (self.root / "elsewhere/queue/runfix", "expected a numbered copy, a named folder pair")):
