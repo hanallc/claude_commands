@@ -8,7 +8,7 @@ from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_protocol as wire, execution_identity, placement
 from scripts.build_queue.admission_client import OuterReservation, outer_reservation, placement_constraint_builder
 from scripts.build_queue.execution_identity import SourceIdentity
-from scripts.build_queue.placement import SubmittingSession
+from scripts.build_queue.placement import AWS_FIRST_REASON as AWS_FIRST_REASON, SubmittingSession
 from scripts.build_targets import target_config
 from scripts.direct.step_selection import Pinned
 from scripts.lib import build_folders, conf
@@ -20,8 +20,6 @@ from scripts.mac_test.claim_state import WHOLE_MAC
 PARENT_RESERVATION = "runs on the machine of its main run"
 SWITCH_OFF_REASONS = ("off", placement.CLOUD_GATE_OFF_REASON)
 TARGET_NOT_CONFIGURED = "the target is not configured"
-# List 2521 uses this reason for AWS-first waits.
-AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
 # gate.py and copies.py send the no-handoff fact for a gate without a prepared handoff (L2760 C2).
 NO_HANDOFF_REASON = "a gate without a prepared handoff runs only on natedev or mac-linux"
 

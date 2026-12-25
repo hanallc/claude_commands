@@ -329,7 +329,7 @@ When someone else ends the hold, the command tells the holder and its producer. 
 - **The message.** The block sends one free message with key `mac-free-<since>`. A staff holder receives it through the fixed staff ID. A holder outside staff uses the recorded session socket or given key. The message states which work ended and that the block remains active. A send.py exit status of 0 or 1 counts as delivery.
 - Every `gh` call is bounded by `gh_timeout_s`; the send and the session lookup by 30 s (`MAC_TEST_MESSAGE_TIMEOUT_S`). An empty `ci_repo` turns every `gh` call off.
 - `/build:mac` accepts `block <why> hours N`, `unblock`, `status`, and `audit`.
-  `/build:status [--probe]` reads coordination state and checks reach only when requested.
+  `/build:status [--probe]` reads coordination state and, on natedev, the live build queue, and checks reach only when requested.
   `mac_test.py status` calls `full_settle`, which can lift expiry, restore CI, and send pending messages.
 
 ### The claim watcher (`mac_test.py watch-claim`)
@@ -644,8 +644,8 @@ A busy result adds `holder`: its known job, `leftovers`, or `unreadable`.
 Verify checks the exact launch permission when a routed Mac command gives no usable result.
 The check uses the admission query timeout.
 Verify exits with status 2 if the queue consumed launch permission or cannot confirm it.
-One exception applies: the runner reported a settled refusal before any test started.
-Then no test started and no Mac cleanup is open, and Verify treats the result as a runner decline.
+One exception applies: the runner reported a settled refusal before any command started.
+Then Verify treats the result as a runner decline. The Mac claim can stay until a check proves that the Mac is clear.
 The same exit applies when the runner loses the verdict and cannot confirm Mac cleanup.
 The local Verify place becomes free when Verify exits.
 The remote claim stays available for recovery until the runner confirms cleanup.
@@ -712,6 +712,35 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The sweep checks for open files with `lsof`.
   It takes an exclusive lock before it lists a log.
   If the log writer cannot start nextest, the runner reports a setup failure with a keyed and a legacy `mac_nextest_setup=failed` marker.
+- **Cargo gate without an answer.** The runner gives the Mac cargo gate a file name in `MAC_GATE_REPORT`, one name for each attempt.
+  The gate removes the name before it starts the real program, so a program of the run cannot write the file.
+  `invoke.sh` takes the name out of its environment and writes `ready`. Only `with_gate_report` gives the name back, to a Cargo command of the step.
+  The build log calls of the step do not get the name, so they cannot change the answer.
+  The gate writes `started` before it starts the program. When the program ends, `with_gate_report` changes this word to `passed` or `failed`.
+  The gate writes `refused` when it refuses because of the placement. The words `failed` and `refused` stay for the rest of the step.
+  A failed link is one of three results of the placement check: no answer in the time limit, status 255 of ssh, or status 2 with the record `unreachable`.
+  The status client prints this record only when the admission service gives no answer: no socket, a refused connection, or the time limit.
+  Each other result of the check is a refusal. An invalid status answer and an unusable memory configuration are refusals.
+  After a failed link, the gate writes `link_failed` when no command of the step started.
+  It writes `link_failed_after_start` when each earlier command ended with success.
+  In every other case it writes `refused`: a command failed, its end is not known, or the file is missing.
+  The reporter reads the file only after a nonzero status, and adds `mac_gate=<answer>` to the keyed verdict for the two lost link answers.
+  The runner then returns `MacGateLinkFailed` with the reason `unreachable`, and no files come back from the Mac.
+  It reports that nothing of the step runs. The queue closes the attempt at once and places the step again from its start.
+  A kept claim holds only the Mac, so a step that permits another machine moves there. A Mac-only step waits for `remote_decline_wait_seconds` and for a new Mac reading. Then the queue places it on the Mac, and it takes over the claim and cleans it.
+  Text or an exit status of a program cannot make this result.
+  An `invalid placement answer`, a missing placement and a closed or unknown placement stay a failure of the step.
+- **Refusal before a command starts.** The attempt keeps its own refusal reason, also when the runner cannot prove that the build folder is clear.
+  When the holder gives no reply to the clear order because the link failed, the reasons `state` and `copy` become `unreachable`.
+  A link that fails before the folder confirmation, or a time limit there, also gives `unreachable`, because the runner sends a command only after it.
+  Each other missing or wrong confirmation is a lost run.
+  When the claim stays, or when the link of the gate failed before a command started, the run prints one of two sentences.
+  The claim watcher releases a kept claim. After `unreachable`, the next step for the Mac can also take it over. The queue can place the step before the claim goes.
+  - The clear order got no reply, or the gate link failed and the claim is released: `mac_test: the link to the Mac failed before a command started. The Mac frees its build folder by itself.`
+  - Another cause, or a process on the Mac holds the folder: `mac_test: no command started on the Mac. The claim stays until a check proves that the Mac is clear.`
+  When the link of the gate failed after an earlier Cargo command ended with success, the run prints this sentence in place of the two: `mac_test: the link to the Mac failed before the next Cargo command of the step started. The step runs again from its start.`
+  After a restart of the Mac during the cleanup, the run prints none of the three sentences.
+- A lost run with unconfirmed cleanup prints `mac_test: the Mac did not confirm the end of the run: <detail>. The claim stays until a check proves that the Mac is clear.`
 - The native Mac runner reports an attempt-keyed verdict and a legacy `mac_exit=<n>` line.
   `stream_mac_run` requires the matching key for a native verdict.
   The reader gives a valid verdict priority, followed by a malformed verdict, a local SSH error, and transport loss.
@@ -826,7 +855,7 @@ Each target gets at most one recovery probe per waiting pass interval.
 A Mac-only call never runs on natedev, takes a local build token, enters memory admission, or starts a copy watcher.
 TERM, INT and HUP end the wait and record the caller's signal.
 
-`--env NAME` and `--fetch <folder>` require `--mac`. These flags can appear anywhere after the verb.
+`--env NAME` and `--fetch <folder>` need a run that a producer pinned to the Mac. These flags can appear anywhere after the verb.
 Verify removes these flags before constructing Cargo arguments and call records.
 Test verdict keys include each `--env` value. Build keys exclude these values.
 Variable names must be valid and exported by the caller. Empty values are allowed.
@@ -834,6 +863,9 @@ Verify saves the caller's values before assigning its own variables. A pipe tran
 The runner refuses `PATH`, `HOME`, `MACOSX_DEPLOYMENT_TARGET`, `RUSTFLAGS` and `RUSTDOCFLAGS` at the verify interface.
 It also refuses prefixes `BUILDLOG_`, `LINT_`, `CARGO_`, `RUSTC`, `NEXTEST_`, `DYLD_`, `MAC_TEST_` and `VERIFY_` there.
 The fetch folder must be git-ignored and relative to the mirror root. Empty, `.` and `..` path parts are refused.
+A worktree can have `target` as a symbolic link to its build output. For a folder below a link, Git must ignore the outermost link.
+An ignore line with an end slash, such as `target/`, matches no link. Hana and cargo-liner use `/target`.
+The fetch does not read or change the link: the source copy never sends it, and the files return to the runner's state folder.
 One trailing slash is removed. Tests must write to that root-relative folder, even when nextest runs them inside a package folder.
 Each test uses the terminal values from `verify_test_fixed_env` in `config/direct.conf`.
 The defaults are `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=verify`, `COLUMNS=80`, and `LINES=24`.

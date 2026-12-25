@@ -6155,7 +6155,14 @@ class AdmissionServer:
 
         def with_candidates(step: records.WaitingStep) -> records.WaitingStep:
             named = published.get((step.pid, step.since), ())
-            return replace(step, placement_candidates=named) if named else step
+            if not named:
+                return step
+            reason = step.reason
+            if isinstance(reason, placement.AllTargetsExcluded) and any(
+                    candidate.eligibility == placement.FixedExclusion(placement.MAC_PERMISSION_WITHOUT_PLACE) for candidate in named):
+                # The page shows this reason before the candidates, so it also says that the permission has no effect (List 6427).
+                reason = placement.all_targets_excluded(named) or reason
+            return replace(step, placement_candidates=named, reason=reason)
 
         waiting = tuple(with_candidates(step) for step in reading.view.waiting)
         head, line = reading.explanation.head, reading.explanation.line
@@ -8674,14 +8681,15 @@ done
         """Keep a step off a provider resource that a retained claim still holds.
 
         A cleanup claim whose owner ended lets one step through when the probe finds no process for it.
-        Other steps wait while that step holds an open assignment on the same resource. A claim
-        with a closed refused attempt waits until the claim goes.
+        Other steps wait while that step holds an open assignment on the same resource. The same rule
+        holds for a Mac claim of an attempt that ended as unreachable, for example after a lost link.
+        After each other refusal the steps wait until the claim goes.
         """
         from scripts.mac_test.mac_test import scopes_overlap
 
         if is_box_destination(destination):
             return allowed
-        retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
+        retained = tuple((attempt, report.received_at) for attempt in self.assignments.values()
             for report in (attempt.terminal_report,)
             if isinstance(attempt.state, placement.ClosedAssignment)
             and isinstance(report, placement.TerminalAttemptReport)
@@ -8695,6 +8703,11 @@ done
                            if saved.assignment.episode != episode and isinstance(saved.state, placement.CurrentAssignment)
                            and same_remote_resource(saved.assignment.destination, destination))
 
+        def owner_ended(claim: placement.AdoptedProviderClaim | placement.RetainedCleanupClaim) -> bool:
+            if isinstance(claim, placement.RetainedCleanupClaim):
+                return claim.owner is placement.CleanupOwner.ENDED
+            return destination.provider == "mac" and self._confirmed_local_holder_ended(claim.holder)
+
         def taker_open(claim: placement.ProviderClaimReference) -> bool:
             # The ended step that left the claim is not a taker when the probe shows no start for the claim (L3119).
             # A step of another repository does not take over the claim, so it does not hold the claim (L3119).
@@ -8702,13 +8715,16 @@ done
                        and not (self._left_claim(saved, claim) and self._claim_not_started(evidence, claim))
                        for saved in open_steps)
 
-        if any(scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac")
-                and (isinstance(claim, placement.RetainedCleanupClaim)
-                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open(claim.reference)
-                          or self._observed_claim_process(evidence, claim.reference))
-                     or any(claim.reference == item[0] for item in retained))
-                for claim in (*evidence.cleanup_claims, *evidence.claims)):
-            return placement.TemporaryExclusion("busy")
+        for claim in (*evidence.cleanup_claims, *evidence.claims):
+            if not scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac"):
+                continue
+            refused = tuple(attempt for attempt, _ in retained if attempt.provider == claim.reference)
+            if not refused and not isinstance(claim, placement.RetainedCleanupClaim):
+                continue
+            if (not owner_ended(claim) or taker_open(claim.reference)
+                    or self._observed_claim_process(evidence, claim.reference)
+                    or any(attempt.state != placement.ClosedAssignment("unreachable") for attempt in refused)):
+                return placement.TemporaryExclusion("busy")
         if evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
             return placement.EvidenceNeeded("provider evidence predates the retained claim report")
         return allowed
@@ -8927,27 +8943,32 @@ done
             == (request.episode, request.owner, request.since, request.constraints.source_key, destination)
             for saved in self.assignments.values())
 
-    def _lane_eligibility(self, request: wire.PlacementRequest, destination: placement.PlacementDestination
-                          ) -> placement.AllowedHost | placement.FixedExclusion | placement.TemporaryExclusion:
-        """Check the current lane and the switch for new work."""
+    @staticmethod
+    def _lane_repository(request: wire.PlacementRequest, destination: placement.PlacementDestination) -> str:
+        """The repository name in the lane key of this destination, or empty when the queue does not know it."""
         from scripts.mac_test.eligibility import KnownRepository
         from scripts.mac_test.claim_state import RepositoryScope
 
-        registry = _provider_configuration().read("build_targets")
-        guest = is_mac_linux_guest(destination)
-        off = "mac_linux_off" if guest else "off"
-        # Only a gate request carries gate targets; the queue reads no program name (List 2760).
-        recover_switch = guest and request.identity.gate_targets is None
         if destination.provider == "local":
             name = profile_repository_name(request.profile)
-        elif destination.provider == "scaler" or guest:
+        elif destination.provider == "scaler" or is_mac_linux_guest(destination):
             name = "claude_commands"
         elif isinstance(destination.scope, RepositoryScope):
             name = KnownRepository(destination.scope.name, destination.scope.key).policy_name
         else:
             name = ""
-        known = bool(name) and name != "unknown" and not Path(name).is_absolute()
-        if known:
+        return "" if name == "unknown" or Path(name).is_absolute() else name
+
+    def _lane_eligibility(self, request: wire.PlacementRequest, destination: placement.PlacementDestination
+                          ) -> placement.AllowedHost | placement.FixedExclusion | placement.TemporaryExclusion:
+        """Check the current lane and the switch for new work."""
+        registry = _provider_configuration().read("build_targets")
+        guest = is_mac_linux_guest(destination)
+        off = "mac_linux_off" if guest else "off"
+        # Only a gate request carries gate targets; the queue reads no program name (List 2760).
+        recover_switch = guest and request.identity.gate_targets is None
+        name = self._lane_repository(request, destination)
+        if name:
             key = target_config.lane_key(destination.target, name)
             if target_config.lane_key_is_missing(registry, key):
                 return placement.FixedExclusion(target_config.MissingLane(key).reason())
@@ -8958,7 +8979,7 @@ done
                 return placement.TemporaryExclusion(off)
         except conf.Unusable as error:
             return placement.TemporaryExclusion(f"{off}. {error}")
-        if known:
+        if name:
             closed = off if guest else placement.LANE_CLOSED
             try:
                 if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
@@ -9571,7 +9592,8 @@ done
         """Publish pass reasons and check that each assignment still holds its place."""
         waits = self.placement_candidate_waits.get(episode)
         if not waits:
-            return tuple(self._with_lost_mac_claim(candidate) for candidate in candidates)
+            return self._with_permission_without_place(
+                episode, tuple(self._with_lost_mac_claim(candidate) for candidate in candidates))
         reading: list[placement.CandidateEligibility] = []
         for candidate in candidates:
             wait = waits.get(candidate.destination)
@@ -9589,7 +9611,26 @@ done
                               else placement.PLACEMENT_REASON_TEXT["busy"])
             reading.append(replace(candidate, eligibility=placement.TemporaryExclusion(reason))
                            if reason is not None else candidate)
-        return tuple(self._with_lost_mac_claim(candidate) for candidate in reading)
+        return self._with_permission_without_place(
+            episode, tuple(self._with_lost_mac_claim(candidate) for candidate in reading))
+
+    def _with_permission_without_place(self, episode: str, candidates: tuple[placement.CandidateEligibility, ...]
+                                       ) -> tuple[placement.CandidateEligibility, ...]:
+        """Give the Mac the reason that the run's Mac permission has no effect, while the lane is missing or 0 (List 6427).
+
+        This changes only the published reading. The placement decision does not read it.
+        """
+        permission = next((permission for permission in self.machine_permissions.values()
+                           if episode in permission.without_place), None)
+        request = self.placement_requests.get(episode)
+        if not candidates or permission is None or request is None:
+            return candidates
+        pinned = named_machines.pinned_request(self.permitted_candidates(request, permission), permission)
+        if isinstance(pinned, wire.Refused) or not self._repository_without_mac_lane(pinned):
+            return candidates
+        mac = pinned.constraints.candidates[0].destination
+        return (*(candidate for candidate in candidates if candidate.destination.target != mac.target),
+                placement.CandidateEligibility(mac, placement.FixedExclusion(placement.MAC_PERMISSION_WITHOUT_PLACE)))
 
     @staticmethod
     def _with_lost_mac_claim(candidate: placement.CandidateEligibility) -> placement.CandidateEligibility:
@@ -11341,6 +11382,8 @@ done
             return placing
         if isinstance(pinned, wire.PlacementRequest) and self._machine_takes_no_run(pinned):
             # The machine takes no such run now, so the run goes where it goes with no permission (List 2754).
+            if kept is None and held is not None:
+                self._note_permission_without_place(held[0], pinned)
             return placing
         if not isinstance(pinned, wire.Refused) and held is not None:
             self.pinned_episodes[pinned.episode] = held[0]
@@ -11398,6 +11441,37 @@ done
         return all(isinstance(lane, placement.FixedExclusion)
                    or isinstance(lane, placement.TemporaryExclusion) and lane.reason in placement.CLOSED_MACHINE_REASONS
                    for lane in lanes)
+
+    def _repository_without_mac_lane(self, pinned: wire.PlacementRequest) -> str:
+        """The repository of a request pinned to the Mac whose Mac lane is missing or 0, or empty (List 6427).
+
+        The Mac switch, a hold and a busy Mac do not count. A configuration read error proves nothing.
+        """
+        destination = pinned.constraints.candidates[0].destination
+        name = self._lane_repository(pinned, destination)
+        if destination.target != target_config.MAC_TARGET or not name:
+            return ""
+        try:
+            registry = _provider_configuration().read("build_targets")
+            closed = (target_config.lane_key_is_missing(registry, target_config.lane_key(destination.target, name))
+                      or isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
+                                    target_config.ClosedLane))
+        except conf.Unusable:
+            return ""
+        return name if closed else ""
+
+    def _note_permission_without_place(self, key: str, pinned: wire.PlacementRequest) -> None:
+        """Keep the run for its wait text, and tell the producer once for each permission (List 6427)."""
+        permission, repository = self.machine_permissions[key], self._repository_without_mac_lane(pinned)
+        if not repository or pinned.episode in permission.without_place:
+            return
+        # An episode that was in line at the grant came from the permission before this one.
+        told = any(episode not in permission.older for episode in permission.without_place)
+        self.machine_permissions[key] = replace(permission, without_place=(*permission.without_place, pinned.episode))
+        self.persist()
+        if not told:
+            self._tell_producer(permission, f"Build queue: your machine permission for {permission.member} on "
+                                + f"{permission.machine}, repository {repository}.\n{placement.MAC_PERMISSION_WITHOUT_PLACE}")
 
     def permitted_candidates(self, request: wire.PlacementRequest, permission: wire.MachinePermission
                              ) -> wire.PlacementRequest:
@@ -11689,14 +11763,18 @@ done
                        + "Give a new permission if the run must use this machine.")
             print(f"memory admission: the run of {permission.member} pinned to {permission.machine} by producer "
                   + f"{permission.producer} stops: the reservation failed after the permission's end", file=sys.stderr, flush=True)
-            try:
-                thread = threading.Thread(target=self.pin_end_alert_send.send, args=(permission.producer, message),
-                                          name="admission-pin-end-notice", daemon=True)
-                thread.start()
-            except RuntimeError as error:
-                print(f"memory admission: cannot send the pin end notice: {error}", file=sys.stderr)
+            self._tell_producer(permission, message)
         if ended:
             self.persist()
+
+    def _tell_producer(self, permission: wire.MachinePermission, message: str) -> None:
+        """Send one message about a permission to its producer, outside the admission pass."""
+        try:
+            thread = threading.Thread(target=self.pin_end_alert_send.send, args=(permission.producer, message),
+                                      name="admission-permission-notice", daemon=True)
+            thread.start()
+        except RuntimeError as error:
+            print(f"memory admission: cannot send the permission notice: {error}", file=sys.stderr)
 
     def _machine_pin(self, request: wire.MachinePinRequest, connection: Connection | NoConnection) -> wire.MachinePin:
         """The machine of the caller's waiting permission; the question takes nothing.
@@ -11766,8 +11844,13 @@ done
             if isinstance(self._permission_run(permission, wire.NO_RUN), wire.NoRun):
                 del self.machine_permissions[saved]
         # The next run goes there: a run or step already in line does not take it (L2602 part b, nate's model).
+        older = self._in_line()
+        # A run that waits without a place on the Mac keeps its wait text under the new permission (List 6427).
+        without_place = tuple(dict.fromkeys(episode for permission in earlier.values()
+                                            for episode in permission.without_place if episode in older))
         self.machine_permissions[key] = wire.MachinePermission(
-            holder, row.name, role.name, machine, words, request.until, older=self._in_line(), pinned=pinned, named_id=str(row.id))
+            holder, row.name, role.name, machine, words, request.until, older=older, pinned=pinned, named_id=str(row.id),
+            without_place=without_place)
         print(f"memory admission: producer {role.name} pins the next run of {row.name} to {machine}: {words}",
               file=sys.stderr, flush=True)
         self.persist()

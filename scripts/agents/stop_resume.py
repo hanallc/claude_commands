@@ -3331,7 +3331,7 @@ def complete_late_resumes() -> None:
 
 def _deliver_move_prompt(identity: str, message: str) -> moves.MoveResumeMessage:
     """Send the resume message once through the relay when Herdr cannot confirm submission."""
-    from scripts.message import send
+    from scripts.message import mailbox_guard, send
 
     address = f"session:{identity}"
     sender = "shutdown"
@@ -3362,6 +3362,12 @@ def _deliver_move_prompt(identity: str, message: str) -> moves.MoveResumeMessage
         print(f"{identity}: prompt anomaly: resume message relay failed: {reason}", file=sys.stderr)
         return moves.MoveResumeMessage.UNCONFIRMED
     try:
+        mailbox_guard.require_old_mailbox(address)
+    except mailbox_guard.MailboxNotOwned:
+        # No queue of send.py can hold the message. The move record keeps the command.
+        print(f"{identity}: prompt anomaly: resume message not sent: {reason}", file=sys.stderr)
+        return moves.MoveResumeMessage.UNCONFIRMED
+    try:
         stamp = send.sender_stamp()
     except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError):
         stamp = send.UnavailableSender()
@@ -3369,7 +3375,7 @@ def _deliver_move_prompt(identity: str, message: str) -> moves.MoveResumeMessage
         saved = send.Message(address, sender, summary, message, None, stamp=stamp, sent_header="")
         send.enqueue(saved, reason, send.now(), membership=staff.StaffSnapshot(()),
                      mailbox=send.ConversationRecipient(send.machine(), identity))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, staff.StaffRefused) as error:
         reason = str(error)
     else:
         print(f"{identity}: prompt anomaly: resume message queued: {reason}", file=sys.stderr)

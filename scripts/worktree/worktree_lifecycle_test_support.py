@@ -586,6 +586,14 @@ class WorktreeLifecycleFixture(unittest.TestCase):
         _ = self.git(self.merge_tree, "push", "origin", "integration:main")
         return tip
 
+    def picked_on_main(self, tree: Path, branch: str) -> str:
+        """Put the change of the branch on main in another commit."""
+        tip = self.commit(tree, "code.txt", f"{branch}\n")
+        self.publish(tree, branch)
+        _ = self.git(self.merge_tree, "cherry-pick", "-x", tip)
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+        return tip
+
     def landed_on_main_for_another_merge_branch(self) -> tuple[Path, str, Path, worktree_records.WorktreeRecord, str]:
         tree, branch = self.trees / "other-production", "other-production"
         self.make(tree, branch)

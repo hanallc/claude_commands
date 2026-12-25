@@ -122,6 +122,10 @@ class _QueueUnreachable(Exception):
     pass
 
 
+class PlacementStatusUnreachable(wire.AdmissionUnavailable):
+    """The service gave no answer about a placement. A refusal or an unusable answer is not this error."""
+
+
 # place-step --no-retry exits with this status in an outage; the caller's shell waits and calls again.
 PLACEMENT_OUTAGE_STATUS = 69
 
@@ -537,8 +541,9 @@ def placement_status(episode: str, attempt: str) -> status_wire.PlacementStatusR
 def _print_placement_permission(episode: str, attempt: str) -> int:
     """Read launch permission once within the query time limit.
 
-    The service accepts a settled refusal after consumption only with proof that nothing started,
-    so `not_started` leaves no Mac cleanup to confirm.
+    The service accepts a settled refusal after consumption only with proof that nothing of the step runs,
+    so `not_started` needs no confirmed Mac cleanup. An earlier command can have ended with success.
+    The claim watcher releases a kept claim. After `unreachable`, the next step for the Mac can also take it over.
     """
     reply = _query(status_wire.PlacementStatusRequest(episode, attempt, include_permission=True))
     if isinstance(reply, status_wire.PlacementStatusReply) and isinstance(reply.status, status_wire.KnownPlacementStatus):
@@ -560,7 +565,12 @@ def _print_placement_permission(episode: str, attempt: str) -> int:
 
 
 def _print_placement_status(episode: str, attempt: str) -> int:
-    status = placement_status(episode, attempt).status
+    try:
+        status = placement_status(episode, attempt).status
+    except PlacementStatusUnreachable:
+        # The Mac cargo gate reads this record as a lost link. A refusal prints no record.
+        print("unreachable\t-\t-\t-\t-\t-")
+        raise
     if isinstance(status, status_wire.UnknownPlacementStatus):
         print("unknown\t-\t-\t-\t-\t-")
         return 1
@@ -1144,6 +1154,8 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
     except _QueueLeft:
         return LeftQueue()
     except _QueueUnreachable as error:
+        if isinstance(request, status_wire.PlacementStatusRequest):
+            raise PlacementStatusUnreachable(str(error)) from error
         if not owns_retry:
             raise
         return refuse(str(error))
@@ -1341,6 +1353,8 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
         except OSError as error:
             if placement_control and isinstance(error, (FileNotFoundError, ConnectionRefusedError)):
                 reason = "no socket" if isinstance(error, FileNotFoundError) else "connect refused"
+                if isinstance(request, status_wire.PlacementStatusRequest):
+                    raise PlacementStatusUnreachable(reason) from error
                 raise wire.AdmissionUnavailable(reason) from error
             if retry.launch_without_wait:
                 return deadline_reply()
@@ -2131,8 +2145,17 @@ class WaitOutput:
     announced_hana_image_stale: bool = False
     status_open: bool = False
     local_reason: str = field(default_factory=lambda: os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
+    # The last reply says that the run's Mac permission has no effect (List 6427).
+    permission_text: str = ""
     team_hint: TeamRunsHint | NoTeamRunsHint = NO_TEAM_RUNS_HINT
     team_shown: bool = False
+
+    def place_text(self) -> str:
+        """Say why the run waits for natedev or does not use its permission, or nothing."""
+        local = f"runs on natedev: {self.local_reason}" if self.local_reason else ""
+        # The exclusion line can name the permission already.
+        permission = "" if self.permission_text in self.exclusion_line else self.permission_text
+        return "; ".join(text for text in (local, permission) if text)
 
     def terminal_stream(self, stream: TextIO) -> TextIO:
         """Keep the stream interface and close the status line before writes."""
@@ -2186,6 +2209,9 @@ class WaitOutput:
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
+            without_place = placement.FixedExclusion(placement.MAC_PERMISSION_WITHOUT_PLACE)
+            self.permission_text = (without_place.reason if any(candidate.eligibility == without_place
+                                                                for candidate in reply.eligibility) else "")
             # The spending check ends in seconds, so the line before it stays the reason.
             if not any(isinstance(candidate.eligibility, placement.TemporaryExclusion)
                        and candidate.eligibility.reason == placement.AWS_SPENDING_CHECK_WAIT
@@ -2229,11 +2255,10 @@ class WaitOutput:
                 "holder": holder}, separators=(",", ":")))
             aws = aws_gate_state_text(reply.aws_gate_refusal)
             aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
-            if not self.exclusion_line and not named_before and (self.local_reason or aws or aws_changed or words
+            if not self.exclusion_line and not named_before and (self.place_text() or aws or aws_changed or words
                   or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
                   or (reply.resource, reply.reason) == ("mac", "busy")):
-                parts = (f"waiting for {reply.resource}: {words or reply.reason}", aws,
-                         f"runs on natedev: {self.local_reason}" if self.local_reason else "")
+                parts = (f"waiting for {reply.resource}: {words or reply.reason}", aws, self.place_text())
                 self.status("; ".join(part for part in parts if part))
         self.held = True
         self.last_resource = reply
@@ -2329,7 +2354,7 @@ class WaitOutput:
                 if not behind and snapshot.head_need and reply.position != 1 else "")
         parts = (place, f"{subject} needs {snapshot.peak.bytes / records.GIB:.1f} GiB",
                  f"{snapshot.available / records.GIB:.1f} GiB free", reason, head, aws,
-                 f"runs on natedev: {self.local_reason}" if self.local_reason else "",
+                 self.place_text(),
                  "/build:page shows the detail" if first else "")
         self.status(f"{prefix}: " + "; ".join(part for part in parts if part))
         if first and not self.team_shown:

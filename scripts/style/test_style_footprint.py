@@ -17,7 +17,7 @@ from typing import final, override
 
 from scripts.style import style_footprint
 
-from scripts.style.fixture_storage_test_support import fast_fixture_storage
+from scripts.lib.fsync_test_support import disk_syncs_skipped
 
 
 SCRIPT = Path(__file__).with_name("style_footprint.py")
@@ -33,7 +33,7 @@ class StyleFootprintTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
-        _ = cls.enterClassContext(fast_fixture_storage())
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="style-footprint-template-")))
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo

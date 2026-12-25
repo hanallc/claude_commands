@@ -103,6 +103,7 @@ A step outside a run (for example `mac_queue_run.py --kind install`) binds the p
 A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
 A step with the `macos` fact stays on the Mac when the permission is for a machine that is not a macOS target. The permission stays for the next run that fits.
 The queue does not pin a gate or a hand command to a machine that is off or has 0 lanes for it. The run goes where it goes with no permission, and the permission stays for the next run that fits (List 2754).
+When the Mac has no lane or a lane of 0 for the repository of a permitted gate or hand command at the first request of the run, the wait text in the run log and on the Builds page says: "This repository has no place on the Mac, so the permission has no effect." The producer gets one message with this sentence for each permission (List 6427).
 When the machine closes while such a run waits with a pin, the queue removes the pin at the run's next request. The run keeps its place in the line, and it gets no pin again. When no other machine can take the run, it keeps the pin. A run that already has an assignment on the machine keeps it.
 A verify step keeps its pin, because `verify.sh` reads the same permission.
 An unused permission ends at its `--until` time.
@@ -217,6 +218,28 @@ Without a matching row, `target_platform` returns no answer and status 1.
   A held line adds `until <time>` or `release expected <time>` when the record has a release time.
   A running line adds `idle since <time>` when the watcher records idle time.
   Status also reports `unreachable` or `state unreadable` with the reason.
+- The natedev line shows the live build queue when natedev has no hold, also when natedev is switched off.
+  On the Mac, the line names natedev as the place to read the queue:
+
+  | Queue | Line |
+  | --- | --- |
+  | One run at work | `natedev: running <step> (<repository>, unit <name>) since <time>; <n> runs wait` |
+  | More runs at work | `natedev: <n> runs at work, the oldest is <step> (<repository>, unit <name>) since <time>; <n> runs wait` |
+  | No run at work | `natedev: no run at work; <n> runs wait` |
+  | No run at work, none waits, a run is between two steps | `natedev: no run at work` |
+  | No live run and none waits | `natedev: free` |
+  | No answer on natedev | `natedev: the queue did not answer` |
+  | Not asked, because the command runs on the Mac | `natedev: the queue is on natedev; read it there` |
+
+  On natedev, `queue_line` reads the queue one time with `admission_client.view()` and counts runs, not steps.
+  A run is at work when one of its steps uses a reservation on natedev. A run between two steps is not at work.
+  A run that prepares on natedev for another machine holds a reservation there, so it counts as at work.
+  A run waits when natedev can take one of its waiting steps.
+  When natedev is switched off, a run that waits for it to be switched on also counts.
+  A run that starts on another machine counts as waiting until that start is confirmed.
+  A gate that waits for AWS and a step with a closed natedev lane do not count.
+  A start on an earlier day shows its date. A run at work does not also count as a waiting run.
+  The line leaves out an unknown repository or unit, and the last part when no run waits.
 - A kept claim adds ` · kept for cleanup: <owner> <what> since <time>` to the target line.
   Status uses the holder session name or the repository name.
   For a claim from an earlier day, status includes the date and zone.
@@ -328,7 +351,7 @@ See [build-memory-admission.md](build-memory-admission.md) for the keep list, en
   If the staff row is also absent, it removes the recipient from the cycle's recipient list.
   Release omits that recipient from `Not reached` and skips it on retry.
   It records `WorkerClosed` when the sender finds a closed Codex worker with no route.
-  The next assignment resumes a closed worker.
+  The next assignment starts a closed worker.
   The notice names each hold, its purpose, and its start time in the user zone.
   For example: `fps hold for frame capture, from 07:33:20 EST`.
   An old cycle without a purpose still names the hold and its start time.
@@ -461,7 +484,7 @@ The runner, the claim and the block are covered in [mac-test-offload.md](mac-tes
 | --- | --- | --- |
 | `/build:hold` | `build_hold.py` | Clear or drain a named target at Nate's request. Release a named target or check for quiet. `/build:status` shows the holds by target. |
 | `/build:mac` | `mac_test.py` | Block a target at Nate's explicit request. Unblock the target, settle and show its state, or audit Mac packages. |
-| `/build:status` | `build_targets.py status [--probe]` | Reads each target's state and kept claims. Shows the holder's showrunner and unit when its session is known. |
+| `/build:status` | `build_targets.py status [--probe]` | Reads each target's state and kept claims, and the runs of the build queue on natedev. Shows the holder's showrunner and unit when its session is known. |
 | `/build:move <selector> [--place <n>]`, `/build:move grant …`, `/build:move revoke …` | `build_move.py` | Saves an approved move of one waiting run, or a move grant, with nate's words. A bare command prints usage and the Builds page link. |
 | `/build:page` | `memory_feed.py link` | Prints the shared build page link. Use the `buildlog` CLI for detailed records. |
 | `/build:mac_report` | `buildlog mac-report` | How often tests finish on the Mac when it is usable. |

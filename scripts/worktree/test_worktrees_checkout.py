@@ -306,6 +306,14 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertTrue(output.is_dir())
         self.assertEqual((checkout / "target").readlink(), output)
 
+    def test_make_refusal_uses_the_staff_snapshot_of_make(self) -> None:
+        self.layout_fixture()
+        _ = self.migration_main()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "authority_snapshot", side_effect=AssertionError("make read the staff record again"))):
+            self.assertEqual(
+                finished_worktrees.make_refusal("origin", "fixture-unit", "probe", staff.StaffSnapshot(())), "")
+
     def test_make_uses_the_checked_output_after_the_configuration_changes(self) -> None:
         self.layout_fixture()
         build = self.make_output_fixture()
