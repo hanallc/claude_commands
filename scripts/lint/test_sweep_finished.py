@@ -3644,7 +3644,7 @@ class OldUnitProofTests(unittest.TestCase):
                 r".*; stopped at row 1 of 3: a stop signal$")
         self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
         self.assertIn("stopped by a signal after 1 outputs", printed)
-        self.assertRegex(printed, r"(?m)^sweep steps: judge \d+\.\d s, .*parts \d+\.\d s$")
+        self.assertRegex(printed, r"(?m)^sweep steps: judge \d+\.\d s, worktrees \d+\.\d s, first marks \d+\.\d s, .*parts \d+\.\d s$")
         removed = self.removed_parts(sandbox)
         self.assertEqual(len(removed), 1, printed)
         self.assertIn(removed[0], rows)
