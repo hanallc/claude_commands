@@ -1085,8 +1085,10 @@ The move reads the pause and the exit from the staff owner each time it gets the
 
 The move prints `<staff ID>: not started: ` and the `agents resume` command, and its exit code is 0 (`stop_results.WorkerKeptStopped`).
 A session move, also a detached one, stops nothing for such a worker. It releases the row, and then runs the worker move (`accounts.move_held_worker`). The result of the worker move is its result.
+The worker move then writes no progress record. The row of the worker in the record of the session move shows its progress and its failure.
 If the worker resumed before the worker move and has no work, the move starts nothing and exits 0. The line then gives only the reason, for example `not started: nothing to move`.
-The progress record shows a paused or exited worker as already on the target only after the move saved its account.
+After a move that started nothing, the progress record does not show the worker. A record without members is removed.
+A Retry from the Moves window, or a retry with a new move request, keeps the row and shows the worker as already on the target. This result replaces the failed row of the first move.
 If only the last step of the worker move is unconfirmed, the progress record shows the worker as moved. The line gives the reason, and the exit code is 1.
 The dry run says that the worker would stay stopped. For an open switch, it says that the worker would not start and that its switch stays open. A `set-model` save reports the worker as `scheduled`.
 `agents resume <staff ID>` ends the pause or the exit and starts the saved session on the saved account with the same task.

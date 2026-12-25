@@ -1,6 +1,7 @@
 """Move a running worker between Claude and Codex with its open task."""
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from io import StringIO
 from pathlib import Path
 from threading import Barrier, Event
 from typing import cast, override
-from unittest.mock import PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 from uuid import uuid4
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, test_accounts
@@ -1289,9 +1290,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                     result = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))
                     self.assertEqual((result["result"], result["session_id"]), ("WorkerKeptStopped", source.id))
                     case.check_kept_worker(before, task, f"{source.id}: not started: {result['reason']}")
-                    state = moves.read_move_progress()[0].members[0].state
-                    assert isinstance(state, moves.MemberAlreadyOnTarget)
-                    self.assertEqual(state.target, account)
+                    self.assertEqual(moves.read_move_progress(), ())
                     case.check_resume_on_the_new_account(source, account)
 
     def test_a_detached_move_of_a_held_worker_fails_when_its_account_is_not_saved(self) -> None:
@@ -1305,8 +1304,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                                              "--staff-member", source.id, "--", source.id])
                 self.assertEqual(code, 1, log.read_text())
                 self.assertIn("Fixture refusal.", log.read_text())
-                self.assertFalse(any(isinstance(row.state, moves.MemberAlreadyOnTarget)
-                                     for move in moves.read_move_progress() for row in move.members))
+                self.assertEqual([type(row.state) for move in moves.read_move_progress() for row in move.members], [moves.MemberMoveFailed])
 
     def test_a_detached_move_shows_a_held_worker_with_an_unconfirmed_last_step_as_moved(self) -> None:
         for reason in accounts.UnconfirmedMove:
@@ -1318,8 +1316,9 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                                              "--staff-member", source.id, "--", source.id])
                 self.assertEqual(code, 1, log.read_text())
                 self.assertIn(reason, log.read_text())
-                states = [row.state for move in moves.read_move_progress() for row in move.members]
-                self.assertEqual({(type(state), getattr(state, "target", "")) for state in states}, {(moves.MemberMoved, account)})
+                state, = (row.state for move in moves.read_move_progress() for row in move.members)
+                assert isinstance(state, moves.MemberMoved), state
+                self.assertEqual(state.target, account)
 
     def test_a_detached_move_of_a_worker_that_resumed_without_work_gives_the_plain_reason(self) -> None:
         with self.held_worker("claude", HOLDS[0]) as (case, source, account):
@@ -1331,6 +1330,129 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertEqual(code, 0, log.read_text())
             result = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))
             self.assertEqual((result["result"], result["reason"]), ("WorkerKeptStopped", "nothing to move"))
+            self.assertEqual(moves.read_move_progress(), ())
+
+    @contextmanager
+    def paused_before_its_row_lock(self, source: staff.StaffRow, during: Callable[..., object]) -> Generator[None]:
+        """Pause the worker after the session move saved its record. During replaces the move of its pane."""
+        run = cast(Callable[..., object], vars(stop_resume)["_run_moves"])
+
+        def pause_and_run(*arguments: object, **options: object) -> object:
+            _ = staff.set_hold(source.id, HOLDS[0])
+            return run(*arguments, **options)
+
+        with (patch.object(stop_resume, "_run_moves", side_effect=pause_and_run),
+              patch.object(pane_moves, "move_worker", side_effect=during) as move):
+            yield
+        move.assert_called_once()
+
+    def shown_moves(self) -> tuple[int, list[str]]:
+        """Count the cards of the Accounts page and give the text of each row in the Moves window."""
+        history = moves.read_move_progress()
+        now = datetime.now(timezone.utc)
+        table = cast(Callable[..., str], vars(accounts_page)["_move_history"])(accounts_page.move_cards(history), timezone.utc, ())
+        # The first cell of a move has its time. The table of failed members in a move has names there.
+        rows = [" ".join(html.unescape(re.sub(r"<[^>]+>", " ", row)).split())
+                for row in re.split(r"(?=<tr[^>]*><td[^>]*>\w{3} \d)", table)[1:]]
+        return accounts_page.moves_board(history, now, timezone.utc).count('class="mv-current"'), rows
+
+    def test_a_session_move_shows_one_row_while_it_moves_a_worker_that_paused(self) -> None:
+        with self.held_worker("claude", HOLDS[0]) as (case, source, account):
+            case.fixture.world.end_agent(case.pane(source))
+            move_worker = pane_moves.move_worker
+            seen: list[tuple[list[moves.MoveMemberState], int, list[str]]] = []
+
+            def during(*arguments: object, **options: object) -> object:
+                seen.append(([row.state for move in moves.read_move_progress() for row in move.members], *case.shown_moves()))
+                return cast(Callable[..., object], move_worker)(*arguments, **options)
+
+            with case.paused_before_its_row_lock(source, during):
+                result = accounts.move(source.id, account)
+            self.assertIsInstance(result, accounts.MoveStarted, result)
+            (states, cards, rows), = seen
+            self.assertEqual(([type(state) for state in states], cards, len(rows)), ([moves.MemberMoving], 1, 1), rows)
+            self.assertIn("1 stopping", rows[0])
+
+    def test_a_session_move_leaves_no_record_after_it_moved_a_worker_that_paused(self) -> None:
+        nothing = Mock(return_value=accounts.SessionMoveRefused("", "nothing to move", 0))
+        for move_worker in (cast(Callable[..., object], pane_moves.move_worker), nothing):
+            with self.held_worker("claude", HOLDS[0]) as (case, source, account):
+                case.fixture.world.end_agent(case.pane(source))
+                with (case.paused_before_its_row_lock(source, move_worker),
+                      patch.object(moves, "write_move_progress", wraps=moves.write_move_progress) as write):
+                    result = accounts.move(source.id, account)
+                self.assertIsInstance(result, accounts.MoveStarted, result)
+                self.assertTrue(all(cast(moves.TrackedMove, call.args[0]).progress.members for call in write.call_args_list))
+                self.assertEqual((moves.read_move_progress(), case.shown_moves()), ((), (0, [])))
+
+    def test_a_session_move_shows_one_failure_of_a_worker_that_paused_and_its_retry_ends_it(self) -> None:
+        for refused in (accounts.SessionMoveRefused("", "Fixture refusal.", failure_kind=moves.MoveFailureKind.NO_USAGE, stopped=True),
+                        accounts.SessionMoveRefused("", "Fixture refusal.", runs_on="claude1")):
+            with self.held_worker("claude", HOLDS[0]) as (case, source, account):
+                case.fixture.world.end_agent(case.pane(source))
+                with case.paused_before_its_row_lock(source, Mock(return_value=refused)):
+                    result = accounts.move(source.id, account)
+                self.assertIsInstance(result, accounts.MoveStartFailed, result)
+                states = [row.state for move in moves.read_move_progress() for row in move.members]
+                cards, rows = case.shown_moves()
+                self.assertEqual((len(states), cards, len(rows)), (1, 1, 1), rows)
+                state = states[0]
+                assert isinstance(state, moves.MemberMoveFailed), state
+                self.assertEqual((state.reason, state.target, state.stopped, state.failure_kind),
+                                 (refused.reason, account, refused.stopped, refused.failure_kind))
+                self.assertEqual(state.account if isinstance(state, moves.MemberRetainedOnAccount) else "", refused.runs_on)
+                self.assertEqual(rows[0].count("1 worker needs attention"), 1, rows)
+                shown = case.press_retry(source)
+                self.assertIsInstance(shown.members[0].state, moves.MemberAlreadyOnTarget)
+                self.assertNotIn("attention", case.moves_window())
+
+    def test_a_session_retry_of_a_worker_that_paused_ends_the_failed_row(self) -> None:
+        with self.held_worker("claude", HOLDS[0]) as (case, source, account):
+            case.fixture.world.end_agent(case.pane(source))
+            with patch.object(stop_resume, "_resume_move", side_effect=OSError("Fixture start.")):
+                self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStartFailed)
+            failed, = moves.read_move_progress()
+            with patch.object(stop_resume, "_detach") as detach:
+                self.assertIsInstance(stop_resume.start_console_retry(failed.batch_id, source.id), stop_resume.ConsoleRetryStarted)
+            arguments = cast(list[str], detach.call_args.args[0])
+            log = case.fixture.root / "retry.log"
+            with (case.paused_before_its_row_lock(source, pane_moves.move_worker),
+                  patch.dict(os.environ, {"ACCOUNTS_RETRY_BATCH": failed.batch_id, "ACCOUNTS_MOVE_INITIATOR": moves.MoveInitiator.CONSOLE.value})):
+                code = stop_resume.main([arguments[0], "--log", str(log), *arguments[1:]])
+            self.assertEqual(code, 0, log.read_text())
+            shown, = accounts_page.join_move_retries(moves.read_move_progress())
+            self.assertEqual((shown.batch_id, [type(row.state) for row in shown.members]),
+                             (failed.batch_id, [moves.MemberAlreadyOnTarget]))
+            self.assertNotIn("attention", case.moves_window())
+
+    def test_a_session_move_of_two_workers_drops_only_the_row_of_the_one_that_paused(self) -> None:
+        with self.held_worker("claude", HOLDS[0]) as (case, source, account):
+            other = case.fixture.worker("tester")
+            for row in (source, other):
+                case.fixture.world.end_agent(case.pane(row))
+            move_worker = pane_moves.move_worker
+            seen: list[tuple[int, list[str]]] = []
+
+            def during(*arguments: object, **options: object) -> object:
+                seen.append(case.shown_moves())
+                return cast(Callable[..., object], move_worker)(*arguments, **options)
+
+            started = stop_results.ClaudeUp(str(other.current_session), case.pane(other), account)
+            with (case.paused_before_its_row_lock(source, during),
+                  patch.object(stop_resume, "_resume_move", return_value=started) as resume):
+                results = stop_resume.move_sessions([source.id, other.id], account, why="", user_command=True,
+                                                    staff_members=(source.id, other.id))
+            resume.assert_called_once()
+            self.assertEqual([type(result) for result in results], [stop_results.WorkerKeptStopped, stop_results.ClaudeUp], results)
+            (cards, rows), = seen
+            self.assertEqual((cards, len(rows)), (1, 1), rows)
+            self.assertIn("1 stopping 1 running", rows[0])
+            move, = moves.read_move_progress()
+            self.assertEqual([(row.member.reference, type(row.state)) for row in move.members], [(other.id, moves.MemberMoved)])
+            cards, rows = case.shown_moves()
+            self.assertEqual((cards, len(rows)), (1, 1), rows)
+            self.assertIn(" 1 running ", rows[0])
+            self.assertNotIn("stopping", rows[0])
 
     def test_a_hand_move_with_an_old_staff_copy_ends_and_asks_for_a_new_move(self) -> None:
         batch = stop_resume.move_sessions

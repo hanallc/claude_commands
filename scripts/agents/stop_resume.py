@@ -6318,7 +6318,10 @@ def _publish_batch_progress(batch: MoveBatch, *, ended: bool = False) -> None:
 
 def _publish_move_progress(record: moves.TrackedMove, *, ended: bool = False) -> None:
     try:
-        if ended:
+        if not record.progress.members:
+            # No reader accepts a record without members.
+            moves.remove_move_progress(record.progress.batch_id)
+        elif ended:
             progress = record.progress
             group = moves.claude_move_group(progress.group) if progress.stop_allowed else None
             if group is None:
@@ -6361,8 +6364,12 @@ class MemberStopConfirmed:
     """The member's old session stopped; its start on the target follows."""
 
 
+MemberProgressResult = (MoveResult | moves.MemberMoving | moves.MemberWaiting | MemberStopConfirmed
+                        | accounts.SessionMoveRefused)
+
+
 def _write_move_progress(batch: MoveBatch, session: str,
-                         result: MoveResult | moves.MemberMoving | moves.MemberWaiting | MemberStopConfirmed, *,
+                         result: MemberProgressResult, *,
                          confirmed_stopped: bool = False,
                          resume_command: str = "", late_resume: moves.LateResume | None = None) -> None:
     with batch.progress_lock:
@@ -6371,7 +6378,7 @@ def _write_move_progress(batch: MoveBatch, session: str,
 
 
 def _update_move_progress(batch: MoveBatch, session: str,
-                          result: MoveResult | moves.MemberMoving | moves.MemberWaiting | MemberStopConfirmed, *,
+                          result: MemberProgressResult, *,
                           confirmed_stopped: bool, resume_command: str, late_resume: moves.LateResume | None) -> None:
     writer = batch.progress
     if (not isinstance(writer, MoveBatchProgress)
@@ -6382,6 +6389,14 @@ def _update_move_progress(batch: MoveBatch, session: str,
     reference = writer.references.get(session)
     row = next((row for row in progress.members if row.member.reference == reference), None)
     if row is None or not isinstance(row.state, (moves.MoveQueued, moves.MemberMoving, moves.MemberWaiting)):
+        return
+    # A retry keeps its row, because the result replaces the failed row of the first move.
+    failed_row_elsewhere = batch.is_retry_command and (bool(progress.retry_of) or not batch.preserves_saved_request())
+    if isinstance(result, WorkerKeptStopped) and not failed_row_elsewhere:
+        # The move started nothing, so it has no result to show for this worker.
+        members = tuple(item for item in progress.members if item is not row)
+        writer.record = replace(writer.record, progress=replace(progress, members=members), updated=datetime.now(timezone.utc))
+        _publish_batch_progress(batch)
         return
     if isinstance(row.state, moves.MemberWaiting) and isinstance(result, moves.MemberWaiting):
         if row.state.holder == result.holder and row.state.target == result.target:
@@ -6407,9 +6422,8 @@ def _update_move_progress(batch: MoveBatch, session: str,
                 state = moves.MemberMoved(ended, elapsed, holder, moves.move_destination(result.account))
         elif isinstance(result, WorkerKeptStopped):
             state = moves.MemberAlreadyOnTarget(ended, elapsed, batch.destinations.get(session, batch.target))
-        elif isinstance(result, StopFailed) and isinstance(result.reason, accounts.UnconfirmedMove):
-            # The worker move saved the account. Only its last step is unconfirmed.
-            state = moves.MemberMoved(ended, elapsed, target=moves.move_destination(batch.destinations.get(session, batch.target)))
+        elif isinstance(result, accounts.SessionMoveRefused):
+            state = accounts.refused_move_state(result, batch.destinations.get(session, batch.target), began)
         elif isinstance(result, MoveTargetNotReached):
             destination = moves.move_destination(batch.destinations.get(session, batch.target))
             state = moves.MemberRetainedOnAccount(ended, elapsed, moves.move_failure_reason(result.reason),
@@ -6694,7 +6708,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             batch.results.update(zip(eligible, results))
             for session, result in batch.results.items():
                 if isinstance(result, WorkerNeedsPaneMove):
-                    batch.results[session] = _run_pane_move(result, batch.destinations.get(session, target), why)
+                    batch.results[session] = _run_pane_move(batch, session, staff.StaffId(result.session_id), why)
             for session in selected:
                 _write_move_progress(batch, session, batch.results[session])
             _publish_batch_progress(batch, ended=True)
@@ -6708,14 +6722,20 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             _try_pending_alert(batch, entries)
 
 
-def _run_pane_move(needed: WorkerNeedsPaneMove, target: str, why: str) -> MoveResult:
+def _run_pane_move(batch: MoveBatch, session: str, member: StaffId, why: str) -> MoveResult:
     """Finish the move of a worker that paused or exited before the batch locked its row."""
-    outcome = accounts.move_held_worker(staff.StaffId(needed.session_id), target, why=why)
+    target = batch.destinations.get(session, batch.target)
+    _write_move_progress(batch, session, moves.MemberMoving(datetime.now(timezone.utc), target))
+    outcome = accounts.move_held_worker(member, target, why=why)
     if isinstance(outcome, accounts.SessionIdlePaneClosed):
-        return WorkerKeptStopped(needed.session_id, accounts.move_result_line(outcome).partition(": ")[2])
+        return WorkerKeptStopped(member, accounts.move_result_line(outcome).partition(": ")[2])
     if isinstance(outcome, accounts.SessionMoveRefused):
-        # Without a failure code, the worker resumed and has no work, so this move starts nothing.
-        return (StopFailed if outcome.returncode else WorkerKeptStopped)(needed.session_id, outcome.reason)
+        if not outcome.returncode:
+            # The worker resumed and has no work, so this move starts nothing.
+            return WorkerKeptStopped(member, outcome.reason)
+        # The refusal has facts that StopFailed does not keep.
+        _write_move_progress(batch, session, outcome)
+        return StopFailed(member, outcome.reason)
     return outcome
 
 
