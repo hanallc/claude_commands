@@ -204,6 +204,7 @@ class ReportPageTests(unittest.TestCase):
             ("The watched items. They show what the move does with these items.", {**full_run(), "watched": []}),
             ("The cause of the result of item 2592. It shows why the move gives this result.", {**full_run(), "watched": no_cause}),
             ("The owner moves. They show which queue entries part 4 keeps and drops.", {**full_run(), "owner_moves": []}),
+            ("The name of the producer that gets the Go. The run could not read it.", {**full_run(), "producer": ""}),
         )
         for missing, full in cases:
             with self.subTest(missing=missing):
@@ -416,7 +417,7 @@ class ReportPageTests(unittest.TestCase):
             with self.subTest(name=name):
                 page = self.page({**full_run(), "producer": name})
                 self.assertIn(f"<p>{words}</p>", self.section(page, "Your answer"))
-                self.assertIn(READY, page)
+                self.assertEqual(READY in page, bool(name))
 
     def test_line_below_the_verdict_gives_the_counts_only_if_the_run_is_ready(self) -> None:
         write_report(self.folder, REVISION, [passed(name) for name in BUILT[:3]], expected=3)

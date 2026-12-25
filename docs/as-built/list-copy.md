@@ -145,7 +145,8 @@ An absent approved report stops the command with an error before it removes a fi
 A damaged approved report gives no compare. The error goes to stderr and stops no part.
 `report.json` holds the result of the compare in `differences`. An empty list means that the reports are equal.
 `--changes <file>` names the JSON result of the check of the changes. The command `/session/sneezy/change-move-check/check_changes_view.py --json <file>` writes it. That command compares the shown state of each change with the view before the changes moved to the new store.
-Run that command directly before `full`. Continue only after its exit code 0 or 1, because another exit code leaves an older file.
+Remove the older result file before you start that command. Run the command directly before `full`. Continue only if it wrote a new file.
+Exit code 0 or 1 alone does not prove a new file, because Python also gives exit code 1 for a crash.
 The keys of the file are `time`, `total`, `total_before`, `different`, `permitted`, `after_move` and `classes`. Each class has `class`, `count`, `permitted` and `examples`.
 The command `full` reads the file before it removes a file, and saves it as `changes.json` in the report folder. It saves the file before it makes the copy. An absent file, or a file that is not UTF-8, stops the command with an error before it removes a file.
 All differences are one failure on the page. A number of changes that is not equal to the number before the move is one more failure.
@@ -189,6 +190,7 @@ Other files of an owner can be missing in the copy. The `owner_mapping.py` outpu
 The limit of step 2, "End the actions that run now", is `drain_limit_seconds`. No other step of the stop has a fixed limit. The run gives only the measured time of these steps.
 `full.json` holds the results of parts (b) to (e). The run writes it after each part.
 Its key `producer` is the name of the producer of item 1103. The page tells the user to give the Go to that producer.
+If the run cannot read the name, the page names it as a missing result and is not ready for Go.
 The folder also gets `report.json`, the cutover `report.md` and `plan.json`, the outbox, the pictures and the recording.
 The recording shows the item page of part (d) at each step. A failed picture or recording does not stop a part.
 An error that ends part (a) is a failure row in `report.json` with the operation name `list_operations`, so the page shows it.

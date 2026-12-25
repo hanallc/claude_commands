@@ -478,6 +478,8 @@ def _missing_results(report: ListReport, full: FullRun) -> list[str]:
         missing.append("The faults that stay after Go. The run got no list of these faults.")
     missing.extend(f"The title or the planned repair of item {fault['number']}. The list of the faults that stay needs it."
                    for fault in full["stays"] if not fault["title"] or not fault["time"])
+    if not full["producer"]:
+        missing.append("The name of the producer that gets the Go. The run could not read it.")
     return missing
 
 
