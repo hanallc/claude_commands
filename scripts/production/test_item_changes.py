@@ -1070,7 +1070,7 @@ class ItemWrites(ListPageFixture):
         native = self.native()
         with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
               patch.object(review, "end_row_scratch", return_value=[])):
-            review.record_close_verdicts(MORTY.id, self.identity, [native])
+            review.record_close_verdicts(MORTY.id, self.identity, [native], OWNER.name)
         self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
 
     def test_close_tells_the_missing_agent_holder(self) -> None:
@@ -1082,7 +1082,7 @@ class ItemWrites(ListPageFixture):
         with (production_staff_record(), patch.object(unrouted_alert, "send_message") as send,
               patch.object(change_routing.StaffRouting, "production", return_value=self.root),
               patch.object(review, "end_row_scratch", return_value=[])):
-            review.record_close_verdicts(MORTY.id, self.identity, [native])
+            review.record_close_verdicts(MORTY.id, self.identity, [native], OWNER.name)
         self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
         send.assert_called_once()
         self.assertEqual(cast(str, send.call_args.args[0]), f"staff:{MORTY.id}",
@@ -1102,7 +1102,7 @@ class ItemWrites(ListPageFixture):
         item_changes.drop_index()
         with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
               patch.object(review, "end_row_scratch", return_value=[])):
-            review.record_close_verdicts(MORTY.id, self.identity, [native])
+            review.record_close_verdicts(MORTY.id, self.identity, [native], OWNER.name)
         saved = self.saved()
         self.assertEqual(saved.record_details[native].get("validation"),
                          {**validation, "completed_validation": SLOT, "result": "works"})
@@ -1173,12 +1173,12 @@ class ItemWrites(ListPageFixture):
             return review.append_rows(self.path, [change], MOMENT.date(), "", self.root, producers=[MORTY.id],
                                       record=staff.snapshot(), bind_items=True)
 
-        def record_after_the_add_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
+        def record_after_the_add_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str], closer: str) -> None:
             # The close holds the destination lock here.
             added.append(worker.submit(add))
             added[0].add_done_callback(lambda _: adding.set())
             self.assertTrue(adding.wait(TEST_HANG_GUARD_SECS))
-            record_verdicts(keeper, identity, reviews)
+            record_verdicts(keeper, identity, reviews, closer)
 
         # The limit ends the wait for the image lock when the new Change holds it and waits for the destination lock.
         with (patch.object(review, "image_reference_lock", images),
@@ -1188,7 +1188,10 @@ class ItemWrites(ListPageFixture):
             line, = added[0].result(TEST_HANG_GUARD_SECS)
         self.assertIs(closed.state, records.ItemState.CLOSED)
         self.assertIn("New light", line)
-        self.assertEqual(item_changes.cells(self.saved(), native).get("Verdict"), "works")
+        cells = item_changes.cells(self.saved(), native)
+        self.assertEqual(cells.get("Verdict"), "works")
+        event, = review_events.decode(cells["Review log"])
+        self.assertEqual((event.who, event.words), (OWNER.name, "works"))
 
     def test_a_change_linked_before_the_locks_of_a_staff_question_close_keeps_the_lock_order(self) -> None:
         linked, native = self.answered_staff_question()

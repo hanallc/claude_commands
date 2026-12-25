@@ -6118,7 +6118,8 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
     if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
             and result.item.state is ItemState.CLOSED and result.item.reviews):
         from scripts.production import change_review
-        change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews)
+        change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews,
+                                            list_records.shown_source(result.item.closed_by))
     if isinstance(result, SavedEdit):
         _after_item_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (

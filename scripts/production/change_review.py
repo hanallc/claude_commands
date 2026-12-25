@@ -5508,7 +5508,7 @@ def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime)
 
 
 def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
-                          day: date, attempt: str | None) -> VerdictRecorded:
+                          day: date, attempt: str | None, who: str = 'nate') -> VerdictRecorded:
     """Keep the source fields when a linked change moves between tables."""
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
@@ -5524,7 +5524,7 @@ def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
     if attempt is None:
         _retain_reviewed_fault(cells, verdict, stamp)
     else:
-        append_row_review_log(cells, review_events.ReviewLog(stamp, 'nate', verdict, LIST_VERDICT_MARK + attempt))
+        append_row_review_log(cells, review_events.ReviewLog(stamp, who, verdict, LIST_VERDICT_MARK + attempt))
     reopening = attempt is None and item_changes.moved()
     target = REVIEWED if not reopening and lands(verdict) else SECTION
     if target == REVIEWED:
@@ -6682,6 +6682,7 @@ class LinkedVerdictTarget:
     attempt: str
     validation_attempt: str = ''
     fault_words: str = ''
+    who: str = 'nate'
 
     def apply_fault(self, path: Path, row: str) -> None:
         key = item_changes.row_key(path, row)
@@ -6778,7 +6779,8 @@ class PendingVerdictCleanup:
             target = cast(dict[str, str], fields['list_target'])
             cleanup = replace(cleanup, list_target=LinkedVerdictTarget(
                 staff.StaffId(target['keeper']), target['item'], target['attempt'],
-                target.get('validation_attempt', ''), target.get('fault_words', cleanup.verdict.partition(': ')[2])))
+                target.get('validation_attempt', ''), target.get('fault_words', cleanup.verdict.partition(': ')[2]),
+                target.get('who', 'nate')))
         return cleanup
 
     def sync(self) -> None:
@@ -6825,7 +6827,7 @@ class PendingVerdictCleanup:
             fields['list_target'] = {'keeper': self.list_target.keeper, 'item': self.list_target.item,
                                      'attempt': self.list_target.attempt,
                                      'validation_attempt': self.list_target.validation_attempt,
-                                     'fault_words': self.list_target.fault_words}
+                                     'fault_words': self.list_target.fault_words, 'who': self.list_target.who}
         write_text_atomic(self.intent, json.dumps(fields)+'\n', new_file_mode=0o600)
 
     def finish(self, closeout: Callable[[PendingVerdictCleanup], None]) -> list[str]:
@@ -7093,11 +7095,11 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
 
         if isinstance(cleanup, PendingVerdictCleanup) and cleanup.list_target is not None:
             day = today()
-            attempt = cleanup.list_target.attempt
+            target = cleanup.list_target
             result = _edit(path, production, day,
-                           lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
+                           lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, target.attempt, target.who),
                            lambda _: f'verdict {local_row}', publish=publish, row=local_row,
-                           report_warning=warnings.append, validation=(cleanup.list_target.validation_attempt, verdict))
+                           report_warning=warnings.append, validation=(target.validation_attempt, verdict))
         elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     file_linked_report=file_linked_report, validation_id=validation_id)
@@ -7122,8 +7124,8 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
 
 
 @item_changes.session
-def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
-    """Record Works for active changes without a verdict after the List saves a close."""
+def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequence[str], closer: str) -> None:
+    """Record Works from the closer for active changes without a verdict after the List saves a close."""
     for key in reviews:
         try:
             if item_changes.moved():
@@ -7163,7 +7165,7 @@ def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequenc
                 # On an item, the attempt of an open check also names its verdict event and its result.
                 saved_attempt = attempt if attempt and item_changes.moved() else uuid4().hex
                 cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict,
-                                  list_target=LinkedVerdictTarget(keeper, identity, saved_attempt, attempt))
+                                  list_target=LinkedVerdictTarget(keeper, identity, saved_attempt, attempt, who=closer))
                 cleanup.save()
                 result = save_verdict(path, number, verdict, production, cleanup=cleanup)
                 if isinstance(result, VerdictRefused):
