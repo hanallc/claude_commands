@@ -244,7 +244,7 @@ The first interval starts when the instance is made. A restart or an account mov
 - **Tolerance.** A producer is due `tolerance_minutes` before `repeat_hours` ends, and `--repeat-minutes` has the same value.
   For 4 hours and 30 minutes of tolerance, this value is 210 minutes.
   A run can start some seconds early, and a message can arrive `producer_batch_minutes` after its send.
-  If the tolerance is not shorter than `repeat_hours`, the run sends nothing and exits 1.
+  If the tolerance is not shorter than `repeat_hours`, the run sends no message to a producer and exits 1.
 - **State.** `~/.local/state/producer-wakeup/accepted-sends.json` holds the time of the last accepted send by staff ID.
   A lock in the same folder stops two runs at the same time. A run removes the entry of a staff row that is no current producer.
   A run reports a damaged file, uses no saved time, and exits 1. A saved time in the future is damage.
@@ -252,6 +252,11 @@ The first interval starts when the instance is made. A restart or an account mov
 - **Results.** `sent`, `kept` and `queued` save the time and use one place of the run. `skipped` does neither.
   `pending` also saves the time and uses a place, because the message can still arrive. The run exits 1.
   Each other result saves no time and uses no place. The run continues with the next producer and exits 1.
+- **Failure notice.** A run that exits 1 sends one message to the holder of `message-owner-notices`.
+  The message has the time of the run, the reason lines of its output, and the `health` command of the instance.
+  The key has the UTC date, so `send.py` accepts one notice each day. Later faults of that day are only in the logs.
+  If the notice fails, the run prints one line on stderr. The exit code, the saved times and the messages to producers do not change.
+  Without a readable staff record, no notice goes out.
 
 This command makes the instance on natedev:
 
@@ -259,7 +264,9 @@ This command makes the instance on natedev:
 zsh ~/.claude/scripts/message/notifier.sh new producer-wakeup --every 60 --timeout 1500 --run "$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/producer_wakeup.py"
 ```
 
-The timeout of 1500 seconds permits a send to each of 7 producers at the full time limit of the sender.
+The timeout of 1500 seconds permits a send to each of 7 producers at the full time limit of the sender, 193 seconds.
+These sends use 1351 seconds, so a failure notice after them has 149 seconds. If the timeout stops the notice,
+the next failed run of the day sends its own notice.
 This command removes the instance:
 
 ```sh
