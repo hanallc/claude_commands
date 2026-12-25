@@ -19,7 +19,7 @@ from urllib.parse import urlencode
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import list_records, staff
-from scripts.review_links import review_page, serve, start_order, studio_page
+from scripts.review_links import review_page, review_submissions, serve, start_order, studio_page
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.server_test_support import ReviewLinksTestServer
 from scripts.review_links.start_order import StartJob, StartOrder
@@ -134,6 +134,13 @@ class StartOrderTests(unittest.TestCase):
                 self.assertEqual({turns.next() for _ in StartJob}, {(job, True) for job in StartJob})
             self.assertGreaterEqual(time.monotonic(), opened + 0.1)
 
+    def test_no_job_waits_after_the_hard_end(self) -> None:
+        with limits(NEVER, 0.0):
+            order = StartOrder()
+            order.hold()
+            with order.item_read():
+                self.assertTrue(order.wait_turn(StartJob.SWEEP))
+
     def test_only_one_news_request_waits_for_the_first_review_build(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         cache = NewsReviewCache(root, start_worker=False)
@@ -176,6 +183,8 @@ class RestartedServerTests(ReviewLinksServerFixture):
     def restarted(self, *, passed_page: bool = True) -> Generator[ReviewLinksTestServer]:
         """Start the next server. Only an event starts a job when the last server passed its page."""
         _ = self.server.studio_cache.read("")
+        # The start of a live server saves this fact. With it, the next server checks the reply proofs in a start job.
+        _ = review_submissions.move_reply_proofs(review_submissions.LocalProofMove(self.root), dry_run=False)
         with limits(NEVER, NEVER), self.server.studio_cache.page_for_restart() as page:
             assert page is not None
             passed = {serve.STUDIO_PAGE_FD: str(os.dup(page))} if passed_page else {}
@@ -242,6 +251,33 @@ class RestartedServerTests(ReviewLinksServerFixture):
             self.assertEqual({self.turns.next(), self.turns.next()}, {(StartJob.REVIEW, True), (StartJob.STUDIO, True)})
             self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
             self.assertTrue(self.turns.ended.empty())
+
+    def test_the_snapshot_sweep_waits_for_its_turn(self) -> None:
+        # The last server can still sweep, and only the sweep of the next server counts.
+        assert self.server.snapshot_sweep is not None
+        self.server.snapshot_sweep.join(TEST_HANG_GUARD_SECS)
+        with patch.object(serve, "sweep_snapshots", return_value=0) as sweep, self.restarted() as server:
+            self.wait_for_all_jobs()
+            waiting = server.snapshot_sweep
+            assert waiting is not None
+            # An hourly sweep that is due during the wait does not start a second one.
+            server.start_snapshot_sweep()
+            self.assertIs(server.snapshot_sweep, waiting)
+            sweep.assert_not_called()
+            server.studio_cache.readers.start_order.need(StartJob.SWEEP)
+            self.assertEqual(self.turns.next(), (StartJob.SWEEP, True))
+            waiting.join(TEST_HANG_GUARD_SECS)
+            sweep.assert_called_once()
+
+    def test_a_server_stop_during_the_wait_runs_no_sweep(self) -> None:
+        assert self.server.snapshot_sweep is not None
+        self.server.snapshot_sweep.join(TEST_HANG_GUARD_SECS)
+        with patch.object(serve, "sweep_snapshots", return_value=0) as sweep:
+            with self.restarted() as server:
+                self.wait_for_all_jobs()
+            assert server.snapshot_sweep is not None
+            self.assertFalse(server.snapshot_sweep.is_alive())
+            sweep.assert_not_called()
 
     def test_no_job_waits_without_a_passed_page(self) -> None:
         with self.restarted(passed_page=False):

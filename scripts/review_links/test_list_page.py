@@ -6883,6 +6883,18 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertTrue(image_store.change_image(root, kept))
         self.assertFalse(image_store.change_image(root, unused))
 
+    def test_change_picture_sweep_stops_during_the_list_read(self) -> None:
+        root = self.root / "reviews"
+        unused = registered_fixture_image(root)
+        os.utime(root / image_store.CHANGE_FOLDER / unused, (1, 1))
+        _ = self.add("Read the first item")
+        with self.assertRaises(list_records.IncompleteListScan):
+            _ = list_records.scan_list_records(stopping=lambda: True)
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(serve.sweep_change_images(root, NOW.timestamp(), stopping=lambda: True), 0)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertTrue(image_store.change_image(root, unused))
+
     def test_question_withdrawal_leaves_linked_changes_without_verdicts(self) -> None:
         item, page, _ = self.linked_change_records(self.studio_team_question())
         before = page.review_list.read_bytes()
