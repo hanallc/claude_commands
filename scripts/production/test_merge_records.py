@@ -141,6 +141,83 @@ class MergeRecordTests(unittest.TestCase):
                                               items=("L6",))
         self.assertEqual(tuple(record.item for record in saved), ("L6",))
 
+    def joining_row(self) -> tuple[str, str, str]:
+        """A row whose own work names L7. It joined a row for L5, which main has, and a row for L6, which waits.
+
+        Return the row, the main commit that has the L5 row, and the waiting commit.
+        """
+        _ = self.git("checkout", "-q", "-b", "on-main")
+        landed = self.commit("landed.txt", "work of the first row\n\nChange-Review-Item: L5")
+        _ = self.git("checkout", "-q", "-b", "in-line", "main")
+        waiting = self.commit("waiting.txt", "work of the second row\n\nChange-Review-Item: L6")
+        _ = self.git("checkout", "-q", "-b", "row", "main")
+        _ = self.git("merge", "-q", "--no-ff", "-m", "Join the first row", landed)
+        _ = self.git("merge", "-q", "--no-ff", "-m", "Join the second row", waiting)
+        source = self.commit("own.txt", "own work\n\nChange-Review-Item: L7")
+        _ = self.git("checkout", "-q", "main")
+        _ = self.git("merge", "-q", "--no-ff", "-m", "Merge alpha phase 1 into main", landed)
+        return source, self.git("rev-parse", "HEAD"), waiting
+
+    def test_a_row_drops_the_item_of_a_joined_commit_that_main_has(self) -> None:
+        # Dec 24: a row with --list-item L1103 wrote 16 change rows on the items of the rows that it joined.
+        source, base, _ = self.joining_row()
+        saved = ("L5", "L6", "L7")
+        before = f"{base}^1"
+        self.assertEqual(merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, before, list_item="L7"), saved)
+        self.assertEqual(merge_records.own_items(self.repo, source, before, saved, list_item="L7"), saved)
+        self.assertEqual(merge_records.own_items(self.repo, source, base, saved, list_item="L7"), ("L6", "L7"))
+
+    def test_a_row_drops_the_item_of_a_joined_commit_with_its_own_row_in_the_line(self) -> None:
+        source, base, waiting = self.joining_row()
+        # The line holds the row itself, a joined row and a row of another repository.
+        self.assertEqual(merge_records.own_items(self.repo, source, base, ("L5", "L6", "L7"), list_item="L7",
+                                                 queued=(source, waiting, "f" * 40)), ("L7",))
+
+    def test_the_request_item_stays_when_only_a_joined_row_names_it(self) -> None:
+        source, base, waiting = self.joining_row()
+        self.assertEqual(merge_records.own_items(self.repo, source, base, ("L5", "L6", "L7"), list_item="L6",
+                                                 queued=(waiting,)), ("L6", "L7"))
+
+    def test_all_saved_items_stay_only_without_a_request_item_and_a_named_item(self) -> None:
+        source, base, waiting = self.joining_row()
+        saved = ("L8", "L9")
+        self.assertEqual(merge_records.own_items(self.repo, source, base, saved, queued=(waiting,)), saved)
+        self.assertEqual(merge_records.own_items(self.repo, source, base, saved, list_item="L8", queued=(waiting,)), ("L8",))
+
+    def test_the_own_items_stay_the_same_after_the_merge_and_a_later_merge(self) -> None:
+        source, base, waiting = self.joining_row()
+
+        def own() -> tuple[str, ...]:
+            return merge_records.own_items(self.repo, source, base, ("L5", "L6", "L7"), merge=merge, queued=(waiting,))
+
+        _ = self.git("merge", "-q", "--no-ff", "-m", "Merge alpha phase 2 into main", source)
+        merge = self.git("rev-parse", "HEAD")
+        _ = self.git("update-ref", "refs/remotes/origin/main", merge)
+        self.assertEqual(own(), ("L7",))
+        # A later merge with a record holds this merge.
+        later, later_merge = self.unit_merge("later work\n\nChange-Review-Item: L8", phase="3")
+        _ = self.git("update-ref", "refs/remotes/origin/main", later_merge)
+        record, = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, later, f"{later_merge}^1", later_merge, "main")
+        self.assertEqual(own(), ("L7",))
+        # The merge of a record can be absent from this repository.
+        delivery_store.save(replace(record, source="e" * 40, merge="f" * 40))
+        self.assertEqual(own(), ("L7",))
+
+    def test_the_row_of_each_item_names_only_the_commits_of_that_item(self) -> None:
+        # Dec 24: a row with no check steps showed the titles of all commits of its merge.
+        _ = self.git("checkout", "-q", "-b", "unit")
+        _ = self.commit("a.txt", "first part\n\nChange-Review-Item: L5")
+        _ = self.commit("b.txt", "second part for List 6")
+        source = self.commit("c.txt", "shared part")
+        _ = self.git("checkout", "-q", "main")
+        _ = self.git("merge", "-q", "--no-ff", "-m", "Merge alpha phase 2 into main", source)
+        merge = self.git("rev-parse", "HEAD")
+        saved = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main",
+                                              items=("L5", "L6", "L7"))
+        messages = {commit.sha: commit.message for commit in change_review.merge_commits(self.repo, merge)}
+        self.assertEqual({record.item: record.summary(messages).partition(": ")[2] for record in saved},
+                         {"L5": "first part", "L6": "second part for List 6", "L7": "shared part"})
+
     def test_a_merge_that_names_no_item_is_refused_with_its_fix(self) -> None:
         _ = self.git("checkout", "-q", "-b", "unit")
         source = self.commit("a.txt", "plain work")
