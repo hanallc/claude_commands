@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import fcntl
 import io
 import json
 import os
@@ -15,7 +16,7 @@ import time
 from typing import override
 from unittest.mock import patch
 
-from scripts.lib import atomic_file, build_folders
+from scripts.lib import atomic_file, boot_identity, build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import courier_index, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
@@ -425,6 +426,337 @@ class CourierIndexNoticeTests(StaffTestCase):
                 self.assertEqual(self.refresh(), "")
         self.assertEqual((self.builds, self.notices), (0, []))
         self.assertFalse(self.record.with_name(courier_index.FAULT_STATE).exists())
+
+
+class CourierDueTests(StaffTestCase):
+    """Staff transactions start recorded commands and no process. The clock moves only by hand."""
+
+    record: Path = Path()
+    now: float = 0.0
+    boot: str = "boot-1"
+    # The program words of each start, and the arguments of each notice.
+    starts: list[list[str]] = []
+    notices: list[list[str]] = []
+    start_error: OSError | None = None
+    member: staff.StaffId = staff.StaffId("")
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = os.environ.pop("STAFF_FILE")
+        self.record = staff.record_path()
+        self.assertTrue(self.record.is_relative_to(self.root), self.record)
+        self.now, self.starts, self.notices, self.start_error = 1_000_000.0, [], [], None
+        for name in ("_copy_to_mac", "_recover_previous_session", "_request_unread"):
+            _ = self.enterContext(patch.object(staff, name))
+        _ = self.enterContext(patch.object(shutil, "which", return_value="/fixture/cargo-courier"))
+        _ = self.enterContext(patch.object(time, "time", lambda: self.now))
+        _ = self.enterContext(patch.object(boot_identity, "boot_identity", lambda: self.boot))
+        _ = self.enterContext(patch.object(courier_index, "refresh", self.refresh))
+        _ = self.enterContext(patch.object(subprocess, "Popen", self.start))
+        self.member = staff.ensure("showrunner", name="courier", runtime_id="019b3a40-4250-7000-8000-000000000001").id
+
+    def refresh(self, _record: Path) -> None:
+        self.assertEqual(self.starts, [])
+
+    def start(self, command: list[str], **options: object) -> None:
+        self.assertTrue(options["start_new_session"])
+        with self.record.with_name("staff.json.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if self.start_error is not None:
+            raise self.start_error
+        if command[1].endswith(courier_index.NOTICE_PROGRAM):
+            self.notices.append(command[2:])
+            return
+        name = command[-1]
+        due = self.due(name)
+        self.assertEqual(command[:7], ["/bin/sh", "-c", courier_index.DUE_SCRIPT, "sh", str(due),
+                                       due.read_text().strip() if due.exists() else "", "/fixture/cargo-courier"])
+        self.starts.append(command[7:])
+
+    def due(self, name: str) -> Path:
+        return self.record.with_name(courier_index.COURIER_DUE) / name
+
+    def change(self, edit: Callable[[staff.StaffRow], staff.StaffRow] = lambda row: row) -> list[list[str]]:
+        """Return the program words that one staff transaction starts."""
+        def edit_member(rows: list[staff.StaffRow]) -> None:
+            index = next(index for index, row in enumerate(rows) if row.id == self.member)
+            rows[index] = edit(rows[index])
+
+        return self.transaction(edit_member)
+
+    def transaction(self, edit: Callable[[list[staff.StaffRow]], None]) -> list[list[str]]:
+        self.starts = []
+        staff._transaction(edit)  # pyright: ignore[reportPrivateUsage]
+        return self.starts
+
+    def give_mailbox(self, row: staff.StaffRow, machine: str = "natedev") -> staff.StaffRow:
+        return replace(row, name="with-mailbox", doc=staff.LiveDoc(machine, Path("/fixture", row.id)),
+                       unknown_fields={**row.unknown_fields, "mailbox": "cargo-courier"})
+
+    def save_boot(self) -> None:
+        _ = self.record.with_name(courier_index.BOOT_STATE).write_text(self.boot)
+
+    def wake(self) -> list[str]:
+        return ["wake", "--mailbox", f"staff-{self.member}"]
+
+    def end_well(self) -> None:
+        self.due(f"staff-{self.member}").unlink()
+
+    def new_session(self, number: int) -> Callable[[staff.StaffRow], staff.StaffRow]:
+        session = staff.native_id(f"019b3a40-4250-7000-8000-00000000001{number}")
+        return lambda row: replace(row, current_session=session)
+
+    def test_only_a_member_that_can_take_mail_again_gets_one_wake(self) -> None:
+        self.save_boot()
+        hold = "2026-12-25T00:00:00+00:00", "fixture", "fixture"
+        paused, exited, active = staff.Paused(*hold), staff.Exited(*hold), staff.Active()
+        steps: tuple[tuple[str, bool, Callable[[staff.StaffRow], staff.StaffRow]], ...] = (
+            ("mailbox", True, self.give_mailbox),
+            ("no change", False, lambda row: row),
+            ("rename", False, lambda row: replace(row, name="renamed")),
+            ("session", True, self.new_session(0)),
+            ("pause", False, lambda row: replace(row, paused=paused)),
+            ("session in a pause", False, self.new_session(1)),
+            ("end of the pause", True, lambda row: replace(row, paused=active)),
+            ("exit", False, lambda row: replace(row, exited=exited)),
+            ("pause after the exit", False, lambda row: replace(row, paused=paused, exited=active)),
+            ("exit after the pause", False, lambda row: replace(row, paused=active, exited=exited)),
+            ("end of the exit", True, lambda row: replace(row, exited=active)),
+            ("move away", False, lambda row: self.give_mailbox(row, "mac")),
+            ("move here", True, self.give_mailbox),
+        )
+        for name, wakes, edit in steps:
+            with self.subTest(change=name):
+                self.assertEqual(self.change(edit), [self.wake()] if wakes else [])
+                if wakes:
+                    self.end_well()
+
+    def test_a_new_row_with_the_mailbox_gets_a_wake(self) -> None:
+        self.save_boot()
+        new = staff.StaffId("sfffffffffff")
+
+        def add(rows: list[staff.StaffRow]) -> None:
+            rows.append(self.new_session(0)(self.give_mailbox(replace(rows[0], id=new))))
+
+        self.assertEqual(self.transaction(add), [["wake", "--mailbox", f"staff-{new}"]])
+
+    def test_a_row_without_the_mailbox_or_of_another_machine_makes_no_file(self) -> None:
+        self.assertEqual(self.change(self.new_session(0)), [])
+        self.assertEqual(self.change(lambda row: self.give_mailbox(row, "mac")), [])
+        self.assertEqual(self.change(self.new_session(1)), [])
+        for name in (courier_index.COURIER_DUE, courier_index.BOOT_STATE, courier_index.COURIER_LOG):
+            self.assertFalse(self.record.with_name(name).exists())
+
+    def test_a_private_record_makes_no_file_and_no_start(self) -> None:
+        with patch.dict(os.environ, {"STAFF_FILE": str(self.record)}):
+            courier_index.add_wakes(self.record, [self.member])
+            courier_index.start_due(self.record, [self.member], [self.member])
+        self.assertEqual(self.starts, [])
+        for name in (courier_index.COURIER_DUE, courier_index.BOOT_STATE):
+            self.assertFalse(self.record.with_name(name).exists())
+
+    def test_a_stop_after_the_commit_leaves_the_wake_for_the_next_transaction(self) -> None:
+        self.save_boot()
+        sync = atomic_file.sync_folder
+
+        def fail_for_the_record(folder: Path) -> None:
+            if folder == self.record.parent:
+                raise OSError("no sync")
+            sync(folder)
+
+        stops = (("index build", patch.object(courier_index, "refresh", side_effect=RuntimeError("stopped")), RuntimeError),
+                 ("folder sync", patch.object(atomic_file, "sync_folder", fail_for_the_record), staff.StaffUnreadable))
+        _ = self.change(self.give_mailbox)
+        self.end_well()
+        for number, (name, stop, error) in enumerate(stops):
+            with self.subTest(stop=name):
+                with stop, self.assertRaises(error):
+                    _ = self.change(self.new_session(number))
+                self.assertEqual(self.starts, [])
+                self.assertEqual(self.change(), [self.wake()])
+                self.end_well()
+
+    def test_a_failed_start_keeps_the_write_and_starts_again_after_the_pause(self) -> None:
+        self.save_boot()
+        line = "staff: cargo-courier is not started: "
+        absent = patch.object(courier_index, "find_courier", side_effect=courier_index.CourierAbsent("no program"))
+        for number, error in enumerate(("no program", "no process")):
+            with self.subTest(failure=error):
+                self.start_error = OSError(error)
+                with redirect_stderr(io.StringIO()) as errors, absent if number == 0 else nullcontext():
+                    self.assertEqual(self.change(lambda row, number=number: self.new_session(number)(self.give_mailbox(row))), [])
+                self.assertEqual(errors.getvalue(), f"{line}{error}\n")
+                row, = staff.snapshot().rows
+                self.assertEqual(row.current_session, self.new_session(number)(row).current_session)
+                self.start_error = None
+                self.now += courier_index.DUE_PAUSE_SECONDS - 1
+                self.assertEqual(self.change(), [])
+                self.now += 1
+                self.assertEqual(self.change(), [self.wake()])
+                self.end_well()
+                self.now += courier_index.DUE_PAUSE_SECONDS
+                self.assertEqual(self.change(), [])
+
+    def test_a_wake_that_is_not_saved_still_starts(self) -> None:
+        self.save_boot()
+        with (redirect_stderr(io.StringIO()) as errors,
+              patch.object(atomic_file, "write_text_atomic", side_effect=OSError("no space"))):
+            courier_index.add_wakes(self.record, [self.member])
+            courier_index.start_due(self.record, [self.member], [self.member])
+        self.assertEqual(self.starts, [self.wake()])
+        self.assertEqual(errors.getvalue(), f"staff: the wake of staff-{self.member} is not saved: no space\n")
+
+    def test_a_due_file_that_goes_away_before_the_start_is_saved_again(self) -> None:
+        self.save_boot()
+        due = self.due(f"staff-{self.member}")
+        courier_index.add_wakes(self.record, [self.member])
+        due.unlink()
+        courier_index.start_due(self.record, [self.member], [self.member])
+        self.assertEqual((self.starts, due.exists()), ([self.wake()], True))
+        self.now += courier_index.DUE_PAUSE_SECONDS
+        self.starts = []
+        courier_index.start_due(self.record, [self.member], [])
+        self.assertEqual(self.starts, [self.wake()])
+
+    def test_an_old_file_gives_no_notice_when_the_new_reason_is_not_saved(self) -> None:
+        self.save_boot()
+        courier_index.add_wakes(self.record, [self.member])
+        self.now += 3600
+        with (redirect_stderr(io.StringIO()),
+              patch.object(atomic_file, "write_text_atomic", side_effect=OSError("no space"))):
+            courier_index.add_wakes(self.record, [self.member])
+            courier_index.start_due(self.record, [self.member], [self.member])
+        self.assertEqual((self.starts, self.notices), ([self.wake()], []))
+
+    def test_a_member_that_returns_later_gets_no_notice_about_the_old_file(self) -> None:
+        self.save_boot()
+        _ = self.change(self.give_mailbox)
+        _ = self.change(lambda row: self.give_mailbox(row, "mac"))
+        self.assertTrue(self.due(f"staff-{self.member}").exists())
+        self.now += 3600
+        self.assertEqual((self.change(self.give_mailbox), self.notices), ([self.wake()], []))
+
+    def test_the_due_file_of_a_member_that_left_is_removed(self) -> None:
+        self.save_boot()
+        _ = self.change(self.give_mailbox)
+        old = self.due("staff-sfffffffffff")
+        _ = old.write_text(f"{self.now}\n")
+        os.utime(old, (0, 0))
+        self.assertEqual(self.change(), [])
+        self.assertFalse(old.exists())
+
+    def test_each_boot_gets_a_restore_until_one_ends_well(self) -> None:
+        self.save_boot()
+        _ = self.change(self.give_mailbox)
+        self.end_well()
+        self.assertEqual(self.change(), [])
+        for boot in ("boot-2", "boot-3"):
+            # The time between the two boots is less than the pause.
+            self.boot = boot
+            self.now += 1
+            self.assertEqual((self.change(), self.change()), ([["restore"]], []))
+        self.now += courier_index.DUE_PAUSE_SECONDS
+        self.assertEqual(self.change(), [["restore"]])
+        self.due("restore").unlink()
+        self.now += courier_index.DUE_PAUSE_SECONDS
+        self.assertEqual(self.change(), [])
+        self.boot = "boot-4"
+        with patch.object(boot_identity, "boot_identity", side_effect=FileNotFoundError):
+            self.assertEqual(self.change(), [])
+
+    def test_a_due_file_that_stays_gets_one_notice(self) -> None:
+        self.save_boot()
+        since = self.now
+        self.assertEqual(self.change(self.give_mailbox), [self.wake()])
+        self.now = since + courier_index.DUE_NOTICE_SECONDS - 1
+        self.assertEqual((self.change(), self.notices), ([self.wake()], []))
+        for _ in range(3):
+            self.now += courier_index.DUE_PAUSE_SECONDS
+            self.assertEqual(self.change(), [self.wake()])
+        (key, message), = self.notices
+        self.assertEqual(key, f"courier-due:staff-{self.member}:{since}")
+        self.assertEqual(message, f"cargo-courier did not complete the wake of the mailbox staff-{self.member} in 10 minutes. "
+                         + "Its held mail can wait. Staff writes start it again until it ends with 0.\n"
+                         + f"The errors are in {self.record.with_name(courier_index.COURIER_LOG)}\n"
+                         + f"Run this command by hand: cargo-courier wake --mailbox staff-{self.member}")
+
+    def test_a_due_file_without_a_time_still_starts(self) -> None:
+        self.save_boot()
+        _ = self.change(self.give_mailbox)
+        _ = self.due(f"staff-{self.member}").write_text("")
+        self.now += courier_index.DUE_PAUSE_SECONDS
+        os.utime(self.due(f"staff-{self.member}"), (0, 0))
+        self.assertEqual((self.change(), self.notices), ([self.wake()], []))
+
+    def test_a_resume_without_a_row_change_gets_a_wake(self) -> None:
+        self.save_boot()
+
+        def resume() -> list[list[str]]:
+            self.starts = []
+            row, = staff.snapshot().rows
+            staff.recover_after_restart(row)
+            return self.starts
+
+        self.assertEqual(resume(), [])
+        self.assertFalse(self.record.with_name(courier_index.COURIER_DUE).exists())
+        _ = self.change(self.give_mailbox)
+        self.end_well()
+        self.assertEqual(resume(), [self.wake()])
+        self.now += courier_index.DUE_PAUSE_SECONDS
+        self.assertEqual(self.change(), [self.wake()])
+        row, = staff.snapshot().rows
+        with (redirect_stderr(io.StringIO()) as errors,
+              patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("bad record"))):
+            staff.recover_after_restart(row)
+        self.assertEqual(errors.getvalue(), "staff: cargo-courier is not started: bad record\n")
+
+    def test_a_member_that_cannot_take_mail_gets_no_wake_at_a_resume(self) -> None:
+        self.save_boot()
+        _ = self.change(self.give_mailbox)
+        self.end_well()
+        hold = "2026-12-25T00:00:00+00:00", "fixture", "fixture"
+        row, = staff.snapshot().rows
+        for held in (replace(row, paused=staff.Paused(*hold)), replace(row, exited=staff.Exited(*hold))):
+            self.starts = []
+            staff.recover_after_restart(held)
+            self.assertEqual(self.starts, [])
+
+
+class CourierDueScriptTests(StaffTestCase):
+    def test_only_a_good_end_removes_the_due_file(self) -> None:
+        program, due = self.root / "cargo-courier", self.root / "staff-s0a1b2c3d4e5"
+        words = ["wake", "--mailbox", due.name]
+        for status, stays in ((3, True), (0, False)):
+            with self.subTest(status=status):
+                _ = program.write_text(f'#!/bin/sh\n[ "$*" = "{" ".join(words)}" ] || exit 9\nexit {status}\n')
+                program.chmod(0o700)
+                _ = due.write_text("reason\n")
+                done = subprocess.run(["/bin/sh", "-c", courier_index.DUE_SCRIPT, "sh", str(due), "reason", str(program), *words],
+                                      timeout=TEST_HANG_GUARD_SECS, check=False)
+                self.assertEqual((done.returncode, due.exists()), (status, stays))
+
+    def test_an_earlier_wake_does_not_remove_the_file_of_a_later_reason(self) -> None:
+        _ = os.environ.pop("STAFF_FILE")
+        record, member = self.root / "courier/staff.json", "s0a1b2c3d4e5"
+        due = record.with_name(courier_index.COURIER_DUE) / f"staff-{member}"
+        program = self.root / "cargo-courier"
+        _ = program.write_text("#!/bin/sh\nexit 0\n")
+        program.chmod(0o700)
+        commands: list[list[str]] = []
+
+        def start(command: list[str], **_options: object) -> None:
+            commands.append(command)
+
+        # Both reasons come at the same time.
+        with (patch.object(boot_identity, "boot_identity", side_effect=FileNotFoundError), patch.object(time, "time", lambda: 1.0),
+              patch.object(shutil, "which", return_value=str(program)), patch.object(subprocess, "Popen", start)):
+            for _ in range(2):
+                courier_index.add_wakes(record, [member])
+                courier_index.start_due(record, [member], [member])
+        for command, stays in zip(commands, (True, False), strict=True):
+            _ = subprocess.run(command, timeout=TEST_HANG_GUARD_SECS, check=False)
+            self.assertEqual(due.exists(), stays)
 
 
 class CourierIndexRecipientTests(StaffTestCase):
