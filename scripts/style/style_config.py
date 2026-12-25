@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 from typing import cast, get_args
 
@@ -17,46 +15,6 @@ from scripts.style._rule_family import Family
 
 class StyleConfigError(ValueError):
     """The style configuration cannot supply the requested assignment or route."""
-
-
-class ReaderSource(StrEnum):
-    """The source of a style input."""
-
-    PYTHON = "python"
-    RUST = "rust"
-
-
-def _configured_source(key: str, override: str, *,
-                       default: ReaderSource | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> ReaderSource:
-    if source := os.environ.get(override):
-        return ReaderSource(source)
-    return ReaderSource(conf.read_or_repository("style_reader").value(key, str, default=default))
-
-
-def refill_reader() -> ReaderSource:
-    """Read the source of tree inventories and name searches."""
-    return _configured_source("reader", "STYLE_TEST_READER_SOURCE")
-
-
-def require_rust_selection() -> None:
-    """Require the Rust selector for refill and queue."""
-    if _configured_source("selection", "STYLE_TEST_SELECTION_SOURCE") is ReaderSource.PYTHON:
-        raise StyleConfigError("selection=python is no longer supported. Set selection=rust in style_reader.conf.")
-
-
-def refill_membership() -> ReaderSource:
-    """Read the source of the listed sites that the refill stores for each candidate rule."""
-    return _configured_source("membership", "STYLE_TEST_MEMBERSHIP_SOURCE")
-
-
-def finding_source() -> ReaderSource:
-    """Read the source of the held and proposal finding proofs."""
-    return _configured_source("finding", "STYLE_TEST_FINDING_SOURCE", default=ReaderSource.PYTHON)
-
-
-def ticket_source() -> ReaderSource:
-    """Select the writer for ticket operations."""
-    return _configured_source("ticket", "STYLE_TEST_TICKET_SOURCE", default=ReaderSource.PYTHON)
 
 
 def reader_protocol() -> int:

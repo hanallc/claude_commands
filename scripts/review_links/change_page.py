@@ -2992,6 +2992,8 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
             if not staff_delivery or wait is not send_result.HandoffWait.QUEUED or header.outcome == "skipped":
                 kept = not staff_delivery or header.outcome == "kept"
                 return UnprovedDelivery("The message is still held.", held=True, kept=kept, not_arrived=header.not_arrived), error
+        if send_result.accepted_without_proof(header):
+            return UnprovedDelivery("The message has no proof of arrival.", held=True, kept=True, not_arrived=header.not_arrived), error
         detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
         if header.outcome == "failed" and relay_failed(detail):
             raise FinalSendFailure(detail)
@@ -3054,7 +3056,8 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
             return DeliveryUnconfirmed(held=True, kept=outcome.header.outcome == "queued",
                                        not_arrived=outcome.header.not_arrived)
     if isinstance(outcome, UnprovedDelivery) and outcome.kept:
-        return "kept"
+        # A caller that records each handoff treats only "pending" as a delivery without proof.
+        return "kept" if on_handoff is None else "pending"
     # No result header can follow a delivery, and another sender of the key can still deliver it.
     if (isinstance(outcome, (UnprovedDelivery, send_result.UnconfirmedSendOutcome))
             or outcome.header.outcome == "retry"):

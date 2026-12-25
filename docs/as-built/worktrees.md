@@ -83,7 +83,7 @@ The command removes the pending file after all required steps succeed.
 ## Finish
 
 `worktrees.py finish <path>` ends a phase worktree after its merge reaches main.
-The unused-folder sweep ends each finished worktree with the same function. [Build folders](build-folders.md) gives the rule and the approval.
+The unused-folder sweep ends each finished worktree with the same function. After a push to main, it does this at once for the worktrees of the merged branches. [Build folders](build-folders.md) gives the rule and the approval.
 The sweep keeps a checkout whose HEAD is detached or on another branch than the record names.
 Before it removes the checkout, it checks these conditions.
 
@@ -93,7 +93,8 @@ Before it removes the checkout, it checks these conditions.
 - each local, origin and push tip of the branch is on the origin `main` tip;
 - `origin_retention` and `branch_keep_reason` permit the branch delete;
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
-- the build output locks are free.
+- the build output locks are free;
+- no lint copy is in the checkout or in its build output, also with `--discard`.
 
 If a process works in the checkout, the command reports `<path> kept: a process works in the checkout: <program> (pid N) in <folder>`.
 If the name is unavailable, it says `a program`.

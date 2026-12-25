@@ -482,7 +482,9 @@ Recovery uses the existing run lock checks when the original machine ID answers.
 The Machine cell shows one bright Apple icon with a small Tux badge.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Targets`.
-The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
+The tooltip keeps label words intact. Long values wrap or clip in the value column.
+In a running row with no recorded Folder and no program memory charts, the title stays on one line, and a long title ends in an ellipsis.
+In a waiting row with no recorded Folder, a long title wraps.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
 A step tooltip with a Folder or program memory charts is as wide as its longest line, up to 36rem (List 1086).
 The longest line is the larger of the title with its status and the widest label plus the widest value.
@@ -2046,7 +2048,8 @@ If Verify dies before cleanup, the board can reclaim its token at the next poll.
 
 Each waiter records its slot, key, start stamp, and PID in `token_waiters/<slot>.<key>.<start>.<pid>`.
 A newer call in the same worktree marks older first-time waiters from the same worker that have the same verb and arguments.
-The lint key omits its package.
+The lint key omits its package. The wait file of a plain lint holds the package.
+A newer plain lint of one package supersedes only an older lint of the same package. A newer workspace lint supersedes each older plain lint.
 A superseded waiter returns any token it took, prints the reason, and records `superseded` with status 76.
 `detached_runs.py` reports `SUPERSEDED` even when the call has a done message.
 A call that already took the token keeps its queue position on later waits.
@@ -2691,7 +2694,7 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   It runs when `tmp-sweep.stamp` in the lint-sweep state folder is at least `RUN_INTERVAL_SECONDS` old (one hour).
   It updates the stamp before each run, so a failed run also waits an hour.
   The published list goes into nate's approval of each kind (List 2858). The sweep sends no notice and asks nobody.
-  Only the whole scratch folder of an ended session gets the `scratch` kind.
+  Only the scratch folder of an ended session that holds no file gets the `scratch` kind.
   Removal requires `scratch-removal-proof.json` and nate's approval of `scratch folders of ended sessions`.
   The sweep only lists `dataclass-code` rows and temporary rows without a removal kind.
   Each run saves its summary as one line in `~/.local/state/lint-sweep/tmp-sweep-summary.jsonl` (`LOG_NAME`, List 5699).
@@ -2725,8 +2728,8 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   A change review keeps its folder until the verdict.
   The temporary roots include `/tmp`, `$TMPDIR`, and the Mac's `CS_DARWIN_USER_TEMP_DIR`.
   In a temp folder only a tempfile folder and a `lint/invoke.sh` log file (`INVOKE_TEMP_NAME`: `lint_invoke.*.log`, `buildlog.*.log`, `.peak` and `.peak.cgroup`; a killed run leaves them, and natedev /tmp held 1,308 and 1,438 on 2026-10-27) are judged. A tempfile folder (`TEMPFILE_NAME`) is `.tmp` and 6 letters or digits (Rust's tempfile crate), `tmp.` and 8 to 10 letters or digits (mktemp), or `tmp` and 8 lower-case letters, digits or `_` (Python's tempfile), the names test runs leave behind (natedev /tmp held 2,662 Rust ones on 2026-10-26 and the Mac's temp folder 273; the first folder audit that day found 3,917 mktemp and Python ones). In /tmp alone (the wide root; `$TMPDIR` and the Mac's temp folder hold app state, and macOS clears its own) every other empty folder this user owns is judged too, whatever its name, and uses `lint.conf` `folder_remove_after_seconds` with the same process-use check. A folder that holds only folders, however deep, counts as empty (`holds_no_file`; a tree of more than 1,000 folders does not), and its idle time is the newest mtime in the tree (2026-10-27: 155 nix-shell folders of empty `hana-runtime` folders stayed). A `direct/verify.sh` run folder (`VERIFY_TEMP_NAME`: `verify-hold.<pid>.XXXXXX`, with the run's `verify-copy.<pid>.XXXXXX` folders inside it) is judged in every temp folder. Its EXIT trap removes it, but a killed run leaves it (natedev /tmp held 47 hold and 6 copy folders on 2026-10-27). The sweep checks `/proc/<pid>/cmdline` or uses `ps` on the Mac to identify `verify.sh`. The folder stays while the named PID runs `verify.sh` and its process start time is at or before the folder's mtime. Otherwise, the sweep lists it for vetted manual removal at the next run if the other checks pass. An old name with no pid takes the 4-hour rule. A folder there that holds something can hold work, so the folder audit judges it, with a git check first (2026-10-27; until then the sweep took any idle folder, and on 2026-10-26 1,103 month-old ones went by hand, an rm the user had to approve). A folder a system tool owns stays (`SYSTEM_TEMP_NAMES`: `claude`, `.X11-unix` and the other X folders; `SYSTEM_TEMP_PREFIXES`: `systemd-private-`, `tmux-`, `nix-`, `ssh-`, `claude-`, `com.apple.`, `powerlog`), except an empty `nix-` one (`EMPTY_PREFIXES`: nix-shell and nix develop leave theirs, 1,321 in natedev /tmp on 2026-10-27), as do another root and a folder that holds one. The sweep does not judge or log other entries in a temp folder. An entry is one top-level file, folder or link under a root. If an entry is idle for 4 hours (`IDLE_SECONDS`) and passes the other checks, the sweep lists it for vetted manual removal. The sweep checks for a working directory, an open file, or a mapped file in the entry. It scans `/proc` once per run. Where `/proc` is absent, it runs `lsof -n -P -w -F pfn` once. A change is the newer of mtime and ctime, over everything inside the entry, except a folder's ctime in a temp folder or a session or run temp root (systemd-tmpfiles-clean moves it daily). The entry's own times count only for a file, a link or an empty folder. The roots stay. A staff row's `OpenRun` pointer keeps its run folder under `unit/` or `delegate/`. A staff worker also keeps the run when its pane state does not prove that it ended. A worktree in `progress_history_state.json` keeps the run when it belongs to a live or paused session. The shutdown mover records paused sessions. These runs and their temp entries stay when the director process stops. A running director recorded in `director` or the opening `run_started` history event also keeps the run. A kept run also keeps any folder that contains a `detached_runs/*.json` record's `cwd`, or is that working folder, only while that record has status `running`. Finished records do not keep worker folders. Only these records name worker folders; pending files are not read. An empty detached run file is not a record. Each current staff worker whose pane state does not prove it ended keeps its `/tmp/claude/session/<session_id>` parent; old entries inside that parent still take the 4-hour rule. An unreadable non-empty detached run record keeps scratch entries and top-level `/tmp/claude` entries and prints its path. It does not keep old temp entries in session roots. The sweep and manual cleanup check every folder level of idle entries for Git worktrees. The check does not follow links. Uncommitted changes, untracked files, a stash or commits absent from remote and local clone-source refs keep the entry. Git checks use `GIT_OPTIONAL_LOCKS=0`, a 10-second timeout per command, and never fetch. A failed check keeps the entry. The folder audit uses the same git check. The new reasons `a live worker uses it` and `it holds unsaved git work` include kept paths in the log. Unreadable staff, pane, session, shutdown, or ownership records keep the affected runs. The sweep keeps a running session's folder and checks entries of at least `tmp_sweep.session_entry_min_mib` MiB inside its scratchpad and tasks folders. The default is 1,024 MiB. The sweep also keeps entries when it cannot read their session record or the entries themselves. It keeps all entries when neither `/proc` nor `lsof` can show process use. The sweep does not follow links. `modules/linux/pushover-and-tmp.nix` in nixos excludes `/tmp/claude` and `/tmp/claude-*` from systemd-tmpfiles' age cleanup with `x` rules. Its `q /tmp 10d` rule deletes each file in /tmp older than 10 days, and then each empty folder. On 2026-10-26 that rule had removed an idle unit's run folder and its run marker, one file at a time. The sweep checks whole session scratch folders after `tmp_sweep.task_idle_seconds` without a change.
-  A live session, any staff row with that current session, worker use or process use keeps the folder.
-  A top-level `KEEP`, unsaved Git work or a separate bare repository also keeps it.
+  A live session, any staff row with that id or that current session, worker use or process use keeps the folder.
+  A folder that holds a file gets no row of the kind `scratch` (List 748).
   A path into the folder in an issue, a note or a List record also keeps it: see [build-folders.md](build-folders.md).
   The sweep checks again under the locks and records each removal as `ended session scratch`.
   It only lists idle entries in a live scratchpad. Their rows name the session and show tier B or clone for entries with Git.
@@ -2757,7 +2760,8 @@ Agents made loose repo copies, repros and test trees in /tmp and ~/rust, and not
 Sessions run for weeks, so a session end is no cleanup point (user, 2026-10-26/27).
 Each scratch folder belongs to a task. The task's end keeps its folders for manual removal.
 `scratch.py new [--task <task> | --until <when>] [--name <word>]` makes a folder and prints its path.
-`scratch.py new --worker [--name <word>]` makes a folder under `TMPDIR` for the caller's worker task.
+`scratch.py new --worker [--name <word>]` makes a folder for the caller's worker task in the temporary folder of the caller's session (`unit/tmp`).
+It uses `TMPDIR` when `TMPDIR` is in that session folder or when the caller has no session folder.
 The DONE completion hook ends that task before pane closure. Other workers' folders remain.
 `scratch.py list` shows each folder's task and last change.
 The other commands are `adopt`, `hold`, `release`, `renew` and `end`.
@@ -3664,8 +3668,11 @@ Emoji use their own colors.
 The `.machine` rules in `memory_live.html` are the one machine color map. `config/memory_feed.conf` sets the colors for `natedev`, `mac`, and `aws`.
 `mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `claude-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
 Every match in the map ignores case, so `AWS` uses the color for `aws`.
-The queued heading has space for its text and count. If the Free bar would cover them, it sits below them in the same header.
-The bar keeps the chart scale. The table moves right when there is room for more heading text.
+The Running title and the Waiting title have the same lighter band. The Waiting band goes across the chart and the table (List 1165).
+With one line, the band is 44 px high. The Waiting title, the Free bar, its amount and the column names share one center line.
+When the Free bar or its amount would be less than 6 px from the full title, both go to a second line below the title.
+The band is then 60 px high. The two lines together are centered in the band, and the column names are on its center line.
+The Free bar keeps the chart scale. The table moves right when there is room for more heading text.
 When space is limited, the heading text ends in an ellipsis. The count stays visible and the tooltip shows the full heading.
 A `Step` cell with a recorded command has the tooltip key `call:<row key>` (List 1093).
 The feed sends the command in parts as `command`: `program`, `verb`, `packages`, `options` and `lists`.
@@ -3713,9 +3720,10 @@ A pane still too narrow for the chart and the table scrolls the Running and Queu
 The card never scrolls down, and its axis labels fit their 16 px row.
 The fit measures and places the table half the cap line plus a gap after the cap.
 The gap starts at 12 px and can decrease to 4 px before the card needs to scroll.
-The label column is as wide as the widest row title or small line, running or waiting, with the reorder handle space of its row.
-When the queue shows reorder handles, every waiting row keeps the handle space, so the title of a fixed row lines up with the others.
-A row title never wraps. In a pane too narrow for it, the title ends in an ellipsis, and the row hover gives the full text.
+The label column is as wide as the widest row title or showrunner line, running or waiting, so each memory bar starts right after the unit names.
+The `Free <amount>` label sets its smallest width. A waiting note never sets its width: the note uses the free space on its row.
+The reorder handle of a waiting row is beside its place number in the table. The Running and Waiting titles share one left edge.
+A row title never wraps. In a pane too narrow for it, the title ends in an ellipsis, and the row hover gives more of the text. A title that is too long for the hover text ends in an ellipsis there too.
 A small line under a title shows the showrunner, the repository, or a waiting note. The line stays on one line and ends in an ellipsis when space is short.
 The layout starts with compact gaps and a label width of up to 9 rem.
 It evaluates normal gaps and a label width of up to 12 rem.
@@ -3723,7 +3731,10 @@ Each larger layout must fit the minimum chart width and preserve the Step width.
 The Machine column reserves one icon per machine family and space for the last badge.
 This fits a gate wait with natedev, mac-linux, and hana-gpu.
 The chart, the top bar and the axis start one even gap after the label column.
-The Waiting title row shows the free room as a bar and a `Free <amount>` label at the bar end (List 1092). There is no separate room row.
+The Waiting title row shows the free room as a bar with `Free <amount>` in its center (List 1092, List 1165). There is no separate room row.
+When the bar is narrower than the label plus 12 px, the label is 6 px left of the bar. When the track has no space at the left, the label is right of the bar. When the cap leaves no space there, the label starts before the track, below the title.
+The label follows the drawn bar in each frame of a cap change. A second line stays until the cap change ends.
+The tooltip of a gate job shows no text about its work. Its `Changes` line shows the branch that it changes. A job that only tests has no `Changes` line (List 557).
 `memory_page_proof.mjs` fails when the table leaves the chart's side, a Stage or Step cell is cut, or the label column is wider than its labels.
 It also fails when a `Machine` icon has no machine color, or the `mac-linux` icon does not show the `mac` color.
 It checks the queued rows at 1440 px, at 900 px, and in a tight pane at 800 px.
@@ -3748,7 +3759,7 @@ At 1440 px and at 900 px, dark, it fails when one of these is false:
 3. A showrunner's own run starts with the showrunner in the showrunner color, and has no small line.
 4. Each row title has one line, and each small line under it has one line. At 1440 px no title ends in an ellipsis. No line of a Step ends in `-`.
 5. The table text and the machine icons are in line with the first line of the row title, within 2 px.
-6. Each movable waiting row has a reorder handle, and the handle does not cover the title. A fixed row has no handle. All waiting row titles start at the same left edge.
+6. Each movable waiting row has a reorder handle, and the handle does not cover the place number. A fixed row has no handle. All Running and Waiting row titles start at the same left edge.
 7. A running row shows one bright icon for its machine. A waiting row shows one dim icon for each machine that can take it. The hover names each machine.
 8. A Mac-only waiting step has no memory box, because the chart shows natedev memory.
 `test_memory_feed.PageTextTests.test_the_page_and_its_fixtures_use_only_configured_job_names` fails when `memory_live.html`, the page fixtures or the page tests show the retired job name "merge gate". Job names come from `config/build_steps.conf`.
@@ -4253,7 +4264,18 @@ If a timer has no description, the page names that timer and shows the other job
 The existing report refresh publishes the timeline in `report.json`.
 It uses three systemctl calls for timer inventory, timer and service properties, and active path units.
 The feed streams invocation boundaries from the journal and keeps seven days of results.
-It reads seven days of journal records for each new service. It reads retained services from the previous refresh time.
+It reads seven days of journal records for each new service. It reads retained services from 60 seconds before the previous refresh time, but not from before the seven days.
+A record can become visible after a refresh that is later than its time. The 60 seconds include such a record. A second read of a record changes nothing.
+It reads seven days again for all services when a retained service changes to or from `Type=oneshot`, or when the previous refresh time is later than now or older than seven days.
+
+The feed saves this history in `.review-link-timer-history.json` in its output folder. A restart then reads only the journal records from 60 seconds before the saved time.
+
+- The feed writes the file after a refresh that read seven days for a service, and when it exits for new code. It does not write the file at the exit while a refresh is pending.
+- The file has mode 0600. The page server refuses each name that starts with `.review-link-`.
+- The first refresh after a start reads the file and then the journal records from 60 seconds before the saved time. An older file only makes this read longer.
+- The feed uses no part of a file that is damaged, has another version, has another history length or has a bad value. It then reads seven days for all services.
+- A failed write prints one line. `memory_feed.py --once` does not read or write the file.
+
 The read for retained services opens only the user's journal files that can hold a newer entry.
 `scripts/lib/journal_files.py` finds these files. The steve token read uses the same rules for the files of all owners. The rules are:
 

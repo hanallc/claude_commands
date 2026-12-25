@@ -12,11 +12,6 @@ from typing import final
 from unittest import mock
 
 from scripts.style import style_admin
-from scripts.style.style_reader_test_support import python_reader
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
 
 
 @final
@@ -33,7 +28,7 @@ class StyleAdminTests(unittest.TestCase):
                   mock.patch.object(style_admin, "RUST_STYLE_DIR", root / "rust"),
                   mock.patch.object(style_admin, "HISTORY_DIR", root / ".history"),
                   contextlib.redirect_stdout(io.StringIO())):
-                with mock.patch.object(style_admin, "update_history_for_rename", side_effect=InterruptedError("stop after move")):
+                with mock.patch.object(style_admin, "write_jsonl", side_effect=InterruptedError("stop after move")):
                     with self.assertRaises(InterruptedError):
                         style_admin.run_rename("old", "new")
                 style_admin.run_rename("old", "new")
@@ -53,7 +48,7 @@ class StyleAdminTests(unittest.TestCase):
                   mock.patch.object(style_admin, "RUST_STYLE_DIR", root / "rust"),
                   mock.patch.object(style_admin, "HISTORY_DIR", root / ".history"),
                   contextlib.redirect_stdout(io.StringIO())):
-                with mock.patch.object(style_admin, "update_history_for_delete", side_effect=InterruptedError("stop after unlink")):
+                with mock.patch.object(style_admin, "write_jsonl", side_effect=InterruptedError("stop after unlink")):
                     with self.assertRaises(InterruptedError):
                         style_admin.run_delete("old")
                 style_admin.run_delete("old")

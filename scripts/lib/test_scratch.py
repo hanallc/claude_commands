@@ -4079,6 +4079,16 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
                         peer_paths.append(path)
                         _ = (path / "peer.txt").write_text("peer output")
             kept = peer_paths[0]
+            session_folder.configured_root().mkdir()
+            in_session: list[Path] = []
+            with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": worker.current_session}):
+                folder = session_folder.caller_folder()
+                assert folder is not None
+                for temporary, expected in ((parent, session_folder.temp_folder(folder)), (folder / "run/tmp", folder / "run/tmp")):
+                    with self.subTest(temporary=temporary), mock.patch.dict(os.environ, {"TMPDIR": str(temporary)}):
+                        path = scratch.new_worker()
+                        self.assertEqual(path.parent, expected)
+                        in_session.append(path)
             # Task end uses the recorded paths after TMPDIR changes.
             task = scratch.worker_task(worker.id)
             output, report = io.StringIO(), io.StringIO()
@@ -4087,7 +4097,7 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
                 self.assertEqual(scratch.main(["end", "--task", task]), 0)
             self.assertEqual(output.getvalue(), "")
             self.assertCountEqual(report.getvalue().splitlines(), [
-                f"kept for a manual removal list: {path} (scratch, task {task} ended)" for path in made
+                f"kept for a manual removal list: {path} (scratch, task {task} ended)" for path in (*made, *in_session)
             ])
             self.assertCountEqual(parent.iterdir(), [kept, *made])
             holds = scratch.holds()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.herdr import foreground_test_support
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib.checkout_test_support import python_tool_source
 import io
 import builtins
@@ -42,7 +42,7 @@ from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, folder_publication, operation_deadline, peer_reach, session_folder, transcripts
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.socket_test_support import ShortUnixSocket, shared_socket_directory, short_socket_directory
+from scripts.lib.socket_test_support import ShortUnixSocket, shared_socket_directory, short_socket_directory, socket_address
 from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed
 from scripts.message import review_hold, send
 from scripts.message import repeat_guard
@@ -118,7 +118,48 @@ class RelayAccountTests(unittest.TestCase):
                     else:
                         self.assertEqual(result.stdout, "")
 
+    def private_system_root(self) -> Path:
+        """Give the relay sockets a private short root."""
+        root = Path(self.enterContext(shared_socket_directory()))
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment = config_environment(config)
+        _ = write_config_fixture(config / "build_folders.conf", f"roots.system={root}\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        return root
+
+    def test_the_relay_socket_address_stays_short_with_a_long_tmpdir(self) -> None:
+        live_root = Path(conf.read(conf.repository_root() / "config/build_folders.conf").text("roots.system")).expanduser()
+        root = self.private_system_root()
+        with tempfile.TemporaryDirectory() as temporary:
+            long_tmpdir = Path(temporary) / ("long-session-" * 8)
+            long_tmpdir.mkdir()
+            with (mock.patch.dict(os.environ, {"TMPDIR": str(long_tmpdir)}),
+                  send._relay_proxy_directory() as directory):  # pyright: ignore[reportPrivateUsage]
+                folder = Path(directory)
+                self.assertTrue(folder.is_dir())
+                _ = socket_address(live_root / folder.relative_to(root), send.RELAY_SOCKET_LEAF)
+                self.assertEqual(list(long_tmpdir.iterdir()), [])
+            self.assertEqual(list((root / send.RELAY_SOCKET_PARENT).iterdir()), [])
+
+    def test_the_relay_refuses_a_socket_parent_that_is_not_private(self) -> None:
+        root = self.private_system_root()
+        other = root / "other"
+        other.mkdir()
+        parent = root / send.RELAY_SOCKET_PARENT
+        parent.symlink_to(other)
+        with self.assertRaisesRegex(OSError, "must be a real folder of this user"):
+            with send._relay_proxy_directory():  # pyright: ignore[reportPrivateUsage]
+                self.fail("the relay used a link")
+        self.assertEqual(list(other.iterdir()), [])
+        parent.unlink()
+        parent.mkdir()
+        parent.chmod(0o777)
+        with self.assertRaisesRegex(OSError, "must be a real folder of this user"):
+            with send._relay_proxy_directory():  # pyright: ignore[reportPrivateUsage]
+                self.fail("the relay used a folder that others can write")
+
     def test_killing_the_sender_removes_the_private_relay_socket(self) -> None:
+        root = self.private_system_root()
         with short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
             path = str(Path(directory) / "recipient.sock")
             listener.bind(path)
@@ -130,7 +171,7 @@ import os, re, signal, sys
 from scripts.message import review_hold, send, send_later
 
 def killed(_command, prompt, _timeout, _environment, _cwd):
-    print(re.search(r'uds:(/tmp/claude-send-[^"]+/delivery.sock)', prompt)[1], flush=True)
+    print(re.search(r'uds:([^"]+/delivery.sock)', prompt)[1], flush=True)
     os.kill(os.getpid(), signal.SIGKILL)
 
 send.run = killed
@@ -144,13 +185,8 @@ send._bound_relay(message, 2, [], {}, attempt)
                                     cwd=Path(send.__file__).resolve().parents[2])
             self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
             proxy = Path(result.stdout.strip())
-            try:
-                self.assertFalse(proxy.parent.exists(), str(proxy))
-            finally:
-                if proxy.parent.name.startswith("claude-send-"):
-                    proxy.unlink(missing_ok=True)
-                    if proxy.parent.exists():
-                        proxy.parent.rmdir()
+            self.assertEqual(proxy.parent.parent, root / send.RELAY_SOCKET_PARENT)
+            self.assertFalse(proxy.parent.exists(), str(proxy))
 
     def test_recovered_session_without_a_socket_stays_queued(self) -> None:
         address = "uds:/fixture/missing.sock"
@@ -8118,6 +8154,41 @@ with open(sys.argv[1], "a") as log:
             self.assertIn(day, text)
             self.assertEqual(text.count("Read: "), int(day.startswith("Dec")))
             self.assertEqual(text.count("Sent: "), int(bool(expected)))
+
+    def test_received_shows_the_messages_of_cargo_courier(self) -> None:
+        session = str(uuid4())
+        source = self.root / ".claude/projects/private" / f"{session}.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+
+        def single(name: str, day: str, first: str, rest: str) -> str:
+            return (f'<cross-session-message from="uds:/run/courier/out" from-name="courier">\n{first}\n'
+                    f'Sender native id: codex:a-1\nSender: {name}\nReply to: staff:sffffffffff0\n'
+                    f'Sent: {day} 01:12 +07\n{rest}\n\n'
+                    'Delivery ID: 01920000-0000-7000-8000-000000000009\n</cross-session-message>')
+
+        group = ('<cross-session-message from-name="courier">\nGrouped messages: 2 from tester, reviewer\n\n'
+                 '1. tester\n   Sent: 2026-12-25 01:12 +07\n   Sender native id: session:b-2\n'
+                 '   Reply to: session:b-2 on laptop\n   From tester\n\n'
+                 '2. reviewer\n   Sent: 2026-12-25 01:12 +07\n   Sender native id: codex:c-3\n'
+                 '   Reply to: unavailable\n   From reviewer\n\n'
+                 'Delivery ID: 01920000-0000-7000-8000-000000000009\n</cross-session-message>')
+        old = ('<cross-session-message from-name="relay/x">\nOld\nSender native id: unavailable\nShown sender: simone\n'
+               'Sent: 01:12 +07\nBody of Old\n</cross-session-message>')
+        write_text_atomic(source, "".join(
+            json.dumps({"type": "user", "message": {"content": text}}) + "\n"
+            for text in (single("builder", "2026-12-24", "First", "One day"),
+                         single("builder", "2026-12-25", "First", "Another day"),
+                         single("writer", "2026-12-25", "", "After an empty line"), group, old)))
+        for name, expected in (("builder", ("Sent: 2026-12-24 01:12 +07\nOne day", "Sent: 2026-12-25 01:12 +07\nAnother day")),
+                               ("writer", ("After an empty line",)), ("tester", ("From tester",)),
+                               ("reviewer", ("From reviewer",)), ("simone", ("Body of Old",))):
+            with (self.subTest(name=name),
+                  mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(send.main(["received", name, "01:12"]), 0)
+                for text in expected:
+                    self.assertIn(text, output.getvalue())
+                self.assertEqual(output.getvalue().count("Sent: "), len(expected))
 
     def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
         member = self.staff_rows["recipient"]

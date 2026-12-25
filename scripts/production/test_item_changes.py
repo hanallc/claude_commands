@@ -6,30 +6,37 @@ import json
 import os
 import shutil
 import weakref
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+import zlib
+from collections.abc import Generator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import replace
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event, current_thread
 from typing import cast, override
+from unittest import mock
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from scripts.lib import conf, urgency
+from scripts.lib import conf, file_lock, urgency
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_move, change_review as review, change_routing, delivery_store, item_changes, next_item
 from scripts.production import list_exchange, list_records as records, list_settings, new_records, old_changes, record_store, the_list
-from scripts.production import staff, unrouted_alert
+from scripts.production import staff, unrouted_alert, update_registration
 from scripts.production.item_refs import Visible
 from scripts.production.staff_test_support import production_staff_record
 from scripts.production.test_change_review import run
 from scripts.production.test_change_move import ANSWER, ASK, KEY, MOMENT, QUESTION, REPLY, SLOT, row, table
-from scripts.review_links import change_page, image_store, review_actions, review_events, review_later
+from scripts.review_links import answer_sources, change_page, image_store, review_actions, review_events, review_later
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, OWNER, ListPageFixture
+
+
+type HeldChange = tuple[str, dict[str, str]] | item_changes.NoChangeHolder
 
 
 class ItemWrites(ListPageFixture):
@@ -100,6 +107,190 @@ class ItemWrites(ListPageFixture):
             self.assertEqual(third.entries[self.path.name][KEY]["Change"], "Words of another process.")
             store.path(other.id).unlink()
             self.assertEqual(item_changes.index().items.keys(), third.items.keys() - {other.id})
+
+    def held_change(self, key: str) -> HeldChange:
+        holder = item_changes.holder(key)
+        return holder if isinstance(holder, item_changes.NoChangeHolder) else (
+            holder.item.id, item_changes.cells(holder.item, key))
+
+    def named_changes(self, *keys: str) -> tuple[list[HeldChange], set[str]]:
+        """Give the changes that a page reads after a restart, and the items that it decodes. The full read must agree."""
+        self.clear_list_memory()
+        with patch.object(records, "read_item", wraps=records.read_item) as reads, item_changes.named(keys):
+            found = [self.held_change(key) for key in keys]
+            decoded = {cast(str, call.args[1]) for call in reads.call_args_list}
+            rows = item_changes.selected_rows(self.path, [key if item_changes.native(key) else key.partition("/")[2] for key in keys])
+        self.assertEqual(found, [self.held_change(key) for key in keys])
+        self.assertEqual(rows, [row for row in item_changes.rows(self.path) if item_changes.row_key(self.path, row["#"]) in keys])
+        return found, decoded
+
+    def other_change(self, key: str) -> str:
+        """Add an item that holds one more change."""
+        other = self.add("Check the other switch")
+        _ = item_changes.save(self.path, other.id, "Other switch.", {
+            "check": delivery_store.ENTRY_CHECK, "producer": OWNER.id, "merge": "", "listing": self.path.name,
+            "live": "2026-11-14", "image": "", "production": "Studio", "from_record": False, "urgency": "", "request": ""},
+            False, key=key)
+        return other.id
+
+    def test_a_named_read_decodes_only_the_holders(self) -> None:
+        native, other = self.native(), self.other_change("sdlc/C7")
+        _ = self.add("Check no switch")
+        for keys, holders in (((KEY, native), {self.identity}), ((KEY, "sdlc/C7"), {self.identity, other}),
+                              ((KEY, "sdlc/C9"), {self.identity}), (("sdlc/C9",), set[str]())):
+            with self.subTest(keys=keys):
+                found, decoded = self.named_changes(*keys)
+                self.assertEqual(decoded, holders)
+                self.assertEqual(found.count(item_changes.NoChangeHolder.ABSENT), keys.count("sdlc/C9"))
+        self.clear_list_memory()
+        with item_changes.named((KEY,)):
+            self.assertEqual(self.held_change("sdlc/C7"), (other, item_changes.cells(records.load(MORTY.id, other), "sdlc/C7")),
+                             "A key without a name in the request is on another item.")
+
+    def test_a_named_read_after_a_restart_shows_each_change_of_the_list(self) -> None:
+        other = self.other_change("sdlc/C7")
+        store = records.item_store(MORTY.id)
+        path = store.path(self.identity)
+        before = item_changes.cells(self.saved(), KEY)
+
+        def edit() -> None:
+            _ = path.write_text(path.read_text().replace(before["Change"], "Words of another process."))
+
+        def move() -> None:
+            review.save_item_link(self.path, "C1", other, self.root)
+
+        def remove() -> None:
+            store.path(other).unlink()
+
+        def add() -> None:
+            self.assertEqual(self.other_change("sdlc/C8"), added)
+
+        words = "Words of another process."
+        added = f"L{records.load(MORTY.id, other).number + 1}"
+        for write, keys, expected in ((edit, (KEY,), [(self.identity, words)]), (move, (KEY,), [(other, words)]),
+                                      (remove, (KEY, "sdlc/C7"), []), (add, ("sdlc/C8",), [(added, "Other switch.")])):
+            with self.subTest(write=write.__name__):
+                _ = the_list.after_links(MORTY.id)
+                the_list.save_link_rows()
+                write()
+                found, decoded = self.named_changes(*keys)
+                shown = [(change[0], change[1]["Change"]) for change in found if not isinstance(change, item_changes.NoChangeHolder)]
+                self.assertEqual(shown, expected)
+                self.assertEqual(decoded, {identity for identity, _ in expected})
+
+    def test_a_named_read_without_good_saved_rows_gives_the_full_read(self) -> None:
+        _ = self.other_change("sdlc/C7")
+        _ = the_list.after_links(MORTY.id)
+        the_list.save_link_rows()
+        saved = self.root / "state/counts/list-links.json"
+        complete = saved.read_text()
+        expected, _ = self.named_changes(KEY, "sdlc/C7", "sdlc/C9")
+        for damage, content in (("empty", ""), ("cut", complete[:len(complete) // 2]),
+                                ("wrong keys", complete.replace(KEY, "sdlc/C9")), ("missing", None)):
+            with self.subTest(damage=damage):
+                if content is None:
+                    saved.unlink()
+                else:
+                    _ = saved.write_text(content)
+                self.assertEqual(self.named_changes(KEY, "sdlc/C7", "sdlc/C9")[0], expected)
+
+    def test_a_named_read_gives_the_error_of_the_full_read(self) -> None:
+        other = self.add("Check the other switch")
+        path = records.item_store(MORTY.id).path(other.id)
+        copy = records.item_store(OWNER.id).path(other.id)
+
+        def damage() -> None:
+            _ = path.write_text("---\nbad\n")
+
+        def duplicate() -> None:
+            copy.parent.mkdir(parents=True)
+            _ = shutil.copyfile(path, copy)
+
+        root = record_store.list_root()
+
+        def make_root_unreadable() -> None:
+            _ = root.rename(root.with_name("other-state"))
+            _ = root.write_text("A file is not a folder.")
+
+        def remove_the_link_target() -> None:
+            root.unlink()
+            root.symlink_to(root.with_name("missing"))
+
+        errors = records.ListError, records.IncompleteListScan
+        for write, words in ((duplicate, "exists in two List folders"), (damage, other.id),
+                             (make_root_unreadable, "Not a directory"), (remove_the_link_target, "No such file")):
+            with self.subTest(write=write.__name__):
+                write()
+                self.clear_list_memory()
+                with redirect_stderr(StringIO()) as full_lines, self.assertRaisesRegex(errors, words) as full:
+                    _ = item_changes.index()
+                self.clear_list_memory()
+                with (redirect_stderr(StringIO()) as named_lines, item_changes.named((KEY,)),
+                      self.assertRaisesRegex(errors, words) as named):
+                    _ = item_changes.holder(KEY)
+                self.assertEqual(str(named.exception), str(full.exception))
+                self.assertEqual(named_lines.getvalue(), full_lines.getvalue())
+
+    def test_a_named_read_shows_a_write_after_its_row_check(self) -> None:
+        other = self.add("Check the other switch").id
+        next_folder = self.other_change("sdlc/C9")
+        waiting = records.item_store(MORTY.id).path(next_folder).rename(self.root / "waiting.md")
+
+        def move() -> str:
+            review.save_item_link(self.path, "C1", other, self.root)
+            return other
+
+        def add() -> str:
+            return self.other_change("sdlc/C8")
+
+        def add_in_a_new_folder() -> str:
+            path = records.item_store(OWNER.id).path(next_folder)
+            path.parent.mkdir(parents=True)
+            _ = waiting.rename(path)
+            return next_folder
+
+        for write, key in ((move, KEY), (add, "sdlc/C8"), (add_in_a_new_folder, "sdlc/C9")):
+            with self.subTest(write=write.__name__):
+                writes, holders = [write], list[str]()
+
+                def write_first(**_: object) -> object:
+                    if writes:
+                        holders.append(Context().run(writes.pop()))
+                    return cast(object, mock.DEFAULT)
+
+                self.clear_list_memory()
+                with (patch.object(records, "scan_list_records", wraps=records.scan_list_records, side_effect=write_first),
+                      item_changes.named((KEY, key))):
+                    found = self.held_change(key)
+                self.assertEqual(found, self.held_change(key))
+                self.assertEqual([] if isinstance(found, item_changes.NoChangeHolder) else [found[0]], holders)
+
+    def test_a_named_read_finds_a_change_of_an_older_projection(self) -> None:
+        """The older version of a projection has no change keys. A named read must not show its change as absent."""
+        self.assertFalse(the_list.refresh_list_projections().unindexed)
+        expected = self.held_change(KEY)
+        self.assertIsInstance(expected, tuple)
+        version = the_list._LIST_PROJECTION_VERSION  # pyright: ignore[reportPrivateUsage]
+        entry = the_list._projection_path(records.folder(MORTY.id), self.identity)  # pyright: ignore[reportPrivateUsage]
+        current = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+        shown = {name: value for name, value in cast(dict[str, str], current["studio_fields"]).items() if name != "record_details"}
+        older = zlib.compress(json.dumps({**current, "version": version - 1, "studio_fields": shown}).encode())
+
+        def leave() -> None:
+            """A page can read the List before the refresh."""
+
+        def refresh() -> None:
+            self.assertFalse(the_list.refresh_list_projections().unindexed)
+            saved = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+            self.assertEqual(saved["version"], version)
+
+        for prepare in (leave, refresh):
+            with self.subTest(prepare=prepare.__name__):
+                _ = entry.write_bytes(older)
+                self.clear_list_memory()
+                (self.root / "state/counts/list-links.json").unlink(missing_ok=True)
+                prepare()
+                self.assertEqual(self.named_changes(KEY)[0], [expected])
 
     def words(self) -> str:
         return item_changes.index().entries[self.path.name][KEY]["Change"]
@@ -928,6 +1119,111 @@ class ItemWrites(ListPageFixture):
                 assert isinstance(result, review.VerdictSaved)
                 self.assertIn(f"already has this verdict ({day})", result.lines[0])
                 self.assertEqual(self.saved(), before)
+
+    def answered_staff_question(self) -> tuple[records.ListItem, str]:
+        """File a staff question with a linked Change. Its answer is not on the List yet, so the close saves the item last."""
+        def write(log: str) -> update_registration.QuestionRecord:
+            record = update_registration.QuestionRecord(record_store.default_question_folder(MORTY.id) / "which-switch.md",
+                MORTY.id, OWNER.id, update_registration.OutstandingItem(
+                    since=MOMENT.strftime("%Y-%m-%dT%H:%M"), text="Choose a switch", asked_by=OWNER.id,
+                    question="Which switch?", review_log=log), "open")
+            update_registration.write_question_record(record)
+            return record
+
+        record = write("")
+        answer_sources.file_saved_question(record, staff.snapshot(), required=True)
+        route = the_list.exchange_reservation(update_registration.staff_question_source_key(record))
+        assert isinstance(route, the_list.ExchangeDestination)
+        self.assertEqual(route.destination.keeper, MORTY.id)
+        self.identity = f"L{route.destination.number}"
+        native = self.native()
+        _ = write(review_events.encode((review_events.ReviewLog(MOMENT, "nate", "answer: The blue switch."),)))
+        return self.saved(), native
+
+    def close_staff_question(self) -> records.ListItem:
+        with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
+              patch.object(review, "end_row_scratch", return_value=[])):
+            return the_list.close(MORTY.id, self.identity, "The blue switch.", source=OWNER.name,
+                                  assigned_to=the_list.ListCloseCaller(OWNER, False))
+
+    def test_a_staff_question_close_and_an_added_change_both_end(self) -> None:
+        _, native = self.answered_staff_question()
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"light")
+        change = Visible("New light", "Press it", "A green light.", image=image_store.register_change(shot))
+        image_lock = self.root.resolve() / "reviews/.change-image-references.lock"
+        adding = Event()
+        closer = current_thread()
+        image_references, record_verdicts = review.image_reference_lock, review.record_close_verdicts
+        added: list[Future[list[str]]] = []
+
+        @contextmanager
+        def images() -> Generator[None]:
+            if current_thread() is closer:
+                with image_references():
+                    yield
+                return
+            if file_lock.probe_existing_exclusive(image_lock) is file_lock.LockAvailability.HELD:
+                adding.set()
+            with image_references():
+                adding.set()
+                yield
+
+        def add() -> list[str]:
+            return review.append_rows(self.path, [change], MOMENT.date(), "", self.root, producers=[MORTY.id],
+                                      record=staff.snapshot(), bind_items=True)
+
+        def record_after_the_add_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
+            # The close holds the destination lock here.
+            added.append(worker.submit(add))
+            added[0].add_done_callback(lambda _: adding.set())
+            self.assertTrue(adding.wait(TEST_HANG_GUARD_SECS))
+            record_verdicts(keeper, identity, reviews)
+
+        # The limit ends the wait for the image lock when the new Change holds it and waits for the destination lock.
+        with (patch.object(review, "image_reference_lock", images),
+              patch.object(review, "record_close_verdicts", record_after_the_add_waits),
+              ThreadPoolExecutor(1) as worker, file_lock.wait_limit(2)):
+            closed = self.close_staff_question()
+            line, = added[0].result(TEST_HANG_GUARD_SECS)
+        self.assertIs(closed.state, records.ItemState.CLOSED)
+        self.assertIn("New light", line)
+        self.assertEqual(item_changes.cells(self.saved(), native).get("Verdict"), "works")
+
+    def test_a_change_linked_before_the_locks_of_a_staff_question_close_keeps_the_lock_order(self) -> None:
+        linked, native = self.answered_staff_question()
+        before = replace(linked, reviews=(), record_details={})
+        load, owner_lock = records.load, update_registration.filed_staff_question_lock
+        root = self.root.resolve() / "reviews"
+        held: list[file_lock.LockAvailability] = []
+
+        def load_before_the_link(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> records.ListItem:
+            return load(keeper, identity, sources=sources) if held or identity != linked.id else before
+
+        @contextmanager
+        def lock_owner(owner: staff.StaffId, filename: str) -> Generator[None]:
+            held.extend(file_lock.probe_existing_exclusive(root / name)
+                        for name in (".review-link-delivery.lock", ".change-image-references.lock"))
+            with owner_lock(owner, filename):
+                yield
+
+        with (patch.object(records, "load", load_before_the_link),
+              patch.object(update_registration, "filed_staff_question_lock", lock_owner)):
+            closed = self.close_staff_question()
+        self.assertEqual(held, [file_lock.LockAvailability.HELD] * 2)
+        self.assertIs(closed.state, records.ItemState.CLOSED)
+        self.assertEqual(item_changes.cells(self.saved(), native).get("Verdict"), "works")
+
+    def test_answer_read_takes_the_image_lock_without_a_lists_folder(self) -> None:
+        root = self.root.resolve() / "reviews"
+        locks = (root / ".review-link-delivery.lock", root / ".change-image-references.lock")
+        for folder in (self.path.parent, self.root / "missing"):
+            with self.subTest(folder=folder.name), patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(folder)}):
+                with review.linked_answer_read_lock(root):
+                    self.assertEqual([file_lock.probe_existing_exclusive(lock) for lock in locks],
+                                     [file_lock.LockAvailability.HELD] * 2)
+                self.assertEqual([file_lock.probe_existing_exclusive(lock) for lock in locks],
+                                 [file_lock.LockAvailability.AVAILABLE] * 2)
 
     def test_close_hidden(self) -> None:
         native = self.native()
