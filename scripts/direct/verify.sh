@@ -5044,8 +5044,11 @@ placement_once() {
     fi
     if [[ -n "${BUILDLOG_FIRST_STEP_ASSIGNMENT:-}" ]]; then
         PLACEMENT_ASSIGNMENT_FILE="$BUILDLOG_FIRST_STEP_ASSIGNMENT"
-        IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST STEP_ASSIGNED_SLOT \
-            PLACEMENT_EPISODE PLACEMENT_ATTEMPT <<< "$BUILDLOG_FIRST_STEP_ROUTE"
+        local older_attempt
+        IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST \
+            PLACEMENT_EPISODE PLACEMENT_ATTEMPT older_attempt <<< "$BUILDLOG_FIRST_STEP_ROUTE"
+        # An older copies.py sends one more field before the episode.
+        [[ -z "$older_attempt" ]] || PLACEMENT_EPISODE=$PLACEMENT_ATTEMPT PLACEMENT_ATTEMPT=$older_attempt
         PLACEMENT_OWNER_PID="${parent_run%%:*}"
         PLACEMENT_ADOPTED_ASSIGNMENT=1
         PLACEMENT_SINCE="$BUILDLOG_FIRST_STEP_SINCE"

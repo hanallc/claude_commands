@@ -82,6 +82,7 @@ from tempfile import TemporaryDirectory
 from typing import Literal, NamedTuple, TextIO, TypedDict, cast, overload
 from uuid import UUID, uuid4
 
+from scripts.berth.holders import default_order_notice, default_orders
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
 from scripts.lib.patch_text import patch_paths as patch_paths
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, write_bytes_atomic, write_text_atomic
@@ -200,10 +201,23 @@ class _UnownedAcquisition(Enum):
 
 
 class CheckAnswer(NamedTuple):
+    """The answer of cargo-berth, with the reservations that got an order now without a request.
+
+    For `answered`, the default answer recorded that the first ready checkpoint merges first.
+    For `after`, the claim recorded that this work merges after the reservation.
+    """
+
     status: str
     message: str
     acquisition: Acquisition | None
     session_mapping: str = ""
+    answered: tuple[str, ...] = ()
+    after: tuple[str, ...] = ()
+
+    def with_orders(self, other: CheckAnswer) -> CheckAnswer:
+        """Add the orders of another check of the same work, because cargo-berth names each one time."""
+        return self._replace(answered=tuple(dict.fromkeys((*other.answered, *self.answered))),
+                             after=tuple(dict.fromkeys((*other.after, *self.after))))
 
 
 class KnownPhaseWorktree(NamedTuple):
@@ -281,11 +295,13 @@ def parse_answer(stdout: str) -> CheckAnswer:
     acquired = _object(data.get("acquisition"))
     fields = (_string(acquired.get(name)) for name in Acquisition._fields)
     acquisition = Acquisition(*fields)
+    answered = data.get("answered")
     return CheckAnswer(
         _string(envelope.get("status")) or "malformed",
         _string(envelope.get("message")),
         acquisition if all(acquisition) else None,
         _string(_object(acquired.get("session_mapping_publication")).get("status")),
+        tuple(str(holder) for holder in cast(list[object], answered)) if isinstance(answered, list) else (),
     )
 
 
@@ -517,7 +533,9 @@ def check(root: Path, scopes: list[str], session_id: str) -> CheckAnswer:
                 message=f"{following.message} (reservation {held} stays with the paths of the earlier checks)")
         # The first acquisition says how the session holds the reservation. A later check only adds paths to it.
         if following.status != CLEAR or not held:
-            answer = following
+            answer = following.with_orders(answer)
+        else:
+            answer = answer.with_orders(following)
     return answer
 
 
@@ -634,6 +652,7 @@ def check_phase_edit(root: Path, scopes: list[str], session_id: str,
         if current != root.resolve():
             raise StateRefused(f"Phase {phase.phase} now uses {current}. Retry the edit in that checkout.")
         state = read_state(phase.directory)
+        claimed = None
         if state.get("kind") == AWAITING_FIRST_TOUCH:
             key = _require_work_name(run_directory(phase.directory), session_id, phase.phase)
             if os.environ.get(BOUND_PHASE_ENVIRONMENT) != "1" and key != os.environ.get(SESSION_ENVIRONMENT):
@@ -643,6 +662,8 @@ def check_phase_edit(root: Path, scopes: list[str], session_id: str,
                 if claimed.status != CLEAR:
                     return claimed
         answer = phase_check(root, scopes, session_id, phase, exact=exact)
+        if claimed is not None:
+            answer = answer.with_orders(claimed)
         if answer.status == CLEAR:
             try:
                 _ = _record_own_acquisition_locked(answer, root, phases, session_id, phase)
@@ -3381,6 +3402,14 @@ def _worktree_work_name(phase: OpenPhase) -> str:
     return named[0] if len(named) == 1 else ""
 
 
+def _print_default_order(root: Path, scopes: list[str], answer: CheckAnswer) -> None:
+    """Tell the unit director of each order that this check or claim recorded without a request."""
+    if orders := default_orders(root, scopes, answered=answer.answered, after=answer.after):
+        print("phase reservation: " + default_order_notice(
+            orders, "Continue your work. Decide the order if this is wrong. "
+            + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder."))
+
+
 def _record_active_command(args: argparse.Namespace) -> int:
     session_dir = Path(cast(str, args.session_dir))
     directory = phase_directory(session_dir, cast(str, args.phase))
@@ -3442,6 +3471,7 @@ def _record_active_from_changes_locked(session_dir: Path, directory: Path, reque
         answer = phase_check(root, scopes, session_id, phase)
     else:
         answer = check(root, scopes, _require_work_name(session_dir, session_id, phase.phase))
+    _print_default_order(root, scopes, answer)
     if answer.status != CLEAR or answer.acquisition is None:
         print(f"phase reservation: cargo-berth check answered {answer.status}: {answer.message}", file=sys.stderr)
         return 1
@@ -3746,6 +3776,7 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
                 may_order: bool = True) -> CheckAnswer:
     """Claim the scopes. When other holders overlap, record this work after each holder that `order` does not name.
 
+    `after` of the answer names the holders that `order` does not name.
     Without `may_order`, an overlap records no claim and no order, and the answer is ORDER_NEEDED with the holders.
     """
     root = phase.worktree.root
@@ -3793,7 +3824,7 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
     if order and answer.status in FAILS_OPEN:
         return answer
     if answer.acquisition is not None:
-        return answer
+        return answer._replace(after=tuple(holder for holder in holders if holder not in requested))
     recovery = _claim_retry_recovery(root, key, retry, answer.status, refused, _string(data.get("reservation_id")))
     message = "" if recovery and answer.status == "contradicts_live_ordering" else answer.message.rstrip().rstrip(".")
     detail = f" {message}." if message else ""
@@ -3935,7 +3966,7 @@ def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, 
         write_text_atomic(phase.directory / FILES_FILE, "\n".join(files) + "\n")
         answer = _claim_work(phase, scopes, session_id, owner=owner, may_order=may_order)
         if answer.status == CLEAR:
-            answer = phase_check(root, scopes, session_id, phase, exact=True)
+            answer = phase_check(root, scopes, session_id, phase, exact=True).with_orders(answer)
         if answer.status == CLEAR:
             _ = _record_own_acquisition_locked(answer, root, [phase], session_id, phase)
         elif earlier:
@@ -4078,6 +4109,7 @@ def _claim_files_locked(session_dir: Path, directory: Path, root: Path, order: C
         return _skip_claim(order, "no repository or no files to claim; still awaiting first touch")
     session_id = staff.caller_identity()
     answer = _claim_work(phase, scopes, session_id, order=order)
+    _print_default_order(root, scopes, answer)
     if answer.status in FAILS_OPEN:
         return _skip_claim(order, f"cargo-berth claim answered {answer.status}; still awaiting first touch")
     if answer.status != CLEAR:

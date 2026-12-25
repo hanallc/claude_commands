@@ -25,6 +25,8 @@ from typing import Literal, NamedTuple, TextIO, cast
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, existing_writer_lock, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib import conf, git_files
+from scripts.lib.file_stamps import FileStamp as FileStamp, MISSING_STAMP as MISSING_STAMP
+from scripts.lib.file_stamps import file_stamp as file_stamp, read_stamp, stat_stamp as stat_stamp
 from scripts.lib.showrunner_state import record_scope, state_root as state_root
 from scripts.agents.remote import local_machine
 from scripts.production import issues, staff
@@ -232,10 +234,6 @@ def issues_folder(doc: Path, *, lines: list[str] | None = None) -> Path | None:
     return root / folder if in_record_scope(root / folder) else None
 
 
-FileStamp = tuple[int, int, int, int, int, int]
-MISSING_STAMP: FileStamp = (0, 0, 0, 0, 0, 0)
-
-
 def newest_revision[T](build: Callable[[Path, FileStamp], T]) -> Callable[[Path, FileStamp], T]:
     """Keep one result for each path: the result for its last revision read.
 
@@ -266,21 +264,6 @@ def read_again_after_change[T](read: Callable[[], T]) -> T:
         return read()
     except ReviewSourceRevisionChanged:
         return read()
-
-
-def file_stamp(path: Path) -> FileStamp:
-    """Stamp a file without its access time."""
-    try:
-        status = path.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        return MISSING_STAMP
-    return stat_stamp(status)
-
-
-def stat_stamp(status: os.stat_result) -> FileStamp:
-    """Give the same revision for a path and its open file."""
-    return (status.st_mode, status.st_dev, status.st_ino, status.st_size,
-            status.st_mtime_ns, status.st_ctime_ns)
 
 
 class ReviewSourceIndex(StrEnum):
@@ -1207,10 +1190,11 @@ def _decoded_saved_header(value: object) -> _SavedHeader | None:
     if not isinstance(value, list) or len(parts := cast(list[object], value)) != 4:
         return None
     stamp, whole_file, closing, fields = parts
-    if not isinstance(stamp, list) or not isinstance(whole_file, bool) or not isinstance(closing, bool):
+    if not isinstance(whole_file, bool) or not isinstance(closing, bool) or not isinstance(fields, dict):
         return None
-    numbers = [number for number in cast(list[object], stamp) if isinstance(number, int)]
-    if len(numbers) != 6 or len(numbers) != len(cast(list[object], stamp)) or not isinstance(fields, dict):
+    try:
+        revision = read_stamp(stamp)
+    except ValueError:
         return None
     decoded: dict[str, list[str]] = {}
     for key, values in cast(dict[str, object], fields).items():
@@ -1220,8 +1204,7 @@ def _decoded_saved_header(value: object) -> _SavedHeader | None:
         if len(texts) != len(cast(list[object], values)):
             return None
         decoded[key] = texts
-    return _SavedHeader((numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5]),
-                        whole_file, closing, decoded)
+    return _SavedHeader(revision, whole_file, closing, decoded)
 
 
 def _load_headers() -> dict[str, _SavedHeader]:

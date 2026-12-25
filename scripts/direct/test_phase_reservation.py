@@ -421,6 +421,83 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn(f"{last} is held (reservation new stays with the paths of the earlier checks)", errors)
 
+    def test_several_checks_keep_the_default_answers_of_each(self) -> None:
+        held = phase_reservation.Acquisition("r1", "c1", "head")
+        first = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", held, answered=("h1", "h2"))
+        for status in (phase_reservation.CLEAR, "blocked_by_overlap"):
+            later = phase_reservation.CheckAnswer(status, "", held, answered=("h2", "h3"))
+            with (self.subTest(status=status),
+                  mock.patch.object(phase_reservation, "_check_parts", return_value=[["a"], ["b"]]),
+                  mock.patch.object(phase_reservation, "_check_berth", side_effect=[first, later])):
+                answer = phase_reservation.check(self.first, ["a", "b"], "")
+                self.assertEqual((answer.status, sorted(answer.answered)), (status, ["h1", "h2", "h3"]))
+
+    def test_the_check_after_a_claim_keeps_its_default_answers(self) -> None:
+        phase = next(each for each in self.phases({"1": self.first}) if each.phase == "1")
+        _ = phase_reservation.enroll(phase.directory, phase.phase, "board_ready")
+        held = phase_reservation.Acquisition("r1", "c1", phase_reservation.commit_id(self.first, "HEAD"))
+        claimed = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", held, answered=("h1",), after=("h2",))
+        checked = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", held)
+        with (mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=True),
+              mock.patch.object(phase_reservation, "_claim_work", return_value=claimed),
+              mock.patch.object(phase_reservation, "phase_check", return_value=checked)):
+            answer = phase_reservation.check_phase_edit(self.first, ["a"], "director", phase, [phase])
+            self.assertEqual((answer.answered, answer.after), (("h1",), ("h2",)))
+            answer = phase_reservation.check_adhoc_edit(self.session, self.second, ["a"], "director")
+            self.assertEqual((answer.answered, answer.after), (("h1",), ("h2",)))
+
+    def test_claim_names_the_order_that_the_director_did_not_ask_for(self) -> None:
+        from scripts.lib import berth_board
+
+        first, second = "01a25692-9bbe-7182-b112-729e2bd6d7a8", "01a27284-a231-7fd2-a3b5-d05367b9e9d7"
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        awaiting = (directory / phase_reservation.STATE_FILE).read_text()
+        _ = (directory / phase_reservation.FILES_FILE).write_text("first.txt\n")
+        overlap = (phase_reservation.CheckAnswer("answered", "", None), {"blockers": [first, second]})
+        held = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", phase_reservation.Acquisition(
+            "r1", "c1", phase_reservation.commit_id(self.first, "HEAD")))
+        refused = phase_reservation.CheckAnswer("ordering_cycle", "", None)
+        active = "phase reservation: Active, reservation r1\n"
+
+        def notice(holders: str) -> str:
+            return (f"phase reservation: Another unit also holds these files. first.txt: held by {holders}. The claim recorded that "
+                    + "this work merges after these holders. Continue your work. Decide the order if this is wrong. "
+                    + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder.\n")
+
+        for order, retry, expected in (
+                ([], held, (0, notice(f"reservation {first} and reservation {second}") + active)),
+                (["--before", first], held, (0, notice(f"reservation {second}") + active)),
+                (["--before", first, "--after", second], held, (0, active)),
+                ([], refused, (1, ""))):
+            _ = (directory / phase_reservation.STATE_FILE).write_text(awaiting)
+            with (self.subTest(order=order, retry=retry.status), contextlib.redirect_stdout(io.StringIO()) as output,
+                  contextlib.redirect_stderr(io.StringIO()),
+                  mock.patch.object(berth_board, "read_board", return_value=berth_board.BoardUnavailable("timed out")),
+                  mock.patch.object(phase_reservation, "_run_claim", side_effect=[overlap, (retry, {})])):
+                code = phase_reservation.main(["claim", "--session-dir", str(self.session), "--phase", "1",
+                                               "--repo", str(self.first), *order])
+                self.assertEqual((code, output.getvalue()), expected)
+
+    def test_record_active_names_the_order_of_a_default_answer(self) -> None:
+        from scripts.lib import berth_board
+
+        directory = phase_reservation.phase_directory(self.session, "1")
+        held = phase_reservation.Acquisition("r1", "c1", phase_reservation.commit_id(self.first, "HEAD"))
+        answer = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", held, answered=("h1",))
+        notice = "held by reservation h1. The default answer of this repository recorded that the first ready checkpoint"
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        self.assertEqual(self.claim("1", self.first), (0, ""))
+        _ = (directory / phase_reservation.FILES_FILE).write_text("first.txt\n")
+        _ = (self.first / "first.txt").write_text("first touch\n")
+        with (contextlib.redirect_stdout(io.StringIO()) as output,
+              mock.patch.object(berth_board, "read_board", return_value=berth_board.BoardUnavailable("timed out")),
+              mock.patch.object(phase_reservation, "check", return_value=answer)):
+            self.assertEqual(phase_reservation.main(["record-active", "--session-dir", str(self.session), "--phase", "1",
+                                                    "--repo", str(self.first)]), 0)
+        self.assertEqual(output.getvalue().count(notice), 1)
+        self.assertNotIn("Tell your unit director", output.getvalue())
+
     def test_a_phase_whose_commits_the_target_has_says_so(self) -> None:
         # List 6215: the old code said that nothing of the phase changed since its baseline.
         phase = self.reopened_phase(1, on_main=False)

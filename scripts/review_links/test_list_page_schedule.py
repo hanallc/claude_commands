@@ -3616,7 +3616,7 @@ window.scheduleChecks=(async function*(){
  await flush();
  if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
  await finishRowMotion();
- check(current().elements.words.value==='Keep this result.','Reopening keeps the words.');
+ check(current().elements.words.value==='','The saved words leave the box.');
  current().elements.words.value='Keep these newer words.';
  current().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  const retry=current().querySelector('[data-action-words-retries] button');
