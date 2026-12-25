@@ -715,7 +715,8 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
         configured = environment.get("CONF_DIR") or os.environ.get("CONF_DIR")
         # The gate selects the settings of the checkout for each module. A fixture writes to its own folder.
         if private_model_config or configured is None or Path(configured).resolve() == CHECKOUT / "config":
-            configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir="/tmp"))
+            root.mkdir(parents=True, exist_ok=True)
+            configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir=root))
             folder = Path(configured)
             if private_model_config:
                 _ = write_registry(folder / "models.conf")

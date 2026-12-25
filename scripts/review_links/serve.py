@@ -2480,7 +2480,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             # A picture goes to the machine that has its words.
             identity = (parse_qs(route.query).get("hold", [""])[0] if picture
                         else route.path.removeprefix(send_hold.HOLD_PATH + "/").partition("/")[0])
-            if send_hold.valid_hold_id(identity) and server.send_holds.has_hold(identity):
+            if send_hold.valid_hold_id(identity) and server.send_holds.knows_hold(identity):
                 owner = cast(MacSendHolds, server.send_holds).picture_owner(identity) if picture else ""
                 if not owner:
                     return False
@@ -6711,7 +6711,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         try:
             signature = ListSignature.check(server.root, parse_qs(body, keep_blank_values=True), all_fields=True)
-            with server.send_holds.answering(), server.send_holds.admission_lock:
+            with (server.send_holds.answering(), server.list_store_access(wait=True),
+                  server.send_holds.admission_lock):
                 original = body.encode()
                 key = server.send_holds.request_key(request_ids[0], route.path, original)
                 data = original if key == request_ids[0] else self.distinct_action(route.path, original, key)
@@ -7755,7 +7756,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     return
                 raise PermissionError("The console token expired. Refresh the page.")
             token_checked = token is not None or self.list_signature(route, body) is ListSignature.CHECKED
-            with server.send_holds.answering(), server.send_holds.admission_lock:
+            with (server.send_holds.answering(), server.list_store_access(wait=True),
+                  server.send_holds.admission_lock):
                 request = self.name_older_form(body)
                 if request and not send_hold.valid_hold_id(request):
                     request = ""
@@ -7993,8 +7995,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         wait = 0.25 if preview else send_hold.result_wait()
         result: send_hold.HeldResponse | send_hold.HoldState = send_hold.HoldState.MISSING
         if send_hold.valid_hold_id(hold_id):
-            hold_id = server.send_holds.canonical_hold_id(hold_id)
-            result = server.send_holds.result(hold_id, wait=wait)
+            deadline = time.monotonic() + wait
+            try:
+                hold_id = server.send_holds.canonical_hold_id(hold_id, wait=wait)
+                result = server.send_holds.result(hold_id, wait=max(0.0, deadline - time.monotonic()))
+            except TimeoutError:
+                result = send_hold.HoldState.PENDING
         if result is send_hold.HoldState.PENDING:
             saved = server.saved_repair(hold_id) if preview else {}
             if preview and server.send_holds.plan_pending(hold_id):
@@ -8304,10 +8310,15 @@ class StudioSendHolds(send_hold.Holds):
 
     def hold_picture_delete(self, delete: list_page.SignedPictureDelete, path: str, headers: Mapping[str, str], body: bytes,
                             seconds: int, hold_id: str) -> send_hold.HeldFields:
-        with self._lock:
-            if pending := self.picture_deletes().get(delete.picture):
-                pending_id = pending["hold"]
-                saved = self._active[pending_id]
+        """Join an active delete of this picture. The caller holds `admission_lock`, so no first write runs unseen."""
+        while pending := self.picture_deletes().get(delete.picture):
+            pending_id = pending["hold"]
+            with self._turn(pending_id):
+                with self._lock:
+                    saved = self._active.get(pending_id)
+                if saved is None:
+                    # The delete ended before this turn.
+                    continue
                 original = base64.b64decode(saved["body"])
                 fields = list_page.list_action_fields(original.decode(), accepted_hold=True)
                 first_key = f'{fields["keeper"][0]}/{fields["id"][0]}'
@@ -8322,10 +8333,11 @@ class StudioSendHolds(send_hold.Holds):
                         self._write(pending_id, updated)
                     except atomic_file.AtomicDurabilityUnconfirmed as error:
                         print(f"review-links send hold {pending_id}: warning: {error}", file=sys.stderr)
-                    self._active[pending_id] = updated
+                    with self._lock:
+                        self._active[pending_id] = updated
                 return pending
-            # Admission already checked the signed form. Replay it as an accepted List action.
-            return self.hold(path, headers, body, seconds, request_id=hold_id, accepted_list=True)
+        # Admission already checked the signed form. Replay it as an accepted List action.
+        return self.hold(path, headers, body, seconds, request_id=hold_id, accepted_list=True)
 
     @override
     def _schedule(self, hold_id: str, saved: send_hold.PendingFile) -> None:
@@ -8335,8 +8347,12 @@ class StudioSendHolds(send_hold.Holds):
             except (OSError, ValueError):
                 target = None
             if target is not None:
-                self._held_unlinks[hold_id] = HeldSequenceUnlink(
-                    hold_id, target, saved["due"] - send_hold.RELEASE_GRACE_SECONDS)
+                unlink = HeldSequenceUnlink(hold_id, target, saved["due"] - send_hold.RELEASE_GRACE_SECONDS)
+                # A page read drops an unlink without an active hold, so add both together.
+                with self._lock:
+                    self._held_unlinks[hold_id] = unlink
+                    super()._schedule(hold_id, saved)
+                return
         super()._schedule(hold_id, saved)
 
     def sequence_unlinks(self) -> dict[Path, tuple[HeldSequenceUnlink, ...]]:
@@ -8351,15 +8367,23 @@ class StudioSendHolds(send_hold.Holds):
 
     def hold_sequence(self, target: SequenceUnlinkTarget, path: str, headers: Mapping[str, str],
                       body: bytes, seconds: int, request_id: str) -> send_hold.HeldFields:
-        """Join an active unlink after checking this tab's signed request."""
-        with self._lock:
-            if not request_id or not self.has_hold(request_id):
-                for held in self.sequence_unlinks().get(target.folder, ()):
-                    if held.target.number != target.number or held.target.removed_links != target.removed_links:
-                        continue
-                    if held.target.replacement_links() != target.replacement_links():
-                        raise ValueError("An unlink of this item already holds these links with different replacement links.")
-                    return self._join(request_id, held.hold)
+        """Join an active unlink after checking this tab's signed request.
+
+        The caller holds `admission_lock`, so no first write runs unseen.
+        """
+        with self._turn(request_id):
+            while not request_id or not self.has_hold(request_id):
+                held = next((held for held in self.sequence_unlinks().get(target.folder, ())
+                             if held.target.number == target.number and held.target.removed_links == target.removed_links), None)
+                if held is None:
+                    break
+                if held.target.replacement_links() != target.replacement_links():
+                    raise ValueError("An unlink of this item already holds these links with different replacement links.")
+                with self._turn(held.hold):
+                    with self._lock:
+                        ended = held.hold not in self._active
+                    if not ended:
+                        return self._join(request_id, held.hold)
             return self.hold(path, headers, body, seconds, request_id=request_id, accepted_list=True)
 
     @override
@@ -8430,7 +8454,8 @@ class MacSendHolds(StudioSendHolds):
             print(f"review-links: {staff.OWNER_MACHINE} refused a stored press with HTTP {result.status}. "
                   + "The Mac kept its words.", file=sys.stderr)
         # The picture receipt reads the ID that natedev uses.
-        self._active[hold_id] = {**saved, "request_id": held or hold_id}
+        with self._turn(hold_id), self._lock:
+            self._active[hold_id] = {**saved, "request_id": held or hold_id}
         self._record_replay(hold_id, result)
         return True
 
@@ -8458,9 +8483,10 @@ class MacSendHolds(StudioSendHolds):
         if saved["state"] != "released" or saved["status"] < 400:
             super()._write(hold_id, saved)
             return
-        self._refusals.mkdir(mode=0o700, exist_ok=True)
-        atomic_file.sync_folder(self._refusals.parent)
-        atomic_file.write_text_atomic(self._refusals / f"{hold_id}.json", json.dumps(saved), new_file_mode=0o600)
+        with self._turn(hold_id):
+            self._refusals.mkdir(mode=0o700, exist_ok=True)
+            atomic_file.sync_folder(self._refusals.parent)
+            atomic_file.write_text_atomic(self._refusals / f"{hold_id}.json", json.dumps(saved), new_file_mode=0o600)
 
     def _keep(self, hold_id: str, reason: str) -> bool:
         """Send the press again after the usual interval. Report its first failure only."""
@@ -8481,6 +8507,13 @@ class FixtureSendHolds(StudioSendHolds):
         super().__init__(server.root / send_hold.HOLD_FOLDER, replay,
                          attempts=server.review_attempts,
                          tracked_paths=frozenset((for_you_page.CLEAR_PATH,)))
+
+    @override
+    @contextmanager
+    def _turn(self, hold_id: str) -> Generator[None]:
+        # A request with the store locks can wait for a turn, so take those locks first here also.
+        with self._server.list_store_access(wait=True), super()._turn(hold_id):
+            yield
 
     @override
     def undo(self, hold_id: str) -> send_hold.UndoResult:
@@ -8516,10 +8549,11 @@ class FixtureSendHolds(StudioSendHolds):
     def _write_undo(self, hold_id: str, *, reserved: bool) -> send_hold.UndoResult:
         with self._server.list_store_access(wait=True):
             if reserved:
-                with self._lock:
+                with self._turn(hold_id):
                     self._write(hold_id, {"state": "undone", "undone_at": time.time()})
-                    del self._active[hold_id]
-                    self._lock.notify_all()
+                    with self._lock:
+                        del self._active[hold_id]
+                        self._lock.notify_all()
                 outcome = send_hold.UndoResult.UNDONE
             else:
                 outcome = super().undo(hold_id)
@@ -8529,12 +8563,14 @@ class FixtureSendHolds(StudioSendHolds):
 
     @override
     def send_now(self, hold_id: str, *, expect_post: bool = False) -> bool:
+        if super().send_now(hold_id, expect_post=expect_post):
+            return True
         with self._lock:
             if hold_id in self._undo_writes and (saved := self._active.get(hold_id)) is not None:
                 # A failed Undo uses this deadline. A successful Undo removes the hold.
                 saved["due"] = time.time()
                 return True
-            return super().send_now(hold_id, expect_post=expect_post)
+            return False
 
     @override
     def _write(self, hold_id: str, saved: send_hold.HoldFile) -> None:
@@ -9560,7 +9596,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if self.mode is ServerMode.LIVE:
             yield
             return
-        # Acquire the server lock, then the directory lock, then the send hold lock.
+        # Acquire the server lock, then the directory lock, then the turn of a hold, then the send hold lock.
         if not self._list_store_lock.acquire(blocking=wait):
             raise OSError("The List fixture folder is unavailable.")
         try:

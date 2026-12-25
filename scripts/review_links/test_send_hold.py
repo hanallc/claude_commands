@@ -13,7 +13,9 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Mapping
+from collections.abc import Callable, Generator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -42,6 +44,48 @@ class Replays:
         self.sent.append((path, dict(headers), body))
         self.done.set()
         return OK
+
+
+@dataclass(frozen=True)
+class StoppedWrite:
+    """The first disk sync waits for `finish`. The later syncs do not wait."""
+    started: threading.Event = field(default_factory=threading.Event)
+    finish: threading.Event = field(default_factory=threading.Event)
+
+
+@contextlib.contextmanager
+def stop_first_sync(*, fails: bool = False) -> Generator[StoppedWrite]:
+    write, first, sync = StoppedWrite(), threading.Lock(), os.fsync
+
+    def slow(descriptor: int) -> None:
+        if first.acquire(blocking=False):
+            write.started.set()
+            if not write.finish.wait(TEST_HANG_GUARD_SECS) or fails:
+                raise OSError("The disk failed.")
+        sync(descriptor)
+
+    with patch.object(os, "fsync", slow):
+        try:
+            yield write
+        finally:
+            write.finish.set()
+
+
+class ObservedHolds(Holds):
+    """Set `waits` when a thread starts to wait for the turn of a hold."""
+
+    def __init__(self, folder: Path, replay: send_hold.Replay) -> None:
+        super().__init__(folder, replay)
+        self.waits: threading.Event = threading.Event()
+
+    @override
+    @contextlib.contextmanager
+    def _turn(self, hold_id: str) -> Generator[None]:
+        with self._lock:
+            if hold_id in self._turns and self._turns[hold_id].thread != threading.get_ident():
+                self.waits.set()
+        with super()._turn(hold_id):
+            yield
 
 
 class HoldsTests(unittest.TestCase):
@@ -202,6 +246,223 @@ class HoldsTests(unittest.TestCase):
         self.folder.unlink()
         _ = holds.hold("/review", {}, b"words", 0, request_id=request)
         self.assertEqual(holds.result(request, wait=TEST_HANG_GUARD_SECS), OK)
+
+    def test_a_slow_first_write_stops_no_page_read_and_no_other_press(self) -> None:
+        replays = Replays()
+        holds = ObservedHolds(self.folder, replays)
+        self.addCleanup(holds.stop_if_idle)
+        self.folder.mkdir(mode=0o700)
+        key = send_hold.new_hold_id()
+        with ThreadPoolExecutor(5) as threads, stop_first_sync() as write:
+            first = threads.submit(holds.hold, "/review", {}, b"id=1", 600, request_id=key)
+            self.assertTrue(write.started.wait(TEST_HANG_GUARD_SECS))
+            # Fail here at once if the write holds the lock. The reads below would wait for the hang guard.
+            self.assertTrue(holds._lock.acquire(blocking=False))  # pyright: ignore[reportPrivateUsage]
+            holds._lock.release()  # pyright: ignore[reportPrivateUsage]
+            repeat = threads.submit(holds.hold, "/review", {}, b"id=1", 600, request_id=key)
+            self.assertTrue(holds.waits.wait(TEST_HANG_GUARD_SECS))
+            reads = [threads.submit(holds.active_bodies, "/review") for _ in range(2)]
+            other = threads.submit(holds.hold, "/list", {}, b"id=2", 600)
+            self.assertEqual([read.result(TEST_HANG_GUARD_SECS) for read in reads], [(), ()])
+            self.assertTrue(holds.has_hold(other.result(TEST_HANG_GUARD_SECS)["hold"]))
+            self.assertIs(holds.result(key, wait=0), HoldState.PENDING)
+            self.assertFalse(first.done() or repeat.done())
+            write.finish.set()
+            self.assertEqual([press.result(TEST_HANG_GUARD_SECS)["hold"] for press in (first, repeat)], [key, key])
+        self.assertEqual(holds.active_bodies("/review"), (b"id=1",))
+        log = [cast(dict[str, str], json.loads(line)) for line in (self.folder.parent / save_log.FILE).read_text().splitlines()]
+        self.assertEqual([row["state"] for row in log if row["request_id"] == key], ["stored"])
+        self.assertTrue(holds.send_now(key))
+        self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
+        self.assertEqual(replays.sent, [("/review", {}, b"id=1")])
+
+    def test_a_failed_slow_write_leaves_no_saved_send(self) -> None:
+        replays = Replays()
+        holds = Holds(self.folder, replays)
+        self.addCleanup(holds.stop_if_idle)
+        self.folder.mkdir(mode=0o700)
+        key = send_hold.new_hold_id()
+        with ThreadPoolExecutor(1) as threads, stop_first_sync(fails=True) as write:
+            press = threads.submit(holds.hold, "/review", {}, b"id=1", 0, request_id=key)
+            self.assertTrue(write.started.wait(TEST_HANG_GUARD_SECS))
+            write.finish.set()
+            self.assertIsInstance(press.exception(TEST_HANG_GUARD_SECS), send_hold.StoreError)
+        after = Holds(self.folder, replays)
+        after.recover()
+        for server in (holds, after):
+            self.assertEqual(server.active_bodies("/review"), ())
+            self.assertIs(server.result(key, wait=0), HoldState.MISSING)
+        self.assertEqual(replays.sent, [])
+
+    def test_a_later_send_of_the_same_item_waits_for_the_slow_write_of_the_first(self) -> None:
+        replays = Replays()
+        holds = Holds(self.folder, replays)
+        self.addCleanup(holds.stop_if_idle)
+        self.folder.mkdir(mode=0o700)
+        with ThreadPoolExecutor(1) as threads, stop_first_sync() as write:
+            first = threads.submit(holds.hold, "/review", {}, b"id=1&words=old", 0)
+            self.assertTrue(write.started.wait(TEST_HANG_GUARD_SECS))
+            later = holds.hold("/review", {}, b"id=1&words=new", 0)["hold"]
+            other = holds.hold("/review", {}, b"id=2", 0)["hold"]
+            # The send of the other item left after the later send of this item was due.
+            self.assertEqual(holds.result(other, wait=TEST_HANG_GUARD_SECS), OK)
+            self.assertIs(holds.result(later, wait=0), HoldState.PENDING)
+            write.finish.set()
+            _ = first.result(TEST_HANG_GUARD_SECS)
+            self.assertEqual(holds.result(later, wait=TEST_HANG_GUARD_SECS), OK)
+        self.assertEqual([body for _, _, body in replays.sent], [b"id=2", b"id=1&words=old", b"id=1&words=new"])
+
+    def test_a_late_write_does_not_replace_a_newer_state(self) -> None:
+        for slow in ("alert", "undo"):
+            with self.subTest(slow=slow):
+                replays = Replays()
+                holds = ObservedHolds(self.folder / slow, replays)
+                self.addCleanup(holds.stop_if_idle)
+                key = holds.hold("/review", {}, b"words", 600)["hold"]
+                alert = holds.open_saves()[key]
+                alert["approval_since"] = time.time()
+                with ThreadPoolExecutor(2) as threads, stop_first_sync() as write:
+                    if slow == "alert":
+                        early = threads.submit(holds.update_approval, key, alert)
+                        self.assertTrue(write.started.wait(TEST_HANG_GUARD_SECS))
+                        undo = threads.submit(holds.undo, key)
+                    else:
+                        undo = threads.submit(holds.undo, key)
+                        self.assertTrue(write.started.wait(TEST_HANG_GUARD_SECS))
+                        # The Undo time ends during the write of the Undo.
+                        early = threads.submit(holds.send_now, key)
+                    self.assertTrue(holds.waits.wait(TEST_HANG_GUARD_SECS))
+                    write.finish.set()
+                    self.assertIs(undo.result(TEST_HANG_GUARD_SECS), UndoResult.UNDONE)
+                    self.assertEqual(early.result(TEST_HANG_GUARD_SECS), slow == "alert")
+                after = Holds(self.folder / slow, replays)
+                after.recover()
+                for server in (holds, after):
+                    self.assertIs(server.result(key, wait=0), HoldState.UNDONE)
+                self.assertEqual(replays.sent, [])
+
+    def test_an_alert_after_the_result_does_not_write_the_request_again(self) -> None:
+        arrived, ended = threading.Event(), threading.Event()
+
+        class LateAlert(Holds):
+            @override
+            @contextlib.contextmanager
+            def _turn(self, hold_id: str) -> Generator[None]:
+                if threading.current_thread().name.startswith("alert") and not arrived.is_set():
+                    arrived.set()
+                    if not ended.wait(TEST_HANG_GUARD_SECS):
+                        raise OSError("The send did not end.")
+                with super()._turn(hold_id):
+                    yield
+
+        replays = Replays()
+        holds = LateAlert(self.folder, replays)
+        self.addCleanup(holds.stop_if_idle)
+        key = holds.hold("/review", {}, b"words", 600)["hold"]
+        alert = holds.open_saves()[key]
+        self.assertTrue(holds.update_approval(key, {**alert, "failed_since": time.time()}))
+        with ThreadPoolExecutor(1, thread_name_prefix="alert") as threads:
+            late = threads.submit(holds.update_approval, key, alert)
+            try:
+                self.assertTrue(arrived.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(holds.send_now(key))
+                self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
+            finally:
+                ended.set()
+            self.assertFalse(late.result(TEST_HANG_GUARD_SECS))
+        after = Holds(self.folder, replays)
+        after.recover()
+        for server in (holds, after):
+            self.assertEqual(server.result(key, wait=0), OK)
+        self.assertEqual(len(replays.sent), 1)
+
+    def test_the_cleanup_skips_a_hold_whose_write_runs(self) -> None:
+        holds = ObservedHolds(self.folder, Replays())
+        self.addCleanup(holds.stop_if_idle)
+        key = holds.hold("/review", {}, b"words", 0)["hold"]
+        self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
+        path = self.folder / f"{key}.json"
+        saved = cast(send_hold.HoldFile, json.loads(path.read_text()))
+        # The result is old. The next cleanup would change it.
+        _ = path.write_text(json.dumps({**saved, "released_at": 1.0}))
+        with ThreadPoolExecutor(2) as threads, stop_first_sync() as write:
+            confirming = threads.submit(holds.confirm, key)
+            self.assertTrue(write.started.wait(TEST_HANG_GUARD_SECS))
+            cleanup = threads.submit(holds.expire)
+            cleanup.add_done_callback(lambda _: holds.waits.set())
+            self.assertTrue(holds.waits.wait(TEST_HANG_GUARD_SECS))
+            self.assertTrue(cleanup.done())
+            write.finish.set()
+            confirming.result(TEST_HANG_GUARD_SECS)
+        self.assertEqual(self.held_files(), [f"{key}.json"])
+        with patch.object(send_hold, "result_keep_seconds", return_value=-1):
+            holds.expire()
+        self.assertEqual(self.held_files(), [])
+
+    def test_the_name_of_a_joined_request_waits_for_the_write_of_the_join(self) -> None:
+        class Joins(Holds):
+            asked: threading.Event = threading.Event()
+
+            def join(self, request_id: str, hold_id: str) -> send_hold.HeldFields:
+                return self._join(request_id, hold_id)
+
+            def observed_name(self, request_id: str) -> str:
+                wait_for = self._lock.wait_for
+
+                def observed(predicate: Callable[[], bool], timeout: float | None = None) -> bool:
+                    self.asked.set()
+                    return wait_for(predicate, timeout)
+
+                with patch.object(self._lock, "wait_for", observed):
+                    return self.canonical_hold_id(request_id)
+
+        holds = Joins(self.folder, Replays())
+        self.addCleanup(holds.stop_if_idle)
+        key, request = holds.hold("/review", {}, b"words", 600)["hold"], send_hold.new_hold_id()
+        with ThreadPoolExecutor(2) as threads, stop_first_sync() as write:
+            joining = threads.submit(holds.join, request, key)
+            self.assertTrue(write.started.wait(TEST_HANG_GUARD_SECS))
+            self.assertTrue(holds.knows_hold(request))
+            named = threads.submit(holds.observed_name, request)
+            named.add_done_callback(lambda _: holds.asked.set())
+            self.assertTrue(holds.asked.wait(TEST_HANG_GUARD_SECS))
+            write.finish.set()
+            self.assertEqual(named.result(TEST_HANG_GUARD_SECS), key)
+            self.assertEqual(joining.result(TEST_HANG_GUARD_SECS)["hold"], key)
+
+    def test_the_first_timer_of_a_failed_direct_save_does_not_send_the_retry(self) -> None:
+        class LateTimer(Holds):
+            arrived: threading.Event = threading.Event()
+            saved: threading.Event = threading.Event()
+            ended: threading.Event = threading.Event()
+
+            @override
+            def _start_timer(self, hold_id: str, seconds: float) -> None:
+                super()._start_timer(hold_id, 600 if seconds else 0)
+
+            @override
+            def _claim_direct(self, key: str) -> bool:
+                return self.arrived.wait(TEST_HANG_GUARD_SECS) and super()._claim_direct(key)
+
+            @override
+            def _release_admitted(self, hold_id: str, *, after_stop: bool = False) -> None:
+                self.arrived.set()
+                try:
+                    if self.saved.wait(TEST_HANG_GUARD_SECS):
+                        super()._release_admitted(hold_id, after_stop=after_stop)
+                finally:
+                    self.ended.set()
+
+        replays = Replays()
+        holds = LateTimer(self.folder, replays)
+        self.addCleanup(holds.stop_if_idle)
+        with holds.direct("/review", {}, b"words", send_hold.new_hold_id()) as action:
+            # The handler gives no result, so the save waits for its retry time.
+            self.assertIsInstance(action, send_hold.DirectSave)
+        holds.saved.set()
+        self.assertTrue(holds.ended.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(replays.sent, [])
+        self.assertTrue(holds.stop_if_idle())
 
     def test_fixture_request_can_read_holds_during_a_write(self) -> None:
         for operation in ("replay", "approval"):

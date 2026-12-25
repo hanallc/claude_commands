@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum, auto
 import fcntl
-from functools import cache
+from functools import cache, cached_property
 from hashlib import sha256
 import json
 import os
@@ -630,21 +630,48 @@ def _named_holder(busy: BlockingIOError, descriptor: int, *, exclusive: bool) ->
     return PublicationNameHeld(busy.key, reason=reason)
 
 
+@final
+class PublicationLockWait:
+    """The time limit of one lock request. The limit starts at the first refused try or changed lock file.
+
+    A shared request always waits up to the probe limit, because a release locks a free file for a moment.
+    An exclusive request without wait is refused at once.
+    """
+
+    def __init__(self, *, exclusive: bool, wait: bool) -> None:
+        self._refuse_at_once = exclusive and not wait
+
+    @cached_property
+    def _limit(self) -> build_folder_lock.ProbeTiming:
+        return probe_timing()
+
+    @cached_property
+    def _deadline(self) -> float:
+        return time.monotonic() + self._limit.wait_seconds
+
+    def timing(self) -> build_folder_lock.ProbeTiming:
+        """Give the time that remains."""
+        if self._refuse_at_once:
+            return build_folder_lock.NO_WAIT
+        return build_folder_lock.ProbeTiming(max(0, self._deadline - time.monotonic()), self._limit.retry_seconds)
+
+    def ended(self) -> bool:
+        """Tell if a request must stop after its lock file changed. An exclusive request without wait has no limit here."""
+        return not self._refuse_at_once and self.timing().wait_seconds <= 0
+
+
 @contextmanager
 def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
                       busy: BlockingIOError) -> Generator[int]:
     """Hold the lock file of one name, and remove the file at release when no process holds it."""
     with build_folder_lock.open_folder_parent(path, state, create=True) as directory:
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        timing = probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
-        deadline = time.monotonic() + timing.wait_seconds if wait else None
+        limit = PublicationLockWait(exclusive=exclusive, wait=wait)
         # A release can remove the lock file between the open and the lock.
         while True:
             descriptor = build_folder_lock.open_lock(path, directory, create=True)
             try:
-                attempt = (timing if deadline is None else build_folder_lock.ProbeTiming(
-                    max(0, deadline - time.monotonic()), timing.retry_seconds))
-                if not build_folder_lock.take_lock(descriptor, mode, attempt):
+                if not build_folder_lock.take_lock(descriptor, mode, limit.timing):
                     raise _named_holder(busy, descriptor, exclusive=exclusive)
                 if _lock_file_current(path.name + ".lock", directory, descriptor):
                     break
@@ -652,7 +679,7 @@ def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
                 os.close(descriptor)
                 raise
             os.close(descriptor)
-            if deadline is not None and time.monotonic() >= deadline:
+            if limit.ended():
                 raise busy
         try:
             yield descriptor
@@ -947,11 +974,20 @@ def recheck_publication_names(names: Mapping[PublicationName, VerifiedPublicatio
         raise ValueError(f"{name.path}: the publication name changed during lock acquisition")
 
 
+def refuse_changed_names(names: Mapping[PublicationName, VerifiedPublicationName]) -> None:
+    """Another run made or removed a name after the check: the name is taken, as a held name is."""
+    if (changed := changed_publication_name(names)) is not None:
+        raise PublicationNameHeld(names[changed].key, reason="the publication name changed during lock acquisition")
+
+
 @contextmanager
 def hold_publication_names(names: Collection[PublicationName], *, wait: bool = False,
                            borrow: bool = True, extend: bool = False,
                            shared: Collection[PublicationName] = ()) -> Generator[PublicationHold]:
-    """Hold changed names exclusively. Hold shared names and ancestors shared."""
+    """Hold changed names exclusively. Hold shared names and ancestors shared.
+
+    A shared request waits up to the probe limit also without wait.
+    """
     requested = (*names, *shared)
     state = (publication_state(tuple(name.root for name in requested), paths=tuple(name.path for name in requested))
              if requested else None)
@@ -971,7 +1007,8 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
         if not missing:
             yield outer
             return
-        # Never wait for another name while a caller holds a prefix.
+        # While a caller holds a prefix, an exclusive request for another name never waits.
+        # A shared request tries only up to the probe limit. Then it is refused, so no deadlock stays.
         wait = False
         verified = {name: proof for name, proof in verified.items() if proof.key in missing}
         keys = missing
@@ -999,9 +1036,7 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
             lock = publication_lock_path(state, key)
             descriptors.append(held.enter_context(publication_lock(
                 state, lock, exclusive=key in exclusive, wait=wait, busy=PublicationNameHeld(key))))
-        if (changed := changed_publication_name(verified)) is not None:
-            # Another run made or removed the name after the check: the name is taken, as a held name is.
-            raise PublicationNameHeld(verified[changed].key, reason="the publication name changed during lock acquisition")
+        refuse_changed_names(verified)
         held_keys = exclusive | retained.keys if retained is not None else exclusive
         locked = LockedPublicationHold(held_keys, state, tuple(descriptors))
         token = publication_hold.set(locked)

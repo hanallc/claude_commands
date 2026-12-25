@@ -4003,8 +4003,10 @@ Words that the action does not send also keep the row. A row that stays keeps it
   A later answer stays unread and keeps the item in Answered. An owner update after the page load does not keep it there.
   A failed read does not refuse or repeat the action. The server writes the error to its log.
   The row comes back at once, and "The answer is still unread." shows above the rows with the item number until a read succeeds.
+  A press of a later action does not remove this text. If that save fails, its text shows beside this one.
   A reply that saves nothing, such as the reply for a lost Go or for a refused Top with words, reads nothing.
   After a server stop, the repeat of the same request completes the read and does not save the action again.
+  A read, also Mark read, can start an item that waited. Its start notice goes out after the read releases its locks.
   A question on a linked Change also reads the shown answers. The item moves to **Answering**.
   A Go and a No in the Go box of Needs me send the same signed read. A request for the result of their send reads nothing.
   They read only the updates that the List row shows. If the List row is not loaded, they read nothing.
@@ -6413,6 +6415,19 @@ If the server cannot read the signature key, it stores the request without this 
 The server applies the action only if the signature is correct.
 If the check of a repeat fails, the request stays open in `.review-link-holds/<hold ID>.json` with its words, and the producer gets the alert.
 It syncs the file and its folder before it answers 202.
+`Holds._lock` guards only the memory. No sync or file write runs with this lock, so a slow write stops no page read.
+`Holds._turn` keeps the changes of one hold in order: first write, early release, claim, Undo, result, alert and confirmation.
+On the live server, the changes of other holds do not wait for this turn. The List fixture server has one store lock for all turns.
+A later change of the same hold waits until the write ends. The hourly cleanup skips a hold that is active or has a turn.
+A second request with the same ID waits for the first write and gets the same hold.
+During the first write, the server does not list the send as a waiting press, and a result read answers pending.
+The Mac answers this read itself and does not ask natedev. It also keeps an early release of the same press.
+A picture delete or a Sequence unlink that joins an active hold takes the turn of that hold.
+If an Undo ends the hold first, the later press gets its own hold.
+A result read of a joined request waits for the join write only for its normal wait time. Then it answers pending.
+A later send of the same order group does not apply before a send whose first write still runs.
+The server stops only when no hold has a turn.
+In `serve.py`, `admission_lock` and the lock of `ReviewSaveAttempts` still admit one stored POST at a time.
 If the request write fails, the server answers 503 with the code `console_down`.
 The server keeps the first request if another request uses the same ID with different words.
 It derives the second ID from the first ID, the path and the request body.
