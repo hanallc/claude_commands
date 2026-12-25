@@ -286,10 +286,15 @@ If the successor does not start, the first worker continues and tries again afte
 Only one of the two workers runs the requests of a recipient at a time. The other worker waits, and the request stays on disk.
 At its limit, the first worker also runs its saved scan tasks. The mailbox lock and the conversation locks still permit only one delivery.
 The director release waits for the shared message lock before it takes the conversation locks.
-Director and producer releases try the shared lock without a wait while they hold a conversation lock.
-If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
+A due director or producer release waits up to `release_state_wait_seconds` for the shared lock while it holds a conversation lock.
+The deadline of the caller also limits this wait. A release for a stopped session does not wait there.
+A sender that takes the conversation lock first releases the marked director groups. That release also does not wait there.
+If the shared lock stays busy, the worker releases the conversation locks before it waits again for the shared lock.
 The worker retries until the batch retry interval ends or the caller reaches its deadline, whichever comes first.
 If the release finds the shared lock busy again, the worker pauses before the next lock check.
+The first attempt reports the late messages of a director group. The repeated attempts do not report them again.
+If the last attempt finds a busy lock, the worker reports the late messages of each director conversation one more time.
+The worker keeps up to one second of the retry time for this report.
 Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.
@@ -308,6 +313,8 @@ For a base with one key on each line at or above `LARGE_KEY_FILE`, Send appends 
 This rule also applies after a full read and when a delivery mark changes.
 Each line contains all edits from one write. A null value removes a key.
 Readers always apply the changes to the current base. The last edit for each key takes precedence.
+All threads of a process share one copy of a base with one key on each line at or above `LARGE_KEY_FILE`. A reader uses this copy while the base stays the same.
+The threads also share the parsed changes. A reader parses only the lines that a writer added since the last read.
 If the base changes during a read, the reader tries again up to three reads in total.
 If the base changes during all three reads, the reader takes the shared lock and reads one more time.
 The files in `notice-recovery` use the same shared lock as the main files.

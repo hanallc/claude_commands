@@ -646,34 +646,46 @@ def phase_check(root: Path, scopes: list[str], session_id: str, phase: OpenPhase
 def check_phase_edit(root: Path, scopes: list[str], session_id: str,
                      phase: OpenPhase, phases: list[OpenPhase], *, exact: bool = False,
                      owner: staff.StaffRow | None = None, may_order: bool = True) -> CheckAnswer:
-    """Keep the phase checkout fixed while the hook checks and records the edit."""
+    """Keep the phase checkout fixed while the hook checks and records the edit.
+
+    Ad hoc work with no active record goes to the check that starts new work."""
+    adhoc = phase.phase.startswith(EDIT_WORK_PREFIX)
     with phase_lock(phase.directory):
-        current = phase_worktree(phase.directory).root.resolve()
-        if current != root.resolve():
-            raise StateRefused(f"Phase {phase.phase} now uses {current}. Retry the edit in that checkout.")
-        state = read_state(phase.directory)
-        claimed = None
-        if state.get("kind") == AWAITING_FIRST_TOUCH:
-            key = _require_work_name(run_directory(phase.directory), session_id, phase.phase)
-            if os.environ.get(BOUND_PHASE_ENVIRONMENT) != "1" and key != os.environ.get(SESSION_ENVIRONMENT):
-                key = _start_work_name(phase, owner=owner, session_id=session_id)
-            if _uses_explicit_claim(phase, key, owner) and _held_acquisition(root, phase, key) is None:
-                claimed = _claim_work(phase, scopes, session_id, owner=owner, may_order=may_order)
-                if claimed.status != CLEAR:
-                    return claimed
-        answer = phase_check(root, scopes, session_id, phase, exact=exact)
-        if claimed is not None:
-            answer = answer.with_orders(claimed)
-        if answer.status == CLEAR:
-            try:
-                _ = _record_own_acquisition_locked(answer, root, phases, session_id, phase)
-                if phase.phase.startswith(EDIT_WORK_PREFIX):
-                    files = dict.fromkeys([*_read_phase_files(phase.directory), *scopes])
-                    write_text_atomic(phase.directory / FILES_FILE, "\n".join(files) + "\n")
-            except OSError:
-                # The checkpoint backstop records the reservation if this write fails.
-                pass
-        return answer
+        if not adhoc or read_state(phase.directory).get("kind") == ACTIVE:
+            return _check_phase_edit_locked(root, scopes, session_id, phase, phases, exact=exact,
+                                            owner=owner, may_order=may_order)
+    return check_adhoc_edit(run_directory(phase.directory), root, scopes, session_id, owner=owner, may_order=may_order)
+
+
+def _check_phase_edit_locked(root: Path, scopes: list[str], session_id: str,
+                             phase: OpenPhase, phases: list[OpenPhase], *, exact: bool,
+                             owner: staff.StaffRow | None, may_order: bool) -> CheckAnswer:
+    current = phase_worktree(phase.directory).root.resolve()
+    if current != root.resolve():
+        raise StateRefused(f"Phase {phase.phase} now uses {current}. Retry the edit in that checkout.")
+    state = read_state(phase.directory)
+    claimed = None
+    if state.get("kind") == AWAITING_FIRST_TOUCH:
+        key = _require_work_name(run_directory(phase.directory), session_id, phase.phase)
+        if os.environ.get(BOUND_PHASE_ENVIRONMENT) != "1" and key != os.environ.get(SESSION_ENVIRONMENT):
+            key = _start_work_name(phase, owner=owner, session_id=session_id)
+        if _uses_explicit_claim(phase, key, owner) and _held_acquisition(root, phase, key) is None:
+            claimed = _claim_work(phase, scopes, session_id, owner=owner, may_order=may_order)
+            if claimed.status != CLEAR:
+                return claimed
+    answer = phase_check(root, scopes, session_id, phase, exact=exact)
+    if claimed is not None:
+        answer = answer.with_orders(claimed)
+    if answer.status == CLEAR:
+        try:
+            _ = _record_own_acquisition_locked(answer, root, phases, session_id, phase)
+            if phase.phase.startswith(EDIT_WORK_PREFIX):
+                files = dict.fromkeys([*_read_phase_files(phase.directory), *scopes])
+                write_text_atomic(phase.directory / FILES_FILE, "\n".join(files) + "\n")
+        except OSError:
+            # The checkpoint backstop records the reservation if this write fails.
+            pass
+    return answer
 
 
 def read_state(phase_dir: Path) -> dict[str, object]:
@@ -2985,13 +2997,15 @@ def repair_command(session_dir: Path, phase: str, root: Path) -> str:
 
 
 def missing_record_phases(phases: list[OpenPhase], scopes: list[str], root: Path) -> list[PhaseMissingRecord]:
-    """Open phases owning edited paths whose reservation records have been lost."""
+    """Open phases owning edited paths whose reservation records have been lost.
+
+    A release removes the record of ad hoc work, so that record is not lost. The edit check starts new work."""
     attribution = attribute(phases, scopes, root)
     if isinstance(attribution, NoOpenPhaseHere):
         return []
     owners = attribution.by_phase
     return [PhaseMissingRecord(phase.phase, phase.directory) for phase in owners
-            if not (phase.directory / STATE_FILE).is_file()]
+            if not phase.phase.startswith(EDIT_WORK_PREFIX) and not (phase.directory / STATE_FILE).is_file()]
 
 
 def _repair_refused(session_dir: Path, phase: str, root: Path, reason: str) -> int:
@@ -3964,6 +3978,46 @@ def _refuse_pending_release(directory: Path) -> None:
         raise StateRefused(f"{directory}: confirm the pending release before editing")
 
 
+def _finish_pending_edit(root: Path, phase: OpenPhase, session_id: str) -> CheckAnswer | None:
+    """Prepare the ad hoc record for a claim when Berth proves its pending release. An active reservation keeps the record.
+
+    The files stay in the list, so the next release also checks the files of the ended reservation.
+    An answer means that Berth cannot read its ledger, so the edit must claim nothing."""
+    from scripts.berth import work_name
+
+    directory = phase.directory
+    state = read_state(directory)
+    if state.get("kind") != PENDING:
+        return None
+    pending = _pending_release_record(directory / STATE_FILE, state)
+    if not isinstance(pending, PendingPhaseRelease):
+        return None
+    reservation = pending.reservation_id
+    answer = _berth(root, "board", "--reservation", reservation)
+    data = _object(_object(answer.get("payload")).get("data"))
+    status = _string(_object(data.get("lifecycle")).get("status")) or _string(data.get("status"))
+    if status == ACTIVE:
+        return None
+    if status not in RELEASED_LIFECYCLES | CHECKPOINT_RECORDED | {UNKNOWN_RESERVATION}:
+        message = _string(answer.get("message"))
+        if (unread := _string(answer.get("status"))) in FAILS_OPEN:
+            return CheckAnswer(unread, message, None)
+        raise StateRefused(f"{directory}: Berth did not confirm the release of {reservation} at "
+                           + f"{pending.checkpoint_commit}: {message or status or 'no confirmation'}")
+    mapped = session_reservation(root, _require_work_name(run_directory(directory), session_id, phase.phase))
+    if (mapped is not None and mapped[0] != reservation
+            and _string(_lifecycle(root, mapped[0]).get("status")) == ACTIVE):
+        # An earlier edit claimed this reservation, but the record did not name it.
+        start = _string(_object(state.get(PENDING_FIELD)).get("phase_start_head"))
+        _write_active(directory, phase.phase, Acquisition(*mapped, start))
+        return None
+    _write_fresh_baselines(directory, root)
+    _forget_released_work_name(directory)
+    _write_state(directory, {"kind": AWAITING_FIRST_TOUCH, "phase": phase.phase})
+    (directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
+    return None
+
+
 def verify_adhoc_edit(run: Path, root: Path) -> None:
     """Raise the refusal of `check_adhoc_edit` that needs no claim."""
     _refuse_pending_release(_adhoc_edit_phase(run, root).directory)
@@ -3977,6 +4031,8 @@ def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, 
     phase = _adhoc_edit_phase(run, root)
     with phase_lock(phase.directory):
         _refuse_pending_release(phase.directory)
+        if (unavailable := _finish_pending_edit(root, phase, session_id)) is not None:
+            return unavailable
         marker = phase.directory / RELEASED_FILE
         if marker.is_file():
             (phase.directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
@@ -4097,6 +4153,9 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
             if (held := _held_acquisition(root, phase, key)) is None:
                 if session_reservation(root, key) is not None:
                     raise StateRefused(f"{path}: cannot confirm the ad hoc reservation")
+                # A refused claim can leave the files of an earlier reservation.
+                if _read_phase_files(phase.directory) and not _adhoc_files_are_clean(root, phase.directory):
+                    return ""
                 _forget_released_work_name(phase.directory)
                 _remove_released_edit(phase.directory)
                 return ""

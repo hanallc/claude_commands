@@ -1518,9 +1518,11 @@ verify_helper() {
         *) set -- --normal "$@" ;;
     esac
     if [[ -n "${VERIFY_HELPER_INPUT:-}" && -n "${VERIFY_HELPER_OUTPUT:-}" ]]; then
-        # Plan cleanup has no wait output. The helper can capture its diagnostics.
+        # These programs can wait, so their lines must show during the call. Plan cleanup has no wait output.
+        # The helper can capture its diagnostics.
         if [[ "${3:-}" != end-step-plan ]] &&
-                [[ "$2" == "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" || "$2" == "${BUILDLOG_QUEUE_PLACE_SCRIPT:-}" ]]; then
+                [[ "$2" == "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" || "$2" == "${BUILDLOG_QUEUE_PLACE_SCRIPT:-}" ||
+                   "$2" == "$VERIFY_START_DIR/verify_target.py" ]]; then
             # The request write redirects fd 2 while the helper can open this path.
             exec 73>&2
             export VERIFY_HELPER_STDERR_PATH="/proc/${BASHPID:-$$}/fd/73"
