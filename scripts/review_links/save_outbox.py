@@ -1,11 +1,11 @@
 """Keep a browser save until the server confirms the result."""
 
-from scripts.review_links import send_hold
+from scripts.review_links import save_fault, send_hold
 
 UNCONFIRMED_SAVE = "The server did not confirm the save."
 
 SCRIPT = r'''window.saveOutbox || (() => {
- const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER;
+ const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER,faultHeader=FAULT_HEADER;
  const delays=[1000,2000,5000,10000,15000],olderTries=3;
  const wakeups=new Set();
  let consoleView=window;
@@ -20,6 +20,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function sender(entry){return senders.get(entry) || window;}
  const frameSignals=new WeakMap();
  const unavailable=Symbol('storage unavailable');
+ // The last state of these entries did not fit in the browser store.
+ const unwritten=new WeakSet();
  let order=0;
  const staged=new Map(),files=new Map(),returns=new WeakMap(),writes=new WeakMap();
  let draftDatabase;
@@ -146,7 +148,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function waiting(){
   let keys;
   try{keys=Object.keys(localStorage);}catch{return [];}
-  return keys.filter(key=>key.startsWith(prefix)).map(read)
+  return keys.filter(key=>key.startsWith(prefix))
+   .map(key=>unwritten.has(active.get(key)) ? active.get(key) : read(key))
    .filter(entry=>entry?.stored && !entry.final && entry.pressedAt);
  }
  function unanswered(){
@@ -166,8 +169,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return Boolean(restore);
  }
  function write(entry){
-  try{localStorage.setItem(entry.key,JSON.stringify(entry));return true;}
-  catch{return false;}
+  try{localStorage.setItem(entry.key,JSON.stringify(entry));unwritten.delete(entry);return true;}
+  catch{unwritten.add(entry);return false;}
  }
  function read(key){
   try{return JSON.parse(localStorage.getItem(key));}catch{return unavailable;}
@@ -186,12 +189,19 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(!entry.stored || read(entry.key)===unavailable) return;
   try{localStorage.removeItem(entry.key);changed();}catch{}
  }
+ function faultOf(reply){return reply?.headers.get(faultHeader);}
  // Each window reads this reason: 'save_failed' from the server, 'server_error', 'no_answer' or none.
- function mark(entry,unsavedReason){
+ // The server names the cause of a failed save in the fault header. An older server gives no name.
+ function mark(entry,unsavedReason,named){
+  if(entry.reached) unsavedReason=undefined;
+  const fault=!unsavedReason ? undefined : unsavedReason==='no_answer' ? navigator.onLine===false ? 'no_network' : 'no_answer' :
+   named || 'other';
+  const same=save=>save.unsavedReason===unsavedReason && save.fault===fault;
   // A different window can write its own reason, so compare also with the stored entry.
   const saved=entry.stored ? read(entry.key) : null;
-  if(entry.unsavedReason===unsavedReason && (!saved || saved===unavailable || saved.unsavedReason===unsavedReason)) return;
+  if(same(entry) && (!saved || saved===unavailable || same(saved))) return;
   entry.unsavedReason=unsavedReason;
+  entry.fault=fault;
   update(entry);
   changed();
  }
@@ -222,17 +232,20 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(older.length){
     // A server that runs can still give no answer to one save. That is a failure of this save.
     // In an outage the newer save cannot arrive either, so do not count the try.
-    const accepted=await sendOlder(older).catch(async()=>await serverRuns(entry.timeout) ? false : null);
+    const {accepted,fault,lost}=await sendOlder(older).catch(async error=>{
+     const late=error.name==='TimeoutError';
+     return {accepted:await serverRuns(entry.timeout) ? false : null,fault:late ? 'older_save' : undefined,lost:!late};
+    });
     if(accepted===false) olderFailures++;
     if(accepted===null || !accepted && olderFailures<=olderTries){
      // A reload also drops these requests one time, as below.
-     if(accepted===false || drops++) mark(entry,accepted===null ? 'no_answer' : 'server_error');
+     if(accepted===false || drops++) mark(entry,accepted===null || lost ? 'no_answer' : 'server_error',fault);
      failed(entry);
      await retryAfter(delays[Math.min(attempt,delays.length-1)]);
      continue;
     }
    }
-   let code,signal,errorReply=false,closed=false,firstDrop=false;
+   let code,signal,errorReply,closed=false,firstDrop=false;
    const frame=frameSignals.get(entry);
    const keepalive=!attempt && Boolean(options.keepalive);
    const answered=answer=>keepalive && closedFrame ? Promise.race([answer,closedFrame]) : answer;
@@ -259,7 +272,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
      const json=stage==='picture' || state==='held' || state==='pending' || response.headers.get('Content-Type')?.includes('application/json');
      const reply=json && response.status!==204 ? JSON.parse(body) : null;
      code=reply?.code;
-     errorReply=Boolean(reply);
+     errorReply=reply ? response : undefined;
      if(stage==='post' && response.status===403 && code==='stale_token' &&
         ['/console/review/new-item','/console/studio/new-item'].includes(entry.path)){
       const draft=JSON.parse(entry.body);
@@ -283,7 +296,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
       if(response.status===200 && ['stored','unreadable'].includes(reply?.result)) return response;
      }else if(response.status<500){
       if(stage==='result' && state==='pending' && response.status===202){
-       mark(entry,reply.save_failed ? 'save_failed' : undefined);
+       mark(entry,reply.save_failed ? 'save_failed' : undefined,faultOf(response));
        return response;
       }
       if(stage==='post' && state==='held'){mark(entry);return response;}
@@ -297,7 +310,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
      }
     }
    }catch{
-    errorReply=false;
+    errorReply=undefined;
     firstDrop=signal?.reason?.name!=='TimeoutError' && !drops++;
     // A page that closes stops its request. This is not a failed send, so it gives no outage time.
     closed=signal?.aborted && signal.reason?.name==='AbortError' || keepalive && Boolean(frame?.aborted);
@@ -305,7 +318,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(stage!=='picture' && !closed){
     // A reload also drops its request one time. Only a second drop shows an outage.
     // Only this server sends an error with a JSON body.
-    if(stage!=='confirm' && !firstDrop) mark(entry,errorReply ? 'server_error' : 'no_answer');
+    if(stage!=='confirm' && !firstDrop) mark(entry,errorReply ? 'server_error' : 'no_answer',faultOf(errorReply));
     failed(entry,code);
    }
    await retryAfter(delays[Math.min(attempt,delays.length-1)]);
@@ -487,7 +500,13 @@ SCRIPT = r'''window.saveOutbox || (() => {
     return finish(entry,again);
    }
    if(response.headers.get('X-Send-Hold')!=='pending') return finish(entry,response);
-   if(onPending && await onPending(response)) onPending=null;
+   const told=onPending && await onPending(response);
+   if(told) onPending=null;
+   if(told===true){
+    // The server has the press. Only its delivery waits, so no later fault makes the press unsaved.
+    entry.reached=true;
+    update(entry);
+   }
    // The server can answer at once while a delivery waits.
    await retryAfter(Math.min(250*2**Math.min(pending++,2),delays[0]));
   }
@@ -536,7 +555,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function serverRuns(timeout){
   return window.fetch('/console/health',{cache:'no-store',signal:AbortSignal.timeout(timeout)}).then(answer=>answer.ok,()=>false);
  }
- // Return true when the server accepted each older save. Throw when the server gives no answer.
+ // Say if the server accepted each older save, with the cause of a failure. Throw when the server gives no answer.
  async function sendOlder(saves){
   for(const older of saves){
    const {id,path,headers,body,timeout}=older;
@@ -544,14 +563,16 @@ SCRIPT = r'''window.saveOutbox || (() => {
    const signal=AbortSignal.timeout(timeout);
    if(!hold){
     const response=await window.fetch(path,{method:'POST',headers,body,signal});
-    if(response.status>=500) return false;
+    if(response.status>=500) return {accepted:false,fault:faultOf(response)};
     if(response.headers.get('X-Send-Hold')==='held') ({hold}=await response.json());
    }
    // The server applies saves in due order, so end the Undo time. An Undo in this window stays.
-   if(hold && !hasUndoHere(older) && (await window.fetch(base+hold+'/send',
-    {method:'POST',headers:{[requestHeader]:id},signal})).status>=500) return false;
+   if(hold && !hasUndoHere(older)){
+    const release=await window.fetch(base+hold+'/send',{method:'POST',headers:{[requestHeader]:id},signal});
+    if(release.status>=500) return {accepted:false,fault:faultOf(release)};
+   }
   }
-  return true;
+  return {accepted:true};
  }
  function send(entry,options,onHeld,onPending,view){
   entry=active.get(entry.key) ?? entry;
@@ -567,7 +588,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
     const closed=new Promise(done=>view.addEventListener('pagehide',()=>{senders.delete(entry);returns.delete(entry);closing.abort();done();},{once:true}));
     const heldView=onHeld,pendingView=onPending;
     onHeld=heldView && (reply=>Promise.race([heldView(reply),closed]));
-    onPending=pendingView && (reply=>Promise.race([pendingView(reply),closed.then(()=>true)]));
+    onPending=pendingView && (reply=>Promise.race([pendingView(reply),closed.then(()=>'closed')]));
    }
    const previous=entry.slot && slots.get(entry.slot);
    const begin=()=>deliver(entry,options,onHeld,onPending);
@@ -611,4 +632,5 @@ SCRIPT = r'''window.saveOutbox || (() => {
  else resume();
 })();
 '''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER)).replace(
-    "OLDER_HEADER", repr(send_hold.OLDER_HEADER)).replace("UNCONFIRMED_SAVE", repr(UNCONFIRMED_SAVE))
+    "OLDER_HEADER", repr(send_hold.OLDER_HEADER)).replace("FAULT_HEADER", repr(save_fault.HEADER)).replace(
+    "UNCONFIRMED_SAVE", repr(UNCONFIRMED_SAVE))

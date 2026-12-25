@@ -14,7 +14,7 @@ from typing import cast, final, override
 from urllib.parse import parse_qs, urlsplit
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import latest_save, new_item_dialog, page_frame, save_outbox, send_hold
+from scripts.review_links import latest_save, new_item_dialog, page_frame, save_fault, save_outbox, send_hold
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox, write_workflow_fixture
 
 SEND = r"""
@@ -111,8 +111,10 @@ class SaveOutboxTests(unittest.TestCase):
         case = self
 
         class Fixture(BaseHTTPRequestHandler):
-            def reply(self, content: str, status: int = 200, state: str = "", outcome: str = "") -> None:
+            def reply(self, content: str, status: int = 200, state: str = "", outcome: str = "", fault: str = "") -> None:
                 self.send_response(status)
+                if fault:
+                    self.send_header(save_fault.HEADER, fault)
                 self.send_header("Content-Type", "text/html" if content.startswith("<") else "application/json")
                 if outcome:
                     self.send_header("X-Send-Hold-Outcome", outcome)
@@ -130,7 +132,7 @@ class SaveOutboxTests(unittest.TestCase):
                         _ = case.release.wait(30)
                         return
                     if case.reads <= case.failed_reads:
-                        self.reply('{"pending":true,"save_failed":true}', 202, "pending")
+                        self.reply('{"pending":true,"save_failed":true}', 202, "pending", fault="disk_full")
                     elif case.reads <= case.pending_reads:
                         self.reply('{"pending":true}', 202, "pending")
                     elif request in case.completed:
@@ -404,6 +406,21 @@ window.fetch=(url,options)=>{top.firstSend ??= options;return send(url,options);
         self.check_result()
         self.assertEqual((len(self.posts), self.reads), (1, 2))
 
+    def test_closing_the_frame_keeps_the_reason_of_a_failed_save(self) -> None:
+        self.failed_reads = 1000
+        self.open_sender(framed=True, send=SEND.replace("itemName:", "onPending:()=>new Promise(()=>{}),itemName:"))
+        failed = "saveOutbox.unanswered()[0]?.unsavedReason==='save_failed'"
+        self.until(failed)
+        _ = self.browser.script("document.querySelector('iframe').remove();", [])
+        reads, deadline = self.reads, time.monotonic() + 10
+        # The outbox handles one reply before it starts the next read.
+        while self.reads < reads + 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertGreaterEqual(self.reads, reads + 2)
+        self.assertTrue(self.browser.script(f"return {failed};", []))
+        self.failed_reads = 0
+        self.check_result()
+
     def test_two_tabs_send_the_same_request(self) -> None:
         self.block_first = True
         self.open_sender()
@@ -536,11 +553,59 @@ window.fetch=(url,options)=>{
 window.unsaved=[];
 addEventListener('console-save-changed',()=>{
  const entry=localStorage.length ? JSON.parse(localStorage.getItem(localStorage.key(0))) : {};
- if(unsaved.at(-1)!==(entry.unsavedReason ?? '')) unsaved.push(entry.unsavedReason ?? '');
+ const reason=[entry.unsavedReason,entry.fault].filter(Boolean).join(' ');
+ if(unsaved.at(-1)!==reason) unsaved.push(reason);
 });
 """)
         self.check_result()
-        self.assertEqual(self.browser.script("return unsaved;", []), ["", "server_error", "", "save_failed", ""])
+        self.assertEqual(self.browser.script("return unsaved;", []), ["", "server_error other", "", "save_failed disk_full", ""])
+
+    def test_a_full_browser_store_does_not_hide_the_reason(self) -> None:
+        self.failed_reads = 1000
+        self.open_sender("""
+const store=Storage.prototype.setItem;
+Storage.prototype.setItem=function(key,value){
+ if(value.includes('unsavedReason')) throw new DOMException('Full','QuotaExceededError');
+ return store.call(this,key,value);
+};
+""")
+        self.until("saveOutbox.unanswered()[0]?.unsavedReason==='save_failed'")
+        self.assertFalse(self.browser.script("return Object.values(localStorage).some(value=>value.includes('unsavedReason'));", []))
+        self.failed_reads = 0
+        self.check_result()
+
+    def test_a_device_without_a_network_is_the_reason(self) -> None:
+        self.open_sender("""
+Object.defineProperty(navigator,'onLine',{get:()=>false});
+const send=window.fetch.bind(window);
+let lost=0;
+window.reasons=[];
+window.fetch=(...request)=>++lost<4 ? Promise.reject(new TypeError('No network.')) : send(...request);
+addEventListener('console-save-changed',()=>{const reason=saveOutbox.unanswered()[0]?.fault;if(reason) reasons.push(reason);});
+""")
+        self.check_result()
+        self.assertEqual(self.browser.script("return [...new Set(reasons)];", []), ["no_network"])
+
+    def test_an_older_save_names_the_reason_of_a_newer_save(self) -> None:
+        """An older save without a reply can wait for its time limit, or it can lose its connection. The server runs."""
+        for error, reason in (("new DOMException('Late','TimeoutError')", "server_error older_save"),
+                              ("new TypeError('The connection ended.')", "no_answer no_answer")):
+            with self.subTest(reason=reason):
+                self.pages["/send"] = "<script>" + page_frame.HELD_SEND_SCRIPT + """
+const older={key:'console-save:older',id:'older',path:'/older',headers:[],body:'words=Old',stored:true,timeout:3000,
+ order:0,group:'item',failedAt:1,pressedAt:1};
+localStorage.setItem(older.key,JSON.stringify(older));
+window.fetch=url=>url==='/console/health' ? Promise.resolve(new Response('')) : Promise.reject(OLDER_FAILURE);
+void heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({words:'New'}),group:'item',itemName:'L7',buttonName:'Answer',
+ onRequestId:id=>{window.newerId=id;}},null);
+window.newer=()=>saveOutbox.unanswered().find(entry=>entry.id===newerId);
+</script>""".replace("OLDER_FAILURE", error)
+                with self.browser.page(self.origin + "/send", 1000, 760):
+                    try:
+                        self.until("window.newer?.()?.unsavedReason")
+                        self.assertEqual(self.browser.script("return newer().unsavedReason+' '+newer().fault;", []), reason)
+                    finally:
+                        _ = self.browser.script("localStorage.clear();", [])
 
     def test_a_reload_during_a_request_does_not_mark_the_entry(self) -> None:
         self.block_result = True

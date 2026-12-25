@@ -9541,7 +9541,7 @@ function readAnswer(key){
  const undo=()=>{if(answerReads.delete(read)) redraw();};
  repeat();
  // The action removed the reasons above the rows.
- queueMicrotask(()=>{showUnsavedReasons();keepAnswerReadReason(key);});
+ queueMicrotask(()=>keepAnswerReadReason(key));
  /** The reply of the action tells if the server read the answers. */
  return {repeat,undo,end(saved,result){
   const failed=Boolean(result?.answer_unread);
@@ -9697,53 +9697,58 @@ const waitingRows=createWaitingPresses({resolve:key=>resolveListKey(content,key)
   if(isUnsaved!==undefined) show(isUnsaved);
  }
  tableView.apply(false);
- showSavedAnswers();
+ markSavedAnswers();
  if(ended){
   returnRefusedWords();
   void pageRefresh.refresh(true);
  }
 }});
-// The page of a send brings its item back while the server has not saved the words.
+// The page of a send brings its item back while the server has not saved the press.
 const unsavedSends=new Map();
+/** Call `show` when a send, or a different press on the item of `key`, is not saved, and again when it is. */
+function followSend(send,show,key){
+ let sendId;
+ return send(id=>{sendId=id;unsavedSends.set(id,{key,show});}).finally(()=>{
+  // This page has the refusal, so no later page gives the words back again.
+  returnRefusedWords();
+  unsavedSends.delete(sendId);
+ });
+}
+function followHold(hold,show,key){
+ const post=hold.post;
+ hold.post=(url,options,...args)=>followSend(follow=>post(url,{...options,onRequestId(id){
+  follow(id);
+  options.onRequestId?.(id);
+ }},...args),show,key);
+}
 waitingRows.read(content.dataset.waitingPresses,-Infinity);
 /** Show the text in place of the buttons in the open item. */
 function markSavedAnswers(items=[tableView.openItem,activeListCard()?.item]){
  for(const item of items){
   const detail=item && recordDetails(item);
   if(!detail) continue;
-  const find=answer=>waitingRows.any() ? waitingRows.find(item.dataset.key,answer) : undefined;
+  const {key}=item.dataset,shown=[];
+  const find=answer=>{
+   const press=waitingRows.any() ? waitingRows.find(key,answer) : undefined;
+   if(press) shown.push(press);
+   return press;
+  };
   for(const box of detail.querySelectorAll('.list-ask[data-ask]')) showSavedAnswer(box,find(box.dataset.ask));
   for(const form of detail.querySelectorAll('.list-ask:not([data-ask]) form[data-agent-reply]'))
    showSavedAnswer(form.closest('.list-ask'),find(form.dataset.agentReply));
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) showSavedAnswer(card,find(card.dataset.studioQuestionCard));
   const marked=detail.querySelector('.list-ask[data-saved-answer],[data-studio-question-card][data-saved-answer]');
-  // Nate can still write in the item, so its composer stays.
-  const unsaved=waitingRows.unsaved(item.dataset.key);
+  // Nate can still write in the item, so its composer stays. It names each unsaved press that has no box.
+  const unsaved=waitingRows.unsaved(key,shown);
   for(const form of detail.querySelectorAll('[data-feedback-form]')){
    showSavedAnswer(form,unsaved ?? (marked ? undefined : find('')),line=>form.before(line));
-   form.showUnsavedWords?.(unsaved);
+   form.showUnsavedPresses?.(waitingRows.unsaved(key));
   }
  }
 }
-const unsavedReasonItems=new Set();
-/** Show the reason above the rows while the item with the unsaved words is not open. */
-function showUnsavedReasons(){
- const items=waitingRows.unsavedItems();
- for(const key of new Set([...unsavedReasonItems,...items])){
-  const reason=items.has(key) ? savedAnswerText(waitingRows.unsaved(key)) : undefined;
-  const row=rowIn(content,key);
-  if(!row) continue;
-  if(reason) unsavedReasonItems.add(key);
-  else unsavedReasonItems.delete(key);
-  const label='Item '+row.dataset.number;
-  tableView.showActionResult(row,undefined,label,{kind:'success',message:tableView.actionNotice(row),
-   hiddenMessage:reason && label+': '+reason});
- }
-}
-function showSavedAnswers(){
- markSavedAnswers();
- showUnsavedReasons();
-}
+/** Say above the rows why a press is not saved, while its item is not open. */
+const unsavedReasons=()=>[...waitingRows.unsavedItems()].map(key=>({key,
+ message:'Item '+/L([0-9]+)$/.exec(key)?.[1]+': '+savedAnswerText(waitingRows.unsaved(key))}));
 
 // Each pending row has a position in the sorted table and the same filter data as its rendered row.
 const studioRowsURL=location.pathname+location.search;
@@ -10330,8 +10335,8 @@ const logFolds = createCountedFolds(button => recordFromDetail(button)?.dataset.
 const drafts=new Map(),agentDrafts=new Map(),retainedRows=new Set(),linkedReviewDrafts=new Map();
 const studioDraftKey='studio-words:'+location.pathname;
 const hasText=draft=>Boolean(draft?.words?.trim() || draft?.schedule?.words?.trim());
-// The browser stored this answer, so the question of the agent has no more work for nate.
-const answersQuestion=draft=>Boolean(draft?.sending && draft.stored && draft.answer!=='question');
+// The browser stored this answer, so the question of the agent has no more work for nate. A failed save shows it again.
+const answersQuestion=draft=>Boolean(draft?.sending && draft.stored && !draft.unsaved && draft.answer!=='question');
 // An answer that waits for its save counts as given. The words of a refused answer have no question.
 function waitsForAnswer(item){
  const forms=[...recordDetails(item).querySelectorAll('[data-agent-reply]')];
@@ -11504,7 +11509,7 @@ function bindStudioQuestion(item,card,form,view){
    hold.restore();
    if(closes) showPill(replyPill);
   };
-  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!staysInPlace,undoPressed(){
+  const takeBack=()=>{
    answer.undo();
    if(staysInPlace) returnAnswer();
    if(!asks) return ()=>{answer.repeat();if(staysInPlace) showAnswer();};
@@ -11512,7 +11517,21 @@ function bindStudioQuestion(item,card,form,view){
    preview?.restore();
    tableView.applyAction();
    return ()=>{answer.repeat();stops.ask(key);if(staysInPlace) showAnswer();preview?.hide();};
-  }});
+  };
+  let endUnsaved;
+  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!staysInPlace,
+   undoPressed:()=>endUnsaved ? undefined : takeBack()});
+  followHold(hold,isUnsaved=>{
+   if(isUnsaved===Boolean(endUnsaved)) return;
+   if(isUnsaved){
+    if(!staysInPlace){hold.restore();preview?.restore();}
+    endUnsaved=takeBack();
+    return;
+   }
+   endUnsaved();
+   endUnsaved=undefined;
+   if(!staysInPlace){hold.hide();preview?.hide();}
+  });
   startListSave();
   const shownReplies=answerRequest(key,item);
   // The item closes at the press. Its row shows the result of the save.
@@ -11573,6 +11592,8 @@ function bindStudioQuestion(item,card,form,view){
     await refuse(reason);
    },
    finished:(_conflict,result)=>{
+    // The normal end of a save starts from the state after the press.
+    if(saved) endUnsaved?.();
     answer.finish(result,saved && (result?.applied!==false || result?.words_saved===true));
     if(staysInPlace && !saved) returnAnswer();
     hold.restore();
@@ -11835,7 +11856,7 @@ const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
  },
 });
 const tableView=createRecordTable({content:()=>content,
- pendingRows:()=>pendingStudioRows,orderRows:orderStudioRows,rowPriority:waitingPriority,rowControl:visibleRowControl,
+ pendingRows:()=>pendingStudioRows,orderRows:orderStudioRows,rowPriority:waitingPriority,rowControl:visibleRowControl,unsavedReasons,
  sortValues:data=>{
   const values=Array.isArray(data.sortValues) ? data.sortValues : JSON.parse(data.sortValues);
   if(data.state==='Closed') values[6]=rowSearchValues(data)?.[1] ?? values[6];
@@ -12439,6 +12460,13 @@ function bindAgentReply(form,item,view){
    const label='Item '+item.dataset.number;
    tableView.showActionResult(row,submission,label,{kind:'failure',message,questionKey,hiddenMessage:label+': '+message});
   };
+  const showUnsaved=isUnsaved=>{
+   pending.unsaved=isUnsaved;
+   syncQuestion();
+   if(!isUnsaved) return;
+   restoreLink?.();
+   restoreLink=undefined;
+  };
   const showStored=stored=>{
    pending.stored=stored;
    showDraft();
@@ -12447,15 +12475,16 @@ function bindAgentReply(form,item,view){
    if(row.hidden) focusAfterAsk(item.dataset.key);
   };
   try{
-   const {response,result}=await postListAction(data,{hasWords:Boolean(field.value.trim()),
+   const {response,result}=await followSend(follow=>postListAction(data,{hasWords:Boolean(field.value.trim()),
     buttonName:button.getAttribute('aria-label') || button.textContent.trim(),
-    onRequestId:id=>{pending.requestId=id;},onStored:showStored});
+    onRequestId:id=>{follow(id);pending.requestId=id;},onStored:showStored}),showUnsaved);
    reply=result;
    refresh=response.ok;
    if(!response.ok || (result.applied===false && !result.words_saved)) throw new Error(result.reason || 'HTTP '+response.status);
    saved=true;
    // The server has the answer, so each copy leaves as after a stored save.
    pending.stored=true;
+   if(pending.unsaved) showUnsaved(false);
    showDraft();
    if(agentDrafts.get(key)===pending) agentDrafts.delete(key);
    queueMicrotask(releaseDraftRows);
@@ -12682,19 +12711,33 @@ function bindFeedbackForm(form,view=tableView){
   const syncUnsavedWords=()=>{
    if(waitingForm || words.type!=='textarea') return;
    const latest=drafts.get(key),newer=Boolean(latest?.words?.trim());
-   const shows=Boolean(unsaved) && !newer;
+   const shows=Boolean(unsaved?.words) && !newer;
    if(shows) showWords(words,unsaved.words);
    else if(showsSentWords) showWords(words,latest?.words ?? '');
    showsSentWords=shows;
-   words.readOnly=shows || Boolean(unsaved?.ids.includes(latest?.requestId));
+   words.readOnly=shows || Boolean(unsaved && latest &&
+    (unsaved.ids.includes(latest.requestId) || repairRequests.holds(key,latest)));
   };
-  form.showUnsavedWords=next=>{
+  form.showUnsavedPresses=next=>{
    if(!next && !unsaved) return;
    unsaved=next;
    syncUnsavedWords();
    syncTell();
   };
+  // No button sends an unsaved press a second time.
   const syncTell=()=>{
+   for(const button of form.querySelectorAll('[data-unsaved-press]')){
+    delete button.dataset.unsavedPress;
+    button.disabled=Boolean(form.dataset.sending);
+   }
+   syncButtons();
+   for(const button of unsaved ? form.querySelectorAll('button[name="action"],[data-later-toggle]') : []){
+    if(button.disabled || !unsaved.actions.has(button.matches('[data-later-toggle]') ? 'park' : button.value)) continue;
+    button.dataset.unsavedPress='';
+    button.disabled=true;
+   }
+  };
+  const syncButtons=()=>{
    const closed=closedKeys.has(key);
    // An old card has no note that the item is closed.
    if(closed && words.value.trim() && !recordDetails(item).querySelector('[data-closed-note]')){
@@ -12837,7 +12880,7 @@ function bindFeedbackForm(form,view=tableView){
   else if(closedKeys.has(key) && !itemHasWords(key) && item.dataset.replyChip!=='answered') setClosedFormButtons(form);
   syncPriorityButton(item,form);
   retain();
-  form.showUnsavedWords(waitingRows.unsaved(key));
+  form.showUnsavedPresses(waitingRows.unsaved(key));
   const persistDraft=()=>{
    try{repairRequests.rememberDraft(key,drafts.get(key));}
    catch(error){showActionFailure(notice,error.message);}
@@ -13141,12 +13184,8 @@ function bindFeedbackForm(form,view=tableView){
 ''', WorkPreview(r'''
    const chips=action==='choose-mockup' ? form.querySelectorAll('.mockup-setting button') : [];
    for(const chip of chips) chip.setAttribute('aria-pressed',String(chip===submitter));
-'''), r'''   const startSubmission=()=>{
-    ''', WorkPreview(r'''if(action!=='approve-plan') '''), r'''setCardSubmitting(form,true,asksQuestion ? form : recordDetails(item));
-    if(closesItem) closingListForms.add(form);
-    else if(changesPriority) priority=beginPrioritySave(item,action);
-    else syncPriorityButton(item,form);
-    showActionFailure(notice);
+'''), r'''   // Show the state after the press. A press that came back shows it again when its save continues.
+   const showPress=()=>{
     if(removing){
      item.dataset.state='Closed';
      item.dataset.replyChip='closed';
@@ -13170,6 +13209,14 @@ function bindFeedbackForm(form,view=tableView){
     if(clearsUnread) item.dataset.unread='false';
     if(heldSave && !unparking) item.dataset.undoPending='true';
     if(releasesLink) restoreLink=view.releaseLink(key);
+   };
+   const startSubmission=()=>{
+    ''', WorkPreview(r'''if(action!=='approve-plan') '''), r'''setCardSubmitting(form,true,asksQuestion ? form : recordDetails(item));
+    if(closesItem) closingListForms.add(form);
+    else if(changesPriority) priority=beginPrioritySave(item,action);
+    else syncPriorityButton(item,form);
+    showActionFailure(notice);
+    showPress();
     return view.startAction(item,{redraw:!changesPriority});
    };
    const keepChoiceDraft=action==='tell' && recordDetails(item).querySelector('.list-ask [name="answer"]');
@@ -13239,19 +13286,19 @@ function bindFeedbackForm(form,view=tableView){
      view.applyAction();
      return showRepair;
     }
-    if(!heldSave || !latestRequest()) return;
+    if(!saveAction || !latestRequest()) return;
     delete item.dataset.undoPending;
     if(unparking) restoreParking();
-    else syncConfirmed();
+    else{
+     syncConfirmed();
+     if(!heldSave) showListState(item,confirmed.state,confirmed.marks);
+    }
     restoreLink?.();
     view.applyAction();
     return ()=>{
      if(!latestRequest()) return;
-     if(unparking){
-      previewUnpark();
-      view.applyAction();
-     }else item.dataset.undoPending='true';
-     if(releasesLink) restoreLink=view.releaseLink(key);
+     showPress();
+     if(unparking) view.applyAction();
     };
    };
    const takeBack=()=>{
@@ -13259,10 +13306,9 @@ function bindFeedbackForm(form,view=tableView){
     const repeatAction=undoAction();
     return ()=>{answer.repeat();repeatAction?.();};
    };
-   const bringsBack=['tell','question','read','works'].includes(action);
-   // This action does not hide the unsaved words of an earlier send.
+   // This action does not hide an earlier press that is not saved.
    const keepUnsavedShown=()=>{
-    if(bringsBack && waitingRows.unsaved(key)) queueMicrotask(()=>showUnsavedSend(true));
+    if(waitingRows.unsaved(key)) queueMicrotask(()=>showUnsavedSend(true));
    };
    const listedHold=listed && holdCard(listed,()=>tableView.applyAction());
    const hold=holdCard(item,hidden=>{
@@ -13271,7 +13317,8 @@ function bindFeedbackForm(form,view=tableView){
      if(leaves) listedHold?.hide();
      keepUnsavedShown();
     }else if(!saved) listedHold?.restore();
-   },{hideDuringUndo:!unparking && !rejectsRepair && !staysInPlace,undoPressed:takeBack});
+   },{hideDuringUndo:!unparking && !rejectsRepair && !staysInPlace,
+    undoPressed:()=>endUnsaved ? undefined : takeBack()});
    if(action==='schedule' || action==='remove' || usesWords || carriesActionWords) bindPictures(hold,pictures);
    if(asksQuestion){
     stops.ask(key);
@@ -13298,9 +13345,10 @@ function bindFeedbackForm(form,view=tableView){
     hidUnread=clearsUnread && wasVisible && item.hidden;
     keepUnsavedShown();
    };
-   // Bring the item back while the server has not saved its words, and take it away again after that.
+   // Bring the item back while the server has not saved the press, and take it away again after that.
    let endUnsaved;
    const showUnsavedSend=isUnsaved=>{
+    if(saved) return;
     if(isUnsaved) hold.restore();
     if(isUnsaved===Boolean(endUnsaved)) return;
     if(isUnsaved){
@@ -13311,6 +13359,7 @@ function bindFeedbackForm(form,view=tableView){
      previewSave(previewed);
     }
    };
+   followHold(hold,showUnsavedSend,key);
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
     const undoConfirms=heldSave && result.unpark_outcome==='cleared';
@@ -13393,6 +13442,8 @@ function bindFeedbackForm(form,view=tableView){
      const outcome=await repairRequests.send(key,actionPath,hold,repair.resume,previewSave);
      if(outcome.refusal){refused=true;throw new Error(outcome.refusal);}
      if(outcome.error) throw new Error(outcome.error);
+     // The normal end of a save starts from the state after the press. A refusal keeps the item back.
+     endUnsaved?.();
      repairDelivered=outcome.delivered;
      pendingRepairDelivery=outcome.delivery;
      saved=true;
@@ -13401,10 +13452,7 @@ function bindFeedbackForm(form,view=tableView){
      if(!latestRequest()) return;
      return outcome.result;
     }
-    let sendId;
     const options={method:'POST',body:data,keepRefusal:action==='tell' || asksQuestion,onRequestId:id=>{
-     sendId=id;
-     if(bringsBack) unsavedSends.set(id,{key,show:showUnsavedSend});
      const draft=drafts.get(key);
      if(draft?.stamp!==stampAtSubmit) return;
      if(action==='schedule' && draft.schedule) draft.schedule.requestId=id;
@@ -13416,12 +13464,7 @@ function bindFeedbackForm(form,view=tableView){
 '''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,group:'item/'+key,onStored:previewSave,
      itemName:listItemName(key),buttonName:submitter?.getAttribute('aria-label') || submitter?.textContent.trim() || action,
      hasWords:Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim()),
-     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver).finally(()=>{
-     // This page has the refusal, so no later page gives the words back again.
-     returnRefusedWords();
-     unsavedSends.delete(sendId);
-    });
-    // The normal end of a save starts from the state after the press. A refusal keeps the item back.
+     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
     if(response.ok) endUnsaved?.();
     applied=response.ok;
     if(!questionRead){
@@ -14553,38 +14596,61 @@ function approvalState(row){
   }
   function sync(item){
    for(const box of recordDetails(item)?.querySelectorAll('[data-ask]') ?? []){
-    const copies=blocked.get(box.dataset.ask);
-    if(copies) detach(box,copies);
+    const press=blocked.get(box.dataset.ask);
+    if(press) place(box,press);
     else if(blocked.has(box.dataset.ask)) box.remove();
    }
   }
-  function detach(box,copies){
-   const place=document.createComment('Approval');
-   box.replaceWith(place);
-   copies.set(box,place);
+  // A comment holds the place of a box that is away. A box that is back for an unsaved press has no buttons.
+  function place(box,{gaps,unsaved}){
+   const gap=gaps.get(box);
+   for(const form of box.querySelectorAll('[data-go-form]')) form.toggleAttribute('data-send-pending',unsaved);
+   if(unsaved){
+    gap?.replaceWith(box);
+    gaps.set(box,null);
+   }else if(!gap){
+    // The text of this press ends when its box goes away.
+    showSavedAnswer(box);
+    const comment=document.createComment('Approval');
+    box.replaceWith(comment);
+    gaps.set(box,comment);
+   }
   }
   function begin(id){
    if(blocked.has(id)) return;
-   const copies=new Map();
-   blocked.set(id,copies);
+   const press={gaps:new Map(),unsaved:false};
+   blocked.set(id,press);
    const wait=[...waits].find(node=>node.querySelector('[data-go-form]')?.elements.ask.value===id);
-   if(wait) detach(wait,copies);
-   sync(row);
-   const dialog=activeListCard()?.item;
-   if(dialog?.dataset.key===row.dataset.key) sync(dialog);
-   if(wait && !row.querySelector('.wait-item')){
+   function leave(){
+    if(!wait || row.querySelector('.wait-item')) return;
     if(!waitsHeading().hidden && !row.hidden) row.dataset.sendHeld='';
     showWaits();
     tableView.applyAction();
    }
-   return saved=>{
+   if(wait) place(wait,press);
+   sync(row);
+   const dialog=activeListCard()?.item;
+   if(dialog?.dataset.key===row.dataset.key) sync(dialog);
+   leave();
+   return {show(unsaved){
+    if(press.unsaved===unsaved) return;
+    press.unsaved=unsaved;
+    for(const box of press.gaps.keys()) place(box,press);
+    if(!unsaved){leave();return;}
+    delete row.dataset.sendHeld;
+    if(wait) showWaits();
+   },finish(saved){
     if(saved){
      waits.delete(wait);
-     for(const place of copies.values()) place.remove();
+     for(const [box,gap] of press.gaps) (gap ?? box).remove();
      blocked.set(id,null);
     }else{
      blocked.delete(id);
-     for(const [box,place] of copies) place.replaceWith(box);
+     press.unsaved=true;
+     for(const box of press.gaps.keys()){
+      place(box,press);
+      for(const form of box.querySelectorAll('[data-go-form]')) form.removeAttribute('data-send-pending');
+     }
      if(wait) showWaits();
     }
     const remaining=[...waits];
@@ -14597,7 +14663,7 @@ function approvalState(row){
     }
     if(!remaining.length || remaining.some(node=>node.parentNode)) delete row.dataset.sendHeld;
     return {needs_me:String(remaining.length>0),open_ask:String(remaining.some(node=>node.querySelector('[data-go-form]')))};
-   };
+   }};
   }
   approvalStates.set(row,{begin,sync,showWaits});
  }
@@ -14624,8 +14690,9 @@ document.addEventListener('submit',async event=>{
  const pressed=event.submitter;
  const ask=data.get('ask');
  answerNotice(item,'',true,ask);
- const finish=approvalState(row).begin(ask);
- if(!finish) return;
+ const approval=approvalState(row).begin(ask);
+ if(!approval) return;
+ const {finish}=approval;
  startListSave();
  keepGoWords(data);
  // The window item still has the state before this answer, so it does not change the List row.
@@ -14633,7 +14700,7 @@ document.addEventListener('submit',async event=>{
  const answer=readAnswer(key);
  let refreshListToken=false,result;
  try{
-  result=await sendGoAnswer(path,data,()=>{},(reason,refused)=>{
+  result=await followSend(follow=>sendGoAnswer(path,data,()=>{},(reason,refused)=>{
    finish(false);
    answer.end(false);
    if(refused) draft?.returned();
@@ -14649,7 +14716,7 @@ document.addEventListener('submit',async event=>{
    else if(data.get('words').trim())
     void checkActionWords(item,submission,data,{path,go:true,unknown:true});
   },message=>answerNotice(item,message,true,ask,true),listItemName(key),
-   pressed?.textContent.trim() || data.get('answer'),draft?.sending);
+   pressed?.textContent.trim() || data.get('answer'),id=>{follow(id);draft?.sending(id);}),approval.show);
   if(!result) return;
   if(result.applied===false){
    finish(false);
@@ -15053,7 +15120,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(unchanged){
   if(readPresses()){
    tableView.apply(false);
-   showSavedAnswers();
+   markSavedAnswers();
   }
   loadDraftRows();
   if(closedRowsFailed) loadClosedRowsWhenShown();
@@ -15103,7 +15170,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const closedReadFailed=Boolean(open && open.dataset.state!=='Closed' && hasClosedRow(fresh,open.dataset.key) &&
   !recordDetails(rowIn(fresh,open.dataset.key))?.firstElementChild);
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
- showSavedAnswers();
+ markSavedAnswers();
  if(freshEtag && freshEtag!==initialTag) delete studioStatus.dataset.studioOld;
  refreshNeeded=closedReadFailed;
  resumeQuestionFocus();
@@ -16476,7 +16543,7 @@ const storedQuestion=recordPlaceParams().get('stored-question');
 const savedStudioTop=tableView.place({revealOnLoad:true});
 tableView.bind();bindListControls();tableView.apply(true);
 restoreStudioDrafts();
-showSavedAnswers();
+markSavedAnswers();
 if(pendingStudioRows.size){
  void loadStudioRows(savedStudioTop).catch(()=>{
   if(!pendingStudioRows.size) return;

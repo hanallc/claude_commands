@@ -123,7 +123,7 @@ UPLOAD_STARTS = r"""
  window.fetch=(path,options)=>path!=='/console/pasted-image' ? send(path,options) : new Promise(done=>{
   window.uploadSignal=options.signal;
   window.uploadCount=(window.uploadCount ?? 0)+1;
-  window.failPicture=status=>done({ok:false,status});
+  window.failPicture=status=>done(new Response(null,{status}));
   // The result ends when the page has read the answer.
   window.savePicture=()=>new Promise(read=>done({ok:true,json:async()=>{
    setTimeout(read);
@@ -4946,7 +4946,7 @@ addEventListener('load',async()=>{
  const marked=pictureIsMarked(tile());
  failPicture(503);
  await marked;
- check(line().checkVisibility() && line().textContent==='The picture is not saved yet. The page tries again.',
+ check(line().checkVisibility() && line().textContent==='The picture is not saved yet, because of a fault in the Studio. Keep this page open until it is saved.',
   'The item message does not say that the picture is not saved. It says '+line().textContent);
  nextTry();
  await new Promise(done=>setTimeout(done));
@@ -5222,7 +5222,7 @@ addEventListener('load',async()=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_the_next_card_shows_that_a_picture_is_not_saved(self) -> None:
         _ = self.item_with_a_linked_card()
-        for status, line in ((503, "The picture is not saved yet. The page tries again."),
+        for status, line in ((503, "The picture is not saved yet, because of a fault in the Studio. Keep this page open until it is saved."),
                              (400, "The picture is not saved. Send tries again.")):
             with self.subTest(status=status), self.studio_review_server() as origin:
                 self.open_linked_card(origin)

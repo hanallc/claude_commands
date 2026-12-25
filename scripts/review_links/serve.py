@@ -76,7 +76,7 @@ from scripts.review_links import accounts_page, alerts_page, branch_page, change
 from scripts.review_links import console_tune, form_nonce, full_cleanup, go_ledger, item_details, linked_review_reads, machines_page, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, profile_move_runs, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, waiting_presses, workflow_page
 from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, press_order, record_table, refusal_answer_index, save_log, settings_zone
+from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, press_order, record_table, refusal_answer_index, save_fault, save_log, settings_zone
 from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, SequenceUnlinkTarget
 from scripts.review_links.start_order import StartJob
 from scripts.whoami import agent_accounts, usage_store
@@ -7107,7 +7107,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if not self.keep_unproved(error):
                     self.browser_failure(400, str(error), error)
             case list_page.GoSavedUnsent():
-                self.browser_failure(503, f"The {label} is saved. The server sends it again until it arrives.", error)
+                # The List has the answer, so this is no failed save. The server repeats the request until the read succeeds.
+                print(f"review-links List Go: {error}", file=sys.stderr)
+                self.json_response(202, {"pending": True})
             case _:
                 self.browser_failure(503, f"The {label} could not be saved. Try again.", error)
 
@@ -8051,9 +8053,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     print(f"review-links Review hold {hold_id}: {error}", file=sys.stderr)
             if preview and (progress := server.pause_actions.status(hold_id)):
                 saved = dict(progress)
-            if server.send_holds.save_failed(hold_id):
+            fault = server.send_holds.fault(hold_id)
+            if fault is not None:
                 saved = {**saved, "save_failed": True}
-            self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)
+            self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING, fault=fault)
         elif result is send_hold.HoldState.CONFIRMED:
             self.confirmed_reply(hold_id)
         elif result is send_hold.HoldState.UNDONE:
@@ -8105,7 +8108,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def json_response(self, status: int, fields: Mapping[str, object], *,
                       hold: send_hold.HoldHeader | None = None,
-                      hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None) -> None:
+                      hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None,
+                      fault: save_fault.SaveFault | None = None) -> None:
+        """Send this reply. A reply about a failed save names its cause in a header."""
+        if fault is None and status >= 500:
+            # The handler sends this reply while it handles the error of the save.
+            fault = save_fault.of(sys.exception())
         if hold is send_hold.HoldHeader.HELD and isinstance(key := fields.get("hold"), str):
             if cast(ReviewLinksServer, self.server).send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
                 self.confirmed_reply(key)
@@ -8115,12 +8123,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         content = json.dumps(fields).encode("utf-8")
         if self.direct_save is not None and hold is not send_hold.HoldHeader.HELD:
             response = send_hold.HeldResponse(status, "application/json; charset=utf-8", content,
-                                              kept=fields.get("kept") is True)
+                                              kept=fields.get("kept") is True, fault=fault or save_fault.SaveFault.OTHER)
             if self.direct_save.defer_reply(response):
                 return
         self.send_response(status)
         if fields.get("kept") is True:
             self.send_header("X-Save-Kept", "1")
+        if fault is not None:
+            self.send_header(save_fault.HEADER, fault)
         if hold is not None:
             self.send_header("X-Send-Hold", hold.value)
         if hold_outcome is not None:
@@ -8540,7 +8550,8 @@ class MacSendHolds(StudioSendHolds):
             body = json.dumps(answer).encode() if isinstance(answer, dict) else send_hold.CONFIRMED_BODY
         # The hold address answers without the X-Save-Kept header.
         kept = isinstance(answer, dict) and cast(dict[str, object], answer).get("kept") is True
-        result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""), kept)
+        result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""), kept,
+                                        save_fault.read(fields.get(save_fault.HEADER.lower())))
         named = fields.get(HOLD_ID_HEADER.lower(), "")
         return (result, status == 202 and fields.get("x-send-hold") in ("held", "pending"),
                 named if send_hold.valid_hold_id(named) else "")

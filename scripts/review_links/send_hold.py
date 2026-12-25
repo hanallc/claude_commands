@@ -24,7 +24,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 
 from scripts.lib import conf
-from scripts.review_links import press_order, save_log
+from scripts.review_links import press_order, save_fault, save_log
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.list_stop import admission
 
@@ -256,6 +256,7 @@ class HeldResponse:
     body: bytes
     location: str = ""
     kept: bool = False
+    fault: save_fault.SaveFault = save_fault.SaveFault.OTHER
 
     def needs_retry(self) -> bool:
         if self.status != 202:
@@ -501,6 +502,8 @@ class Holds:
         self._first_since: dict[str, float] = {}
         # The alert check copies these times to the hold files, so a restart keeps them.
         self._failed_since: dict[str, float] = {}
+        # The cause of the last failed try. After a restart, the next try gives it again.
+        self._faults: dict[str, save_fault.SaveFault] = {}
         self.list_stopped: bool = False
         # The alert time of each applied save that waits for a picture. The alert check reads no other hold file.
         self._picture_waits: dict[str, float] = {}
@@ -729,10 +732,13 @@ class Holds:
             raise StoreError(str(error)) from error
         return self._read_hold(refusal)
 
-    def save_failed(self, hold_id: str) -> bool:
-        """Say if the last try of this save failed. A save that waits only for its delivery did not fail."""
+    def fault(self, hold_id: str) -> save_fault.SaveFault | None:
+        """Name the cause if the last try of this save failed. A save that waits only for its delivery did not fail."""
         with self._lock:
-            return hold_id in self._failed_since
+            if hold_id not in self._failed_since:
+                return None
+            # After a restart, the hold file has only the time of the failure.
+            return self._faults.get(hold_id, save_fault.SaveFault.OTHER)
 
     def canonical_hold_id(self, hold_id: str, *, wait: float | None = None) -> str:
         """Return the original hold ID for a request that joined it.
@@ -978,14 +984,19 @@ class Holds:
             return {key: saved.copy() for key, saved in self._active.items()
                     if self._unfinished(key)}
 
-    def _retry_later(self, hold_id: str, *, failed: bool = True) -> None:
+    def _retry_later(self, hold_id: str, fault: save_fault.SaveFault | None) -> None:
         """Repeat the save. A reply that waits for a delivery proves that the server applied the save."""
         with self._lock:
             self._retrying.add(hold_id)
-            if failed:
+            if fault is not None:
                 _ = self._failed_since.setdefault(hold_id, time.time())
+                self._faults[hold_id] = fault
             else:
-                _ = self._failed_since.pop(hold_id, None)
+                self._forget_failure(hold_id)
+
+    def _forget_failure(self, hold_id: str) -> None:
+        _ = self._failed_since.pop(hold_id, None)
+        _ = self._faults.pop(hold_id, None)
 
     def _retry_reply(self, hold_id: str, reply: HeldResponse | None) -> None:
         """Repeat the save. Only a pending reply keeps its place in the order and ends the failed time."""
@@ -993,7 +1004,8 @@ class Holds:
             pending = reply is not None and reply.status == 202
             if pending:
                 self.pending_retry(hold_id)
-            self._retry_later(hold_id, failed=not pending)
+            fault = reply.fault if reply is not None else save_fault.SaveFault.OTHER
+            self._retry_later(hold_id, None if pending else fault)
 
     def first_saves(self) -> dict[str, FirstSave]:
         """Return the oldest open save of each order group and the start of its alert time."""
@@ -1176,7 +1188,7 @@ class Holds:
                     if timer := self._timers.pop(hold_id, None):
                         timer.cancel()
                     _ = self._retry_delays.pop(hold_id, None)
-                    _ = self._failed_since.pop(hold_id, None)
+                    self._forget_failure(hold_id)
                     del self._active[hold_id]
                     del self._targets[hold_id]
                     del self._order[hold_id]
@@ -1277,7 +1289,7 @@ class Holds:
                 if not self._may_release(hold_id) or hold_id in self._waiting_for_list:
                     return
                 self._recovering.discard(hold_id)
-                self._retry_later(hold_id)
+                self._retry_later(hold_id, save_fault.of(error))
                 self._finish_release(hold_id)
                 self._lock.notify_all()
 
@@ -1389,7 +1401,7 @@ class Holds:
                 answered = self._send(hold_id)
         except Exception as error:
             print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
-            self._retry_later(hold_id)
+            self._retry_later(hold_id, save_fault.of(error))
         finally:
             with self._lock:
                 if answered:
@@ -1417,7 +1429,7 @@ class Holds:
             self._start_timer(hold_id, delay)
             return
         _ = self._retry_delays.pop(hold_id, None)
-        _ = self._failed_since.pop(hold_id, None)
+        self._forget_failure(hold_id)
         del self._active[hold_id]
         del self._targets[hold_id]
         del self._order[hold_id]
@@ -1428,6 +1440,7 @@ class Holds:
         saved = self._active[hold_id]
         path, headers, body = saved["path"], saved["headers"], base64.b64decode(saved["body"])
         outcome: HoldReplayOutcome
+        fault = save_fault.SaveFault.OTHER
         try:
             if saved["state"] == "applying":
                 if self._check is None:
@@ -1461,7 +1474,7 @@ class Holds:
                 self._write(hold_id, {**saved, "state": "applying", "request_id": hold_id})
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
-            self._retry_later(hold_id, failed=not isinstance(error, MessagePending))
+            self._retry_later(hold_id, None if isinstance(error, MessagePending) else save_fault.of(error))
             return False
         try:
             if self._check is not None:
@@ -1480,9 +1493,10 @@ class Holds:
                 outcome = self._replay(path, headers, body)
         except (OSError, http.client.HTTPException, ValueError) as error:
             outcome = HoldReplayUnconfirmed(f"The held send failed: {error}")
+            fault = save_fault.of(error)
         if not isinstance(outcome, HeldResponse):
             if self._check is not None:
-                self._retry_later(hold_id)
+                self._retry_later(hold_id, fault)
             else:
                 with self._lock:
                     self._failed[hold_id] = replay_response(hold_id, outcome)
@@ -1842,7 +1856,8 @@ def replay_to(address: str, port: int) -> Replay:
             connection.endheaders(body)
             answer = connection.getresponse()
             return HeldResponse(answer.status, answer.getheader("Content-Type") or "text/plain; charset=utf-8",
-                                answer.read(), answer.getheader("Location") or "", answer.getheader("X-Save-Kept") == "1")
+                                answer.read(), answer.getheader("Location") or "", answer.getheader("X-Save-Kept") == "1",
+                                save_fault.read(answer.getheader(save_fault.HEADER)))
         except (OSError, http.client.HTTPException, ValueError):
             return HoldReplayUnconfirmed()
         finally:
