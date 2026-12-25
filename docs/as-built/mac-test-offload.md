@@ -732,13 +732,14 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   An `invalid placement answer`, a missing placement and a closed or unknown placement stay a failure of the step.
 - **Refusal before a command starts.** The attempt keeps its own refusal reason, also when the runner cannot prove that the build folder is clear.
   When the holder gives no reply to the clear order because the link failed, the reasons `state` and `copy` become `unreachable`.
-  A link that fails before the folder confirmation also gives `unreachable`, because the runner sends a command only after it.
-  Without proof of a failed link, a missing confirmation is a lost run.
+  A link that fails before the folder confirmation, or a time limit there, also gives `unreachable`, because the runner sends a command only after it.
+  Each other missing or wrong confirmation is a lost run.
   When the claim stays, or when the link of the gate failed before a command started, the run prints one of two sentences.
   The claim watcher releases a kept claim, and the queue can place the step before that.
   - The clear order got no reply, or the gate link failed and the claim is released: `mac_test: the link to the Mac failed before a command started. The Mac frees its build folder by itself.`
   - Another cause, or a process on the Mac holds the folder: `mac_test: no command started on the Mac. The claim stays until a check proves that the Mac is clear.`
   When the link of the gate failed after an earlier Cargo command ended with success, the run prints this sentence in place of the two: `mac_test: the link to the Mac failed before the next Cargo command of the step started. The step runs again from its start.`
+  After a restart of the Mac during the cleanup, the run prints none of the three sentences.
 - A lost run with unconfirmed cleanup prints `mac_test: the Mac did not confirm the end of the run: <detail>. The claim stays until a check proves that the Mac is clear.`
 - The native Mac runner reports an attempt-keyed verdict and a legacy `mac_exit=<n>` line.
   `stream_mac_run` requires the matching key for a native verdict.
