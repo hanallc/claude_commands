@@ -45,20 +45,40 @@ Other changes keep the number. A row without a delivery duty has no `delivery_ge
 
 After each staff transaction, the staff writer runs `cargo-courier staff-index build --staff <record>` in the staff lock. The program name is `courier.program` in `send.conf`.
 A transaction with no change runs it also, so the next staff call repairs a stopped run. The writer searches the PATH, then `~/.local/bin` and `~/.cargo/bin`, because a service can have a shorter PATH.
-If the program is absent and there is no index, nothing runs. If there is an index, an absent program is a failure. A private record (`STAFF_FILE`) gets no index.
+If the program is absent and there is no index, nothing runs and no failure stays saved. If there is an index, an absent program is a failure. A private record (`STAFF_FILE`) gets no index.
 A failure prints one line to stderr and keeps the staff write. `cargo-courier` refuses the old index as stale.
 `staff.index.fault.json` beside the record keeps the failures in sequence. A good build removes the file. If the removal fails, the writer prints one line and counts no failure.
-From the second failure in sequence, the writer starts `courier_index_notice.py`, which sends a notice to the holder of `message-owner-notices`.
+From the second failure in sequence, the writer or the scan starts `courier_index_notice.py`, which sends a notice to the holder of `message-owner-notices`.
 The time of the first failure is the key of the notice. `send.py` accepts one notice for each key, so the holder gets one until a build is good.
 A failure 600 s or more after the last start starts the process again. Thus a send that failed is tried again at most 6 times an hour. Errors of the send go to `staff.index.notice.log`.
-A build has a limit of 5 s. After a build reached the limit, staff writes do not start the program for 60 s. The index stays old until the first staff call after that time.
+A build has a limit of 5 s. After a build reached the limit, staff writes and scans do not start the program for 60 s. The index stays old until the first staff call or scan after that time.
 The Mac copy runs the same command on the Mac after it replaces the record there. It searches the same folders.
-If that build fails, its error text goes to `mac-copy.log` beside the record on natedev. Nothing counts this failure, and nothing reports it.
+If that build fails, its error text goes to `mac-copy.log` beside the record on natedev. The copy does not count this failure. If the Mac has an index, that index is then older than the record. A scan on the Mac builds it again, counts its own failures and sends the notice from the second one.
+
+The staff writer starts `cargo-courier` for the rows of its machine that have the mailbox `cargo-courier`. Without such a row it reads and writes no file for this. A row without a machine gets no start.
+A row has two mailboxes: `staff-<id>`, and the mailbox of its current conversation. That is `session-<conversation id>` for Claude, or `codex-<conversation id>` for Codex. A row without a conversation has only `staff-<id>`.
+Each start that is owed is a file in `staff.courier.due` beside the record. The name of a mailbox is for `cargo-courier wake --mailbox <name>`, and `restore` is for `cargo-courier restore`. Each mailbox has its own file and its own start, so a failure of one does not stop the other. The file holds its reason: the time when it became due and a unique word. Its change time is the time of the last start, and 0 before the first start. A new reason replaces the file.
+A stored change that lets a member take mail again makes its two wakes due: a new session, the end of a pause or an exit, a new row, a move to this machine, or a mailbox that became `cargo-courier`. The writer saves the files in the staff lock before the record. A member that is still paused or exited gets none.
+`staff.recover_after_restart` makes the two wakes due and starts them when a session resumes with no row change. A paused or exited member gets none.
+A boot identity that differs from `staff.courier.boot` beside the record makes a restore due. A machine without a readable boot identity (macOS) gets no restore.
+After the release of the lock, each staff transaction starts the new wakes and each due file whose last start is 60 s ago or more. The process removes the file only after an end with 0, and only if the file still has the reason of that start. The writer removes the file of a mailbox that no such row has, for example the mailbox of an old conversation. It keeps such a file while its reason is less than 60 s old, because another writer saves the file before the row. The first staff write after that time removes it. Nothing starts such a file, and it gives no notice.
+The scan timer `director-group-retry-<platform>` calls `staff.check_courier_work` before it scans the director groups. It starts no wake and no restore, and it does not look at the boot. `cargo-courier` or a staff write starts them.
+The call builds the index if `staff.index.fault.json` exists, or if the index is older than the record. If a staff writer holds the lock, that writer builds it.
+Then it sends each owed notice and waits for the notice programs. The limit of this wait is 15 s in total, because systemd stops the programs at the end of the scan.
+After a good send, the scan sets the change time of the due file to 2038 (`NOTICE_SENT`). Thus the scan sends no second notice. The next staff write starts the file at once. After a failed send, the scan saves the time of the try. The next try comes in the next period of 600 s. A failed notice moves the next start of a staff write by 60 s at most.
+The scan also removes the file of a mailbox that no such row has, if that file owes a notice. It gives a damaged file a new reason.
+Without a staff write, the first notice starts about 695 s at most after the last reason, while the timer runs: the age of 600 s, an earlier scan of 60 s, an interval of 30 s and an index build of 5 s. A staff write does not make this time longer. The notices of the other due files come after it in the same scan, or in a later scan when the 15 s end.
+Each session start on the machine that writes the staff record starts the timer if it is absent. A staff write does not start the timer. A session start on the Mac does this only if a row of the Mac has the mailbox.
+The writer does not wait. A failure prints one line to stderr and keeps the staff write. Errors of the program go to `staff.courier.log` beside the record.
+A due file owes a notice when its reason is 600 s old. It gets one try in each period of 600 s after that, at the first start of a staff write or at the first scan. `_owes_notice` decides this for the staff write and the scan. `courier_index_notice.py` sends the notice. It names the mailbox or the restore, the log and the command to run by hand.
+The notice of the scan also names the cause: `cargo-courier` is not found, no start was made, or no start ended with 0. For the last cause it quotes the last line of `staff.courier.log` if the log is newer than the reason. All mailboxes write to this log.
+The reason is the key of the notice, so `send.py` accepts it one time.
+A private record (`STAFF_FILE`) starts nothing.
 
 `StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). No program writes it yet.
 An absent field means `send.py`. The value `cargo-courier` means that cargo-courier owns the mail for `staff:<id>` of that row.
-Another value gives `UnknownMailboxOwner`, and `session_send.send_argv` then refuses each send that cargo-courier could take, and names the row.
-If the program of cargo-courier is absent, `send_argv` refuses the send in the same way. It searches the same folders as the staff writer.
+Another value gives `UnknownMailboxOwner`, and `session_send.send_argv` then selects `refused_send.py` for each send that cargo-courier could take. That program refuses the send and names the row.
+If the program of cargo-courier is absent, `refused_send.py` refuses the send in the same way. `send_argv` searches the same folders as the staff writer.
 The holder of `MESSAGE_OWNER_NOTICES` gets one notice for each wrong value, and one notice each day (UTC) for each machine and name of an absent program. If the notice fails, the send stays refused and stderr gives the cause.
 The lock check in `send.py` comes before the first row gets the field. It covers the sends with an option that only `send.py` accepts.
 
@@ -455,7 +475,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/berth/holders.py` | read | local_snapshot; `holder_name` gives the unit name of a reservation holder to the notices and to the command that shows all holders |
 | `scripts/hooks/berth_edit_check.py` | read | caller_identity, local_snapshot, by_member_reference, owner_of, OpenRun |
 | `scripts/hooks/review_hold_delivery.py` | read | StaffSnapshot (type), RetiredProducer; key_in gives a producer row its message group key |
-| `scripts/hooks/session-start-review-hold.py` | read | local_snapshot, StaffSnapshot, recover_after_restart; finds the current staff ID for review delivery and asks for the messages that a stopped process lost |
+| `scripts/hooks/session-start-review-hold.py` | read | local_snapshot, StaffSnapshot, recover_after_restart, needs_courier_scan; finds the current staff ID for review delivery and asks for the messages that a stopped process lost |
 | `scripts/hooks/prompt_steps.py` | read | StaffSnapshot (type); its callers read the row |
 | `scripts/hooks/session-start-pane-record.py` | write | runtime_id, native_id, session_staff.record_membership. On Claude startup, staff_start.record_hook_start records the staff start. |
 | `scripts/hooks/session-start-direct-resume.py` | read | local_by_current_session, unit_command. The Codex role-start hook and the Claude hooks restore the current role and run instructions. |
@@ -487,10 +507,13 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
 | `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run; snapshot, `producer_map.producer_for` and `Duty.KEPT_BRANCHES` find the receiver of a saved commit |
 | `scripts/lint/tmp_sweep.py` | read | snapshot, StaffRow, StaffId; keeps the runs and sessions of staff rows |
+| `scripts/list_copy/full_run.py` | read | local_snapshot, by_id, snapshot, list_keeper_id, StaffId, StaffRow, StaffSnapshot (type), OpenRun; reads the staff file of the sealed copy to find the owners to move, the test roles, the List producer and the name of the producer that gets the Go. Before the box starts, it reads the open runs in the staff file of this machine. |
 | `scripts/list_copy/inside.py` | read | Uses `local_snapshot`, `list_keeper_row`, `active` and `parent_of` to select the List producer and a unit from the copy. |
 | `scripts/list_copy/manifest.py` | read | `with_productions` uses `decode_authority_snapshot` on the copied staff file. It selects each local showrunner with a `LiveDoc`, including paused and exited rows. `production_merge_git` identifies each merge worktree and its branch. |
 | `scripts/list_copy/proof.py` | read | `StaffId` identifies the keeper of the items that the seal proof makes. |
 | `scripts/list_copy/validation.py` | read and write | local_snapshot, record_path, native_id, list_keeper_id, StaffId, StaffRow, ReportsTo; adds the test roles of a validation run to the staff file of the sealed copy only |
+| `scripts/list_copy/validation_flow.py` | write | Uses the `set-hold` command of the staff tool to pause and resume a test unit in the staff file of the sealed copy only. |
+| `scripts/list_copy/validation_work.py` | read | `StaffId` makes the path of the queue order of a test unit. It reads no staff file. |
 | `scripts/maintenance/agent_notes_job.py` | read | snapshot |
 | `scripts/maintenance/folder_size.py` | read | snapshot and active select producers. LiveDoc supplies the recorded path. StaffId identifies the notice recipient. |
 | `scripts/maintenance/herdr_upkeep.py` | read | StaffRefused reports a staff read failure during the scheduled List check. |
@@ -499,15 +522,17 @@ The shared pane launch builder uses `set_home`.
 | `scripts/mac_test/mac_test.py` | read | initial_snapshot, by_id, StaffId; holder_name shows the current name of a fixed holder key, delivery_target sends to the staff id |
 | `scripts/message/escalate.py` | read | active, snapshot |
 | `scripts/message/failed_lookup.py` | read | snapshot |
+| `scripts/message/refused_send.py` | read | snapshot finds the reader of the notice about an unknown mailbox owner or an absent cargo-courier. |
 | `scripts/message/review_hold.py` | read | StaffRow, StaffId; director_pause reads the pause and resume fields of a row |
 | `scripts/message/list_keeper_identity.py` | read | snapshot; holder returns the current_session of the List producer row (`staff.list_keeper_id()`) |
+| `scripts/message/mailbox_guard.py` | read | StaffRow.mailbox_owner, local_recipient, local_snapshot, record_path, session_member |
 | `scripts/message/postmaster.py` | read | snapshot, StaffSnapshot, by_id |
 | `scripts/message/rca.py` | read | active, snapshot |
 | `scripts/message/recipient_test_support.py` | read | staff.json path |
 | `scripts/message/roster.py` | read | initial_snapshot, runtime_id, supplied_snapshot |
 | `scripts/message/send.py` | write | Resolves recipients and checks receipts. Reserves, starts, and settles test deliveries through the staff authority. |
 | `scripts/message/send_test_support.py` | write | The fixture supplies staff snapshots, publishes a test owner, and checks delivery receipts in a private staff file. |
-| `scripts/message/session_send.py` | read | local_recipient, MailboxOwner, UnknownMailboxOwner and UnresolvedStaffName select the sender program for a staff recipient. snapshot finds the reader of the notice about an unknown mailbox owner or an absent cargo-courier. `courier_index.find_courier` gives the path of cargo-courier. |
+| `scripts/message/session_send.py` | read | local_recipient, MailboxOwner, UnknownMailboxOwner and UnresolvedStaffName select the sender program for a staff recipient. `courier_index.find_courier` gives the path of cargo-courier. |
 | `scripts/message/sessions.py` | read | current_session_target |
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
@@ -529,7 +554,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/change_routing.py` | read | duty_holder and resolve_member_reference select the document fallback. authority_snapshot checks if an alert is necessary. |
 | `scripts/production/codex_hard_stop.py` | read | runtime_id identifies a Claude process's session to protect it during a move. |
 | `scripts/production/completion_receipt.py` | read | native_id |
-| `scripts/production/courier_index_notice.py` | read | `Duty.MESSAGE_OWNER_NOTICES`; duty_alert.recipient gives the receiver of the notice for a failed index build |
+| `scripts/production/courier_index_notice.py` | read | `Duty.MESSAGE_OWNER_NOTICES`; duty_alert.recipient gives the receiver of the notice for a failed index build or a due start of cargo-courier that stays |
 | `scripts/production/delegate.py` | read | `snapshot` and `by_current_session` identify the producer and target. `qualified_name` and `worktree_host` check the name and machine. |
 | `scripts/production/delivery_state.py` | read | staff.json path |
 | `scripts/production/demote_showrunner.py` | write | authority_snapshot, by_id, change_director, cli_result, initial_snapshot, move, operation, restore_profile_directors, snapshot |
@@ -612,6 +637,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/queue_move.py` | read | snapshot, for the rows of the owner queue |
 | `scripts/production/queue_order.py` | read | none (StaffId type for the owner queue file) |
 | `scripts/production/record_store.py` | read | `list_keeper_id` gives the List producer ID; `by_id`, `rows_by_id` and `pending_retire` find the active producer row for `list_keeper` and `list_keeper_row` (List 3016). |
+| `scripts/production/removal_yes.py` | read | `snapshot`, `active` and `PresentWorktree` find the producer of a transcript for nate's typed yes, and check that the producer of a yes record is active. `StaffRefused` stops one notice. `Duty.BUILD_FOLDER_SWEEP_ALERTS` with `duty_alert.recipient` finds the receiver when the record gives no active producer. |
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |
 | `scripts/production/repair_list_requesters.py` | read | `snapshot` maps each producer name to its staff ID; `caller_identity` and `by_current_session` verify the caller (List 3016). |
@@ -736,7 +762,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/profile_switch_journal.py` | read | StaffRow.from_json reads the saved source and rollback owner of a profile switch journal. |
 | `scripts/agents/profile_switch_pane.py` | read | NativeFamily types the agent family of a saved pane. |
 | `scripts/agents/member_launch.py` | read | local_snapshot finds the staff row for the requested session, staff ID or exact unit worktree. delivery_locks keeps a delivery holder on the family of its duty. |
-| `scripts/agents/shutdown.py` | write | begin_resume, confirm_retired_copy_cleanup, exit, finish_resume, finish_retired_copy_cleanup, finish_unit_retirement, pause, remove_retired_unit, remove_showrunner_for_retirement, remove_unit_for_retirement, rename, resume, set_hold |
+| `scripts/agents/shutdown.py` | write | begin_resume, check_courier_work, confirm_retired_copy_cleanup, exit, finish_resume, finish_retired_copy_cleanup, finish_unit_retirement, pause, remove_retired_unit, remove_showrunner_for_retirement, remove_unit_for_retirement, rename, resume, set_hold |
 | `scripts/agents/shutdown_record.py` | read | snapshot, read and write staff rows in a profile switch journal |
 | `scripts/agents/unit_retirement.py` | read | StaffRow, WorktreeUnfilled, operation_fds |
 | `scripts/agents/stop_results.py` | read | StaffRow and backend types (type check only) |
@@ -760,7 +786,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/style/style_plan_test_support.py` | read | staff.json path |
 | `scripts/style/style_proposals.py` | read | snapshot, caller_identity, by_current_session |
 | `scripts/style/style_sync.py` | read | local_snapshot, caller_identity, doc_owner |
-| `scripts/style/ticket_live_trial.py` | read | local_snapshot, StaffSnapshot.encode for the private trial |
 | `scripts/style/unit_files.py` | read | snapshot |
 | `scripts/test_times/show.py` | read | snapshot and MemberSources.member select the showrunner document for module rankings. |
 | `scripts/usage/agents_log.py` | read | local_snapshot, OpenRun |

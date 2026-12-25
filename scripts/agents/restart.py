@@ -316,11 +316,13 @@ def _other_machine_refusal(row: staff.StaffRow, settings: models_registry.Launch
 
 def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                            settings: models_registry.LaunchSettings, label: str, operation: str, *,
-                           resume_source: bool = False,
+                           resume_source: bool = False, started: bool = False,
                            configuration: models_registry.LaunchModelConfiguration | None = None,
                            mode: staff.CodeMode | staff.NoCodeMode | staff.UnchangedCodeMode =
                            staff.UnchangedCodeMode.CURRENT) -> ProfileSwitchLaunch:
-    """Check the enrolled role, launch host and account before changing its owner."""
+    """Check the enrolled role, launch host and account before changing its owner.
+
+    A destination that already started needs no capacity check."""
     from scripts.agents import remote
     from scripts.herdr import worker_panes
 
@@ -340,7 +342,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
         account = (accounts.CodexWorkersAccount(label, row.home.path) if settings.kind == "codex"
                    else accounts.NamedAccount(label, row.home.path))
     else:
-        account = accounts.check_profile_switch_account(settings.kind, label)
+        account = accounts.check_profile_switch_account(settings.kind, label, completed=started)
     if configuration is None:
         configuration = models_registry.current_launch_snapshot()
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission = DirectorSwitchAdmission()

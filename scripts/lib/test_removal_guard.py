@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
@@ -777,6 +778,80 @@ class RemovalGuardTests(unittest.TestCase):
         empty_repo.mkdir()
         with guard.check(empty_repo) as checked:
             self.assertEqual(checked.form, removal_guard.Form.EMPTY_REPO)
+
+    def test_only_the_exact_verify_form_matches(self) -> None:
+        digits = "0123456789abcdef" * 4
+        name = f"w-{digits}"
+        guard = self.guard()
+        for repo in ("sample", "verify"):
+            path = self.root / repo / ".verify" / name
+            path.mkdir(parents=True)
+            with self.subTest(path=path), guard.check(path) as checked:
+                self.assertIs(checked.form, removal_guard.Form.VERIFY)
+        unmatched = removal_guard.RefusalReason.UNMATCHED_FORM
+        unapproved = removal_guard.RefusalReason.UNAPPROVED_REPO
+        cases = [
+            (("sample", ".verify"), unmatched), (("verify", ".verify"), unmatched),
+            *((("sample", ".verify", near), unmatched) for near in (
+                "x", "w-", f"w-{digits[1:]}", f"w-{digits}0", f"w-{digits.upper()}", f"W-{digits}", f"{name}.lock",
+                f"{name}.lease.json", f"{name}\n", digits)),
+            (("sample", ".verify", name, "debug"), unmatched), (("sample", ".Verify", name), unmatched),
+            (("sample", "verify", name), removal_guard.RefusalReason.UNAPPROVED_UNIT),
+            (("unknown", ".verify", name), unapproved), (("Verify", ".verify", name), unapproved),
+            (("session", ".verify", name), removal_guard.RefusalReason.OUTSIDE_ROOT),
+            *((("verify", *parts), unapproved) for parts in (
+                ("unit", "short"), ("unit", "42"), ("ci", "42"), ("unit",), (), ("main",), ("unit", name))),
+        ]
+        for parts, reason in cases:
+            with self.subTest(parts=parts), self.assertRaises(removal_guard.Refused) as result:
+                _ = guard.matching_form(parts)
+            self.assertIs(result.exception.reason, reason, parts)
+        self.assertIs(guard.matching_form(("sample", "unit", name)), removal_guard.Form.SHORT)
+
+    def refused_forms(self, guard: removal_guard.RemovalGuard, cases: tuple[tuple[str, ...], ...],
+                      reason: removal_guard.RefusalReason) -> None:
+        for parts in cases:
+            with self.subTest(parts=parts), self.assertRaises(removal_guard.Refused) as result:
+                _ = guard.matching_form(parts)
+            self.assertIs(result.exception.reason, reason, parts)
+
+    def test_the_dot_name_alone_is_refused_in_each_other_form(self) -> None:
+        names = removal_guard.KnownNames(frozenset(("sample", ".verify")), frozenset(("unit", ".verify")))
+        guard = replace(self.guard(), names=names)
+        self.assertIs(guard.matching_form(("sample", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+        self.refused_forms(guard, (
+            ("sample", ".verify", "short"), ("sample", ".verify", "42"), ("sample", ".verify"),
+            (".verify", "unit", "short"), (".verify", "unit"), (".verify", "main"), (".verify",),
+        ), removal_guard.RefusalReason.UNMATCHED_FORM)
+
+    def test_the_repository_name_verify_alone_is_refused_in_each_other_form(self) -> None:
+        guard = self.guard()
+        self.assertIs(guard.matching_form(("verify", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+        self.refused_forms(guard, (
+            ("verify", "unit", "short"), ("verify", "unit", "42"), ("verify", "unit"), ("verify", "main"), ("verify",),
+        ), removal_guard.RefusalReason.UNAPPROVED_REPO)
+
+    def test_the_unit_name_verify_alone_is_refused_in_each_other_form(self) -> None:
+        guard = self.guard()
+        # Without the dot rule, only the list of unit names refuses the name.
+        with mock.patch.object(removal_guard, "NAME", removal_guard.PART_NAME):
+            self.assertIs(guard.matching_form(("sample", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+            self.refused_forms(guard, (
+                ("sample", ".verify", "short"), ("sample", ".verify", "42"), ("sample", ".verify"),
+            ), removal_guard.RefusalReason.UNAPPROVED_UNIT)
+
+    def test_a_verify_output_needs_its_config_entry_and_has_no_parts(self) -> None:
+        path = self.root / "sample" / ".verify" / f"w-{'0' * 64}"
+        part = path / "debug" / "deps"
+        part.mkdir(parents=True)
+        with self.assertRaises(removal_guard.Refused) as result, self.guard().check_part(path, part):
+            self.fail("the guard approved the part")
+        self.assertIs(result.exception.reason, removal_guard.RefusalReason.UNMATCHED_FORM)
+        template = f" {self.root.joinpath(*removal_guard.Form.VERIFY.value)}"
+        text = self.config.read_text()
+        self.assertEqual(text.count(template), 1)
+        _ = self.config.write_text(text.replace(template, ""))
+        self.assert_refused(path, removal_guard.RefusalReason.UNMATCHED_FORM)
 
     def test_bad_mount_reader_refuses(self) -> None:
         def unreadable() -> tuple[Path, ...]:

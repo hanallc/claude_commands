@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process, run as managed_run
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 import fcntl
@@ -50,6 +51,18 @@ QUEUE = r'''
 root=$FAKE_QUEUE_STATE
 { for arg in "$@"; do printf '%s\037' "$arg"; done; printf '\n'; } >> "$root/events"
 if [ "$1" = place-step ]; then
+    receipt= episode= previous=
+    for arg in "$@"; do
+        case $previous in
+            --assignment-file) [ -n "$receipt" ] || receipt=$arg ;;
+            --episode) [ -n "$episode" ] || episode=$arg ;;
+        esac
+        previous=$arg
+    done
+    # A test gives its own reply with the shell lines of this file.
+    if [ -e "$root/reply.sh" ]; then
+        . "$root/reply.sh"
+    fi
     if [ "$FAKE_QUEUE_BUSY" = 1 ]; then
         echo "waiting for the Mac"
         exit 78
@@ -65,14 +78,6 @@ if [ "$1" = place-step ]; then
     if [ -e "$root/block-on-placement.json" ]; then
         mv "$root/block-on-placement.json" "$MAC_TEST_STATE_DIR/block.json"
     fi
-    receipt= episode= previous=
-    for arg in "$@"; do
-        case $previous in
-            --assignment-file) [ -n "$receipt" ] || receipt=$arg ;;
-            --episode) [ -n "$episode" ] || episode=$arg ;;
-        esac
-        previous=$arg
-    done
     if [ "$FAKE_QUEUE_SIDECARS" = 1 ]; then
         : > "$receipt.wait"
         : > "$receipt.queued"
@@ -436,6 +441,10 @@ class QueueRunTests(unittest.TestCase):
         command[3:3] = ["--caller-fd", "3"]
         return ["sh", "-c", 'exec 3<&0 0</dev/null; exec "$@"', "queue-fixture", *command]
 
+    @staticmethod
+    def episode(event: list[str]) -> str:
+        return event[event.index("--episode") + 1]
+
     def events(self, root: Path) -> list[list[str]]:
         return [line.split("\x1f")[:-1] for line in (root / "events").read_text().splitlines()]
 
@@ -779,10 +788,10 @@ class QueueRunTests(unittest.TestCase):
                 block = Path(environment["MAC_TEST_STATE_DIR"]) / "block.json"
                 block.parent.mkdir()
                 self.write_block(root / "block-on-placement.json" if block_after_request else block)
-                previous = ["place-step", "cancel-placement"] if block_after_request else []
+                previous = ["place-step", "claim-failed"] if block_after_request else []
                 waits = 0
 
-                def release_after_two_waits() -> None:
+                def release_after_two_waits(_step: str, _record: int) -> None:
                     nonlocal waits
                     waits += 1
                     self.assertTrue(block.is_file())
@@ -793,12 +802,12 @@ class QueueRunTests(unittest.TestCase):
                         block.unlink()
 
                 with (mock.patch.dict(os.environ, environment, clear=True),
-                      mock.patch.object(mac_queue_run, "wait_to_retry", side_effect=release_after_two_waits),
+                      mock.patch.object(mac_queue_run, "wait_for_change", side_effect=release_after_two_waits),
                       redirect_stdout(io.StringIO()) as output):
                     self.assertEqual(mac_queue_run.main(self.command(root, "run")[3:]), 0)
                 self.assertEqual(waits, 2)
                 self.assertEqual(output.getvalue().splitlines(), [
-                    "Waiting for the Mac block held by fixture-holder: fixture work needs the Mac",
+                    "waiting for mac: the Mac is blocked",
                     "Mac output", "mac_exit=0",
                 ])
                 self.assertTrue((root / "remote").is_file())
@@ -892,16 +901,16 @@ if sys.argv[1] == "prepare":
                         for path in receipts.glob("*" + suffix):
                             path.unlink()
 
-            def release_block() -> None:
+            def release_block(_step: str, _record: int) -> None:
                 self.assertFalse((root / "prepared").exists())
                 self.assertFalse((root / "remote").exists())
-                self.assertEqual([event[0] for event in self.events(root)], ["place-step", "cancel-placement"])
+                self.assertEqual([event[0] for event in self.events(root)], ["place-step", "claim-failed"])
                 self.assertEqual(list(receipts.iterdir()), [])
                 block.unlink()
 
             with (mock.patch.dict(os.environ, environment, clear=True),
                   mock.patch.object(mac_queue_run, "clean_ended_runs", side_effect=block_after_placement),
-                  mock.patch.object(mac_queue_run, "wait_to_retry", side_effect=release_block) as wait,
+                  mock.patch.object(mac_queue_run, "wait_for_change", side_effect=release_block) as wait,
                   redirect_stdout(io.StringIO()) as output):
                 status = mac_queue_run.main(["--lifecycle-script", str(callback), *self.command(root, "run")[3:]])
             self.assertEqual(status, 0)
@@ -909,7 +918,7 @@ if sys.argv[1] == "prepare":
             self.assertTrue((root / "prepared").is_file())
             self.assertTrue((root / "remote").is_file())
             self.assertEqual(output.getvalue().splitlines(), [
-                "Waiting for the Mac block held by fixture-holder: fixture work needs the Mac",
+                "waiting for mac: the Mac is blocked",
                 "Mac output", "mac_exit=0",
             ])
 
@@ -933,6 +942,7 @@ if sys.argv[1] == "prepare":
                 with (mock.patch.dict(os.environ, environment, clear=True),
                       mock.patch.object(mac_queue_run, "run_callback") as lifecycle,
                       mock.patch.object(mac_queue_run, "wait_to_retry") as wait,
+                      mock.patch.object(mac_queue_run, "wait_for_change") as change_wait,
                       redirect_stdout(io.StringIO()) as output):
                     status = mac_queue_run.main(["--lifecycle-script", str(callback), *self.command(root, "run")[3:]])
 
@@ -940,6 +950,7 @@ if sys.argv[1] == "prepare":
                 self.assertEqual(output.getvalue(), expected)
                 lifecycle.assert_not_called()
                 wait.assert_not_called()
+                change_wait.assert_not_called()
                 self.assertTrue(block.is_file())
                 self.assertFalse((root / "remote").exists())
                 self.assertEqual([event[0] for event in self.events(root)], ["place-step", "cancel-placement"])
@@ -959,26 +970,31 @@ if sys.argv[1] == "prepare":
                     expected = f"Waiting for a readable Mac block record: {block}"
                 else:
                     self.write_block(pending)
-                    expected = "Waiting for the Mac block held by fixture-holder: fixture work needs the Mac"
+                    expected = "waiting for mac: the Mac is blocked"
                 waits = 0
 
-                def release_block() -> None:
+                def release_block(*_wait: str | int) -> None:
                     nonlocal waits
                     waits += 1
                     self.assertTrue(block.is_file())
                     self.assertFalse((root / "remote").exists())
-                    self.assertEqual([event[0] for event in self.events(root)], ["place-step", "cancel-placement"])
+                    self.assertEqual([event[0] for event in self.events(root)], ["place-step", "claim-failed"])
                     block.unlink()
 
                 with (mock.patch.dict(os.environ, environment, clear=True),
-                      mock.patch.object(mac_queue_run, "wait_to_retry", side_effect=release_block),
+                      mock.patch.object(mac_queue_run, "wait_to_retry" if unreadable else "wait_for_change",
+                                        side_effect=release_block),
                       redirect_stdout(io.StringIO()) as output):
                     self.assertEqual(mac_queue_run.main(self.command(root, kind)[3:]), 0)
                 self.assertEqual(waits, 1)
                 self.assertEqual(output.getvalue().splitlines(), [expected, "Mac output", "mac_exit=0"])
                 self.assertTrue((root / "remote").is_file())
                 self.assertEqual([event[0] for event in self.events(root)],
-                                 ["place-step", "cancel-placement", "place-step", "cancel-placement"])
+                                 ["place-step", "claim-failed", "place-step", "cancel-placement"])
+                placed, failed, placed_again, _ = self.events(root)
+                self.assertEqual(failed[1:], ["--assignment-file", placed[placed.index("--assignment-file") + 1],
+                                              "--reason", "blocked"])
+                self.assertEqual(self.episode(placed), self.episode(placed_again))
 
     def test_shot_waits_for_a_block_after_its_placement(self) -> None:
         self.check_kind_waits_for_a_block_after_its_placement("shot")
@@ -988,6 +1004,55 @@ if sys.argv[1] == "prepare":
 
     def test_probe_waits_for_a_block_after_its_placement(self) -> None:
         self.check_kind_waits_for_a_block_after_its_placement("probe")
+
+    def check_kind_keeps_one_episode_while_the_mac_is_busy(self, kind: str) -> None:
+        """The wait asks the queue only when its episode line changes. A refusal of the queue ends the call."""
+        for refused in (False, True):
+            with self.subTest(refused=refused), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                environment = {**queue_fixture(root), "CODEX_THREAD_ID": "other-session", "BUILDLOG_DIR": str(root / "buildlog")}
+                check_seconds = 0.05
+                _ = write_config_fixture(root / "config/build_admission.conf", f"waiting_pass_seconds={check_seconds}\n")
+                block = Path(environment["MAC_TEST_STATE_DIR"]) / "block.json"
+                block.parent.mkdir()
+                episodes = root / "buildlog/admission/episodes"
+                episodes.mkdir(parents=True)
+                reply = root / "reply.sh"
+                _ = reply.write_text('echo "waiting mac" > "$BUILDLOG_DIR/admission/episodes/$episode"\n'
+                                     + 'echo "resource mac busy"\nexit 78\n')
+
+                def change_the_answer() -> list[str]:
+                    wait_until(lambda: (root / "events").exists() and self.events(root) != [], root, watch_writes=True)
+                    time.sleep(check_seconds * 10)
+                    busy = [event[0] for event in self.events(root)]
+                    if refused:
+                        self.write_block(block)
+                        _ = reply.write_text("printf 'refused\\tblocked\\n'\nexit 2\n")
+                    else:
+                        reply.unlink()
+                    line, = episodes.iterdir()
+                    _ = line.write_text("waiting\n")
+                    return busy
+
+                with (mock.patch.dict(os.environ, environment, clear=True), ThreadPoolExecutor(1) as pool,
+                      redirect_stdout(io.StringIO()) as output):
+                    changes = pool.submit(change_the_answer)
+                    self.assertEqual(mac_queue_run.main(self.command(root, kind)[3:]), 2 if refused else 0)
+                self.assertEqual(changes.result(), ["place-step"])
+                self.assertEqual(output.getvalue().splitlines(), [
+                    "resource mac busy", *(["refused\tblocked"] if refused else ["Mac output", "mac_exit=0"])])
+                events = self.events(root)
+                self.assertEqual([event[0] for event in events], ["place-step"] * 2 + ["cancel-placement"])
+                self.assertEqual(len({self.episode(event) for event in events}), 1)
+
+    def test_shot_keeps_one_episode_while_the_mac_is_busy(self) -> None:
+        self.check_kind_keeps_one_episode_while_the_mac_is_busy("shot")
+
+    def test_install_keeps_one_episode_while_the_mac_is_busy(self) -> None:
+        self.check_kind_keeps_one_episode_while_the_mac_is_busy("install")
+
+    def test_probe_keeps_one_episode_while_the_mac_is_busy(self) -> None:
+        self.check_kind_keeps_one_episode_while_the_mac_is_busy("probe")
 
     def test_expired_block_allows_immediate_work_even_when_ci_restore_fails(self) -> None:
         for restore_fails in (False, True):
@@ -1003,7 +1068,7 @@ if sys.argv[1] == "prepare":
                       mock.patch.object(mac_test, "send_to_block_recipients") as send,
                       mock.patch.object(mac_test, "record_hold_event") as hold,
                       mock.patch.object(mac_test, "start_watcher") as watcher,
-                      mock.patch.object(mac_queue_run, "wait_to_retry") as wait,
+                      mock.patch.object(mac_queue_run, "wait_for_change") as wait,
                       redirect_stdout(io.StringIO()) as output):
                     status = mac_queue_run.main(["--no-wait", *self.command(root, "run")[3:]])
                 wait.assert_not_called()
@@ -1236,13 +1301,13 @@ with Path(sys.argv[2]).open() as lock:
             root = Path(temporary)
             environment = {**queue_fixture(root), "FAKE_QUEUE_BUSY": "1"}
 
-            def allow_placement() -> None:
+            def allow_placement(_step: str) -> None:
                 self.assertEqual([event[0] for event in self.events(root)], ["place-step"])
                 self.assertFalse((root / "remote").exists())
                 del os.environ["FAKE_QUEUE_BUSY"]
 
             with (mock.patch.dict(os.environ, environment, clear=True),
-                  mock.patch.object(mac_queue_run, "wait_to_retry", side_effect=allow_placement) as wait,
+                  mock.patch.object(mac_queue_run, "wait_for_change", side_effect=allow_placement) as wait,
                   redirect_stdout(io.StringIO()) as output):
                 self.assertEqual(mac_queue_run.main(self.command(root, "run")[3:]), 0)
 

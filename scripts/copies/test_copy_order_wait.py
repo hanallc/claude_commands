@@ -15,6 +15,7 @@ import unittest
 from scripts.build_queue import admission_protocol as wire, execution_identity, step_estimator
 from scripts.buildlog import repository, treekey
 from scripts.copies import copies
+from scripts.copies.copies_test_support import snapshot_folder
 from scripts.copies.copy_order_test_support import CHECKOUT, CopyOrderFixture, GATE_COMMAND, memory_pressure_wait
 from scripts.direct.verify_machine_pin_test_support import machine_pin
 from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
@@ -85,7 +86,7 @@ class CopyOrderTests(CopyOrderFixture):
         self.finish(process)
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
         self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
-        self.assertFalse((self.copy_root / "copies-source").exists())
+        self.assertFalse((snapshot_folder(self.copy_root)).exists())
         self.assertEqual(self.requests, [])
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy waiter")
@@ -122,7 +123,7 @@ class CopyOrderTests(CopyOrderFixture):
                     self.assertIn("stopped by TERM", errors)
                 self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
                 self.assertEqual(build_folders.build_folder_state(checkout), "free")
-                self.assertFalse((self.copy_root / "copies-source").exists())
+                self.assertFalse((snapshot_folder(self.copy_root)).exists())
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy waiter")
     def test_copy_killed_in_exec_gap_allows_the_next_run(self) -> None:
@@ -147,13 +148,13 @@ class CopyOrderTests(CopyOrderFixture):
         checkout = self.copy_root / "origin/copy-order/1"
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
         self.assertIs(build_folders.folder_lease_fields(checkout)["released"], False)
-        self.assertTrue((self.copy_root / "copies-source").is_dir())
+        self.assertTrue((snapshot_folder(self.copy_root)).is_dir())
         next_run = self.start(command, real=True)
         output, errors = next_run.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(next_run.returncode, 0, output + errors)
         self.assertEqual(output, "started\n")
         self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
-        self.assertFalse((self.copy_root / "copies-source").exists())
+        self.assertFalse((snapshot_folder(self.copy_root)).exists())
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy waiter")
     def test_copied_gate_keeps_its_assignment_owner_during_the_wait(self) -> None:
@@ -191,7 +192,7 @@ class CopyOrderTests(CopyOrderFixture):
         checkout = self.copy_root / "origin/copy-order/1"
         self.assertIn(str(checkout), output.splitlines())
         self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
-        self.assertFalse((self.copy_root / "copies-source").exists())
+        self.assertFalse((snapshot_folder(self.copy_root)).exists())
         self.assertTrue(self.queue.callers_released())
 
     def test_snapshot_command_inherits_the_runner_session(self) -> None:

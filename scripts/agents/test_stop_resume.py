@@ -422,7 +422,7 @@ class LiveSwitchWorld:
     def end_session(self) -> None:
         self.running.clear()
 
-    def _selected(self, family: staff.NativeFamily, label: str) -> accounts.AccountSelection:
+    def _selected(self, family: staff.NativeFamily, label: str, **_options: bool) -> accounts.AccountSelection:
         selected = self.account(family)
         self.case.assertEqual(label, selected.label)
         return (accounts.NamedAccount(label, selected.home) if family == "claude"
@@ -6812,7 +6812,7 @@ class StopResumeTests(unittest.TestCase):
         journal_exits: list[stop_resume.ProfileSwitchStep] = []
         fence_exits: list[staff.StaffId] = []
 
-        def account_for_switch(family: staff.NativeFamily, label: str) -> accounts.AccountSelection:
+        def account_for_switch(family: staff.NativeFamily, label: str, **_options: bool) -> accounts.AccountSelection:
             if family == "codex":
                 self.assertEqual(label, "codex1")
                 return accounts.CodexWorkersAccount(label, self.root / ".codex1")

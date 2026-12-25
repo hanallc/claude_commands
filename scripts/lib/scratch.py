@@ -4,7 +4,7 @@
 Each folder belongs to a task. The end command keeps the folder for a manual removal list.
 
     scratch.py new [--task <task> | --until <when>] [--name <word>]   make one; prints its path
-    scratch.py new --worker [--name <word>]   make a worker folder under TMPDIR; prints its path
+    scratch.py new --worker [--name <word>]   make a worker folder in the session's temporary folder; prints its path
     scratch.py adopt <path> [--task <task> | --until <when>] [--name <word>]   move a loose folder in
     scratch.py hold <path> [--task <task> | --until <when>] --reason <why>   keep a folder where it is
     scratch.py release <path>    drop a hold
@@ -35,7 +35,8 @@ folder is not held and goes with its session's other content. Any other folder l
 (build_folders.conf roots.scratch) as `<kind>-<name>-<word>-<suffix>`. An until:
 task's folder is `<word>-<suffix>`, or `scratch-<suffix>` with no word; its record keeps the time.
 scratch.conf suffix_length sets the suffix length.
-Worker folders live under TMPDIR as `<showrunner>-<unit>-<worker>-<suffix>[-<word>]`.
+A worker folder is `<showrunner>-<unit>-<worker>-<suffix>[-<word>]` in the temporary folder of the caller's session
+(`unit/tmp`). It is in TMPDIR when TMPDIR is in that session folder or when the caller has no session folder.
 The holds record lists their paths, so task end can find them.
 Each folder holds copy_record.RECORD with its task, maker and
 times. The hourly sweep (scripts/lint/tmp_sweep.py) checks each folder in ROOT.
@@ -1166,6 +1167,15 @@ def worker_task(staff_id: str) -> str:
     return f"gate:worker-{staff_id}"
 
 
+def worker_folder_parent() -> Path:
+    """The temporary folder for a worker folder: a loose TMPDIR gives way to the caller's session folder."""
+    inherited = inherited_temporary_parent().resolve()
+    folder = session_folder.caller_folder()
+    if folder is None or inherited.is_relative_to(folder.resolve()):
+        return inherited
+    return session_folder.make_temp_folder(folder).resolve()
+
+
 def new_worker(word: str = "", *,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> Path:
@@ -1187,7 +1197,7 @@ def new_worker(word: str = "", *,
     parts = (showrunner.name, unit.name, worker.name)
     if any(not WORD.fullmatch(part) for part in (*parts, *([word] if word else []))):
         raise ScratchError("--worker names must contain letters, digits, - and _")
-    parent = inherited_temporary_parent().resolve()
+    parent = worker_folder_parent()
     path = parent / "-".join((*parts, random_suffix(scratch_settings), *([word] if word else [])))
     stage = build_folders.removal_stage_path(path)
     with build_folders.hold_path_changes((path, stage)), build_folders.build_folder_creation(path):
@@ -1377,9 +1387,7 @@ def protected_build_path(path: Path, archive: Path | UseConfiguredValue = UseCon
             scratch_root = copy_record.root().resolve()
             if not (scratch_root != build and location.is_relative_to(scratch_root)
                     or location.is_relative_to(build / "session") or copy_record.is_build_clone(location)):
-                if not recover_removal or location.parent != build:
-                    return True
-                if not pending_build_clone(location):
+                if not recover_removal or not pending_build_clone(location):
                     return True
         if location.is_relative_to(workspace):
             parts = location.relative_to(workspace).parts

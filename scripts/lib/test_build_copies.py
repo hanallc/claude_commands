@@ -1812,7 +1812,7 @@ with folders.temporary_build_folder(request) as path:
             _ = self.git(self.source, "clone", "--", str(self.source), str(source))
         with mock.patch.object(session_folder, "caller_folder", return_value=None):
             clone = copies.clone(source, task="gate:borrowed")
-        self.assertEqual(clone.parent, copy_record.build_root())
+        self.assertEqual(clone.parent.name, copies.UNOWNED_CLONE_UNIT)
         self.assertIn(str(clone), scratch.holds())
         with self.assertRaisesRegex(build_copies.BuildFolderInUse, "still uses its git objects"), (
                 build_copies.claim_unused_build_folder(copy.path)):

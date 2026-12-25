@@ -33,7 +33,9 @@ from scripts.lib import conf
 from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, TEMPORARY_NAME, remove_abandoned_temporary_file, write_text_atomic,
 )
-from scripts.lib.build_folder_lock import ProtectedBuildNames, USER_REMOVAL_ROOTS
+from scripts.lib.build_folder_lock import (
+    ProtectedBuildNames, USER_REMOVAL_ROOTS, VERIFY_PREFIX, VERIFY_REPO, VERIFY_UNIT, names_verify_output,
+)
 
 OWNER_MARKER = ".build-folder-owner.json"
 
@@ -92,6 +94,9 @@ class Form(Enum):
     MAIN = ("<repo>", "main")
     # A per-repository build folder (forms.build.<machine>=per-repository). It stays whole; only its parts go.
     FIXED = ("<repo>", "<fixed>")
+    # The output of a checkout with no output link that is no task clone. It goes whole or stays whole.
+    # check_part refuses it.
+    VERIFY = ("<repo>", VERIFY_UNIT, f"{VERIFY_PREFIX}<hash>")
 
     @property
     def empty(self) -> bool:
@@ -373,6 +378,8 @@ class RemovalGuard:
     forms: tuple[Form, ...]
     names: KnownNames
     mounts: Mounts
+    # The one exact build folder of a worktree that make creates or finish ends. Its unit name needs no staff unit.
+    recorded_output: Path | None = None
 
     @property
     def root(self) -> Path:
@@ -390,21 +397,31 @@ class RemovalGuard:
             raise Refused(RefusalReason.UNMATCHED_FORM)
         repo = parts[0]
         repo_spelling = repo.removeprefix(".") if MirrorForm.MAC in candidates else repo
-        if any(not NAME.fullmatch(part) or ".." in part for part in (repo_spelling, *parts[1:])):
+        # Only the exact Verify form can have a unit name that starts with a dot.
+        verify = names_verify_output(parts) and Form.VERIFY in candidates
+        if not verify and any(not NAME.fullmatch(part) or ".." in part for part in (repo_spelling, *parts[1:])):
             raise Refused(RefusalReason.UNMATCHED_FORM)
-        forms = tuple(form for form in candidates if _matches_shape(form.value, parts))
+        forms = tuple(form for form in candidates
+                      if (form is Form.VERIFY if verify else _matches_shape(form.value, parts)))
         if not forms:
             raise Refused(RefusalReason.UNMATCHED_FORM)
         if MirrorForm.MAC in forms:
             staff_repo = self.names.mac_mirror_repositories.get(repo, repo)
         else:
             staff_repo = repo
-        if staff_repo not in self.names.repositories:
+        if staff_repo not in self.names.repositories and not (verify and repo == VERIFY_REPO):
             raise Refused(RefusalReason.UNAPPROVED_REPO, repo)
         for form in forms:
-            if "<unit>" not in form.value or parts[1].casefold() in self.names.units:
+            if "<unit>" not in form.value or self._approves_unit(parts):
                 return form
         raise Refused(RefusalReason.UNAPPROVED_UNIT, parts[1])
+
+    def _approves_unit(self, parts: Sequence[str]) -> bool:
+        """The recorded output needs no staff unit, but a reserved name and a machine name stay refused."""
+        unit = parts[1].casefold()
+        return unit in self.names.units or (
+            self.root.joinpath(*parts) == self.recorded_output
+            and unit not in RESERVED_UNIT_NAMES | self.names.fixed_machines)
 
     def _planned_forms(self, path: Path) -> tuple[Path, tuple[Form | MirrorForm, ...]]:
         # No build form applies here, even when the build root contains this folder.
@@ -532,7 +549,7 @@ class RemovalGuard:
         relative = anchor.relative_to(self.root).parts if anchor.is_relative_to(self.root) else ()
         fixed = len(relative) == 2 and relative[1].casefold() in self.names.fixed_machines
         folder, form = self.checked_location(anchor, fixed=fixed)
-        if form.empty or not path.is_relative_to(folder) or path == folder:
+        if form.empty or form is Form.VERIFY or not path.is_relative_to(folder) or path == folder:
             raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
         if any(not PART_NAME.fullmatch(name) for name in path.relative_to(folder).parts):
             raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
@@ -1259,6 +1276,8 @@ class Kept:
     reason: str
     # The cause holds for each row of the output, so its other rows are not tried (List 2901).
     stop: bool = False
+    # The word of the printed line. A part whose delete failed in a stage is not kept.
+    state: str = "kept"
 
 
 class _BuildRemoval(Protocol):
@@ -1281,7 +1300,7 @@ type RowReport = Callable[[ListedEntry, Removed | Kept], None]
 def print_row(row: ListedEntry, result: Removed | Kept) -> None:
     """Print one line for each processed row."""
     if isinstance(result, Kept):
-        print(f"kept {str(row.path)!r}: {single_line(result.reason)}")
+        print(f"{result.state} {str(row.path)!r}: {single_line(result.reason)}")
     else:
         print(f"removed {str(row.path)!r}" + (f": {single_line(result.detail)}" if result.detail else ""))
 

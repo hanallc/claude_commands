@@ -644,6 +644,34 @@ def private_publication_peer(root: Path) -> Generator[None]:
         yield
 
 
+def _hide_courier(variables: dict[str, str], root: Path, contexts: ExitStack) -> None:
+    """Hide the cargo-courier of this machine in PATH until the exit. A program that a test puts below its root stays."""
+    if "PATH" not in variables:
+        return
+    hidden: dict[str, str] = {}
+    folders: list[str] = []
+    for folder in variables["PATH"].split(os.pathsep):
+        if os.path.exists(os.path.join(folder, "cargo-courier")) and not Path(folder).resolve().is_relative_to(root):
+            # The other programs of the folder stay available.
+            others = contexts.enter_context(tempfile.TemporaryDirectory(prefix="programs-"))
+            hidden[others] = folder
+            # An empty entry of PATH is the current folder.
+            for name in os.listdir(folder or "."):
+                if name != "cargo-courier":
+                    os.symlink(os.path.abspath(os.path.join(folder, name)), os.path.join(others, name))
+            folder = others
+        folders.append(folder)
+    variables["PATH"] = os.pathsep.join(folders)
+
+    def restore() -> None:
+        # A folder that the caller added to PATH stays.
+        if "PATH" in variables:
+            variables["PATH"] = os.pathsep.join(hidden.get(folder, folder) for folder in variables["PATH"].split(os.pathsep))
+
+    if hidden:
+        _ = contexts.callback(restore)
+
+
 @contextmanager
 def isolated_staff_file(path: Path, environment: dict[str, str], *, private_model_config: bool = False,
                         message_root: Path | None = None) -> Generator[None]:
@@ -681,10 +709,14 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
     # A row removal edits the restart record; a fixture never edits the live one.
     _ = environment.setdefault("SHUTDOWN_STATE_DIR", os.environ.get("SHUTDOWN_STATE_DIR", str(path.parent / "shutdown")))
     with ExitStack() as contexts:
+        inherited = {"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}
+        for variables in (environment, inherited):
+            _hide_courier(variables, root, contexts)
         configured = environment.get("CONF_DIR") or os.environ.get("CONF_DIR")
         # The gate selects the settings of the checkout for each module. A fixture writes to its own folder.
         if private_model_config or configured is None or Path(configured).resolve() == CHECKOUT / "config":
-            configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir="/tmp"))
+            root.mkdir(parents=True, exist_ok=True)
+            configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir=root))
             folder = Path(configured)
             if private_model_config:
                 _ = write_registry(folder / "models.conf")
@@ -707,6 +739,7 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
         environment["CONF_DIR"] = configured
         _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             "STAFF_FILE": str(path),
+            **inherited,
             "CLAUDE_CONFIG_DIR": environment["CLAUDE_CONFIG_DIR"],
             "NOTIFIER_STATE_DIR": environment["NOTIFIER_STATE_DIR"],
             "SHOWRUNNER_STATE_DIR": environment["SHOWRUNNER_STATE_DIR"],

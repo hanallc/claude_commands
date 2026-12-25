@@ -16,10 +16,11 @@ from typing import cast, override
 
 from scripts.build_queue import admission_records, queue_snapshot
 from scripts.build_queue.queue_view_test_support import publish_queue_view
-from scripts.lib import build_folders, removal_approval
+from scripts.lib import build_folders, copy_record, finished_output, removal_approval
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, set_removal_mode
 from scripts.lint import sweep
 from scripts.lint.test_removal_bwrap import CANARY
+from scripts.lint.test_sweep_finished import VERIFY_ALLOCATE
 
 UNIT = Path("/build/proof/unit")
 # These names have the form of a target triple.
@@ -348,6 +349,8 @@ class IdleOutputProofTests(unittest.TestCase):
             **{name: f"no build tool makes these names: {name}" for name in PERSON_FOLDERS},
             "measure-1": "no build tool makes these names: measure-1",
             "shots": "no build tool makes these names: shots", "homed": "a staff home folder is in this output",
+            **{name: "no build tool makes these names: target" for name in ("target-more", "target-empty", "target-link")},
+            "target-copy": finished_output.LINT_COPY_REASON, "package-copy": finished_output.LINT_COPY_REASON,
             "mounted": "mount between the build root and the path", "mount-below": "mount between the build root and the path",
         }
         fixture = self.parent / "fixture"
@@ -364,12 +367,25 @@ class IdleOutputProofTests(unittest.TestCase):
         shutil.rmtree(self.build / "proof/unit/mount-below")
         shutil.rmtree(self.build / "proof/unit/mounted")
         # The worktree of this output is gone, so an older rule removes it.
-        folders = {name: old_output(self.build, name) for name in (*gone, *reasons, "ended")}
+        folders = {name: old_output(self.build, name) for name in (*gone, *reasons, "ended", "ended-copy")}
+        reasons["ended-copy"] = finished_output.LINT_COPY_REASON
         (folders["mount-below"] / "debug/inner").mkdir()
         for name in ("doc", "package", "tmp", "mend-analyzing", "test-runs", "wasm32-unknown-unknown/debug", "custom"):
             (folders["known"] / name).mkdir(parents=True)
         for lock in ("custom/.cargo-lock", "doc/.lock"):
             _ = (folders["known"] / lock).write_text("")
+        for name in ("known", "target-more", "package-copy"):
+            (folders[name] / "target/package").mkdir(parents=True)
+        _ = (folders["target-more"] / "target/notes.md").write_text(CANARY)
+        for name in ("target-empty", "target-link"):
+            (folders[name] / "target").mkdir()
+        (folders["target-link"] / "target/package").symlink_to(self.sandbox.home / "empty")
+        self.sandbox.host_path(self.sandbox.home / "empty").mkdir()
+        for name, copy in (("target-copy", "target/package/verify-lint-copy"), ("package-copy", "package/verify-lint-copy-17"),
+                           ("ended-copy", "target/package/.verify-lint-copy-17.new")):
+            tree = folders[name] / copy / "tree"
+            tree.mkdir(parents=True)
+            _ = (tree / "notes.md").write_text(CANARY)
         os.utime(folders["new-mark"] / build_folders.COPY_USE_STAMP)
         (folders["no-mark"] / build_folders.COPY_USE_STAMP).unlink()
         mark = folders["link-mark"] / build_folders.COPY_USE_STAMP
@@ -427,7 +443,8 @@ class IdleOutputProofTests(unittest.TestCase):
             self.assertLess(printed.index(f"removed {str(UNIT / 'ended')!r}"),
                             printed.index(f"would remove {UNIT / name}: "), printed)
         self.assert_kept(printed, {name: reason for name, reason in reasons.items() if reason})
-        self.assertIn(f"kept for a manual removal list: {UNIT / 'shots'} (sweep, expired build folder)", printed)
+        for name in ("shots", "target-copy", "package-copy"):
+            self.assertIn(f"kept for a manual removal list: {UNIT / name} (sweep, expired build folder)", printed)
         after = {name: inventory(folders[name]) for name in reasons} | {str(path): inventory(path) for path in others}
         self.assertEqual(after, kept, printed)
         self.assertEqual(inventory(self.worktrees), source, printed)
@@ -438,12 +455,42 @@ class IdleOutputProofTests(unittest.TestCase):
         records = "".join(path.read_text() for path in self.sandbox.host_path(self.sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"idle worktree output"'), len(gone), records)
 
+    def test_a_task_clone_is_not_on_the_list(self) -> None:
+        # An open worktree has the name of the first clone. No worktree has the name of the second clone.
+        names = ("open-a1b2c3", "task-d4e5f6")
+        folders = self.add_worktrees("free", names[0])
+        shutil.rmtree(folders[names[0]])
+        clones: list[Path] = []
+        for name in names:
+            made = self.sandbox.python("-c", "import subprocess, sys; subprocess.run(sys.argv[1:], check=True)", "git",
+                                       "clone", "-q", str(self.sandbox.home / "rust/proof"), str(UNIT / name))
+            self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+            clones.append(old_output(self.build, name))
+            _ = (clones[-1] / copy_record.RECORD).write_text(json.dumps(
+                {"task": "gate:probe", "test_hana_clone": True, "clone_path": str(UNIT / name)}))
+        before = [inventory(clone) for clone in clones]
+        printed = self.sweep()
+        self.assertFalse(folders["free"].exists(), printed)
+        [listing] = [line.removeprefix("removal list: ") for line in printed.splitlines()
+                     if line.startswith("removal list: ")]
+        rows = [cast(dict[str, object], json.loads(line))
+                for line in self.sandbox.host_path(Path(listing)).read_text().splitlines()]
+        listed = [row.get("path") for row in rows]
+        self.assertIn(str(UNIT / "free"), listed)
+        for name in names:
+            self.assertNotIn(str(UNIT / name), listed, printed)
+        self.assertEqual([inventory(clone) for clone in clones], before, printed)
+
     def test_output_with_test_repositories_of_cargo_berth_goes_only_with_its_own_kind(self) -> None:
-        _ = self.add_worktrees("open")
-        shutil.rmtree(self.build / "proof/unit/open")
+        for path in self.add_worktrees("open", "open-copy").values():
+            shutil.rmtree(path)
         # The worktree of the second output is gone.
         folders = {name: berth_output(self.build, name) for name in ("open", "gone")}
+        copies = {name: berth_output(self.build, name) for name in ("open-copy", "gone-copy")}
+        for path in copies.values():
+            (path / "target/package/verify-lint-copy").mkdir(parents=True)
         before = {name: inventory(path) for name, path in folders.items()}
+        copied = {name: inventory(path) for name, path in copies.items()}
         self.assert_kept(self.sweep(), dict.fromkeys(folders, "waits for the cargo-berth-output proof record"))
         self.sandbox.write_proof(sweep.CARGO_BERTH_OUTPUT_RULE.record)
         self.sandbox.withdraw(BERTH)
@@ -459,6 +506,8 @@ class IdleOutputProofTests(unittest.TestCase):
         printed = self.sweep()
         for name, path in folders.items():
             self.assertFalse(path.exists(), f"{name}: {printed}")
+        self.assert_kept(printed, dict.fromkeys(copies, finished_output.LINT_COPY_REASON))
+        self.assertEqual({name: inventory(path) for name, path in copies.items()}, copied, printed)
 
     def test_other_git_data_keeps_an_output_with_test_repositories_of_cargo_berth(self) -> None:
         self.sandbox.write_proof(sweep.CARGO_BERTH_OUTPUT_RULE.record)
@@ -610,6 +659,33 @@ class IdleOutputProofTests(unittest.TestCase):
         for name in ("cargo", "during", "queue", "verify"):
             with self.subTest(name=name):
                 self.assertEqual((folders[name] / "debug/built").read_text(), "built\n")
+
+    def test_the_next_sweep_completes_a_stopped_removal_of_a_verify_output(self) -> None:
+        made = self.sandbox.python("-c", VERIFY_ALLOCATE, str(LINUX_CHECKOUT), "rust/proof/free")
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        path = Path(made.stdout.strip())
+        folder = old_output(self.build, path.name, parent="proof/.verify")
+        os.utime(folder, (0, 0))
+        stopped = self.sandbox.python("-c", AT_REMOVAL, str(LINUX_CHECKOUT), path.name, "stop")
+        self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(folder.exists(), stopped.stdout + stopped.stderr)
+        [stage] = [item for item in folder.parent.glob(".removing-*") if item.is_dir()]
+        # A Verify output never allows test repositories of cargo-berth.
+        git = stage / TEMPLATES / "suite-0123/.git"
+        git.mkdir(parents=True)
+        before = inventory(stage)
+        printed = self.sweep()
+        self.assertIn("the stage contains Git data", printed)
+        self.assertEqual(inventory(stage), before, printed)
+        git.rmdir()
+
+        printed = self.sweep()
+
+        self.assertIn(f"removed {str(path.with_name(stage.name))!r}: a removal of this folder started and did not end", printed)
+        self.assertEqual(list(folder.parent.glob(".removing-*")), [], printed)
+        # The next Verify call for this checkout uses the lock and the lease again.
+        self.assertEqual({item.name for item in folder.parent.iterdir()},
+                         {f"{path.name}.lock", build_folders.lease_path(path).name}, printed)
 
     def test_a_scoped_build_during_the_assessment_keeps_the_output(self) -> None:
         used = ("used", "late")

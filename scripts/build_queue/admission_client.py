@@ -2006,6 +2006,7 @@ class PlacementWaitNotice:
     sampled_at: float | None = None
     episode: str = ""
     exclusion_line: str = ""
+    named_wait: str = ""
 
 
 def first_hana_image_notice() -> bool:
@@ -2117,6 +2118,8 @@ class WaitOutput:
     held: bool = False
     last_reasons: tuple[str, ...] = ()
     exclusion_line: str = ""
+    # The last wait for one machine that has its own words; a different line ends it.
+    named_wait: str = ""
     last_position: int = 0
     last_holder: records.WaitHolder | UnseenWaitHolder = field(default_factory=UnseenWaitHolder)
     on_event: Callable[[str], None] = field(default=lambda _event: None)
@@ -2128,8 +2131,17 @@ class WaitOutput:
     announced_hana_image_stale: bool = False
     status_open: bool = False
     local_reason: str = field(default_factory=lambda: os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
+    # The last reply says that the run's Mac permission has no effect (List 6427).
+    permission_text: str = ""
     team_hint: TeamRunsHint | NoTeamRunsHint = NO_TEAM_RUNS_HINT
     team_shown: bool = False
+
+    def place_text(self) -> str:
+        """Say why the run waits for natedev or does not use its permission, or nothing."""
+        local = f"runs on natedev: {self.local_reason}" if self.local_reason else ""
+        # The exclusion line can name the permission already.
+        permission = "" if self.permission_text in self.exclusion_line else self.permission_text
+        return "; ".join(text for text in (local, permission) if text)
 
     def terminal_stream(self, stream: TextIO) -> TextIO:
         """Keep the stream interface and close the status line before writes."""
@@ -2183,14 +2195,21 @@ class WaitOutput:
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
+            without_place = placement.FixedExclusion(placement.MAC_PERMISSION_WITHOUT_PLACE)
+            self.permission_text = (without_place.reason if any(candidate.eligibility == without_place
+                                                                for candidate in reply.eligibility) else "")
             # The spending check ends in seconds, so the line before it stays the reason.
             if not any(isinstance(candidate.eligibility, placement.TemporaryExclusion)
                        and candidate.eligibility.reason == placement.AWS_SPENDING_CHECK_WAIT
                        for candidate in reply.eligibility):
                 excluded = placement.all_targets_excluded(reply.eligibility, name_full_cloud_slots=True)
-                line = f"queue: {excluded.text()}" if excluded else ""
+                # The wait for one machine has its own line.
+                named = isinstance(reply.wait, wire.PlacementResourceWait) and placement.machine_wait_text(
+                    reply.wait.resource, reply.wait.reason)
+                line = f"queue: {excluded.text()}" if excluded and not named else ""
                 if line and line != self.exclusion_line:
                     self.status(line)
+                    self.named_wait = ""
                 self.exclusion_line = line
         elif (isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted)) and reply.hana_image_stale
               and not self.announced_hana_image_stale):
@@ -2210,7 +2229,10 @@ class WaitOutput:
                 self.elapsed_memory_seconds += CLOCK.monotonic() - self.started
             self.on_event("done")
             self.held = False
-        if not self.held or previous != reply:
+        words = placement.machine_wait_text(reply.resource, reply.reason)
+        named_wait = f"{reply.resource}: {words}" if words else ""
+        named_before = bool(words) and named_wait == self.named_wait
+        if not self.held or previous != reply or words and not named_before:
             holder = ({"kind": "session", "session_id": reply.holder.session_id, "session_name": ""}
                       if isinstance(reply.holder, placement.ResourceHolderSession) else
                       {"kind": "unit", "unit": reply.holder.unit}
@@ -2219,14 +2241,14 @@ class WaitOutput:
                 "holder": holder}, separators=(",", ":")))
             aws = aws_gate_state_text(reply.aws_gate_refusal)
             aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
-            if not self.exclusion_line and (self.local_reason or aws or aws_changed
+            if not self.exclusion_line and not named_before and (self.place_text() or aws or aws_changed or words
                   or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
                   or (reply.resource, reply.reason) == ("mac", "busy")):
-                parts = (f"waiting for {reply.resource}: {reply.reason}", aws,
-                         f"runs on natedev: {self.local_reason}" if self.local_reason else "")
+                parts = (f"waiting for {reply.resource}: {words or reply.reason}", aws, self.place_text())
                 self.status("; ".join(part for part in parts if part))
         self.held = True
         self.last_resource = reply
+        self.named_wait = named_wait
 
     def status(self, text: str) -> None:
         """Print one wait status line; on a terminal, write it over the last status line."""
@@ -2250,6 +2272,7 @@ class WaitOutput:
             self.on_event("done")
             self.held = False
             self.last_resource = wire.PlacementEvidenceWait()
+            self.named_wait = ""
             self.started = CLOCK.monotonic()
         first = not self.held
         if isinstance(reply.reason, wire.CloudSlotWait):
@@ -2317,7 +2340,7 @@ class WaitOutput:
                 if not behind and snapshot.head_need and reply.position != 1 else "")
         parts = (place, f"{subject} needs {snapshot.peak.bytes / records.GIB:.1f} GiB",
                  f"{snapshot.available / records.GIB:.1f} GiB free", reason, head, aws,
-                 f"runs on natedev: {self.local_reason}" if self.local_reason else "",
+                 self.place_text(),
                  "/build:page shows the detail" if first else "")
         self.status(f"{prefix}: " + "; ".join(part for part in parts if part))
         if first and not self.team_shown:
@@ -2368,7 +2391,7 @@ def resume_wait_output(output: WaitOutput, saved: PlacementWaitNotice) -> None:
     output.last_position = saved.last_position
     output.elapsed_memory_seconds = saved.elapsed_memory_seconds
     output.last_provider_diagnostics = saved.provider_diagnostics
-    output.exclusion_line = saved.exclusion_line
+    output.exclusion_line, output.named_wait = saved.exclusion_line, saved.named_wait
     if isinstance(saved.last_reply, wire.Wait):
         output.last_holder = saved.last_reply.snapshot.holder
     else:
@@ -2381,7 +2404,8 @@ def save_wait_notice(path: Path, output: WaitOutput,
                      sampled_at: float, episode: str) -> None:
     notice = PlacementWaitNotice(output.started, output.last_reasons, output.last_position, last_wait,
                                  output.elapsed_memory_seconds, output.last_provider_diagnostics,
-                                 sampled_at=sampled_at, episode=episode, exclusion_line=output.exclusion_line)
+                                 sampled_at=sampled_at, episode=episode, exclusion_line=output.exclusion_line,
+                                 named_wait=output.named_wait)
     write_text_atomic(path, wire.encode_record(notice), new_file_mode=0o600)
 
 

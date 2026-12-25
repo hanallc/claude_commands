@@ -55,7 +55,7 @@ Launch, resume, account move, rename, and compaction select the command from thi
   Dispatch reads the transcript before submission and completes on the matching `DONE <dispatch id>` reply.
   Wrap and promote stop workers and keep their rows and conversations for restore.
 - **Reviewer** — a unit's read-only worker, role `review`.
-  Its native conversation retains context across phases and plans.
+  Each new item or phase starts an empty native conversation. A later pass of the same phase continues it.
   Its standing instructions are in `config/review/code.md`.
 - **Merge branch** — the Git branch that receives unit checkpoints.
 - **Parent, child and root showrunner** — a production's showrunner may report
@@ -356,7 +356,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
 
    ```
    phase <N> checkpoint <hash> — <title>. Shots: <paths | none, no visible change>. Phase <next> ETA: <HH:MM zone>
-   review trial: ux <N> findings, code <N> findings, review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>
+   review trial: ux <N or unknown> findings, code <N or unknown> findings, review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>
    design check: <pass | N defects, each moved to <phase>> — fresh check on exactly these shots, built from <hash>
    ```
 

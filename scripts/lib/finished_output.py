@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum
+import errno
 from functools import cache, lru_cache, partial
 import fcntl
 import json
@@ -20,6 +22,7 @@ from typing import TYPE_CHECKING, Literal, TypeGuard, cast, overload, override
 
 from scripts.agents import staff_folders
 from scripts.buildlog.filesystem import folder_file_blocks as folder_file_blocks
+from scripts.buildlog.repository import LINT_COPY_FOLDER_STEM
 from scripts.lib import (
     build_copies, build_folder_lock, build_folders, checkout_safety, conf, copy_record, git_files, machines, removal_guard,
 )
@@ -37,6 +40,7 @@ from scripts.lib.display_text import display_field
 from scripts.lib.output_sweep_request import (
     ALL_SWEEP_FOLDERS as ALL_SWEEP_FOLDERS,
     AllSweepFolders as AllSweepFolders,
+    MergedWorktreeSweep as MergedWorktreeSweep,
     RepositorySweep as RepositorySweep,
     SweepScope as SweepScope,
     submit_unused_folder_sweep as submit_unused_folder_sweep,
@@ -60,6 +64,7 @@ IDLE_WORKTREE_OUTPUT_REASON = "unused output of an open worktree"
 FINISHED_BERTH_REASON = "finished build folder with test repositories of cargo-berth"
 IDLE_BERTH_REASON = "unused output of an open worktree, with test repositories of cargo-berth"
 BERTH_REASONS = {FINISHED_REASON: FINISHED_BERTH_REASON, IDLE_WORKTREE_OUTPUT_REASON: IDLE_BERTH_REASON}
+LINT_COPY_REASON = "the folder holds a lint copy"
 NO_RETIRED_NAMES: frozenset[str] = frozenset()
 PROC_DIR = "/proc"
 DELETED_SUFFIX = " (deleted)"
@@ -658,10 +663,11 @@ class LeasedCargoGroup(Enum):
     MAC_OUTPUT = "the caller holds the output locks for this group"
     OUTPUT_PART = "the caller holds the output lease and Cargo locks for this part"
     PROFILE_PART = "the caller holds the Cargo locks of the profile of this part"
+    STAGED_PART = "the caller holds the stage of this part, and no Cargo lock"
 
 
-class OutputUsedAgain(OSError):
-    """A build used the output after the last complete check."""
+class OutputKeptLate(OSError):
+    """A build used the output, or a lint run made its copy there, after the last complete check."""
 
 
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
@@ -696,11 +702,116 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
     except (OSError, removal_guard.Refused) as error:
         if lease is LeasedCargoGroup.MAC_OUTPUT:
             print(display_field(f"{error} (kept {checked.path})"))
-        elif not isinstance(lease, LeasedCargoGroup) and not isinstance(error, OutputUsedAgain):
+        elif not isinstance(lease, LeasedCargoGroup) and not isinstance(error, OutputKeptLate):
             print(f"kept {checked.path}: {removal_guard.single_line(error)}")
         fault = error
         failures = 1
     return ConfirmedDeletion(freed, failures, removed, device_bytes, fault)
+
+
+# The parent of the stage is full or read-only, or the part is read-only or on another mount. The part can go in place.
+_NO_MOVE = frozenset((errno.EXDEV, errno.EACCES, errno.ENOSPC))
+
+
+@dataclass
+class PartStage:
+    """Take the parts of one output out of it under the Cargo locks, so that their delete needs no Cargo lock (List 6305).
+
+    The stage is beside the output, and no build reads it there. Each part goes into an empty stage without a lease.
+    The stage gets its lease when the check of the moved part passes. So after a stop the full sweep deletes only a
+    part that a check approved, and it lists each other entry for a person.
+    """
+
+    output: Path
+    opened: ExitStack
+    stage: build_folders.RemovalStage | None = None
+    taken: int = 0
+    # The place in the stage where the last entry stays.
+    left: Path | None = None
+    # The last printed error of the stage, without its text: that has the random name of the stage.
+    fault: tuple[type[Exception], int | None] | None = None
+    # The longest Cargo lock hold of the output, and its longest step.
+    lock_seconds: float = 0.0
+    lock_step: str = ""
+
+    def open(self) -> None:
+        """Get an empty stage before the Cargo locks. Without a stage the part goes in place, and the next part tries again."""
+        if self.left is not None:
+            self.stage = self.left = None
+        if self.stage is not None:
+            return
+        try:
+            self.stage = self.opened.enter_context(build_folders.removal_stage(self.output))
+        except (OSError, ValueError) as error:
+            fault = type(error), error.errno if isinstance(error, OSError) else None
+            if fault != self.fault:
+                print(f"no removal stage beside {self.output}: {removal_guard.single_line(error)}", file=sys.stderr)
+            self.fault = fault
+
+    def hold_names(self, checked: removal_guard.CheckedEntry) -> AbstractContextManager[object]:
+        """Hold the names of the part and of its place in the stage, from before the rename until after the delete."""
+        if self.stage is None:
+            return nullcontext()
+        return build_folders.hold_path_changes((checked.path, self.stage.folder.path / str(self.taken)))
+
+    def take(self, checked: removal_guard.CheckedEntry) -> removal_guard.CheckedEntry | None:
+        """Move one checked part into the stage and give its new place, or None when the part must go in place."""
+        if self.stage is None:
+            return None
+        folder, name = self.stage.folder, str(self.taken)
+        try:
+            build_folders.rename_exclusive(checked.parent, checked.name, folder.directory, name)
+        except OSError as error:
+            if error.errno in _NO_MOVE:
+                return None
+            raise
+        self.taken += 1
+        self.left = folder.path / name
+        moved = os.stat(name, dir_fd=folder.directory, follow_symlinks=False)
+        if not os.path.samestat(moved, checked.info):
+            build_folders.rename_exclusive(folder.directory, name, checked.parent, checked.name)
+            self.left = None
+            raise removal_guard.ChangedEntry(f"entry changed before removal: {checked.path}")
+        # A build can change the folders of the output now, so the check goes only from the build root to the stage.
+        depth = len(folder.path.relative_to(checked.root).parts) - 1
+        unit = checked.ancestors[depth][0]
+        stage = removal_guard.identity(os.fstat(folder.directory))
+        return replace(checked, path=self.left, parent=folder.directory, name=name,
+                       ancestors=(*checked.ancestors[:depth], (unit, folder.path.name, stage)))
+
+    def delete(self, staged: removal_guard.CheckedEntry) -> ConfirmedDeletion:
+        """Approve and delete the part that take moved."""
+        assert self.stage is not None
+        # A full disk can refuse the lease. A stop during the delete then leaves the stage for a person.
+        with suppress(OSError, ValueError):
+            self.stage.approve()
+        account = remove_checked_entry(staged, LeasedCargoGroup.STAGED_PART)
+        if not account.failures:
+            self.left = None
+            try:
+                self.stage.withdraw()
+            except OSError:
+                self.stage = None
+        return account
+
+
+PART_STAGE: ContextVar[PartStage | None] = ContextVar("PART_STAGE", default=None)
+
+
+@contextmanager
+def part_stage(output: Path) -> Generator[PartStage]:
+    """Give the one stage of an output. The rows of one output share it."""
+    current = PART_STAGE.get()
+    if current is not None and current.output == output:
+        yield current
+        return
+    with ExitStack() as opened:
+        stage = PartStage(output, opened)
+        token = PART_STAGE.set(stage)
+        try:
+            yield stage
+        finally:
+            PART_STAGE.reset(token)
 
 
 def record_sweep_removal(target: str,
@@ -943,6 +1054,45 @@ class AssessedFolder:
     reason: str
 
 
+def verify_owner_use(checked: removal_guard.CheckedEntry, lease: build_folders.FreeFolderRemovalLease) -> str:
+    """Give the reason that a Verify output stays: the owner in its lease is not proved ended.
+
+    The caller holds the folder lock. The owner has no lock while it waits to start Cargo.
+    An output with no lease file has no owner to check.
+    """
+    if checked.form is not removal_guard.Form.VERIFY or not os.path.lexists(build_folders.lease_path(checked.path)):
+        return ""
+    held = lease.reservation if isinstance(lease, build_folders.AuthorizedFolderRemovalLease) else lease
+    if not isinstance(held, build_folders.HeldFolderRemovalLease):
+        return "the folder has a lease but no lock"
+    owner = held.owner_state()
+    return "" if owner is build_folders.LeaseOwnerState.ENDED else f"the owner in the folder lease is {owner.value}"
+
+
+def lint_copy_keep(output: Path) -> str:
+    """Give the reason that a lint copy keeps an output: it can hold source text that is in no other place.
+
+    fix_return.copy_parent makes the copies in package or target/package of a Cargo target folder. That folder can be
+    the output or a folder directly in it. This look follows no link.
+    """
+    try:
+        if not removal_guard.is_real_directory(output):
+            return ""
+        for folder in (output, *output.iterdir()):
+            for package in (folder / "package", folder / "target/package"):
+                if (all(map(removal_guard.is_real_directory, (folder, package.parent, package)))
+                        and any(name.removeprefix(".").startswith(LINT_COPY_FOLDER_STEM) for name in os.listdir(package))):
+                    return LINT_COPY_REASON
+    except OSError as error:
+        return f"cannot look for a lint copy: {removal_guard.single_line(error)}"
+    return ""
+
+
+def checkout_lint_copy_keep(checkout: Path) -> str:
+    """Give the reason that a lint copy keeps a checkout, which can hold its output in a real target folder."""
+    return lint_copy_keep(checkout) or lint_copy_keep(checkout / "target")
+
+
 def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
                        *,
@@ -951,14 +1101,18 @@ def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
     """List one folder, or return the reason it stays. By default, any Git data keeps the folder.
 
     With allows_test_repositories, a folder that holds test repositories gets its reason of BERTH_REASONS.
+    A Verify output never allows them.
     """
     with guard.check(path) as checked:
-        checked = replace(checked, allows_test_repositories=allows_test_repositories)
+        checked = replace(checked, allows_test_repositories=(
+            allows_test_repositories and checked.form is not removal_guard.Form.VERIFY))
         # The folder locks and the survey each walk the whole folder, so look for Git work first (List 2901).
         removal_guard.refuse_near_git(checked)
+        if copy := lint_copy_keep(path):
+            return removal_guard.Kept(copy)
         with form_folder_locks(path) as lease:
             checked.recheck()
-            kept = lease if isinstance(lease, str) else check_use(path, guard)
+            kept = lease if isinstance(lease, str) else verify_owner_use(checked, lease) or check_use(path, guard)
             if kept:
                 return removal_guard.Kept(kept)
             found = removal_guard.survey(path, checked, refuse_bare=reason == IDLE_WORKTREE_OUTPUT_REASON)
@@ -1055,6 +1209,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             return removal_guard.Kept(lease)
         if not isinstance(lease, build_folders.AuthorizedFolderRemovalLease):
             return removal_guard.Kept("the folder lease does not permit removal")
+        if reason := verify_owner_use(checked, lease):
+            return removal_guard.Kept(reason)
         if idle:
             reason = unused_output_keep(
                 row.path, guard.root, unused_cutoff(time.time()), building_programs(),
@@ -1073,16 +1229,17 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
                     form, copy_record.worktree_root()):
                 return removal_guard.Kept("the output is no longer a finished worktree output")
 
-        def check_late_use(tree: build_folders.CheckedRemovalTree) -> None:
-            # A Cargo call in a build scope refreshes the mark without the lock. Read the mark after the last walk.
+        def check_late(tree: build_folders.CheckedRemovalTree) -> None:
+            # A lint run makes its copy without the lock, and a Cargo call in a build scope refreshes the mark
+            # without it. Look for both after the last walk.
             if before_stage is not None:
                 before_stage(tree)
-            if reason := _use_mark_keep(row.path, unused_cutoff(time.time())):
-                raise OutputUsedAgain(reason)
+            if reason := lint_copy_keep(row.path) or (
+                    _use_mark_keep(row.path, unused_cutoff(time.time())) if idle else ""):
+                raise OutputKeptLate(reason)
 
-        account = remove_checked_entry(checked, lease, before_stage=check_late_use if idle else before_stage,
-                                       reserved_stage=stage)
-        if isinstance(account.fault, OutputUsedAgain):
+        account = remove_checked_entry(checked, lease, before_stage=check_late, reserved_stage=stage)
+        if isinstance(account.fault, OutputKeptLate):
             return removal_guard.Kept(removal_guard.single_line(account.fault))
         cause: Literal["budget take", "floor take", "finished worktree", "idle worktree output"] = (
             "floor take" if row.reason == "below the free-space floor"
@@ -1107,7 +1264,15 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Removed(stamp_error)
 
 
+class UnitNameApproval(Enum):
+    """What approves the unit name of one finished worktree output."""
+
+    STAFF = "a staff unit has or had the name"
+    WORKTREE_RECORD = "the record of the worktree that ends names this exact folder"
+
+
 def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemovalParent,
+                           approval: UnitNameApproval = UnitNameApproval.STAFF,
                            ) -> removal_guard.Removed | removal_guard.Kept:
     """Assess one finished worktree output and apply its removal row."""
     form = build_folders.parse_resolved_form(path, build_folders.build_root().resolve())
@@ -1121,6 +1286,9 @@ def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemova
     plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
     try:
         guard = removal_guard.read()
+        if approval is UnitNameApproval.WORKTREE_RECORD:
+            guard = replace(guard, recorded_output=path)
+
         def check_finished_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
             protected = _protected_outputs(guard.root, staff_folders.local_folder_sources(), HomeOutputRule.OUTPUT_STAYS)
             return _protected_output_use((path,), protected) or form_folder_use(path, guard)
@@ -1158,6 +1326,8 @@ def hand_removal_use(path: Path) -> str:
     try:
         guard = removal_guard.read()
         root = guard.root.resolve()
+        if copy_record.in_build_clone(path):
+            return "a task clone uses this folder"
         found = _containing_form(path, root)
         if found is None:
             return "the path is in no build folder form"
@@ -1204,7 +1374,10 @@ class FinishedBuildFolders:
     worktree_outputs: tuple[Path, ...] = ()
     numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
     idle_worktree_outputs: tuple[Path, ...] = ()
-    """Old outputs of open worktrees. They are in kept_outputs too, because their kind can wait for its approval."""
+    """Old outputs of open worktrees, and old Verify outputs.
+
+    The outputs of worktrees are in kept_outputs too, because their kind can wait for its approval.
+    """
     kept_outputs: tuple[Path, ...] = ()
     """Outputs that stay whole. The sweep lists their target folder parts that no later build reads."""
     runner_uses: Mapping[str, TargetUse] = field(default_factory=dict[str, TargetUse])
@@ -1756,6 +1929,9 @@ def unknown_output_names(path: Path) -> tuple[str, ...]:
             return entry.name in CARGO_TARGET_FILES or entry.name == NEXTEST_HANG_WRAPPER
         if not entry.is_dir(follow_symlinks=False):
             return False
+        if entry.name == "target":
+            # fix_return.copy_parent makes this folder.
+            return os.listdir(entry.path) == ["package"] and removal_guard.is_real_directory(Path(entry.path, "package"))
         return (entry.name in CARGO_TARGET_DIRS or entry.name == build_folders.TEST_RUNS_NAME
                 or entry.name in CARGO_PROFILES or os.path.isfile(os.path.join(entry.path, LOCK_NAMES[0]))
                 or _is_target_triple(entry))
@@ -1807,9 +1983,10 @@ def unused_output_keep(path: Path, root: Path, cutoff: float, programs: Building
 
 
 def _person_must_judge(path: Path) -> bool:
-    """Tell whether only a person can decide on this output: it has an unknown name and no keep file."""
+    """Tell whether only a person can decide on this output: it has an unknown name or a lint copy, and no keep file."""
     try:
-        return not os.path.lexists(build_folders.copy_keep_file(path)) and bool(unknown_output_names(path))
+        return not os.path.lexists(build_folders.copy_keep_file(path)) and bool(
+            unknown_output_names(path) or lint_copy_keep(path))
     except OSError:
         return False
 
@@ -1865,15 +2042,27 @@ class UnusedOutputAssessment:
                     path, guard, uses, platform=sys.platform, process_paths_checked=True,
                     check_hold=whole_folder_build_held, read_queued=lambda: self.queued))
 
+        parts = path.relative_to(self.root).parts
+        if build_folder_lock.names_verify_output(parts):
+            try:
+                _ = self.guard.matching_form(parts)
+            except removal_guard.Refused as error:
+                # The config does not name the form, or the repository is not approved. A person decides.
+                print(f"kept {str(path)!r}: {removal_guard.single_line(error)}")
+                self.list_for_person(path, plan)
+                return
         if keep := unused_output_first_keep(path, self.root, self.cutoff, self.programs):
             print(f"kept {str(path)!r}: {keep}")
         else:
             assess_whole_folder(self.guard, path, plan, IDLE_WORKTREE_OUTPUT_REASON, self.runner_uses,
                                 check_use=check, on_failure=on_failure)
         if _person_must_judge(path):
-            print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
-            if isinstance(plan, removal_guard.RemovalList):
-                _ = plan.add_manual(removal_guard.Tool.BUILD, path, self.root, 0, "expired build folder")
+            self.list_for_person(path, plan)
+
+    def list_for_person(self, path: Path, plan: removal_guard.RemovalList | removal_guard.ListMode) -> None:
+        print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
+        if isinstance(plan, removal_guard.RemovalList):
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, self.root, 0, "expired build folder")
 
 
 def _numbered_copy_directories() -> checkout_safety.ProcessDirectoriesRead | checkout_safety.ProcessDirectoriesUnreadable:
@@ -1919,7 +2108,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                            remove_copies: bool = False) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output.
 
-    The result names the unused outputs of open worktrees. UnusedOutputAssessment assesses them later.
+    The result names the unused outputs of open worktrees and of Verify. UnusedOutputAssessment assesses them later.
 
     A numbered copy that fails a check gets a "kept" line. With remove_copies, a copy that passes is listed for
     removal only; it gets no manual row.
@@ -2035,7 +2224,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                     guard, path, plan, FINISHED_REASON, runner_uses, check_use=check_use, on_failure=on_failure,
                 )
     whole = {*finished, *copy_paths, *saved, *saved_locations}
-    kept = tuple(path for path, _ in forms if path not in whole)
+    # A Verify output goes whole, with the approval of idle-worktree-output. No parts rule applies to it.
+    kept = tuple(path for path, _ in forms
+                 if path not in whole and path.parent.name != build_folder_lock.VERIFY_UNIT)
     return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)),
                                 tuple(idle), kept, runner_uses)
 
@@ -2077,7 +2268,7 @@ def check_numbered_checkout(path: Path, location: Path,
                             on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None], *, delete_started: bool,
                             read_directories: checkout_safety.ProcessDirectoryScan | None = None,
                             retired: bool = False) -> checkout_safety.CheckedRetiredHead | None:
-    """Keep a copy checkout that Git or the process scan cannot prove safe to remove.
+    """Keep a copy checkout that holds a lint copy, or that Git or the process scan cannot prove safe to remove.
 
     A started delete renamed the checkout to its stage and can have deleted files in it.
     So a staged checkout gets only the process check. A saved removal with no started delete gets every check:
@@ -2089,6 +2280,8 @@ def check_numbered_checkout(path: Path, location: Path,
     else:
         reason = checkout_safety.inspect_checkout(
             location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP), retired=retired)
+        if not isinstance(reason, checkout_safety.WorktreeKeepReason) and (copy := checkout_lint_copy_keep(location)):
+            raise CopyCheckoutKept(copy)
         if isinstance(reason, checkout_safety.CheckedRetiredHead):
             return reason
     if reason is not None:
