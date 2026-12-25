@@ -192,6 +192,7 @@ class WakeupDeliveryTests(SendFixture):
     def wake(self, at: datetime) -> str:
         output = io.StringIO()
         with (mock.patch.object(producer_wakeup, "run_sender", side_effect=self.deliver),
+              mock.patch.object(session_send, "send_words", side_effect=AssertionError("a good run gives no notice")),
               mock.patch.object(send, "now", return_value=at), redirect_stdout(output)):
             self.assertEqual(producer_wakeup.run(at), 0, output.getvalue())
         return output.getvalue()

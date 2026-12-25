@@ -254,7 +254,9 @@ The first interval starts when the instance is made. A restart or an account mov
   Each other result saves no time and uses no place. The run continues with the next producer and exits 1.
 - **Failure notice.** A run that exits 1 sends one message to the holder of `message-owner-notices`.
   The message has the time of the run, the reason lines of its output, and the `health` command of the instance.
-  The key has the UTC date, so `send.py` accepts one notice each day. Later faults of that day are only in the logs.
+  The key has the UTC date, so `send.py` accepts one notice each day.
+  The reason of a later fault of that day is only in `run.log`, until the next run ends.
+  If no staff row holds the duty, the default console owner gets the message, with a line about the missing holder.
   If the notice fails, the run prints one line on stderr. The exit code, the saved times and the messages to producers do not change.
   Without a readable staff record, no notice goes out.
 

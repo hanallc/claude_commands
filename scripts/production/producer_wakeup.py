@@ -168,7 +168,7 @@ def send_failure_notice(now: datetime, faults: Sequence[str]) -> None:
     """Tell the holder of message-owner-notices why the run failed. The key permits one notice for each UTC day."""
     text = "\n".join((f"The producer wakeup run of {now:%Y-%m-%d %H:%M} UTC failed.", *faults,
                       f"This command shows the state: `{HEALTH_COMMAND}`",
-                      "Later faults of the same UTC day are only in the logs."))
+                      "The reason of a later fault of the same UTC day is only in run.log, until the next run ends."))
     try:
         recipient = duty_alert.recipient(staff.Duty.MESSAGE_OWNER_NOTICES)
         unrouted_alert.send_message(recipient.address, SENDER, recipient.message(text),
