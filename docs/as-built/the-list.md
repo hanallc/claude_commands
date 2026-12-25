@@ -97,10 +97,14 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-The reader skips the record for a version 11 entry with the current record stamp.
-For versions 6 through 10 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
+The reader skips the record for a version 15 entry with the current record stamp.
+For versions 6 through 14 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
 The first scan reads each older record once.
-It rebuilds rows with asks, feedback or possible escaped fields.
+Version 15 names the items in each text of the card. The reader reuses an older entry only if the record names no other item and no investigation.
+Version 14 names the published changes. An entry of version 13 or older also requires a record without `record_details`.
+An entry of version 12 or older also requires a row without replies and an open item without feedback.
+An entry of version 11 or older also requires a record without `question_registration`.
+For version 10 or older, the reader rebuilds rows with asks, feedback or possible escaped fields.
 It can reuse a matching version 8 or older entry only if the record rules out a design, a `not_before` time and a Question.
 Versions 6 and 7 also require an item outside a Plan, with no step or Plan approval. The item cannot be a Plan.
 Version 6 also requires a header without `later_reports`.

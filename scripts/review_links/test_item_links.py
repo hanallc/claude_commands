@@ -154,6 +154,9 @@ class ItemLinkTests(unittest.TestCase):
             *((f"`item 2262 {element} #3` #12", (12,), f"`item 2262 {element} #3` {link12}")
               for element in skipped),
             *((f"{element} item 2262 `", (2262,), f"{element} item {anchor}2262</a> `") for element in skipped),
+            ("<p>One ` mark</p><p>item 2262 ` again</p>", (2262,), f"<p>One ` mark</p><p>item {anchor}2262</a> ` again</p>"),
+            ("<p>Proof: ```<br>item 2262</p><p>item 2</p><p>```</p> #12", (12,),
+             f"<p>Proof: ```<br>item 2262</p><p>item 2</p><p>```</p> {link12}"),
             (list_page.item_text_html(plain_text), (12,), f"`item 2262 {url_link}` and {link12}"),
             (list_page.item_text_html(plain_text, paragraphs=True), (12,),
              f"<p><code>item 2262 {url_link}</code> and {link12}</p>"),

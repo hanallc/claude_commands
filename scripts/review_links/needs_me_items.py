@@ -101,7 +101,7 @@ def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_name
                             + ' aria-haspopup="dialog">Answer</button>')
             case YourAnswer(sentence, opened):
                 requester = item.owner
-                reason = html.escape(below_title(sentence, item.title))
+                reason = text(below_title(sentence, item.title))
                 controls = '<button type="button" class="primary" data-wait-answer aria-haspopup="dialog">Answer</button>'
             case MissingQuestionText(opened):
                 requester = item.owner

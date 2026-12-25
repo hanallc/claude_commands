@@ -203,7 +203,8 @@ class PictureSaveTests(ReviewLinksServerFixture):
             self.assertEqual(item.title, "Question about a picture")
         with self.subTest("The history move compares these words."):
             self.assertEqual([exchange.question for exchange in item.filed_exchanges], ["Image:"])
-        card, = list_page.filed_exchange_cards(item, datetime.now(UTC), staff_names.read(), frozenset())
+        card, = list_page.filed_exchange_cards(item, datetime.now(UTC), staff_names.read(), frozenset(),
+                                                 answer_links=list_page.AnswerLinks(keeper.id, list_page.NO_LINKS))
         self.assertIn("data-image-zoom", card.markup)
         self.assertNotIn("Image:", card.markup)
 

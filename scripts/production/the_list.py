@@ -1812,7 +1812,10 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 14
+_LIST_PROJECTION_VERSION = 15
+# These words can name an item in a saved record. A rendered log row also names each dependency and each found item.
+# A closed card shows the words of a linked investigation, which are not in the record.
+_ITEM_WORDS = re.compile(rb'(?i)items\b|"blocked_by"|investigation/|agent_questions: "\[\{|(?:#|l|item(?:\s|\\t)+|list(?:\s|\\t)+)0*([1-9][0-9]*)')
 _TEAM_TURN = "nate_waits_for_team"
 _TELL_WAITS = "tell_waits"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
@@ -1867,7 +1870,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1889,7 +1892,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
                         and revision == data["studio_facts"]["revision"]
                         and (not unread or unread == data["studio_facts"]["unread_at"])
                         and (data["version"] != 6 or _compatible_version_six(content))
-                        and (not older or _compatible_older_row(data["version"], data["fields"]["kind"], content))):
+                        and (not older or _compatible_older_row(data["version"], data["fields"]["kind"], path.stem, content))):
                     if data["version"] < 8:
                         data["work"] = plan_state.SavedWorkFacts(
                             step=None, part_of=None, delivered_in_plan=False, plan_approved=False,
@@ -1919,8 +1922,14 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
     return saved.row, saved.pending
 
 
-def _compatible_older_row(version: int, kind: str, content: bytes) -> bool:
+def _compatible_older_row(version: int, kind: str, identity: str, content: bytes) -> bool:
     """Reuse a row only when the record rules out each field missing from that version."""
+    # Version 15 names the items in each text of the card. A record that names only its own item has none.
+    own = identity.removeprefix("L").encode()
+    if any(found[1] != own for found in _ITEM_WORDS.finditer(content)):
+        return False
+    if version >= 14:
+        return True
     # Version 14 names the published changes. Only an item with record details has them.
     if b"\nrecord_details:" in content:
         return False

@@ -42,8 +42,8 @@ from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
     console, form_nonce, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
-    change_browser, change_page, new_item_dialog, page_version, reply_proofs, review_events, review_items, review_link,
-    review_page, review_submissions,
+    change_browser, change_page, new_item_dialog, page_version, question_record, reply_proofs, review_events, review_items,
+    review_link, review_page, review_submissions, staff_names,
 )
 from scripts.review_links.browser_test_support import Chrome, firefox_probe_results, outage_view_script
 from scripts.review_links.server_test_support import started_review_server
@@ -5677,6 +5677,149 @@ addEventListener('load',async()=>{
  check(document.querySelector('[data-picker="tag"] [data-value-pill="gpuhana"]'),'The Tag filter shows the tag.');
 ''', reduced_motion=True, add_item=False, open_number=source.number)
 
+    def test_each_text_of_an_item_links_the_numbers_of_existing_items(self) -> None:
+        """List 2268: a missing item, code and a URL get no item link."""
+        _ = self.add("The named item", number=62)
+        words = "reads item 62, item 9999, `item 62` and https://x.test/62#62."
+        linked = (r' reads item <a class="list-number-reference" data-list-linked-card aria-haspopup="dialog"'
+                  rf' href="#item={MORTY.id}%2FL62" title="The named item">62</a>, item 9999,'
+                  r' (<code>item 62</code>|`item 62`) and <a (class="item-url" )?href="https://x.test/62#62"'
+                  r' [^>]*>https://x.test/62#62</a>\.')
+        item = self.add("Name an item in each text", number=71)
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": f"The log row {words}"}, source="morty")
+        item = the_list.update(MORTY.id, item.id, {
+            "latest_status": f"The status {words}", "next_step": f"The next step {words}",
+            "done_when": f"The done text {words}", "description": f"The description {words}"}, source="morty")
+        question = question_record.Question("Q1", NOW.isoformat(), f"The question {words}",
+                                            question_record.Answer(f"The answer {words}", NOW.isoformat()))
+        asked = replace(item, questions=(question,))
+        delivered = replace(item, state=list_records.ItemState.DELIVERED)
+        moved = self.add("Move a study", number=72, item_type=list_records.ItemType.BUG)
+        study = replace(investigation.write_record(OWNER.id, "First study", f"The moved question {words}", waiting_why="Wait."),
+                        answer=f"The moved answer {words}")
+        key = investigation.investigation_record_key(study)
+        bug = the_list.report_from_investigation(study, list_records.ReportKind.BUG, key)
+        the_list.save_moved_investigations(MORTY.id, moved.id, the_list.MovedInvestigations(
+            (bug,), {key: investigation.history_fields(study, bug)}, ()))
+        closed = self.add("Close an item", number=73)
+        closed = the_list.close(MORTY.id, closed.id, f"The closing words {words}", source="morty")
+        old_study = investigation.write_record(OWNER.id, "Old study", f"The old question {words}", waiting_why="Wait.")
+        _ = investigation.answer(OWNER.id, old_study.id, f"The old answer {words}")
+        imported = self.add("Import an item", number=84)
+        imported = the_list.close(MORTY.id, imported.id, "Done.", source="morty")
+        imported = replace(imported, reviews=(investigation.investigation_record_key(old_study),),
+                           log=(replace(imported.log[0], source=the_list.CLOSED_IMPORT_SOURCE), *imported.log[1:]))
+        self.assertTrue(the_list.closed_import(imported))
+        entry = list_page.ListRecord(MORTY.id, imported)
+        self.assertIn(62, list_page.prose_references(entry, list_page.facts_log(entry))[0])
+        import_detail = self.render_sequence_detail(imported)
+        links = list_page.AnswerLinks(MORTY.id, list_page.ListLinks.loaded(MORTY.id))
+        reviewed = list_records.with_report(self.add("Read a review", number=85), list_records.ListReport(
+            list_records.ReportKind.BUG, "proposal/sdlc/P1", "The page is slow."))
+        reviews = {"proposal/sdlc/P1": review_items.ReviewItem(
+            "proposal/sdlc/P1", "sdlc/P1", review_items.ReviewType.PROPOSAL, OWNER.id, OWNER.id, "A proposal",
+            review_items.ReviewState.OPEN, review_items.ReviewTimes(NOW, NOW),
+            (review_items.ReviewLog(NOW, "sdlc", f"Answer: The review answer {words}"),), (), review_items.ProposalLedgerSource(self.root / "proposals.md"))}
+        self.assertEqual(list_page.review_answer_targets(list_page.ListRecord(MORTY.id, reviewed), reviews, links.links, frozenset()),
+                         (links.target(62),))
+        review = list_page.review_links(reviewed, reviews, NOW, links)
+        command = self.add("Run a command", number=86)
+        command = the_list.update(MORTY.id, command.id, {"next_step": "Run this command: `check item 62`"}, source="morty")
+        step = list_page.item_progress(command, staff_names.read(), list_records.NoSchedule.UNSET).next_step_cell(command, lambda: links)
+        self.assertIn("check item 62", step)
+        self.assertNotIn("<a ", step)
+        detail = self.render_sequence_detail(asked)
+        body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('<tr class="list-row">', 1)[1].split("</tr>", 1)[0]
+        cell = row.split('<td data-label="Next step">', 1)[1].split("</td>", 1)[0]
+        band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read(),
+                                       links=lambda: list_page.ListLinks.loaded(MORTY.id), definition=workflow.FIXED)
+        moved_detail = self.render_sequence_detail(list_records.load(MORTY.id, moved.id))
+        for place, markup in (
+            ("The status", detail), ("The done text", detail), ("The question", detail), ("The answer", detail),
+            ("The log row", detail), ("The description", detail), ("The next step", cell),
+            ("The next step", self.render_sequence_detail(delivered)),
+            ("The closing words", self.render_sequence_detail(closed)),
+            ("The moved question", moved_detail), ("The moved answer", moved_detail),
+            ("The old question", import_detail), ("The old answer", import_detail), ("The review answer", review),
+        ):
+            with self.subTest(place=place):
+                self.assertRegex(markup, place + linked)
+                shown = re.sub(r'="[^"]*"', "", re.sub(r"<textarea.*?</textarea>", "", markup, flags=re.DOTALL))
+                self.assertNotIn(f"{place} reads item 62", shown)
+        # A number in the band goes to the item. It opens no dialog.
+        self.assertRegex(band, "The next step" + linked.replace(' data-list-linked-card aria-haspopup="dialog"', ""))
+        saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+        self.assertEqual(saved.get("next_step_html"), cell)
+
+    def test_a_card_changes_when_an_item_that_its_status_names_closes(self) -> None:
+        target = self.add("The named item", number=62)
+        source = self.add("Wait for an item", number=71)
+        other = self.add("Name no item", number=72)
+        _ = the_list.update(MORTY.id, source.id, {"latest_status": "Wait for item 62."}, source="morty")
+
+        def versions() -> dict[str, str]:
+            _ = the_list.refresh_list_projections()
+            page = list_page.render(self.root / "reviews", include_counts=False, rows_from=list_page.StudioRows.PUBLISHED).decode()
+            return {found[1]: found[2] for found in re.finditer(
+                r'data-key="[^"]+/(L\d+)"[^>]* data-list-card-version="([^"]+)"', page)}
+
+        before = versions()
+        _ = the_list.close(MORTY.id, target.id, "Done.", source="morty")
+        after = versions()
+        self.assertNotEqual(before[source.id], after[source.id])
+        self.assertEqual(before[other.id], after[other.id])
+
+    def test_item_links_in_the_rows_add_no_store_read(self) -> None:
+        items = [self.add(f"Item {number}", number=number) for number in (71, 72, 73)]
+        read = cast(Callable[..., object], getattr(the_list, "_read_list_projection"))
+
+        def reads() -> tuple[int, int]:
+            _ = the_list.refresh_list_projections()
+            with (patch.object(the_list, "_read_list_projection", side_effect=read) as rows,
+                  patch.object(list_records, "load", wraps=list_records.load) as records):
+                page = list_page.render(self.root / "reviews", include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
+                reply = list_page.saved_action_state(MORTY.id, items[1].id, include_detail=True)
+            self.assertEqual("<a " in reply.get("next_step_html", ""), bool(named))
+            self.assertEqual(page.count(b'<td data-label="Next step"><p>After item <a '), named)
+            return rows.call_count, records.call_count
+
+        named = 0
+        plain = reads()
+        for item in items:
+            _ = the_list.update(MORTY.id, item.id, {"next_step": "After item 71."}, source="morty")
+        named = len(items)
+        self.assertEqual(reads(), plain)
+
+    def test_a_save_reply_reads_the_links_one_time(self) -> None:
+        """List 2268: only a text that names an item needs the links."""
+        root = self.root / "reviews"
+        item = self.add("Name an item", number=71)
+        loaded, model = list_page.ListLinks.loaded, list_settings.read_model
+        reported = list_records.with_report(item, list_records.ListReport(
+            list_records.ReportKind.BUG, f"investigation/{OWNER.id}/I1", "The page is slow."))
+
+        def reads(next_step: str, include_detail: bool) -> tuple[int, int]:
+            saved = replace(reported, next_step=next_step)
+            with (patch.object(list_page.ListLinks, "loaded", side_effect=loaded) as links,
+                  patch.object(list_settings, "read_model", side_effect=model) as models):
+                state = list_page.action_state(MORTY.id, saved, include_detail=include_detail, include_top_band=True,
+                                               top_priority=list_page.TopPriority.SHOWN)
+            self.assertEqual("<a " in state.get("next_step_html", ""), "71" in next_step)
+            return links.call_count, models.call_count
+
+        for include_detail, plain_reads in ((False, 0), (True, 1)):
+            with self.subTest(include_detail=include_detail):
+                plain, named = reads("Read the page.", include_detail), reads("After item 71.", include_detail)
+                self.assertEqual((plain[0], named[0]), (plain_reads, 1))
+                self.assertEqual(plain[1], named[1])
+        words = json.dumps([the_list.item_description(item), "Read item 71."])
+        with patch.object(list_page.ListLinks, "loaded", side_effect=loaded) as links:
+            _, state = list_page.save_action(root, urlencode(self.fields(item, "edit-description", words=words)), include_detail=True)
+        assert state is not None
+        self.assertIn("<a ", state.get("description_html", ""))
+        self.assertEqual(links.call_count, 1)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_opens_an_item_number_in_the_description(self) -> None:
         target = self.add("The title of the linked item", number=2262)
@@ -5696,6 +5839,8 @@ addEventListener('load',async()=>{
  const linkedStyle=getComputedStyle(detail.querySelector('[data-linked-items] a'));
  check(inlineStyle.color===linkedStyle.color && inlineStyle.fontWeight===linkedStyle.fontWeight &&
   inlineStyle.textDecorationLine===linkedStyle.textDecorationLine,'The inline number uses the Linked items style.');
+ check(inlineStyle.fontSize===getComputedStyle(description).fontSize,'The inline number has the size of its text.');
+ check(getComputedStyle(detail.querySelector('[data-sequence-number] a')).fontSize==='12px','The Sequence number keeps its size.');
  links[0].click();
  const dialog=document.querySelector('[data-list-review-dialog]');
  check(dialog.open && dialog.querySelector('[data-list-item]').dataset.number==='2262',
@@ -5706,10 +5851,26 @@ addEventListener('load',async()=>{
         prose_source = self.add("Compare numbers in prose", number=2269)
         _ = the_list.update(MORTY.id, prose_source.id, {
             "description": "Compare item 2262 with item 2270.",
+            "latest_status": "Item 2262 is ready.", "next_step": "Read item 2262.",
         }, source="morty")
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
+ const shown=()=>dialog.open && dialog.querySelector('[data-list-item]')?.dataset.number==='2262';
+ // The close goes back in the history. That event sets which row is open.
+ const closeCard=()=>new Promise(resolve=>{addEventListener('popstate',resolve,{once:true});close();});
+ const step=row(2269).querySelector('[data-label="Next step"] a');
+ check(getComputedStyle(step).fontSize===getComputedStyle(step.parentElement).fontSize,'The number in the next step has the size of its text.');
+ step.click();
+ await until(shown);
+ check(!recordIsOpen(row(2269)),'The number in the next step opens its item and leaves the row closed.');
+ await closeCard();
+ const status=[...(await openRow(row(2269))).querySelectorAll('a[data-list-linked-card]')]
+  .find(link=>link.parentElement.textContent==='Item 2262 is ready.');
+ status.click();
+ await until(shown);
+ check(recordIsOpen(row(2269)),'The number in the status opens its item and leaves the row open.');
+ await closeCard();
  const description=(await openRow(row(2269))).querySelector('[data-description-text]');
  const links=description.querySelectorAll('a');
  check(links.length===1 && links[0].title==='The title of the linked item',

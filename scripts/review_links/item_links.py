@@ -24,7 +24,11 @@ _MARKUP = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _LINE_TAGS = frozenset({"br", "div", "li", "p", "pre", "section", "h1", "h2", "h3", "h4", "h5", "h6"})
+# A backtick in one of these blocks does not pair with a backtick in the next block.
+_BLOCK_TAGS = _LINE_TAGS - {"br", "pre"} | {"dd", "dt", "summary", "td"}
 _BACKTICK_RUN = re.compile(r"`+")
+# A run of this length or more is a fence.
+_FENCE_LENGTH = 3
 _ADDRESS_TOKEN = re.compile(r"""[^\s<>"'`]+""")
 _ADDRESS_MARKER = re.compile(
     r"""
@@ -90,12 +94,14 @@ _REFERENCE = re.compile(
 NUMBER_STYLE = """
 a.list-number-reference,.link-table .link-item>a{
  color:var(--accent);font-weight:600;text-decoration:none;font-variant-numeric:tabular-nums}
+a.list-number-reference{font-size:inherit}
 a.list-number-reference:is(:hover,:focus-visible){text-decoration:underline}
 """
 
 
 class ItemLinkLocation(Enum):
     STUDIO_DIALOG = "open a card in Studio"
+    STUDIO_ROW = "go to the item on the Studio page"
     REVIEW_DIALOG = "open a Studio card from Review or For you"
     STUDIO_PAGE = "go to the item in Studio"
 
@@ -254,17 +260,21 @@ class BacktickSpan:
     end: int
 
 
-def _code_spans(runs: list[re.Match[str]]) -> Iterator[BacktickSpan]:
-    # Match each run with the next complete run of the same length.
-    next_run: dict[int, re.Match[str]] = {}
+def _code_spans(runs: list[tuple[int, re.Match[str]]]) -> Iterator[BacktickSpan]:
+    """Match each run with the next complete run of the same length. The number of a run names its block.
+
+    A fence can continue into other blocks. A shorter run pairs only in its block.
+    """
+    next_run: dict[tuple[int, int], re.Match[str]] = {}
     closing_run: dict[int, re.Match[str]] = {}
-    for run in reversed(runs):
+    for block, run in reversed(runs):
         length = run.end() - run.start()
-        if length in next_run:
-            closing_run[run.start()] = next_run[length]
-        next_run[length] = run
+        pair = (length, block if length < _FENCE_LENGTH else 0)
+        if pair in next_run:
+            closing_run[run.start()] = next_run[pair]
+        next_run[pair] = run
     end = 0
-    for run in runs:
+    for _, run in runs:
         if run.start() >= end and (closing := closing_run.get(run.start())) is not None:
             end = closing.end()
             yield BacktickSpan(run.start(), closing.start(), end)
@@ -272,7 +282,7 @@ def _code_spans(runs: list[re.Match[str]]) -> Iterator[BacktickSpan]:
 
 def code_closing_offsets(text: str) -> Iterator[int]:
     """Find the closing code delimiters in plain text."""
-    for span in _code_spans(list(_BACKTICK_RUN.finditer(text))):
+    for span in _code_spans([(0, run) for run in _BACKTICK_RUN.finditer(text)]):
         yield span.closing_start
 
 
@@ -305,6 +315,7 @@ class TextSegment:
     start: int
     end: int
     starts_line: bool
+    block: int
 
 
 def _text_references(text: str, segment: TextSegment, start: int, end: int) -> Iterator[ItemReference]:
@@ -323,11 +334,11 @@ def _text_tags(text: str, segment: TextSegment, start: int, end: int) -> Iterato
 
 
 def _text_segments(markup: str) -> Iterator[TextSegment]:
-    start, starts_line = 0, True
+    start, starts_line, block = 0, True, 0
     for tag in _MARKUP.finditer(markup):
         text = markup[start:tag.start()]
         if text:
-            yield TextSegment(start, tag.start(), starts_line)
+            yield TextSegment(start, tag.start(), starts_line, block)
         if "\n" in text:
             starts_line = not text.rsplit("\n", 1)[1].strip()
         elif text.strip():
@@ -336,14 +347,15 @@ def _text_segments(markup: str) -> Iterator[TextSegment]:
             starts_line = True
         elif tag["skip"]:
             starts_line = False
+        block += (tag["tag"] or "").lower() in _BLOCK_TAGS
         start = tag.end()
     if start < len(markup):
-        yield TextSegment(start, len(markup), starts_line)
+        yield TextSegment(start, len(markup), starts_line, block)
 
 
 def _references[R](markup: str, find: Callable[[str, TextSegment, int, int], Iterator[R]]) -> Iterator[R]:
     segments = list(_text_segments(markup))
-    spans = _code_spans([run for segment in segments
+    spans = _code_spans([(segment.block, run) for segment in segments
                          for run in _BACKTICK_RUN.finditer(markup, segment.start, segment.end)])
     code = next(spans, None)
     for segment in segments:
@@ -419,8 +431,11 @@ def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation,
         elif location is ItemLinkLocation.REVIEW_DIALOG:
             parts.append(target.review_dialog(label, style=' class="list-number-reference"'))
         else:
-            href = "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + href})
-            parts.append(f'<a class="list-number-reference" target="_top" href="{html.escape(href, quote=True)}"'
+            frame = ""
+            if location is ItemLinkLocation.STUDIO_PAGE:
+                href = "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + href})
+                frame = ' target="_top"'
+            parts.append(f'<a class="list-number-reference"{frame} href="{html.escape(href, quote=True)}"'
                          + f' title="{html.escape(target.title, quote=True)}">{label}</a>')
         end = reference.end
     parts.append(markup[end:])

@@ -2673,7 +2673,7 @@ const savedStudioTop=""", 1)
         closed = the_list.close(MORTY.id, closed.id, "Done.", source="nate")
         self.assertEqual((len(the_list.open_asks(closed)), the_list.answerable_asks(closed, members)), (1, ()))
         entry = next(entry for entry in list_page.records(include_closed=True) if entry.item.id == closed.id)
-        self.assertEqual(list_page.ask_boxes(entry, "secret", names), "")
+        self.assertEqual(list_page.ask_boxes(entry, "secret", names, list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS)), "")
 
     def test_withdrawn_ask_loses_its_button_and_cannot_grant_a_go(self) -> None:
         item = self.add("Merge the needsme unit", number=1)

@@ -266,7 +266,7 @@ class ItemWrites(ListPageFixture):
                 self.assertEqual([] if isinstance(found, item_changes.NoChangeHolder) else [found[0]], holders)
 
     def test_a_named_read_finds_a_change_of_an_older_projection(self) -> None:
-        """The older version of a projection has no change keys. A named read must not show its change as absent."""
+        """A projection before version 14 has no change keys. A named read must not show its change as absent."""
         self.assertFalse(the_list.refresh_list_projections().unindexed)
         expected = self.held_change(KEY)
         self.assertIsInstance(expected, tuple)
@@ -274,7 +274,7 @@ class ItemWrites(ListPageFixture):
         entry = the_list._projection_path(records.folder(MORTY.id), self.identity)  # pyright: ignore[reportPrivateUsage]
         current = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
         shown = {name: value for name, value in cast(dict[str, str], current["studio_fields"]).items() if name != "record_details"}
-        older = zlib.compress(json.dumps({**current, "version": version - 1, "studio_fields": shown}).encode())
+        older = zlib.compress(json.dumps({**current, "version": 13, "studio_fields": shown}).encode())
 
         def leave() -> None:
             """A page can read the List before the refresh."""

@@ -5228,7 +5228,8 @@ class ListPageTests(ListPageFixture):
         self.assertLess(panel.index('class="list-item-fields"'), panel.index('class="item-links"'))
         self.assertLess(panel.index('class="item-links"'), panel.index('<form>'))
         self.assertIn(f'<a class="item-url" href="{html.escape(external)}"', panel)
-        questions = list_page.panel_questions(entry, entry.item.questions, NOW, frozenset({"Q1"}), names)
+        questions = list_page.panel_questions(entry, entry.item.questions, NOW, frozenset({"Q1"}), names,
+                                              answer_links=list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS))
         self.assertIn(f'<a class="item-url" href="{review}" target="_blank" rel="noopener">', questions)
         empty = the_list.add(MORTY.id, "No addresses", owner=OWNER.id, source="nate", changes={})
         empty_panel = self.render_item_links_panel(
@@ -5301,7 +5302,8 @@ class ListPageTests(ListPageFixture):
         step = f'<p>Read <strong>this</strong> <a class="item-url" href="{url}" target="_blank" rel="noopener">{url}</a>.</p>'
         self.assertIn(f'<td data-label="Next step">{step}</td>', row)
         self.assertEqual(row.count("<a "), 1)
-        band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read(), definition=workflow.FIXED)
+        band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read(),
+                                       links=lambda: list_page.NO_LINKS, definition=workflow.FIXED)
         self.assertIn(f'<div class="list-top-next">{step}</div>', band)
         saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
         self.assertEqual(saved.get("next_step_html"), step)
@@ -5536,7 +5538,8 @@ class ListPageTests(ListPageFixture):
                 assert waiting.conversation is not None
                 answered = replace(waiting, conversation=replace(waiting.conversation, messages=(ask, reply)))
                 for item, numbers in ((waiting, []), (answered, [77])):
-                    self.assertEqual(list_page.prose_references(list_page.ListRecord(MORTY.id, item))[0], numbers)
+                    entry = list_page.ListRecord(MORTY.id, item)
+                    self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry))[0], numbers)
 
     def test_log_marks_historical_question_events_with_bold_labels_and_the_question_class(self) -> None:
         item = self.add("Show historical questions")
@@ -5709,7 +5712,8 @@ class ListPageTests(ListPageFixture):
             list_records.QuestionItemKind.FROM_NATE, "submission/question/item-numbers"))
         self.assertEqual(list_page.linked_review_keys(question), ())
         self.assertEqual(list_page.review_summary(question, {}, NOW), "")
-        self.assertEqual(list_page.review_links(question, {}, NOW), "<div data-list-review-links></div>")
+        self.assertEqual(list_page.review_links(question, {}, NOW, list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS)),
+                         "<div data-list-review-links></div>")
         log = list_page.item_log(list_page.ListRecord(MORTY.id, question), NOW, staff_names.read(), frozenset()).markup
         self.assertNotIn("Linked reviews", log)
         self.assertNotIn("morty/Q748", log)

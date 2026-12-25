@@ -1079,14 +1079,15 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
              unread_answers: frozenset[list_records.UnreadAnswerId], *,
              extra_rows: Sequence[tuple[datetime, str]] = (),
              shown_filed_answers: Collection[list_records.ReturnedAnswerId] = (),
-             show_list_questions: bool = False, definition: workflow.Definition = workflow.FIXED) -> ItemLog:
+             show_list_questions: bool = False, model: list_settings.Model | Literal["read"] = "read",
+             definition: workflow.Definition = workflow.FIXED) -> ItemLog:
     item = record.item
     row_id = html.escape(record.key.replace("/", "-"), quote=True)
     answers = {question.question_id for question in item.questions if question.answer is not None}
     answer_entries: dict[str, list_records.ItemChange] = {}
     rows: list[tuple[datetime, str]] = []
     url_candidates: list[list_records.ItemChange] = []
-    use_new_model = new_model(record.keeper)
+    use_new_model = new_model(record.keeper) if model == "read" else model is list_settings.Model.NEW
     asked = asked_words(item)
     kept_unread = ({id(change) for change in list_records.unread_changes(item)}
                    if the_list.question_read_kept_updates(item) else set[int]())
@@ -2059,7 +2060,7 @@ def question_panel_card(record: ListRecord, question: question_record.Question, 
 def panel_questions(record: ListRecord, questions: Iterable[question_record.Question], today: datetime,
                     unread_answers: frozenset[list_records.UnreadAnswerId],
                     names: staff_names.StaffNames,
-                    failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks | None = None,
+                    failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks,
                     unread_only: bool = False, show_unread: bool = True, show_pending: bool = True) -> str:
     sections: list[str] = []
     for question in questions:
@@ -2088,7 +2089,7 @@ def pending_followup_cards(item: list_records.ListItem, today: datetime, failed:
 
 @dataclass(frozen=True)
 class AnswerLinks:
-    """Resolve item links in the questions and answers of one List folder."""
+    """Resolve the item links in the texts of one List folder."""
 
     keeper: staff.StaffId
     links: ListLinks
@@ -2123,15 +2124,50 @@ def prose_markups(entry: ListRecord) -> Iterator[str]:
     return (item_text_html(words, paragraphs=paragraphs) for words, paragraphs in texts if words)
 
 
-def prose_link_targets(entry: ListRecord, links: ListLinks) -> tuple[item_links.ItemLinkTarget | str, ...]:
-    """Give the item targets and the linked tags that can change the links in a card's prose."""
-    numbers, tags = prose_references(entry)
-    return resolve_prose_targets(entry.keeper, links, numbers, tags)
+def field_markups(entry: ListRecord, log: ItemLog) -> Iterator[str]:
+    """Give the HTML of each other text on a card or its row that can contain item numbers."""
+    item = entry.item
+    names = staff_names.StaffNames(staff.StaffSnapshot(()), read_colors=False)
+    progress = item_progress(item, names, schedule_display(item))
+    yield progress.next_step_html()
+    yield log.markup
+    texts = [progress.latest_status, item.next_step, item.done_when, item.needs_me_sentence]
+    for ask in item.asks:
+        texts.extend((ask.what, ask.why))
+    for question in item.agent_questions:
+        texts.append(question.words)
+        if isinstance(found := question.subject, list_records.FoundWork):
+            texts.extend((found.title, found.words, found.done_when, found.reason))
+    texts.extend(report.words for report in list_records.item_reports(item))
+    for key, details in item.record_details.items():
+        if key.startswith("investigation/"):
+            texts.extend(saved_texts(details))
+    for words in texts:
+        yield item_text_html(words, paragraphs=True)
+    if item.state is list_records.ItemState.CLOSED:
+        for key in linked_review_keys(item):
+            yield from (investigation_text(report) for report in imported_investigation(key))
 
 
-def prose_references(entry: ListRecord) -> tuple[list[int], list[str]]:
+def facts_log(entry: ListRecord) -> ItemLog:
+    """Render the log for the row facts. The old model shows each log field, so it holds every number and link."""
+    names = staff_names.StaffNames(staff.StaffSnapshot(()), read_colors=False)
+    return item_log(entry, datetime.now(UTC), names, frozenset(), model=list_settings.Model.OLD)
+
+
+def saved_texts(value: object) -> Iterator[str]:
+    """Give each text in the saved fields of a record."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (Mapping, list, tuple)):
+        fields = cast(Mapping[str, object], value).values() if isinstance(value, Mapping) else cast(Sequence[object], value)
+        for part in fields:
+            yield from saved_texts(part)
+
+
+def prose_references(entry: ListRecord, log: ItemLog) -> tuple[list[int], list[str]]:
     markups = tuple(prose_markups(entry))
-    return (sorted({number for markup in markups for number in item_links.reference_numbers(markup)}),
+    return (sorted({number for markup in chain(markups, field_markups(entry, log)) for number in item_links.reference_numbers(markup)}),
             sorted({tag for markup in markups for tag in item_links.reference_tags(markup)}))
 
 
@@ -2152,10 +2188,30 @@ def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedRe
     return tuple(target for key in sorted(keys) for target in reviews.inline_question_targets(key, entry.key))
 
 
-def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
-    markup = item_text_html(text, paragraphs=paragraphs)
-    return (item_links.link_html(markup, links.target, item_links.ItemLinkLocation.STUDIO_DIALOG, links.tag_href)
+def review_answer_targets(entry: ListRecord, reviews: ReviewDisplay, links: ListLinks, change_keys: frozenset[str]
+                          ) -> tuple[item_links.ItemLinkTarget | str, ...]:
+    """Give the items that the answer of a linked review names. The row facts hold only the words of the item record."""
+    if entry.item.state is list_records.ItemState.CLOSED or reviews is LinkedReviewRead.AFTER_RENDER:
+        return ()
+    item = entry.item
+    details = _report_review_details(item, reviews, change_keys=change_keys)
+    if (isinstance(report := list_records.ask_report(item), list_records.ListReport)
+            and (review := reviews.get(report.evidence_key)) is not None
+            and isinstance(review.source, review_items.InvestigationSource)):
+        details += item_text_html(review.source.record.answer, paragraphs=True)
+    return resolve_prose_targets(entry.keeper, links, sorted(set(item_links.reference_numbers(details))), ())
+
+
+def linked_html(markup: str, links: AnswerLinks | None, *, link_tags: bool = False,
+                location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_DIALOG) -> str:
+    """Link the item numbers in the HTML of an item's texts. Each text of an item gets its links here."""
+    return (item_links.link_html(markup, links.target, location,
+                                 links.tag_href if link_tags else None)
             if links is not None else markup)
+
+
+def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
+    return linked_html(item_text_html(text, paragraphs=paragraphs), links, link_tags=True)
 
 
 def exchange_question_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
@@ -2217,7 +2273,7 @@ def filed_answer_key(identity: list_records.ReturnedAnswerId) -> str:
 def filed_exchange_cards(item: list_records.ListItem, today: datetime, names: staff_names.StaffNames,
                          unread_answers: frozenset[list_records.UnreadAnswerId], *,
                          change_keys: frozenset[str] = NO_CHANGE_KEYS,
-                         answer_links: AnswerLinks | None = None) -> list[QuestionCard]:
+                         answer_links: AnswerLinks) -> list[QuestionCard]:
     returned = {entry.what.identity: (entry.time, entry.source, entry.what.words)
                 for entry in item.log if isinstance(entry.what, list_records.ReturnedAnswer)}
     unshown_replies = set(unread_answers)
@@ -2390,7 +2446,7 @@ def approval_form(entry: ListRecord, ask: list_records.Ask, secret: str, *, note
 
 
 def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, secret: str,
-                       names: staff_names.StaffNames, change_read: str = "") -> str:
+                       names: staff_names.StaffNames, links: AnswerLinks, change_read: str = "") -> str:
     subject = question.subject
     heading = html.escape(f"question-{entry.key.replace('/', '-')}-{question.question_id}")
     asker = names.html(question.asker, owner_name(names.members, question.asker))
@@ -2413,7 +2469,7 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
         signature = the_list.ListQuestionRouting(names.members).question_back_receiver(entry.keeper, entry.item).signature
     buttons += '<button name="action" value="question" data-needs-words disabled>Ask question back</button>'
     return (f'<section class="list-ask" aria-labelledby="{heading}"><h3 id="{heading}">Question to you</h3>'
-            + f'<dl>{details}</dl><p>{note}</p>'
+            + f'<dl>{linked_html(details, links)}</dl><p>{note}</p>'
             + f'<form method="post" data-agent-reply="{question.question_id}" aria-labelledby="{heading}">'
             + signed_form_fields(entry, secret, ask_signature=signature, change_read=change_read)
             + f'<input type="hidden" name="question_id" value="{question.question_id}">'
@@ -2431,7 +2487,8 @@ def choice_recipients(item: list_records.ListItem, target: staff.StaffId) -> tup
     return tuple(dict.fromkeys(recipients))
 
 
-def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames, change_read: str = "") -> str:
+def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames, links: AnswerLinks,
+              change_read: str = "") -> str:
     """Show open approvals, choices and the target of each Go.
 
     Open Go requests show in the Needs me list (go_rows), not in the row.
@@ -2451,14 +2508,14 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames, cha
         boxes.append(
             f'<section class="list-ask" data-ask="{ask.ask_id}" aria-labelledby="{box_id}">'
             + f'<h3 id="{box_id}">{ASK_HEADINGS[ask.kind]}</h3>'
-            + f'<dl><dt>What</dt><dd>{item_text_html(ask.what)}</dd>'
+            + f'<dl><dt>What</dt><dd>{linked_html(item_text_html(ask.what), links)}</dd>'
             + f'<dt>Who needs it</dt><dd>{names.html(member.id, member.name)}, {staff_role_html(member, names)}</dd>'
-            + f'<dt>Why</dt><dd>{item_text_html(ask.why)}</dd></dl>'
+            + f'<dt>Why</dt><dd>{linked_html(item_text_html(ask.why), links)}</dd></dl>'
             + approval_form(entry, ask, secret, note_id=box_id+"-note",
                             note=ASK_NOTES[ask.kind].format(agent=agents), change_read=change_read)
             + '</section>')
     if entry.item.agent_questions and new_model(entry.keeper):
-        boxes.extend(agent_question_box(entry, question, secret, names, change_read)
+        boxes.extend(agent_question_box(entry, question, secret, names, links, change_read)
                      for question in list_questions.open_questions(entry.item))
     return '<div class="list-asks">' + ''.join(boxes) + '</div>' if boxes else ''
 
@@ -2519,8 +2576,13 @@ class ListProgress(NamedTuple):
     next_step: str
     repair_producer_html: str
 
-    def next_step_cell(self, item: list_records.ListItem) -> str:
-        return "—" if next_step_in_panel(item) else self.next_step_html()
+    def next_step_cell(self, item: list_records.ListItem, links: Callable[[], AnswerLinks], *,
+                       location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_DIALOG) -> str:
+        """Read the links only for a next step that names an item."""
+        if next_step_in_panel(item):
+            return "—"
+        markup = self.next_step_html()
+        return linked_html(markup, links(), location=location) if any(item_links.reference_numbers(markup)) else markup
 
     def next_step_html(self) -> str:
         if self.repair_producer_html:
@@ -3350,16 +3412,14 @@ class ChangeSummary(NamedTuple):
     marker: str
 
 
-def review_disclosure(row: ChangeSummary | investigation.Investigation) -> str:
+def review_disclosure(row: ChangeSummary | investigation.Investigation, content: str = "") -> str:
     if isinstance(row, ChangeSummary):
         anchor = f' id="change-{row.identity}"'
         title_class = ' class="change-closed"' if row.closed else ''
         label = row.marker
-        content = ""
     else:
         anchor = title_class = ""
         label = f'<span class="investigation-state">{row.state.value.capitalize()}</span>'
-        content = investigation_text(row)
     return (f'<details><summary{anchor}><span class="list-chevron" aria-hidden="true">›</span>'
             + f'<span{title_class}>{html.escape(row.title)}</span>' + label + '</summary>' + content + '</details>')
 
@@ -3370,10 +3430,10 @@ def investigation_text(report: investigation.Investigation) -> str:
                    if (words := history_text(text)))
 
 
-def investigation_box(reports: tuple[investigation.Investigation, ...]) -> str:
+def investigation_box(reports: tuple[investigation.Investigation, ...], links: AnswerLinks) -> str:
     if not reports:
         return ""
-    rows = (f"<li>{review_disclosure(report)}</li>" for report in reports)
+    rows = (f"<li>{review_disclosure(report, linked_html(investigation_text(report), links))}</li>" for report in reports)
     return ('<section class="list-investigations"><h3>Investigation</h3>'
             + '<ul class="link-table">' + ''.join(rows) + '</ul></section>')
 
@@ -3552,7 +3612,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             feedback = change.what
             if isinstance(feedback, list_records.PageFeedback) and feedback.action == "not-applied":
                 markup = (f'<section class="list-question"><h3>nate · {time_html(change.time, today)}</h3>'
-                          + item_text_html(feedback.words, paragraphs=True) + '</section>')
+                          + linked_html(item_text_html(feedback.words, paragraphs=True), answer_links) + '</section>')
                 cards.append(QuestionCard(markup, change.time, True, ()))
     shown_cards, logged_rows = shown_question_cards(cards)
     if item.record_details and (plan_shown or not item.display_only):
@@ -3593,11 +3653,13 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         stamp = " · " + time_html(status_time, today) if status_time is not None else ""
         status = ('<section class="list-field-latest_status list-lead"><div class="list-status-heading">'
                   + f'<h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>' + created_line + '</div>'
-                  + field_html("latest_status", latest_status, today, names, definition=definition) + '</section>')
+                  + linked_html(field_html("latest_status", latest_status, today, names, definition=definition), answer_links)
+                  + '</section>')
     fields = ''.join(
         f'<section class="list-field-{field}"><h3>'
         + ('How to try' if field == "next_step" and awaits_check(item) else FIELD_LABELS[field]) + '</h3>'
-        + (progress.next_step_html() if field == "next_step" else field_html(field, value, today, names, definition=definition))
+        + linked_html(progress.next_step_html() if field == "next_step"
+                      else field_html(field, value, today, names, definition=definition), answer_links)
         + '</section>'
         for field, value in (("next_step", item.next_step), ("done_when", item.done_when))
         if (field != "next_step" or next_step_in_panel(item))
@@ -3614,7 +3676,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     investigation_keys = frozenset(investigation.investigation_record_key(report) for report in investigations)
     if item.record_details:
         investigation_keys = investigation_keys.union(investigation.moved_keys(item))
-    item_links = investigation_box(investigations) + item_links_html(
+    item_links = investigation_box(investigations, answer_links) + item_links_html(
         entry, log, progress.next_step, pictures, investigation_keys, definition)
     exchanges = unapplied_saves.note_html(entry.keeper, item.id)
     exchanges += ''.join(card.markup for card in shown_cards if not card.unread)
@@ -3650,13 +3712,14 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                        agent_question=the_list.question_needs_nate(item))
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
     return ('<div class="list-panel list-panel-column"><div>' + ('' if status else created_line)
-            + needs_me + done + report + report_evidence + asks
+            + linked_html(needs_me + done + report + report_evidence, answer_links) + asks
             + '<div class="list-lead-cards">' + latest_answer + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
             + page_frame.counted_fold_html(f'{log_id}-panel', 'Log', count,
-                                           record_table.log_panel(html.escape(log_id, quote=True), log.markup))
+                                           record_table.log_panel(html.escape(log_id, quote=True),
+                                                                  linked_html(log.markup, answer_links)))
             + '</div></div>')
 
 
@@ -3907,7 +3970,7 @@ def linked_validation_result(item: list_records.ListItem, change: review_items.R
     return ''
 
 
-def review_links(item: list_records.ListItem, reviews: ReviewDisplay, today: datetime, *,
+def review_links(item: list_records.ListItem, reviews: ReviewDisplay, today: datetime, answer_links: AnswerLinks, *,
                  change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
     links = ''
     if reviews is not LinkedReviewRead.AFTER_RENDER:
@@ -3919,7 +3982,7 @@ def review_links(item: list_records.ListItem, reviews: ReviewDisplay, today: dat
                                 if (review := reviews.get(key)) is not None
                                 and review.state is review_items.ReviewState.WAITING and review.waiting_why)
         links += ''.join(review_page.waiting_reason_html(reason) for reason in reasons)
-        links += _report_review_details(item, reviews, change_keys=change_keys)
+        links += linked_html(_report_review_details(item, reviews, change_keys=change_keys), answer_links)
     return '<div data-list-review-links>' + links + '</div>'
 
 
@@ -3940,6 +4003,7 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
     changes = review_page.read_linked_changes(root, {key for entry in entries for key in entry.item.reviews},
                                              members, zone=user_zone(), sources=sources)
     updates: list[str] = []
+    read_links = cache(ListLinks.loaded)
     for entry, reviews in zip(entries, reviews_by_row, strict=True):
         found = _found_review_details(entry.item, reviews) if sources.notices else (True,)
         if not any(found):
@@ -3951,7 +4015,8 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
                        + f' data-list-review-version="{review_version(entry.item)}"{flag}>'
                        + '<span data-list-review-summary>'
                        + review_summary(entry.item, reviews, today, change_keys=change_keys) + '</span>'
-                       + review_links(entry.item, reviews, today, change_keys=change_keys) + '</template>')
+                       + review_links(entry.item, reviews, today, AnswerLinks(entry.keeper, read_links(entry.keeper)),
+                                      change_keys=change_keys) + '</template>')
     if sources.notices:
         updates.append('<template data-list-review-read-error></template>')
     updates.append(notice)
@@ -4082,10 +4147,10 @@ def unread_reply_block(entry: ListRecord, replies: UnreadItemReplies, cards: lis
         _, answers = sections.setdefault(change.key, (heading, []))
         answers.append(time_html(answer.time, today)
                        + answer_html(answer.words.removeprefix('Answer: '), answer_links))
-    linked_html = ''.join(f'<section class="page-question" data-change-replies="{html.escape(key, quote=True)}">'
-                          + f'<h3>{heading}</h3>' + ''.join(answers) + '</section>'
-                          for key, (heading, answers) in sections.items())
-    return '<div data-unread-replies>' + list_replies + linked_html + '</div>'
+    linked_replies = ''.join(f'<section class="page-question" data-change-replies="{html.escape(key, quote=True)}">'
+                             + f'<h3>{heading}</h3>' + ''.join(answers) + '</section>'
+                             for key, (heading, answers) in sections.items())
+    return '<div data-unread-replies>' + list_replies + linked_replies + '</div>'
 
 
 def plan_item_cells(row: the_list.ListProjection, today: datetime, members: staff.StaffSnapshot,
@@ -4139,11 +4204,12 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         panel = plan_panel.box(plan, lambda row: plan_item_cells(row, today, names.members, definition),
                                definition, result_time)
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
-    sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
+    answer_links = AnswerLinks(entry.keeper, links)
+    sections = (review_links(item, reviews, today, answer_links, change_keys=change_keys)
+                + waiting_note(entry, names, hidden=not waiting))
     failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
     questions = latest_answer = ''
     if isinstance(schedule, list_records.NoSchedule):
-        answer_links = AnswerLinks(entry.keeper, links)
         newest = max(((datetime.fromisoformat(question.answer.answered_at).astimezone(UTC), question)
                       for question in reversed(item.questions) if question.answer is not None),
                      key=lambda answer: answer[0], default=None)
@@ -4168,7 +4234,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
                              definition=definition, approval_buttons=approval_buttons, approval_status=approval_status)
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
-        ask_boxes(entry, secret, names, change_read), latest_answer=latest_answer, schedule=schedule,
+        ask_boxes(entry, secret, names, answer_links, change_read), latest_answer=latest_answer, schedule=schedule,
         linked_items=linked_items, changes_html=changes_html,
         change_keys=change_keys, description=description_section(entry, secret, links, names) + panel, links=links,
         pictures=PictureLinkAccess(pictures, secret) if isinstance(pictures, PictureLinkStore) else pictures,
@@ -4222,7 +4288,7 @@ def imported_investigation(key: str) -> Iterable[investigation.Investigation]:
     if re.fullmatch(r"investigation/[A-Za-z0-9_-]+/I[1-9]\d*", key):
         try:
             yield investigation.list_evidence_record(key)
-        except (OSError, list_destination.InvestigationError):
+        except (OSError, ValueError):
             return
 
 
@@ -4292,11 +4358,12 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
         for key in linked_review_keys(item):
             if (review := reviews.get(key)) and isinstance(review.source, review_items.InvestigationSource):
                 reports.append(review.source.record)
-    sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
+    answer_links = AnswerLinks(entry.keeper, links)
+    sections = linked_html(_report_review_details(item, reviews), answer_links) + closed_note(item, names, today.tzinfo)
     menu = work_item_menu(entry, names.members, definition=definition)
     if replies:
         sections += panel_questions(entry, item.questions, today, replies.list_ids, names,
-                                    answer_links=AnswerLinks(entry.keeper, links), show_unread=False)
+                                    answer_links=answer_links, show_unread=False)
     if replies or menu:
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=bool(replies),
                                           mark=TopPriorityMark.HIDDEN, menu=menu, change_read=replies.read_data())
@@ -4391,7 +4458,7 @@ def _render_item_detail(root: Path, entry: ListRecord, status: change_page.Deliv
         if not imported:
             composer = feedback_form(entry, secret, members=names.members, parking_label="", schedule=schedule,
                                      today=today, routing=routing, unread_answers=replies.list_ids, definition=definition)
-            links_html = review_links(item, reviews, today, change_keys=changes.keys)
+            links_html = review_links(item, reviews, today, AnswerLinks(entry.keeper, links), change_keys=changes.keys)
             body += f'<template data-draft-controls>{links_html}{composer}</template>'
     return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>{row}'.encode())
 
@@ -4628,11 +4695,13 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     eta_cell = (f'<span class="{eta_class}" id="list-eta-{row_id}" tabindex="0" title="{full_eta}">'
                 + f'<span class="list-eta-text">{eta_lines_html(short_eta)}</span>'
                 + f'<span class="list-eta-full" aria-hidden="true">{full_eta}</span></span>')
+    answer_links = AnswerLinks(entry.keeper, links)
     cells = (number, owner_cell, field_html("producer", item.producer, today, names, definition=definition), eta_cell,
-             title + row_tags(tag.text for tag in item.tags), state, progress.next_step_cell(item))
+             title + row_tags(tag.text for tag in item.tags), state, progress.next_step_cell(item, lambda: answer_links))
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
                               else tuple(reviews[key] for key in detail_keys if key in reviews))
-    prose_targets = resolve_prose_targets(entry.keeper, links, facts["prose_numbers"], facts["prose_tags"])
+    prose_targets = (*resolve_prose_targets(entry.keeper, links, facts["prose_numbers"], facts["prose_tags"]),
+                     *review_answer_targets(entry, reviews, links, change_keys))
     prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
                      if prose_targets or inline_targets else '')
     sequence = links.sequence_version(item, today, model=model)
@@ -4652,7 +4721,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         start, waits, wait_asks = needs_me_items.render(entry.keeper, item, names, today,
             approval=partial(approval_form, entry, secret=secret, change_read=replies.read_data(),
                              update=the_list.published_unread_update(facts)), owner_name=partial(owner_name, names.members),
-            text=item_text_html)
+            text=lambda words: linked_html(item_text_html(words), answer_links))
         attributes["wait-start"] = start
         attributes["wait-asks"] = json.dumps(wait_asks)
         extra = f'<td colspan="{len(cells)}" data-wait-cell>{waits}</td>'
@@ -4893,13 +4962,15 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                  not_fixed_request: str = "",
                  review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
                  include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN,
-                 include_top_band: bool = False,
+                 include_top_band: bool = False, read_links: Callable[[], ListLinks] | None = None,
                  model: list_settings.Model | Literal["read"] = "read",
                  read_closed_detail: bool = False, definition: workflow.Definition | Literal["read"] = "read") -> SavedActionState:
     if definition == "read":
         definition = workflow.read()
     if model == "read":
         model = list_settings.read_model(list_records.folder(owner))
+    if read_links is None:
+        read_links = cache(partial(ListLinks.loaded, owner))
     zone = user_zone()
     today = the_list.now()
     local_today = today.astimezone(zone)
@@ -4967,7 +5038,8 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
         saved["sequence_state_html"] = item_state_badges(item, location=ItemBadgeLocation.SEQUENCE, definition=definition)
     if include_top_band:
         saved["top_band_html"] = (
-            top_item_band(ListRecord(owner, item), local_today, staff_names.StaffNames(members), definition=definition)
+            top_item_band(ListRecord(owner, item), local_today, staff_names.StaffNames(members), links=read_links,
+                          definition=definition)
             if top_priority_mark(top_priority, members, item) is TopPriorityMark.TOP_ITEM else "")
     if scheduled:
         saved["scheduled_note"] = schedule_label(schedule, local_today)
@@ -5007,7 +5079,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     names = staff_names.StaffNames(members)
     progress = item_progress(item, names, schedule)
     if report or include_detail:
-        saved["next_step_html"] = progress.next_step_cell(item)
+        saved["next_step_html"] = progress.next_step_cell(item, lambda: AnswerLinks(owner, read_links()))
         saved["next_step_sort"] = progress.next_step.casefold()
     read_closed = read_closed_detail and saved.get("detail_closed", False)
     reviews: ReviewRecords = {}
@@ -5026,7 +5098,8 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     if read_closed:
         secret = form_secret(reading.root)
         body = closed_detail(entry, local_today, secret, names, progress, replies, reviews=reviews,
-                             pictures=PictureLinkStore(reading.root), changes_html=changes_html, change_keys=changes.keys, definition=definition)
+                             pictures=PictureLinkStore(reading.root), changes_html=changes_html, change_keys=changes.keys, links=read_links(),
+                             definition=definition)
         saved.update(detail_html=body, detail_revision="action:" + detail_revision(item, body, secret))
     if has_detail:
         secret = form_secret(reading.root)
@@ -5034,13 +5107,13 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
         linked_items = ""
         if include_top_band and item.state is list_records.ItemState.WORKING and the_list.allows_work_buttons(owner, item):
-            sequence = ListLinks.loaded(owner).group(item, local_today, model=list_settings.Model.NEW)
+            sequence = read_links().group(item, local_today, model=list_settings.Model.NEW)
             linked_items = sequence_html(entry, sequence, members, secret, model=list_settings.Model.NEW, definition=definition)
         body = details(entry, local_today, secret, reviews, names,
                        visibility, replies, plan=plan, linked_items=linked_items, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
                        routing=the_list.ListQuestionRouting(members), pictures=PictureLinkStore(reading.root),
-                       changes_html=changes_html, change_keys=changes.keys, definition=definition)
+                       changes_html=changes_html, change_keys=changes.keys, links=read_links(), definition=definition)
         if waiting:
             saved["waiting_details_html"] = body
         if include_detail:
@@ -6024,7 +6097,8 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
         definition = workflow.read()
         if model == "read":
             model = list_settings.read_model(list_records.folder(keeper))
-        state = action_state(keeper, item, status=status, review_records=review_records, model=model,
+        read_links = cache(partial(ListLinks.loaded, keeper))
+        state = action_state(keeper, item, status=status, review_records=review_records, model=model, read_links=read_links,
                              not_fixed_request=request if action == list_records.ReportVerdict.NOT_FIXED else "",
                              include_detail=include_detail and not (edits_tags or edits_links or edits_title or edits_description),
                              top_priority=top_priority,
@@ -6053,11 +6127,11 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
                 producer_sort=producer.casefold())
         if edits_description:
             state["description"] = the_list.item_description(item)
-            state["description_html"] = description_body_html(item, AnswerLinks(keeper, ListLinks.loaded(keeper)))
+            state["description_html"] = description_body_html(item, AnswerLinks(keeper, read_links()))
         if edits_links:
             entry = ListRecord(keeper, item)
             today = the_list.now().astimezone(user_zone())
-            sequence = ListLinks.loaded(keeper).group(item, today, model=model)
+            sequence = read_links().group(item, today, model=model)
             state["sequence_key"] = entry.key
             state["sequence_html"] = sequence_html(entry, sequence, staff.snapshot(), form_secret(root), model=model, definition=definition)
             reload = f'{PAGE_PATH}?item={quote(str(keeper) + "/" + item.id, safe="")}&amp;reveal=1'
@@ -7451,13 +7525,14 @@ def css_string(value: str) -> str:
 
 
 def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNames,
-                  *, definition: workflow.Definition) -> str:
+                  *, links: Callable[[], ListLinks], definition: workflow.Definition) -> str:
     item = entry.item
     eta = item_eta_text(item, today)
     progress = item_progress(item, names, schedule_display(item))
     return top_band(f"staff:{item.producer}", '<div class="list-top-what">'
                     + titled_item_link(entry)
-                    + '<div class="list-top-next">' + progress.next_step_cell(item)
+                    + '<div class="list-top-next">' + progress.next_step_cell(
+                        item, lambda: AnswerLinks(entry.keeper, links()), location=item_links.ItemLinkLocation.STUDIO_ROW)
                     + '</div></div>'
                     + '<div class="list-top-meta">'
                     + item_state_badges(item, question_late=the_list.question_late(item, entry.keeper), definition=definition)
@@ -7478,9 +7553,10 @@ def top_band_rules(producers: Iterable[list_records.ItemOwner]) -> str:
 
 
 def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_names.StaffNames,
-              producers: Iterable[list_records.ItemOwner], *, definition: workflow.Definition) -> str:
+              producers: Iterable[list_records.ItemOwner], *, links: Callable[[staff.StaffId], ListLinks],
+              definition: workflow.Definition) -> str:
     """Show the band of the selected Producer tab."""
-    bands = (top_item_band(entry, today, names, definition=definition) for entry in sorted(top_items, key=lambda entry: entry.item.producer))
+    bands = (top_item_band(entry, today, names, links=partial(links, entry.keeper), definition=definition) for entry in sorted(top_items, key=lambda entry: entry.item.producer))
     return ('<div class="list-top-bands"><style>' + top_band_rules(producers) + '</style>'
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
 
@@ -7579,12 +7655,11 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
                        ) -> tuple[the_list.StudioRowFacts, the_list.ClosedRowDisplay | None]:
     """Derive the Studio row from the full List record during publication."""
     entry = ListRecord(keeper, item)
-    numbers, tags = prose_references(entry)
+    log = facts_log(entry)
+    numbers, tags = prose_references(entry, log)
     names = staff_names.StaffNames(staff.StaffSnapshot(()), read_colors=False)
     pictures: dict[str, None] = {}
     if any(has_picture_link_text(source.text) for source in item_link_sources(item, item.log, item.next_step)):
-        moment = datetime.now(UTC)
-        log = item_log(entry, moment, names, frozenset())
         for source in sorted(item_link_sources(item, log.url_candidates, item.next_step), key=lambda source: source.time):
             for link in item_url_matches(source.text):
                 if has_picture_link_text(link.text):
@@ -8220,7 +8295,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + _delivered_news_markup() + '</div>'
                + page_frame.action_failure("delivered-seen-failure")
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
-               + top_bands(top_items, today, names, producers, definition=definition) + read_status
+               + top_bands(top_items, today, names, producers, definition=definition,
+                           links=lambda keeper: folder_links.get(folder_identity(keeper), NO_LINKS)) + read_status
                + '<p data-list-linked-read-failure role="status" hidden>Linked Review records are unavailable. '
                + '<button type="button" data-retry-linked-read>Retry</button></p>'
                + '<template data-top-item-band>' + TOP_ITEM_BAND_TEMPLATE + '</template>'
@@ -10167,7 +10243,13 @@ function previewPriorityBand(item){
  const number=item.dataset.number,keeper=item.dataset.key.split('/')[0];
  link.href='#'+new URLSearchParams({item:keeper+'/L'+number});
  link.textContent='#'+number+' '+title;
- band.querySelector('.list-top-next').append(...item.querySelector('[data-label="Next step"]').cloneNode(true).childNodes);
+ const step=item.querySelector('[data-label="Next step"]').cloneNode(true);
+ // A number in the band goes to its item. It opens no dialog.
+ for(const number of step.querySelectorAll('[data-list-linked-card]')){
+  number.removeAttribute('data-list-linked-card');
+  number.removeAttribute('aria-haspopup');
+ }
+ band.querySelector('.list-top-next').append(...step.childNodes);
  const eta=band.querySelector('small');
  for(const pill of item.querySelectorAll('.list-row [data-label="State"] > .list-state'))
   eta.before(pill.cloneNode(true));
@@ -15132,8 +15214,8 @@ function replaceListRows(fresh){
  const direction=field?.selectionDirection;
  const picker=field?.matches('.list-value-picker input') ? field : null;
  const pickerText=picker?.value,pickerChoices=picker?.openChoicesState();
- const reviewLink=field?.matches('[data-list-review-card],[data-list-linked-card]') ? reviewLinkPlace(field) : null;
- const topLink=field?.matches('[data-top-band] .list-top-link') ? field.getAttribute('href') : null;
+ const reviewLink=field?.matches('[data-list-item] :is([data-list-review-card],[data-list-linked-card])') ? reviewLinkPlace(field) : null;
+ const topLink=field?.matches('[data-top-band] a') ? field.getAttribute('href') : null;
  const action=field?.matches('button[name="action"]') ? field.value : '';
  const copyCommand=field?.matches('.list-command [data-copy-code]');
  const focusedRow=action || copyCommand || field?.matches('.list-toggle,[data-wait-title],[data-wait-answer],[data-wait-open]') ? recordFromDetail(field) : null;
@@ -15262,7 +15344,7 @@ function replaceListRows(fresh){
  }
  if(reviewLink && !field?.isConnected) restoreReviewLink(reviewLink);
  if(topLink && !field.isConnected){
-  const link=content.querySelector('.list-top-link[href="'+CSS.escape(topLink)+'"]');
+  const link=content.querySelector('[data-top-band] a[href="'+CSS.escape(topLink)+'"]');
   (link?.getClientRects().length ? link : content.querySelector('#list-search')).focus({preventScroll:true});
  }
  if(focusedRow && !field?.isConnected){

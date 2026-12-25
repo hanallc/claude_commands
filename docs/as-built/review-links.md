@@ -3471,7 +3471,11 @@ The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
 
-Descriptions, questions, answers, and Review change text link existing item numbers.
+These texts of an item link existing item numbers: the status, the next step, the done text, the closing words, the Description, questions, answers and log rows.
+The answer of a linked review and the Question and Answer of an old closed import link them too.
+These texts stay plain: the State note, the condition of a blocker, and the old proposal or change text of a closed import.
+Review change text links them too.
+The next step links them in the row, the open item and the top band. A number in the top band goes to the item and opens no dialog. Code, commands and URLs get no item link.
 The forms are `item N`, `#N`, `List N`, and `LN`.
 The links use the Sequence number style and show the item title on hover.
 In Studio, an item link opens the item dialog and reads a closed item on demand.
