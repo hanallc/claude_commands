@@ -417,10 +417,21 @@ function sequenceFades(frame){
  for(const [edge,distance] of Object.entries(edges))
   fade.style.setProperty('--'+edge,distance>1 ? 'var(--frame)' : 'transparent');
 }
+const activeSequenceTips=new Set();
 function showSequenceTip(event){
  const control=event.target.closest('[aria-description]');
- if(control) sequenceTip(control);
+ if(!control) return;
+ activeSequenceTips.add(control);
+ placeSequenceTips();
 }
+function placeSequenceTips(){
+ for(const control of activeSequenceTips){
+  if(control.matches(':hover,:focus-visible')) sequenceTip(control);
+  else activeSequenceTips.delete(control);
+ }
+}
+// A scroll of the page or of the frame moves the control below a different edge.
+document.addEventListener('scroll',placeSequenceTips,true);
 function sequenceTip(control){
  const frame=control.closest('.sequence-scroll');
  const bounds=frame.getBoundingClientRect(),rect=control.getBoundingClientRect();
@@ -428,9 +439,11 @@ function sequenceTip(control){
  const tip=getComputedStyle(control,'::after');
  const width=parseFloat(tip.width),height=parseFloat(tip.height);
  if(!width || !height) return;
+ const header=parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--page-top-height')) || 0;
+ const top=Math.max(bounds.top,header);
  const x=Math.max(bounds.left+4,Math.min(rect.right-width,bounds.left+frame.clientWidth-width-4));
  control.style.setProperty('--tip-x',x-rect.left-control.clientLeft+'px');
- control.style.setProperty('--tip-y',rect.top-bounds.top>height+8 ? 'calc(100% + 5px)' : (-height-5)+'px');
+ control.style.setProperty('--tip-y',rect.top-top>height+8 ? 'calc(100% + 5px)' : (-height-5)+'px');
 }
 // A table refresh can replace the entire detail before it calls installSequence.
 const sequenceViews=new WeakMap();
@@ -490,10 +503,7 @@ function installSequence(detail,view){
  measure();
  observer.observe(frame);
  observer.observe(frame.querySelector('.sequence-line'));
- frame.onscroll=()=>{
-  save();
-  for(const control of frame.querySelectorAll('[aria-description]:is(:hover,:focus-visible)')) sequenceTip(control);
- };
+ frame.onscroll=save;
  frame.onmouseover=showSequenceTip;
  frame.addEventListener('focusin',showSequenceTip);
  stack.onclick=()=>{
