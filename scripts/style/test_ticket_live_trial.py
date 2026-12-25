@@ -84,11 +84,12 @@ class TrialTests(unittest.TestCase):
         args = trial.box(self.root, objects=True)
         self.assertIn("--unshare-net", args)
         writable = [args[i+1:i+3] for i, flag in enumerate(args) if flag == "--bind"]
-        self.assertEqual(writable, [[str(self.root), str(self.root)]])
+        self.assertEqual(writable, [[str(self.root), str(trial.INSIDE)],
+                                    [str(self.root / "publication"), str(Path.home() / trial.PUBLICATION)]])
         readonly = [args[i+2] for i, flag in enumerate(args) if flag == "--ro-bind"]
         self.assertIn(str(Path.home()), readonly)
         for name in trial.REPOS:
-            self.assertIn(str(self.root / f"{name}.git/objects"), readonly)
+            self.assertIn(str(trial.INSIDE / f"{name}.git/objects"), readonly)
         self.assertNotIn("/tmp/source", args)
 
     def test_lock_limit(self) -> None:

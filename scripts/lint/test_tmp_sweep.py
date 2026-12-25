@@ -1959,9 +1959,11 @@ class TempFolderTests(TmpSweepCase):
         used = write(memory / "l1120-proof.Q0LoWJ" / "a").parent
         fake_process(self.proc, 12, cwd=str(used))
         system = [write(memory / "lttng-ust-wait-8-1000"), write(memory / "sem.queue")]
+        test_runs = memory / build_folders.TEST_RUNS_NAME
+        test_runs.mkdir()
         link = memory / "linked"
         link.symlink_to(idle)
-        for path in (idle, idle_file, used, *system):
+        for path in (idle, idle_file, used, *system, test_runs):
             os.utime(path, (1000, 1000))
         for path in (idle / "proof.json", used / "a"):
             os.utime(path, (1000, 1000))
@@ -1974,7 +1976,7 @@ class TempFolderTests(TmpSweepCase):
         self.assertEqual(listed, sorted([str(idle), str(idle_file)]))
         self.assertEqual(result.kept[tmp_sweep.IN_USE], [f"{used}: pid 12 works in it"])
         self.assertIn(str(recent), result.kept[tmp_sweep.RECENT])
-        for path in (idle, idle_file, recent, used, link, *system):
+        for path in (idle, idle_file, recent, used, link, *system, test_runs):
             self.assertTrue(os.path.lexists(path), path)
 
     def test_only_the_live_tmp_root_adds_the_memory_root(self) -> None:
